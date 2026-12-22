@@ -1,0 +1,411 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -64,33 +64,19 @@
+     thread_local! {
+         static ORDER: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+     }
+-    const LIMIT: usize = 2048;
+-    static DRAWS: [u64; LIMIT] = {
+-        let mut draws = [0; LIMIT];
+-        let mut state = super::SEED;
+-        let mut i = 0;
+-        while i < LIMIT {
+-            draws[i] = word(&mut state) as u64;
+-            i += 1;
+-        }
+-        draws
+-    };
+-    axes.len() <= LIMIT
++    axes.len() <= 2048
+         && ORDER
+             .try_with(|slot| {
+                 let mut saved = slot.borrow_mut();
+                 if saved.len() == axes.len() {
+                     axes.copy_from_slice(&saved);
++                    *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64 - 1));
+                 } else {
+-                    // The draws repeat on a cache miss, even as the moduli vary.
+-                    for (i, &draw) in (1..axes.len()).rev().zip(&DRAWS) {
+-                        axes.swap(i, draw as usize % (i + 1));
+-                    }
++                    shuffle(axes, rng);
+                     saved.clear();
+                     saved.reserve_exact(axes.len());
+                     saved.extend_from_slice(axes);
+                 }
+-                *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64 - 1));
+             })
+             .is_ok()
+ }
+@@ -377,6 +363,13 @@
+             let max = model.spans[j];
+             // Try a wider slice early if neither of the last two trials
+             // became the incumbent. This replaces a probe and costs no calls.
++            let divisor = if self.plateau {
++                8
++            } else if self.allow_wide && self.pass <= 2 && start - self.anchor > 2 {
++                3
++            } else {
++                20
++            };
+             let step = if offset {
+                 (max / 10_000).max(1)
+             } else if self.strategy == Strategy::Coordinate {
+@@ -392,14 +385,7 @@
+                     &mut self.slow_decay,
+                 )
+             } else {
+-                let step = if self.plateau {
+-                    max / 8
+-                } else if self.allow_wide && self.pass <= 2 && start - self.anchor > 2 {
+-                    max / 3
+-                } else {
+-                    max / 20
+-                };
+-                (step >> level).max(1)
++                ((max / divisor) >> level).max(1)
+             };
+             if (word(rng) & 1 == 0 && max - x[j] >= step) || x[j] < step {
+                 x[j] += step;
+@@ -723,34 +709,6 @@
+     // Three batches cost 3 * 17 calls, with one center left unmeasured.
+     const PREVIEW_BATCH: usize = 3;
+     const PREVIEW_ROWS: usize = Self::WINDOW - Self::PREVIEW_BATCH * (Self::PROBES + 1);
+-
+-    // A few strong records mixed with large setbacks can justify a joint
+-    // search even before the wider 256-call review. Require progress and
+-    // setbacks in both windows so that an isolated jump cannot suffice.
+-    fn sparse_progress(log: &[Observation], initial: u128, peak: u128) -> bool {
+-        let mut best = log[..3 + BLOCK + 2].iter().map(|p| p.value).min().unwrap();
+-        let mut wins = 0;
+-        for window in [&log[3 + BLOCK + 2..Self::WINDOW], &log[Self::WINDOW..]] {
+-            // Consecutive wins can come from a single productive group.
+-            // Require records at least one block apart in each window.
+-            let mut first = window.len();
+-            let mut last = 0;
+-            let mut setback = false;
+-            for (i, p) in window.iter().enumerate() {
+-                setback |= p.value.saturating_sub(initial) > peak;
+-                if p.value < best {
+-                    wins += 1;
+-                    best = p.value;
+-                    first = first.min(i);
+-                    last = i;
+-                }
+-            }
+-            if !setback || last < first + BLOCK || wins * 25 > Self::RECHECK {
+-                return false;
+-            }
+-        }
+-        initial - best > peak
+-    }
+ 
+     #[inline(never)]
+     fn consider(log: &[Observation], dimension: usize) -> Option<Self> {
+@@ -768,13 +726,7 @@
+         let gain = initial.saturating_sub(joint);
+         let strong_fit = gain > peak.saturating_mul(BLOCK as u128);
+         let wide = dimension > 2 * Self::RECOVERY;
+-        let sparse = log.len() == Self::RECHECK
+-            && dimension <= Self::DELAYED
+-            && !strong_fit
+-            && Self::sparse_progress(log, initial, peak);
+-        let mut follow_winner = if sparse {
+-            true
+-        } else if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
++        let mut follow_winner = if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
+             // An inconclusive first window may hide a rough surface. Require
+             // setbacks in both windows despite a useful first joint step.
+             // Give a joint gain above the best probe response a full extra
+@@ -819,7 +771,7 @@
+         let low = window.iter().map(|p| p.value).min()?;
+         let high = window.iter().map(|p| p.value).max()?;
+         let range = high - low;
+-        let isolated = !sparse && range <= peak.saturating_mul(4);
++        let isolated = range <= peak.saturating_mul(4);
+         if isolated {
+             // One unusually good axis can mask a rough window. Only
+             // discount it if it still beats both joint trials and every
+@@ -902,13 +854,7 @@
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+-            directions: if sparse {
+-                Directions::Balanced {
+-                    radius: 0.05,
+-                    stride: 0.12,
+-                    period: Self::PROBES,
+-                }
+-            } else if isolated {
++            directions: if isolated {
+                 Self::REGROUP
+             } else if follow_winner {
+                 let (radius, stride) = if wide { (0.05, 0.14) } else { (0.015, 0.09) };
+@@ -943,8 +889,8 @@
+         }
+         let mut seed = self.cycle_seed;
+         self.columns.resize(spans.len(), 0);
++        self.signs.resize(spans.len(), 0);
+ 
+-        let mut base = 0u128;
+         let mut contributions = [[0u128; 2]; Self::PROBES];
+         let first = spans[axes[0]];
+         // Spans are fixed for the duration of the fit. Fixed axes have
+@@ -953,7 +899,6 @@
+             self.uniform_word = first <= u64::MAX as u128 && spans.iter().all(|&s| s == first);
+         }
+         let common_step = (first as f64 * radius).round() as u128;
+-        let columns = self.columns.as_mut_slice();
+         let width = Self::PROBES - 1;
+         if recovery {
+             for (rank, &j) in axes.iter().enumerate() {
+@@ -962,7 +907,7 @@
+                         (phase & (rank / width)).count_ones() as usize ^ word(&mut seed) as usize;
+                     2 * (1 + rank % width) + (sign & 1)
+                 };
+-                columns[j] = column as u8;
++                self.columns[j] = column as u8;
+             }
+         } else {
+             // Cache a prefix of the same random column stream at compile time.
+@@ -987,12 +932,12 @@
+             let start = rng.wrapping_sub(super::SEED).wrapping_mul(INVERSE);
+             if start < N as u64 && axes.len() <= N - start as usize {
+                 for (&j, &column) in axes.iter().zip(&RANDOM[start as usize..]) {
+-                    columns[j] = column;
++                    self.columns[j] = column;
+                 }
+                 *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64));
+             } else {
+                 for &j in axes {
+-                    columns[j] = (2 + word(rng) as usize % (2 * width)) as u8;
++                    self.columns[j] = (2 + word(rng) as usize % (2 * width)) as u8;
+                 }
+             }
+         }
+@@ -1005,51 +950,29 @@
+             // gives the same two offsets as full-width arithmetic.
+             let inputs = origin.iter().zip(&self.columns);
+             self.narrow.resize(spans.len(), [0; 2]);
++            let outputs = self.signs.iter_mut().zip(&mut self.narrow);
+             let span = first as u64;
+             let step = common_step.min(first) as u64;
+-            // Use the all-high key as a baseline and accumulate only the
+-            // loss for each signed column when it selects the low endpoint.
+-            // With at most 2^15 axes a single weighted 48-bit value fits
+-            // in a word. All losses together are at most 2 * step * d^2.
+-            // An empty signs table means the row bits fit in the high word.
+-            if span <= u64::MAX >> Self::PROBES
+-                && spans.len() <= (1 << (Self::PROBES - 1))
+-                && 2 * step as u128 * (spans.len() as u128).pow(2) <= u64::MAX as u128
+-            {
+-                self.signs.clear();
+-                let mut drops = [0u64; 2 * Self::PROBES];
+-                for (j, ((&v, &column), choices)) in inputs.zip(&mut self.narrow).enumerate() {
+-                    let column = column as usize;
+-                    let x = v as u64;
+-                    let hi = (x + step).min(span);
+-                    let lo = x.saturating_sub(step);
+-                    *choices = [(hi << Self::PROBES) | u64::from(Self::SIGNS[column]), lo];
+-                    let weight = (2 * j + 1) as u64;
+-                    base += u128::from(hi * weight);
+-                    drops[column] += (hi - lo) * weight;
+-                }
+-                for (pair, drop) in contributions.iter_mut().zip(drops.chunks_exact(2)) {
+-                    pair[0] = u128::from(drop[1]).wrapping_neg();
+-                    pair[1] = u128::from(drop[0]).wrapping_neg();
+-                }
+-            } else {
+-                self.signs.resize(spans.len(), 0);
+-                let outputs = self.signs.iter_mut().zip(&mut self.narrow);
+-                for (j, ((&v, &column), (signs, choices))) in inputs.zip(outputs).enumerate() {
+-                    let column = column as usize;
+-                    *signs = Self::SIGNS[column];
+-                    let x = v as u64;
+-                    let hi = x.saturating_add(step).min(span);
+-                    let lo = x.saturating_sub(step);
+-                    *choices = [hi, hi ^ lo];
+-                    let pair = &mut contributions[column >> 1];
+-                    let sign = column & 1;
+-                    pair[sign] = pair[sign].wrapping_add(Visited::term(j, hi as u128));
+-                    pair[sign ^ 1] = pair[sign ^ 1].wrapping_add(Visited::term(j, lo as u128));
+-                }
++            for (j, ((&v, &column), (signs, choices))) in inputs.zip(outputs).enumerate() {
++                let column = column as usize;
++                *signs = Self::SIGNS[column];
++                let x = v as u64;
++                let hi = x.saturating_add(step).min(span);
++                let lo = x.saturating_sub(step);
++                // If all signs fit below the high endpoint, a probe
++                // needs just one pair per axis. Otherwise keep the mask
++                // for the full-width word and read signs separately.
++                *choices = if span <= u64::MAX >> Self::PROBES {
++                    [(hi << Self::PROBES) | u64::from(*signs), lo]
++                } else {
++                    [hi, hi ^ lo]
++                };
++                let pair = &mut contributions[column >> 1];
++                let sign = column & 1;
++                pair[sign] = pair[sign].wrapping_add(Visited::term(j, hi as u128));
++                pair[sign ^ 1] = pair[sign ^ 1].wrapping_add(Visited::term(j, lo as u128));
+             }
+         } else {
+-            self.signs.resize(spans.len(), 0);
+             let inputs = spans.iter().zip(origin).zip(&self.columns);
+             self.choices.resize(spans.len(), [0; 2]);
+             let outputs = self.signs.iter_mut().zip(&mut self.choices);
+@@ -1078,6 +1001,7 @@
+         // complement the second half, adding all its differences to the
+         // baseline and subtracting them from the remaining coefficients.
+         // This needs only wrapping arithmetic, even for full-width keys.
++        let mut base = 0u128;
+         for (key, pair) in self.keys.iter_mut().zip(contributions) {
+             base = base.wrapping_add(pair[0]);
+             *key = pair[1].wrapping_sub(pair[0]);
+@@ -1403,28 +1327,6 @@
+                 radius: 0.035,
+                 stride: 0.12,
+                 period: Self::WINDOW / 2,
+-            }
+-        } else if wins[1] >= few
+-            && wins[3] >= few
+-            && gains[3] > peak
+-            && middle <= strong
+-            && gains[4] + gains[5] <= strong
+-        {
+-            // Most of a modest middle gain came in the fourth window,
+-            // with no strong recovery since. Keep three quarters of the
+-            // displacement. If the fifth window already gained more than
+-            // one probe response, progress has since slowed. Take the
+-            // shorter step in that case and the longest on a rising gain.
+-            Directions::Balanced {
+-                radius: 0.04,
+-                stride: if gains[4] > peak {
+-                    0.125
+-                } else if gains[5] > gains[4] {
+-                    0.15
+-                } else {
+-                    0.14
+-                },
+-                period: Self::WINDOW,
+             }
+         } else {
+             return;
+@@ -1809,7 +1711,7 @@
+             // an extra row of the transform.
+             self.probes[self.rows] = log.len();
+             self.rows += 1;
+-            let x = if self.uniform_word && self.signs.is_empty() {
++            let x = if self.uniform_word && model.spans[0] <= (u64::MAX >> Self::PROBES) as u128 {
+                 let bit = 1u64 << row;
+                 let pick = |[tagged, lo]: [u64; 2]| {
+                     if tagged & bit == 0 {
+@@ -1968,11 +1870,6 @@
+ }
+ 
+ fn delta(x: u128, y: u128) -> f64 {
+-    // Exact signed subtraction needs just one word when both operands
+-    // are nonnegative i64 values, including differences beyond 2^53.
+-    if x | y <= i64::MAX as u128 {
+-        return (x as i64 - y as i64) as f64;
+-    }
+     // Most differences fit in one machine word. Avoid the full-width
+     // conversion helper on those values.
+     let d = x.abs_diff(y);
+@@ -1989,15 +1886,7 @@
+ }
+ 
+ fn shifted(x: u128, max: u128, step: f64) -> u128 {
+-    let step = step.round();
+-    // Casting after rounding keeps half steps away from zero. A strict
+-    // bound excludes 2^63, the f64 rounding of i64::MAX.
+-    if max <= u64::MAX as u128 && step.abs() < i64::MAX as f64 {
+-        return (x as u64)
+-            .saturating_add_signed(step as i64)
+-            .min(max as u64) as u128;
+-    }
+-    let rounded = step.abs();
++    let rounded = step.abs().round();
+     // u64::MAX rounds to 2^64. The strict comparison keeps that
+     // boundary on the full-width path.
+     let amount = if rounded < u64::MAX as f64 {
+@@ -2169,79 +2058,3 @@
+         }
+     }
+ }
+-
+-#[test]
+-fn short_step_and_difference_match_full_width_boundaries() {
+-    let signed = 1u128 << 63;
+-    let word = 1u128 << 64;
+-    let limits = [
+-        0,
+-        1,
+-        (1u128 << 53) + 1,
+-        signed - 1,
+-        signed,
+-        signed + 1,
+-        word - 1,
+-        word,
+-        u128::MAX,
+-    ];
+-    for max in limits {
+-        for x in limits.into_iter().filter(|&x| x <= max) {
+-            let d = (max - x) as f64;
+-            assert_eq!(delta(max, x), d);
+-            assert_eq!(delta(x, max), -d);
+-            for amount in [
+-                0.49,
+-                0.5,
+-                1.5,
+-                (signed - 1024) as f64,
+-                signed as f64,
+-                word as f64,
+-            ] {
+-                let rounded = amount.round() as u128;
+-                assert_eq!(shifted(x, max, amount), x.saturating_add(rounded).min(max));
+-                assert_eq!(shifted(x, max, -amount), x.saturating_sub(rounded));
+-            }
+-        }
+-    }
+-}
+-
+-#[test]
+-fn weighted_probe_keys_cross_the_single_word_limit() {
+-    let max = u128::from(u64::MAX >> Projection::PROBES);
+-    // At this span, twice the initial step times d² fits through d=967.
+-    // The smaller step in batch two fits at both dimensions.
+-    for d in [967, 968] {
+-        let axes: Vec<_> = (0..d).collect();
+-        let mut call = 0;
+-        let model = super::minimize(&vec![max; d], Projection::WINDOW, None, |_| {
+-            call += 1;
+-            Ok(match call {
+-                4 => 101,
+-                Projection::WINDOW => 110,
+-                _ => 100,
+-            })
+-        })
+-        .unwrap()
+-        .model;
+-        let mut fit = Projection::consider(&model.observations, d).unwrap();
+-        let seen = Visited::new(Projection::WINDOW);
+-        let mut rng = super::SEED;
+-        for batch in 0..=1 {
+-            fit.batch = batch;
+-            fit.rows = 0;
+-            let step = (max as f64 * fit.scales(d).0).round() as u128;
+-            for row in 0..Projection::PROBES {
+-                let (x, key) = fit.next(&model, 0, &axes, &mut rng, &seen).unwrap();
+-                assert_eq!(fit.signs.is_empty(), d == 967 || batch == 1);
+-                assert_eq!(x.len(), d);
+-                for (&v, &column) in x.iter().zip(&fit.columns) {
+-                    let low = ((2 * row + 1) & usize::from(column)).count_ones() & 1 != 0;
+-                    let mid = model.observations[0].input[0];
+-                    assert_eq!(v, if low { mid - step } else { mid + step });
+-                }
+-                assert_eq!(key, Visited::key(&x));
+-            }
+-        }
+-    }
+-}

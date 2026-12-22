@@ -1,0 +1,205 @@
+fn present(p: &[Op], b: &[usize], g: &[Link], t: &[Site], count: usize, i: usize) -> bool
+    requires p.len() == b.len() && p.len() == g.len() && i < p.len() && count <= t.len()
+    ensures result ==> indexed(p, b, g, t, count as int, i as int)
+{
+    if g[i].target == 0 {
+        return true;
+    }
+    let j = g[i].rank;
+    if j >= count || g[i].target < 3 || b[i] > b[0] || p[i].depth > b[i] {
+        return false;
+    }
+    let held = b[0] - (b[i] - p[i].depth);
+    ((p[i].kind == 0 && p[i].arg == 0) || (p[i].kind == 1 && p[i].arg == i))
+        && t[j].pc == i
+        && t[j].target == g[i].target
+        && t[j].held == held
+}
+
+pub fn verify(p: &[Op], b: &[usize], g: &[Link], t: &[Site], count: usize, closed: bool) -> bool {
+    if p.len() != g.len() || count > t.len() || (closed && count != 0) || !flow::certify(&p, &b) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |k in 0..i| indexed(p, b, g, t, count as int, k as int)
+        decreases p.len() - i
+    {
+        if !present(&p, &b, &g, &t, count, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < count
+        invariant j <= count
+        invariant forall |k in 0..j| refers(g, t, k as int)
+        decreases count - j
+    {
+        if t[j].pc >= g.len()
+            || g[t[j].pc].rank != j
+            || g[t[j].pc].target != t[j].target
+            || t[j].target == 0 {
+            return false;
+        }
+        proof {
+            assert refers(g, t, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+pub fn fits(t: &[Site], count: usize, c: &[Claim], cap: usize, live: usize, room: usize) -> bool {
+    if count > t.len() || count != c.len() || live > room || cap > room - live {
+        return false;
+    }
+    let left = room - live;
+    let mut j = 0usize;
+    while j < count
+        invariant j <= count
+        invariant forall |k in 0..j| covered(t, c, k as int, live as int, room as int)
+        decreases count - j
+    {
+        if t[j].held > left
+            || c[j].bytes == usize::MAX
+            || c[j].bytes > left - t[j].held
+            || c[j].pc != t[j].pc
+            || c[j].target != t[j].target {
+            return false;
+        }
+        proof {
+            assert covered(t, c, j as int, live as int, room as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn two_calls() -> bool {
+    let p = [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 3, arg: 4, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+        Op { kind: 4, arg: 16, depth: 0 },
+        Op { kind: 0, arg: 0, depth: 16 },
+        Op { kind: 5, arg: 16, depth: 16 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ];
+    let b = [48usize, 48, 48, 48, 16, 16, 16, 16];
+    let mut g = [Link { target: 0, rank: 0 }; 8];
+    g[5] = Link { target: 12000, rank: 0 };
+    let mut t = [Site { pc: 5, target: 12000, held: 48 }; 2];
+    if !verify(&p, &b, &g, &t, 1, false)
+        || verify(&p, &b, &g, &t, 1, true)
+        || verify(&p, &b, &g, &t, 2, false) {
+        return false;
+    }
+    t[0].held = 16;
+    if verify(&p, &b, &g, &t, 1, false) {
+        return false;
+    }
+    t[0].held = 48;
+    g[5].rank = 1;
+    !verify(&p, &b, &g, &t, 1, false)
+}
+example two_calls() admits true;
+
+pub fn summarize(t: &[Site], count: usize, c: &[Claim], cap: usize) -> Peak {
+    let no = Peak { known: false, bytes: 0, index: 0 };
+    if count > t.len() || count != c.len() {
+        return no;
+    }
+    let mut high = cap;
+    let mut row = count;
+    let mut j = 0usize;
+    while j < count
+        invariant j <= count && row <= count && high >= cap
+        invariant row == count ==> high == cap
+        invariant row < count ==> t[row].held as int + c[row].bytes as int == high as int
+        decreases count - j
+    {
+        if c[j].bytes > usize::MAX - t[j].held {
+            return no;
+        }
+        let need = t[j].held + c[j].bytes;
+        if need > high {
+            high = need;
+            row = j;
+        }
+        j = j + 1;
+    }
+    if !fits(&t, count, &c, cap, 0, high) {
+        return no;
+    }
+    Peak { known: true, bytes: high, index: row }
+}
+
+fn limits() -> bool {
+    let mut c = [
+        Claim { pc: 2, target: 4096, bytes: 80 },
+        Claim { pc: 4, target: 4096, bytes: 128 },
+    ];
+    let s = [Site { pc: 2, target: 4096, held: 96 }, Site { pc: 4, target: 4096, held: 16 }];
+    let exact = summarize(&s, 2, &c, 112);
+    let local = summarize(&s, 2, &c, 192);
+    let a = summarize(&s, 1, &c, 112);
+    c[1].target = 8192;
+    let b = summarize(&s, 2, &c, 112);
+    exact.known
+        && exact.bytes == 176
+        && exact.index == 0
+        && local.known
+        && local.bytes == 192
+        && local.index == 2
+        && !a.known
+        && !b.known
+}
+example limits() admits true;
+
+pub fn bind(s: Site, entry: usize, p: &[Op], b: &[usize], g: &[Link]) -> Claim {
+    let no = Claim { pc: s.pc, target: s.target, bytes: usize::MAX };
+    if entry < 4096 || s.target != entry || g.len() != p.len() || !flow::certify(&p, &b) {
+        return no;
+    }
+    let mut i = 0usize;
+    while i < g.len()
+        invariant i <= g.len()
+        invariant forall |k in 0..i| linked(g, k as int)
+        decreases g.len() - i
+    {
+        if g[i].target != 0 {
+            return no;
+        }
+        proof {
+            assert linked(g, i as int);
+        }
+        i = i + 1;
+    }
+    Claim { pc: s.pc, target: s.target, bytes: b[0] }
+}
+fn continuation() -> bool {
+    let s = Site { pc: 1, target: 8192, held: 32 };
+    let p = [
+        Op { kind: 4, arg: 16, depth: 0 },
+        Op { kind: 5, arg: 16, depth: 16 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ];
+    let mut g = [Link { target: 0, rank: 0 }; 3];
+    let mut d = [16usize; 3];
+    let a = bind(s, 8192, &p, &d, &g);
+    g[1].target = 4096;
+    let b = bind(s, 8192, &p, &d, &g);
+    g[1].target = 0;
+    d[1] = 15;
+    let c = bind(s, 8192, &p, &d, &g);
+    let claims = [a];
+    let t = [s];
+    a.bytes == 16
+        && b.bytes == usize::MAX
+        && c.bytes == usize::MAX
+        && fits(&t, 1, &claims, 32, 64, 112)
+        && !fits(&t, 1, &claims, 32, 64, 111)
+}
+example continuation() admits true;

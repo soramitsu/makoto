@@ -55,13 +55,28 @@ fn select_std<'a, 'b>(
                 names.insert("cmp".into());
             }
         }
-        for path in lexed.tokens.windows(3) {
-            if let (TokenKind::Ident(root), TokenKind::Punct(Punct::ColonColon), TokenKind::Ident(module)) =
-                (&path[0].kind, &path[1].kind, &path[2].kind)
+        for (i, path) in lexed.tokens.windows(3).enumerate() {
+            if !matches!((&path[0].kind, &path[1].kind),
+                (TokenKind::Ident(root), TokenKind::Punct(Punct::ColonColon)) if root == "std")
             {
-                if root == "std" {
+                continue;
+            }
+            match &path[2].kind {
+                TokenKind::Ident(module) => {
                     names.insert(module.clone());
                 }
+                // `use std::{cmp, task};` selects two modules. A group of items
+                // under one module (`std::cmp::{…}`) uses the ordinary arm above.
+                TokenKind::Punct(Punct::LBrace) => {
+                    for token in &lexed.tokens[i + 3..] {
+                        match &token.kind {
+                            TokenKind::Ident(module) => { names.insert(module.clone()); }
+                            TokenKind::Punct(Punct::Comma) => {}
+                            _ => break,
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -375,6 +390,14 @@ mod std_link_tests {
     use super::*;
 
     #[test]
+    fn grouped_imports_select_only_named_std_modules() {
+        let files: &[(&str, &[u8])] = &[("env.mkt", b""), ("cmp.mkt", b""), ("other.mkt", b"")];
+        assert_eq!(select_std(files, [b"use std::{env, /* other */ cmp,};".as_slice()]), files[..2]);
+        assert_eq!(select_std(files, [b"use std::cmp::{env, other};".as_slice()]), files[1..2]);
+        assert!(select_std(files, [b"// use std::{env, cmp};".as_slice()]).is_empty());
+    }
+
+    #[test]
     fn std_selection_follows_qualified_paths_with_companions_and_cycles() {
         let files: &[(&str, &[u8])] = &[
             ("env.mkt", b"use std::bytes;"), ("env.spec.mkt", b""),
@@ -467,6 +490,11 @@ pub struct Key { pub x: u8 }
         assert_eq!(app.modules, ["cmp"]);
         assert_eq!(app.front.interfaces[0].uses, ["cmp"]);
         assert_eq!(app.program().fns.iter().filter(|f| f.name.name == "max").count(), 1);
+        consumer(
+            "use std::cmp::{Word, max}; fn main() { let x: Word = max(1, 2); }",
+            &[],
+            &closure,
+        ).unwrap_or_else(|e| panic!("{}", messages(e)));
         let err = consumer("use std::cmp; use std::cmp; fn main() {}", &[], &closure).err().expect("duplicate import was accepted");
         assert!(messages(err).contains("already defined or imported"));
         for main in ["use std::cmp::PRIVATE; fn main() {}", "fn main() -> u8 { std::cmp::PRIVATE }"] {

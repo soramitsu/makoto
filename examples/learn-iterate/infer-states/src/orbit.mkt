@@ -1,0 +1,395 @@
+fn residue(a: usize, b: usize) -> usize
+    requires b > 0 && b <= 4294967295
+    ensures result == rem(a as int, b as int) && result < b
+    decreases a
+{
+    if b == 1 {
+        proof {
+            bounded(a as int, b as int);
+        }
+        return 0;
+    }
+    if a < b {
+        proof {
+            small(a as int, b as int);
+        }
+        return a;
+    }
+    let h = a / 2;
+    let d = a - h * 2;
+    assert d <= 1;
+    let r = residue(h, b);
+    let x = r + r + d;
+    assert rem(a as int, b as int) == twice(b as int, r as int, d as int);
+    let y = if x >= b { x - b } else { x };
+    assert y == twice(b as int, r as int, d as int);
+    assert y < b;
+    y
+}
+
+pub fn state(n: usize, e: usize, t: usize) -> usize {
+    if t < e { t } else { e + residue(t - e, n - e) }
+}
+
+fn tally(log: &[Reading], n: usize, e: usize, j: usize, b: bool) -> usize
+    requires e < n && n <= 4294967295
+    ensures counted(log, n as int, e as int, j as int, b, log.len(), result as int)
+{
+    let mut i = 0usize;
+    let mut z = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant counted(log, n as int, e as int, j as int, b, i as int, z as int)
+        decreases log.len() - i
+    {
+        let x = log[i];
+        let k = if x.high == b { state(n, e, x.tick) } else { 0usize };
+        let w = if j == k && x.high == b { 1usize } else { 0usize };
+        assert w == hit(n as int, e as int, j as int, b, x);
+        assert votes(log, n as int, e as int, j as int, b, i + 1) == z + w;
+        z = z + w;
+        i = i + 1;
+    }
+    z
+}
+
+// The reference scans the log for each phase. Histogram mode visits
+// each reading once per bit and jumps only for the matching bit.
+fn histogram(log: &[Reading], n: usize, e: usize, b: bool, fast: bool, c: &mut [usize])
+    requires e < n && n <= 4294967295 && n <= c.len()
+    ensures forall |j in 0..n| counted(log, n as int, e as int, j as int, b, log.len(), c[j] as int)
+{
+    let mut k = 0usize;
+    while k < n
+        invariant k <= n && n <= c.len()
+        invariant forall |j in 0..k|
+            counted(
+                log,
+                n as int,
+                e as int,
+                j as int,
+                b,
+                if fast { 0 } else { log.len() },
+                c[j] as int,
+            )
+        decreases n - k
+    {
+        let z = if fast { 0usize } else { tally(&log, n, e, k, b) };
+        assert counted(
+            log,
+            n as int,
+            e as int,
+            k as int,
+            b,
+            if fast { 0 } else { log.len() },
+            z as int,
+        );
+        c[k] = z;
+        k = k + 1;
+    }
+    if !fast {
+        return;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && n <= c.len()
+        invariant forall |j in 0..n|
+            counted(log, n as int, e as int, j as int, b, i as int, c[j] as int)
+        decreases log.len() - i
+    {
+        let x = log[i];
+        let a = if x.high == b { state(n, e, x.tick) } else { 0usize };
+        assert a < n;
+        assert counted(log, n as int, e as int, a as int, b, i as int, c[a] as int);
+        let v = if x.high == b { c[a] + 1 } else { c[a] };
+        proof {
+            increment(log@, n as int, e as int, b, c@, i as int, a as int, v);
+        }
+        c[a] = v;
+        i = i + 1;
+    }
+}
+
+fn score(log: &[Reading], n: usize, e: usize, fast: bool, z: &mut [usize], o: &mut [usize]) -> usize
+    requires e < n && n <= log.len() && log.len() <= 4294967295
+    requires n <= z.len() && n <= o.len()
+    ensures result == cost(log, n as int, e as int, n as int)
+    ensures forall |j in 0..n| z[j] == count(log, n as int, e as int, j as int, false)
+    ensures forall |j in 0..n| o[j] == count(log, n as int, e as int, j as int, true)
+{
+    histogram(&log, n, e, false, fast, &mut z);
+    histogram(&log, n, e, true, fast, &mut o);
+    let mut j = 0usize;
+    let mut sum = 0usize;
+    while j < n
+        invariant j <= n && sum <= 4294967295 * j
+        invariant sum == cost(log, n as int, e as int, j as int)
+        decreases n - j
+    {
+        let a = z[j];
+        let b = o[j];
+        assert counted(log, n as int, e as int, j as int, false, log.len(), a as int);
+        assert counted(log, n as int, e as int, j as int, true, log.len(), b as int);
+        let loss = if a < b { a } else { b };
+        assert loss
+            == lower(
+                count(log, n as int, e as int, j as int, false),
+                count(log, n as int, e as int, j as int, true),
+            );
+        assert cost(log, n as int, e as int, j + 1) == sum + loss;
+        sum = sum + loss;
+        j = j + 1;
+    }
+    sum
+}
+
+// First and second feasible cycle entries suffice to certify ambiguity.
+fn choose(
+    log: &[Reading],
+    n: usize,
+    budget: usize,
+    fast: bool,
+    z: &mut [usize],
+    o: &mut [usize],
+) -> Fit
+    requires n > 0 && n <= log.len() && log.len() <= 4294967295
+    requires n <= z.len() && n <= o.len()
+    ensures selected(log, n as int, budget as int, result)
+    ensures result.status == 2
+        ==> forall |j in 0..n| z[j] == count(log, n as int, result.entry as int, j as int, false)
+    ensures result.status == 2
+        ==> forall |j in 0..n| o[j] == count(log, n as int, result.entry as int, j as int, true)
+{
+    let mut first = n;
+    let mut misses = 0usize;
+    let mut e = 0usize;
+    while e < n
+        invariant e <= n && n <= z.len() && n <= o.len()
+        invariant first == n
+            || first < e
+                && misses == cost(log, n as int, first as int, n as int)
+                && misses <= budget
+        invariant forall |j in 0..e| j != first ==> cost(log, n as int, j as int, n as int) > budget
+        decreases n - e
+    {
+        let v = score(&log, n, e, fast, &mut z, &mut o);
+        if v <= budget {
+            if first < n {
+                return Fit { status: 3, states: n, entry: first, other: e, misses: misses };
+            }
+            first = e;
+            misses = v;
+        }
+        e = e + 1;
+    }
+    if first == n {
+        assert blocked(log, n as int, budget as int);
+        return Fit { status: 1, states: n, entry: 0, other: 0, misses: 0 };
+    }
+    // The last trial may have overwritten the winning votes.
+    histogram(&log, n, first, false, fast, &mut z);
+    histogram(&log, n, first, true, fast, &mut o);
+    Fit { status: 2, states: n, entry: first, other: 0, misses: misses }
+}
+
+pub fn learn(log: &[Reading], budget: usize, fast: bool, z: &mut [usize], o: &mut [usize]) -> Fit {
+    let m = log.len();
+    let limit = m / 2;
+    if m < 2
+        || m > 4294967295
+        || budget >= m
+        || budget >= m - budget
+        || z.len() < limit
+        || o.len() < limit {
+        return Fit { status: 0, states: 0, entry: 0, other: 0, misses: 0 };
+    }
+    let mut n = 1usize;
+    while n < limit
+        invariant 1 <= n && n <= limit && limit <= z.len() && limit <= o.len()
+        invariant forall |j in 1..n| blocked(log, j as int, budget as int)
+        decreases limit - n
+    {
+        let f = choose(&log, n, budget, fast, &mut z, &mut o);
+        if f.status != 1 {
+            return f;
+        }
+        assert blocked(log, n as int, budget as int);
+        n = n + 1;
+    }
+    choose(&log, n, budget, fast, &mut z, &mut o)
+}
+
+fn decide(a: usize, b: usize, spare: usize) -> u8
+    ensures result == decision(a as int, b as int, spare as int) && result <= 2
+{
+    if a >= 2 && a > b && a - b > spare {
+        0
+    } else if b >= 2 && b > a && b - a > spare {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn predict(f: Fit, budget: usize, tick: usize, z: &[usize], o: &[usize]) -> u8 {
+    let n = f.states;
+    if f.status != 2
+        || f.entry >= n
+        || n > 4294967295
+        || f.misses > budget
+        || n > z.len()
+        || n > o.len() {
+        return 2;
+    }
+    let spare = budget - f.misses;
+    let j = state(n, f.entry, tick);
+    let a = z[j];
+    let b = o[j];
+    assert ready(f, budget as int, z.len(), o.len());
+    decide(a, b, spare)
+}
+
+fn read(t: usize, high: bool) -> Reading {
+    Reading { tick: t, high: high }
+}
+
+// Nothing observed at zero. Infer the initial bit and a held-out future.
+fn hidden(fast: bool) -> bool {
+    let log = [read(10, true), read(5, false), read(2, true), read(13, false)];
+    let mut z = [usize::MAX; 2];
+    let mut o = [usize::MAX; 2];
+    let f = learn(&log, 0, fast, &mut z, &mut o);
+    f.status == 2
+        && f.states == 2
+        && f.entry == 0
+        && f.misses == 0
+        && z[0] == 0
+        && o[0] == 2
+        && z[1] == 2
+        && o[1] == 0
+        && predict(f, 0, 0, &z, &o) == 1
+        && predict(f, 0, 33, &z, &o) == 0
+}
+example hidden(true) admits true;
+example hidden(false) admits true;
+
+// One transient state followed by 0,1,0, with one wrong bit at 36.
+fn transient(fast: bool) -> bool {
+    let log = [
+        read(0, true),
+        read(0, true),
+        read(4, false),
+        read(8, true),
+        read(12, false),
+        read(16, false),
+        read(20, true),
+        read(24, false),
+        read(28, false),
+        read(32, true),
+        read(36, true),
+    ];
+    let mut z = [0usize; 5];
+    let mut o = [0usize; 5];
+    let f = learn(&log, 1, fast, &mut z, &mut o);
+    f.status == 2
+        && f.states == 4
+        && f.entry == 1
+        && f.misses == 1
+        && z[3] == 2
+        && o[3] == 1
+        && predict(f, 1, 0, &z, &o) == 1
+        && predict(f, 1, 39, &z, &o) == 0
+        && predict(f, 1, 41, &z, &o) == 1
+}
+example transient(true) admits true;
+example transient(false) admits true;
+
+// One phase has no evidence. The other two are still predictable.
+fn gap() -> bool {
+    let log = [
+        read(3, true),
+        read(6, true),
+        read(9, true),
+        read(13, false),
+        read(16, false),
+        read(19, false),
+    ];
+    let mut z = [9usize; 3];
+    let mut o = [9usize; 3];
+    let f = learn(&log, 0, true, &mut z, &mut o);
+    f.status == 2
+        && f.states == 3
+        && f.entry == 0
+        && predict(f, 0, 0, &z, &o) == 1
+        && predict(f, 0, 40, &z, &o) == 0
+        && predict(f, 0, 41, &z, &o) == 2
+        && z[2] == 0
+        && o[2] == 0
+}
+example gap() admits true;
+
+fn ambiguous() -> bool {
+    let log = [read(0, true), read(3, false), read(5, false), read(7, false)];
+    let mut z = [0usize; 2];
+    let mut o = [0usize; 2];
+    let f = learn(&log, 0, true, &mut z, &mut o);
+    f.status == 3 && f.states == 2 && f.entry == 0 && f.other == 1 && predict(f, 0, 8, &z, &o) == 2
+}
+example ambiguous() admits true;
+
+fn conflicts() -> bool {
+    let log = [read(2, true), read(2, false), read(2, true), read(2, false)];
+    let mut z = [0usize; 2];
+    let mut o = [0usize; 2];
+    let f = learn(&log, 1, false, &mut z, &mut o);
+    f.status == 1 && predict(f, 1, 3, &z, &o) == 2
+}
+example conflicts() admits true;
+
+fn caution() -> bool {
+    // With two spare errors a minority-free pair can still flip.
+    let log = [
+        read(3, true),
+        read(6, true),
+        read(9, true),
+        read(12, true),
+        read(16, false),
+        read(19, false),
+        read(22, false),
+        read(25, false),
+        read(29, true),
+        read(32, true),
+    ];
+    let mut z = [0usize; 5];
+    let mut o = [0usize; 5];
+    let f = learn(&log, 2, true, &mut z, &mut o);
+    f.status == 2
+        && f.states == 3
+        && f.entry == 0
+        && f.misses == 0
+        && predict(f, 2, 42, &z, &o) == 1
+        && predict(f, 2, 44, &z, &o) == 2
+}
+example caution() admits true;
+
+#[test]
+fn invalid() {
+    let log = [read(3, true), read(7, false)];
+    let mut z = [0usize; 1];
+    let mut o = [0usize; 1];
+    let mut none: [usize; 0] = [];
+    let a = learn(&log, 0, true, &mut none, &mut o);
+    let b = learn(&log, 0, true, &mut z, &mut none);
+    let c = learn(&log, 1, true, &mut z, &mut o);
+    let d = learn(&log, usize::MAX, true, &mut z, &mut o);
+    let short = [read(1, true)];
+    let e = learn(&short, 0, true, &mut z, &mut o);
+    assert a.status == 0 && b.status == 0 && c.status == 0 && d.status == 0 && e.status == 0;
+}
+
+#[test]
+fn undecided() {
+    let u = decide(1, 0, 0) == 2 && decide(0, 1, 0) == 2 && decide(2, 2, 0) == 2;
+    let v = decide(4, 2, 2) == 2 && decide(4, 2, 1) == 0 && decide(2, 4, 1) == 1;
+    assert u && v;
+}

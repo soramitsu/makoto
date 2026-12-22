@@ -1,0 +1,124 @@
+# Find a low-cost input
+
+Give `kamotsu learn --minimize` a checked function, a budget and optionally
+an acceptable output. It queries the function, updates a model after each
+measurement and returns the best input it actually tested. It leaves the
+source and lock alone. Use [source synthesis](../../docs/learn.md) if you
+want to replace a function body.
+
+## Try the two calibration problems
+
+From the repository root, build the driver and search the entire unsigned
+128-bit range. The [implementation](src/calibration.mkt) measures distance
+to a [fixed-point setpoint](src/calibration.spec.mkt).
+
+```sh
+cargo build --release --locked -p kamotsu
+k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+"$k" --package examples/learn-minimize learn --item calibration::level \
+    --minimize --probes 16 --at-most 0
+```
+
+The first three calls test the midpoint and both extremes. Their costs
+suggest a change in slope at `245003304183075693693629717350873112248`.
+The fourth call tests that exact setting and returns zero. The search
+uses only observed costs. It has no access to the location of the setpoint
+through the model.
+
+The second example accepts a signed pair. Try allowing 100 steps of
+remaining travel, then hold the horizontal position fixed and allow 301.
+
+```sh
+"$k" --package examples/learn-minimize learn --item calibration::alignment \
+    --minimize --probes 16 --at-most 100
+"$k" --package examples/learn-minimize learn --item calibration::alignment \
+    --minimize --bounds '[[-7000,-7000],[12000,15000]]' --at-most 301
+```
+
+The first run finds `[-7301,12803]` with cost 0. The second finds
+`[-7000,12803]` with cost 301. Equal endpoints pin a coordinate. Use this
+to keep a measurement or configuration fixed while changing other fields.
+
+## Choose a domain
+
+The objective must be a public, total, pure Makoto function with a sealed
+postcondition, no preconditions, at least one parameter and one machine
+integer result. Its entire package must pass the ordinary compiler and proof
+checks. Functions can branch, combine inputs and use loops. A function
+returning several quantities can expose a scalar cost through a wrapper.
+For example, a wrapper can assign a penalty to an unacceptable configuration.
+
+| Domain | How Kamotsu interprets the inputs |
+| --- | --- |
+| Default | The full range of every scalar coordinate. A `u128` and an `i128` together give 2²⁵⁶ possible settings. |
+| `--bounds JSON` | One inclusive `[minimum, maximum]` pair per coordinate. Both endpoints must fit the type. |
+| `--inputs FILE` | Choose among the supplied rows only. The reported index is zero-based in the original JSON array. |
+
+The first two modes accept values and shared references to booleans,
+all Makoto machine integers including `usize`, nonempty fixed arrays and
+nonempty named nongeneric Copy records. Flatten in parameter, field and
+array index order, with 1–256 coordinates and up to 32 nesting levels.
+Use a 0.2 package for `i128` or `u128`. For JSON bounds and numeric rows,
+use 0 and 1 or JSON booleans for boolean coordinates. Quote wide integers
+as decimal strings to preserve every digit. Values outside the range from
+`i64::MIN` to `u64::MAX` require strings.
+
+Use `--inputs` for distinct numeric rows in that same order or for Learn's
+[fixed encoders for variable-sized data](../../docs/learn.md#train-on-variable-sized-arguments),
+including scalar sequences, simple directed graphs and supported recursive
+records. Supply 2–4,096 rows in at most 16 MiB. The encoders' element,
+feature and size limits still apply. This mode reads and validates the pool
+before making any queries. Different structures can share one feature
+vector, so the search keeps their original indices separate.
+
+```sh
+data="$(mktemp)"
+printf '%s\n' '[[250,255],[0],[1,1,1,1]]' > "$data"
+"$k" --package examples/learn-shapes learn --item samples::energy \
+    --minimize --inputs "$data" --at-most 2
+```
+
+This selects row 1, the sequence `[0]`, with measured cost 2.
+
+## Read the result
+
+* `--probes N` sets a maximum of 1–1,024 objective evaluations, default
+  64. Package loading, proof replay and checking specification examples
+  are separate. A probe can be expensive. This is a call budget without a
+  wall-clock deadline.
+* `--at-most VALUE` stops at the first measured result less than or equal
+  to the decimal threshold. It must fit the return type. Exit status 0 means
+  success. Status 1 with a result means the search missed the threshold.
+  The best measurement is still available. Status 1 without a result
+  indicates a refusal or failure. Invalid command syntax returns 2.
+* With no threshold, the command returns the lowest measured result.
+  A value at the return type's minimum stops the search immediately.
+  Running out of distinct points also stops it. Ties retain the first
+  measurement. Increasing the budget extends the same deterministic search.
+* Search and synthesis flags are separate. Omit `--as`, `--max-error`,
+  `--selection` and `--out`. Use `--expect-review DIGEST` to pin the
+  reviewed package interface.
+
+For machine-readable output, select the `learn` record from the JSON lines.
+
+```sh
+"$k" --message-format json --package examples/learn-minimize learn \
+    --item calibration::level --minimize --at-most 0
+```
+
+Its `report` uses schema `makoto.learn.minimize.v1`. Check `best.value`,
+`best.input` (numeric coordinates) or `best.index` (pool), `evaluations`,
+`target_met` and `stop`. The stop reason is `target`, `type-minimum`,
+`budget` or `exhausted`. If the last allowed call uses the final available
+point, the budget takes precedence over exhaustion. The report includes
+the objective and source identities, model spans and ordered measurements.
+Costs, numeric coordinates and spans use decimal strings. Encoded features
+are offsets from `domain.feature_min`. Keep the original pool with its digest
+to recover structured data by index.
+
+The compiler checks the declared contracts. The model makes heuristic
+predictions. A budget miss leaves unmeasured inputs unresolved. See the
+[review and benchmarks](../../docs/learn-minimize.md) for the algorithm,
+Rust API and limits on what can be inferred from a few calls. The
+[large-scale benchmark](scaling/README.md) compares Learn with five other
+solvers and measures how quickly they meet a target as dimension grows.

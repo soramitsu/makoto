@@ -1,0 +1,294 @@
+// Up to 32 places are sufficient for a u32 in any radix >= 2.
+const SAMPLES: usize = TRAIN_ROWS * 32;
+
+struct Cache {
+    n: usize,
+    axes: [Axis; SOURCES],
+    maxima: [u64; SOURCES],
+    raw: [[u64; TRAIN_ROWS]; SOURCES],
+}
+
+#[derive(Copy)]
+struct Sequence {
+    items: [u8; SAMPLES],
+}
+
+struct Observations {
+    count: usize,
+    n: usize,
+    origin: [usize; SOURCES],
+    size: [usize; SOURCES],
+    symbols: [Sequence; SOURCES],
+    answers: [u8; SAMPLES],
+}
+
+fn limit_for(count: usize) -> usize {
+    let mut limit = 1usize;
+    for i in 1usize..LEVELS {
+        let next = i +% 1;
+        if next *% next > count { break; }
+        limit = next;
+    }
+    limit
+}
+
+// Record small alphabets exactly and measure the numerical span of
+// every scalar. The limit on the alphabet is shared with the radix.
+fn collect(cache: &mut Cache, count: usize, layout: u8, largest: u64, limit: usize) -> bool {
+    if count > TRAIN_ROWS || limit < 2 || limit > LEVELS { return false; }
+    let mut domains = [blank_axis(); FIELDS];
+    let mut maxima = [0u64; FIELDS];
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            let value = row[j];
+            if value > maxima[j] { maxima[j] = value; }
+            let n = domains[j].size;
+            if n <= limit && category(&domains[j], value) == n {
+                if n < LEVELS { domains[j].values[n] = value; }
+                domains[j].size = n +% 1;
+            }
+        }
+    }
+    let mut used = 0usize;
+    let lower = largest / (limit as u64);
+    for j in 0usize..FIELDS {
+        let n = domains[j].size;
+        if n >= 2 && n <= limit {
+            if used >= SOURCES { return false; }
+            domains[j].context = true;
+            domains[j].col = j;
+            cache.axes[used] = domains[j];
+            used = used +% 1;
+        }
+        // A stream must reach the highest place of the response.
+        // This preliminary bound holds for every radix we will try.
+        if n >= 2 && maxima[j] > lower {
+            if used >= SOURCES { return false; }
+            let mut stream = blank_axis();
+            stream.col = j;
+            cache.axes[used] = stream;
+            cache.maxima[used] = maxima[j];
+            used = used +% 1;
+        }
+    }
+    if used > SOURCES { return false; }
+    cache.n = used;
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for k in 0usize..used {
+            let axis = cache.axes[k];
+            if axis.col >= FIELDS { return false; }
+            let v = row[axis.col];
+            if i >= TRAIN_ROWS { return false; }
+            if axis.context {
+                cache.raw[k][i] = category(&axis, v) as u64;
+            } else {
+                cache.raw[k][i] = v;
+            }
+        }
+    }
+    true
+}
+
+fn encode(column: &[u64; TRAIN_ROWS], context: bool, count: usize,
+          places: usize, b: u64) -> Sequence {
+    let mut seq = Sequence { items: [0; SAMPLES] };
+    if count > TRAIN_ROWS || b == 0 { return seq; }
+    let mut dest = 0usize;
+    for i in 0usize..count {
+        let mut x = column[i];
+        for j in 0usize..places {
+            if dest >= SAMPLES { return seq; }
+            if context {
+                seq.items[dest] = x as% u8;
+            } else {
+                seq.items[dest] = (x % b) as% u8;
+                x = x / b;
+            }
+            dest = dest +% 1;
+        }
+    }
+    seq
+}
+
+fn symbol(seq: &Sequence, i: usize) -> usize {
+    if i < SAMPLES { seq.items[i] as usize } else { 255 }
+}
+
+fn expand(data: &mut Observations, cache: &Cache, labels: &[u32; TRAIN_ROWS],
+          count: usize, base: usize, largest: u64) -> usize {
+    let n = cache.n;
+    if n > SOURCES || count > TRAIN_ROWS || base < 2 || base > 255 { return 0; }
+    let b = base as u64;
+    let mut top = 1u64;
+    let mut places = 1usize;
+    for j in 1usize..32 {
+        if top *% b > largest { break; }
+        top = top *% b;
+        places = places +% 1;
+    }
+    let mut used = 0usize;
+    for i in 0usize..n {
+        let axis = cache.axes[i];
+        if axis.context || cache.maxima[i] >= top {
+            if used >= SOURCES { return 0; }
+            data.origin[used] = i;
+            data.size[used] = if axis.context { axis.size } else { base };
+            data.symbols[used] = encode(&cache.raw[i], axis.context, count, places, b);
+            used = used +% 1;
+        }
+    }
+    if used > SOURCES { return 0; }
+    let mut dest = 0usize;
+    for i in 0usize..count {
+        let mut y = labels[i] as u64;
+        for j in 0usize..places {
+            if dest >= SAMPLES { return 0; }
+            data.answers[dest] = (y % b) as% u8;
+            y = y / b;
+            dest = dest +% 1;
+        }
+    }
+    data.n = used;
+    data.count = dest;
+    places
+}
+
+// Pool all places of every fitting example into one relation. Reject
+// on the first incompatible label or if the Cartesian table has holes.
+fn consistent(model: &mut Table, data: &Observations, chosen: &[usize; SOURCES],
+              width: usize, cells: usize) -> bool {
+    let count = data.count;
+    if width > SOURCES || cells > CAPACITY || count > SAMPLES { return false; }
+    let mut table = [255u8; CAPACITY];
+    let mut seen = 0usize;
+    for i in 0usize..count {
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let k = chosen[j];
+            if k >= SOURCES { return false; }
+            key = key *% data.size[k] +% symbol(&data.symbols[k], i);
+        }
+        if key >= cells || key >= CAPACITY { return false; }
+        let answer = data.answers[i];
+        if table[key] == 255 {
+            table[key] = answer;
+            seen = seen +% 1;
+        } else if table[key] != answer { return false; }
+    }
+    if seen != cells { return false; }
+    for k in 0usize..cells { model.outputs[k] = table[k] as u32; }
+    true
+}
+
+// Enumerate increasing subsets in order of arity. Each additional
+// axis must fit its whole alphabet in the remaining table capacity.
+// Return 0 for exhaustion, 1 for a fit, 2 for a resource failure.
+fn search(model: &mut Table, cache: &Cache, data: &Observations,
+          base: usize, places: usize, budget: usize) -> u8 {
+    let n = data.n;
+    if n == 0 { return 0; }
+    if n > SOURCES || budget > CAPACITY { return 2; }
+    let mut chosen = [0usize; SOURCES];
+    let mut products = [1usize; SOURCES];
+    let mut minimum = 1usize;
+    for target in 0usize..n {
+        minimum = minimum *% 2;
+        if minimum > budget { break; }
+        let mut depth = 0usize;
+        let mut next = 0usize;
+        let mut done = false;
+        for step in 0usize..WORK {
+            if depth > target || depth >= SOURCES { return 2; }
+            if next >= n || next +% (target -% depth) >= n {
+                if depth == 0 { done = true; break; }
+                depth = depth -% 1;
+                if depth >= SOURCES { return 2; }
+                next = chosen[depth] +% 1;
+            } else {
+                let k = next;
+                if k >= SOURCES { return 2; }
+                next = next +% 1;
+                let cells = products[depth] *% data.size[k];
+                if cells <= budget {
+                    chosen[depth] = k;
+                    if depth == target {
+                        let width = depth +% 1;
+                        let ok = consistent(&mut model, &data, &chosen, width, cells);
+                        if ok {
+                            if width > SOURCES { return 2; }
+                            for j in 0usize..width {
+                                let index = chosen[j];
+                                if index >= SOURCES { return 2; }
+                                let src = data.origin[index];
+                                if src >= SOURCES { return 2; }
+                                let mut axis = cache.axes[src];
+                                axis.size = data.size[index];
+                                model.axes[j] = axis;
+                            }
+                            model.arity = width;
+                            model.base = base;
+                            model.places = places;
+                            model.cells = cells;
+                            return 1;
+                        }
+                    } else {
+                        depth = depth +% 1;
+                        if depth >= SOURCES { return 2; }
+                        products[depth] = cells;
+                    }
+                }
+            }
+        }
+        if !done { return 2; }
+    }
+    0
+}
+
+fn fit(model: &mut Table, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let status = fit_status(&mut model, &labels, count, layout);
+    status == 1
+}
+
+// 0 means no consistent complete table, 1 means success and 2 means
+// the request or a resource limit prevented a complete search.
+fn fit_status(model: &mut Table, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> u8 {
+    model.cells = 0;
+    model.arity = 0;
+    model.base = 0;
+    model.places = 0;
+    if count == 0 || count > TRAIN_ROWS || count > CAPACITY || LEVELS > 255 { return 2; }
+    let mut largest = 0u64;
+    let mut constant = true;
+    for i in 0usize..count {
+        if labels[i] != labels[0] { constant = false; }
+        if (labels[i] as u64) > largest { largest = labels[i] as u64; }
+    }
+    if constant {
+        model.cells = 1;
+        model.outputs[0] = labels[0];
+        return 1;
+    }
+    let limit = limit_for(count);
+    if limit < 2 { return 0; }
+    let mut cache = Cache {
+        n: 0, axes: [blank_axis(); SOURCES], maxima: [0; SOURCES],
+        raw: [[0; TRAIN_ROWS]; SOURCES],
+    };
+    let ok = collect(&mut cache, count, layout, largest, limit);
+    if !ok { return 2; }
+    let mut data = Observations {
+        count: 0, n: 0, origin: [0; SOURCES], size: [0; SOURCES],
+        symbols: [Sequence { items: [0; SAMPLES] }; SOURCES], answers: [0; SAMPLES],
+    };
+    for j in 0usize..limit {
+        let base = limit -% j;
+        if base < 2 { break; }
+        let places = expand(&mut data, &cache, &labels, count, base, largest);
+        if places == 0 { return 2; }
+        let status = search(&mut model, &cache, &data, base, places, count);
+        if status != 0 { return status; }
+    }
+    0
+}

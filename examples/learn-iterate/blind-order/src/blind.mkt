@@ -1,0 +1,408 @@
+fn count(log: &[u64], x: u64, n: usize) -> usize
+    requires n <= log.len()
+    ensures result == occurrences(log, x as int, n as int) && result <= n
+{
+    let mut i = 0usize;
+    let mut seen = 0usize;
+    while i < n
+        invariant i <= n && seen <= i && seen == occurrences(log, x as int, i as int)
+        decreases n - i
+    {
+        assert occurrences(log, x as int, i + 1) == seen + (if log[i] == x { 1 } else { 0 });
+        if log[i] == x {
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    seen
+}
+
+pub fn prepare(log: &[u64], profile: &mut [usize]) -> bool {
+    if log.len() != profile.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |k in 0..i| profile[k] == occurrences(log, log[k] as int, k + 1)
+        decreases log.len() - i
+    {
+        let v = count(&log, log[i], i + 1);
+        profile[i] = v;
+        i = i + 1;
+    }
+    true
+}
+fn score(log: &[u64], profile: &[usize], i: usize, fast: bool) -> usize
+    requires i < log.len()
+    requires fast ==> prepared(log, profile)
+    ensures result == occurrences(log, log[i] as int, i + 1)
+{
+    if fast {
+        assert profile[i] == occurrences(log, log[i] as int, i + 1);
+        profile[i]
+    } else {
+        count(&log, log[i], i + 1)
+    }
+}
+
+fn over(log: &[u64], profile: &[usize], c: usize, fast: bool) -> usize
+    requires fast ==> prepared(log, profile)
+    ensures result == excess(log, c as int, log.len()) && result <= log.len()
+{
+    let mut x = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && x <= i
+        invariant x == excess(log, c as int, i as int)
+        decreases log.len() - i
+    {
+        let v = score(&log, &profile, i, fast);
+        assert (v <= c) == early(log, c as int, i as int);
+        assert excess(log, c as int, i + 1)
+            == x + (if early(log, c as int, i as int) { 0 } else { 1 });
+        if v > c {
+            x = x + 1;
+        }
+        i = i + 1;
+    }
+    x
+}
+
+fn valid(log: &[u64], emit: &[u64], state: &[usize], d: usize) -> bool
+    ensures result ==> realizes(log, emit, state, d as int)
+{
+    if d == 0 || d > emit.len() || log.len() != state.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |k in 0..i| 0 <= state[k] && state[k] < d
+        decreases log.len() - i
+    {
+        if state[i] >= d {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn matched(log: &[u64], emit: &[u64], state: &[usize], d: usize) -> usize
+    requires realizes(log, emit, state, d as int)
+    ensures result == hits(log, emit, state, d as int, log.len()) && result <= log.len()
+{
+    let mut x = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && x <= i
+        invariant x == hits(log, emit, state, d as int, i as int)
+        decreases log.len() - i
+    {
+        assert 0 <= state[i] && state[i] < d;
+        let same = emit[state[i]] == log[i];
+        assert same == agrees(log, emit, state, d as int, i as int);
+        assert hits(log, emit, state, d as int, i + 1) == x + (if same { 1 } else { 0 });
+        if same {
+            x = x + 1;
+        }
+        i = i + 1;
+    }
+    x
+}
+
+fn tight(d: usize, c: usize, extra: usize, total: usize) -> bool
+    ensures result ==> total == extra + mass(c as int, d as int)
+{
+    if extra > total {
+        return false;
+    }
+    let mut left = total - extra;
+    let mut i = 0usize;
+    while i < d
+        invariant i <= d
+        invariant total == extra + left + mass(c as int, i as int)
+        decreases d - i
+    {
+        if left < c {
+            return false;
+        }
+        assert mass(c as int, i + 1) == mass(c as int, i as int) + c;
+        left = left - c;
+        i = i + 1;
+    }
+    left == 0
+}
+
+pub fn audit(
+    log: &[u64],
+    budget: usize,
+    profile: &[usize],
+    emit: &[u64],
+    state: &[usize],
+    f: Fit,
+    fast: bool,
+) -> bool {
+    let d = f.states;
+    let c = f.cutoff;
+    if c == 0 || f.misses > budget || !valid(&log, &emit, &state, d) {
+        return false;
+    }
+    let total = matched(&log, &emit, &state, d);
+    if total < c || log.len() - total != f.misses {
+        return false;
+    }
+    if d > 1 && budget >= log.len() - (total - c) {
+        return false;
+    }
+    let extra = over(&log, &profile, c, fast);
+    tight(d, c, extra, total)
+}
+
+// The largest prefix-occurrence count of an unassigned label is its
+// total frequency. Prefer the smaller u64 when totals tie.
+fn winner(log: &[u64], profile: &[usize], state: &[usize], fast: bool) -> usize
+    requires log.len() == state.len()
+    requires fast ==> prepared(log, profile)
+    ensures result <= log.len()
+{
+    let mut i = 0usize;
+    let mut best = log.len();
+    let mut high = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && best <= log.len()
+        decreases log.len() - i
+    {
+        if state[i] == log.len() {
+            let value = score(&log, &profile, i, fast);
+            if best == log.len() || value > high || (value == high && log[i] < log[best]) {
+                best = i;
+                high = value;
+            }
+        }
+        i = i + 1;
+    }
+    best
+}
+
+fn assign(log: &[u64], state: &mut [usize], code: u64, index: usize) -> usize
+    requires state.len() == log.len()
+    ensures result <= log.len()
+{
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && n <= i
+        decreases log.len() - i
+    {
+        if log[i] == code && state[i] == log.len() {
+            n = n + 1;
+            state[i] = index;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn replace(state: &mut [usize], value: usize) {
+    let mut i = 0usize;
+    while i < state.len()
+        invariant i <= state.len()
+        decreases state.len() - i
+    {
+        if value > 0 || state[i] == state.len() {
+            state[i] = value;
+        }
+        i = i + 1;
+    }
+}
+
+pub fn learn(
+    log: &[u64],
+    budget: usize,
+    profile: &[usize],
+    emit: &mut [u64],
+    state: &mut [usize],
+    fast: bool,
+) -> Fit {
+    let none = Fit { states: 0, misses: 0, cutoff: 0 };
+    let n = log.len();
+    if n == 0 || state.len() != n || emit.len() == 0 {
+        return none;
+    }
+    replace(&mut state, n);
+    let mut left = n;
+    let mut d = 0usize;
+    while d < n
+        invariant d <= n && n == log.len() && n == state.len() && left <= n
+        decreases n - d
+    {
+        if d >= emit.len() {
+            return none;
+        }
+        let k = winner(&log, &profile, &state, fast);
+        if k >= n {
+            return none;
+        }
+        emit[d] = log[k];
+        let c = assign(&log, &mut state, log[k], d);
+        if c == 0 || c > left {
+            return none;
+        }
+        left = left - c;
+        d = d + 1;
+        if left <= budget {
+            replace(&mut state, 0);
+            let f = Fit { states: d, misses: left, cutoff: c };
+            if !audit(&log, budget, &profile, &emit, &state, f, fast) {
+                return none;
+            }
+            return f;
+        }
+    }
+    none
+}
+pub fn advance(d: usize, s: usize) -> usize {
+    if s + 1 == d { 0 } else { s + 1 }
+}
+pub fn gap(d: usize, s: usize, y: usize) -> usize {
+    if s < y {
+        proof {
+            forward(d as int, s as int, y - s);
+        }
+        y - s
+    } else {
+        proof {
+            wrap(d as int, s as int, y as int);
+        }
+        d - s + y
+    }
+}
+
+pub fn instant(p: usize, h: u64, i: usize) -> u128 {
+    if i <= p { i as u128 } else { (i as u128) + (h as u128) }
+}
+
+pub fn alternative(log: &[u64], budget: usize, p: usize, h: u64, v: u64, t: u128) -> u64 {
+    if t >= (log.len() as u128) + (h as u128) {
+        return v;
+    }
+    if budget > 0 && h == 0 && t == p as u128 {
+        return v;
+    }
+    if t <= p as u128 {
+        return log[t as usize];
+    }
+    if t <= (p as u128) + (h as u128) {
+        return v;
+    }
+    log[(t - (h as u128)) as usize]
+}
+fn budgets(fast: bool) -> bool {
+    let log = [9u64, 4, 9, 3, 4, 9, 7];
+    let mut profile = [0usize; 7];
+    let ok = prepare(&log, &mut profile);
+    if !ok {
+        return false;
+    }
+    let mut emit = [0u64; 4];
+    let mut state = [7usize; 7];
+    let a = learn(&log, 3, &profile, &mut emit, &mut state, fast);
+    if a.states != 2 || a.misses != 2 || a.cutoff != 2 || emit[0] != 9 || emit[1] != 4 {
+        return false;
+    }
+    if state[3] != 0
+        || state[4] != 1
+        || state[6] != 0
+        || !audit(&log, 3, &profile, &emit, &state, a, true) {
+        return false;
+    }
+    let b = learn(&log, 1, &profile, &mut emit, &mut state, fast);
+    if b.states != 3 || b.misses != 1 || emit[2] != 3 || state[3] != 2 {
+        return false;
+    }
+    let c = learn(&log, 0, &profile, &mut emit, &mut state, fast);
+    if c.states != 4 || c.misses != 0 || emit[3] != 7 {
+        return false;
+    }
+    let d = learn(&log, usize::MAX, &profile, &mut emit, &mut state, fast);
+    d.states == 1 && d.misses == 4 && d.cutoff == 3 && emit[0] == 9
+}
+
+fn ties() -> bool {
+    let log = [u64::MAX, 0, u64::MAX, 0];
+    let mut profile = [7usize; 4];
+    let ok = prepare(&log, &mut profile);
+    if !ok {
+        return false;
+    }
+    let mut emit = [9u64; 1];
+    let mut state = [1usize; 4];
+    let f = learn(&log, 2, &profile, &mut emit, &mut state, true);
+    if f.states != 1 || f.misses != 2 || emit[0] != 0 {
+        return false;
+    }
+    // A different minimum machine also meets the certificate.
+    emit[0] = u64::MAX;
+    audit(&log, 2, &profile, &emit, &state, f, true)
+}
+
+fn rejected() -> bool {
+    let log = [9u64, 4, 9, 4, 1];
+    let profile: [usize; 0] = [];
+    let emit = [9u64, 4, 1];
+    let bad = [0usize, 1, 0, 2, 0];
+    let fits = [0usize, 1, 0, 1, 2];
+    let wrong = [0usize, 1, 0, 1, 0];
+    let claims = Fit { states: 2, misses: 1, cutoff: 2 };
+    let large = Fit { states: 3, misses: 0, cutoff: 1 };
+    !audit(&log, 1, &profile, &emit, &bad, claims, false)
+        && !audit(&log, 1, &profile, &emit, &fits, large, false)
+        && !audit(&log, 0, &profile, &emit, &wrong, claims, false)
+        && !audit(&log, 1, &profile, &emit, &wrong, Fit { states: 2, misses: 1, cutoff: 3 }, false)
+        && !audit(&log, 1, &profile, &emit, &wrong, Fit { states: 2, misses: 0, cutoff: 2 }, false)
+}
+
+fn ambiguity() -> bool {
+    let log = [3u64, 7, 3];
+    let t = instant(1, u64::MAX, 2);
+    alternative(&log, 0, 1, u64::MAX, 99, t) == 3
+        && alternative(&log, 0, 1, u64::MAX, 99, t - 1) == 99
+        && alternative(&log, 0, 1, u64::MAX, 8, t - 1) == 8
+        && alternative(&log, 1, 1, 0, 99, 1) == 99
+        && alternative(&log, 0, 1, 0, 99, 1) == 7
+        && alternative(&log, 1, 1, 0, 99, 2) == 3
+        && alternative(&log, 0, 1, 1, 9, u128::MAX) == 9
+}
+
+fn short() -> bool {
+    let log = [8u64, 2, 7];
+    let mut emit = [8u64; 2];
+    let mut state = [0usize; 3];
+    let profile: [usize; 0] = [];
+    let f = learn(&log, 0, &profile, &mut emit, &mut state, false);
+    f.states == 0
+}
+
+example budgets(true) admits true;
+example budgets(false) admits true;
+example ties() admits true;
+example rejected() admits true;
+example ambiguity() admits true;
+example short() admits true;
+
+#[test]
+fn bad_storage() {
+    let log = [4u64];
+    let mut profile: [usize; 0] = [];
+    let mut emit = [0u64; 1];
+    let mut state: [usize; 0] = [];
+    let ok = prepare(&log, &mut profile);
+    assert !ok;
+    let f = learn(&log, 0, &profile, &mut emit, &mut state, false);
+    assert f.states == 0;
+    let empty: [u64; 0] = [];
+    let a = learn(&empty, 4, &profile, &mut emit, &mut state, false);
+    assert a.states == 0;
+}

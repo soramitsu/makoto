@@ -1,0 +1,482 @@
+spec fn follows(
+    log: Seq<Sample>,
+    q: int,
+    v: int,
+    i: int,
+    a: Rule,
+    p: int,
+    t: int,
+    c: Rule,
+    b: int,
+    n: int,
+) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else if !patch::hit(log, i, q, v) {
+        n == t && b == p && tape::same(a, c)
+    } else {
+        n == t + 1
+            && (if p == 0 {
+                b == 1 && tape::same(c, log[i].rule)
+            } else if tape::same(a, log[i].rule) {
+                b == p + 1 && tape::same(a, c)
+            } else {
+                b == p - 1 && tape::same(a, c)
+            })
+    }
+}
+
+lemma advance(
+    log: Seq<Sample>,
+    q: int,
+    v: int,
+    i: int,
+    a: Rule,
+    p: int,
+    t: int,
+    c: Rule,
+    b: int,
+    n: int,
+    j: int,
+)
+    requires 0 <= i && i < log.len() && 0 <= j && j < log.len()
+    requires 0 <= p && p <= t
+    requires bound(log, q, v, i, a, p, t, j)
+    requires follows(log, q, v, i, a, p, t, c, b, n)
+    ensures bound(log, q, v, i + 1, c, b, n, j)
+{
+    let r = log[j].rule;
+    assert tally(log, q, v, r, i + 1)
+        == tally(log, q, v, r, i) + (if backs(log, q, v, r, i) { 1 } else { 0 });
+    let before = tally(log, q, v, r, i);
+    let after = tally(log, q, v, r, i + 1);
+    if patch::hit(log, i, q, v) {
+        let ballot = log[i].rule;
+        assert after == before + (if tape::same(ballot, r) { 1 } else { 0 });
+        voted(a, p, t, c, b, n, ballot, r, before, after);
+    } else {
+        assert after == before;
+        assert tape::same(a, r) == tape::same(c, r);
+    }
+}
+
+lemma update(
+    log: Seq<Sample>,
+    q: int,
+    v: int,
+    i: int,
+    a: Rule,
+    p: int,
+    t: int,
+    c: Rule,
+    b: int,
+    n: int,
+)
+    requires 0 <= i && i < log.len() && 0 <= p && p <= t
+    requires forall |j in 0..log.len()| bound(log, q, v, i, a, p, t, j)
+    requires follows(log, q, v, i, a, p, t, c, b, n)
+    ensures forall |j in 0..log.len()| bound(log, q, v, i + 1, c, b, n, j)
+{
+    assert forall |j in 0..log.len()| bound(log, q, v, i + 1, c, b, n, j) by {
+        assert bound(log, q, v, i, a, p, t, j);
+        advance(log, q, v, i, a, p, t, c, b, n, j);
+    };
+}
+
+lemma complete(log: Seq<Sample>, k: int, min: int, q: int, v: int, r: Candidate, s: int, code: int)
+    requires r.total == count(log, q, v, log.len())
+    requires forall |j in 0..log.len()|
+        bound(log, q, v, log.len(), r.action, r.balance as int, r.total as int, j)
+    requires s == tally(log, q, v, r.action, log.len()) && 0 <= s && s <= r.total
+    requires 0 <= code && code <= 4
+    requires code == 1 ==> r.total == 0
+    requires code == 2 ==> r.total < min
+    requires code == 3 ==> 2 * s <= r.total
+    requires code == 4 ==> !legal(k, q, v, r.action)
+    ensures forall |i in 0..log.len()|
+        patch::hit(log, i, q, v) && eligible(log, k, min, i)
+            ==> code == 0 && tape::same(log[i].rule, r.action)
+{
+    assert forall |i in 0..log.len()|
+        patch::hit(log, i, q, v) && eligible(log, k, min, i)
+            ==> code == 0 && tape::same(log[i].rule, r.action) by {
+        assert bound(log, q, v, log.len(), r.action, r.balance as int, r.total as int, i);
+        if patch::hit(log, i, q, v) && eligible(log, k, min, i) {
+            assert strong(log, k, min, q, v, log[i].rule);
+            assert tape::same(log[i].rule, r.action);
+            identical(log, q, v, log[i].rule, r.action, log.len());
+            assert legal(k, q, v, r.action);
+            assert 2 * s > r.total;
+            assert code == 0;
+        }
+    };
+}
+
+lemma identical(log: Seq<Sample>, q: int, v: int, a: Rule, b: Rule, n: int)
+    requires tape::same(a, b) && 0 <= n && n <= log.len()
+    ensures tally(log, q, v, a, n) == tally(log, q, v, b, n)
+    decreases n
+{
+    if n > 0 {
+        identical(log, q, v, a, b, n - 1);
+        assert tape::same(log[n - 1].rule, a) == tape::same(log[n - 1].rule, b);
+    }
+}
+lemma voted(
+    a: Rule,
+    p: int,
+    t: int,
+    c: Rule,
+    b: int,
+    n: int,
+    x: Rule,
+    r: Rule,
+    before: int,
+    after: int,
+)
+    requires 0 <= p && p <= t && n == t + 1
+    requires 2 * before <= t + (if tape::same(a, r) { p } else { -p })
+    requires after == before + (if tape::same(x, r) { 1 } else { 0 })
+    requires p == 0 ==> b == 1 && tape::same(c, x)
+    requires p > 0 && tape::same(a, x) ==> b == p + 1 && tape::same(a, c)
+    requires p > 0 && !tape::same(a, x) ==> b == p - 1 && tape::same(a, c)
+    ensures 2 * after <= n + (if tape::same(c, r) { b } else { -b })
+{
+    if p == 0 {
+        assert tape::same(c, r) == tape::same(x, r);
+    } else {
+        assert tape::same(c, r) == tape::same(a, r);
+        if tape::same(a, x) {
+            assert tape::same(a, r) == tape::same(x, r);
+        } else if tape::same(a, r) {
+            assert !tape::same(x, r);
+        }
+    }
+}
+
+// Distinct actions draw on disjoint observations of the same key.
+lemma exclusive(log: Seq<Sample>, q: int, v: int, a: Rule, b: Rule, n: int)
+    requires 0 <= n && n <= log.len() && !tape::same(a, b)
+    ensures tally(log, q, v, a, n) + tally(log, q, v, b, n) <= count(log, q, v, n)
+    decreases n
+{
+    if n > 0 {
+        exclusive(log, q, v, a, b, n - 1);
+        assert count(log, q, v, n)
+            == count(log, q, v, n - 1) + (if patch::hit(log, n - 1, q, v) { 1 } else { 0 });
+        assert tally(log, q, v, a, n)
+            == tally(log, q, v, a, n - 1) + (if backs(log, q, v, a, n - 1) { 1 } else { 0 });
+        assert tally(log, q, v, b, n)
+            == tally(log, q, v, b, n - 1) + (if backs(log, q, v, b, n - 1) { 1 } else { 0 });
+        assert backs(log, q, v, a, n - 1)
+            ==> patch::hit(log, n - 1, q, v) && !backs(log, q, v, b, n - 1);
+        assert backs(log, q, v, b, n - 1) ==> patch::hit(log, n - 1, q, v);
+        if tape::same(log[n - 1].rule, a) {
+            assert !tape::same(log[n - 1].rule, b);
+        }
+    }
+}
+
+pub lemma unique(log: Seq<Sample>, k: int, min: int, q: int, v: int, a: Rule, b: Rule)
+    requires strong(log, k, min, q, v, a) && strong(log, k, min, q, v, b)
+    ensures tape::same(a, b)
+{
+    if !tape::same(a, b) {
+        exclusive(log, q, v, a, b, log.len());
+    }
+}
+
+lemma supported(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, j: int, a: Rule)
+    requires 0 <= j && j < m.len()
+    requires strong(log, k, min, m[j].state as int, m[j].read as int, a)
+    requires tape::same(a, m[j].rule)
+    ensures elected(log, k, min, m, j)
+{
+    identical(log, m[j].state as int, m[j].read as int, a, m[j].rule, log.len());
+}
+
+lemma resolved(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, d: Seq<usize>, i: int, j: int)
+    requires 0 <= i && i < log.len() && 0 <= j && j < m.len()
+    requires j == patch::lookup(m, d, log[i].state as int, log[i].read as int)
+    requires patch::hit(m, j, log[i].state as int, log[i].read as int)
+    requires elected(log, k, min, m, j)
+    ensures accounted(log, k, min, m, d, i)
+{
+    if eligible(log, k, min, i) {
+        unique(log, k, min, log[i].state as int, log[i].read as int, log[i].rule, m[j].rule);
+        assert patch::covers(log, i, m, j);
+        assert patch::retained(log, m, d, i);
+    }
+}
+
+lemma selection(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, i: int)
+    requires forall |j in 0..m.len()| elected(log, k, min, m, j)
+    requires 0 <= i && i < m.len()
+    ensures elected(log, k, min, m, i)
+{
+    assert elected(log, k, min, m, i);
+}
+
+lemma agree(t: Seq<Rule>, log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, j: int)
+    requires 0 <= j && j < m.len()
+    requires elected(log, k, min, m, j) && teacher_wins(t, log, k, min, m, j)
+    ensures tape::observed(m, k, t, j)
+{
+    let s = m[j];
+    let p = (s.state as int) * k + (s.read as int);
+    assert 0 <= p && p < t.len();
+    unique(log, k, min, s.state as int, s.read as int, s.rule, t[p]);
+}
+
+// If the teacher action has a strict majority at each selected key,
+// all committed actions equal the teacher at every supported horizon.
+pub lemma prefix(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    d: Seq<usize>,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+)
+    requires forall |j in 0..m.len()| elected(log, k, min, m, j)
+    requires forall |j in 0..m.len()| teacher_wins(t, log, k, min, m, j)
+    requires n >= 0 && patch::trace(m, d, k, x, q, o, n).len() == 4 * n
+    ensures patch::trace(m, d, k, x, q, o, n) == tape::history(t, k, x, q, o, n)
+{
+    assert forall |j in 0..m.len()| tape::observed(m, k, t, j) by {
+        selection(log, k, min, m, j);
+        trusted_row(t, log, k, min, m, j);
+        agree(t, log, k, min, m, j);
+    };
+    patch::exact(t, m, d, k, x, q, o, n);
+}
+
+lemma lost(
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    d: Seq<usize>,
+    q: int,
+    v: int,
+    i: int,
+)
+    requires 0 <= i && i < log.len()
+    requires forall |j in 0..m.len()| !patch::hit(m, j, q, v)
+    requires accounted(log, k, min, m, d, i)
+    ensures unanswered(log, k, min, q, v, i)
+{
+    if patch::hit(log, i, q, v) && eligible(log, k, min, i) {
+        let j = patch::lookup(m, d, q, v);
+        assert patch::retained(log, m, d, i);
+        assert patch::covers(log, i, m, j);
+        assert 0 <= j && j < m.len();
+        missing(m, j, q, v);
+    }
+}
+
+pub lemma unresolved(
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    d: Seq<usize>,
+    q: int,
+    v: int,
+)
+    requires forall |j in 0..m.len()| !patch::hit(m, j, q, v)
+    requires forall |i in 0..log.len()| accounted(log, k, min, m, d, i)
+    ensures forall |i in 0..log.len()| unanswered(log, k, min, q, v, i)
+{
+    assert forall |i in 0..log.len()| unanswered(log, k, min, q, v, i) by {
+        assert accounted(log, k, min, m, d, i);
+        lost(log, k, min, m, d, q, v, i);
+    };
+}
+
+lemma trusted_row(t: Seq<Rule>, log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, i: int)
+    requires forall |j in 0..m.len()| teacher_wins(t, log, k, min, m, j)
+    requires 0 <= i && i < m.len()
+    ensures teacher_wins(t, log, k, min, m, i)
+{
+    assert teacher_wins(t, log, k, min, m, i);
+}
+
+lemma missing(m: Seq<Sample>, i: int, q: int, v: int)
+    requires forall |j in 0..m.len()| !patch::hit(m, j, q, v)
+    requires 0 <= i && i < m.len()
+    ensures !patch::hit(m, i, q, v)
+{
+    assert !patch::hit(m, i, q, v);
+}
+
+lemma saved(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, n: int, s: Sample)
+    requires 0 <= n && n < m.len() && m[n] == s
+    requires strong(log, k, min, s.state as int, s.read as int, s.rule)
+    ensures elected(log, k, min, m, n)
+{}
+
+lemma unchanged(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, prior: Seq<Sample>, j: int)
+    requires 0 <= j && j < m.len() && m.len() == prior.len() && m[j] == prior[j]
+    requires elected(log, k, min, prior, j)
+    ensures elected(log, k, min, m, j)
+{}
+
+// With at most f wrong ballots for this key, at least 2f+1
+// observations force the legal teacher action to win.
+pub lemma tolerance(log: Seq<Sample>, k: int, min: int, q: int, v: int, a: Rule, f: int)
+    requires legal(k, q, v, a) && f >= 0
+    requires count(log, q, v, log.len()) >= min
+    requires count(log, q, v, log.len()) >= 2 * f + 1
+    requires count(log, q, v, log.len()) - tally(log, q, v, a, log.len()) <= f
+    ensures strong(log, k, min, q, v, a)
+{}
+
+lemma none(log: Seq<Sample>, k: int, min: int, q: int, v: int, a: Rule, n: int)
+    requires forall |i in 0..log.len()| unanswered(log, k, min, q, v, i)
+    requires 0 <= n && n <= log.len() && strong(log, k, min, q, v, a)
+    ensures tally(log, q, v, a, n) == 0
+    decreases n
+{
+    if n > 0 {
+        none(log, k, min, q, v, a, n - 1);
+        assert unanswered(log, k, min, q, v, n - 1);
+        if backs(log, q, v, a, n - 1) {
+            identical(log, q, v, a, log[n - 1].rule, log.len());
+            assert eligible(log, k, min, n - 1);
+        }
+        assert !backs(log, q, v, a, n - 1);
+    }
+}
+
+lemma nonnegative(log: Seq<Sample>, q: int, v: int, n: int)
+    requires 0 <= n && n <= log.len()
+    ensures count(log, q, v, n) >= 0
+    decreases n
+{
+    if n > 0 {
+        nonnegative(log, q, v, n - 1);
+    }
+}
+
+// Missing support rules out even a hypothetical unlisted winner.
+pub lemma abstain(log: Seq<Sample>, k: int, min: int, q: int, v: int, a: Rule)
+    requires forall |i in 0..log.len()| unanswered(log, k, min, q, v, i)
+    ensures !strong(log, k, min, q, v, a)
+{
+    if strong(log, k, min, q, v, a) {
+        none(log, k, min, q, v, a, log.len());
+        nonnegative(log, q, v, log.len());
+    }
+}
+
+// Every selected rule has positive support, hence at least one real
+// backing observation. Any other complete compilation must retain it.
+lemma backed(
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    i: int,
+    p: Seq<Sample>,
+    b: Seq<usize>,
+    j: int,
+)
+    requires 0 <= i && i < m.len() && 0 <= j && j < log.len()
+    requires elected(log, k, min, m, i)
+    requires backs(log, m[i].state as int, m[i].read as int, m[i].rule, j)
+    requires accounted(log, k, min, p, b, j)
+    ensures patch::retained(m, p, b, i)
+{
+    let q = m[i].state as int;
+    let v = m[i].read as int;
+    identical(log, q, v, log[j].rule, m[i].rule, log.len());
+    assert eligible(log, k, min, j);
+    assert patch::retained(log, p, b, j);
+    let u = patch::lookup(p, b, q, v);
+    assert patch::covers(log, j, p, u);
+    assert 0 <= u && u < p.len();
+    assert tape::same(m[i].rule, p[u].rule);
+    assert patch::covers(m, i, p, u);
+}
+
+lemma row_checked(log: Seq<Sample>, k: int, min: int, p: Seq<Sample>, b: Seq<usize>, j: int)
+    requires forall |a in 0..log.len()| accounted(log, k, min, p, b, a)
+    requires 0 <= j && j < log.len()
+    ensures accounted(log, k, min, p, b, j)
+{
+    assert accounted(log, k, min, p, b, j);
+}
+
+lemma uncovered(
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    i: int,
+    p: Seq<Sample>,
+    b: Seq<usize>,
+    n: int,
+)
+    requires 0 <= i && i < m.len() && 0 <= n && n <= log.len()
+    requires elected(log, k, min, m, i)
+    requires forall |j in 0..log.len()| accounted(log, k, min, p, b, j)
+    requires !patch::retained(m, p, b, i)
+    ensures tally(log, m[i].state as int, m[i].read as int, m[i].rule, n) == 0
+    decreases n
+{
+    if n > 0 {
+        uncovered(log, k, min, m, i, p, b, n - 1);
+        if backs(log, m[i].state as int, m[i].read as int, m[i].rule, n - 1) {
+            row_checked(log, k, min, p, b, n - 1);
+            backed(log, k, min, m, i, p, b, n - 1);
+        }
+        assert !backs(log, m[i].state as int, m[i].read as int, m[i].rule, n - 1);
+    }
+}
+
+lemma contains(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, p: Seq<Sample>, b: Seq<usize>)
+    requires forall |i in 0..m.len()| elected(log, k, min, m, i)
+    requires forall |j in 0..log.len()| accounted(log, k, min, p, b, j)
+    ensures forall |i in 0..m.len()| patch::retained(m, p, b, i)
+{
+    assert forall |i in 0..m.len()| patch::retained(m, p, b, i) by {
+        selection(log, k, min, m, i);
+        if !patch::retained(m, p, b, i) {
+            uncovered(log, k, min, m, i, p, b, log.len());
+            nonnegative(log, m[i].state as int, m[i].read as int, log.len());
+            assert strong(log, k, min, m[i].state as int, m[i].read as int, m[i].rule);
+        }
+    };
+}
+
+// Two successful builds over the same noisy data agree at every
+// horizon, even with a different row order or a linear scan index.
+pub lemma compiled(
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    d: Seq<usize>,
+    p: Seq<Sample>,
+    b: Seq<usize>,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+)
+    requires forall |i in 0..m.len()| elected(log, k, min, m, i)
+    requires forall |i in 0..p.len()| elected(log, k, min, p, i)
+    requires forall |j in 0..log.len()| accounted(log, k, min, m, d, j)
+    requires forall |j in 0..log.len()| accounted(log, k, min, p, b, j)
+    requires n >= 0
+    ensures patch::trace(m, d, k, x, q, o, n) == patch::trace(p, b, k, x, q, o, n)
+{
+    contains(log, k, min, m, p, b);
+    contains(log, k, min, p, m, d);
+    patch::reindex(m, d, p, b, k, x, q, o, n);
+}

@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import tempfile
 
-from fixture_cli import rehearsal_flags
+from fixture_cli import lean_environment, rehearsal_flags
 
 import branch_execution
 import loop_goals
 from runtime_arithmetic import block
+from runtime_frames import check_fold_depth
 import mixed_receipt as mixed
 import receipt_identity as identity
 
@@ -128,8 +129,7 @@ def proof(program, inventory):
 
 
 def check_module(work, lean_bin, lean_path, name, text, valid):
-    env = dict(os.environ, LEAN_PATH=os.pathsep.join([str(work),str(lean_path),
-                                                    str(mixed.core.FORMAL/".lake/build/lib/lean")]))
+    env = lean_environment(lean_bin, work, lean_path, mixed.core.FORMAL/".lake/build/lib/lean")
     (work/f"{name}.lean").write_text(text)
     run = subprocess.run([lean_bin/"lean","-DwarningAsError=true","-o",f"{name}.olean",f"{name}.lean"],cwd=work,
                          env=env,capture_output=True,text=True)
@@ -182,6 +182,19 @@ def negative_source(work, native, cli, pkg, name, old, new, assertion_id):
         raise ValueError(f"the compiler did not refuse the changed exit assertion:\n{run.stderr}")
 
 
+def check_driver(execute):
+    # Continuations run Top (invariants and measure), Head (test), then Body
+    # (back edge). Pin the driver too, including the initial phase and PC.
+    body = "\n".join(block(execute, signature) for signature in (
+        "pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event<'p>> {",
+        "fn loop_step(&mut self, fr: &mut Frame<'p>) -> X<Step<'p>> {",
+        "fn measure(&self, env: &Env, ms: &[Spec]) -> Result<Vec<BigInt>, Stop> {",
+        "fn descends(old: &[BigInt], new: &[BigInt]) -> bool {",
+    ))
+    if hashlib.sha256(body.encode()).hexdigest() != "2b372e0a1a9abd539250a5118d4ecab00aa6e91322eeb777b063c443d7577083":
+        raise ValueError("review the reference interpreter's loop execution and contract-event order")
+
+
 def check_interpreter():
     # The branch audit checks the whole-local assignment used on the back-edge.
     branch_execution.check_interpreter(mixed.core.ROOT)
@@ -189,16 +202,22 @@ def check_interpreter():
         raise ValueError("Ukehi's loop obligation rules have changed")
     root = mixed.core.ROOT / "crates/makoto-interp/src"
     execute = (root / "exec.rs").read_text()
-    # Continuations run Top (invariants and measure), Head (test), then Body
-    # (back edge). Pin the driver too, including the initial phase and PC.
-    body = "\n".join(block(execute, signature) for signature in (
-        "pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event> {",
-        "fn loop_step(&mut self, fr: &mut Frame<'p>) -> X<Step<'p>> {",
-        "fn measure(&self, env: &Env, ms: &[Spec]) -> Result<Vec<BigInt>, Stop> {",
-        "fn descends(old: &[BigInt], new: &[BigInt]) -> bool {",
-    ))
-    if hashlib.sha256(body.encode()).hexdigest() != "01879a9a5d9888a193a7d8c33b06a70b83e23362a883e3da793e5165853dd8e6":
-        raise ValueError("review the reference interpreter's loop execution and contract-event order")
+    # The countdown body has no calls. It cannot enter Step::Descend, so
+    # the fold stack must start empty and the normal return arm must run.
+    check_fold_depth((root / "exec/fold.rs").read_text())
+    check_driver(execute)
+    for old, new in [
+        ("phase: LoopPhase::Top, first: true", "phase: LoopPhase::Head, first: true"),
+        ("*phase = LoopPhase::Body;", "*phase = LoopPhase::Top;"),
+        ("Ok(descends(old, new))", "Ok(descends(new, old))"),
+    ]:
+        if execute.count(old) != 1:
+            raise ValueError(f"expected one loop control site: {old}")
+        try:
+            check_driver(execute.replace(old, new))
+        except ValueError:
+            continue
+        raise ValueError(f"changed loop control passed the driver check: {new}")
     rules = {
         "exec.rs": ["StmtKind::While { .. } => Ok(Step::Loop(s)),",
                     "Rvalue::Load(pl) => Self::read_place(fr, pl),",
@@ -207,7 +226,10 @@ def check_interpreter():
                      "BinOp::Sub => fit(a - b),"],
     }
     for file, required in rules.items():
-        text = " ".join((root / file).read_text().split())
+        source = (root / file).read_text()
+        if file == "value.rs":
+            source = block(source, "pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, FaultClass> {")
+        text = " ".join(source.split())
         if any(rule not in text for rule in required):
             raise ValueError(f"changed reference interpreter operand or assignment rule in {file}")
 

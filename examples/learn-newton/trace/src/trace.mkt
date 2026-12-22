@@ -1,0 +1,137 @@
+// Subtract directly so y == i128::MIN never requires negation.
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if y > 0 && x < i128::MIN + y { return None; }
+    if y < 0 && x > i128::MAX + y { return None; }
+    Some(x - y)
+}
+
+// Only the training slice is visible here. On each pass the next leading
+// difference stays in place as the rest of the row is updated backwards.
+fn fit(train: &[i128], coeff: &mut [i128]) -> Option<usize>
+    requires 0 < train.len() && train.len() == coeff.len()
+    ensures match result {
+        Some(w) => w > 0 && w <= train.len() && (w == 1 || coeff[w - 1] != 0) && (forall |j in w..coeff.len()| coeff[j] == 0),
+        None => true,
+    }
+{
+    let mut i: usize = 0;
+    while i < train.len()
+        invariant i <= train.len() && train.len() == coeff.len()
+        decreases train.len() - i
+    {
+        coeff[i] = train[i];
+        i = i + 1;
+    }
+    let mut k: usize = 1;
+    while k < train.len()
+        invariant 1 <= k <= train.len() && train.len() == coeff.len()
+        decreases train.len() - k
+    {
+        let mut j = train.len();
+        while j > k
+            invariant 1 <= k <= j <= train.len() && train.len() == coeff.len()
+            decreases j - k
+        {
+            let v = match subtract(coeff[j - 1], coeff[j - 2]) {
+                Some(value) => value,
+                None => { return None; },
+            };
+            coeff[j - 1] = v;
+            j = j - 1;
+        }
+        k = k + 1;
+    }
+    let mut w = train.len();
+    while w > 1 && coeff[w - 1] == 0
+        invariant 1 <= w <= train.len() && train.len() == coeff.len()
+        invariant forall |j in w..coeff.len()| coeff[j] == 0
+        decreases w
+    {
+        w = w - 1;
+    }
+    Some(w)
+}
+
+// Replay all states with the fitted coefficients. If a full row overflows,
+// fall back to scalar queries that avoid irrelevant higher differences.
+fn scalar_replay(samples: &[i128], c: &[i128], work: &mut [i128]) -> bool
+    ensures result ==> basis::explains(c, samples, samples.len() as int)
+{
+    let mut i: usize = 0;
+    while i < samples.len()
+        invariant i <= samples.len()
+        invariant basis::explains(c, samples, i as int)
+        decreases samples.len() - i
+    {
+        let result_i = basis::scalar(&c, i, &mut work);
+        let v = match result_i {
+            Some(value) => value,
+            None => { return false; },
+        };
+        if v != samples[i] { return false; }
+        proof {
+            assert samples[i] == basis::value(c, 0, i as int);
+            assert basis::explains(c, samples, i + 1);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn replay(samples: &[i128], c: &[i128], work: &mut [i128]) -> bool
+    requires c.len() == work.len() && c.len() > 0
+    ensures result ==> basis::explains(c, samples, samples.len() as int)
+{
+    let start = basis::predict(&c, 0, &mut work);
+    if let None = start { return false; }
+    let mut i: usize = 0;
+    while i < samples.len()
+        invariant i <= samples.len() && work.len() == c.len() && work.len() > 0
+        invariant forall |k in 0..work.len()| work[k] == basis::value(c, k, i as int)
+        invariant basis::explains(c, samples, i as int)
+        decreases samples.len() - i
+    {
+        if work[0] != samples[i] { return false; }
+        proof {
+            assert samples[i] == basis::value(c, 0, i as int);
+            assert basis::explains(c, samples, i + 1);
+        }
+        if i + 1 == samples.len() { return true; }
+        let ok = basis::advance(&c, i, &mut work);
+        if !ok {
+            let accepted = scalar_replay(&samples, &c, &mut work);
+            return accepted;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn infer(samples: &[i128], holdout: usize, coeff: &mut [i128], work: &mut [i128]) -> Option<usize> {
+    if holdout == 0 || holdout >= samples.len() { return None; }
+    let split = samples.len() - holdout;
+    if split != coeff.len() || work.len() < split { return None; }
+    let found = fit(&samples[0..split], &mut coeff);
+    let w = match found {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let ok = replay(&samples, &coeff, &mut work[0..split]);
+    if !ok { return None; }
+    Some(w)
+}
+
+#[test]
+fn subtraction_edges() {
+    let underflow = subtract(i128::MIN, 1);
+    let overflow = subtract(0, i128::MIN);
+    let zero = subtract(i128::MIN, i128::MIN);
+    assert underflow == None;
+    assert overflow == None;
+    assert zero == Some(0);
+}

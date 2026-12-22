@@ -1,0 +1,238 @@
+lemma sufficient(p: Seq<usize>, a: int)
+    requires a >= -1
+    ensures budget(p, a) > 0
+    decreases a + 1
+{
+    if a >= 0 {
+        sufficient(p, a - 1);
+        assert coordinate(p, a - 1) >= 0;
+        assert budget(p, a) == 1 + budget(p, a - 1) + coordinate(p, a - 1);
+    }
+}
+
+lemma initial(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, j: int)
+    requires 0 <= a && a < s.len() && 0 <= j && j < s[a]
+    ensures value(c, s, p, a, q, j, 0) == layer(c, s, p, a, start(s[a] as int, q) + j)
+{
+    sufficient(p, a);
+    let col = start(s[a] as int, q) + j;
+    let n = coordinate(p, a - 1);
+    assert budget(p, a) == 1 + budget(p, a - 1) + n;
+    assert value(c, s, p, a, q, j, 0) == expand(c, s, p, a, q, j, 0, budget(p, a));
+    assert expand(c, s, p, a, q, j, 0, budget(p, a)) == expand(c, s, p, a - 1, col, 0, n, budget(p, a) - 1);
+    assert value(c, s, p, a, q, j, 0) == value(c, s, p, a - 1, col, 0, n);
+}
+
+lemma advance(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, j: int, n: int)
+    requires 0 <= a && a < s.len() && 0 <= j && j < s[a] && 0 <= n
+    ensures value(c, s, p, a, q, j, n + 1) == value(c, s, p, a, q, j, n) + value(c, s, p, a, q, j + 1, n)
+{
+    sufficient(p, a);
+    let k = budget(p, a) + n + 1;
+    assert value(c, s, p, a, q, j, n + 1) == expand(c, s, p, a, q, j, n + 1, k);
+    assert expand(c, s, p, a, q, j, n + 1, k) ==
+        expand(c, s, p, a, q, j, n, k - 1) + expand(c, s, p, a, q, j + 1, n, k - 1);
+    assert expand(c, s, p, a, q, j, n, k - 1) == value(c, s, p, a, q, j, n);
+    assert expand(c, s, p, a, q, j + 1, n, k - 1) == value(c, s, p, a, q, j + 1, n);
+}
+
+lemma outside(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, j: int, n: int)
+    requires 0 <= a && a < s.len() && j >= s[a] && 0 <= n
+    ensures value(c, s, p, a, q, j, n) == 0
+{
+    assert value(c, s, p, a, q, j, n) == expand(c, s, p, a, q, j, n, budget(p, a) + n);
+    assert expand(c, s, p, a, q, j, n, budget(p, a) + n) == 0;
+}
+
+lemma seed(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int,
+           pos: int, w: int, work: Seq<i128>)
+    requires 0 <= a && a < s.len() && w == s[a] && 0 <= w
+    requires pos >= 0 && pos + w <= work.len() && pos == start(w, q)
+    requires forall |x in pos..pos + w| work[x] == layer(c, s, p, a, x)
+    ensures forall |j in pos..pos + w| work[j] == value(c, s, p, a, q, j - pos, 0)
+{
+    assert forall |j in pos..pos + w| work[j] == value(c, s, p, a, q, j - pos, 0) by {
+        initial(c, s, p, a, q, j - pos);
+        item(c, s, p, a, work, pos, pos + w, j);
+    };
+}
+
+lemma singleton(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, n: int)
+    requires 0 <= a && a < s.len() && s[a] == 1 && n >= 0
+    ensures value(c, s, p, a, q, 0, n) == value(c, s, p, a, q, 0, 0)
+    decreases n
+{
+    if n > 0 {
+        singleton(c, s, p, a, q, n - 1);
+        outside(c, s, p, a, q, 1, n - 1);
+        advance(c, s, p, a, q, 0, n - 1);
+    }
+}
+
+lemma raw(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, q: int)
+    requires q >= 0 && q < c.len()
+    ensures layer(c, s, p, 0, q) == c[q]
+{
+    assert coordinate(p, -1) == 0;
+    assert budget(p, -1) == 1;
+    assert value(c, s, p, -1, q, 0, 0) == expand(c, s, p, -1, q, 0, 0, 1);
+    assert expand(c, s, p, -1, q, 0, 0, 1) == c[q];
+}
+
+lemma fetch(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, t: int,
+            pos: int, lo: int, hi: int, work: Seq<i128>, j: int)
+    requires 0 <= lo && lo <= j && j < hi && hi <= work.len()
+    requires forall |k in lo..hi| work[k] == value(c, s, p, a, q, k - pos, t)
+    ensures work[j] == value(c, s, p, a, q, j - pos, t)
+{}
+
+lemma item(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int,
+           work: Seq<i128>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo <= j && j < hi && hi <= work.len()
+    requires forall |k in lo..hi| work[k] == layer(c, s, p, a, k)
+    ensures work[j] == layer(c, s, p, a, j)
+{}
+
+lemma preserve(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, before: Seq<i128>,
+               after: Seq<i128>, lo: int, hi: int)
+    requires 0 <= lo <= hi && hi <= before.len() && hi <= after.len()
+    requires forall |k in lo..hi| before[k] == layer(c, s, p, a, k)
+    requires forall |k in lo..hi| after[k] == before[k]
+    ensures forall |k in lo..hi| after[k] == layer(c, s, p, a, k)
+{
+    assert forall |k in lo..hi| after[k] == layer(c, s, p, a, k) by {
+        item(c, s, p, a, before, lo, hi, k);
+        assert after[k] == before[k];
+    };
+}
+
+lemma equal_expansion(rule: Seq<i128>, c: Seq<i128>, s: Seq<usize>, p: Seq<usize>,
+                      a: int, q: int, j: int, n: int, fuel: int)
+    requires rule.len() == c.len()
+    requires forall |k in 0..rule.len()| rule[k] == c[k]
+    requires fuel >= 0
+    ensures expand(rule, s, p, a, q, j, n, fuel) == expand(c, s, p, a, q, j, n, fuel)
+    decreases fuel
+{
+    if fuel > 0 {
+        if a < 0 {
+            if q >= 0 && q < rule.len() { assert rule[q] == c[q]; }
+        } else if a < s.len() && 0 <= j && j < s[a] {
+            if n <= 0 {
+                equal_expansion(rule, c, s, p, a - 1, start(s[a] as int, q) + j, 0,
+                                coordinate(p, a - 1), fuel - 1);
+            } else {
+                equal_expansion(rule, c, s, p, a, q, j, n - 1, fuel - 1);
+                equal_expansion(rule, c, s, p, a, q, j + 1, n - 1, fuel - 1);
+            }
+        }
+    }
+}
+
+// Arbitrary mathematical loop count, independently of sampled points.
+pub lemma integral(rule: Seq<i128>, c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, n: int)
+    requires 0 <= a && a < s.len() && s[a] > 0 && n >= 0
+    requires rule.len() == c.len()
+    requires forall |k in 0..rule.len()| rule[k] == c[k]
+    ensures value(c, s, p, a, 0, 0, n) == accumulated(rule, s, p, a, n)
+    decreases n
+{
+    sufficient(p, a);
+    if n == 0 {
+        equal_expansion(rule, c, s, p, a, 0, 0, 0, budget(p, a));
+        assert value(c, s, p, a, 0, 0, 0) == value(rule, s, p, a, 0, 0, 0);
+        initial(rule, s, p, a, 0, 0);
+        assert start(s[a] as int, 0) == 0;
+        assert value(rule, s, p, a, 0, 0, 0) == layer(rule, s, p, a, 0);
+        assert accumulated(rule, s, p, a, 0) == layer(rule, s, p, a, 0);
+    } else {
+        integral(rule, c, s, p, a, n - 1);
+        equal_expansion(rule, c, s, p, a, 0, 1, n - 1, budget(p, a) + n - 1);
+        assert value(c, s, p, a, 0, 1, n - 1) == value(rule, s, p, a, 0, 1, n - 1);
+        advance(c, s, p, a, 0, 0, n - 1);
+        assert accumulated(rule, s, p, a, n) == accumulated(rule, s, p, a, n - 1)
+            + value(rule, s, p, a, 0, 1, n - 1);
+    }
+}
+
+lemma twice(d: int, halves: int)
+    requires halves >= 0
+    ensures repeat(d, 2 * halves) == repeat(d + d, halves)
+    decreases halves
+{
+    if halves > 0 {
+        twice(d, halves - 1);
+        assert repeat(d, 2 * halves) == d + repeat(d, 2 * halves - 1);
+        assert repeat(d, 2 * halves - 1) == d + repeat(d, 2 * (halves - 1));
+        assert repeat(d + d, halves) == d + d + repeat(d + d, halves - 1);
+    }
+}
+
+lemma affine(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, n: int)
+    requires 0 <= a && a < s.len() && s[a] == 2 && n >= 0
+    ensures value(c, s, p, a, q, 1, n) == value(c, s, p, a, q, 1, 0)
+    ensures value(c, s, p, a, q, 0, n) == value(c, s, p, a, q, 0, 0)
+        + repeat(value(c, s, p, a, q, 1, 0), n)
+    decreases n
+{
+    if n > 0 {
+        affine(c, s, p, a, q, n - 1);
+        advance(c, s, p, a, q, 0, n - 1);
+        advance(c, s, p, a, q, 1, n - 1);
+        outside(c, s, p, a, q, 2, n - 1);
+        let d = value(c, s, p, a, q, 1, 0);
+        assert repeat(d, n) == d + repeat(d, n - 1);
+    }
+}
+
+// The slope at step t is b+t*c. Twice the value avoids division for
+// signed coefficients and works for both parities of the coordinate.
+lemma quadratic(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, q: int, n: int,
+                base: int, slope: int, delta: int)
+    requires 0 <= a && a < s.len() && s[a] == 3 && n >= 0
+    requires base == value(c,s,p,a,q,0,0) && slope == value(c,s,p,a,q,1,0) && delta == value(c,s,p,a,q,2,0)
+    ensures value(c,s,p,a,q,2,n) == delta
+    ensures value(c,s,p,a,q,1,n) == slope + n*delta
+    ensures 2*value(c,s,p,a,q,0,n) == 2*base + n*(2*slope + (n-1)*delta)
+    decreases n
+{
+    if n > 0 {
+        quadratic(c,s,p,a,q,n-1,base,slope,delta);
+        advance(c,s,p,a,q,0,n-1);
+        advance(c,s,p,a,q,1,n-1);
+        advance(c,s,p,a,q,2,n-1);
+        outside(c,s,p,a,q,3,n-1);
+        assert slope + (n-1)*delta + delta == slope + n*delta;
+        assert (n-1)*(2*slope + (n-2)*delta) + 2*(slope + (n-1)*delta)
+            == n*(2*slope + (n-1)*delta);
+    }
+}
+
+lemma product(d: int, n: int)
+    requires n >= 0
+    ensures repeat(d, n) == n*d
+    decreases n
+{
+    if n > 0 {
+        product(d,n-1);
+        assert repeat(d,n) == d + repeat(d,n-1);
+        assert d + (n-1)*d == n*d;
+    }
+}
+
+lemma centered_even(n: int, h: int, b: int, c: int)
+    requires n == 2*h
+    ensures 2*(h*(b+(h-1)*c) + h*(b+h*c)) == n*(2*b + (n-1)*c)
+{
+    assert (2*h)*(2*b + (2*h-1)*c) == n*(2*b + (n-1)*c);
+    assert 2*(h*(b+(h-1)*c) + h*(b+h*c)) == (2*h)*(2*b + (2*h-1)*c);
+}
+
+lemma centered_odd(n: int, h: int, b: int, c: int)
+    requires n == 2*h+1
+    ensures 2*(n*(b+h*c)) == n*(2*b + (n-1)*c)
+{
+    assert n-1 == 2*h;
+    assert n*(2*b + (2*h)*c) == n*(2*b + (n-1)*c);
+    assert 2*(n*(b+h*c)) == n*(2*b + (2*h)*c);
+}

@@ -1,0 +1,233 @@
+// Expose exactly one recursive step at the node being visited.
+lemma edge(t: Option<Box<Tree>>, p: Box<Tree>, d: int, supply: bool)
+    ensures part(t, d, supply) == (if has(t) { total(unwrap(t, p), d, supply) } else { 0 })
+{}
+
+lemma expand(n: Box<Tree>, d: int, supply: bool)
+    requires d > 0
+    ensures total(n, d, supply)
+        == add(
+            add(
+                if supply { n.supply as int } else { n.demand as int },
+                part(n.left, d - 1, supply),
+            ),
+            part(n.right, d - 1, supply),
+        )
+{
+    edge(n.left, n, d - 1, supply);
+    edge(n.right, n, d - 1, supply);
+}
+
+// The skipped child could be any tree, including one that contributes
+// nothing to either channel. Its contribution can never be negative.
+lemma bounded(n: Box<Tree>, d: int, supply: bool)
+    ensures 0 <= total(n, d, supply) && total(n, d, supply) <= 255
+    decreases d
+{
+    if d > 0 {
+        if has(n.left) {
+            bounded(unwrap(n.left, n), d - 1, supply);
+        }
+        if has(n.right) {
+            bounded(unwrap(n.right, n), d - 1, supply);
+        }
+    }
+}
+
+lemma stack_edge(t: Option<Box<Tree>>, p: Box<Tree>, d: int, h: int, m: int)
+    ensures stack(t, d, h, m) == (if has(t) { debt(unwrap(t, p), d, h, m) } else { 0 })
+{}
+lemma open(n: Box<Tree>, d: int, h: int, m: int)
+    requires h > 0
+    ensures debt(n, d, h, m) == extra(n.right, d, m) + stack(n.left, d + 1, h - 1, m)
+{
+    stack_edge(n.left, n, d + 1, h - 1, m);
+}
+lemma positive_part(t: Option<Box<Tree>>, p: Box<Tree>, d: int, supply: bool)
+    ensures part(t, d, supply) >= 0
+{
+    edge(t, p, d, supply);
+    if has(t) {
+        bounded(unwrap(t, p), d, supply);
+    }
+}
+lemma positive_debt(n: Box<Tree>, d: int, h: int, m: int)
+    ensures debt(n, d, h, m) >= 0
+    decreases h
+{
+    if h > 0 {
+        if has(n.left) {
+            positive_debt(unwrap(n.left, n), d + 1, h - 1, m);
+        }
+        positive_part(n.right, n, d, m == 0);
+    }
+}
+lemma positive_stack(t: Option<Box<Tree>>, p: Box<Tree>, d: int, h: int, m: int)
+    ensures stack(t, d, h, m) >= 0
+{
+    stack_edge(t, p, d, h, m);
+    if has(t) {
+        positive_debt(unwrap(t, p), d, h, m);
+    }
+}
+lemma append(x: int, y: int, z: int)
+    requires y >= 0 && z >= 0
+    ensures cap(add(x, y) + z) == cap(x + y + z)
+{}
+lemma redistribute(a: int, v: int, l: int, r: int, s: int)
+    requires a >= 0 && v >= 0 && l >= 0 && r >= 0 && s >= 0
+    ensures cap(a + add(add(v, l), r) + s) == cap(add(a, v) + l + (r + s))
+{
+    append(add(v, l), r, a + s);
+    append(v, l, r + a + s);
+    append(a, v, l + r + s);
+}
+lemma no_next(t: Option<Box<Tree>>, n: Box<Tree>, d: int)
+    requires d <= 0 || !has(t)
+    ensures part(t, d, true) == 0
+    ensures part(t, d, false) == 0
+{
+    edge(t, n, d, true);
+    edge(t, n, d, false);
+}
+lemma empty_stack(t: Option<Box<Tree>>, n: Box<Tree>, d: int, h: int)
+    requires h <= 0 || !has(t)
+    ensures stack(t, d, h, 0) == 0
+    ensures stack(t, d, h, 1) == 0
+{
+    stack_edge(t, n, d, h, 0);
+    stack_edge(t, n, d, h, 1);
+}
+lemma saturated(t: Option<Box<Tree>>, q: Option<Box<Tree>>, n: Box<Tree>, d: int, h: int, m: int)
+    ensures score(t, q, d, h, 255, m) == 255
+{
+    positive_part(t, n, d, m == 0);
+    positive_stack(q, n, d, h, m);
+}
+
+// Bound both untouched children before exchanging them. This permits
+// right-first traversal at every fork, even when a child is skipped.
+lemma swap(v: int, l: int, r: int)
+    requires v >= 0 && l >= 0 && r >= 0
+    ensures add(add(v, l), r) == add(add(v, r), l)
+{}
+
+lemma reverse(n: Box<Tree>, d: int, supply: bool)
+    requires d > 0
+    ensures total(n, d, supply)
+        == add(
+            add(
+                if supply { n.supply as int } else { n.demand as int },
+                part(n.right, d - 1, supply),
+            ),
+            part(n.left, d - 1, supply),
+        )
+{
+    expand(n, d, supply);
+    positive_part(n.left, n, d - 1, supply);
+    positive_part(n.right, n, d - 1, supply);
+    swap(
+        if supply { n.supply as int } else { n.demand as int },
+        part(n.left, d - 1, supply),
+        part(n.right, d - 1, supply),
+    );
+}
+lemma count_edge(t: Option<Box<Tree>>, p: Box<Tree>, d: int)
+    ensures work(t, d) == (if has(t) { cost(unwrap(t, p), d) } else { 0 })
+{}
+lemma unfold(n: Box<Tree>, d: int)
+    requires cost(n, d) >= 0
+    ensures d > 0
+    ensures work(n.left, d - 1) >= 0 && work(n.right, d - 1) >= 0
+    ensures cost(n, d) == combine(work(n.left, d - 1), work(n.right, d - 1))
+{
+    count_edge(n.left, n, d - 1);
+    count_edge(n.right, n, d - 1);
+}
+lemma stack_count_edge(t: Option<Box<Tree>>, p: Box<Tree>, d: int, h: int)
+    ensures pending(t, d, h) == (if has(t) { owed(unwrap(t, p), d, h) } else { bottom(h) })
+{}
+lemma frame(n: Box<Tree>, d: int, h: int)
+    requires h > 0
+    ensures owed(n, d, h) == charge(work(n.right, d), pending(n.left, d + 1, h - 1))
+{
+    stack_count_edge(n.left, n, d + 1, h - 1);
+}
+lemma entry(l: int, r: int, p: int)
+    requires l >= 0 && r >= 0 && p >= 0
+    ensures charge(r, p) >= 0
+    ensures l + charge(r, p) + 1 == combine(l, r) + p
+{}
+lemma debt_open(n: Box<Tree>, d: int, h: int)
+    requires owed(n, d, h) >= 0
+    ensures h > 0
+    ensures work(n.right, d) >= 0 && pending(n.left, d + 1, h - 1) >= 0
+    ensures owed(n, d, h) == charge(work(n.right, d), pending(n.left, d + 1, h - 1))
+{
+    assert h > 0;
+    frame(n, d, h);
+}
+lemma positive(t: Option<Box<Tree>>, p: Box<Tree>, d: int)
+    requires has(t) && work(t, d) >= 0
+    ensures work(t, d) > 0
+{
+    count_edge(t, p, d);
+    unfold(unwrap(t, p), d);
+}
+lemma transfer(r: int, p: int)
+    requires r > 0 && p >= 0
+    ensures charge(0, p) >= 0
+    ensures r + charge(0, p) + 1 == charge(r, p)
+{}
+lemma release(p: int)
+    requires p >= 0
+    ensures p + 1 == charge(0, p)
+{}
+lemma levels(n: Box<Tree>, d: int, h: int, bound: int)
+    requires owed(n, d, h) >= 0
+    requires h <= bound
+    ensures length(n, bound) == h
+    decreases h
+{
+    debt_open(n, d, h);
+    stack_count_edge(n.left, n, d + 1, h - 1);
+    if has(n.left) {
+        levels(unwrap(n.left, n), d + 1, h - 1, bound - 1);
+    }
+}
+lemma height_count_edge(q: Option<Box<Tree>>, n: Box<Tree>, bound: int)
+    ensures height(q, bound) == (if has(q) { length(unwrap(q, n), bound) } else { 0 })
+{}
+lemma saved(q: Option<Box<Tree>>, n: Box<Tree>, d: int, h: int, bound: int)
+    requires pending(q, d, h) >= 0
+    requires h <= bound
+    ensures height(q, bound) == h
+{
+    stack_count_edge(q, n, d, h);
+    height_count_edge(q, n, bound);
+    if has(q) {
+        levels(unwrap(q, n), d, h, bound);
+    }
+}
+pub lemma wrap_node(n: Box<Tree>, d: int)
+    requires d > 0
+    requires work(n.left, d - 1) >= 0 && work(n.right, d - 1) >= 0
+    ensures cost(n, d) >= 0
+    ensures cost(n, d) == combine(work(n.left, d - 1), work(n.right, d - 1))
+{
+    count_edge(n.left, n, d - 1);
+    count_edge(n.right, n, d - 1);
+}
+lemma no_more(l: int, r: int)
+    requires l >= 0 && r > 0
+    ensures combine(r, l) <= combine(l, r)
+{}
+lemma done(t: Option<Box<Tree>>, q: Option<Box<Tree>>, n: Box<Tree>, d: int, h: int, a: u8, m: int)
+    requires d <= 0 || !has(t)
+    requires h <= 0 || !has(q)
+    requires m == 0 || m == 1
+    ensures score(t, q, d, h, a as int, m) == a
+{
+    no_next(t, n, d);
+    empty_stack(q, n, d, h);
+}

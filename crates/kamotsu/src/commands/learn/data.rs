@@ -1,9 +1,12 @@
 //! Build a finite observation set and query a proof-checked pure function.
-use super::options::Sampling;
+use super::options::{BandPrior, Sampling};
 use super::shape::Shape;
+use makoto_base::{digest, DigestKind};
 use makoto_core::{FnId, Program};
-use makoto_interp::{Interpreter, Outcome, Value};
-use makoto_learn::Bounds;
+use makoto_interp::{Interpreter, Outcome, Run, Value};
+use makoto_learn::geometry::{self, Geometry};
+use makoto_learn::{oblique, Architecture, Bounds};
+use serde_json::{json, Value as Json};
 use std::collections::BTreeSet;
 use std::io::Read;
 
@@ -14,7 +17,167 @@ pub(super) struct Observations {
     pub exhaustive: bool,
 }
 
+pub(super) struct Measurements {
+    pub labels: Vec<Vec<i64>>,
+    pub steps: u64,
+    pub probes: Option<Json>,
+}
+
 impl Observations {
+    // Only selected rows may reach the teacher during acquisition. Keep their
+    // typed arguments in lockstep, even when two feature reductions coincide.
+    pub fn acquire(
+        &mut self,
+        p: &Program,
+        id: FnId,
+        shape: &Shape,
+        budget: Option<usize>,
+        architecture: Architecture,
+        band_prior: Option<BandPrior>,
+    ) -> Result<Measurements, String> {
+        let Some(budget) = budget else {
+            let (labels, steps) = evaluate(p, id, shape, self)?;
+            return Ok(Measurements {
+                labels,
+                steps,
+                probes: None,
+            });
+        };
+        let interp = Interpreter::new(p)
+            .map_err(|e| e.to_string())?
+            .with_contract_checking(false);
+        let mut steps = 0;
+        let measure = |i| {
+            let run = interp
+                .run_function(id, &self.arguments(shape, i), &[], &mut std::io::sink())
+                .map_err(|e| e.to_string())?;
+            steps += run.steps;
+            label(p, id, shape, run, i)
+        };
+        let (trace, mut report) = if let Some(prior) = band_prior {
+            let (order, policy, shift) = match prior {
+                BandPrior::Subunit(shift) => (
+                    makoto_learn::radial::subunit_order(shift),
+                    "radial-subunit-v1",
+                    Some(shift),
+                ),
+                BandPrior::Clipped => (
+                    makoto_learn::radial::clipped_order(),
+                    "radial-clipped-v1",
+                    None,
+                ),
+            };
+            let active = makoto_learn::radial::probe_subunit_with_order(
+                &self.rows,
+                &shape.inputs(),
+                budget,
+                &order,
+                measure,
+            )?;
+            let steps: Vec<_> = active
+                .steps
+                .iter()
+                .map(|s| {
+                    json!({
+                        "kind":s.kind,"candidates":s.candidates,"votes":s.votes,"scale":s.scale
+                    })
+                })
+                .collect();
+            let first = active
+                .samples
+                .labels
+                .iter()
+                .position(|v| v != &active.samples.labels[0])
+                .map(|i| i + 1);
+            (
+                active.samples,
+                json!({
+                    "policy":policy, "budget":budget, "shift":shift,
+                    "first_difference":first, "stop":active.stop, "steps":steps
+                }),
+            )
+        } else if architecture == Architecture::Radial {
+            let active = makoto_learn::radial::probe(&self.rows, &shape.inputs(), budget, measure)?;
+            let checks: Vec<_> = active
+                .checks
+                .iter()
+                .map(|c| {
+                    json!({
+                        "query":c.query,"index":c.index,"kind":c.kind,
+                        "predicted":c.predicted,"observed":active.samples.labels[c.query-1][0],
+                        "alternatives":c.alternatives
+                    })
+                })
+                .collect();
+            (
+                active.samples,
+                json!({
+                    "policy":"radial-v3", "budget":budget, "stop":active.stop, "checks":checks,
+                    "minimum_cuts":active.cuts, "remaining":active.remaining
+                }),
+            )
+        } else if architecture == Architecture::Conic {
+            let active = makoto_learn::conic::probe(&self.rows, &shape.inputs(), budget, measure)?;
+            (
+                active.samples,
+                json!({
+                    "policy":"conic-v1", "budget":budget, "stop":active.stop,
+                    "remaining":active.remaining
+                }),
+            )
+        } else if architecture == Architecture::Geometry {
+            let active = oblique::probe(&self.rows, budget, measure)?;
+            (
+                active.samples,
+                json!({
+                    "policy":"projected-cuts-v1", "budget":budget, "stop":active.stop,
+                    "remaining":active.remaining, "refinements":active.refinements
+                }),
+            )
+        } else {
+            (
+                geometry::probe(&self.rows, budget, measure)?,
+                json!({"policy":"geometry-v1"}),
+            )
+        };
+        let views: Vec<_> = trace
+            .views
+            .into_iter()
+            .map(|(geometry, weight)| match geometry {
+                Geometry::Joint => json!({"kind":"joint", "weight":weight}),
+                Geometry::Axis(j) => json!({"kind":"axis", "column":j, "weight":weight}),
+                Geometry::Projection(v) => {
+                    json!({"kind":"projection", "direction":v, "weight":weight})
+                }
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&self.rows).expect("integer matrix");
+        report["pool_size"] = json!(self.rows.len());
+        report["pool_sampling"] = json!(self.mode);
+        report["pool_rows_digest"] = json!(digest(DigestKind::Source, &bytes));
+        report["indices"] = json!(trace.indices);
+        report["views"] = json!(views);
+        self.exhaustive &= self.rows.len() == trace.indices.len();
+        self.mode = "adaptive";
+        self.rows = trace
+            .indices
+            .iter()
+            .map(|&i| std::mem::take(&mut self.rows[i]))
+            .collect();
+        if let Some(raw) = &mut self.arguments {
+            *raw = trace
+                .indices
+                .iter()
+                .map(|&i| std::mem::take(&mut raw[i]))
+                .collect();
+        }
+        Ok(Measurements {
+            labels: trace.labels,
+            steps,
+            probes: Some(report),
+        })
+    }
+
     pub fn arguments(&self, shape: &Shape, index: usize) -> Vec<Value> {
         if let Some(raw) = &self.arguments {
             raw[index].clone()
@@ -91,7 +254,7 @@ fn row_at(bounds: &[Bounds], mut index: u64) -> Vec<i64> {
         .collect()
 }
 
-fn splitmix(state: &mut u64) -> u64 {
+pub(super) fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -163,6 +326,15 @@ fn sample(bounds: &[Bounds], n: usize) -> Vec<Vec<i64>> {
     rows.into_iter().collect()
 }
 
+fn label(p: &Program, id: FnId, shape: &Shape, run: Run, i: usize) -> Result<Vec<i64>, String> {
+    if super::fit::clean_run(&run) {
+        if let Outcome::Returned(value) = run.outcome {
+            return shape.flatten(&value);
+        }
+    }
+    Err(format!("{} failed on observation {i}", p.func(id).name))
+}
+
 /// Both snapshots have already passed ordinary proof replay. Neither
 /// function accepts preconditions. Skip redundant dynamic contract checks.
 pub(super) fn evaluate(
@@ -186,15 +358,8 @@ pub(super) fn evaluate(
             .run_function_batch(id, &batch)
             .map_err(|e| e.to_string())?;
         for run in runs {
-            let bad = || format!("{} failed on observation {}", p.func(id).name, result.len());
-            if !super::fit::clean_run(&run) {
-                return Err(bad());
-            }
-            let Outcome::Returned(value) = run.outcome else {
-                return Err(bad());
-            };
             steps += run.steps;
-            result.push(shape.flatten(&value)?);
+            result.push(label(p, id, shape, run, result.len())?);
         }
     }
     Ok((result, steps))

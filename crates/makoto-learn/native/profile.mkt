@@ -1,0 +1,60 @@
+// A profile varies one column in a context where changing it mattered.
+// The last entry is the zero reference. Profiles are training data only.
+struct Profile {
+    inputs: [u64; PROFILE_SIZE],
+    labels: [u64; PROFILE_SIZE],
+}
+
+fn interpolate(b: &Basis, answers: &[u64; 65], x: u64) -> u64 {
+    let mix = weights(&b, x);
+    let mut value = 0u64;
+    for i in 0usize..65 {
+        if i < b.rank { value = plus(value, times(mix[i], answers[i])); }
+    }
+    value
+}
+
+// Begin with the constant similarity. Add a landmark on an error. If
+// the current similarity cannot separate that example, add another
+// interaction order and start over. Never use the evaluation panels.
+// On a u64 the overlap takes 65 possible values. Beyond degree 64
+// higher powers add no new functions of that score.
+fn learn_basis(basis: &mut Basis, data: &Profile) -> bool {
+    for depth in 0usize..65 {
+        let mut b = empty_basis();
+        b.depth = depth;
+        let mut labels = [0u64; 65];
+        let mut fits = true;
+        for j in 0usize..PROFILE_SIZE {
+            let x = data.inputs[j];
+            let y = data.labels[j];
+            if b.rank == 0 || interpolate(&b, &labels, x) != y {
+                let previous = b.rank;
+                if previous >= 65 {
+                    basis = b;
+                    return false;
+                }
+                offer(&mut b, x);
+                if b.rank == previous {
+                    fits = false;
+                    break;
+                }
+                labels[previous] = y;
+            }
+        }
+        // A new point can change an earlier prediction at a skipped point.
+        if fits {
+            for j in 0usize..PROFILE_SIZE {
+                if interpolate(&b, &labels, data.inputs[j]) != data.labels[j] {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        if fits {
+            basis = b;
+            return true;
+        }
+    }
+    false
+}

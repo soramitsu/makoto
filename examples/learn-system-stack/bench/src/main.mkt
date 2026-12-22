@@ -1,0 +1,114 @@
+// Read a complete dyld_info listing. Require EOF before the 8 MiB limit.
+fn main() -> u8
+    uses time, env, fs, io, alloc
+{
+    let mut file = [0u8;4096];
+    let len = os_arg(1,&mut file);
+    if len <= 0 || len > 4096 { return 2; }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 8388609);
+    if !reserved { return 4; }
+    let mut k = 0usize;
+    while k < 8388609
+        invariant k <= 8388609 && capacity(buf) >= 8388609
+        decreases 8388609 - k
+    {
+        if buf.len() >= 8388609 { return 4; }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 8388609 { return 4; }
+    let i = read_file(&mut buf[0..8388609],&file[0..len as usize]);
+    if buf.len() != 8388609 || i == 0 || i > 8388608 { return 3; }
+    measure(&buf[0..i])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    if buf.len() != 8388609 { return 0; }
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 { return 0; }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < 8388609
+        invariant i <= 8388609 && buf.len() == 8388609
+        decreases 8388609 - i
+    {
+        let m = os_read(h, &mut buf, i, 8388609 - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 8388609 { break; }
+        let count = m as usize;
+        if count > 8388609 - i { break; }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i > 8388608 || status < 0 { return 0; }
+    i
+}
+
+// Read the full image and compute the reference before either clock.
+// Every timed iteration checks every cell against that reference.
+fn timed(s: &[u8], expected: &[usize], shared: bool, trial: usize) -> bool
+    uses time, io
+    requires expected.len() == 80
+{
+    let mut j = 0usize;
+    let mut sum = 0u64;
+    let start = os_steady_ms();
+    while j < 4
+        invariant j <= 4
+        decreases 4-j
+    {
+        let out = image::matrix(&s,shared);
+        let mut i = 0usize;
+        while i < 80
+            invariant i <= 80
+            decreases 80-i
+        {
+            if out[i] != expected[i] { return false; }
+            sum = sum *% 31u64 +% (out[i] as u64);
+            i = i+1;
+        }
+        j = j+1;
+    }
+    let stop = os_steady_ms();
+    if start < 0 || stop <= start { return false; }
+    if shared { print_str("shared "); } else { print_str("separate "); }
+    print_uint(trial as u64);
+    print_str(" 4 ");
+    print_int(stop-start);
+    print_str(" ");
+    print_uint(sum);
+    println();
+    true
+}
+
+fn measure(s: &[u8]) -> u8
+    uses io, time
+{
+    let expected = image::matrix(&s,false);
+    let mut i = 0usize;
+    while i < 10
+        invariant i <= 10
+        decreases 10-i
+    {
+        if expected[8*i] == 0 { return 1; }
+        i = i+1;
+    }
+    print_str("method trial matrices elapsed_ms checksum");
+    println();
+    let mut trial = 0usize;
+    while trial < 16
+        invariant trial <= 16
+        decreases 16-trial
+    {
+        if !timed(&s,&expected,trial%2 == 0,trial) { return 5; }
+        if !timed(&s,&expected,trial%2 != 0,trial) { return 5; }
+        trial = trial+1;
+    }
+    0
+}

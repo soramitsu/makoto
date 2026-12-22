@@ -1,0 +1,169 @@
+// Transpose a block of complete records once. Each varying input bit
+// yields one column. No widths, field names or proposed links are needed.
+const BLOCKS: usize = (BATCH + 63) / 64;
+
+#[derive(Copy)]
+struct Bits {
+    words: [u64; BLOCKS],
+}
+
+#[derive(Copy)]
+struct Column {
+    col: usize,
+    bit: u64,
+    rows: Bits,
+}
+
+struct Bank {
+    size: usize,
+    start: usize,
+    count: usize,
+    columns: [Column; INPUT_LIMIT],
+}
+
+fn empty_bits() -> Bits {
+    Bits { words: [0; BLOCKS] }
+}
+
+fn mark(rows: &mut Bits, i: usize) {
+    let j = i / 64;
+    if j < BLOCKS {
+        rows.words[j] = rows.words[j] | (1u64 <<% ((i % 64) as% u32));
+    }
+}
+
+fn load_bank(bank: &mut Bank, start: usize, count: usize, layout: u8) -> bool {
+    bank.size = 0;
+    bank.count = 0;
+    if count == 0 || count > BATCH || start > TRAIN_ROWS || count > TRAIN_ROWS -% start { return false; }
+    let mut common = [0xffffffffffffffffu64; FIELDS];
+    let mut seen = [0u64; FIELDS];
+    for i in 0usize..count {
+        let row = training_row(start +% i, layout);
+        for j in 0usize..FIELDS {
+            common[j] = common[j] & row[j];
+            seen[j] = seen[j] | row[j];
+        }
+    }
+    let mut n = 0usize;
+    for j in 0usize..FIELDS {
+        let mut varying = seen[j] ^ common[j];
+        for k in 0usize..64 {
+            if varying == 0 { break; }
+            if n >= INPUT_LIMIT { return false; }
+            let bit = varying & (0u64 -% varying);
+            bank.columns[n] = Column { col: j, bit: bit, rows: empty_bits() };
+            varying = varying ^ bit;
+            n = n +% 1;
+        }
+    }
+    if n > INPUT_LIMIT { return false; }
+    for i in 0usize..count {
+        let row = training_row(start +% i, layout);
+        for k in 0usize..n {
+            let j = bank.columns[k].col;
+            if j >= FIELDS { return false; }
+            if (row[j] & bank.columns[k].bit) != 0 {
+                let block = i / 64;
+                if block >= BLOCKS { return false; }
+                let prior = bank.columns[k].rows.words[block];
+                bank.columns[k].rows.words[block] = prior | (1u64 <<% ((i % 64) as% u32));
+            }
+        }
+    }
+    bank.size = n;
+    bank.start = start;
+    bank.count = count;
+    true
+}
+
+// Reverse the order used to break ties without changing field addresses.
+fn reverse_tests(bank: &mut Bank) {
+    let n = bank.size;
+    if n > INPUT_LIMIT { return; }
+    for i in 0usize..(n / 2) {
+        let j = n -% 1 -% i;
+        if j < INPUT_LIMIT && i < INPUT_LIMIT {
+            let temp = bank.columns[i];
+            bank.columns[i] = bank.columns[j];
+            bank.columns[j] = temp;
+        }
+    }
+}
+
+// Count set bits in parallel in groups of 2, 4 and 8 bits.
+fn population(word: u64) -> u64 {
+    let a = word -% ((word >> 1) & 0x5555555555555555u64);
+    let b = (a & 0x3333333333333333u64) +% ((a >> 2) & 0x3333333333333333u64);
+    let c = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0fu64;
+    (c *% 0x0101010101010101u64) >> 56
+}
+
+#[derive(Copy)]
+struct Region {
+    zeros: Bits,
+    ones: Bits,
+}
+
+fn region(labels: &[u32; TRAIN_ROWS], base: usize, lo: usize, hi: usize, position: u32) -> Region {
+    let mut zeros = empty_bits();
+    let mut ones = empty_bits();
+    if lo < hi && hi <= BATCH {
+        for i in lo..hi {
+            let k = base +% i;
+            if k < TRAIN_ROWS {
+                if (labels[k] & position) == 0 { mark(&mut zeros, i); }
+                else { mark(&mut ones, i); }
+            }
+        }
+    }
+    Region { zeros: zeros, ones: ones }
+}
+
+fn child(parent: &Region, test: &Bits, high: bool) -> Region {
+    let mut rows = Region { zeros: empty_bits(), ones: empty_bits() };
+    for j in 0usize..BLOCKS {
+        let mask = if high { test.words[j] } else { !test.words[j] };
+        rows.zeros.words[j] = parent.zeros.words[j] & mask;
+        rows.ones.words[j] = parent.ones.words[j] & mask;
+    }
+    rows
+}
+
+#[derive(Copy)]
+struct Counts {
+    zeros: u64,
+    ones: u64,
+}
+
+fn totals(rows: &Region) -> Counts {
+    let mut zeros = 0u64;
+    let mut ones = 0u64;
+    for j in 0usize..BLOCKS {
+        zeros = zeros +% population(rows.zeros.words[j]);
+        ones = ones +% population(rows.ones.words[j]);
+    }
+    Counts { zeros: zeros, ones: ones }
+}
+
+fn intersection(rows: &Region, test: &Bits) -> Counts {
+    let mut zeros = 0u64;
+    let mut ones = 0u64;
+    for j in 0usize..BLOCKS {
+        zeros = zeros +% population(rows.zeros.words[j] & test.words[j]);
+        ones = ones +% population(rows.ones.words[j] & test.words[j]);
+    }
+    Counts { zeros: zeros, ones: ones }
+}
+
+fn remainder(all: Counts, high: Counts) -> Counts {
+    Counts { zeros: all.zeros -% high.zeros, ones: all.ones -% high.ones }
+}
+
+#[test]
+fn count_extremes() {
+    let full = population(0xffffffffffffffffu64);
+    let ends = population(0x8000000000000001u64);
+    let zero = population(0);
+    assert full == 64 && ends == 2 && zero == 0;
+}

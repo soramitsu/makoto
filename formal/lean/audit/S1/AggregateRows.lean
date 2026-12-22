@@ -119,7 +119,7 @@ def emit (p : Schema.Program) (shapes : List Shape) (f : Schema.Func) (id : Nat)
   | _,_ => none
 
 def user (f : Schema.Func) :=
-  f.intrinsic.isNone && f.effects.isEmpty && !f.test && !f.isPublic && !f.inlineAlways &&
+  f.intrinsic.isNone && f.effects.isEmpty && !f.test && !f.isPublic && !f.inlineAlways && !f.clearRegisters &&
   !f.mayDiverge && f.requires.isEmpty && f.ensures.isEmpty && f.decreases.isEmpty &&
   f.contractCases.isEmpty && f.traitContract.isNone &&
   identifier f.name.name && identifier f.name.modName &&

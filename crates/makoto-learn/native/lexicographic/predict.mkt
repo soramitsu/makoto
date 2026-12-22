@@ -1,0 +1,50 @@
+// Each output compares an oriented sequence against one learned boundary.
+// Following a path can discard at least one training record per step.
+const TERMS: usize = 32 * TRAIN_ROWS;
+
+#[derive(Copy)]
+struct Criterion {
+    field: usize,
+    mask: u64,
+    flip: bool,
+    follow: bool,
+}
+
+struct Lexicon {
+    ready: bool,
+    used: usize,
+    defaults: u32,
+    ends: [usize; 32],
+    terms: [Criterion; TERMS],
+}
+
+fn empty_model() -> Lexicon {
+    let blank = Criterion { field: FIELDS, mask: 0, flip: false, follow: false };
+    Lexicon { ready: false, used: 0, defaults: 0, ends: [0; 32], terms: [blank; TERMS] }
+}
+
+fn predict(model: &Lexicon, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready || model.used > TERMS { return None; }
+    let mut start = 0usize;
+    let mut out = model.defaults;
+    for j in 0usize..32 {
+        let end = model.ends[j];
+        if start > end || end > model.used { return None; }
+        for k in start..end {
+            if k >= TERMS { return None; }
+            let term = model.terms[k];
+            if term.field >= FIELDS || term.mask == 0 { return None; }
+            // Parity of the one or two selected positions.
+            let v = row[term.field] & term.mask;
+            let odd = v != 0 && (v & (v -% 1)) == 0;
+            let high = odd != term.flip;
+            if high != term.follow || k +% 1 == end {
+                if high { out = out | (1u32 <<% (j as% u32)); }
+                break;
+            }
+        }
+        start = end;
+    }
+    if start != model.used { return None; }
+    Some(out)
+}

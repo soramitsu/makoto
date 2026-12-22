@@ -1,0 +1,154 @@
+#[derive(Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+/// The result is a proposal. Only checking the annotated source can
+/// establish that the proposed relations are inductive.
+#[derive(Copy)]
+struct Plan {
+    pub family: u8,
+    mark: usize,
+    write: usize,
+    names: [Span; 10],
+    rule: quad::Rule,
+    powers: [i32; 5],
+    delta: [i16; 4],
+}
+
+fn infer(src: &[u8]) -> Plan
+    ensures result.family <= 6
+    ensures result.family != 0 ==> result.mark <= result.write && result.write <= src.len();
+
+pub fn classify(src: &[u8]) -> u8
+    ensures result <= 12;
+
+example classify([]) admits 0;
+example classify([]) forbids 13;
+example classify(b"while j<buf.len(){let t=a+(buf[j] as u16)*3;a=if t>198{198u16}else{t};dst[j]=a;j=j+1;}") admits 1;
+example classify(b"while col < pixels.len() {let c = (pixels[col] as u16) + 7; dst[col] = c + last; last = c; col = col+1;}") admits 2;
+example classify(b"while i<x.len(){let c=(x[i+1] as u16)+1;out[i]=c+prev;prev=c;i=i+1;}") admits 0;
+example classify(b"while i<x.len(){let c=(x[i] as u16)+1;out[i]=c+prev;prev=prev;i=i+1;}") admits 0;
+example classify(b"while i<x.len(){let c=(x[i] as u16)+1;out[i]=c+prev;prev=c;i=i+2;}") admits 0;
+example classify(b"while i<x.len(){") admits 0;
+example classify(b"while i<x.len(){let c=(x[i] as u16)+1;out[i]=c+prev;prev=c;i=i+1;}while") admits 0;
+example classify(b"pub fn f(x:u32,n:u32)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u32=0;while i<n{y=y*2-(i as i64)*3-(x as i64)*5-4;i=i+1;}y}") admits 3;
+example classify(b"pub fn f(x:u32,n:u32)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u32=0;while i<n{y=y*2-(i as i64)*4-(x as i64)*5-4;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(x:u32,n:u32)->i64{let mut y:i64=0;let mut i:u32=0;while i<n{y=y+32768;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(x:u32,n:u32)->i64{let mut y:i64=-2;let mut i:u32=0;while i<n{y=y-7;i=i+1;}y}") admits 3;
+example classify(b"pub fn f(x:u32,n:u32)->i64{let mut y:i64=0;let mut i:u32=0;while i<n{y=y*y;i=i+1;}y}") admits 0;
+example classify(b"while i<x.len(){let c=(x[i] as u16)+bias;out[i]=c+prev;prev=c;i=i+1;}") admits 0;
+
+/// Preserve source bytes and insert proposed proof annotations only.
+pub fn annotate(src: &[u8]) -> u8
+    uses io
+    ensures result <= 12;
+
+example annotate([]) admits 0;
+example annotate([]) forbids 13;
+
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u16=0;while i<n{y=y+(i as i64)*3-(x as i64)*2+5;i=i+1;}y}") admits 4;
+example classify(b"pub fn fall(z:u16,end:u16)->i64{let mut v:i64=-2;let mut j:u16=0;while j<end{v=v-(j as i64)*7+(z as i64)+2-(z as i64)*4;j=j+1;}v}") admits 4;
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u16=0;while i<n{y=y*2+(i as i64)*3-(x as i64)*2+5;i=i+1;}y}") admits 0;
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u16=0;while i<n{y=y*y+(i as i64)*3-(x as i64)*2+5;i=i+1;}y}") admits 0;
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u16=0;while i<n{y=y+(i as i64)*3-(x as i64)*2+5;i=i+2;}y}") admits 0;
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u32=0;while i<n{y=y+(i as i64)*3-(x as i64)*2+5;i=i+1;}y}") admits 0;
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u16=0;while i<n{y=y+(i as i64)*32768-(x as i64)*2+5;i=i+1;}y}") admits 0;
+example classify(b"pub fn grow(x:u16,n:u16)->i64{let mut y:i64=(x as i64)*5+7;let mut i:u16=0;while i<n{y=y+(n as i64)+(i as i64)*3-(x as i64)*2+5;i=i+1;}y}") admits 0;
+
+// The highest surviving power determines the family, including cancellations.
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)+3;y=y+d;i=i+1;}y}") admits 5;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=-32768;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)*(i as i128)*32767-2;y=y+d;i=i+1;}y}") admits 6;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)*(i as i128)-(i as i128)*(i as i128)*(i as i128)+(i as i128)*(i as i128);y=y+d;i=i+1;}y}") admits 5;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)*(i as i128)*(i as i128);y=y+d;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)*32767+(i as i128)*(i as i128);y=y+d;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=32768;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128);y=y+d;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(n as i128);y=y+d;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128);y=y+y;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128);y=y+d;i=i+2;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)*;y=y+d;i=i+1;}y}") admits 0;
+example classify(b"pub fn f(n:u16)->i128{let mut y:i128=1;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128)-(i as i128)*(i as i128);y=y+d;i=i+1;}y}") admits 0;
+
+/// The highest nonzero coefficient index in a signed, literal Newton
+/// table. A caller-supplied table and the zero polynomial have no
+/// statically known degree.
+pub fn degree(src: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(k) => k < src.len(),
+        None => true,
+    };
+
+example degree([]) admits None;
+example degree([]) forbids Some(0);
+
+// No fixed degree is assumed for a caller-provided table. The index must
+// advance low-to-high and consume its immediate right neighbor.
+example classify(b"pub fn f(d:&mut[i128],n:usize)->bool{if d.len()==0{return false;}let mut i=0usize;while i<n{let mut j=0usize;while j+1<d.len(){let z=match basis::add(d[j],d[j+1]){Some(k)=>k,None=>{return false;},};d[j]=z;j=j+1;}i=i+1;}true}") admits 7;
+example classify(b"pub fn f(d:&mut[i128],n:usize)->bool{if d.len()==0{return false;}let mut i=0usize;while i<n{let mut j=0usize;while j+1<d.len(){let z=match basis::add(d[j],d[j+2]){Some(k)=>k,None=>{return false;},};d[j]=z;j=j+1;}i=i+1;}true}") admits 0;
+example classify(b"pub fn f(d:&mut[i128],n:usize)->bool{if d.len()==0{return false;}let mut i=0usize;while i<n{let mut j=0usize;while j+1<d.len(){let z=match basis::add(d[j],d[j+1]){Some(k)=>k,None=>{return false;},};d[j+1]=z;j=j+1;}i=i+1;}true}") admits 0;
+example classify(b"pub fn f(d:&mut[i128],n:usize)->bool{if d.len()==0{return false;}let mut i=0usize;while i<n{let mut j=0usize;while j+1<d.len(){let z=match basis::add(d[j],d[j+1]){Some(k)=>k,None=>{return false;},};d[j]=z;j=j+1;}i=i+2;}true}") admits 0;
+
+example classify(b"pub fn f(n:usize)->Option<i128>{let c=[1i128,0,-2,0,0,0,3];let mut d=c;let mut i=0usize;while i<n{let ok=basis::advance(&c,i,&mut d);if !ok{return None;}i=i+1;}Some(d[0])}") admits 8;
+example classify(b"pub fn f(n:usize)->Option<i128>{let c=[1i128,0,-2];let mut d=c;let mut i=0usize;while i<n{let ok=basis::advance(&c,n,&mut d);if !ok{return None;}i=i+1;}Some(d[0])}") admits 0;
+example classify(b"pub fn f(n:usize)->Option<i128>{let c=[1i128,0,-2];let mut d=c;let mut i=0usize;while i<n{let ok=basis::advance(&c,i,&mut d);if !ok{return None;}i=i+1;}Some(d[1])}") admits 0;
+example degree(b"pub fn f(n:usize)->Option<i128>{let c=[1i128,0,-2,0,0,0,3,0,-0];let mut d=c;let mut i=0usize;while i<n{let ok=basis::advance(&c,i,&mut d);if !ok{return None;}i=i+1;}Some(d[0])}") admits Some(6);
+example degree(b"pub fn f(n:usize)->Option<i128>{let c=[0i128,0,0];let mut d=c;let mut i=0usize;while i<n{let ok=basis::advance(&c,i,&mut d);if !ok{return None;}i=i+1;}Some(d[0])}") admits None;
+example degree(b"pub fn f(n:usize)->Option<i128>{let c=[-999999999999i128];let mut d=c;let mut i=0usize;while i<n{let ok=basis::advance(&c,i,&mut d);if !ok{return None;}i=i+1;}Some(d[0])}") admits Some(0);
+
+// Commuting factors and repeated terms, full coefficient limits, renamed
+// bindings, and rejection of expressions outside the polynomial grammar.
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=(x as i128)*(y as i128);let mut i:u16=0;while i<n{let d=(y as i128)*(i as i128)*(x as i128)*5-(i as i128)*(x as i128)*(y as i128);a=a+d;i=i+1;}a}") admits 9;
+example classify(b"pub fn h(a:u16,b:u16,end:u16)->i128{let mut k:i128=-32768;let mut t:u16=0;while t<end{let z=(a as i128)*(a as i128)*32767-(b as i128)*(b as i128)*(t as i128)*32768;k=k+z;t=t+1;}k}") admits 9;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=2;let mut i:u16=0;while i<n{let d=(i as i128)*(i as i128);a=a+d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=2;let mut i:u16=0;while i<n{let d=(x as i128)*(x as i128)*(y as i128);a=a+d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=2;let mut i:u16=0;while i<n{let d=(x as i128)*(y as i128)*32767+(y as i128)*(x as i128);a=a+d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=2;let mut i:u16=0;while i<n{let d=(n as i128)*(x as i128);a=a+d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=2;let mut i:u16=0;while i<n{let d=(x as i128)*;a=a+d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=(i as i128);let mut i:u16=0;while i<n{let d=(x as i128);a=a+d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=0;let mut i:u16=0;while i<n{let d=(x as i128)*(y as i128);a=a*d;i=i+1;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=0;let mut i:u16=0;while i<n{let d=(x as i128)*(y as i128);a=a+d;i=i+2;}a}") admits 0;
+example classify(b"pub fn f(x:u16,y:u16,n:u16)->i128{let mut a:i128=0;let mut x:u16=0;while x<n{let d=(x as i128)*(y as i128);a=a+d;x=x+1;}a}") admits 0;
+
+// The temporary is the read site. Moving just the first-state write
+// across the second-state assignment cannot change an earlier read.
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x-4;y=y+d;x=x-3;i=i+1;}[x,y]}") admits 10;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x-4;x=x-3;y=y+d;i=i+1;}[x,y]}") admits 10;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{x=x-3;let d=x*x-4;y=y+d;i=i+1;}[x,y]}") admits 11;
+example classify(b"pub fn g(end:u16)->[i128;2]{let mut a:i128=-32768;let mut b:i128=32767;let mut j:u16=0;while j<end{a=a-32768;let z=a*(j as i128)-(j as i128)*a*2-a*a*32768;b=b+z;j=j+1;}[a,b]}") admits 11;
+example classify(b"pub fn g(end:u16)->[i128;2]{let mut u:i128=0;let mut v:i128=1;let mut k:u16=0;while k<end{let z=u;v=v+z;u=u+1;k=k+1;}[u,v]}") admits 10;
+
+// Unsupported dependencies, extra writes, shadowing, cancellation,
+// overflow, a wrong stride or a reordered return all fail closed.
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=y*x;y=y+d;x=x-3;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x*x;y=y+d;x=x-3;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x;y=y+d;x=x-y;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{x=x-3;let d=x*x;y=y+d;x=x-3;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x;y=y+d;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x;y=y+d;x=x+0;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let x=x*x;y=y+x;x=x-3;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x-x*x+7;y=y+d;x=x-3;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x;y=y+d;x=x+32768;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x;y=y+d;x=x-3;i=i+2;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=2;let mut y:i128=-5;let mut i:u16=0;while i<n{let d=x*x;y=y+d;x=x-3;i=i+1;}[y,x]}") admits 0;
+
+// Simultaneous nonlinear updates with different initial values and
+// unequal leading coefficients, including repeated mixed products.
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x-y*x-x*y+y*y-x*2+y*2+1;let v=x*x-x*y*2+y*y-x*3+y*3+2;x=u;y=v;i=i+1;}[x,y]}") admits 12;
+example classify(b"pub fn g(end:u16)->[i128;2]{let mut a:i128=2;let mut b:i128=7;let mut j:u16=0;while j<end{let s=a*a-b*a*2+b*b+a*13-b*10+20;let t=a*a*2-b*a*4+b*b*2+a*23-b*18+37;a=s;b=t;j=j+1;}[a,b]}") admits 12;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x*4-x*y*4+y*y-x*4+y*2+1;let v=x*x*8-x*y*8+y*y*2-x*10+y*5+3;x=u;y=v;i=i+1;}[x,y]}") admits 12;
+
+// Add 7*x² - 6*x*y + 17*x - 6*y to the first equation. On the first
+// orbit this equals i*(i-1)*(i-2)*(i-3). Four steps still agree.
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x*8-x*y*8+y*y+x*15-y*4+1;let v=x*x-x*y*2+y*y-x*3+y*3+2;x=u;y=v;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x-x*y*2+y*y-x*2+y*2+1;let v=x*x*8-x*y*8+y*y+x*14-y*3+2;x=u;y=v;i=i+1;}[x,y]}") admits 0;
+
+// Reject sequential feedback, use of the candidate next state, an
+// aliased temporary, swapped stores, a cubic and a degenerate trajectory.
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x-x*y*2+y*y-x*2+y*2+1;x=u;let v=x*x-x*y*2+y*y-x*3+y*3+2;y=v;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x-x*y*2+y*y-x*2+y*2+1;let v=u*u-u*y*2+y*y-u*3+y*3+2;x=u;y=v;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let x=x*x-x*y*2+y*y-x*2+y*2+1;let v=x*x-x*y*2+y*y-x*3+y*3+2;x=x;y=v;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x-x*y*2+y*y-x*2+y*2+1;let v=x*x-x*y*2+y*y-x*3+y*3+2;x=v;y=u;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x*x-x*y*2+y*y-x*2+y*2+1;let v=x*x-x*y*2+y*y-x*3+y*3+2;x=u;y=v;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=0;let mut y:i128=0;let mut i:u16=0;while i<n{let u=x*x-y*y;let v=x*x+y*y;x=u;y=v;i=i+1;}[x,y]}") admits 0;
+example classify(b"pub fn f(n:u16)->[i128;2]{let mut x:i128=-32768;let mut y:i128=32767;let mut i:u16=0;while i<n{let u=x*x*32767-y*y*32768;let v=x*x-y*y;x=u;y=v;i=i+1;}[x,y]}") admits 0;

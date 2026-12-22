@@ -1,0 +1,268 @@
+pub fn add(x: i128, y: i128) -> Option<i128> {
+    if y > 0 && x > i128::MAX - y { return None; }
+    if y < 0 && x < i128::MIN - y { return None; }
+    Some(x + y)
+}
+
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if y > 0 && x < i128::MIN + y { return None; }
+    if y < 0 && x > i128::MAX + y { return None; }
+    Some(x - y)
+}
+
+pub fn advance(coeff: &[i128], n: usize, work: &mut [i128]) -> bool {
+    let mut j: usize = 0;
+    while j < work.len()
+        invariant j <= work.len() && work.len() == coeff.len()
+        invariant forall |k in 0..j| work[k] == value(coeff, k, n + 1)
+        invariant forall |k in j..work.len()| work[k] == value(coeff, k, n as int)
+        decreases work.len() - j
+    {
+        let y = if j + 1 < work.len() { work[j + 1] } else { 0i128 };
+        proof {
+            assert work[j] == value(coeff, j as int, n as int);
+            assert y == value(coeff, j + 1, n as int);
+        }
+        let v = match add(work[j], y) {
+            Some(q) => q,
+            None => { return false; },
+        };
+        proof { assert v == value(coeff, j as int, n + 1); }
+        work[j] = v;
+        j = j + 1;
+    }
+    true
+}
+
+fn initialize(coeff: &[i128], work: &mut [i128])
+    requires coeff.len() == work.len()
+    ensures forall |k in 0..work.len()| work[k] == value(coeff, k, 0)
+{
+    let mut i: usize = 0;
+    while i < coeff.len()
+        invariant i <= coeff.len() && coeff.len() == work.len()
+        invariant forall |k in 0..i| work[k] == value(coeff, k, 0)
+        decreases coeff.len() - i
+    {
+        work[i] = coeff[i];
+        i = i + 1;
+    }
+}
+
+pub fn predict(coeff: &[i128], count: usize, work: &mut [i128]) -> Option<i128> {
+    if work.len() != coeff.len() || coeff.len() == 0 { return None; }
+    initialize(&coeff, &mut work);
+    let mut n: usize = 0;
+    while n < count
+        invariant n <= count && coeff.len() == work.len() && work.len() > 0
+        invariant forall |k in 0..work.len()| work[k] == value(coeff, k, n as int)
+        decreases count - n
+    {
+        let ok = advance(&coeff, n, &mut work);
+        if !ok { return None; }
+        n = n + 1;
+    }
+    Some(work[0])
+}
+
+pub fn proves(base: i128, delta: &[i128], coeff: &[i128]) -> bool {
+    if coeff.len() == 0 { return false; }
+    if coeff.len() - 1 != delta.len() || coeff[0] != base { return false; }
+    let mut j: usize = 0;
+    while j < delta.len()
+        invariant j <= delta.len() && delta.len() + 1 == coeff.len()
+        invariant forall |k in 0..j| coeff[k + 1] == delta[k]
+        decreases delta.len() - j
+    {
+        if coeff[j + 1] != delta[j] { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+// Form the difference triangle in place, subtracting from right to left
+// to preserve each predecessor. After pass k the first k+1 entries hold
+// the leading differences at count zero, independent of the teacher.
+fn propose(samples: &[i128], coeff: &mut [i128]) -> bool
+    requires 0 < coeff.len() && coeff.len() <= samples.len()
+{
+    let mut i: usize = 0;
+    while i < coeff.len()
+        invariant i <= coeff.len() && coeff.len() <= samples.len()
+        decreases coeff.len() - i
+    {
+        coeff[i] = samples[i];
+        i = i + 1;
+    }
+    let mut k: usize = 1;
+    while k < coeff.len()
+        invariant 1 <= k <= coeff.len()
+        decreases coeff.len() - k
+    {
+        let mut j = coeff.len();
+        while j > k
+            invariant 1 <= k <= j <= coeff.len()
+            decreases j - k
+        {
+            let next = match subtract(coeff[j - 1], coeff[j - 2]) {
+                Some(q) => q,
+                None => { return false; },
+            };
+            coeff[j - 1] = next;
+            j = j - 1;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn replay(samples: &[i128], coeff: &[i128], work: &mut [i128]) -> bool
+    requires coeff.len() == work.len() && coeff.len() > 0
+    ensures result ==> explains(coeff, samples, samples.len() as int)
+{
+    initialize(&coeff, &mut work);
+    let mut i: usize = 0;
+    while i < samples.len()
+        invariant i <= samples.len() && coeff.len() == work.len() && work.len() > 0
+        invariant forall |k in 0..work.len()| k + i < samples.len() ==> work[k] == value(coeff, k, i as int)
+        invariant explains(coeff, samples, i as int)
+        decreases samples.len() - i
+    {
+        if work[0] != samples[i] { return false; }
+        proof {
+            assert samples[i] == value(coeff, 0, i as int);
+            assert explains(coeff, samples, i + 1);
+        }
+        if i + 1 == samples.len() { return true; }
+        let ok = prefix_step(&coeff, coeff.len(), samples.len() - 1, i, &mut work);
+        if !ok { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn discover(base: i128, delta: &[i128], samples: &[i128],
+                coeff: &mut [i128], work: &mut [i128]) -> bool {
+    if coeff.len() == 0 || coeff.len() != work.len() || samples.len() < coeff.len() {
+        return false;
+    }
+    if coeff.len() - 1 != delta.len() { return false; }
+    let fit = propose(&samples, &mut coeff);
+    if !fit || !proves(base, &delta, &coeff) { return false; }
+    replay(&samples, &coeff, &mut work)
+}
+
+pub fn scalar(coeff: &[i128], count: usize, work: &mut [i128]) -> Option<i128> {
+    if coeff.len() == 0 { return None; }
+    let mut width = if count < coeff.len() { count + 1 } else { coeff.len() };
+    while width > 1 && coeff[width - 1] == 0
+        invariant 1 <= width <= coeff.len()
+        invariant forall |j in width..coeff.len()| j > count || coeff[j] == 0
+        decreases width
+    {
+        width = width - 1;
+    }
+    proof {
+        trim(coeff@, width as int, count as int, 0, count as int);
+    }
+    if width == 1 {
+        proof { constant(coeff@.subrange(0, 1), count as int); }
+        return Some(coeff[0]);
+    }
+    if width > work.len() { return None; }
+    reduced(&coeff, width, count, &mut work)
+}
+
+fn reduced(c: &[i128], width: usize, count: usize, work: &mut [i128]) -> Option<i128>
+    requires 0 < width && width <= c.len() && width <= work.len()
+    requires forall |j in width..c.len()| j > count || c[j] == 0
+    ensures match result { Some(v) => v == value(c, 0, count as int), None => true, }
+{
+    let mut k: usize = 0;
+    while k < width
+        invariant k <= width && width <= c.len() && width <= work.len()
+        invariant forall |j in 0..k| work[j] == value(c, j, 0)
+        decreases width - k
+    {
+        work[k] = c[k];
+        k = k + 1;
+    }
+    let mut t: usize = 0;
+    while t < count
+        invariant t <= count && 0 < width && width <= c.len() && width <= work.len()
+        invariant forall |j in 0..width| j + t <= count ==> work[j] == value(c, j, t as int)
+        decreases count - t
+    {
+        let ok = prefix_step(&c, width, count, t, &mut work);
+        if !ok { return None; }
+        t = t + 1;
+    }
+    Some(work[0])
+}
+
+// Shrink the active portion of each successive row. Only entries j satisfying
+// j + t <= count can influence the final answer. This also avoids overflowing
+// on unrelated higher differences during replay of a finite trace.
+fn prefix_step(c: &[i128], width: usize, count: usize, t: usize, work: &mut [i128]) -> bool
+    requires 0 < width && width <= c.len() && width <= work.len() && t < count
+    requires forall |j in width..c.len()| j > count || c[j] == 0
+    requires forall |j in 0..width| j + t <= count ==> work[j] == value(c, j, t as int)
+    ensures result ==> forall |j in 0..width| j + t + 1 <= count ==> work[j] == value(c, j, t + 1)
+{
+    let mut i: usize = 0;
+    while i < width && i < count - t
+        invariant i <= width && width <= c.len() && width <= work.len()
+        invariant t < count && i <= count - t
+        invariant forall |j in 0..i| work[j] == value(c, j, t + 1)
+        invariant forall |j in i..width| j + t <= count ==> work[j] == value(c, j, t as int)
+        decreases width - i
+    {
+        let b = if i + 1 < width {
+            work[i + 1]
+        } else {
+            proof {
+                assert i + 1 == width;
+                zero_column(c@, width as int, count as int, t as int);
+                assert value(c, i + 1, t as int) == 0;
+            }
+            0i128
+        };
+        proof {
+            assert work[i] == value(c, i as int, t as int);
+            assert b == value(c, i + 1, t as int);
+        }
+        let v = match add(work[i], b) {
+            Some(q) => q,
+            None => { return false; },
+        };
+        proof { assert v == value(c, i as int, t + 1); }
+        work[i] = v;
+        i = i + 1;
+    }
+    true
+}
+
+pub fn certified(base: i128, delta: &[i128], coeff: &[i128],
+                 count: usize, work: &mut [i128]) -> Option<i128> {
+    if !proves(base, &delta, &coeff) { return None; }
+    proof { integral(base as int, delta@, coeff@, count as int); }
+    let y = scalar(&coeff, count, &mut work);
+    match y { Some(v) => Some(v), None => None, }
+}
+
+#[test]
+fn signed_limits() {
+    let pos = add(i128::MAX, 1);
+    let neg = add(i128::MIN, -1);
+    let sub = subtract(0, i128::MIN);
+    let zero = subtract(i128::MIN, i128::MIN);
+    assert pos == None;
+    assert neg == None;
+    assert sub == None;
+    assert zero == Some(0);
+}

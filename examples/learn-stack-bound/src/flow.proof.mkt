@@ -1,0 +1,189 @@
+lemma lookup(p: Seq<Op>, b: Seq<usize>, i: int)
+    requires p.len() == b.len() && 0 <= i && i < p.len()
+    requires forall |j in 0..p.len()| local(p,b,j as int)
+    requires forall |j in 0..p.len()| jump(p,b,j as int)
+    ensures local(p,b,i) && jump(p,b,i)
+{}
+
+lemma branched(p: Seq<Op>, b: Seq<usize>, i: int)
+    requires p.len() == b.len() && 0 <= i && i < p.len() && jump(p,b,i)
+    requires p[i].kind == 1 || p[i].kind == 2
+    ensures p[i].arg < p.len()
+    ensures p[p[i].arg].depth == p[i].depth && b[p[i].arg] == b[i]
+{}
+
+lemma tail(p: Seq<Op>, b: Seq<usize>, i: int)
+    requires p.len() == b.len() && 0 <= i && i < p.len() && jump(p,b,i)
+    requires p[i].kind == 7
+    ensures p[i].arg < p.len()
+    ensures p[p[i].arg].depth == 0 && b[p[i].arg] <= b[i]
+{}
+
+lemma transfer(p: Seq<Op>, b: Seq<usize>, i: int, j: int)
+    requires p.len() == b.len() && 0 <= i && i < p.len() && 0 <= j && j < p.len()
+    requires local(p,b,i) && jump(p,b,i)
+    requires p[i].kind != 3 && p[i].kind != 6
+    requires ((p[i].kind == 1 || p[i].kind == 2 || p[i].kind == 7) && j == p[i].arg)
+        || (p[i].kind != 1 && p[i].kind != 7 && j == i + 1)
+    ensures p[j].depth == frames::after(p[i]) && b[j] <= b[i]
+{
+    if p[i].kind == 7 {
+        assert p[i].depth == 0;
+        tail(p,b,i);
+    } else if p[i].kind == 1 || (p[i].kind == 2 && j == p[i].arg) {
+        branched(p,b,i);
+    } else {
+        assert j == i + 1;
+        assert p[i+1].depth == frames::after(p[i]) && b[i+1] == b[i];
+    }
+}
+
+lemma displacement(p: Seq<Op>, h: Seq<usize>, n: int)
+    requires 1 <= n && n <= h.len() && h[n-1] < p.len()
+    ensures frames::used(p,h,n) == frames::used(p,h,n-1) + frames::after(p[h[n-1]]) - p[h[n-1]].depth
+{
+    let i = h[n-1] as int;
+    if p[i].kind == 4 {
+        assert frames::used(p,h,n) == frames::used(p,h,n-1) + p[i].arg;
+    } else if p[i].kind == 5 {
+        assert frames::used(p,h,n) == frames::used(p,h,n-1) - p[i].arg;
+    } else {
+        assert frames::used(p,h,n) == frames::used(p,h,n-1);
+    }
+}
+
+lemma invoke(p: Seq<Op>, b: Seq<usize>, i: int, j: int)
+    requires p.len() == b.len() && 0 <= i && i < p.len() && 0 <= j && j < p.len()
+    requires jump(p,b,i) && p[i].kind == 3 && j == p[i].arg
+    ensures p[j].depth == 0 && b[j] + p[i].depth <= b[i]
+{
+    assert p[p[i].arg].depth == 0 && b[p[i].arg] + p[i].depth <= b[i];
+}
+
+lemma resume(p: Seq<Op>, h: Seq<usize>, link: Seq<usize>, k: int, r: int)
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+    requires h[k-1] < p.len() && h[k] < p.len()
+    requires p[h[k-1]].kind == 6 && link[k-1] == r && follows(p,h,link,k)
+    ensures 1 <= r && r < k && h[r-1] < p.len()
+    ensures p[h[r-1]].kind == 3 && h[k] == h[r-1] + 1 && link[k] == link[r-1]
+{}
+
+lemma ordinary(p: Seq<Op>, h: Seq<usize>, link: Seq<usize>, k: int)
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+    requires h[k-1] < p.len() && h[k] < p.len()
+    requires p[h[k-1]].kind != 3 && p[h[k-1]].kind != 6 && follows(p,h,link,k)
+    ensures link[k] == link[k-1]
+    ensures ((p[h[k-1]].kind == 1 || p[h[k-1]].kind == 2 || p[h[k-1]].kind == 7) && h[k] == p[h[k-1]].arg)
+        || (p[h[k-1]].kind != 1 && p[h[k-1]].kind != 7 && h[k] == h[k-1] + 1)
+{
+    if p[h[k-1]].kind == 1 || p[h[k-1]].kind == 7 {
+        assert h[k] == p[h[k-1]].arg;
+    } else if p[h[k-1]].kind == 2 {
+        assert h[k] == p[h[k-1]].arg || h[k] == h[k-1] + 1;
+    } else {
+        assert h[k] == h[k-1] + 1;
+    }
+}
+
+// Induction on the length of a concrete execution prefix. At a return
+// we also consult the strictly shorter prefix ending in the matching
+// call. No balanced-return or callee-displacement hypothesis is used.
+pub lemma from_entry(p: Seq<Op>, b: Seq<usize>, h: Seq<usize>, link: Seq<usize>, n: int)
+    requires p.len() == b.len() && p.len() > 0
+    requires forall |j in 0..p.len()| local(p,b,j as int)
+    requires forall |j in 0..p.len()| jump(p,b,j as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] < p.len() && p[h[0]].depth == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| follows(p,h,link,k as int)
+    ensures 0 <= frames::used(p,h,n) && frames::used(p,h,n) <= b[h[0]]
+    ensures 0 <= frames::used(p,h,link[n-1] as int)
+    ensures frames::used(p,h,link[n-1] as int) + b[h[n-1]] <= b[h[0]]
+    ensures frames::used(p,h,n) == frames::used(p,h,link[n-1] as int) + frames::after(p[h[n-1]])
+    ensures p[h[n-1]].kind == 6 && link[n-1] == 0 ==> frames::used(p,h,n) == 0
+    decreases n
+{
+    let j = h[n-1] as int;
+    let base = frames::used(p,h,link[n-1] as int);
+    assert 0 <= j && j < p.len();
+    lookup(p,b,j);
+    if n == 1 {
+        assert base == 0;
+        assert j == h[0];
+    } else {
+        from_entry(p,b,h,link,n-1);
+        let i = h[n-2] as int;
+        let prior = link[n-2] as int;
+        assert 0 <= i && i < p.len();
+        lookup(p,b,i);
+        assert follows(p,h,link,n-1);
+        if p[i].kind == 3 {
+            assert link[n-1] == n-1 && j == p[i].arg;
+            assert base == frames::used(p,h,n-1);
+            invoke(p,b,i,j);
+        } else if p[i].kind == 6 {
+            resume(p,h,link,n-1,prior);
+            from_entry(p,b,h,link,prior);
+            let caller = h[prior-1] as int;
+            assert 0 <= caller && caller < p.len();
+            lookup(p,b,caller);
+            assert p[caller].kind == 3 && j == caller + 1;
+            assert link[n-1] == link[prior-1];
+            assert frames::used(p,h,n-1) == frames::used(p,h,prior);
+            assert b[j] == b[caller] && p[j].depth == frames::after(p[caller]);
+        } else {
+            ordinary(p,h,link,n-1);
+            transfer(p,b,i,j);
+            assert link[n-1] == prior;
+        }
+    }
+    assert 0 <= base && base + b[j] <= b[h[0]];
+    assert frames::used(p,h,n-1) == base + p[j].depth;
+    displacement(p,h,n);
+}
+
+// The original single-entry interface is the entry-zero case.
+pub lemma bound(p: Seq<Op>, b: Seq<usize>, h: Seq<usize>, link: Seq<usize>, n: int)
+    requires p.len() == b.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| local(p,b,j as int)
+    requires forall |j in 0..p.len()| jump(p,b,j as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| follows(p,h,link,k as int)
+    ensures 0 <= frames::used(p,h,n) && frames::used(p,h,n) <= b[0]
+    ensures 0 <= frames::used(p,h,link[n-1] as int)
+    ensures frames::used(p,h,link[n-1] as int) + b[h[n-1]] <= b[0]
+    ensures frames::used(p,h,n) == frames::used(p,h,link[n-1] as int) + frames::after(p[h[n-1]])
+    ensures p[h[n-1]].kind == 6 && link[n-1] == 0 ==> frames::used(p,h,n) == 0
+{
+    from_entry(p,b,h,link,n);
+}
+
+lemma lookup_extent(p: Seq<Op>, i: int)
+    requires 0 <= i && i < p.len()
+    requires forall |k in 0..p.len()| fits(p,k as int)
+    ensures fits(p,i)
+{}
+
+
+// A positive kind-zero argument is the exclusive end of a stack
+// access above the current SP. Byte zero is at SP. Displacements below
+// entry SP are positive and one-based. Check an arbitrary touched byte.
+pub lemma byte_bound(p: Seq<Op>, b: Seq<usize>, h: Seq<usize>, link: Seq<usize>, n: int, offset: int)
+    requires p.len() == b.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| local(p,b,j as int)
+    requires forall |j in 0..p.len()| jump(p,b,j as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| follows(p,h,link,k as int)
+    requires forall |k in 0..p.len()| fits(p,k as int)
+    requires h[n-1] < p.len() && p[h[n-1]].kind == 0 && 0 <= offset && offset < p[h[n-1]].arg
+    ensures frames::used(p,h,link[n-1] as int) < frames::used(p,h,n) - offset
+    ensures frames::used(p,h,n) - offset <= b[0]
+{
+    bound(p,b,h,link,n);
+    let j = h[n-1] as int;
+    lookup(p,b,j);
+    lookup_extent(p,j);
+    assert p[j].arg <= p[j].depth;
+    assert frames::after(p[j]) == p[j].depth;
+}

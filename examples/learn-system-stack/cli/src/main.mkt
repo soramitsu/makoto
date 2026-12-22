@@ -1,0 +1,134 @@
+// Read a complete dyld_info listing. Require EOF before the 8 MiB limit.
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mut file = [0u8;4096];
+    let mut flag = [0u8;16];
+    let len = os_arg(1,&mut file);
+    let m = os_arg(2,&mut flag);
+    if len <= 0 || len > 4096 { return 2; }
+    let routes = m == 8 && flag[0] == 45 && flag[1] == 45 && flag[2] == 114 && flag[3] == 111
+                  && flag[4] == 117 && flag[5] == 116 && flag[6] == 101 && flag[7] == 115;
+    if m > 0 && !routes { return 2; }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 8388609);
+    if !reserved { return 4; }
+    let mut k = 0usize;
+    while k < 8388609
+        invariant k <= 8388609 && capacity(buf) >= 8388609
+        decreases 8388609 - k
+    {
+        if buf.len() >= 8388609 { return 4; }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 8388609 { return 4; }
+    let mut listing_file = [0u8;4096];
+    let mut entry = [0u8;128];
+    let f = os_arg(3,&mut listing_file);
+    let e = os_arg(4,&mut entry);
+    let mut generated = 0usize;
+    if f > 0 || e > 0 {
+        if f <= 0 || f > 4096 || e <= 0 || e > 128 || !routes { return 2; }
+        let n = read_file(&mut buf[0..8388609],&listing_file[0..f as usize]);
+        if buf.len() != 8388609 || n == 0 || n > 8388608 { return 4; }
+        generated = listing::owned(&buf[0..n],&entry[0..e as usize]);
+        if generated < 32 { return 1; }
+    }
+    if buf.len() != 8388609 { return 4; }
+    let i = read_file(&mut buf[0..8388609],&file[0..len as usize]);
+    if buf.len() != 8388609 || i == 0 || i > 8388608 { return 4; }
+    if !routes {
+        let malloc = image::audit(&buf[0..i],0,false,true);
+        let free = image::audit(&buf[0..i],0,true,true);
+        if malloc[0] == 0 || free[0] == 0 { return 1; }
+        print_str("closed malloc free ");
+        print_uint(malloc[2] as u64);
+        print_str(" ");
+        print_uint(free[2] as u64);
+        println();
+        return 0;
+    }
+    display(image::matrix(&buf[0..i],true),generated)
+}
+
+fn display(rows: [usize;80], generated: usize) -> u8
+    uses io
+{
+    let mut failed = false;
+    let mut i = 0usize;
+    print_str("conditional operation routines instructions peak live calls tails terminals returns");
+    println();
+    if generated >= 32 {
+        print_str("visitor generated caller ");
+        print_uint(generated as u64);
+        print_str(" ");
+        print_uint((generated-32) as u64);
+        println();
+    }
+    while i < 10
+        invariant i <= 10
+        decreases 10-i
+    {
+        if i < 2 { print_str("nano"); }
+        else if i < 4 { print_str("xzm"); }
+        else if i < 6 { print_str("xzm_tc"); }
+        else if i < 8 { print_str("xzm_pac"); }
+        else { print_str("xzm_tc_pac"); }
+        if i%2 == 0 { print_str(" malloc"); } else { print_str(" free"); }
+        let mut j = 0usize;
+        while j < 8
+            invariant j <= 8 && i < 10
+            decreases 8-j
+        {
+            print_str(" ");
+            print_uint(rows[8*i+j] as u64);
+            j = j+1;
+        }
+        if rows[8*i] == 0 { failed = true; }
+        else if generated >= 32 && i%2 == 1 {
+            // listing::owned charges the fixed 32-byte empty-link drop
+            // and zero for the separate tail to the _free stub.
+            let scoped = route::visible(generated,generated-32,rows[8*i+2],rows[8*i+3]);
+            match scoped {
+                None => { return 1; },
+                Some(v) => {
+                    print_str(" visitor_visible ");
+                    print_uint(v[0] as u64);
+                    print_str(" visitor_live ");
+                    print_uint(v[1] as u64);
+                },
+            }
+        }
+        println();
+        i = i+1;
+    }
+    if failed { return 1; }
+    0
+}
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    if buf.len() != 8388609 { return 0; }
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 { return 0; }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < 8388609
+        invariant i <= 8388609 && buf.len() == 8388609
+        decreases 8388609 - i
+    {
+        let m = os_read(h, &mut buf, i, 8388609 - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 8388609 { break; }
+        let count = m as usize;
+        if count > 8388609 - i { break; }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i > 8388608 || status < 0 { return 0; }
+    i
+}

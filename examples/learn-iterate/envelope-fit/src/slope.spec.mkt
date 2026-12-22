@@ -1,0 +1,131 @@
+#[derive(Copy)]
+pub struct Sample {
+    pub x: i32,
+    pub y: i32,
+}
+#[derive(Copy)]
+pub struct Rate {
+    pub rise: i64,
+    pub run: i64,
+    // The adjacent pair ending here attains the maximum.
+    pub at: usize,
+}
+pub spec fn dist(x: int, y: int) -> int {
+    if x < y { y - x } else { x - y }
+}
+pub spec fn safe(s: Rate) -> bool {
+    0 <= s.rise && s.rise <= 4294967295 && 0 < s.run && s.run <= 4294967295
+}
+pub spec fn ratio(a: Sample, b: Sample, s: Rate) -> bool {
+    b.x - a.x == s.run && dist(b.y as int, a.y as int) == s.rise
+}
+pub spec fn link(a: Sample, b: Sample, p: int, q: int) -> bool {
+    a.x < b.x && dist(a.y as int, b.y as int) * q <= p * (b.x - a.x)
+}
+pub spec fn fits(r: Seq<Sample>, p: int, q: int) -> bool {
+    p >= 0 && q > 0 && (forall |i in 1..r.len()| link(r[i - 1], r[i], p, q))
+}
+pub spec fn inferred(r: Seq<Sample>, s: Rate) -> bool {
+    safe(s)
+        && 0 < s.at
+        && s.at < r.len()
+        && ratio(r[s.at - 1], r[s.at], s)
+        && fits(r, s.rise as int, s.run as int)
+}
+
+/// Fit the smallest consistent Lipschitz constant. Supply at least
+/// two samples in strictly increasing order of input state.
+pub fn infer(r: &[Sample]) -> Option<Rate>
+    ensures match result {
+        Some(s) => inferred(r, s),
+        None => !ordered(r),
+    };
+example infer([Sample { x: -2, y: 1 }, Sample { x: 0, y: -2 }]) admits Some(Rate {
+    rise: 3,
+    run: 2,
+    at: 1,
+});
+example infer(
+    [Sample { x: 0, y: 1 }, Sample { x: 2, y: 3 }, Sample { x: 3, y: 8 }],
+) forbids Some(Rate { rise: 2, run: 2, at: 1 });
+pub spec fn ordered(r: Seq<Sample>) -> bool {
+    r.len() >= 2 && (forall |j in 1..r.len()| r[j - 1].x < r[j].x)
+}
+
+/// All four numerators share the positive denominator den.
+/// lo_at and hi_at name observations attaining the tight endpoints.
+#[derive(Copy)]
+pub struct Window {
+    pub lo: i128,
+    pub hi: i128,
+    pub center: i128,
+    pub radius: i128,
+    pub den: i64,
+    pub lo_at: usize,
+    pub hi_at: usize,
+}
+pub spec fn lower(a: Sample, s: Rate, x: int) -> int {
+    2 * (a.y * s.run - s.rise * dist(a.x as int, x))
+}
+pub spec fn upper(a: Sample, s: Rate, x: int) -> int {
+    2 * (a.y * s.run + s.rise * dist(a.x as int, x))
+}
+pub spec fn encloses(a: Sample, s: Rate, x: int, w: Window) -> bool {
+    lower(a, s, x) <= w.lo && w.hi <= upper(a, s, x)
+}
+pub spec fn centered(w: Window) -> bool {
+    w.den > 0 && w.radius >= 0 && w.lo == w.center - w.radius && w.hi == w.center + w.radius
+}
+spec fn witness(r: Seq<Sample>, s: Rate, x: int, w: Window) -> bool {
+    centered(w)
+        && w.den == 2 * s.run
+        && w.lo_at < r.len()
+        && w.hi_at < r.len()
+        && lower(r[w.lo_at], s, x) == w.lo
+        && upper(r[w.hi_at], s, x) == w.hi
+}
+pub spec fn tight(r: Seq<Sample>, s: Rate, x: int, w: Window) -> bool {
+    witness(r, s, x, w) && (forall |i in 0..r.len()| encloses(r[i], s, x, w))
+}
+spec fn around(r: Seq<Sample>, a: int, b: int, x: int) -> bool {
+    0 <= a
+        && a <= b
+        && b < r.len()
+        && b <= a + 1
+        && (a == 0 || r[a].x <= x)
+        && (b + 1 == r.len() || x <= r[b].x)
+        && (a == b || (r[a].x <= x && x <= r[b].x))
+}
+
+#[derive(Copy)]
+struct Cone {
+    lo: i128,
+    hi: i128,
+}
+spec fn limits(c: Cone) -> bool {
+    -36893488147419103232 <= c.lo && c.lo <= c.hi && c.hi <= 36893488147419103232
+}
+spec fn valid(c: Cone, a: Sample, s: Rate, x: int) -> bool {
+    limits(c) && 2 * c.lo == lower(a, s, x) && 2 * c.hi == upper(a, s, x)
+}
+/// Evaluate the intersection of all cones in linear or logarithmic time.
+pub fn predict(r: &[Sample], s: Rate, x: i32, fast: bool) -> Window
+    requires inferred(r, s)
+    ensures tight(r, s, x as int, result);
+example predict(
+    [Sample { x: -2, y: 1 }, Sample { x: 0, y: -2 }],
+    Rate { rise: 3, run: 2, at: 1 },
+    -1,
+    true,
+) admits Window { lo: -2, hi: -2, center: -2, radius: 0, den: 4, lo_at: 0, hi_at: 1 };
+example predict(
+    [Sample { x: -2, y: 1 }, Sample { x: 0, y: -2 }],
+    Rate { rise: 3, run: 2, at: 1 },
+    -1,
+    false,
+) forbids Window { lo: -2, hi: -2, center: 0, radius: 0, den: 4, lo_at: 0, hi_at: 1 };
+
+// A rational next state z/(2*s.run*k) obeys every observation.
+pub spec fn feasible(r: Seq<Sample>, s: Rate, x: int, k: int, z: int) -> bool {
+    k > 0 && (forall |i in 0..r.len()| lower(r[i], s, x) * k <= z && z <= upper(r[i], s, x) * k)
+}

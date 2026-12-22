@@ -1,0 +1,113 @@
+// Each pair replays the same sequence of inputs. Vary the upper bits for
+// the iteration count and the lower bits for the model's parameter.
+const PAIRS: u32 = 16;
+
+fn check(x: u16, n: u16) -> bool {
+    // Evaluate the doubled polynomials independently, without division.
+    let t = n as i64;
+    let a = x as i64;
+    let rising = 3 * t * (t - 1) + (10 - 4 * a) * t + 10 * a + 14;
+    let falling = -7 * t * (t - 1) + (4 - 6 * a) * t - 4;
+    let g = growth::forecast(x, n);
+    let d = decay::residual(x, n);
+    g == direct::forecast(x, n) && d == direct::residual(x, n)
+        && 2 * (g as i128) == (rising as i128) && 2 * (d as i128) == (falling as i128)
+}
+
+fn preflight() -> bool {
+    let parameters = [0u16, 1, 4, 17, 32768, 65535];
+    let counts = [0u16, 1, 2, 29, 30, 31, 32, 253, 254, 255, 256, 65535];
+    let mut i = 0usize;
+    while i < parameters.len()
+        invariant i <= parameters.len()
+        decreases parameters.len() - i
+    {
+        let mut j = 0usize;
+        while j < counts.len()
+            invariant j <= counts.len()
+            decreases counts.len() - j
+        {
+            if !check(parameters[i], counts[j]) { return false; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(limit: u16, calls: u32, seed: u32, falling: bool, optimized: bool,
+         checksum: &mut u64) -> i64
+    uses time
+    requires limit >= 3
+{
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let x = state as% u16;
+        let count = limit - (((state >> 16) % 4u32) as u16);
+        let value = if falling {
+            if optimized { direct::residual(x, count) } else { decay::residual(x, count) }
+        } else {
+            if optimized { direct::forecast(x, count) } else { growth::forecast(x, count) }
+        };
+        sum = sum *% 31u64 +% (value as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(limit: u16, calls: u32, falling: bool) -> bool
+    uses io, time
+    requires limit >= 3
+{
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let seed = i *% 1013904223u32 +% 7u32;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(limit, calls, seed, falling, first, &mut sa);
+        let b = batch(limit, calls, seed, falling, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if falling { print_str("polynomial decay "); } else { print_str("polynomial growth "); }
+        print_uint(limit as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" optimized "); } else { print_str(" generated "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !preflight() { return 1; }
+    print_str("pattern model length calls pair first generated_ms optimized_ms checksum");
+    println();
+    if !measure(32, 4194304, false) { return 2; }
+    if !measure(256, 2097152, false) { return 3; }
+    if !measure(32, 4194304, true) { return 4; }
+    if !measure(256, 2097152, true) { return 5; }
+    0
+}

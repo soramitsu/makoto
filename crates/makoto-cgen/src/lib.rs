@@ -42,6 +42,7 @@ mod walk;
 #[cfg(test)]
 mod emission_tests;
 
+pub use emit::{public_symbol, qualify_library_types};
 pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};
 pub use tasks::Runtime;
 pub use recipe::{

@@ -1,0 +1,214 @@
+fn simple(x: Port, key: usize) -> bool
+    ensures result == share(x, key as int)
+{
+    key < usize::MAX && x.kind != 9 && (x.kind == 3 || x.depth == 0)
+}
+fn one(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    i: usize,
+) -> bool
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == out.len() && i < p.len()
+    ensures result ==> covered(p, keys, pick, a, w, out, known as int, i as int)
+{
+    let x = p[i];
+    if x.owner >= a.len() || a[x.owner].live >= usize::MAX - x.depth {
+        return false;
+    }
+    let k = a[x.owner].live + x.depth;
+    let j = pick[i];
+    let h = out[i].head;
+    if j != usize::MAX {
+        return j < w.len()
+            && w[j].rank == usize::MAX
+            && w[j].peak < usize::MAX
+            && h == usize::MAX
+            && k <= known
+            && w[j].peak <= known - k;
+    }
+    if h > i
+        || out[h].head != h
+        || pick[h] != usize::MAX
+        || out[h].credit > x.depth
+        || k > out[h].keep
+        || out[h].keep == usize::MAX {
+        return false;
+    }
+    h == i || (simple(x, keys[i]) && simple(p[h], keys[h]) && keys[i] == keys[h])
+}
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+) -> usize {
+    let n = p.len();
+    if n != keys.len() || n != pick.len() || n != out.len() || known == usize::MAX {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        invariant forall |j in 0..i| covered(p, keys, pick, a, w, out, known as int, j as int)
+        decreases n - i
+    {
+        if !one(&p, &keys, &pick, &a, &w, &out, known, i) {
+            return usize::MAX;
+        }
+        i = i + 1;
+    }
+    known
+}
+fn locate(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    index: &mut [usize],
+    i: usize,
+    fast: bool,
+) -> usize
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == index.len() && i < p.len()
+    ensures result <= i && index.len() == old(index).len()
+{
+    if !simple(p[i], keys[i]) {
+        return i;
+    }
+    let n = p.len();
+    let mut pos = (keys[i] / 4) % n;
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n && pos < n && index.len() == n
+        decreases n - j
+    {
+        if fast {
+            let h = index[pos];
+            if h >= i {
+                index[pos] = i;
+                return i;
+            }
+            if keys[h] == keys[i] {
+                return h;
+            }
+            pos = if pos + 1 == n { 0usize } else { pos + 1 };
+        } else {
+            if j == i {
+                return i;
+            }
+            if j < i && keys[j] == keys[i] && pick[j] == usize::MAX && simple(p[j], keys[j]) {
+                return j;
+            }
+        }
+        j = j + 1;
+    }
+    i
+}
+pub fn solve(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &mut [Term],
+    index: &mut [usize],
+    fast: bool,
+) -> usize {
+    let n = p.len();
+    if n != keys.len() || n != pick.len() || n != out.len() || n != index.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && index.len() == n
+        decreases n - i
+    {
+        index[i] = usize::MAX;
+        i = i + 1;
+    }
+    let mut known = 0usize;
+    i = 0;
+    while i < n
+        invariant i <= n && out.len() == n && index.len() == n
+        decreases n - i
+    {
+        let x = p[i];
+        if x.owner >= a.len() || a[x.owner].live >= usize::MAX - x.depth {
+            return usize::MAX;
+        }
+        let k = a[x.owner].live + x.depth;
+        let j = pick[i];
+        if j != usize::MAX {
+            if j >= w.len() || w[j].peak >= usize::MAX - k {
+                return usize::MAX;
+            }
+            let high = k + w[j].peak;
+            if high > known {
+                known = high;
+            }
+            out[i] = Term { head: usize::MAX, keep: k, credit: x.depth };
+        } else {
+            let h = locate(&p, &keys, &pick, &mut index, i, fast);
+            out[i] = Term { head: h, keep: k, credit: x.depth };
+            if h < i {
+                let old_head = out[h];
+                out[h] = Term {
+                    head: h,
+                    keep: if old_head.keep < k { k } else { old_head.keep },
+                    credit: if old_head.credit > x.depth { x.depth } else { old_head.credit },
+                };
+            }
+        }
+        i = i + 1;
+    }
+    check(&p, &keys, &pick, &a, &w, &out, known)
+}
+fn sample(fast: bool) -> bool {
+    let a = [Entry { live: 96, via: 0 }, Entry { live: 8, via: 1 }];
+    let p = [
+        Port { owner: 0, slot: 0, depth: 24, kind: 3 },
+        Port { owner: 1, slot: 1, depth: 8, kind: 3 },
+        Port { owner: 1, slot: 2, depth: 8, kind: 3 },
+        Port { owner: 1, slot: 3, depth: 16, kind: 8 },
+        Port { owner: 0, slot: usize::MAX, depth: 0, kind: 9 },
+        Port { owner: 0, slot: 4, depth: 32, kind: 3 },
+    ];
+    let mut keys = [4usize, 28, 4, 4, usize::MAX, 4];
+    let pick = [usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX, 0usize];
+    let w = [Label { rank: usize::MAX, peak: 48, hop: usize::MAX, port: usize::MAX }];
+    let mut t = [Term { head: 0, keep: 0, credit: 0 }; 6];
+    let mut idx = [0usize; 6];
+    let k = solve(&p, &keys, &pick, &a, &w, &mut t, &mut idx, fast);
+    if k != 176
+        || t[0].keep != 120
+        || t[0].credit != 8
+        || t[1].head != 1
+        || t[2].head != 0
+        || t[3].head != 3
+        || t[4].head != 4 {
+        return false;
+    }
+    if check(&p, &keys, &pick, &a, &w, &t, 175) != usize::MAX {
+        return false;
+    }
+    let saved = t[0];
+    t[0] = Term { head: 0, keep: 119, credit: 8 };
+    if check(&p, &keys, &pick, &a, &w, &t, k) != usize::MAX {
+        return false;
+    }
+    t[0] = Term { head: 0, keep: 120, credit: 9 };
+    if check(&p, &keys, &pick, &a, &w, &t, k) != usize::MAX {
+        return false;
+    }
+    t[0] = saved;
+    keys[2] = 28;
+    check(&p, &keys, &pick, &a, &w, &t, k) == usize::MAX
+}
+example sample(true) admits true;
+example sample(false) admits true;

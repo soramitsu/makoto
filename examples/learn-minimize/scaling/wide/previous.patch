@@ -1,0 +1,480 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -3,6 +3,8 @@
+ //! a full-width axis has maximum offset u128::MAX, not a representable length.
+ //! Models choose queries. Only measured values can win or stop the search.
+ 
++use std::collections::HashMap;
++
+ // Reserve space for short runs without trusting an unbounded user budget.
+ const INITIAL_CAPACITY: usize = 128;
+ 
+@@ -458,9 +460,9 @@
+ // one place, the observation log, rather than duplicating every wide input.
+ struct Visited {
+     keys: Vec<u128>,
+-    // Buckets contain indices into keys and the observation log. Keep
+-    // the number of slots a power of two and the load at most 1/2.
+-    heads: Vec<usize>,
++    // Each key maps to a chain of indices into the observation log. No
++    // iteration over the map influences the order of generated points.
++    heads: HashMap<u128, usize>,
+     previous: Vec<usize>,
+ }
+ 
+@@ -471,7 +473,7 @@
+         let capacity = budget.min(INITIAL_CAPACITY);
+         Self {
+             keys: Vec::with_capacity(capacity),
+-            heads: vec![Self::END; (capacity * 2).max(2).next_power_of_two()],
++            heads: HashMap::with_capacity(capacity),
+             previous: Vec::with_capacity(capacity),
+         }
+     }
+@@ -482,9 +484,7 @@
+     }
+ 
+     fn term(j: usize, x: u128) -> u128 {
+-        // A u128 slice index is less than isize::MAX, so its odd
+-        // weight fits in usize. Only the product can wrap.
+-        x.wrapping_mul((2 * j + 1) as u128)
++        x.wrapping_mul(2 * j as u128 + 1)
+     }
+ 
+     fn key(x: &[u128]) -> u128 {
+@@ -493,43 +493,30 @@
+             .fold(0u128, |sum, (j, &v)| sum.wrapping_add(Self::term(j, v)))
+     }
+ 
+-    // Fold high and low bits before mixing the sum into a bucket.
+-    // Inputs with matching sums still require exact comparison.
+-    fn bucket(key: u128, len: usize) -> usize {
+-        let folded = key as u64 ^ ((key >> 64) as u64).rotate_left(23);
+-        (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.trailing_zeros())) as usize
+-    }
+-
+-    fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+-        let mut i = self.heads[Self::bucket(key, self.heads.len())];
+-        while i != Self::END {
+-            if self.keys[i] == key && model.observations[i].input == x {
++    fn matches(model: &Surrogate, x: &[u128], previous: &[usize], mut index: usize) -> bool {
++        while index != Self::END {
++            if model.observations[index].input == x {
+                 return true;
+             }
+-            i = self.previous[i];
++            index = previous[index];
+         }
+         false
+     }
+ 
++    fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
++        self.heads
++            .get(&key)
++            .is_some_and(|&index| Self::matches(model, x, &self.previous, index))
++    }
++
+     fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+         debug_assert_eq!(key, Self::key(x));
+-        if self.contains(model, x, key) {
++        let head = self.heads.entry(key).or_insert(Self::END);
++        if Self::matches(model, x, &self.previous, *head) {
+             return false;
+         }
+-        if 2 * self.keys.len() == self.heads.len() {
+-            // Doubling adds one index bit. Relink the existing entries
+-            // using only their saved keys, without reading wide inputs.
+-            let len = self.heads.len() * 2;
+-            self.heads.fill(Self::END);
+-            self.heads.resize(len, Self::END);
+-            for (i, &prior) in self.keys.iter().enumerate() {
+-                let slot = Self::bucket(prior, len);
+-                self.previous[i] = std::mem::replace(&mut self.heads[slot], i);
+-            }
+-        }
+-        let slot = Self::bucket(key, self.heads.len());
+-        self.previous
+-            .push(std::mem::replace(&mut self.heads[slot], self.keys.len()));
++        self.previous.push(*head);
++        *head = self.keys.len();
+         self.keys.push(key);
+         true
+     }
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -595,13 +595,8 @@
+ #[derive(Clone, Copy)]
+ enum Directions {
+     Random,
+-    AfterPreview,
+-    AfterReview,
+-    Balanced {
+-        radius: f64,
+-        stride: f64,
+-        period: usize,
+-    },
++    Pending,
++    Balanced { radius: f64, stride: f64 },
+ }
+ 
+ // Randomly project the box onto balanced directions. The early search
+@@ -640,11 +635,6 @@
+         signs
+     };
+     const WINDOW: usize = 64;
+-    const RECOVERY_DIRECTIONS: Directions = Directions::Balanced {
+-        radius: 0.045,
+-        stride: 0.14,
+-        period: Self::PROBES,
+-    };
+     const RECOVERY: usize = 4 * Self::WINDOW;
+     const DELAYED: usize = 4 * MAX_PERIOD;
+     const PROBES: usize = 16;
+@@ -663,24 +653,12 @@
+             .map(|p| p.value.abs_diff(initial))
+             .max()?;
+         let joint = log[3 + BLOCK].value.min(log[4 + BLOCK].value);
+-        if peak as f64 * dimension as f64 <= 8. * spread as f64 {
++        if peak as f64 * dimension as f64 <= 8. * spread as f64
++            || initial.saturating_sub(joint) > peak.saturating_mul(8)
++        {
+             return None;
+         }
+         let window = &log[3 + BLOCK + 2..];
+-        let strong_fit = initial.saturating_sub(joint) > peak.saturating_mul(BLOCK as u128);
+-        // A large first gain normally favors local fits. On a wide box,
+-        // reconsider if the next half-window has lost the entire gain
+-        // on at least one trial and failed to beat the first half’s winner.
+-        if strong_fit {
+-            if log.len() != Self::WINDOW || dimension <= 2 * Self::RECOVERY {
+-                return None;
+-            }
+-            let (early, recent) = log.split_at(Self::WINDOW / 2);
+-            let winner = early.iter().map(|p| p.value).min()?;
+-            if recent.iter().any(|p| p.value < winner) || recent.iter().all(|p| p.value < initial) {
+-                return None;
+-            }
+-        }
+         let low = window.iter().map(|p| p.value).min()?;
+         let high = window.iter().map(|p| p.value).max()?;
+         let range = high - low;
+@@ -730,14 +708,24 @@
+             // the midpoint. Earlier switches have sampled fewer axes.
+             center: if log.len() == Self::RECOVERY && dimension <= Self::DELAYED {
+                 let incumbent = log.iter().min_by_key(|p| p.value)?;
+-                Self::between(incumbent, &log[0])
++                Center::Proposed(
++                    incumbent
++                        .input
++                        .iter()
++                        .zip(&log[0].input)
++                        .map(|(&a, &b)| a.midpoint(b))
++                        .collect(),
++                )
+             } else {
+                 Center::Measured(0)
+             },
+             preview: false,
+             blend_after: None,
+-            directions: if start == Self::RECOVERY || strong_fit {
+-                Self::RECOVERY_DIRECTIONS
++            directions: if start == Self::RECOVERY {
++                Directions::Balanced {
++                    radius: 0.045,
++                    stride: 0.14,
++                }
+             } else {
+                 Directions::Random
+             },
+@@ -749,12 +737,9 @@
+         let origin = self.center.input(model);
+         let recovery = matches!(self.directions, Directions::Balanced { .. });
+         // For a recovery start, spread the shuffled axes evenly over the
+-        // nonconstant columns. Across a cycle, a second Walsh pattern
++        // nonconstant columns. Across 16 batches, a second Walsh pattern
+         // flips signs within a column so the same axes need not move together.
+-        let phase = match self.directions {
+-            Directions::Balanced { period, .. } => self.batch % period,
+-            _ => 0,
+-        };
++        let phase = self.batch % Self::PROBES;
+         if recovery && phase == 0 {
+             self.cycle_seed = word(rng) as u64;
+         }
+@@ -775,28 +760,21 @@
+                 2 + word(rng) as usize % (2 * width)
+             };
+             self.columns[j] = column as u8;
+-        }
++            self.signs[j] = Self::SIGNS[column];
+ 
+-        // The random stream must follow the shuffled axes. Once columns
+-        // are assigned, build the probe tables in coordinate order.
+-        // Fixed axes have zero span, so both choices and key terms are zero.
+-        let inputs = spans.iter().zip(origin).zip(&self.columns);
+-        let outputs = self.signs.iter_mut().zip(&mut self.choices);
+-        for (j, (input, output)) in inputs.zip(outputs).enumerate() {
+-            let ((&span, &x), &column) = input;
+-            let (signs, choices) = output;
+-            let column = column as usize;
+-            *signs = Self::SIGNS[column];
+-            let step = if span == first {
++            let step = if spans[j] == first {
+                 common_step
+             } else {
+-                (span as f64 * radius).round() as u128
++                (spans[j] as f64 * radius).round() as u128
+             };
+-            *choices = [x.saturating_add(step).min(span), x.saturating_sub(step)];
++            self.choices[j] = [
++                origin[j].saturating_add(step).min(spans[j]),
++                origin[j].saturating_sub(step),
++            ];
+             // All axes sharing a column choose together. Fold the random
+             // sign into the two possible contributions to the visited key.
+             let pair = &mut contributions[column >> 1];
+-            for (i, &x) in choices.iter().enumerate() {
++            for (i, &x) in self.choices[j].iter().enumerate() {
+                 let key = &mut pair[i ^ (column & 1)];
+                 *key = key.wrapping_add(Visited::term(j, x));
+             }
+@@ -813,7 +791,7 @@
+ 
+     fn scales(&self, dimension: usize) -> (f64, f64) {
+         let t = (self.batch * (Self::PROBES + 1)) as f64 / dimension as f64;
+-        if let Directions::Balanced { radius, stride, .. } = self.directions {
++        if let Directions::Balanced { radius, stride } = self.directions {
+             // Take longer steps at first, then shrink twice as fast
+             // after roughly one measurement per axis.
+             let decay = 1. + 4. * t + 4. * (t - 1.).max(0.);
+@@ -854,91 +832,30 @@
+         )
+     }
+ 
+-    fn between(a: &Observation, b: &Observation) -> Center {
+-        Center::Proposed(
+-            a.input
+-                .iter()
+-                .zip(&b.input)
+-                .map(|(&x, &y)| x.midpoint(y))
+-                .collect(),
+-        )
+-    }
+-
+-    // A delayed sweep may have found useful coordinates before it slowed.
+-    // Compare equal intervals, requiring several separate wins early in
+-    // the middle interval so that an isolated late jump does not qualify.
+-    fn slowing_sweep(log: &[Observation]) -> bool {
+-        debug_assert_eq!(log.len(), Self::DELAYED);
+-        let interval = Self::DELAYED / 3;
+-        let best = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+-        let first = best(&log[..interval]);
+-        let mut current = first;
+-        let mut wins = 0;
+-        for p in &log[interval..interval + Self::WINDOW] {
+-            if p.value < current {
+-                current = p.value;
+-                wins += 1;
+-            }
+-        }
+-        if wins < Self::WINDOW / Self::PROBES {
+-            return false;
+-        }
+-        let middle = current.min(best(&log[interval + Self::WINDOW..2 * interval]));
+-        let gain = first - middle;
+-        let initial = best(&log[..3]);
+-        let peak = log[3..3 + BLOCK]
+-            .iter()
+-            .map(|p| p.value.abs_diff(initial))
+-            .max()
+-            .unwrap();
+-        gain > peak.saturating_mul(2) && middle.saturating_sub(best(&log[2 * interval..])) < gain
+-    }
+-
+-    // Review only measured centers. A provisional first center shifts both
+-    // indices. The two paths below share a trend of improving probe winners
+-    // and a third center that loses to its own probes.
+-    fn review_fit(&self, log: &[Observation]) -> Directions {
++    // The probes keep finding better directions, but the second center's
++    // improvement over the initial sweep reverses on the next fit. Check only
++    // measured centers. A provisional first center shifts both indices.
++    fn conflicting_fit(&self, log: &[Observation]) -> bool {
+         let third = log.len() - 1;
+         let second = third - (Self::PROBES + 1);
+         let best = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+-        let first_batch = &log[self.start..self.start + Self::PROBES];
+-        let second_batch = &log[second - Self::PROBES..second];
+-        let first_probe = best(first_batch);
+-        let second_probe = best(second_batch);
+-        let third_probe = best(&log[third - Self::PROBES..third]);
+-        if third_probe >= second_probe
+-            || second_probe >= first_probe
+-            || log[third].value <= third_probe
++        if log[second].value >= best(&log[..self.start])
++            || log[third].value <= log[second].value
++            || log[third].value <= best(&log[..second])
+         {
+-            return Directions::Random;
++            return false;
+         }
+-        let prior = best(&log[..self.start]);
+-        if log[second].value < prior {
+-            // The second fit won, but the third gave back over half the gain.
+-            let strongest = log[second].value.min(third_probe);
+-            if log[third].value > log[second].value
+-                && log[third].value > best(&log[..second])
+-                && log[third].value > log[0].value.midpoint(strongest)
+-            {
+-                return Directions::AfterReview;
+-            }
+-        } else if first_probe < log[0].value
+-            && third_probe < prior
+-            && second_batch
+-                .iter()
+-                .filter(|p| p.value < log[0].value)
+-                .count()
+-                <= Self::PROBES / 4
+-        {
+-            // Only a few probes improve the midpoint. A new winner is weak
+-            // if its gain is less than half the early local cost range.
+-            let window = &log[3 + BLOCK + 2..self.start];
+-            let range = window.iter().map(|p| p.value).max().unwrap() - best(window);
+-            if (log[0].value - third_probe).saturating_mul(2) < range {
+-                return Directions::AfterPreview;
+-            }
+-        }
+-        Directions::Random
++        let first_probe = best(&log[self.start..self.start + Self::PROBES]);
++        let second_probe = best(&log[second - Self::PROBES..second]);
++        let third_probe = best(&log[third - Self::PROBES..third]);
++        // A mild reversal can still leave a productive fit. Require
++        // the third center to give back over half the gain from the
++        // midpoint to the better of the second center and last probe win.
++        let strongest = log[second].value.min(third_probe);
++        third_probe < second_probe
++            && second_probe < first_probe
++            && log[third].value > third_probe
++            && log[third].value > log[0].value.midpoint(strongest)
+     }
+ 
+     fn next(
+@@ -950,26 +867,11 @@
+         seen: &Visited,
+     ) -> Option<(Vec<u128>, u128)> {
+         let log = &model.observations;
+-        let wide = axes.len() > 2 * Self::RECOVERY;
+-        if self.start == Self::DELAYED
+-            && wide
+-            && log.len() == self.start
+-            && Self::slowing_sweep(log)
+-        {
+-            self.center = Self::between(&log[0], &log[best]);
+-            // A longer sign cycle separates up to 64 axes per column.
+-            self.directions = Directions::Balanced {
+-                radius: 0.045,
+-                stride: 0.14,
+-                period: Self::WINDOW,
+-            };
+-        }
+         // After an incomplete sweep, check the first three centers only
+         // if all were measured and nothing beat the pre-switch winner.
+         // On a strict reversal, return to the middle center and regroup
+         // the axes, keeping the probe radius schedule's initial scale.
+         if self.start == Self::DELAYED
+-            && matches!(self.directions, Directions::Random)
+             && axes.len() > self.start
+             && best < self.start
+             && self.rows == 0
+@@ -984,34 +886,22 @@
+                 self.directions = Directions::Balanced {
+                     radius: 0.035,
+                     stride: 0.14,
+-                    period: Self::PROBES,
+                 };
+                 self.center = Center::Measured(second);
+                 self.cycle_seed = word(rng) as u64;
+             }
+         }
+-        if self.start == Self::WINDOW && wide && self.rows == 0 {
+-            if self.batch == Self::PREVIEW_BATCH
+-                && self.blend_after.is_none()
+-                && matches!(self.directions, Directions::Random)
++        // Preserve the early trajectory, including any provisional step.
++        // Regroup only when 256 calls cannot cover half the movable axes.
++        if self.start == Self::WINDOW && axes.len() > 2 * Self::RECOVERY && self.rows == 0 {
++            if self.batch == 3 && self.blend_after.is_none() && self.conflicting_fit(log) {
++                self.directions = Directions::Pending;
++            } else if self.batch == Self::REVIEW_BATCH
++                && matches!(self.directions, Directions::Pending)
+             {
+-                self.directions = self.review_fit(log);
+-            }
+-            // Finish a pending provisional step and its batch before moving
+-            // the center. An earlier strong fit gets until the 256-call review.
+-            let regroup = match self.directions {
+-                Directions::AfterPreview if !self.preview => {
+-                    self.center = Self::between(&log[log.len() - 1], &log[best]);
+-                    true
+-                }
+-                Directions::AfterReview => self.batch == Self::REVIEW_BATCH,
+-                _ => false,
+-            };
+-            if regroup {
+                 self.directions = Directions::Balanced {
+                     radius: 0.035,
+                     stride: 0.12,
+-                    period: Self::PROBES,
+                 };
+                 self.cycle_seed = word(rng) as u64;
+             }
+@@ -1109,39 +999,21 @@
+         if norm == 0. {
+             return None;
+         }
++        let mut x = self.center.input(model).to_vec();
+         // Equal spans and columns imply identical step magnitudes.
+         // Cache one magnitude per column for the first active span.
+         let first = model.spans[axes[0]];
+         let steps = values.map(|v| (first as f64 * stride * v / norm).abs().round() as u128);
+-        // Keep the shuffled order for the norm above, but write the new
+-        // center in one pass over adjacent coordinates. Fixed axes have
+-        // span zero so neither direction can move them.
+-        let x = self
+-            .center
+-            .input(model)
+-            .iter()
+-            .zip(&model.spans)
+-            .zip(&self.columns)
+-            .map(|((&v, &span), &column)| {
+-                let idx = (column >> 1) as usize;
+-                let amount = if span == first {
+-                    steps[idx]
+-                } else {
+-                    (span as f64 * stride * values[idx] / norm).abs().round() as u128
+-                };
+-                // Descend against the contrast unless the column is
+-                // flipped. Either direction gives the same zero step
+-                // when the contrast vanishes.
+-                let positive = values[idx] > 0.;
+-                let lo = v.saturating_sub(amount);
+-                let hi = v.saturating_add(amount).min(span);
+-                if positive ^ (column & 1 == 1) {
+-                    lo
+-                } else {
+-                    hi
+-                }
+-            })
+-            .collect();
++        for &j in axes {
++            let direction = downhill(&j);
++            let span = model.spans[j];
++            let amount = if span == first {
++                steps[(self.columns[j] >> 1) as usize]
++            } else {
++                (span as f64 * stride * direction / norm).abs().round() as u128
++            };
++            x[j] = offset(x[j], span, direction < 0., amount);
++        }
+         Some(x)
+     }
+ }

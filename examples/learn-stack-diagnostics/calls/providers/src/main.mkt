@@ -1,0 +1,221 @@
+use span::Step;
+use span::Limit;
+use frontier::Port;
+use frontier::Program;
+use frontier::Entry;
+
+#[derive(Copy)]
+struct Quote {
+    room: usize,
+    key: usize,
+}
+
+// The critical receipt is a lower bound on every successful
+// provision for this same table of declared candidate peaks.
+spec fn tight(a: Seq<Entry>, x: Port, g: Program, room: int) -> bool {
+    x.owner < a.len() && a[x.owner].live as int + x.depth + g.report.peak == room
+}
+fn total(a: &[Entry], x: Port, g: Program) -> usize
+    ensures result < usize::MAX ==> tight(a, x, g, result as int)
+{
+    if x.owner >= a.len() {
+        return usize::MAX;
+    }
+    let start = a[x.owner].live;
+    if x.depth >= usize::MAX - start {
+        return usize::MAX;
+    }
+    let held = start + x.depth;
+    if g.report.peak >= usize::MAX - held {
+        return usize::MAX;
+    }
+    held + g.report.peak
+}
+fn quote(a: &[Entry], ports: &[Port], bank: &[Program], p: &[Step], d: &[usize]) -> Quote
+    ensures result.room < usize::MAX ==> ports.len() == bank.len() && result.key < bank.len()
+    ensures result.room < usize::MAX
+        ==> tight(a, ports[result.key], bank[result.key], result.room as int)
+    ensures result.room < usize::MAX
+        ==> forall |i in 0..bank.len()|
+            frontier::assigned(a, ports[i], bank[i], p.len(), result.room as int)
+{
+    let bad = Quote { room: usize::MAX, key: 0 };
+    if bank.len() == 0 || bank.len() != ports.len() {
+        return bad;
+    }
+    let mut i = 0usize;
+    let mut best = 0usize;
+    let mut at = 0usize;
+    while i < bank.len()
+        invariant i <= bank.len() && at < bank.len()
+        decreases bank.len() - i
+    {
+        let n = total(&a, ports[i], bank[i]);
+        if n > best {
+            at = i;
+            best = n;
+        }
+        i = i + 1;
+    }
+    if best == usize::MAX
+        || total(&a, ports[at], bank[at]) != best
+        || !frontier::provide(&a, &ports, best, &bank, &p, &d) {
+        return bad;
+    }
+    Quote { room: best, key: at }
+}
+fn test_bank() -> bool {
+    let u = usize::MAX;
+    let a = [Entry { live: 0, via: u }, Entry { live: 48, via: 0 }];
+    let x = Port { owner: 1, slot: 2, depth: 16, kind: 3 };
+    let y = Port { owner: 0, slot: 0, depth: 32, kind: 7 };
+    let ports = [x, y];
+    let g = Program { port: x, first: 0, len: 3, report: Limit { peak: 16, held: u } };
+    let h = Program { port: y, first: 3, len: 1, report: Limit { peak: 0, held: u } };
+    let bank = [g, h];
+    let p = [
+        Step { kind: 4, arg: 16, bytes: 16 },
+        Step { kind: 5, arg: 16, bytes: 16 },
+        Step { kind: 6, arg: 0, bytes: 0 },
+        Step { kind: 1, arg: 0, bytes: 0 },
+    ];
+    let d = [0usize, 16, 0, 0];
+    let t = quote(&a, &ports, &bank, &p, &d);
+    let bad = [g, Program { port: y, first: 2, len: 1, report: h.report }];
+    let forged = [Entry { live: 0, via: u }, Entry { live: u - 32, via: 0 }];
+    t.room == 80
+        && t.key == 0
+        && !frontier::provide(&a, &ports, 79, &bank, &p, &d)
+        && frontier::provide(&a, &ports, 80, &bank, &p, &d)
+        && quote(&a, &ports, &bad, &p, &d).room == u
+        && quote(&a, &ports, &bank[0..1], &p, &d).room == u
+        && quote(&forged, &ports, &bank, &p, &d).room == u
+}
+example test_bank() admits true;
+
+// Synthetic workload. Revalidate after every group of sixteen to
+// bound the lifetime of the quote. Both orders test identical rooms.
+fn workload(
+    a: &[Entry],
+    ports: &[Port],
+    bank: &[Program],
+    p: &[Step],
+    d: &[usize],
+    shift: usize,
+    fast: bool,
+) -> usize {
+    if shift > 15 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut need = usize::MAX;
+    let mut sum = 0usize;
+    while i < 65536
+        invariant i <= 65536 && sum <= i * 256
+        decreases 65536 - i
+    {
+        if fast && i % 16 == 0 {
+            let t = quote(&a, &ports, &bank, &p, &d);
+            if t.room == usize::MAX {
+                return 0;
+            }
+            need = t.room;
+        }
+        let room = (i + shift) % 256;
+        let yes = if fast {
+            room >= need
+        } else {
+            frontier::provide(&a, &ports, room, &bank, &p, &d)
+        };
+        if yes {
+            sum = sum + room + 1;
+        }
+        i = i + 1;
+    }
+    sum
+}
+fn timed(
+    a: &[Entry],
+    ports: &[Port],
+    bank: &[Program],
+    p: &[Step],
+    d: &[usize],
+    shift: usize,
+    fast: bool,
+) -> usize
+    uses io, time
+{
+    let start = os_steady_ms();
+    let sum = workload(&a, &ports, &bank, &p, &d, shift, fast);
+    let end = os_steady_ms();
+    if start < 0 || end < start {
+        return 0;
+    }
+    print_uint(shift as u64);
+    if fast {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_int(end - start);
+    print_str(" ");
+    print_uint(sum as u64);
+    println();
+    sum
+}
+fn main() -> u8
+    uses io, time
+{
+    if !test_bank() {
+        return 1;
+    }
+    let a = [Entry { live: 0, via: usize::MAX }];
+    let p = [
+        Step { kind: 4, arg: 32, bytes: 32 },
+        Step { kind: 5, arg: 32, bytes: 32 },
+        Step { kind: 6, arg: 0, bytes: 0 },
+    ];
+    let d = [0usize, 32, 0];
+    let lim = Limit { peak: 32, held: usize::MAX };
+    let x = Port { owner: 0, slot: 0, depth: 0, kind: 3 };
+    let mut ports = [x; 64];
+    let mut bank = [Program { port: x, first: 0, len: 3, report: lim }; 64];
+    let mut i = 0usize;
+    while i < 64
+        invariant i <= 64
+        decreases 64 - i
+    {
+        let y = Port { owner: 0, slot: i, depth: (i % 8) * 16, kind: 3 };
+        ports[i] = y;
+        bank[i] = Program { port: y, first: 0, len: 3, report: lim };
+        i = i + 1;
+    }
+    let t = quote(&a, &ports, &bank, &p, &d);
+    if t.room != 144 {
+        return 2;
+    }
+    i = 0;
+    while i < 256
+        invariant i <= 256
+        decreases 256 - i
+    {
+        if frontier::provide(&a, &ports, i, &bank, &p, &d) != (i >= t.room) {
+            return 3;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let fast = i % 2 == 1;
+        let left = timed(&a, &ports, &bank, &p, &d, i, fast);
+        let right = timed(&a, &ports, &bank, &p, &d, i, !fast);
+        if left == 0 || left != right {
+            return 4;
+        }
+        i = i + 1;
+    }
+    0
+}

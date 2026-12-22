@@ -1,0 +1,268 @@
+use lapse::Fit;
+
+// Independent oracle. Search observation pairs in lexicographic order.
+fn earliest(log: &[usize]) -> usize {
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let mut j = i + 1;
+        while j < log.len()
+            invariant j <= log.len()
+            decreases log.len() - j
+        {
+            if log[i] == log[j] {
+                return i;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+fn check_pair(
+    log: &[usize],
+    order: &[usize],
+    rank: &[usize],
+    f: Fit,
+    i: usize,
+    j: usize,
+    cut: usize,
+) -> bool
+    requires lapse::learned(log, order, rank, f)
+    requires i < log.len() && j < log.len()
+{
+    let d = lapse::reach(&log, &order, &rank, f, i, j);
+    if (d > 0) != (i < j || j >= cut) {
+        return false;
+    }
+    let limit = if d == 0 { f.count } else { d };
+    let mut x = log[i];
+    let mut k = 0usize;
+    while k < limit
+        invariant k <= limit
+        decreases limit - k
+    {
+        x = lapse::successor(&order, &rank, f, x);
+        if x == log[j] && (d == 0 || k + 1 != d) {
+            return false;
+        }
+        k = k + 1;
+    }
+    d == 0 || x == log[j]
+}
+
+fn validate(log: &[usize], fast: bool) -> bool {
+    if log.len() == 0 {
+        return false;
+    }
+    let mut order = [7usize; 8];
+    let mut rank = [0usize; 8];
+    let f = lapse::learn(&log, &mut order, &mut rank, fast);
+    if f.count == 0 || !lapse::audit(&log, &order, &rank, f) {
+        return false;
+    }
+    let cut = earliest(&log);
+    if f.cut != cut {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let mut j = 0usize;
+        while j < log.len()
+            invariant j <= log.len()
+            decreases log.len() - j
+        {
+            if !check_pair(&log, &order, &rank, f, i, j, cut) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let z = lapse::tick(f, 0, 0);
+    let big = lapse::tick(f, f.count - 1, u64::MAX);
+    z.left == 0 && z.right == 0 && big.left < big.right && big.left >= (f.count as u128)
+}
+
+// All 243 length-five logs on three state IDs, in both search modes.
+fn exhaustive() -> bool {
+    let mut log = [0usize; 5];
+    let mut code = 0usize;
+    while code < 243
+        invariant code <= 243
+        decreases 243 - code
+    {
+        let mut v = code;
+        let mut i = 0usize;
+        while i < 5
+            invariant i <= 5
+            decreases 5 - i
+        {
+            log[i] = v % 3;
+            v = v / 3;
+            i = i + 1;
+        }
+        if !validate(&log, false) || !validate(&log, true) {
+            return false;
+        }
+        code = code + 1;
+    }
+    true
+}
+
+fn invalid() -> bool {
+    let log = [1usize, 0, 0];
+    let mut order = [7usize; 1];
+    let mut rank = [3usize; 2];
+    let bad = lapse::learn(&log, &mut order, &mut rank, true);
+    let wrong = [0usize, 1];
+    let bogus = Fit { count: 2, cut: 0, again: 2 };
+    bad.count == 0 && !lapse::audit(&log, &wrong, &wrong, bogus)
+}
+
+// Alternate the final returning state on each fit. In the small-alphabet
+// workload, earlier repeats have already forced the entire log to recur.
+fn batch(log: &mut [usize], count: usize, small: bool, fast: bool) -> u64 {
+    let n = log.len();
+    if n < 8 || n > 512 {
+        return 0;
+    }
+    let mut order = [0usize; 512];
+    let mut rank = [0usize; 512];
+    let mut j = 0usize;
+    while j < n - 1
+        invariant j <= n - 1 && n == log.len()
+        decreases n - 1 - j
+    {
+        log[j] = if small { j % 4 } else { j };
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    while i < count
+        invariant i <= count && n == log.len()
+        decreases count - i
+    {
+        let k = i % 2;
+        log[n - 1] = k;
+        let f = lapse::learn(&log, &mut order, &mut rank, fast);
+        let expected = if small { 4usize } else { n - 1 };
+        let cut = if small { 0usize } else { k };
+        if f.count == 0 || f.count != expected || f.cut != cut || k >= f.count {
+            return 0;
+        }
+        let d = lapse::reach(&log, &order, &rank, f, n - 1, n - 1);
+        if d != f.count - f.cut {
+            return 0;
+        }
+        let alt = lapse::tick(f, k, i as u64);
+        if (i == 0) != (alt.left == alt.right) {
+            return 0;
+        }
+        let y = lapse::successor(&order, &rank, f, k);
+        if y != k + 1 {
+            return 0;
+        }
+        sum = sum *% 37u64 +% (d as u64);
+        sum = sum *% 37u64 +% (alt.right as% u64);
+        sum = sum *% 37u64 +% (y as u64);
+        i = i + 1;
+    }
+    sum
+}
+
+fn smoke(small: bool) -> bool {
+    let mut log = [8usize; 8];
+    let a = batch(&mut log, 3, small, false);
+    let b = batch(&mut log, 3, small, true);
+    a != 0 && a == b
+}
+
+example validate([2, 0, 1, 1, 0], true) admits true;
+example validate([2, 0, 1], false) admits true;
+example invalid() admits true;
+example smoke(false) admits true;
+example smoke(true) admits true;
+example batch([] => [], 3, false, true) admits 0;
+
+fn timed(n: usize, count: usize, small: bool, fast: bool, out: &mut u64) -> i64
+    uses time
+    requires n <= 512
+{
+    let mut log = [0usize; 512];
+    let start = os_steady_ms();
+    let digest = batch(&mut log[0..n], count, small, fast);
+    let end = os_steady_ms();
+    out = digest;
+    if start < 0 || end <= start || digest == 0 {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(n: usize, count: usize, small: bool) -> bool
+    uses io, time
+    requires n <= 512
+{
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = timed(n, count, small, fast, &mut a);
+        let y = timed(n, count, small, !fast, &mut b);
+        if x < 0 || y < 0 || a != b {
+            return false;
+        }
+        if small {
+            print_str("dense ");
+        } else {
+            print_str("long ");
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let log = [4usize, 2, 0, 0, 3, 2, 1];
+    if !invalid() || !exhaustive() || !validate(&log, true) {
+        return 1;
+    }
+    if !compare(16, 131072, false) {
+        return 2;
+    }
+    if !compare(128, 16384, false) {
+        return 3;
+    }
+    if !compare(512, 4096, false) {
+        return 4;
+    }
+    if !compare(128, 16384, true) {
+        return 5;
+    }
+    0
+}

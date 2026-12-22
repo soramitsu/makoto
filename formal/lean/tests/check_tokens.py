@@ -19,6 +19,15 @@ rust_source_probes = {
     "countdown_projection.py": {'RUST_NODE = "k_opaque"'},
     "prefix_source.py": {'if "k_unsafe" in tokens(differences).split():'},
 }
+# Rust harnesses name Core data or call a builder method. Permit the word in
+# just that line. The harness bytes are sealed in reports, so keep the spelling.
+rust_harness_lines = {
+    # The diagnostic term head must agree with Ukehi's actual Rust tag.
+    native_audits / "countdown_projection.rs":
+        'if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {',
+    Path("audit/S1/raw_data.rs"): "f.k_partial().public();",
+    Path("audit/S1/raw_observe.rs"): "f.k_partial();",
+}
 v2 = Path("Makoto/V2.lean")
 host_signatures = tuple(line.removeprefix("k_") for line in (
     "k_opaque Makoto.V2.Env.lookup : List Int → List Int → Int",
@@ -55,12 +64,11 @@ def host_positions(source):
 
 def rust_literal_positions(path, source):
     """Permit exact Rust arguments and source probes in host-side audit scripts."""
-    if path == native_audits / "countdown_projection.rs":
-        # The diagnostic term head must agree with Ukehi's actual Rust tag.
-        probe = 'if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {'
-        return {(line, text.index("core-") + len("core-"))
+    if path in rust_harness_lines:
+        before, _, after = rust_harness_lines[path].partition("k_")
+        return {(line, text.index(before) + len(before))
                 for line, text in enumerate(source.splitlines(), 1)
-                if text.strip() == probe.replace("k_", "")}
+                if text.strip() == before + after}
     if path.parent != native_audits or path.suffix != ".py":
         return set()
 
@@ -105,6 +113,12 @@ def check_policy():
     for embedded in ('lean = """\nk_opaque hidden : Nat := 0\n"""', 'lean = "k_opaque" + " hidden : Nat := 0"'):
         if len(check(probe_script, embedded.replace("k_", ""))) != 1:
             raise SystemExit("token policy accepted a forbidden declaration in a source probe script")
+    for path, probe in rust_harness_lines.items():
+        call = "    " + probe.replace("k_", "")
+        if check(path, call):
+            raise SystemExit(f"token policy rejected the reviewed Rust line in {path}")
+        if not check(path, call + " // " + banned_proof) or not check(path.with_name("other.rs"), call):
+            raise SystemExit(f"token policy accepted an unreviewed line beside {path}")
     signatures = host_signatures
     valid = "namespace Makoto.V2\nend Makoto.V2\n" + "".join(f"\n{s}\n" for s in signatures)
     if check(v2, valid) or not check(Path("Makoto/Other.lean"), valid):

@@ -10,11 +10,44 @@ use super::*;
 mod alloc_result;
 mod boxed_examples;
 mod collections;
+mod constant_functions;
 mod contract_model;
 mod linear;
 
 fn lower(src: &str) -> Result<Program, Diagnostics> {
     lower_02(&[("src/main.mkt", src)])
+}
+
+#[test]
+fn grouped_imports_are_equivalent_to_separate_imports() {
+    let check = |imports: &str| {
+        // Keep executable spans identical in the two Core programs.
+        let main = format!("mod pantry; fn main() -> u8 {{ count(MILK) }} {imports}");
+        let pantry = "pub const MILK: u8 = 2; pub fn count(x: u8) -> u8 { x }";
+        lower_02(&[("src/main.mkt", &main), ("src/pantry.mkt", pantry)]).unwrap()
+    };
+    let separate = check("use pantry::count; use pantry::MILK;");
+    let grouped = check("use pantry::{count, MILK,};");
+    assert_eq!(separate.to_canonical_json().unwrap(), grouped.to_canonical_json().unwrap());
+}
+
+#[test]
+fn grouped_imports_check_each_name_at_its_own_span() {
+    let pantry = "pub const MILK: u8 = 2; const HIDDEN: u8 = 3;";
+    for (imports, name, code) in [
+        ("use pantry::{MILK, MILK};", "MILK", codes::DUPLICATE_DEFINITION),
+        ("use pantry::MILK; use pantry::{MILK};", "MILK", codes::DUPLICATE_DEFINITION),
+        ("use pantry::{MILK, HIDDEN};", "HIDDEN", codes::PRIVATE_ITEM),
+        ("use pantry::{MILK, GONE};", "GONE", codes::BAD_IMPORT),
+    ] {
+        let main = format!("mod pantry; {imports} fn main() {{}}");
+        let errors = lower_02(&[("src/main.mkt", &main), ("src/pantry.mkt", pantry)]).unwrap_err();
+        let expected = main.rfind(name).unwrap() as u32;
+        assert!(errors.iter().any(|d| d.code == code && d.span.lo == expected), "{main}: {errors:?}");
+    }
+    let spec = "use pantry::{MILK};";
+    let errors = lower_02(&[("src/main.mkt", "mod pantry; fn main() {}"), ("src/main.spec.mkt", spec), ("src/pantry.mkt", pantry)]).unwrap_err();
+    assert!(errors.iter().any(|d| d.code == codes::SPEC_FILE_REFERENCE), "{errors:?}");
 }
 
 /// Whether the linked validator implements the 0.2 rules (plan lane L5): the 0.1 validator

@@ -1,0 +1,212 @@
+// The assignment objective is the sum of three categorical dependence
+// scores. For each field prefix solve all six role-count subproblems.
+// Index = number of streams + 3 * number of repeated symbols.
+#[derive(Copy)]
+struct Plan {
+    valid: bool,
+    score: u64,
+    slots: [Slot; 3],
+}
+
+fn start_plans() -> [Plan; 6] {
+    let empty = Slot { field: FIELDS, upper: false };
+    let mut plans = [Plan { valid: false, score: 0, slots: [empty; 3] }; 6];
+    plans[0].valid = true;
+    plans
+}
+
+fn offer(dest: &mut Plan, from: Plan, axis: usize, slot: Slot, value: u64) {
+    if !from.valid || axis >= 3 { return; }
+    let score = from.score +% value;
+    if !dest.valid || score > dest.score {
+        dest.valid = true;
+        dest.score = score;
+        dest.slots = from.slots;
+        dest.slots[axis] = slot;
+    }
+}
+
+fn advance(plans: &mut [Plan; 6], field: usize, upper: bool, stream: u64, repeat: u64) {
+    let slot = Slot { field: field, upper: upper };
+    // Descending order uses only scores from fields strictly before this one.
+    offer(&mut plans[5], plans[4], 1, slot, stream);
+    offer(&mut plans[5], plans[2], 2, slot, repeat);
+    offer(&mut plans[4], plans[3], 0, slot, stream);
+    offer(&mut plans[4], plans[1], 2, slot, repeat);
+    offer(&mut plans[3], plans[0], 2, slot, repeat);
+    offer(&mut plans[2], plans[1], 1, slot, stream);
+    offer(&mut plans[1], plans[0], 0, slot, stream);
+}
+
+#[derive(Copy)]
+struct Column { data: [u64; TRAIN_ROWS] }
+
+struct Report { fields: usize, score: u64, errors: usize }
+
+fn collect(cols: &mut [Column; FIELDS], n: usize, layout: u8) {
+    if n > TRAIN_ROWS { return; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS { cols[j].data[i] = row[j]; }
+    }
+}
+
+// Sum absolute differences between the empirical joint distribution
+// and the product of its marginals, in units of 1 / total^2.
+fn dependence(counts: &[u64; 256], totals: &[u64; 16], total: u64) -> u64 {
+    let mut score = 0u64;
+    for x in 0usize..16 {
+        let mut mass = 0u64;
+        for y in 0usize..16 {
+            let index = (x *% 16 +% y) % 256;
+            mass = mass +% counts[index];
+        }
+        for y in 0usize..16 {
+            let index = (x *% 16 +% y) % 256;
+            let joint = counts[index] *% total;
+            let product = mass *% totals[y];
+            let distance = if joint > product { joint -% product } else { product -% joint };
+            score = score +% distance;
+        }
+    }
+    score
+}
+
+fn evaluate(plans: &mut [Plan; 6], field: usize, col: &Column, upper: bool,
+            labels: &[u32; TRAIN_ROWS], totals: &[u64; 16], n: usize) {
+    if n > TRAIN_ROWS { return; }
+    let mut moving = [0u64; 256];
+    let mut repeated = [0u64; 256];
+    for i in 0usize..n {
+        let mut x = portion(col.data[i], upper);
+        let c = ((x % 16) as% usize) *% 16;
+        let mut word = labels[i];
+        for p in 0usize..8 {
+            let y = (word % 16) as usize;
+            let a = (((x % 16) as% usize) *% 16 +% y) % 256;
+            let b = (c +% y) % 256;
+            moving[a] = moving[a] +% 1;
+            repeated[b] = repeated[b] +% 1;
+            x = x / 16;
+            word = word / 16;
+        }
+    }
+    let total = 8u64 *% (n as u64);
+    let stream = dependence(&moving, &totals, total);
+    let repeat = dependence(&repeated, &totals, total);
+    advance(&mut plans, field, upper, stream, repeat);
+}
+
+fn assign(cols: &[Column; FIELDS], labels: &[u32; TRAIN_ROWS], n: usize) -> Plan {
+    let mut totals = [0u64; 16];
+    let mut plans = start_plans();
+    if n > TRAIN_ROWS { return plans[5]; }
+    for i in 0usize..n {
+        let mut word = labels[i];
+        for k in 0usize..8 {
+            let y = (word as% usize) % 16;
+            totals[y] = totals[y] +% 1;
+            word = word / 16;
+        }
+    }
+    for field in 0usize..FIELDS {
+        // Both alternatives extend the same prefix. One field cannot
+        // occupy two roles, even through different portions of its value.
+        let mut high = plans;
+        evaluate(&mut plans, field, &cols[field], false, &labels, &totals, n);
+        evaluate(&mut high, field, &cols[field], true, &labels, &totals, n);
+        for j in 0usize..6 {
+            if high[j].valid && (!plans[j].valid || high[j].score > plans[j].score) {
+                plans[j] = high[j];
+            }
+        }
+    }
+    plans[5]
+}
+
+fn read_column(col: &Column, i: usize, upper: bool) -> u64 {
+    if i >= TRAIN_ROWS { return 0; }
+    portion(col.data[i], upper)
+}
+
+fn inputs(cols: &[Column; FIELDS], plan: &Plan, i: usize) -> [u64; 3] {
+    let mut values = [0u64; 3];
+    if i >= TRAIN_ROWS { return values; }
+    for j in 0usize..3 {
+        let slot = plan.slots[j];
+        if slot.field < FIELDS {
+            values[j] = read_column(&cols[slot.field], i, slot.upper);
+        }
+    }
+    values
+}
+
+#[derive(Copy)]
+struct Histogram { counts: [u32; 16] }
+
+// Every occupied key has a complete 16-way histogram. Its mode
+// minimizes categorical disagreements for this fixed assignment.
+fn estimate(model: &mut Symbols, cols: &[Column; FIELDS], plan: &Plan,
+            labels: &[u32; TRAIN_ROWS], n: usize) {
+    if n > TRAIN_ROWS { return; }
+    let mut freq = [Histogram { counts: [0; 16] }; 4096];
+    for i in 0usize..n {
+        let values = inputs(&cols, &plan, i);
+        let mut a = values[0];
+        let mut b = values[1];
+        let mut word = labels[i];
+        for j in 0usize..8 {
+            let index = key(a, b, values[2]) % 4096;
+            let y = (word as% usize) % 16;
+            freq[index].counts[y] = freq[index].counts[y] +% 1;
+            word = word / 16;
+            a = a / 16;
+            b = b / 16;
+        }
+    }
+    for k in 0usize..4096 {
+        let mut best = 0u32;
+        let mut symbol = 16u8;
+        for y in 0usize..16 {
+            let votes = freq[k].counts[y];
+            if votes > best {
+                best = votes;
+                symbol = y as% u8;
+            } else if votes == best && votes != 0 {
+                symbol = 17;
+            }
+        }
+        model.table[k] = symbol;
+        if best != 0 { model.used = model.used +% 1; }
+        if symbol == 17 { model.ties = model.ties +% 1; }
+    }
+    model.slots = plan.slots;
+    model.ready = true;
+}
+
+fn fit_report(model: &mut Symbols, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.used = 0;
+    model.ties = 0;
+    let mut log = Report { fields: 0, score: 0, errors: count };
+    // Six times the squared observation count fits u64.
+    if FIELDS < 3 || count == 0 || count > TRAIN_ROWS || count > 200000000 { return log; }
+    let mut cols = [Column { data: [0; TRAIN_ROWS] }; FIELDS];
+    collect(&mut cols, count, layout);
+    log.fields = FIELDS;
+    let plan = assign(&cols, &labels, count);
+    if !plan.valid { return log; }
+    log.score = plan.score;
+    estimate(&mut model, &cols, &plan, &labels, count);
+    for i in 0usize..count {
+        let values = inputs(&cols, &plan, i);
+        let answer = lookup(&model, values[0], values[1], values[2]);
+        if answer == Some(labels[i]) { log.errors = log.errors -% 1; }
+    }
+    log
+}
+
+fn fit(model: &mut Symbols, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

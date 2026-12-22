@@ -1,0 +1,222 @@
+// Compare the simple push loop in repeat against explicit blocks of 16.
+// Both implementations reserve once for each nonempty result.
+fn extend<T: Copy>(v: &mut Vec<T>, block: &[T])
+    requires v.len() + block.len() <= capacity(v)
+    ensures v.len() == old(v).len() + block.len()
+    ensures capacity(v) == capacity(old(v))
+{
+    vec_extend_from_slice(&mut v, &block);
+    proof { extended(old(v)@, block@, v@); }
+}
+
+fn blocks<T: Copy>(value: T, count: usize) -> Vec<T> uses alloc {
+    let mut out: Vec<T> = vec_new();
+    if count == 0 { return out; }
+    let ready = vec_try_reserve(&mut out, count);
+    if !ready { return out; }
+    let block = [value; 16];
+    let mut i: usize = 0;
+    while count - i >= 16
+        invariant i == out.len() && i <= count
+        invariant capacity(out) >= count
+        decreases count - i
+    {
+        extend(&mut out, &block);
+        i = i + 16;
+    }
+    if i < count {
+        extend(&mut out, &block[0..count - i]);
+    }
+    out
+}
+
+// Return a positive observation or zero on a bad length or value.
+// The untimed check reads every row. Timings probe one changing index.
+fn sample(kind: u8, block: bool, a: u8, b: u8, n: usize, all: bool) -> u64 uses alloc {
+    let at = if n == 0 { 0usize } else { (a as usize) % n };
+    if kind == 0 {
+        let v = if !block { repeat::graph(a, n) } else { blocks(a, n) };
+        if v.len() != n { return 0; }
+        if all {
+            let mut j: usize = 0;
+            while j < v.len()
+                invariant j <= v.len()
+                decreases v.len() - j
+            {
+                if v[j] != a { return 0; }
+                j = j + 1;
+            }
+        }
+        if at >= v.len() { return 1; }
+        return 1u64 + (v[at] as u64);
+    }
+    if kind == 1 {
+        let v = if !block { repeat::tree(a, b, n) } else { blocks([a, b], n) };
+        if v.len() != n { return 0; }
+        if all {
+            let mut j: usize = 0;
+            while j < v.len()
+                invariant j <= v.len()
+                decreases v.len() - j
+            {
+                let row = v[j];
+                if row[0] != a || row[1] != b { return 0; }
+                j = j + 1;
+            }
+        }
+        if at >= v.len() { return 1; }
+        let row = v[at];
+        return 1u64 + (row[0] as u64) + ((row[1] as u64) * 256u64);
+    }
+    let v = if !block {
+        repeat::packed(a, b, n)
+    } else {
+        blocks((a as u16) + (b as u16) * 256u16, n)
+    };
+    if v.len() != n { return 0; }
+    if all {
+        let mut j: usize = 0;
+        while j < v.len()
+            invariant j <= v.len()
+            decreases v.len() - j
+        {
+            let row = v[j];
+            if row % 256u16 != (a as u16) || row / 256u16 != (b as u16) { return 0; }
+            j = j + 1;
+        }
+    }
+    if at >= v.len() { return 1; }
+    1u64 + (v[at] as u64)
+}
+
+fn agrees(kind: u8, a: u8, b: u8, n: usize) -> bool uses alloc {
+    let x = sample(kind, false, a, b, n, true);
+    let y = sample(kind, true, a, b, n, true);
+    x > 0 && x == y
+}
+
+fn check_rows() -> bool uses alloc {
+    let lengths = [0usize, 1, 15, 16, 17, 31, 32, 33, 765, 767, 1538];
+    let mut i: usize = 0;
+    while i < 256
+        invariant i <= 256
+        decreases 256 - i
+    {
+        let a = i as u8;
+        let mut j: usize = 0;
+        while j < lengths.len()
+            invariant j <= lengths.len()
+            decreases lengths.len() - j
+        {
+            let b = 255u8 - a;
+            let n = lengths[j];
+            if !agrees(0, a, b, n) || !agrees(1, a, b, n) || !agrees(2, a, b, n) {
+                return false;
+            }
+            j = j + 1;
+        }
+        let mut k: usize = 0;
+        while k < 256
+            invariant k <= 256
+            decreases 256 - k
+        {
+            let b = k as u8;
+            if !agrees(1, a, b, 17) || !agrees(2, a, b, 17) {
+                return false;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(kind: u8, block: bool, max_rows: u16, rounds: usize, seed: u8) -> [u64; 2]
+    uses alloc, time
+{
+    let mut a = seed;
+    let mut b = 255u8 - seed;
+    let mut hash = 0u64;
+    let mut k: usize = 0;
+    let start = os_steady_ms();
+    while k < rounds
+        invariant k <= rounds
+        decreases rounds - k
+    {
+        a = a +% 73u8;
+        b = b +% 19u8;
+        let n = if max_rows > 1 && a % 2u8 == 0 {
+            (max_rows as usize) - 1
+        } else {
+            max_rows as usize
+        };
+        let value = sample(kind, block, a, b, n, false);
+        if value == 0 { return [0u64, 0u64]; }
+        hash = hash *% 16777619u64 +% value +% (n as u64);
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    let ms = if start >= 0 && end > start { (end - start) as u64 } else { 0u64 };
+    [ms, hash]
+}
+
+fn measure(kind: u8, rows: u16, rounds: usize) -> bool uses alloc, time, io {
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let seed = (i * 13usize) as u8;
+        let block_first = i % 2 == 1;
+        let first = batch(kind, block_first, rows, rounds, seed);
+        let last = batch(kind, !block_first, rows, rounds, seed);
+        if first[1] != last[1] || first[0] == 0 || last[0] == 0 {
+            return false;
+        }
+        if kind == 0 {
+            print_str("graph,");
+        } else if kind == 1 {
+            print_str("tree,");
+        } else {
+            print_str("packed,");
+        }
+        print_uint(rows as u64);
+        print_str(",");
+        print_uint(i as u64);
+        if block_first { print_str(",block,"); } else { print_str(",push,"); }
+        print_uint(rounds as u64);
+        print_str(",");
+        print_uint(if block_first { last[0] } else { first[0] });
+        print_str(",");
+        print_uint(if block_first { first[0] } else { last[0] });
+        print_str(",");
+        print_uint(first[1]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8 uses alloc, time, io {
+    if !check_rows() {
+        print_str("Incorrect row, length or allocation failure");
+        println();
+        return 1;
+    }
+    print_str("model,max_rows,pair,first,calls,push_ms,block_ms,checksum");
+    println();
+    let mut kind = 0u8;
+    while kind < 3
+        invariant kind <= 3
+        decreases 3 - kind
+    {
+        let longest = if kind == 0 { 765u16 } else { 1538u16 };
+        if !measure(kind, 1, 524288) || !measure(kind, 17, 524288) || !measure(kind, longest, 262144) {
+            print_str("Checksum mismatch, allocation failure or insufficient timer resolution");
+            println();
+            return 1;
+        }
+        kind = kind + 1;
+    }
+    0
+}

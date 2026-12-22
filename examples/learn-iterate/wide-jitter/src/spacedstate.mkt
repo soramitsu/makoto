@@ -1,0 +1,881 @@
+fn replay(nodes: &[Node], s: usize, t: usize) -> usize
+    requires ordered(nodes) && s < nodes.len()
+    ensures result < nodes.len() && result == run(nodes, s as int, t as int)
+{
+    let mut i = 0usize;
+    let mut v = s;
+    while i < t
+        invariant i <= t && v < nodes.len() && v == run(nodes, s as int, i as int)
+        decreases t - i
+    {
+        proof {
+            next_edge(nodes@, v as int);
+            then(nodes@, s as int, i as int);
+        }
+        v = nodes[v].next;
+        i = i + 1;
+    }
+    v
+}
+
+// Skip whole periods without multiplying by an unchecked quotient.
+// Each selected block is a power-of-two multiple of the period.
+fn skip(nodes: &[Node], s: usize, start: usize, t: usize, step: usize) -> usize
+    requires ordered(nodes) && s < nodes.len() && start <= t && step > 0
+    requires run(nodes, s as int, start + step) == run(nodes, s as int, start as int)
+    ensures start <= result && result <= t
+    ensures run(nodes, s as int, result as int) == run(nodes, s as int, start as int)
+{
+    let mut i = start;
+    while step <= t - i
+        invariant start <= i && i <= t
+        invariant run(nodes, s as int, i as int) == run(nodes, s as int, start as int)
+        invariant run(nodes, s as int, i + step) == run(nodes, s as int, i as int)
+        decreases t - i
+    {
+        let mut u = step;
+        while u <= t - i - u
+            invariant 0 < u && u <= t - i
+            invariant run(nodes, s as int, i + u) == run(nodes, s as int, i as int)
+            decreases t - i - u
+        {
+            proof {
+                shift(nodes@, s as int, i + u, i as int, u as int);
+            }
+            u = u + u;
+        }
+        proof {
+            shift(nodes@, s as int, i + step, i as int, u as int);
+        }
+        i = i + u;
+    }
+    i
+}
+
+// Compare against successively wider blocks of the orbit. On seeing a
+// repeat, jump over full cycles and walk just the remaining suffix.
+fn seek(nodes: &[Node], s: usize, t: usize, fast: bool) -> usize
+    requires ordered(nodes) && s < nodes.len()
+    ensures result < nodes.len() && result == run(nodes, s as int, t as int)
+{
+    if !fast || t < 8 {
+        return replay(&nodes, s, t);
+    }
+    let mut i = 0usize;
+    let mut v = s;
+    let mut mark = 0usize;
+    let mut anchor = s;
+    while i < t
+        invariant i <= t && v < nodes.len() && v == run(nodes, s as int, i as int)
+        invariant mark <= i && anchor == run(nodes, s as int, mark as int)
+        decreases t - i
+    {
+        proof {
+            next_edge(nodes@, v as int);
+            then(nodes@, s as int, i as int);
+        }
+        v = nodes[v].next;
+        i = i + 1;
+        if v == anchor {
+            let step = i - mark;
+            proof {
+                shift(nodes@, s as int, i as int, mark as int, step as int);
+            }
+            i = skip(&nodes, s, i, t, step);
+        }
+        if i - mark > mark {
+            mark = i;
+            anchor = v;
+        }
+    }
+    v
+}
+
+fn arrive(nodes: &[Node], s: usize, j: usize, h: Reading, fast: bool) -> usize
+    requires ordered(nodes) && s < nodes.len() && j < nodes.len() && valid(h)
+    ensures (result <= h.hi) == possible(nodes, s as int, j as int, h, h.hi as int)
+    ensures result <= h.hi ==> h.lo <= result && run(nodes, s as int, result as int) == j as int
+{
+    if (nodes[s].rank > nodes[j].rank || (nodes[s].open && nodes[s].rank == nodes[j].rank)) {
+        proof {
+            barred(nodes@, s as int, j as int, h, h.hi as int);
+        }
+        return h.hi + 1;
+    }
+    let mut t = h.lo;
+    let mut v = seek(&nodes, s, t, fast);
+    let mut mark = t;
+    let mut anchor = v;
+    let mut first = if v == j { t } else { h.hi + 1 };
+    while t < h.hi
+        invariant h.lo <= t && t <= h.hi && v < nodes.len()
+        invariant v == run(nodes, s as int, t as int)
+        invariant h.lo <= mark && mark <= t && anchor == run(nodes, s as int, mark as int)
+        invariant (first <= h.hi) == possible(nodes, s as int, j as int, h, t as int)
+        invariant first <= h.hi ==> h.lo <= first && run(nodes, s as int, first as int) == j as int
+        decreases h.hi - t
+    {
+        if first <= h.hi {
+            proof {
+                reaches(nodes@, s as int, j as int, h, h.hi as int, first as int);
+            }
+            return first;
+        }
+        if fast && t > mark && v == anchor {
+            proof {
+                period(nodes@, s as int, j as int, h, mark as int, t as int, h.hi as int);
+            }
+            return first;
+        }
+        if fast && t - mark > mark - h.lo {
+            mark = t;
+            anchor = v;
+        }
+        if nodes[v].next == v {
+            proof {
+                trapped(nodes@, s as int, j as int, h, t as int, v as int, h.hi as int);
+            }
+            return first;
+        }
+        proof {
+            then(nodes@, s as int, t as int);
+            next_edge(nodes@, v as int);
+            extend(nodes@, s as int, j as int, h, t as int);
+        }
+        let w = nodes[v].next;
+        assert w == run(nodes, s as int, t + 1);
+        if first > h.hi && w == j {
+            first = t + 1;
+        }
+        v = w;
+        t = t + 1;
+    }
+    first
+}
+
+fn relax(
+    log: &[Reading],
+    nodes: &[Node],
+    n: usize,
+    j: usize,
+    k: usize,
+    p: usize,
+    c: Choice,
+    fast: bool,
+) -> Choice
+    requires 1 <= n && n <= log.len() && log.len() < usize::MAX && valid(log[n - 1])
+    requires ordered(nodes) && j < nodes.len() && k < nodes.len()
+    requires p == distance(log, nodes, n - 1, k as int)
+    requires picked(log, nodes, n as int, j as int, c)
+    ensures picked(log, nodes, n as int, j as int, result)
+    ensures result.value
+        == smaller(
+            c.value as int,
+            via(nodes, k as int, j as int, log[n - 1], nodes[j], p as int, log.len() + 1),
+        )
+{
+    let h = log[n - 1];
+    if p > log.len() || p >= c.value {
+        proof {
+            pause(nodes@, k as int, j as int, h, nodes[j], p as int, log.len() + 1, c.value as int);
+        }
+        return c;
+    }
+    let t = arrive(&nodes, k, j, h, fast);
+    if t > h.hi {
+        return c;
+    }
+    let v = if nodes[j].open || h.value == nodes[j].value { p } else { p + 1 };
+    assert v == p + miss(h, nodes[j]);
+    assert v == via(nodes, k as int, j as int, h, nodes[j], p as int, log.len() + 1);
+    if v < c.value { Choice { value: v, source: k, delay: t } } else { c }
+}
+
+fn choose(log: &[Reading], nodes: &[Node], n: usize, j: usize, fast: bool, grid: &[usize]) -> Choice
+    requires 1 <= n && n <= log.len() && log.len() < usize::MAX && valid(log[n - 1])
+    requires ordered(nodes) && j < nodes.len()
+    requires row(log, nodes, grid, n - 1)
+    ensures picked(log, nodes, n as int, j as int, result)
+    ensures result.value == distance(log, nodes, n as int, j as int)
+{
+    let d = nodes.len();
+    let mut k = 0usize;
+    let mut c = Choice { value: log.len() + 1, source: 0, delay: 0 };
+    proof {
+        positive(n as int, d as int);
+    }
+    while k < d
+        invariant k <= d && picked(log, nodes, n as int, j as int, c)
+        invariant c.value == best(log, nodes, n as int, j as int, k as int)
+        decreases d - k
+    {
+        proof {
+            cell(log@, nodes@, grid@, n - 1, k as int);
+            recurrence(log@, nodes@, n as int, j as int, k as int);
+        }
+        let p = grid[k];
+        c = relax(&log, &nodes, n, j, k, p, c, fast);
+        k = k + 1;
+    }
+    c
+}
+
+fn check(log: &[Reading], nodes: &[Node], qry: Query, d: usize, m: usize) -> bool
+    ensures result == ready(log, nodes, qry, d as int, m as int)
+{
+    if d == 0 || d != nodes.len() || d != m || qry.tick == 0 || log.len() == usize::MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < d
+        invariant i <= d
+        invariant forall |j in 0..i| edge(nodes, j as int)
+        decreases d - i
+    {
+        let v = nodes[i];
+        if v.next >= d || v.rank > nodes[v.next].rank || (v.open && v.rank == nodes[v.next].rank) {
+            assert !edge(nodes, i as int);
+            return false;
+        }
+        proof {
+            calibrate(nodes@, i as int);
+        }
+        i = i + 1;
+    }
+    let mut k = 0usize;
+    while k < log.len()
+        invariant k <= log.len()
+        invariant forall |j in 0..k| valid(log[j])
+        decreases log.len() - k
+    {
+        let h = log[k];
+        if h.lo == 0 || h.lo > h.hi || h.hi == usize::MAX {
+            assert !valid(log[k]);
+            return false;
+        }
+        proof {
+            next_log(log@, k as int);
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn offer(old_cost: usize, p: usize, h: Reading, v: Node) -> usize
+    requires p < usize::MAX
+    ensures result == smaller(old_cost as int, p + miss(h, v))
+{
+    let cost = if v.open || v.value == h.value { p } else { p + 1 };
+    if cost < old_cost { cost } else { old_cost }
+}
+
+// Offer the same predecessor score to every destination its orbit can
+// reach in the current delay window. A repeated state closes the window.
+fn walk(log: &[Reading], nodes: &[Node], n: usize, k: usize, p: usize, work: &mut [usize])
+    requires 1 <= n && n <= log.len() && log.len() < usize::MAX && valid(log[n - 1])
+    requires ordered(nodes) && k < nodes.len()
+    requires p == distance(log, nodes, n - 1, k as int)
+    requires complete(log, nodes, n as int, k as int, work)
+    ensures complete(log, nodes, n as int, k + 1, work)
+{
+    if p > log.len() {
+        proof {
+            absent(log@, nodes@, n as int, k as int, p as int, work@);
+        }
+        return;
+    }
+    let h = log[n - 1];
+    let mut t = h.lo - 1;
+    let mut v = seek(&nodes, k, t, true);
+    let mut mark = t;
+    let mut anchor = v;
+    proof {
+        start(log@, nodes@, n as int, k as int, p as int, work@);
+    }
+    while t < h.hi
+        invariant h.lo - 1 <= mark && mark <= t && t <= h.hi
+        invariant v < nodes.len() && v == run(nodes, k as int, t as int)
+        invariant anchor == run(nodes, k as int, mark as int)
+        invariant scanning(log, nodes, n as int, k as int, p as int, t as int, work)
+        decreases h.hi - t
+    {
+        proof {
+            next_edge(nodes@, v as int);
+            then(nodes@, k as int, t as int);
+        }
+        v = nodes[v].next;
+        t = t + 1;
+        let z = offer(work[v], p, h, nodes[v]);
+        proof {
+            scatter(log@, nodes@, n as int, k as int, p as int, t as int, work@, v as int, z);
+        }
+        work[v] = z;
+        if mark >= h.lo && v == anchor {
+            proof {
+                finish(log@, nodes@, n as int, k as int, p as int, mark as int, t as int, work@);
+            }
+            return;
+        }
+        if mark < h.lo || t - mark > mark - h.lo {
+            mark = t;
+            anchor = v;
+        }
+    }
+    proof {
+        finish(log@, nodes@, n as int, k as int, p as int, mark as int, t as int, work@);
+    }
+}
+
+fn spread(log: &[Reading], nodes: &[Node], n: usize, score: &[usize], work: &mut [usize])
+    requires 1 <= n && n <= log.len() && log.len() < usize::MAX && valid(log[n - 1])
+    requires ordered(nodes) && work.len() == nodes.len() && row(log, nodes, score, n - 1)
+    ensures row(log, nodes, work, n as int)
+{
+    let inf = log.len() + 1;
+    let mut j = 0usize;
+    while j < nodes.len()
+        invariant j <= nodes.len()
+        invariant forall |i in 0..j| work[i] == best(log, nodes, n as int, i as int, 0)
+        decreases nodes.len() - j
+    {
+        proof {
+            clear(log@, nodes@, n as int, work@, j as int, inf);
+        }
+        work[j] = inf;
+        j = j + 1;
+    }
+    let mut k = 0usize;
+    while k < nodes.len()
+        invariant k <= nodes.len() && complete(log, nodes, n as int, k as int, work)
+        decreases nodes.len() - k
+    {
+        proof {
+            cell(log@, nodes@, score@, n - 1, k as int);
+        }
+        walk(&log, &nodes, n, k, score[k], &mut work);
+        k = k + 1;
+    }
+}
+
+// Compute one complete score vector, using only the previous prefix.
+fn advance(
+    log: &[Reading],
+    nodes: &[Node],
+    n: usize,
+    fast: bool,
+    score: &[usize],
+    work: &mut [usize],
+)
+    requires ordered(nodes) && work.len() == nodes.len() && score.len() == nodes.len()
+    requires n <= log.len() && log.len() < usize::MAX
+    requires n > 0 ==> valid(log[n - 1]) && row(log, nodes, score, n - 1)
+    ensures row(log, nodes, work, n as int)
+{
+    if fast && n > 0 {
+        spread(&log, &nodes, n, &score, &mut work);
+        return;
+    }
+    let mut i = 0usize;
+    while i < nodes.len()
+        invariant i <= nodes.len()
+        invariant forall |j in 0..i| work[j] == distance(log, nodes, n as int, j as int)
+        decreases nodes.len() - i
+    {
+        let v = if n == 0 { 0usize } else { choose(&log, &nodes, n, i, fast, &score).value };
+        proof {
+            store(log@, nodes@, work@, n as int, i as int, v);
+        }
+        work[i] = v;
+        i = i + 1;
+    }
+}
+
+fn copy_row(log: &[Reading], nodes: &[Node], n: usize, work: &[usize], score: &mut [usize])
+    requires row(log, nodes, work, n as int) && score.len() == nodes.len()
+    ensures row(log, nodes, score, n as int)
+{
+    let mut j = 0usize;
+    while j < score.len()
+        invariant j <= score.len()
+        invariant forall |i in 0..j| score[i] == distance(log, nodes, n as int, i as int)
+        decreases score.len() - j
+    {
+        proof {
+            cell(log@, nodes@, work@, n as int, j as int);
+            store(log@, nodes@, score@, n as int, j as int, work[j]);
+        }
+        score[j] = work[j];
+        j = j + 1;
+    }
+}
+
+fn fill(
+    log: &[Reading],
+    nodes: &[Node],
+    n: usize,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+)
+    requires ordered(nodes) && score.len() == nodes.len() && work.len() == nodes.len()
+    requires n <= log.len() && log.len() < usize::MAX
+    requires forall |j in 0..log.len()| valid(log[j])
+    ensures row(log, nodes, score, n as int)
+{
+    advance(&log, &nodes, 0, fast, &work, &mut score);
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && row(log, nodes, score, i as int)
+        decreases n - i
+    {
+        proof {
+            select(log@, i as int);
+        }
+        advance(&log, &nodes, i + 1, fast, &score, &mut work);
+        copy_row(&log, &nodes, i + 1, &work, &mut score);
+        i = i + 1;
+    }
+}
+
+pub fn learn(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    qry: Query,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+) -> Fit {
+    let empty = Witness { state: 0, prediction: 0 };
+    if !check(&log, &nodes, qry, score.len(), work.len()) {
+        return Fit { status: 0, first: empty, second: empty };
+    }
+    fill(&log, &nodes, log.len(), fast, &mut score, &mut work);
+    let mut found = false;
+    let mut first = empty;
+    let mut j = 0usize;
+    while j < nodes.len()
+        invariant j <= nodes.len()
+        invariant found ==> witness(log, nodes, budget as int, qry, first)
+        invariant forall |i in 0..j|
+            consistent(log, nodes, budget as int, qry, i as int, found, first.prediction as int)
+        decreases nodes.len() - j
+    {
+        let was = found;
+        let old_value = first.prediction;
+        proof {
+            cell(log@, nodes@, score@, log.len(), j as int);
+        }
+        let v = score[j];
+        if v <= log.len() && v <= budget {
+            let s = seek(&nodes, j, qry.tick, fast);
+            if !qry.hidden && nodes[s].open {
+                return Fit {
+                    status: 3,
+                    first: Witness { state: j, prediction: 0 },
+                    second: Witness { state: j, prediction: 1 },
+                };
+            }
+            let y = if qry.hidden { s as i128 } else { nodes[s].value as i128 };
+            let w = Witness { state: j, prediction: y };
+            assert witness(log, nodes, budget as int, qry, w);
+            if found && first.prediction != y {
+                return Fit { status: 3, first: first, second: w };
+            }
+            found = true;
+            first = w;
+        }
+        assert consistent(log, nodes, budget as int, qry, j as int, found, first.prediction as int);
+        proof {
+            agree(
+                log@,
+                nodes@,
+                budget as int,
+                qry,
+                j as int,
+                was,
+                old_value as int,
+                found,
+                first.prediction as int,
+            );
+        }
+        j = j + 1;
+    }
+    Fit { status: if found { 2 } else { 1 }, first: first, second: empty }
+}
+
+fn recover(
+    log: &[Reading],
+    nodes: &[Node],
+    end: usize,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+    path: &mut [Hop],
+)
+    requires ordered(nodes) && score.len() == nodes.len() && work.len() == nodes.len()
+    requires path.len() == log.len() && log.len() < usize::MAX && end < nodes.len()
+    requires forall |j in 0..log.len()| valid(log[j])
+    requires distance(log, nodes, log.len(), end as int) <= log.len()
+    ensures aligned(log, nodes, end as int, path)
+{
+    let mut i = log.len();
+    let mut s = end;
+    while i > 0
+        invariant i <= log.len() && s < nodes.len() && s == at(path, end as int, i as int)
+        invariant distance(log, nodes, i as int, s as int) <= log.len()
+        invariant forall |j in i..log.len()|
+            optimal(log, nodes, j as int, path[j], at(path, end as int, j + 1))
+        decreases i
+    {
+        fill(&log, &nodes, i - 1, fast, &mut score, &mut work);
+        proof {
+            select(log@, i - 1);
+        }
+        let c = choose(&log, &nodes, i, s, fast, &score);
+        let p = Hop { source: c.source, delay: c.delay };
+        proof {
+            rewind(log@, nodes@, i as int, s as int, c);
+            back(log@, nodes@, end as int, path@, i - 1, p);
+        }
+        path[i - 1] = p;
+        s = c.source;
+        i = i - 1;
+    }
+}
+
+pub fn trace(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    qry: Query,
+    w: Witness,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+    path: &mut [Hop],
+) -> bool {
+    if !check(&log, &nodes, qry, score.len(), work.len())
+        || path.len() != log.len()
+        || w.state >= nodes.len() {
+        return false;
+    }
+    fill(&log, &nodes, log.len(), fast, &mut score, &mut work);
+    proof {
+        cell(log@, nodes@, score@, log.len(), w.state as int);
+    }
+    if score[w.state] > log.len() || score[w.state] > budget {
+        return false;
+    }
+    let s = seek(&nodes, w.state, qry.tick, fast);
+    let y = w.prediction;
+    if qry.hidden {
+        if y != s as i128 {
+            return false;
+        }
+    } else if nodes[s].open {
+        if y < i64::MIN as i128 || y > i64::MAX as i128 {
+            return false;
+        }
+    } else if y != nodes[s].value as i128 {
+        return false;
+    }
+    recover(&log, &nodes, w.state, fast, &mut score, &mut work, &mut path);
+    true
+}
+
+fn train(log: &[Reading], nodes: &[Node], end: usize, path: &[Hop], labels: &mut [i64])
+    requires ordered(nodes) && legal(log, nodes, end as int, path) && nodes.len() == labels.len()
+    requires forall |j in 0..log.len()| valid(log[j])
+    ensures trained(log, nodes, end as int, path, labels, log.len())
+{
+    let mut s = 0usize;
+    while s < nodes.len()
+        invariant s <= nodes.len()
+        invariant forall |j in 0..s| fixed(nodes, labels, j as int)
+        decreases nodes.len() - s
+    {
+        proof {
+            initialize(nodes@, labels@, s as int, nodes[s].value);
+        }
+        labels[s] = nodes[s].value;
+        s = s + 1;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && trained(log, nodes, end as int, path, labels, i as int)
+        decreases log.len() - i
+    {
+        proof {
+            get_hop(log@, nodes@, end as int, path@, i as int);
+            select(log@, i as int);
+        }
+        let j = if i + 1 < path.len() { path[i + 1].source } else { end };
+        assert j == at(path, end as int, i + 1);
+        if nodes[j].open {
+            let v = log[i].value;
+            assert path[i].source == at(path, end as int, i as int);
+            proof {
+                retain(
+                    log@,
+                    nodes@,
+                    end as int,
+                    path@,
+                    labels@,
+                    i as int,
+                    j as int,
+                    path[i].delay as int,
+                    v,
+                );
+            }
+            labels[j] = v;
+        }
+        proof {
+            record(log@, nodes@, end as int, path@, labels@, i as int);
+        }
+        i = i + 1;
+    }
+}
+
+pub fn reconstruct(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    qry: Query,
+    w: Witness,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+    path: &mut [Hop],
+    labels: &mut [i64],
+) -> bool {
+    if labels.len() != nodes.len() {
+        return false;
+    }
+    let ok = trace(&log, &nodes, budget, qry, w, fast, &mut score, &mut work, &mut path);
+    if !ok {
+        return false;
+    }
+    let end = w.state;
+    proof {
+        attained(log@, nodes@, end as int, path@);
+    }
+    train(&log, &nodes, end, &path, &mut labels);
+    let s = seek(&nodes, end, qry.tick, fast);
+    if !qry.hidden && nodes[s].open {
+        let y = w.prediction as i64;
+        assert at(path, end as int, log.len()) == end;
+        proof {
+            retain(
+                log@,
+                nodes@,
+                end as int,
+                path@,
+                labels@,
+                log.len(),
+                s as int,
+                qry.tick as int,
+                y,
+            );
+        }
+        labels[s] = y;
+    }
+    proof {
+        calibrated(nodes@, labels@, s as int);
+    }
+    assert observed(nodes, labels, end as int, qry) == w.prediction;
+    proof {
+        score_bound(log@, nodes@, labels@, end as int, path@, log.len());
+    }
+    true
+}
+
+// One unknown sensor must be learned on the way to a known sink.
+// An impossible final report consumes the entire noise budget.
+fn transient(fast: bool) -> bool {
+    let nodes = [
+        Node { next: 1, rank: 0, open: true, value: 0 },
+        Node { next: 2, rank: 1, open: true, value: 0 },
+        Node { next: 2, rank: 2, open: false, value: -7 },
+    ];
+    let log = [
+        Reading { lo: 1, hi: 2, value: 91 },
+        Reading { lo: 1, hi: 2, value: -7 },
+        Reading { lo: 1, hi: 3, value: 33 },
+    ];
+    let q = Query { tick: 5, hidden: false };
+    let mut score = [99usize; 3];
+    let mut work = [99usize; 3];
+    let mut path = [Hop { source: 8, delay: 8 }; 3];
+    let mut labels = [100i64; 3];
+    let rejected = learn(&log, &nodes, 0, q, fast, &mut score, &mut work);
+    let f = learn(&log, &nodes, 1, q, fast, &mut score, &mut work);
+    let ok = reconstruct(
+        &log,
+        &nodes,
+        1,
+        q,
+        f.first,
+        fast,
+        &mut score,
+        &mut work,
+        &mut path,
+        &mut labels,
+    );
+    let h = learn(&log, &nodes, 1, Query { tick: 5, hidden: true }, fast, &mut score, &mut work);
+    rejected.status == 1
+        && f.status == 2
+        && f.first.prediction == -7
+        && f.first.state == 2
+        && ok
+        && labels[1] == 91
+        && labels[2] == -7
+        && path[0].source == 0
+        && path[0].delay == 1
+        && path[1].source == 1
+        && path[2].source == 2
+        && h.status == 2
+        && h.first.prediction == 2
+}
+example transient(false) admits true;
+example transient(true) admits true;
+
+// The same best path admits conflicting extensions on the next open state.
+fn alternate(fast: bool) -> bool {
+    let nodes = [
+        Node { next: 1, rank: 1, open: false, value: 18 },
+        Node { next: 2, rank: 2, open: true, value: 0 },
+        Node { next: 3, rank: 3, open: true, value: 0 },
+        Node { next: 3, rank: 4, open: false, value: 22 },
+    ];
+    let log = [Reading { lo: 1, hi: 2, value: -1 }];
+    let q = Query { tick: 1, hidden: false };
+    let mut score = [0usize; 4];
+    let mut work = [0usize; 4];
+    let mut path = [Hop { source: 9, delay: 9 }];
+    let mut a = [0i64; 4];
+    let mut b = [0i64; 4];
+    let f = learn(&log, &nodes, 0, q, fast, &mut score, &mut work);
+    let x = reconstruct(
+        &log,
+        &nodes,
+        0,
+        q,
+        f.first,
+        fast,
+        &mut score,
+        &mut work,
+        &mut path,
+        &mut a,
+    );
+    let y = reconstruct(
+        &log,
+        &nodes,
+        0,
+        q,
+        f.second,
+        fast,
+        &mut score,
+        &mut work,
+        &mut path,
+        &mut b,
+    );
+    let wrong = Witness { state: 1, prediction: 9223372036854775808i128 };
+    let bad = trace(&log, &nodes, 0, q, wrong, fast, &mut score, &mut work, &mut path);
+    f.status == 3
+        && f.first.state == 1
+        && f.second.state == 1
+        && x
+        && y
+        && !bad
+        && a[1] == -1
+        && b[1] == -1
+        && a[2] == 0
+        && b[2] == 1
+        && a[3] == 22
+}
+example alternate(false) admits true;
+example alternate(true) admits true;
+
+fn cycle() -> bool {
+    let a = Node { next: 1, rank: 0, open: false, value: 11 };
+    let b = Node { next: 0, rank: 0, open: false, value: 11 };
+    let nodes = [a, b];
+    let log = [Reading { lo: 2, hi: 3, value: 11 }];
+    let mut score = [0usize; 2];
+    let mut work = [0usize; 2];
+    let y = learn(&log, &nodes, 0, Query { tick: 3, hidden: false }, true, &mut score, &mut work);
+    let h = learn(&log, &nodes, 0, Query { tick: 3, hidden: true }, true, &mut score, &mut work);
+    y.status == 2
+        && y.first.prediction == 11
+        && h.status == 3
+        && h.first.state != h.second.state
+        && h.first.prediction != h.second.prediction
+}
+example cycle() admits true;
+
+fn invalid() -> bool {
+    let log = [Reading { lo: 1, hi: 1, value: 0 }];
+    let zero = [Reading { lo: 0, hi: 1, value: 0 }];
+    let bad = [Node { next: 0, rank: 0, open: true, value: 0 }];
+    let good = [Node { next: 0, rank: 0, open: false, value: 0 }];
+    let oob = [Node { next: 1, rank: 0, open: false, value: 0 }];
+    let mut score = [0usize];
+    let mut work = [0usize];
+    let q = Query { tick: 1, hidden: false };
+    let a = learn(&log, &bad, 0, q, true, &mut score, &mut work);
+    let b = learn(&log, &good, 0, q, true, &mut score, &mut work[0..0]);
+    let c = learn(&zero, &good, 0, q, true, &mut score, &mut work);
+    let d = learn(&log, &oob, 0, q, true, &mut score, &mut work);
+    let e = learn(&log, &good, 0, Query { tick: 0, hidden: true }, true, &mut score, &mut work);
+    a.status == 0 && b.status == 0 && c.status == 0 && d.status == 0 && e.status == 0
+}
+example invalid() admits true;
+
+// The first source has a transient prefix and a three-cycle. Only the
+// last allowed phase of the singleton second window reaches state 3.
+// A disconnected self-loop must not inherit the matching predecessor.
+fn phases(fast: bool) -> bool {
+    let nodes = [
+        Node { next: 1, rank: 0, open: true, value: -1 },
+        Node { next: 2, rank: 1, open: false, value: 5 },
+        Node { next: 3, rank: 1, open: false, value: 7 },
+        Node { next: 1, rank: 1, open: false, value: 9 },
+        Node { next: 4, rank: 1, open: false, value: 9 },
+    ];
+    let log = [Reading { lo: 10, hi: 16, value: 5 }, Reading { lo: 8, hi: 8, value: 9 }];
+    let q = Query { tick: 17, hidden: false };
+    let mut score = [99usize; 5];
+    let mut work = [77usize; 5];
+    let mut path = [Hop { source: 99, delay: 99 }; 2];
+    let f = learn(&log, &nodes, 0, q, fast, &mut score, &mut work);
+    if f.status != 2
+        || f.first.state != 3
+        || f.first.prediction != 7
+        || score[0] != 3
+        || score[4] != 1 {
+        return false;
+    }
+    let ok = trace(&log, &nodes, 0, q, f.first, fast, &mut score, &mut work, &mut path);
+    ok && path[0].source == 0 && path[0].delay == 10 && path[1].source == 1 && path[1].delay == 8
+}
+example phases(true) admits true;
+example phases(false) admits true;
+
+fn windows() -> bool {
+    let nodes = [
+        Node { next: 1, rank: 0, open: false, value: 7 },
+        Node { next: 2, rank: 0, open: false, value: 9 },
+        Node { next: 0, rank: 0, open: false, value: 8 },
+        Node { next: 3, rank: 0, open: false, value: 1 },
+    ];
+    let h = Reading { lo: 8, hi: 19, value: 0 };
+    let singleton = Reading { lo: 10, hi: 10, value: 0 };
+    arrive(&nodes, 0, 0, h, true) == 9
+        && arrive(&nodes, 0, 1, h, true) == 10
+        && arrive(&nodes, 0, 2, h, true) == 8
+        && arrive(&nodes, 0, 3, h, true) == 20
+        && arrive(&nodes, 0, 0, singleton, true) == 11
+        && seek(&nodes, 0, 34, true) == 1
+}
+example windows() admits true;

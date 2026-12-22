@@ -1,21 +1,29 @@
-//! Offline source synthesis. The fitter supplies a replacement block and,
+//! Offline input search and source synthesis. The fitter supplies a replacement block and,
 //! for recursive folds, an optional private helper.
 //! Both snapshots go through ordinary compilation, including proof replay.
 //! Only the second snapshot's checked source bytes are published.
 mod benchmark;
+mod bit_tree;
 #[cfg(test)]
 mod cases;
 mod data;
 mod dynamic;
+mod equivalence;
 mod feature_emit;
 mod fit;
 mod graph_emit;
 mod hidden_emit;
+mod minimize;
 mod numeric;
 mod options;
+mod proof;
+mod refine_search;
 mod recursive;
+mod rows;
+mod sequence;
 mod shape;
 mod structured;
+mod synthesis;
 
 pub use options::Options;
 
@@ -23,9 +31,9 @@ use super::{Ctx, FAILURE, SUCCESS};
 use crate::native::WorkDir;
 use crate::package::{frozen, graph};
 use crate::{codes, compiler, prove, review, Format};
-use fit::{function, Fit};
+use fit::{function, teacher_digest, Fit};
 use makoto_base::{Diagnostic, FileId, SourceMap, Span};
-use makoto_core::{contract_model_digest, QName};
+use makoto_core::QName;
 use makoto_syntax::ast::ItemKind;
 use ofuda::Snapshot;
 use serde_json::json;
@@ -43,12 +51,37 @@ fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
     FAILURE
 }
 
+pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
+    if let Some(mode @ ("--compare" | "--synthesize" | "--superoptimize")) =
+        args.first().map(String::as_str)
+    {
+        return Ok(proof::compare(ctx, &args[1..], mode)
+            .err()
+            .unwrap_or(SUCCESS));
+    }
+    if let Some(flag @ ("--check-equivalence" | "--check-refinement")) = args.first().map(String::as_str) {
+        return Ok(proof::replay(ctx, &args[1..], flag == "--check-refinement").err().unwrap_or(SUCCESS));
+    }
+    if args.iter().any(|flag| flag == "--minimize") {
+        let options = options::Minimize::parse(args)?;
+        Ok(minimize::run(ctx, &options).err().unwrap_or(SUCCESS))
+    } else {
+        Ok(run(ctx, &Options::parse(args)?))
+    }
+}
+
 pub fn run(ctx: &Ctx, options: &Options) -> i32 {
     learn(ctx, options).err().unwrap_or(SUCCESS)
 }
 
 fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     let fail = |message: String| refuse(ctx, message);
+    let domain = options
+        .equivalence
+        .as_deref()
+        .map(proof::domain)
+        .transpose()
+        .map_err(fail)?;
     let graph = graph::discover(&ctx.root).map_err(|err| {
         ctx.diags(&err.diagnostics, &err.map);
         FAILURE
@@ -91,13 +124,14 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             "guarded lookup needs matching requires and ensures clauses",
         ));
     }
-    let identity = contract_model_digest(p, teacher)
+    let identity = teacher_digest(p, teacher)
         .ok_or_else(|| refuse(ctx, "cannot identify the teacher's executable closure"))?;
     compiler::check(ctx, &original)?;
-    let fit = Fit::new(p, teacher, target, &options.task).map_err(fail)?;
+    let fit = Fit::new(p, teacher, target, options).map_err(fail)?;
+    let native = options.native.unwrap_or(!matches!(&fit, Fit::Wide(_)));
     let mut choices = vec![];
-    for ranks in fit.choices(options.native) {
-        if let Some(optimization) = fit.optimization(&ranks, options.native) {
+    for ranks in fit.choices(native) {
+        if let Some(optimization) = fit.optimization(&ranks, native) {
             choices.push((ranks.clone(), Some(optimization)));
         }
         choices.push((ranks, None));
@@ -143,7 +177,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         let teacher = function(p, &options.item, &options.task).map_err(fail)?;
         let target = function(p, &options.target, &options.task).map_err(fail)?;
         if review::subject(&original) != review::subject(&candidate)
-            || contract_model_digest(p, teacher).as_ref() != Some(&identity)
+            || teacher_digest(p, teacher).as_ref() != Some(&identity)
         {
             return Err(refuse(
                 ctx,
@@ -152,7 +186,19 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         }
         super::test::loaded(ctx, &candidate, false).map_err(|stop| stop.status)?;
         let validation = fit.validate(p, teacher, target, choice).map_err(fail)?;
-        Ok((snapshot, candidate, validation, teacher, target))
+        let certificate = domain
+            .as_ref()
+            .map(|d| proof::prove(p, teacher, target, d))
+            .transpose()
+            .map_err(fail)?;
+        Ok((
+            snapshot,
+            candidate,
+            validation,
+            teacher,
+            target,
+            certificate,
+        ))
     };
     // Speculative failures are selection data, not errors in the user's
     // original program. Report the last rejection normally if none pass.
@@ -166,7 +212,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     let mut best = f64::INFINITY;
     for (i, (choice, optimization)) in choices.iter().enumerate() {
         let report_errors = i + 1 == choices.len() && selected.is_none();
-        let (snapshot, candidate, validation, teacher, target) = match check(
+        let (snapshot, candidate, validation, teacher, target, certificate) = match check(
             if report_errors { ctx } else { &trial_ctx },
             choice,
             optimization.is_some(),
@@ -188,7 +234,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             }
         };
         let mut record = json!({"ranks":choice,"optimization":optimization,"accepted":true});
-        let time = if options.native {
+        let time = if native {
             let timing = fit
                 .measure(candidate.program(), teacher, target)
                 .map_err(|message| {
@@ -214,13 +260,13 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         attempts.push(record);
         if time < best {
             best = time;
-            selected = Some((i, choice, snapshot, candidate, validation));
+            selected = Some((i, choice, snapshot, candidate, validation, certificate));
         }
-        if !options.native {
+        if !native {
             break;
         }
     }
-    let (winner, choice, snapshot, candidate, validation) =
+    let (winner, choice, snapshot, candidate, validation, certificate) =
         selected.ok_or_else(|| refuse(ctx, "no feasible architecture"))?;
     let goals = prove::generate_goals(&candidate).map_err(|d| {
         ctx.diags(&d, &candidate.map);
@@ -231,19 +277,22 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         options::Task::Approx { objective, .. } => objective.name(),
         _ => "latency",
     };
-    let report = json!({
+    let mut report = json!({
         "schema": "makoto.learn.v1",
         "item": options.item.to_string(), "as": options.target.to_string(),
         "optimize": objective, "model": model,"attempts":attempts,
-        "selection":if options.native {"native"}else{"static"}, "selected_attempt":winner,
+        "selection":if native {"native"}else{"static"}, "selected_attempt":winner,
         "teacher_model": format!("sha256:{identity}"),
         "input_sources": original.inventory.tree, "output_sources": candidate.inventory.tree,
         "review_digest": review::candidate(&candidate),
         "proof": {"obligations": goals.obligations.len(), "assumptions":goals.obligations.ledger.len()},
         "validation":validation,
     });
+    if let Some(c) = &certificate {
+        report["equivalence"] = c.clone();
+    }
     let text = serde_json::to_string_pretty(&report).expect("simple fit report") + "\n";
-    publish(&destination, &snapshot, &text)
+    publish(&destination, &snapshot, &text, None)
         .map_err(|e| fail(format!("could not publish {}: {e}", destination.display())))?;
     let r = ctx.reporter;
     if r.format() == Format::Human {
@@ -259,7 +308,15 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         ));
         match options.task {
             options::Task::Approx { .. } => {
-                let scope = if validation["exhaustive"] == true {
+                if let Some(probes) = validation.get("probes") {
+                    r.text(format!(
+                        "Adaptively queried {} of {} pool rows for fitting.\n",
+                        validation["inputs"], probes["pool_size"]
+                    ));
+                }
+                let scope = if certificate.is_some() {
+                    "Training validation."
+                } else if validation["exhaustive"] == true {
                     "Exhaustive comparison."
                 } else {
                     "Measured on samples only. The proof covers the declared contract."
@@ -274,11 +331,14 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
                 validation["direct_hits"], validation["inputs"], validation["probe_queries"], validation["probe_keys"]
             )),
         }
+        if let Some(c) = &certificate {
+            r.text(format!("{}\n", proof::description(c)));
+        }
         r.text(format!(
             "Interpreter steps on validation inputs: {} → {}.\n",
             validation["teacher_steps"], validation["candidate_steps"]
         ));
-        if options.native {
+        if native {
             let timing = &attempts[winner]["native"];
             let speedup = timing["speedup"].as_f64().unwrap_or(0.);
             r.text(format!("Selected candidate {} at {best:.3} ns per call in batches ({speedup:.2}× relative to teacher, {} cases).\n",winner+1,timing["rows"]));
@@ -368,7 +428,12 @@ fn check_output(root: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn publish(destination: &Path, source: &Snapshot, report: &str) -> io::Result<()> {
+fn publish(
+    destination: &Path,
+    source: &Snapshot,
+    report: &str,
+    extra: Option<(&'static str, &str)>,
+) -> io::Result<()> {
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -381,6 +446,9 @@ fn publish(destination: &Path, source: &Snapshot, report: &str) -> io::Result<()
         fs::write(path, source.get(name).expect("snapshot member"))?;
     }
     fs::write(package.join("learn.json"), report)?;
+    if let Some((name, data)) = extra {
+        fs::write(package.join(name), data)?;
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};

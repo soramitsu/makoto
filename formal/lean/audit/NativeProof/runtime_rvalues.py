@@ -11,11 +11,14 @@ from runtime_frames import compact
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
+RVALUE_SIGNATURE = "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {"
 
 
 def check_slot_transfers(value, exec_source):
     # TypeErasure.TOp observes copies and constants as values. Sharing preserves
     # that model when reads see the same payload and writes first detach it.
+    # Borrowed slots can be copied without copying the payload. Both a move
+    # out of the slot and a projected write must materialize an owned value.
     value = re.sub(r"//[^\n]*", "", value)
     machine = re.sub(r"//[^\n]*", "", exec_source)
     rules = [
@@ -38,6 +41,15 @@ def check_slot_transfers(value, exec_source):
         (value, "pub fn value(&self) -> Option<&Value> {", """
             match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(v), Self::Borrowed(v) => Some(v), _ => None, }
         """),
+        (value, "pub fn take_value(&mut self) -> Option<Value> {", """
+            self.value()?;
+            match std::mem::replace(self, Self::Uninit) {
+                Self::Val(v) => Some(v),
+                Self::Shared(v) => Some(Arc::unwrap_or_clone(v)),
+                Self::Borrowed(v) => Some(v.clone()),
+                _ => unreachable!("checked executable slot"),
+            }
+        """),
         (value, "pub fn value_mut(&mut self) -> Option<&mut Value> {", """
             if let Self::Borrowed(v) = self {
                 *self = Self::Val((*v).clone());
@@ -56,7 +68,7 @@ def check_slot_transfers(value, exec_source):
         if compact(block(source, sig)) != compact(sig + body + "}"):
             raise ValueError(f"unsupported executable slot representation or transfer: {sig}")
 
-    sig = "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {"
+    sig = RVALUE_SIGNATURE
     function = block(machine, sig)
     dispatch = block(function, "match rv {")
     use = "Rvalue::Use(o) => return self.operand_slot(fr, o),"
@@ -144,15 +156,17 @@ def main():
     changed = paths(val.replace("Ok(a >> b)", "Ok(a << b)"), ty, machine)
     if source == changed:
         raise ValueError("missing direction mutant")
-    # The representation change should reject a consuming copy, loss of the
-    # source payload, and a second rvalue arm bypassing the normal slot wrapper.
-    for original, wrong, in_machine in [
+    # Exercise each storage path and the common rvalue wrapper independently.
+    mutants = [
         ("matches!(o, Operand::Move(_))", "matches!(o, Operand::Copy(_))", True),
         ("Self::Shared(Arc::new(value))", "Self::Shared(Arc::new(Value::Unit))", False),
         ("Self::Borrowed(v) => Some(v),", "Self::Borrowed(_) => None,", False),
+        ("Self::Borrowed(v) => Some(v.clone()),", "Self::Borrowed(_) => Some(Value::Unit),", False),
+        ("std::mem::replace(self, Self::Uninit)", "self.clone()", False),
         ("*self = Self::Val((*v).clone());", "*self = Self::Val(Value::Unit);", False),
         ("Rvalue::None => Ok(Value::Option(None)),", "Rvalue::None => return Ok(Slot::Uninit),", True),
-    ]:
+    ]
+    for original, wrong, in_machine in mutants:
         candidate = machine if in_machine else val
         if candidate.count(original) != 1:
             raise ValueError(f"expected unique slot mutant target: {original}")
@@ -200,7 +214,7 @@ end NativeProof.RuntimeBits
             "runtime division, shift or mask changed; regenerate and verify the proof"
         )
     print(
-        "Matched division, shift, mask, aggregates and whole-slot transfers; lifted a reversed shift and rejected five slot mutants."
+        f"Matched arithmetic, aggregates and whole-slot transfers. Lifted a reversed shift and rejected {len(mutants)} slot mutants."
     )
 
 

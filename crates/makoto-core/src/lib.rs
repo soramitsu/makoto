@@ -18,6 +18,8 @@
 
 mod closed_test;
 mod contract_model;
+pub mod equivalence;
+pub mod refinement;
 mod exec;
 mod host;
 pub use host::*;
@@ -28,7 +30,12 @@ mod spec;
 mod ty;
 
 pub use closed_test::{closed_test_assertions, pure_call_closure};
-pub use contract_model::{contract_model_bytes, contract_model_digest};
+pub use contract_model::{contract_model_bytes, contract_model_digest, vector_model_bytes, vector_model_digest};
+pub use contract_model::{scalar_model, ScalarFunction, ScalarModel, ScalarRegion};
+pub use contract_model::{control_model, ControlFunction, ControlModel, ControlRegion};
+pub use contract_model::{state_model, StateModel};
+pub use contract_model::{loop_model, LoopModel, LoopRewrite};
+pub use contract_model::{fusion_model, fusion_model_with_failures, FusionModel, FusionRewrite};
 pub use exec::*;
 pub use spec::*;
 pub use ty::*;

@@ -319,27 +319,30 @@ theorem effect_check {V : Type} (f : Observe X) (c : Call X)
 
 private def obs : Observe Unit := fun _ _ => []
 
--- Both stat operations admit fresh metadata in the same fixed window.
+-- The stat calls write a fixed prefix but their observations can change.
+theorem stat_replies (op : Record) (which : op = .fileStat ∨ op = .pathStat)
+    (old data : Bytes) (space : 64 ≤ old.length) (size : data.length = 64) :
+    Admitted obs ⟨op,0,0,()⟩ ⟨0,old⟩ ⟨64,data⟩ := by
+  rcases which with rfl | rfl <;>
+    simp [Admitted,rangeOK,bounds,endpoints,shape,Inside,deterministic,success,size] <;>
+    exact ⟨by decide,by omega⟩
+
+theorem signal_status (z : Int) :
+    rangeOK (X := Unit) ⟨.signalWait,0,0,()⟩ ⟨0,[]⟩ z ↔
+      (-4095 ≤ z ∧ z ≤ -1) ∨ z = 2 ∨ z = 3 ∨ z = 15 := by
+  have lo : Ty.i64.min ≤ -4095 := by decide
+  have hi : 15 ≤ Ty.i64.max := by decide
+  simp only [rangeOK,shape,success,Ty.Fits]
+  omega
+
 -- A short buffer instead requires an error and is left untouched.
-example (op : Record) (stat : op = .fileStat ∨ op = .pathStat) :
+example (op : Record) (which : op = .fileStat ∨ op = .pathStat) :
     let c : Call Unit := ⟨op,0,0,()⟩
-    let s : State := ⟨0,List.replicate 65 0⟩
     let short : State := ⟨0,List.replicate 63 0⟩
-    Admitted obs c s ⟨64,List.replicate 64 0⟩ ∧
-    Admitted obs c s ⟨64,List.replicate 64 1⟩ ∧
     ¬Admitted obs c short ⟨64,List.replicate 64 0⟩ ∧
     (applyReply c short ⟨-1,[]⟩).buf = short.buf := by
-  rcases stat with rfl | rfl <;>
-    simp [Admitted,rangeOK,bounds,endpoints,shape,Inside,deterministic,success,applyReply] <;>
-    decide
-
-example (z : Int) (ok : 0 ≤ z) : rangeOK ⟨.signalWait,0,0,()⟩ ⟨0,[]⟩ z ↔
-    z = 2 ∨ z = 3 ∨ z = 15 := by
-  constructor
-  · rintro ⟨_,err | good⟩
-    · omega
-    · exact good
-  · rintro (rfl | rfl | rfl) <;> exact ⟨by decide,.inr (by simp [shape,success])⟩
+  rcases which with rfl | rfl <;>
+    simp [Admitted,rangeOK,bounds,endpoints,shape,Inside,deterministic,success,applyReply]
 
 -- Equal successful calls with a fresh response may disagree.
 example : Admitted obs ⟨.recv,1,1,()⟩ ⟨0,[0,1,2]⟩ ⟨1,[3]⟩ ∧

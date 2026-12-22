@@ -36,6 +36,7 @@ mod world;
 pub use exec::contract_cases::{CaseStates, CheckedCases};
 pub use coverage::ExecutionCoverage;
 pub use normalization::{normalize_test, TestReduction};
+pub use value::{arith, bitnot, cast};
 pub use value::{fits, to_exec, CellId, FaultClass, OpaqueKind, SpecValue, TaskId, TreeInput, Value};
 pub use world::World;
 
@@ -632,6 +633,42 @@ impl<'p> Interpreter<'p> {
                 .map(|slots| self.machine().run_function(f, slots, true))
                 .collect::<Result<Vec<Run>, Error>>()
         })?
+    }
+
+    /// Drive a function with adaptive inputs on one interpreter thread. Each
+    /// call has fresh machine state and the same entry checks as run_function.
+    /// The driver can inspect a result before choosing the next arguments.
+    pub fn with_function_runner<T: Send>(
+        &self,
+        f: FnId,
+        driver: impl FnOnce(&dyn Fn(&[Value]) -> Result<Run, Error>) -> T + Send,
+    ) -> Result<T, Error> {
+        on_big_stack(move || {
+            driver(&|args| {
+                let slots = exec::bind_arguments(self.program, f, args, &[])?;
+                self.machine().run_function(f, slots, true)
+            })
+        })
+    }
+
+    /// Explore allocation outcomes on a single interpreter thread. Each
+    /// run starts a fresh machine. The sorted zero-based indices override
+    /// the configured allocator. All other oracle queries succeed.
+    pub fn with_allocation_runner<T: Send>(
+        &self,
+        driver: impl FnOnce(&dyn Fn(FnId, &[Value], &[u64]) -> Result<Run, Error>) -> T + Send,
+    ) -> Result<T, Error> {
+        on_big_stack(move || {
+            driver(&|id, args, failures| {
+                if !failures.is_sorted() {
+                    return Err(Error::Internal("allocation failure indices must be sorted".into()));
+                }
+                let slots = exec::bind_arguments(self.program, id, args, &[])?;
+                let mut machine = self.machine();
+                machine.failure_positions = Some(failures);
+                machine.run_function(id, slots, true)
+            })
+        })
     }
 
     /// Re-check every constant's value against its declared type. The report is cached until

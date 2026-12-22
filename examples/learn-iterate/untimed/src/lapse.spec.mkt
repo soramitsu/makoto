@@ -1,0 +1,224 @@
+#[derive(Copy)]
+pub struct Fit {
+    pub count: usize,
+    pub cut: usize,
+    pub again: usize,
+}
+
+// Ranks [0,cut) are transient. The remaining ranks form the cycle.
+// If cut == count the last state reaches a fresh absorbing sink.
+pub spec fn step(n: int, c: int, r: int) -> int {
+    if r < 0 || r >= n { n } else if r + 1 < n { r + 1 } else { c }
+}
+
+pub spec fn walk(n: int, c: int, r: int, d: int) -> int
+    decreases d
+{
+    if d <= 0 { r } else { step(n, c, walk(n, c, r, d - 1)) }
+}
+
+pub spec fn delay(n: int, c: int, r: int, s: int) -> int {
+    if r < s { s - r } else if s < c { 0 } else { (n - r) + (s - c) }
+}
+
+// Zero means no positive path in this witness.
+pub fn lag(f: Fit, r: usize, s: usize) -> usize
+    requires f.cut <= f.count && r < f.count && s < f.count
+    ensures result <= f.count
+    ensures result == delay(f.count as int, f.cut as int, r as int, s as int)
+    ensures (result > 0) == (r < s || s >= f.cut)
+    ensures result > 0 ==> walk(f.count as int, f.cut as int, r as int, result as int) == s;
+
+example lag(Fit { count: 5, cut: 2, again: 4 }, 4, 2) == 1;
+example lag(Fit { count: 5, cut: 2, again: 4 }, 4, 1) != 1;
+
+// Epochs are unbounded mathematical integers. The caller never supplies
+// them to training. They quantify over compatible hidden observation times.
+pub spec fn advance(update: Seq<int>, x: int) -> int {
+    if x < 0 || x >= update.len() { x } else { update[x] }
+}
+pub spec fn iterate(update: Seq<int>, x: int, d: int) -> int
+    decreases d
+{
+    if d <= 0 { x } else { advance(update, iterate(update, x, d - 1)) }
+}
+spec fn timed(log: Seq<usize>, update: Seq<int>, epoch: Seq<int>, i: int) -> bool {
+    if i < 0 || i >= log.len() || i >= epoch.len() {
+        false
+    } else {
+        epoch[i] >= 0
+            && (i == 0 || epoch[i - 1] < epoch[i])
+            && iterate(update, log[0] as int, epoch[i]) == log[i]
+    }
+}
+pub spec fn matches(log: Seq<usize>, update: Seq<int>, epoch: Seq<int>) -> bool {
+    log.len() > 0
+        && epoch.len() == log.len()
+        && epoch[0] == 0
+        && (forall |i in 0..log.len()| timed(log, update, epoch, i))
+}
+pub spec fn anchored(log: Seq<usize>, f: Fit) -> bool {
+    f.count > 0
+        && f.count <= log.len()
+        && f.cut <= f.count
+        && (if f.cut == f.count {
+            f.count == log.len() && f.again == log.len()
+        } else {
+            f.cut < f.again && f.again < log.len() && log[f.cut] == log[f.again]
+        })
+}
+
+spec fn inverse(order: Seq<usize>, rank: Seq<usize>, j: int) -> bool {
+    0 <= j && j < order.len() && order[j] < rank.len() && rank[order[j]] == j
+}
+
+pub spec fn placed(log: Seq<usize>, order: Seq<usize>, rank: Seq<usize>, f: Fit, i: int) -> bool {
+    if i < 0 || i >= log.len() || log[i] >= rank.len() {
+        false
+    } else {
+        let r = rank[log[i]] as int;
+        r >= 0
+            && r < f.count
+            && r < order.len()
+            && order[r] == log[i]
+            && (if i < f.cut { r == i } else { r >= f.cut })
+    }
+}
+pub spec fn learned(log: Seq<usize>, order: Seq<usize>, rank: Seq<usize>, f: Fit) -> bool {
+    anchored(log, f)
+        && f.count <= order.len()
+        && f.count <= rank.len()
+        && (forall |j in 0..f.count| inverse(order, rank, j))
+        && (forall |i in 0..log.len()| placed(log, order, rank, f, i))
+}
+
+pub fn audit(log: &[usize], order: &[usize], rank: &[usize], f: Fit) -> bool
+    ensures result ==> learned(log, order, rank, f);
+
+pub fn learn(log: &[usize], order: &mut [usize], rank: &mut [usize], fast: bool) -> Fit
+    ensures result.count > 0 ==> learned(log, order, rank, result)
+    ensures log.len() == 0 || order.len() == 0 || rank.len() == 0 ==> result.count == 0;
+
+example audit([1, 0, 1], [1, 0], [1, 0], Fit { count: 2, cut: 0, again: 2 }) admits true;
+example audit([1, 0, 1], [1, 0], [1, 0], Fit { count: 2, cut: 1, again: 2 }) forbids true;
+example learn([1, 0, 1], [0, 0] => [1, 0], [0, 0] => [1, 0], true) admits Fit {
+    count: 2,
+    cut: 0,
+    again: 2,
+};
+example learn([1, 0, 1], [0, 0] => [1, 0], [0, 0] => [1, 0], false) forbids Fit {
+    count: 2,
+    cut: 1,
+    again: 2,
+};
+
+pub fn reach(log: &[usize], order: &[usize], rank: &[usize], f: Fit, i: usize, j: usize) -> usize
+    requires learned(log, order, rank, f) && i < log.len() && j < log.len()
+    ensures (result > 0) == (i < j || j >= f.cut)
+    ensures result <= f.count
+    ensures result > 0
+        ==> walk(f.count as int, f.cut as int, rank[log[i]] as int, result as int) == rank[log[j]];
+
+example reach([1, 0, 1], [1, 0], [1, 0], Fit { count: 2, cut: 0, again: 2 }, 2, 0) admits 2;
+example reach([1, 0, 1], [1, 0], [1, 0], Fit { count: 2, cut: 0, again: 2 }, 2, 0) forbids 0;
+// An explicit multiple of p exceeding t, used only as a proof witness.
+// Repeated addition keeps the induction in the linear proof profile.
+spec fn later(t: int, p: int) -> int
+    decreases t
+{
+    if t <= 0 { p } else { p + later(t - 1, p) }
+}
+
+pub spec fn wait(epoch: Seq<int>, f: Fit, i: int, j: int) -> int {
+    if i < 0 || j < 0 || i >= epoch.len() || j >= epoch.len() {
+        0
+    } else if i < j {
+        epoch[j] - epoch[i]
+    } else if j < f.cut || f.again >= epoch.len() || f.cut >= epoch.len() {
+        0
+    } else {
+        let p = epoch[f.again] - epoch[f.cut];
+        later(epoch[i] - epoch[j], p) - (epoch[i] - epoch[j])
+    }
+}
+// The extra rank f.count denotes a fresh absorbing state. It decodes
+// to rank.len(), which is never the ID of an observed state.
+pub spec fn encode(order: Seq<usize>, rank: Seq<usize>, f: Fit, x: int) -> int {
+    if x < 0 || x >= rank.len() {
+        f.count as int
+    } else {
+        let r = rank[x] as int;
+        if 0 <= r && r < f.count && r < order.len() && order[r] == x { r } else { f.count as int }
+    }
+}
+pub spec fn decode(order: Seq<usize>, rank: Seq<usize>, f: Fit, r: int) -> int {
+    if 0 <= r && r < f.count && r < order.len() { order[r] as int } else { rank.len() }
+}
+pub spec fn update(order: Seq<usize>, rank: Seq<usize>, f: Fit, x: int) -> int {
+    let r = encode(order, rank, f, x);
+    decode(order, rank, f, step(f.count as int, f.cut as int, r))
+}
+pub spec fn run(order: Seq<usize>, rank: Seq<usize>, f: Fit, x: int, d: int) -> int
+    decreases d
+{
+    if d <= 0 { x } else { update(order, rank, f, run(order, rank, f, x, d - 1)) }
+}
+
+pub fn successor(order: &[usize], rank: &[usize], f: Fit, x: usize) -> usize
+    requires f.cut <= f.count && f.count <= order.len()
+    ensures result == update(order, rank, f, x as int);
+
+example successor([1, 0], [1, 0], Fit { count: 2, cut: 0, again: 2 }, 0) == 1;
+example successor([1, 0], [1, 0], Fit { count: 2, cut: 2, again: 2 }, 0) != 1;
+// For a query from rank p at horizon h, insert h fresh slots immediately
+// after p in an otherwise cyclic enumeration of all observed ranks.
+pub spec fn slot(p: int, h: int, r: int) -> int {
+    if r <= p { r } else { r + h }
+}
+
+pub spec fn symbol(n: int, p: int, h: int, t: int, second: bool) -> int {
+    if t <= p {
+        t
+    } else if t > p + h {
+        t - h
+    } else {
+        n + (t - p - 1) + (if second { h } else { 0 })
+    }
+}
+
+spec fn unsymbol(n: int, p: int, h: int, x: int, second: bool) -> int {
+    if x < n { slot(p, h, x) } else { p + 1 + (x - n) - (if second { h } else { 0 }) }
+}
+
+#[derive(Copy)]
+pub struct Alternatives {
+    pub left: u128,
+    pub right: u128,
+}
+
+// Values below count are observed ranks. Larger values are fresh names.
+// Distinct outputs witness ambiguity, equal outputs are certain at t=0.
+pub fn tick(f: Fit, p: usize, h: u64) -> Alternatives
+    requires p < f.count
+    ensures (result.left == result.right) == (h == 0)
+    ensures h == 0 ==> result.left == p
+    ensures h > 0 ==> f.count <= result.left && result.left < result.right
+    ensures result.left
+        == symbol(
+            f.count as int,
+            p as int,
+            h as int,
+            walk(f.count + h, 0, p as int, h as int),
+            false,
+        )
+    ensures result.right
+        == symbol(
+            f.count as int,
+            p as int,
+            h as int,
+            walk(f.count + h, 0, p as int, h as int),
+            true,
+        );
+
+example tick(Fit { count: 3, cut: 1, again: 3 }, 2, 6) admits Alternatives { left: 8, right: 14 };
+example tick(Fit { count: 3, cut: 1, again: 3 }, 2, 6) forbids Alternatives { left: 8, right: 8 };

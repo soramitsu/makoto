@@ -1,0 +1,236 @@
+use chain::Hop;
+use span::Step;
+use span::Limit;
+
+// Bytes live just before a body starts. A link attaining the
+// maximum gives a witness, even when several roots share a body.
+#[derive(Copy)]
+pub struct Entry {
+    pub live: usize,
+    pub via: usize,
+}
+
+pub spec fn source(a: Seq<Entry>, links: Seq<Hop>, roots: int, i: int) -> bool
+    requires 0 <= i && i < a.len()
+{
+    let j = a[i].via as int;
+    a[i].live < usize::MAX
+        && (i >= roots
+            || (((i < 15 && a[i].live == 0) || (i >= 15 && a[i].live == 128))
+                && a[i].via == usize::MAX))
+        && (i < roots
+            || (roots <= i
+                && 0 <= j
+                && j < links.len()
+                && 0 <= links[j].src
+                && links[j].src < i
+                && links[j].src < a.len()
+                && links[j].dst == i
+                && a[i].live == a[links[j].src].live as int + links[j].keep))
+}
+
+pub spec fn bound(a: Seq<Entry>, e: Hop) -> bool {
+    e.src < e.dst && e.dst < a.len() && a[e.src].live as int + e.keep <= a[e.dst].live
+}
+
+pub fn check(a: &[Entry], links: &[Hop], roots: usize) -> bool
+    ensures result ==> 0 < roots && roots <= a.len()
+    ensures result ==> forall |i in 0..a.len()| source(a, links, roots as int, i as int)
+    ensures result ==> forall |i in 0..links.len()| bound(a, links[i]);
+
+// A fast forward sweep on parent-first links or repeated relaxation.
+// Both schedules check the same certificate. Never use a partial answer.
+pub fn trace(links: &[Hop], roots: usize, a: &mut [Entry], fast: bool) -> bool
+    ensures a.len() == old(a).len()
+    ensures result ==> 0 < roots && roots <= a.len()
+    ensures result ==> forall |i in 0..a.len()| source(a, links, roots as int, i as int)
+    ensures result ==> forall |i in 0..links.len()| bound(a, links[i]);
+
+example check([], [], 0) admits false;
+example check([Entry { live: 0, via: usize::MAX }], [], 1) admits true;
+example check([Entry { live: 1, via: usize::MAX }], [], 1) forbids true;
+example trace([], 0, [] => [], true) admits false;
+example trace([], 0, [] => [], false) forbids true;
+
+pub spec fn within(a: Entry, frame: Limit, room: int) -> bool {
+    a.live as int + frame.peak <= room
+}
+pub fn peak(local: &[Limit], a: &[Entry]) -> usize
+    ensures result < usize::MAX ==> a.len() > 0 && a.len() == local.len()
+    ensures result < usize::MAX ==> forall |i in 0..a.len()| within(a[i], local[i], result as int);
+
+example peak([], []) admits 18446744073709551615;
+example peak([Limit { peak: 1, held: 0 }], [Entry { live: 8, via: 0 }]) forbids 1;
+// One frontier obligation per reachable transfer, indexed within one
+// immutable projection. A rejected body instead receives a single
+// obligation at entry (kind 9, absent slot and zero local depth).
+#[derive(Copy)]
+pub struct Port {
+    pub owner: usize,
+    pub slot: usize,
+    pub depth: usize,
+    pub kind: u8,
+}
+pub spec fn outstanding(x: Step, d: int) -> bool {
+    d < usize::MAX && span::external(x) && x.arg == usize::MAX
+}
+pub spec fn same(port: Port, owner: int, i: int, x: Step, depth: int) -> bool {
+    port.owner == owner && port.slot == i && port.depth == depth && port.kind == x.kind
+}
+pub spec fn listed(
+    p: Seq<Step>,
+    d: Seq<usize>,
+    q: Seq<usize>,
+    ports: Seq<Port>,
+    n: int,
+    owner: int,
+    i: int,
+) -> bool
+    requires 0 <= i && i < p.len() && d.len() == p.len() && q.len() == p.len()
+    requires 0 <= n && n <= ports.len()
+{
+    !outstanding(p[i], d[i] as int) || (q[i] < n && same(ports[q[i]], owner, i, p[i], d[i] as int))
+}
+pub spec fn original(
+    p: Seq<Step>,
+    d: Seq<usize>,
+    q: Seq<usize>,
+    port: Port,
+    owner: int,
+    j: int,
+) -> bool
+    requires p.len() == d.len() && p.len() == q.len()
+{
+    let i = port.slot as int;
+    0 <= i
+        && i < p.len()
+        && q[i] == j
+        && outstanding(p[i], d[i] as int)
+        && same(port, owner, i, p[i], d[i] as int)
+}
+
+pub fn inventory(
+    p: &[Step],
+    d: &[usize],
+    q: &[usize],
+    ports: &[Port],
+    n: usize,
+    owner: usize,
+) -> bool
+    ensures result ==> p.len() == d.len() && p.len() == q.len() && n <= ports.len()
+    ensures result
+        ==> forall |i in 0..p.len()| listed(p, d, q, ports, n as int, owner as int, i as int)
+    ensures result ==> forall |i in 0..n| original(p, d, q, ports[i], owner as int, i as int);
+
+example inventory([], [], [], [], 0, 0) admits true;
+example inventory([], [], [], [], 1, 0) forbids true;
+
+pub fn gather(p: &[Step], d: &[usize], q: &mut [usize], ports: &mut [Port], owner: usize) -> usize
+    ensures q.len() == old(q).len() && ports.len() == old(ports).len()
+    ensures result < usize::MAX
+        ==> p.len() == d.len() && p.len() == q.len() && result <= ports.len()
+    ensures result < usize::MAX
+        ==> forall |i in 0..p.len()| listed(p, d, q, ports, result as int, owner as int, i as int)
+    ensures result < usize::MAX
+        ==> forall |i in 0..result| original(p, d, q, ports[i], owner as int, i as int);
+example gather([], [], [] => [], [] => [], 0) admits 0;
+example gather([], [], [] => [], [] => [], 0) forbids 1;
+// A Port is meaningful only with the image, owning job and transfer
+// list which produced it. A charge for a rejected body starts at entry.
+pub spec fn valid(port: Port) -> bool {
+    (port.kind == 9 && port.slot == usize::MAX && port.depth == 0)
+        || ((port.kind == 3 || port.kind == 7 || port.kind == 8)
+            && port.slot < usize::MAX
+            && port.depth < usize::MAX)
+}
+pub spec fn fits(port: Port, start: int, extra: int, room: int) -> bool {
+    start >= 0 && extra >= 0 && start + port.depth + extra <= room
+}
+// A numerical threshold alone is never evidence of a provider bound.
+// MAX rejects, including when room is the reserved sentinel.
+pub fn available(a: &[Entry], port: Port, room: usize) -> usize
+    ensures result < usize::MAX ==> valid(port) && port.owner < a.len() && room < usize::MAX
+    ensures result < usize::MAX ==> a[port.owner].live as int + port.depth + result == room
+    ensures result == usize::MAX && room < usize::MAX && valid(port) && port.owner < a.len()
+        ==> !fits(port, a[port.owner].live as int, 0, room as int);
+example available(
+    [],
+    Port { owner: 0, slot: 0, depth: 0, kind: 3 },
+    64,
+) admits 18446744073709551615;
+example available(
+    [Entry { live: 4, via: 0 }],
+    Port { owner: 0, slot: 9, depth: 8, kind: 3 },
+    64,
+) forbids 53;
+
+// A conditional or unconditional exit with a suspended frame
+// cannot use an ordinary return as proof of caller restoration.
+pub spec fn may_return(port: Port) -> bool {
+    port.kind == 3 || port.kind == 9 || port.depth == 0
+}
+pub spec fn stays(x: Step, d: int) -> bool {
+    d == usize::MAX || x.kind != 6
+}
+pub fn discharge(a: &[Entry], port: Port, room: usize, p: &[Step], d: &[usize], t: Limit) -> bool
+    ensures result ==> valid(port) && port.owner < a.len() && room < usize::MAX
+    ensures result ==> fits(port, a[port.owner].live as int, t.peak as int, room as int)
+    ensures result ==> p.len() > 0 && p.len() == d.len() && d[0] == 0
+    ensures result ==> t.peak < usize::MAX && t.held == usize::MAX
+    ensures result ==> forall |i in 0..p.len()| span::consistent(p, d, t, i as int)
+    ensures result && !may_return(port) ==> forall |i in 0..p.len()| stays(p[i], d[i] as int);
+example discharge(
+    [],
+    Port { owner: 0, slot: 0, depth: 0, kind: 3 },
+    64,
+    [],
+    [],
+    Limit { peak: 0, held: usize::MAX },
+) admits false;
+example discharge(
+    [],
+    Port { owner: 0, slot: 0, depth: 0, kind: 3 },
+    64,
+    [],
+    [],
+    Limit { peak: 0, held: usize::MAX },
+) forbids true;
+// Reuse the same immutable provider rows at several obligations.
+// The caller is responsible for authenticating the provider and the
+// binding of all possible continuations to that projection.
+#[derive(Copy)]
+pub struct Program {
+    pub port: Port,
+    pub first: usize,
+    pub len: usize,
+    pub report: Limit,
+}
+pub spec fn assigned(a: Seq<Entry>, port: Port, g: Program, n: int, room: int) -> bool {
+    port.owner < a.len()
+        && valid(port)
+        && port.owner == g.port.owner
+        && port.slot == g.port.slot
+        && port.kind == g.port.kind
+        && port.depth == g.port.depth
+        && g.len > 0
+        && g.first as int + g.len <= n
+        && g.report.held == usize::MAX
+        && g.report.peak < usize::MAX
+        && fits(port, a[port.owner].live as int, g.report.peak as int, room)
+}
+// Check one whole bank. Empty, missing, reordered or mismatched
+// receipts cannot be used to skip a transfer.
+pub fn provide(
+    a: &[Entry],
+    ports: &[Port],
+    room: usize,
+    bank: &[Program],
+    p: &[Step],
+    d: &[usize],
+) -> bool
+    ensures result ==> room < usize::MAX && ports.len() == bank.len() && p.len() == d.len()
+    ensures result
+        ==> forall |i in 0..bank.len()| assigned(a, ports[i], bank[i], p.len(), room as int);
+
+example provide([], [], 0, [], [], []) admits true;
+example provide([], [Port { owner: 0, slot: 0, depth: 0, kind: 3 }], 0, [], [], []) forbids true;

@@ -1,0 +1,324 @@
+lemma distributive(a: int, b: int, c: int, d: int)
+    ensures (a + b) * (c + d) - a * c == b * c + a * d + b * d
+{}
+
+lemma doubled(x: int, twice: int, y: int, h: int)
+    requires twice == x + x && y == h + h
+    ensures x * y == twice * h
+{}
+lemma single(x: int, y: int, n: int)
+    requires y == n + 1
+    ensures x * y == x + x * n
+{}
+lemma orient(a: int, x: int, b: int)
+    requires b < 0 ==> x == -a
+    requires b >= 0 ==> x == a
+    ensures x * magnitude(b) == a * b
+{
+    if b < 0 {
+        assert magnitude(b) == -b;
+        assert x == -a;
+        signs(a, b, x, magnitude(b));
+        assert x * magnitude(b) == a * b;
+    }
+    else {
+        assert magnitude(b) == b;
+        assert x == a;
+        assert x * magnitude(b) == a * b;
+    }
+}
+lemma nothing(x: int, y: int)
+    requires y == 0
+    ensures x * y == 0
+{}
+lemma input_step(tag: int, x: Seq<i128>, y: Seq<i128>, b: int, n: int)
+    requires b >= 0 && n >= 0
+    ensures input(tag, x, y, b, n + 1) == input(tag, x, y, b, n) + input(tag, x, y, b + 1, n)
+{
+    if tag == 1 {
+        assert basis::value(x, b, n + 1) == basis::value(x, b, n) + basis::value(x, b + 1, n);
+    } else if tag == 2 {
+        assert basis::value(y, b, n + 1) == basis::value(y, b, n) + basis::value(y, b + 1, n);
+    } else if b == 0 { assert input(tag, x, y, b + 1, n) == 1; }
+}
+
+lemma product_step(code: Seq<Op>, i: int, x: Seq<i128>, y: Seq<i128>, tag: int,
+                   a: int, b: int, r: int, n: int)
+    requires a >= 0 && b >= 0 && n >= 0 && r >= 0
+    ensures product(code, i, x, y, tag, a, b, r + 1, n)
+        == product(code, i, x, y, tag, a + 1, b, r, n)
+         + product(code, i, x, y, tag, a, b + 1, r, n)
+         + product(code, i, x, y, tag, a + 1, b + 1, r, n)
+    decreases r
+{
+    assert product(code, i, x, y, tag, a, b, r + 1, n) ==
+        product(code, i, x, y, tag, a, b, r, n + 1) - product(code, i, x, y, tag, a, b, r, n);
+    if r == 0 {
+        let f = diff(code, i, x, y, true, a, n);
+        let df = diff(code, i, x, y, true, a + 1, n);
+        let g = input(tag, x, y, b, n);
+        let dg = input(tag, x, y, b + 1, n);
+        input_step(tag, x, y, b, n);
+        assert diff(code, i, x, y, true, a, n + 1) == f + df;
+        assert input(tag, x, y, b, n + 1) == g + dg;
+        assert product(code, i, x, y, tag, a, b, 0, n + 1) == (f + df) * (g + dg);
+        assert product(code, i, x, y, tag, a, b, 0, n) == f * g;
+        assert product(code, i, x, y, tag, a + 1, b, 0, n) == df * g;
+        assert product(code, i, x, y, tag, a, b + 1, 0, n) == f * dg;
+        assert product(code, i, x, y, tag, a + 1, b + 1, 0, n) == df * dg;
+        distributive(f, df, g, dg);
+    } else {
+        product_step(code, i, x, y, tag, a, b, r - 1, n + 1);
+        product_step(code, i, x, y, tag, a, b, r - 1, n);
+        assert product(code, i, x, y, tag, a + 1, b, r, n)
+            == product(code, i, x, y, tag, a + 1, b, r - 1, n + 1) - product(code, i, x, y, tag, a + 1, b, r - 1, n);
+        assert product(code, i, x, y, tag, a, b + 1, r, n)
+            == product(code, i, x, y, tag, a, b + 1, r - 1, n + 1) - product(code, i, x, y, tag, a, b + 1, r - 1, n);
+        assert product(code, i, x, y, tag, a + 1, b + 1, r, n)
+            == product(code, i, x, y, tag, a + 1, b + 1, r - 1, n + 1) - product(code, i, x, y, tag, a + 1, b + 1, r - 1, n);
+    }
+}
+
+lemma split(code: Seq<Op>, i: int, x: Seq<i128>, y: Seq<i128>, tag: int, k: int, n: int)
+    requires 0 < i <= code.len() && tag == code[i - 1].tag && k >= 0 && n >= 0
+    ensures tag == 0 ==> diff(code, i, x, y, false, k, n)
+        == diff(code, i - 1, x, y, false, k, n) + diff(code, i - 1, x, y, true, k, n)
+    ensures tag == 0 ==> diff(code, i, x, y, true, k, n)
+        == (if k == 0 { code[i - 1].coefficient as int } else { 0 })
+    ensures tag != 0 ==> diff(code, i, x, y, false, k, n) == diff(code, i - 1, x, y, false, k, n)
+    ensures tag != 0 ==> diff(code, i, x, y, true, k, n) == product(code, i - 1, x, y, tag, 0, 0, k, n)
+    decreases k
+{
+    if k == 0 {
+        let u = basis::value(x, 0, n);
+        let v = basis::value(y, 0, n);
+        assert diff(code, i, x, y, false, 0, n) == part(code, i, u, v, n, false);
+        assert diff(code, i, x, y, true, 0, n) == part(code, i, u, v, n, true);
+        assert diff(code, i - 1, x, y, false, 0, n) == part(code, i - 1, u, v, n, false);
+        assert diff(code, i - 1, x, y, true, 0, n) == part(code, i - 1, u, v, n, true);
+        if tag != 0 {
+            assert input(tag, x, y, 0, n) == factor(tag, u, v, n);
+            assert product(code, i - 1, x, y, tag, 0, 0, 0, n)
+                == diff(code, i - 1, x, y, true, 0, n) * input(tag, x, y, 0, n);
+            assert part(code, i, u, v, n, true) == part(code, i - 1, u, v, n, true) * factor(tag, u, v, n);
+        }
+    } else {
+        split(code, i, x, y, tag, k - 1, n);
+        split(code, i, x, y, tag, k - 1, n + 1);
+        assert diff(code, i, x, y, false, k, n) == diff(code, i, x, y, false, k - 1, n + 1) - diff(code, i, x, y, false, k - 1, n);
+        assert diff(code, i, x, y, true, k, n) == diff(code, i, x, y, true, k - 1, n + 1) - diff(code, i, x, y, true, k - 1, n);
+        assert diff(code, i - 1, x, y, false, k, n) == diff(code, i - 1, x, y, false, k - 1, n + 1) - diff(code, i - 1, x, y, false, k - 1, n);
+        assert diff(code, i - 1, x, y, true, k, n) == diff(code, i - 1, x, y, true, k - 1, n + 1) - diff(code, i - 1, x, y, true, k - 1, n);
+        assert product(code, i - 1, x, y, tag, 0, 0, k, n) ==
+            product(code, i - 1, x, y, tag, 0, 0, k - 1, n + 1) - product(code, i - 1, x, y, tag, 0, 0, k - 1, n);
+    }
+}
+
+lemma positive(code: Seq<Op>, i: int, w: int)
+    requires 0 <= i <= code.len() && w > 0
+    ensures limit(code, w, i) >= w
+    ensures span(code, w, i) >= 1 && limit(code, w, i) >= span(code, w, i)
+    ensures i > 0 ==> limit(code, w, i) >= limit(code, w, i - 1)
+    decreases i
+{
+    if i > 0 {
+        positive(code, i - 1, w);
+        assert weight(code[i - 1].tag as int, w) >= 0;
+        let before = limit(code, w, i - 1);
+        let current = span(code, w, i);
+        if code[i - 1].tag != 0 {
+            assert current == span(code, w, i - 1) + weight(code[i - 1].tag as int, w);
+        }
+        assert limit(code, w, i) == (if before >= current { before } else { current });
+    }
+}
+
+lemma empty(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, k: int, n: int)
+    requires k >= 0 && n >= 0
+    ensures diff(code, 0, x, y, false, k, n) == 0 && diff(code, 0, x, y, true, k, n) == 0
+    decreases k
+{
+    if k > 0 {
+        empty(code, x, y, k - 1, n);
+        empty(code, x, y, k - 1, n + 1);
+    } else {
+        assert part(code, 0, basis::value(x, 0, n), basis::value(y, 0, n), n, false) == 0;
+        assert part(code, 0, basis::value(x, 0, n), basis::value(y, 0, n), n, true) == 0;
+    }
+}
+
+lemma input_zero(tag: int, x: Seq<i128>, y: Seq<i128>, w: int, b: int, n: int)
+    requires x.len() == w && y.len() == w && w > 0 && tag != 0 && n >= 0
+    requires b > weight(tag, w)
+    ensures input(tag, x, y, b, n) == 0
+{
+    if tag == 1 {
+        assert b >= x.len();
+        assert basis::value(x, b, n) == 0;
+    } else if tag == 2 {
+        assert b >= y.len();
+        assert basis::value(y, b, n) == 0;
+    } else { assert b > 1; }
+}
+
+// For a product, every further difference raises the order of at least
+// one factor. Once a+b+r reaches the bound, every leaf has a zero factor.
+lemma vanish(code: Seq<Op>, i: int, x: Seq<i128>, y: Seq<i128>, w: int,
+             kind: int, a: int, b: int, r: int, n: int)
+    requires w == x.len() && w == y.len() && w > 0 && 0 <= i <= code.len()
+    requires a >= 0 && b >= 0 && r >= 0 && n >= 0
+    requires 0 <= kind <= 2
+    requires kind == 2 ==> r >= limit(code, w, i)
+    requires kind == 1 ==> r >= span(code, w, i)
+    requires kind == 0 ==> i > 0 && code[i - 1].tag != 0 && a + b + r >= span(code, w, i)
+    ensures kind == 2 ==> diff(code, i, x, y, false, r, n) == 0
+    ensures kind >= 1 ==> diff(code, i, x, y, true, r, n) == 0
+    ensures kind == 0 ==> product(code, i - 1, x, y, code[i - 1].tag as int, a, b, r, n) == 0
+    decreases i, kind, r
+{
+    positive(code, i, w);
+    if i == 0 {
+        empty(code, x, y, r, n);
+    } else {
+        let tag = code[i - 1].tag as int;
+        if tag != 0 { assert span(code, w, i) == span(code, w, i - 1) + weight(tag, w); }
+        if kind >= 1 {
+            if kind == 2 { vanish(code, i - 1, x, y, w, 2, 0, 0, r, n); }
+            split(code, i, x, y, tag, r, n);
+            if tag != 0 {
+                vanish(code, i, x, y, w, 0, 0, 0, r, n);
+                assert product(code, i - 1, x, y, tag, 0, 0, r, n) == 0;
+            }
+        } else if r > 0 {
+            vanish(code, i, x, y, w, 0, a + 1, b, r - 1, n);
+            vanish(code, i, x, y, w, 0, a, b + 1, r - 1, n);
+            vanish(code, i, x, y, w, 0, a + 1, b + 1, r - 1, n);
+            product_step(code, i - 1, x, y, tag, a, b, r - 1, n);
+        } else {
+            let f = diff(code, i - 1, x, y, true, a, n);
+            let g = input(tag, x, y, b, n);
+            assert product(code, i - 1, x, y, tag, a, b, r, n) == f * g;
+            if a >= span(code, w, i - 1) {
+                vanish(code, i - 1, x, y, w, 1, 0, 0, a, n);
+                assert f == 0;
+                assert f * g == 0;
+            } else {
+                input_zero(tag, x, y, w, b, n);
+                assert g == 0;
+                assert f * g == 0;
+            }
+            assert product(code, i - 1, x, y, tag, a, b, r, n) == 0;
+        }
+    }
+}
+
+lemma signs(a: int, b: int, x: int, y: int)
+    requires x == -a && y == -b
+    ensures x * y == a * b
+{}
+
+lemma step(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, first: bool, k: int, n: int)
+    requires k >= 0 && n >= 0
+    ensures residual(code, x, y, first, k + 1, n) ==
+        residual(code, x, y, first, k, n + 1) - residual(code, x, y, first, k, n)
+{
+    let i = code.len();
+    assert basis::value(x, k, n + 2) == basis::value(x, k, n + 1) + basis::value(x, k + 1, n + 1);
+    assert basis::value(y, k, n + 2) == basis::value(y, k, n + 1) + basis::value(y, k + 1, n + 1);
+    assert diff(code, i, x, y, true, k + 1, n) == diff(code, i, x, y, true, k, n + 1) - diff(code, i, x, y, true, k, n);
+    assert diff(code, i, x, y, false, k + 1, n) == diff(code, i, x, y, false, k, n + 1) - diff(code, i, x, y, false, k, n);
+}
+
+lemma sampled(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, first: bool, bound: int, k: int, n: int)
+    requires k >= 0 && n >= 0 && k + n < bound
+    requires forall |j in 0..bound| residual(code, x, y, first, 0, j) == 0
+    ensures residual(code, x, y, first, k, n) == 0
+    decreases k
+{
+    if k == 0 {
+        assert residual(code, x, y, first, 0, n) == 0;
+    } else {
+        sampled(code, x, y, first, bound, k - 1, n);
+        sampled(code, x, y, first, bound, k - 1, n + 1);
+        step(code, x, y, first, k - 1, n);
+    }
+}
+
+// Zero initial differences and a zero top row propagate to every count.
+lemma propagate(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, first: bool, bound: int, k: int, n: int)
+    requires x.len() == y.len() && x.len() > 0 && bound == limit(code, x.len(), code.len())
+    requires forall |j in 0..bound| residual(code, x, y, first, 0, j) == 0
+    requires 0 <= k <= bound && n >= 0
+    ensures residual(code, x, y, first, k, n) == 0
+    decreases n
+{
+    if k == bound {
+        positive(code, code.len(), x.len());
+        vanish(code, code.len(), x, y, x.len(), 2, 0, 0, k, n);
+        assert basis::value(x, k, n + 1) == 0;
+        assert basis::value(y, k, n + 1) == 0;
+    } else if n == 0 {
+        sampled(code, x, y, first, bound, k, 0);
+    } else {
+        propagate(code, x, y, first, bound, k, n - 1);
+        propagate(code, x, y, first, bound, k + 1, n - 1);
+        step(code, x, y, first, k, n - 1);
+    }
+}
+
+lemma evaluate(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, first: bool, n: int)
+    requires n >= 0
+    ensures residual(code, x, y, first, 0, n) ==
+        (if first { basis::value(x, 0, n + 1) } else { basis::value(y, 0, n + 1) })
+        - apply(code, basis::value(x, 0, n), basis::value(y, 0, n), n)
+{
+    let u = basis::value(x, 0, n);
+    let v = basis::value(y, 0, n);
+    let i = code.len();
+    assert diff(code, i, x, y, true, 0, n) == part(code, i, u, v, n, true);
+    assert diff(code, i, x, y, false, 0, n) == part(code, i, u, v, n, false);
+    assert apply(code, u, v, n) == part(code, i, u, v, n, false) + part(code, i, u, v, n, true);
+}
+
+/// All-count equivalence of both channels. The sample requirement is a
+/// proved function of the expression structure and coefficient width.
+pub lemma induction(initial: system::State, left: Seq<Op>, right: Seq<Op>, x: Seq<i128>, y: Seq<i128>, n: int)
+    requires x.len() == y.len() && x.len() > 0 && x[0] == initial.x && y[0] == initial.y
+    requires forall |j in 0..limit(left, x.len(), left.len())| residual(left, x, y, true, 0, j) == 0
+    requires forall |j in 0..limit(right, x.len(), right.len())| residual(right, x, y, false, 0, j) == 0
+    requires n >= 0
+    ensures basis::value(x, 0, n) == teacher(initial, left, right, n, true)
+    ensures basis::value(y, 0, n) == teacher(initial, left, right, n, false)
+    decreases n
+{
+    if n == 0 {
+        assert teacher(initial, left, right, 0, true) == initial.x;
+        assert teacher(initial, left, right, 0, false) == initial.y;
+    } else {
+        induction(initial, left, right, x, y, n - 1);
+        positive(left, left.len(), x.len());
+        positive(right, right.len(), x.len());
+        propagate(left, x, y, true, limit(left, x.len(), left.len()), 0, n - 1);
+        propagate(right, x, y, false, limit(right, x.len(), right.len()), 0, n - 1);
+        evaluate(left, x, y, true, n - 1);
+        evaluate(right, x, y, false, n - 1);
+        let u = basis::value(x, 0, n - 1);
+        let v = basis::value(y, 0, n - 1);
+        assert basis::value(x, 0, n) == apply(left, u, v, n - 1);
+        assert basis::value(y, 0, n) == apply(right, u, v, n - 1);
+        assert teacher(initial, left, right, n, true) == apply(left, u, v, n - 1);
+        assert teacher(initial, left, right, n, false) == apply(right, u, v, n - 1);
+    }
+}
+
+lemma extend(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, first: bool, n: int)
+    requires n >= 0
+    requires forall |j in 0..n| residual(code, x, y, first, 0, j) == 0
+    requires residual(code, x, y, first, 0, n) == 0
+    ensures forall |j in 0..n + 1| residual(code, x, y, first, 0, j) == 0
+{
+    assert forall |j in 0..n + 1| residual(code, x, y, first, 0, j) == 0 by {
+        if j < n { assert residual(code, x, y, first, 0, j) == 0; }
+        else { assert j == n; }
+    };
+}

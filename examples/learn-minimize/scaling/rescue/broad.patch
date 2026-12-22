@@ -1,0 +1,59 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -724,32 +724,17 @@
+     const PREVIEW_BATCH: usize = 3;
+     const PREVIEW_ROWS: usize = Self::WINDOW - Self::PREVIEW_BATCH * (Self::PROBES + 1);
+ 
+-    // A few strong records mixed with large setbacks can justify a joint
+-    // search even before the wider 256-call review. Require progress and
+-    // setbacks in both windows so that an isolated jump cannot suffice.
+-    fn sparse_progress(log: &[Observation], initial: u128, peak: u128) -> bool {
++    // Pilot only. Count records without checking progress and setbacks.
++    fn sparse_progress(log: &[Observation]) -> bool {
+         let mut best = log[..3 + BLOCK + 2].iter().map(|p| p.value).min().unwrap();
+         let mut wins = 0;
+-        for window in [&log[3 + BLOCK + 2..Self::WINDOW], &log[Self::WINDOW..]] {
+-            // Consecutive wins can come from a single productive group.
+-            // Require records at least one block apart in each window.
+-            let mut first = window.len();
+-            let mut last = 0;
+-            let mut setback = false;
+-            for (i, p) in window.iter().enumerate() {
+-                setback |= p.value.saturating_sub(initial) > peak;
+-                if p.value < best {
+-                    wins += 1;
+-                    best = p.value;
+-                    first = first.min(i);
+-                    last = i;
+-                }
+-            }
+-            if !setback || last < first + BLOCK || wins * 25 > Self::RECHECK {
+-                return false;
++        for p in &log[3 + BLOCK + 2..] {
++            if p.value < best {
++                wins += 1;
++                best = p.value;
+             }
+         }
+-        initial - best > peak
++        wins > 0 && wins * 25 <= Self::RECHECK
+     }
+ 
+     #[inline(never)]
+@@ -771,7 +756,7 @@
+         let sparse = log.len() == Self::RECHECK
+             && dimension <= Self::DELAYED
+             && !strong_fit
+-            && Self::sparse_progress(log, initial, peak);
++            && Self::sparse_progress(log);
+         let mut follow_winner = if sparse {
+             true
+         } else if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
+@@ -1408,7 +1393,6 @@
+             && wins[3] >= few
+             && gains[3] > peak
+             && middle <= strong
+-            && gains[4] + gains[5] <= strong
+         {
+             // Most of a modest middle gain came in the fourth window,
+             // with no strong recovery since. Keep three quarters of the

@@ -1,0 +1,149 @@
+// A complete order d needs at least 2^d answers. No accepted table can
+// require a longer tuple under this storage budget.
+const BUDGET: usize = 65535;
+const STEPS: usize = 16;
+const OUTSIDE: u64 = 4294967296;
+
+// Pascal's triangle indexes unordered sets of original generators.
+// Values larger than the storage budget can never be used as addresses.
+struct Frozen {
+    basis: Basis,
+    order: usize,
+    used: usize,
+    answers: [u32; BUDGET],
+    choose: [[usize; STEPS]; 129],
+}
+
+fn empty_model() -> Frozen {
+    let mut triangle = [[0usize; STEPS]; 129];
+    let mut previous = [0usize; STEPS];
+    for i in 0usize..129 {
+        let mut line = [0usize; STEPS];
+        line[0] = 1;
+        for j in 1usize..STEPS {
+            let sum = previous[j - 1] +% previous[j];
+            line[j] = if sum > BUDGET { BUDGET +% 1 } else { sum };
+        }
+        triangle[i] = line;
+        previous = line;
+    }
+    Frozen { basis: empty_basis(), order: 0, used: 0, answers: [0; BUDGET], choose: triangle }
+}
+
+fn pack(b: &Basis, row: &[u64; FIELDS]) -> [u64; AXES] {
+    let mut active = [0u64; AXES];
+    for i in 0usize..AXES {
+        let col = b.columns[i];
+        if i < b.count && col < FIELDS { active[i] = row[col]; }
+    }
+    active
+}
+
+fn beginning() -> [usize; STEPS] {
+    let mut parts = [0usize; STEPS];
+    for i in 0usize..STEPS { parts[i] = i; }
+    parts
+}
+
+// Advance a combination in colexicographic order, smallest index first.
+fn advance(parts: &mut [usize; STEPS], k: usize, n: usize) -> bool {
+    if k >= STEPS { return false; }
+    for i in 0usize..k {
+        let j = i +% 1;
+        let stop = if j < k && j < STEPS { parts[j] } else { n };
+        let next = parts[i] +% 1;
+        if next < stop {
+            parts[i] = next;
+            return true;
+        }
+        parts[i] = i;
+    }
+    false
+}
+
+// For weight w > order, an observation on a k-subset participates
+// C(w-k-1, order-k) times modulo two in the completed response.
+fn odd_binomial(top: usize, bottom: usize) -> bool {
+    let mut n = top;
+    let mut k = bottom;
+    for step in 0usize..64 {
+        if k == 0 { break; }
+        if k % 2 > n % 2 { return false; }
+        k = k / 2;
+        n = n / 2;
+    }
+    true
+}
+
+fn complete(model: &Frozen, mask: u128) -> u64 {
+    let n = model.basis.rank;
+    let degree = model.order;
+    if n > AXES || degree >= STEPS || degree > n { return OUTSIDE; }
+    let mut active = [0usize; AXES];
+    let mut weight = 0usize;
+    let mut rest = mask;
+    for i in 0usize..n {
+        let p = weight;
+        if rest % 2 == 1 && p < AXES { active[p] = i; weight = p +% 1; }
+        rest = rest >> 1;
+    }
+    if rest != 0 { return OUTSIDE; }
+    let sizes = model.choose[n];
+    let mut base = 0usize;
+    let mut value = 0u32;
+    for k in 0usize..STEPS {
+        if k > degree { break; }
+        let include = if weight <= degree { k == weight } else {
+            odd_binomial(weight -% k -% 1, degree -% k)
+        };
+        if include {
+            let mut parts = beginning();
+            for term in 0usize..BUDGET {
+                let mut addr = base;
+                for i in 0usize..k {
+                    let index = parts[i];
+                    let j = i +% 1;
+                    if index >= AXES || j >= STEPS { return OUTSIDE; }
+                    let id = active[index];
+                    if id < 129 {
+                        let line = model.choose[id];
+                        addr = addr +% line[j];
+                    }
+                }
+                let slot = addr;
+                if slot >= BUDGET || slot >= model.used { return OUTSIDE; }
+                value = value ^ model.answers[slot];
+                let more = advance(&mut parts, k, weight);
+                if !more { break; }
+            }
+        }
+        base = base +% sizes[k];
+    }
+    value as u64
+}
+
+// OUTSIDE is distinct from every whole u32 label. Do not silently
+// project a new direction into the fitted span.
+fn predict(model: &Frozen, row: &[u64; FIELDS]) -> u64 {
+    let packed = pack(&model.basis, &row);
+    match coordinates(&model.basis, &packed) {
+        Some(mask) => complete(&model, mask),
+        None => OUTSIDE,
+    }
+}
+
+#[test]
+fn completion_uses_whole_labels() {
+    let mut model = empty_model();
+    model.basis.rank = 4;
+    model.order = 2;
+    model.used = 11;
+    for i in 0usize..11 { model.answers[i] = 1u32 <<% (i as% u32); }
+    let origin = complete(&model, 0);
+    let pair = complete(&model, 10);
+    let triple = complete(&model, 7);
+    let all = complete(&model, 15);
+    let unseen = complete(&model, 16);
+    assert origin == 1 && pair == 512;
+    assert triple == 239 && all == 2017 && unseen == OUTSIDE;
+}

@@ -1,0 +1,88 @@
+// Each rule computes one entire u32. FIELDS in the key slot means
+// unconditional. Otherwise the key is a complete u64 field value.
+const INVALID: u64 = 4294967296;
+const END_CODE: u8 = 94;
+
+#[derive(Copy)]
+struct Rule {
+    key: usize,
+    value: u64,
+    code: u8,
+    left: usize,
+    right: usize,
+    literal: u32,
+}
+
+struct Words {
+    used: usize,
+    rules: [Rule; RULE_LIMIT],
+}
+
+fn blank_rule() -> Rule {
+    Rule { key: FIELDS, value: 0, code: 0, left: 0, right: 0, literal: 0 }
+}
+
+fn empty_model() -> Words {
+    Words { used: 0, rules: [blank_rule(); RULE_LIMIT] }
+}
+
+// Unary transformations of whole operands. No position indices.
+fn transform(x: u32, mode: u8) -> u32 {
+    if mode == 1 { return !x; }
+    if mode == 2 { return 0u32 -% x; }
+    x
+}
+
+// Codes 4..93 enumerate the ten binary integer operations with
+// all nine pairs of unary operand transformations.
+fn calculate(code: u8, a: u32, b: u32) -> u64 {
+    if code == 0 || code >= END_CODE { return INVALID; }
+    if code < 4 { return transform(a, code -% 1) as u64; }
+    let tag = code -% 4;
+    let op = tag / 9;
+    let x = transform(a, (tag / 3) % 3);
+    let y = transform(b, tag % 3);
+    if op == 0 { return (x +% y) as u64; }
+    if op == 1 { return (x -% y) as u64; }
+    if op == 2 { return (x *% y) as u64; }
+    if op == 3 && y != 0 { return (x / y) as u64; }
+    if op == 4 && y != 0 { return (x % y) as u64; }
+    if op == 5 { return (x & y) as u64; }
+    if op == 6 { return (x | y) as u64; }
+    if op == 7 { return (x ^ y) as u64; }
+    if op == 8 { return (x <<% (y % 32)) as u64; }
+    if op == 9 { return (x >> (y % 32)) as u64; }
+    INVALID
+}
+
+fn evaluate(rule: Rule, row: &[u64; FIELDS]) -> u64 {
+    if rule.code == 0 { return rule.literal as u64; }
+    if rule.left >= FIELDS || rule.right >= FIELDS { return INVALID; }
+    calculate(rule.code, row[rule.left] as% u32, row[rule.right] as% u32)
+}
+
+// Each complete choice of key column must cover the query. All rules
+// applicable to the query must agree, including ties within one group.
+fn predict(model: &Words, row: &[u64; FIELDS]) -> Option<u32> {
+    let n = model.used;
+    if n == 0 || n > RULE_LIMIT { return None; }
+    let mut key = FIELDS;
+    let mut covered = false;
+    let mut answer = INVALID;
+    for i in 0usize..n {
+        let rule = model.rules[i];
+        if rule.key > FIELDS { return None; }
+        if rule.key != key {
+            if i > 0 && !covered { return None; }
+            key = rule.key;
+            covered = false;
+        }
+        if key == FIELDS || (key < FIELDS && row[key] == rule.value) {
+            let word = evaluate(rule, &row);
+            if word == INVALID || (answer != INVALID && word != answer) { return None; }
+            answer = word;
+            covered = true;
+        }
+    }
+    if covered { Some(answer as% u32) } else { None }
+}

@@ -1,0 +1,167 @@
+use walk::Node;
+
+const PAIRS: usize = 16;
+const HEAP: usize = 63;
+const CHAIN: usize = 513;
+
+const LOW: u8 = 0;
+const SUPPLY: u8 = 1;
+const ROOT: u8 = 2;
+const LEFT: u8 = 3;
+const DEEP: u8 = 4;
+
+fn check(nodes: &[Node], root: usize, depth: u64, a: u8, b: u8) -> bool {
+    let whole = walk::full(&nodes, root, depth);
+    let early = walk::fast(&nodes, root, depth);
+    whole[0] == a && whole[1] == b && early[0] == a && early[1] == b
+}
+
+fn edge_cases() -> bool {
+    // A shared child contributes once on each path. Out-of-range links are absent.
+    let dag = [Node { supply: 7, demand: 11, left: 1, right: 1 },
+               Node { supply: 3, demand: 4, left: 2, right: usize::MAX }];
+    if !check(&dag, 0, 0, 0, 0) || !check(&dag, 0, 1, 7, 11) { return false; }
+    if !check(&dag, 0, u64::MAX, 13, 19) || !check(&dag, 1, 10, 3, 4) { return false; }
+    if !check(&dag, 2, 10, 0, 0) || !check(&dag[0..0], 0, u64::MAX, 0, 0) { return false; }
+
+    // A bounded self-loop crosses the demand threshold before the supply threshold.
+    let cycle = [Node { supply: 1, demand: 2, left: 0, right: 1 }];
+    check(&cycle, 0, 127, 127, 254) && check(&cycle, 0, 129, 129, 255)
+        && check(&cycle, 0, 256, 255, 255)
+}
+
+fn fill(nodes: &mut [Node], scenario: u8)
+    requires nodes.len() > 0 && nodes.len() <= CHAIN
+{
+    let mut i: usize = 0;
+    while i < nodes.len()
+        invariant i <= nodes.len() && nodes.len() <= CHAIN
+        decreases nodes.len() - i
+    {
+        if scenario == DEEP {
+            // Alternating left/right links, neither channel saturating at full depth.
+            let a = if i + 1 == CHAIN { 3u8 } else if i % 7 == 0 { 1u8 } else { 0u8 };
+            let b = if i + 1 == CHAIN { 5u8 } else if i % 3 == 0 { 1u8 } else { 0u8 };
+            let l = if i % 2 == 0 { i + 1 } else { CHAIN };
+            let r = if i % 2 == 0 { CHAIN } else { i + 1 };
+            nodes[i] = Node { supply: a, demand: b, left: l, right: r };
+        } else {
+            nodes[i] = Node { supply: 1, demand: 2, left: 2 * i + 1, right: 2 * i + 2 };
+        }
+        i = i + 1;
+    }
+    if scenario == SUPPLY {
+        nodes[0] = Node { supply: 255, demand: 2, left: 1, right: 2 };
+    } else if scenario == ROOT {
+        nodes[0] = Node { supply: 255, demand: 255, left: 1, right: 2 };
+    } else if scenario == LEFT {
+        // The complete left subtree contributes precisely [31, 62].
+        nodes[0] = Node { supply: 224, demand: 193, left: 1, right: 2 };
+    }
+}
+
+fn validate(nodes: &[Node], scenario: u8) -> bool {
+    if !check(&nodes, 0, 0, 0, 0) { return false; }
+    if scenario == DEEP {
+        return check(&nodes, 0, 129, 19, 43) && check(&nodes, 0, 512, 74, 171)
+            && check(&nodes, 0, u64::MAX, 77, 176);
+    }
+    if scenario == ROOT {
+        return check(&nodes, 0, 1, 255, 255) && check(&nodes, 0, u64::MAX, 255, 255);
+    }
+    if scenario == LEFT {
+        return check(&nodes, 0, 1, 224, 193) && check(&nodes, 1, u64::MAX, 31, 62)
+            && check(&nodes, 0, 5, 254, 253) && check(&nodes, 0, u64::MAX, 255, 255);
+    }
+    if scenario == SUPPLY {
+        return check(&nodes, 0, 2, 255, 6) && check(&nodes, 0, u64::MAX, 255, 126);
+    }
+    check(&nodes, 0, 2, 3, 6) && check(&nodes, 0, u64::MAX, 63, 126)
+}
+
+fn batch(nodes: &[Node], calls: usize, seed: u64, fast: bool, digest: &mut u64) -> i64
+    uses time
+{
+    let mut sum = seed;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        // Vary the budget without truncating any path in either arena.
+        let depth = u64::MAX - ((seed +% (i as u64)) % 8u64);
+        let out = if fast {
+            walk::fast(&nodes, 0, depth)
+        } else {
+            walk::full(&nodes, 0, depth)
+        };
+        let word = (out[0] as u64) + 256u64 * (out[1] as u64);
+        sum = sum *% 31u64 +% word;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn name(scenario: u8)
+    uses io
+{
+    if scenario == LOW { print_str("unpruned "); }
+    else if scenario == SUPPLY { print_str("supply "); }
+    else if scenario == ROOT { print_str("root "); }
+    else if scenario == LEFT { print_str("left "); }
+    else { print_str("chain "); }
+}
+
+fn measure(scenario: u8, calls: usize) -> bool
+    uses io, time
+{
+    let mut arena = [Node { supply: 0, demand: 0, left: CHAIN, right: CHAIN }; CHAIN];
+    let n = if scenario == DEEP { CHAIN } else { HEAP };
+    fill(&mut arena[0..n], scenario);
+    if !validate(&arena[0..n], scenario) { return false; }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&arena[0..n], calls, i as u64, first, &mut sa);
+        let b = batch(&arena[0..n], calls, i as u64, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        name(scenario);
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" fast "); } else { print_str(" full "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !edge_cases() { return 1; }
+    print_str("scenario nodes calls pair first full_ms fast_ms checksum");
+    println();
+    if !measure(LOW, 50000) { return 2; }
+    if !measure(SUPPLY, 50000) { return 3; }
+    if !measure(ROOT, 2000000) { return 4; }
+    if !measure(LEFT, 100000) { return 5; }
+    if !measure(DEEP, 6000) { return 6; }
+    0
+}

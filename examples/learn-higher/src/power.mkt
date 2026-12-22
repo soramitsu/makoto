@@ -1,0 +1,193 @@
+pub fn proves(t: Loop, p: Rule) -> bool {
+    let a = t.cubic as i32;
+    let b = t.square as i32;
+    let c = t.linear as i32;
+    p.quartic == 3 * a && p.cubic == 4 * b - 6 * a
+        && p.square == 3 * a - 6 * b + 6 * c
+        && p.linear == 2 * b - 6 * c + 12 * (t.bias as i32)
+        && p.constant == 12 * (t.base as i32)
+}
+
+pub fn iterate(t: Loop, p: Rule, count: u16) -> i128 {
+    let mut carry = t.base as i128;
+    let mut i = 0u16;
+    while i < count
+        invariant i <= count
+        invariant -9223372036854775808 * (i + 1) <= carry <= 9223372036854775808 * (i + 1)
+        invariant 12 * carry == (((p.quartic * i + p.cubic) * i + p.square) * i + p.linear) * i + p.constant
+        decreases count - i
+    {
+        let x = i as i128;
+        let change = (((t.cubic as i128) * x + (t.square as i128)) * x
+            + (t.linear as i128)) * x + (t.bias as i128);
+        proof {
+            assert -9223372036854775808 <= change <= 9223372036854775808;
+            advance(i as int, carry as int, change as int,
+                t.cubic as int, t.square as int, t.linear as int, t.bias as int,
+                p.quartic as int, p.cubic as int, p.square as int, p.linear as int, p.constant as int);
+        }
+        carry = carry + change;
+        i = i + 1;
+    }
+    carry
+}
+
+fn numerator(p: Rule, count: u16) -> i128
+    ensures result == (((p.quartic * count + p.cubic) * count + p.square) * count + p.linear) * count + p.constant
+{
+    let i = count as i128;
+    ((((p.quartic as i128) * i + (p.cubic as i128)) * i + (p.square as i128)) * i
+        + (p.linear as i128)) * i + (p.constant as i128)
+}
+
+pub fn direct(p: Rule, count: u16) -> i128 {
+    divide(numerator(p, count))
+}
+
+fn divide(value: i128) -> i128
+    ensures result == trunc12(value as int)
+{
+    if value >= 0 { return value / 12; }
+    value / 12
+}
+
+pub fn equivalent(t: Loop, p: Rule, count: u16) -> bool {
+    if !proves(t, p) { return false; }
+    let a = iterate(t, p, count);
+    let b = direct(p, count);
+    proof {
+        exact(a as int);
+        assert b == trunc12(12 * a);
+        assert a == b;
+    }
+    a == b
+}
+
+fn narrow(v: i64) -> Option<i32> {
+    if v < -2147483648 || v > 2147483647 { return None; }
+    Some(v as i32)
+}
+
+// Infer all coefficients using only the first five states. These states fit
+// in signed 32 bits for every supported loop. Check before narrowing so
+// adversarial i128 endpoints cannot overflow the difference calculation.
+fn propose(values: &[i128]) -> Option<Rule>
+    requires values.len() >= 5
+{
+    let mut v = [0i32; 5];
+    let mut i: usize = 0;
+    while i < 5
+        invariant i <= 5 && values.len() >= 5
+        decreases 5 - i
+    {
+        let state = values[i];
+        if state < -2147483648 || state > 2147483647 { return None; }
+        v[i] = state as i32;
+        i = i + 1;
+    }
+
+    // Leading entries of the four forward-difference rows at count zero.
+    let a = v[0] as i64;
+    let b = v[1] as i64;
+    let c = v[2] as i64;
+    let d = v[3] as i64;
+    let e = v[4] as i64;
+    let d1 = b - a;
+    let d2 = c - 2 * b + a;
+    let d3 = d - 3 * c + 3 * b - a;
+    let d4 = e - 4 * d + 6 * c - 4 * b + a;
+
+    // Expand twelve times the Newton polynomial in the ordinary power basis.
+    if d4 % 2 != 0 { return None; }
+    let quartic = match narrow(d4 / 2) {
+        Some(q) => q,
+        None => { return None; },
+    };
+    let cubic = match narrow(2 * d3 - 3 * d4) {
+        Some(q) => q,
+        None => { return None; },
+    };
+    let square = match narrow(6 * d2 - 6 * d3 + 11 * (quartic as i64)) {
+        Some(q) => q,
+        None => { return None; },
+    };
+    let linear = match narrow(12 * d1 - 6 * d2 + 4 * d3 - 3 * d4) {
+        Some(q) => q,
+        None => { return None; },
+    };
+    let constant = match narrow(12 * a) {
+        Some(q) => q,
+        None => { return None; },
+    };
+    Some(Rule { quartic: quartic, cubic: cubic, square: square, linear: linear, constant: constant })
+}
+
+fn agrees(p: Rule, i: u16, state: i128) -> bool
+    ensures result ==> 12 * state == (((p.quartic * i + p.cubic) * i + p.square) * i + p.linear) * i + p.constant
+{
+    // The induction bound is 2^63 * (i + 1), at most 2^79.
+    if state < -604462909807314587353088 || state > 604462909807314587353088 { return false; }
+    12 * state == numerator(p, i)
+}
+
+fn replay(values: &[i128], p: Rule) -> bool
+    requires values.len() <= 65536
+    ensures result ==> forall |i in 0..values.len()|
+        12 * values[i] == (((p.quartic * i + p.cubic) * i + p.square) * i + p.linear) * i + p.constant
+{
+    let mut k: usize = 0;
+    while k < values.len()
+        invariant k <= values.len() && values.len() <= 65536
+        invariant forall |i in 0..k|
+            12 * values[i] == (((p.quartic * i + p.cubic) * i + p.square) * i + p.linear) * i + p.constant
+        decreases values.len() - k
+    {
+        if !agrees(p, k as u16, values[k]) { return false; }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn discover(t: Loop, values: &[i128]) -> Option<Rule> {
+    if values.len() < 5 || values.len() > 65536 { return None; }
+    let p = match propose(&values) {
+        Some(q) => q,
+        None => { return None; },
+    };
+    if replay(&values, p) && proves(t, p) { Some(p) } else { None }
+}
+
+#[test]
+fn unseen_cube() {
+    let t = Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 };
+    let values = [0i128, 1, 8, 27, 64];
+    if let Some(p) = discover(t, &values) {
+        let exact = equivalent(t, p, 1025);
+        assert exact;
+        let y = iterate(t, p, 1025);
+        assert y == 1025 * 1025 * 1025;
+    }
+}
+
+#[test]
+fn unseen_quartic() {
+    let t = Loop { cubic: 4, square: 6, linear: 4, bias: 1, base: 0 };
+    let values = [0i128, 1, 16, 81, 256];
+    if let Some(p) = discover(t, &values) {
+        let exact = equivalent(t, p, 1000);
+        assert exact;
+        let y = iterate(t, p, 1000);
+        assert y == 1000000000000;
+    }
+}
+
+#[test]
+fn beyond_i64() {
+    let t = Loop { cubic: -32768, square: 0, linear: 0, bias: 0, base: 0 };
+    let p = Rule { quartic: -98304, cubic: 196608, square: -98304, linear: 0, constant: 0 };
+    let ok = proves(t, p);
+    assert ok;
+    let y = direct(p, u16::MAX);
+    assert y == -8192 * 65535 * 65535 * 65534 * 65534;
+    assert y < i64::MIN;
+}

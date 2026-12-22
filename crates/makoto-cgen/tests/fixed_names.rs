@@ -62,7 +62,7 @@ fn words(text: &str, rust_string: bool, file: &str, scan: &mut Scan) {
     }
 }
 
-/// The string literals of Rust source outside `#[cfg(test)]` items, comments skipped.
+/// The string literals of Rust source outside `#[test]` and `#[cfg(test)]` items, comments skipped.
 fn rust_strings(source: &str) -> Vec<String> {
     #[derive(PartialEq)]
     enum Tok {
@@ -159,22 +159,22 @@ fn rust_strings(source: &str) -> Vec<String> {
             i += 1;
         }
     }
-    // Drop `#[cfg(test)]` items: their attributes, then up to `;` or the matching `}`.
-    let cfg_test = |t: &[Tok]| {
-        t.len() >= 7
-            && t[0] == Tok::Punct('#')
-            && t[1] == Tok::Punct('[')
-            && t[2] == Tok::Word("cfg".into())
-            && t[3] == Tok::Punct('(')
-            && t[4] == Tok::Word("test".into())
-            && t[5] == Tok::Punct(')')
-            && t[6] == Tok::Punct(']')
-    };
+    // Drop `#[test]` and `#[cfg(test)]` items: their attributes, then up to `;` or the
+    // matching `}`. The value is the length of the attribute that starts at `t`.
+    let word = |w: &str| Tok::Word(w.into());
+    let test_attributes = [
+        vec![Tok::Punct('#'), Tok::Punct('['), word("test"), Tok::Punct(']')],
+        vec![
+            Tok::Punct('#'), Tok::Punct('['), word("cfg"), Tok::Punct('('), word("test"), Tok::Punct(')'),
+            Tok::Punct(']'),
+        ],
+    ];
+    let test_item = |t: &[Tok]| test_attributes.iter().find(|a| t.starts_with(a)).map(Vec::len);
     let mut out = Vec::new();
     let mut k = 0;
     while k < toks.len() {
-        if cfg_test(&toks[k..]) {
-            k += 7;
+        if let Some(length) = test_item(&toks[k..]) {
+            k += length;
             while k + 1 < toks.len() && toks[k] == Tok::Punct('#') && toks[k + 1] == Tok::Punct('[') {
                 let mut depth = 0;
                 loop {
@@ -337,6 +337,7 @@ fn the_old_prelude_name_is_found() {
         dir.join("int128.rs"),
         "/// \"mk_s7\" in a comment\npub const P: &str = r#\"typedef unsigned __int128 mk_u128;\ntypedef __int128 mk_s128;\n\"#;\n\
          fn f() -> String { format!(\"mk_s{}\", 3) }\nfn g() -> char { '\"' }\n\
+         #[test]\nfn t() { assert_eq!(\"mk_a5\", \"\"); }\n\
          #[cfg(test)]\nmod tests { const T: &str = \"mk_e4 {\"; }\n",
     )
     .unwrap();
@@ -348,5 +349,7 @@ fn the_old_prelude_name_is_found() {
     assert!(found[0].starts_with("mk_s128 (int128.rs) is a mk_s{N} name"), "{found:?}");
     assert!(found[1].starts_with("mk_vec_uint8_t (rt.h) is a mk_vec_{type} name"), "{found:?}");
     assert!(scan.templates.contains_key("mk_s"));
-    assert!(!scan.fixed.contains_key("mk_s7") && !scan.fixed.contains_key("mk_e4"));
+    for hidden in ["mk_s7", "mk_a5", "mk_e4"] {
+        assert!(!scan.fixed.contains_key(hidden), "{hidden} is not emitted");
+    }
 }

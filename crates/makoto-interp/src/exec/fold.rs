@@ -1,7 +1,8 @@
 //! Compact continuations for direct recursive folds over borrowed records.
 //!
-//! Only the checked child projection can descend. Nested calls, loops,
-//! effects and mutable borrows use the normal task stack. The caller and
+//! Only the checked child projection can descend. A fold may forward
+//! one exclusive output vector and append through synchronous intrinsics.
+//! Other calls, effects and loans use the normal task stack. The caller and
 //! callee are the same function, so their remaining block continuations
 //! can coexist on one stack. The statement engine still charges every
 //! step and runs preconditions, termination checks and postconditions.
@@ -9,7 +10,15 @@ use super::{internal, Cont, Frame, Slot, Stop, Value, X};
 use makoto_core::*;
 use num_bigint::BigInt;
 
-fn body_eligible(id: FnId, body: &[Stmt]) -> bool {
+fn byte_row(ty: &Ty) -> bool {
+    *ty == Ty::Int(IntTy::U8) || matches!(ty, Ty::Array(t, 1..=8) if **t == Ty::Int(IntTy::U8))
+}
+
+fn output_slot(place: &Place) -> bool {
+    place.local == LocalId(2) && place.proj.is_empty()
+}
+
+fn body_eligible(p: &Program, id: FnId, stream: bool, body: &[Stmt]) -> bool {
     body.iter().all(|s| match &s.kind {
         StmtKind::Let { .. }
         | StmtKind::Return { .. }
@@ -19,44 +28,77 @@ fn body_eligible(id: FnId, body: &[Stmt]) -> bool {
             then_block,
             else_block,
             ..
-        } => body_eligible(id, then_block) && body_eligible(id, else_block),
-        StmtKind::Switch { arms, .. } => arms.iter().all(|a| body_eligible(id, &a.body)),
+        } => body_eligible(p, id, stream, then_block) && body_eligible(p, id, stream, else_block),
+        StmtKind::Switch { arms, .. } => arms.iter().all(|a| body_eligible(p, id, stream, &a.body)),
         StmtKind::Call {
             dst: Some(_),
             callee: Callee::Fn(target),
             args,
             ..
         } if *target == id => {
-            matches!(args.as_slice(), [Arg::Shared(place), Arg::Value(_)]
+            matches!(args.as_slice(), [Arg::Shared(place), Arg::Value(_), tail @ ..]
             if place.local == LocalId(0)
+            && (if stream { matches!(tail, [Arg::Mut(out)] if output_slot(out)) } else { tail.is_empty() })
             && matches!(place.proj.as_slice(), [
                 Proj::Field(_), Proj::Variant(1), Proj::Field(0), Proj::Deref
             ]))
+        }
+        StmtKind::Call { callee: Callee::Fn(target), args, .. } if stream => {
+            matches!(args.as_slice(), [Arg::Mut(out), Arg::Value(_)] if output_slot(out))
+                && matches!(p.func(*target).intrinsic,
+                    Some(Intrinsic::Heap(HeapOp::VecTryReserve | HeapOp::VecPush)))
         }
         _ => false,
     })
 }
 
-pub(super) fn eligible(id: FnId, f: &Func) -> bool {
-    let [record, fuel] = f.params.as_slice() else {
+pub(super) fn eligible(p: &Program, id: FnId, f: &Func) -> bool {
+    let [record, fuel, tail @ ..] = f.params.as_slice() else {
         return false;
+    };
+    let Some(body) = &f.body else { return false };
+    let stream = match tail {
+        [] => false,
+        [out]
+            if out.local == LocalId(2)
+                && out.mode == ParamMode::RefMut
+                && matches!(&f.locals[2].ty, Ty::Vec(t) if byte_row(t)) =>
+        {
+            // Preserve the ordinary path if the output's entry value can
+            // be observed. Otherwise no vector snapshots are needed on descent.
+            let mut uses_out = false;
+            for d in &f.decreases {
+                makoto_validate::build::visit_spec(d, &mut |s| {
+                    uses_out |= matches!(s.kind, SpecKind::Local(LocalId(2)));
+                });
+            }
+            if uses_out
+                || f.ensures.iter().any(|c| super::uses_old(&c.prop))
+                || super::body_needs_entry(body)
+            {
+                return false;
+            }
+            true
+        }
+        _ => return false,
     };
     record.mode == ParamMode::Ref
         && record.local == LocalId(0)
         && fuel.mode == ParamMode::Value
         && fuel.local == LocalId(1)
         && !f.partial
-        && f.effects.is_empty()
+        && (f.effects.is_empty() || stream && f.effects == [Effect::Alloc])
         && !f.decreases.is_empty()
         && matches!(f.ret, Ty::Int(_) | Ty::Bool)
         && matches!(f.locals[0].ty, Ty::Struct(_))
         && f.locals[1].ty == Ty::Int(IntTy::U64)
-        && f.locals[2..].iter().all(|local| {
+        && f.locals[f.params.len()..].iter().all(|local| {
             !local.ghost
                 && (matches!(local.ty, Ty::Bool)
+                    || (stream && byte_row(&local.ty))
                     || matches!(local.ty, Ty::Int(t) if t.bits() <= 64))
         })
-        && f.body.as_ref().is_some_and(|body| body_eligible(id, body))
+        && body_eligible(p, id, stream, body)
 }
 
 struct Saved<'p> {
@@ -74,6 +116,9 @@ pub(super) struct Folds<'p> {
     // The type of each scalar is already known from the function's locals.
     // Leave uninitialized temporaries out of the suspended representation.
     scalars: Vec<(usize, i128)>,
+    // Byte rows built before a child call are rare. Store just those
+    // values with their depth and slot, leaving scalar frames compact.
+    rows: Vec<(usize, usize, Slot<'p>)>,
 }
 
 impl<'p> Folds<'p> {
@@ -104,11 +149,19 @@ impl<'p> Folds<'p> {
             blocks: fr.conts.len(),
             start: self.scalars.len(),
         });
-        for (i, slot) in fr.slots.iter().enumerate().skip(1) {
+        for (i, slot) in fr.slots.iter_mut().enumerate().skip(1) {
+            if i == 2 && fr.nparams == 3 {
+                continue;
+            }
             let v = match slot {
                 Slot::Val(Value::Int(x, _)) => *x,
                 Slot::Val(Value::Bool(x)) => i128::from(*x),
                 Slot::Uninit => continue,
+                _ if matches!(slot.value(), Some(Value::Array(_))) => {
+                    self.rows
+                        .push((self.depth(), i, std::mem::replace(slot, Slot::Uninit)));
+                    continue;
+                }
                 _ => return internal("expected a scalar fold local"),
             };
             self.scalars.push((i, v));
@@ -118,11 +171,14 @@ impl<'p> Folds<'p> {
         let Some(stmts) = &fr.f.body else {
             return internal("a fold without a body");
         };
-        fr.slots.fill(Slot::Uninit);
+        fr.slots[fr.nparams..].fill(Slot::Uninit);
         fr.slots[0] = Slot::Borrowed(child);
         fr.slots[1] = Slot::Val(Value::Int(fuel, IntTy::U64));
         if entry_fuel.is_some() {
-            fr.entry.clone_from_slice(&fr.slots[..2]);
+            fr.entry[..2].clone_from_slice(&fr.slots[..2]);
+            if fr.nparams == 3 {
+                fr.entry[2] = Slot::Uninit;
+            }
         }
         fr.conts.push(Cont::Block { stmts, pc: 0 });
         Ok(())
@@ -138,7 +194,11 @@ impl<'p> Folds<'p> {
             fr.entry[0] = Slot::Borrowed(saved.node);
             fr.entry[1] = Slot::Val(Value::Int(fuel, IntTy::U64));
         }
-        fr.slots.fill(Slot::Uninit);
+        fr.slots[fr.nparams..].fill(Slot::Uninit);
+        while self.rows.last().is_some_and(|row| row.0 > self.depth()) {
+            let (_, i, slot) = self.rows.pop().unwrap();
+            fr.slots[i] = slot;
+        }
         fr.slots[0] = Slot::Borrowed(saved.node);
         for (i, v) in self.scalars.drain(saved.start..) {
             fr.slots[i] = Slot::Val(match fr.f.locals[i].ty {

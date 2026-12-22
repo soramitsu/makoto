@@ -1,0 +1,289 @@
+// Independent exhaustive oracle for five readings on three symbols.
+// One state can cover at most the largest count, two all but the smallest.
+fn ternary(log: &[u64], fast: bool) -> bool {
+    if log.len() != 5 {
+        return false;
+    }
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut c = 0usize;
+    let mut i = 0usize;
+    while i < 5
+        invariant i <= 5 && a <= i && b <= i && c <= i
+        decreases 5 - i
+    {
+        if log[i] == 0 {
+            a = a + 1;
+        } else if log[i] == 1 {
+            b = b + 1;
+        } else if log[i] == 2 {
+            c = c + 1;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    let hi = if a > b { a } else { b };
+    let lo = if a < b { a } else { b };
+    let top = if hi > c { hi } else { c };
+    let bottom = if lo < c { lo } else { c };
+    let mut profile = [0usize; 5];
+    let ready = blind::prepare(&log, &mut profile);
+    if !ready {
+        return false;
+    }
+    let mut emit = [0u64; 3];
+    let mut state = [9usize; 5];
+    let mut k = 0usize;
+    while k <= 5
+        invariant k <= 6
+        decreases 6 - k
+    {
+        let d = if 5 - top <= k { 1usize } else { if bottom <= k { 2usize } else { 3usize } };
+        let misses = if d == 1 { 5 - top } else { if d == 2 { bottom } else { 0usize } };
+        let f = blind::learn(&log, k, &profile, &mut emit, &mut state, fast);
+        if f.states != d
+            || f.misses != misses
+            || !blind::audit(&log, k, &profile, &emit, &state, f, true) {
+            return false;
+        }
+        let mut j = 1usize;
+        while j < 5
+            invariant 1 <= j && j <= 5
+            decreases 5 - j
+        {
+            let mut x = state[j - 1];
+            let y = state[j];
+            if x >= d || y >= d {
+                return false;
+            }
+            let t = blind::gap(d, x, y);
+            let mut r = 0usize;
+            while r < t
+                invariant r <= t && x < d
+                decreases t - r
+            {
+                x = blind::advance(d, x);
+                r = r + 1;
+            }
+            if x != y {
+                return false;
+            }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn exhaustive() -> bool {
+    let mut code = 0u64;
+    let mut log = [0u64; 5];
+    while code < 243
+        invariant code <= 243
+        decreases 243 - code
+    {
+        let mut v = code;
+        let mut i = 0usize;
+        while i < 5
+            invariant i <= 5
+            decreases 5 - i
+        {
+            log[i] = v % 3;
+            v = v / 3;
+            i = i + 1;
+        }
+        if !ternary(&log, true) || !ternary(&log, false) {
+            return false;
+        }
+        code = code + 1;
+    }
+    true
+}
+
+fn controls() -> bool {
+    let log = [u64::MAX, 0, 0, u64::MAX];
+    let mut profile = [0usize; 4];
+    let prepared = blind::prepare(&log, &mut profile);
+    if !prepared {
+        return false;
+    }
+    let mut emit = [99u64];
+    let mut state = [8usize; 4];
+    let f = blind::learn(&log, 2, &profile, &mut emit, &mut state, true);
+    if f.states != 1 || f.misses != 2 || emit[0] != 0 {
+        return false;
+    }
+    emit[0] = u64::MAX;
+    if !blind::audit(&log, 2, &profile, &emit, &state, f, true) {
+        return false;
+    }
+    emit[0] = 9;
+    if blind::audit(&log, 2, &profile, &emit, &state, f, true) {
+        return false;
+    }
+    let short = blind::learn(&log, 1, &profile, &mut emit, &mut state, false);
+    let t = blind::instant(1, u64::MAX, 2);
+    short.states == 0
+        && t > 0
+        && blind::alternative(&log, 0, 1, u64::MAX, 2, t - 1) == 2
+        && blind::alternative(&log, 0, 1, u64::MAX, 9, t - 1) == 9
+        && blind::alternative(&log, 0, 1, u64::MAX, 9, t) == 0
+        && blind::alternative(&log, 0, 1, 0, 9, 1) == 0
+        && blind::alternative(&log, 1, 1, 0, 9, 1) == 9
+}
+
+// One prepared profile, alternating two substitution budgets. The
+// reference computes occurrence counts directly on each selection.
+fn batch(
+    log: &[u64],
+    profile: &mut [usize],
+    state: &mut [usize],
+    classes: usize,
+    count: usize,
+    fast: bool,
+) -> u64 {
+    let n = log.len();
+    if n == 0 || n > 128 || classes < 4 || classes > n || profile.len() != n || state.len() != n {
+        return 0;
+    }
+    let mut emit = [0u64; 128];
+    if fast {
+        let ready = blind::prepare(&log, &mut profile);
+        if !ready {
+            return 0;
+        }
+    }
+    let mut sum = 1u64;
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count && state.len() == n
+        decreases count - i
+    {
+        let half = i % 2 == 0;
+        let b = if half { n / 2 } else { n / 4 };
+        let omitted = if half { classes / 2 } else { classes / 4 };
+        if omitted >= classes {
+            return 0;
+        }
+        let d = classes - omitted;
+        let f = blind::learn(&log, b, &profile, &mut emit, &mut state, fast);
+        if f.states != d || f.misses != b || d == 0 || d > 128 {
+            return 0;
+        }
+        if emit[0] != 0 || emit[d - 1] != ((d - 1) as u64) * 4294967297 {
+            return 0;
+        }
+        let x = state[0];
+        let y = state[1];
+        if x >= d || y >= d {
+            return 0;
+        }
+        let g = blind::gap(d, x, y);
+        if g != 1 {
+            return 0;
+        }
+        sum = sum *% 37u64 +% (f.states as u64);
+        sum = sum *% 37u64 +% (f.misses as u64);
+        sum = sum *% 37u64 +% (f.cutoff as u64);
+        sum = sum *% 37u64 +% emit[d - 1];
+        i = i + 1;
+    }
+    sum
+}
+
+fn smoke() -> bool {
+    let log = [0u64, 4294967297, 8589934594, 12884901891, 0, 4294967297, 8589934594, 12884901891];
+    let mut profile = [0usize; 8];
+    let mut state = [0usize; 8];
+    let a = batch(&log, &mut profile, &mut state, 4, 3, false);
+    let b = batch(&log, &mut profile, &mut state, 4, 3, true);
+    a != 0 && a == b
+}
+
+example ternary([0, 1, 2, 1, 1], true) admits true;
+example controls() admits true;
+example smoke() admits true;
+
+fn timed(n: usize, classes: usize, count: usize, fast: bool, out: &mut u64) -> i64
+    uses time
+    requires 4 <= classes && classes <= n && n <= 128
+{
+    let mut log = [0u64; 128];
+    let mut profile = [0usize; 128];
+    let mut state = [0usize; 128];
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        let x = j % classes;
+        if x >= classes {
+            return -1;
+        }
+        log[j] = (x as u64) * 4294967297;
+        j = j + 1;
+    }
+    let start = os_steady_ms();
+    let value = batch(&log[0..n], &mut profile[0..n], &mut state[0..n], classes, count, fast);
+    let end = os_steady_ms();
+    out = value;
+    if start < 0 || end <= start || value == 0 {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(n: usize, classes: usize, count: usize) -> bool
+    uses io, time
+    requires 4 <= classes && classes <= n && n <= 128
+{
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = timed(n, classes, count, fast, &mut a);
+        let y = timed(n, classes, count, !fast, &mut b);
+        if x < 0 || y < 0 || a != b {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(classes as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !controls() || !smoke() || !exhaustive() {
+        return 1;
+    }
+    if !compare(16, 8, 32768) {
+        return 2;
+    }
+    if !compare(64, 16, 4096) {
+        return 3;
+    }
+    if !compare(128, 64, 512) {
+        return 4;
+    }
+    0
+}

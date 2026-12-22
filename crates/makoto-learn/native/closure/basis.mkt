@@ -1,0 +1,105 @@
+// Each generator is an actual packed training record. Elimination rows
+// have a separate mask expressing them in terms of those original rows.
+// A u128 mask permits 128 independent records. New directions beyond
+// capacity fail explicitly. Never truncate a residual to fit the model.
+const AXES: usize = 128;
+
+struct Basis {
+    count: usize,
+    columns: [usize; AXES],
+    rank: usize,
+    generators: [[u64; AXES]; AXES],
+    reduced: [[u64; AXES]; AXES],
+    masks: [u128; AXES],
+}
+
+fn empty_basis() -> Basis {
+    Basis {
+        count: 0,
+        columns: [0; AXES],
+        rank: 0,
+        generators: [[0; AXES]; AXES],
+        reduced: [[0; AXES]; AXES],
+        masks: [0; AXES],
+    }
+}
+
+// Use a direction exactly when it lowers the residual lexicographically.
+// Each new direction has already been reduced against all earlier rows,
+// so it preserves every earlier decision.
+fn reduce_packed(b: &Basis, residual: &mut [u64; AXES]) -> u128 {
+    let n = b.rank;
+    let width = b.count;
+    let mut mask = 0u128;
+    if n <= AXES && width <= AXES {
+        for i in 0usize..n {
+            let row = b.reduced[i];
+            let mut lower = false;
+            for j in 0usize..width {
+                if row[j] != 0 {
+                    lower = (residual[j] ^ row[j]) < residual[j];
+                    break;
+                }
+            }
+            if lower {
+                for j in 0usize..width { residual[j] = residual[j] ^ row[j]; }
+                mask = mask ^ b.masks[i];
+            }
+        }
+    }
+    mask
+}
+
+fn packed_zero(row: &[u64; AXES], width: usize) -> bool {
+    if width > AXES { return false; }
+    for j in 0usize..width {
+        if row[j] != 0 { return false; }
+    }
+    true
+}
+
+fn offer(b: &mut Basis, packed: &[u64; AXES]) -> bool {
+    let n = b.rank;
+    if n > AXES || b.count > AXES { return false; }
+    let mut residual = packed;
+    let mask = reduce_packed(&b, &mut residual);
+    if packed_zero(&residual, b.count) { return true; }
+    if n >= AXES { return false; }
+    b.generators[n] = packed;
+    b.reduced[n] = residual;
+    b.masks[n] = mask ^ (1u128 <<% (n as% u32));
+    b.rank = n +% 1;
+    true
+}
+
+fn coordinates(b: &Basis, packed: &[u64; AXES]) -> Option<u128> {
+    if b.rank > AXES || b.count > AXES { return None; }
+    let mut residual = packed;
+    let mask = reduce_packed(&b, &mut residual);
+    if packed_zero(&residual, b.count) { Some(mask) } else { None }
+}
+
+#[test]
+fn coordinates_recover_original_generators() {
+    let mut b = empty_basis();
+    b.count = 2;
+    let mut first = [0u64; AXES];
+    first[0] = 17;
+    first[1] = 39;
+    let mut second = first;
+    second[1] = 56;
+    let mut both = [0u64; AXES];
+    both[1] = first[1] ^ second[1];
+    let a = offer(&mut b, &first);
+    let c = offer(&mut b, &second);
+    let d = offer(&mut b, &both);
+    let x = coordinates(&b, &second);
+    let y = coordinates(&b, &both);
+    let mut outside = first;
+    outside[0] = 23;
+    let z = coordinates(&b, &outside);
+    assert a && c && d && b.rank == 2;
+    assert b.generators[1][0] == 17 && b.generators[1][1] == 56;
+    assert x == Some(2u128) && y == Some(3u128);
+    assert z == None;
+}

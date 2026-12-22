@@ -11,6 +11,7 @@ pub mod interp;
 pub mod learn;
 pub mod lint;
 pub mod new;
+pub(crate) mod performance;
 pub mod plan;
 pub mod prove;
 pub mod run;

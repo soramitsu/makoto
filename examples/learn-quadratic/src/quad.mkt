@@ -1,0 +1,221 @@
+pub fn proves(t: Loop, p: Rule) -> bool {
+    t.seed == p.weight && t.base == p.offset && t.clock == p.curve
+        && t.input == p.mixed && t.bias == p.slope
+}
+
+fn triangular(count: u16) -> i64
+    ensures 2 * result == count * (count - 1)
+    ensures 0 <= result <= 2147385345
+{
+    if count < 1 { return 0; }
+    // Halve the even factor before multiplication. The two cases prove
+    // the exact doubled value and keep division out of the postcondition.
+    let i = count as i64;
+    let half = i / 2;
+    if i % 2 == 0 {
+        proof {
+            assert i == 2 * half;
+            assert 0 <= i - 1 && i - 1 <= 65534;
+            assert 0 <= half && half <= 32767;
+            even(i as int, half as int);
+        }
+        return half * (i - 1);
+    } else {
+        proof {
+            assert i == 2 * half + 1;
+            assert 0 <= half && half <= 32767;
+            odd(i as int, half as int);
+        }
+        return half * i;
+    }
+}
+
+pub fn direct(p: Rule, x: u16, count: u16) -> i64 {
+    let k = triangular(count);
+    proof { scale(count as int, k as int, p.curve as int); }
+    (p.curve as i64) * k
+        + ((p.mixed as i64) * (count as i64) * (x as i64) + (p.slope as i64) * (count as i64)
+        + (p.weight as i64) * (x as i64) + (p.offset as i64))
+}
+
+pub fn iterate(t: Loop, p: Rule, x: u16, count: u16) -> i64 {
+    let mut carry = (t.seed as i64) * (x as i64) + (t.base as i64);
+    let mut i = 0u16;
+    while i < count
+        invariant i <= count
+        invariant -4294967296 * (i + 1) <= carry <= 4294967296 * (i + 1)
+        invariant 2 * carry == p.curve * i * (i - 1)
+            + 2 * (p.mixed * i * x + p.slope * i + p.weight * x + p.offset)
+        decreases count - i
+    {
+        let change = (t.clock as i64) * (i as i64)
+            + (t.input as i64) * (x as i64) + (t.bias as i64);
+        proof {
+            assert -4294967296 <= change <= 4294967296;
+            assert change == p.curve * i + p.mixed * x + p.slope;
+            advance(i as int, x as int, carry as int, p.curve as int, p.mixed as int,
+                    p.slope as int, p.weight as int, p.offset as int, change as int);
+        }
+        carry = carry + change;
+        i = i + 1;
+    }
+    carry
+}
+
+// Fit the forward difference first. All endpoint differences and determinants
+// use widened operands, even on adversarial traces of signed i64 values.
+fn delta(row: Transition) -> i128
+    ensures -18446744073709551615 <= result <= 18446744073709551615
+{
+    (row.after as i128) - (row.before as i128)
+}
+
+fn narrow(n: i128) -> Option<i16> {
+    if n < -32768 || n > 32767 { return None; }
+    Some(n as i16)
+}
+
+fn ratio(num: i128, den: i128) -> Option<i16> {
+    if den == 0 || num == i128::MIN || den == i128::MIN { return None; }
+    let q = if den > 0 { num / den } else { (-num) / (-den) };
+    narrow(q)
+}
+
+// Solve two linear equations in the curve and mixed coefficients using
+// Cramer's rule. No fields of the loop are available to this calculation.
+fn propose(a: Transition, b: Transition, c: Transition) -> Option<Rule> {
+    let di = (b.i as i128) - (a.i as i128);
+    let dx = (b.x as i128) - (a.x as i128);
+    let dj = (c.i as i128) - (a.i as i128);
+    let dy = (c.x as i128) - (a.x as i128);
+    let det = di * dy - dj * dx;
+    if det == 0 || dx == 0 { return None; }
+    let da = delta(a);
+    let db = delta(b) - da;
+    let dc = delta(c) - da;
+    let curve = match ratio(db * dy - dc * dx, det) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let mixed = match ratio(di * dc - dj * db, det) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let bias = da - (curve as i128) * (a.i as i128) - (mixed as i128) * (a.x as i128);
+    let slope = match narrow(bias) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    // Subtract the integrated change to recover the initial line at two x values.
+    let q = Rule { curve: curve, mixed: mixed, slope: slope, weight: 0, offset: 0 };
+    let u = (a.before as i128) - (direct(q, a.x, a.i) as i128);
+    let v = (b.before as i128) - (direct(q, b.x, b.i) as i128);
+    let weight = match ratio(v - u, dx) {
+        Some(w) => w,
+        None => { return None; },
+    };
+    let offset = match narrow(u - (weight as i128) * (a.x as i128)) {
+        Some(d) => d,
+        None => { return None; },
+    };
+    Some(Rule { curve: curve, mixed: mixed, slope: slope, weight: weight, offset: offset })
+}
+
+fn agrees(row: Transition, p: Rule) -> bool
+    ensures result ==> 2 * row.before == p.curve * row.i * (row.i - 1)
+        + 2 * (p.mixed * row.i * row.x + p.slope * row.i + p.weight * row.x + p.offset)
+    ensures result ==> row.after == row.before + p.curve * row.i + p.mixed * row.x + p.slope
+{
+    let before = direct(p, row.x, row.i);
+    let after = (row.before as i128) + (p.curve as i128) * (row.i as i128)
+        + (p.mixed as i128) * (row.x as i128) + (p.slope as i128);
+    before == row.before && after == (row.after as i128)
+}
+
+// Exact replay rules out fractional solutions truncated by division.
+fn replay(rows: &[Transition], p: Rule) -> bool
+    ensures result ==> forall |j in 0..rows.len()|
+        2 * rows[j].before == p.curve * rows[j].i * (rows[j].i - 1)
+            + 2 * (p.mixed * rows[j].i * rows[j].x + p.slope * rows[j].i
+                + p.weight * rows[j].x + p.offset)
+        && rows[j].after == rows[j].before + p.curve * rows[j].i + p.mixed * rows[j].x + p.slope
+{
+    let mut k: usize = 0;
+    while k < rows.len()
+        invariant k <= rows.len()
+        invariant forall |j in 0..k|
+            2 * rows[j].before == p.curve * rows[j].i * (rows[j].i - 1)
+                + 2 * (p.mixed * rows[j].i * rows[j].x + p.slope * rows[j].i
+                    + p.weight * rows[j].x + p.offset)
+        invariant forall |j in 0..k|
+            rows[j].after == rows[j].before + p.curve * rows[j].i + p.mixed * rows[j].x + p.slope
+        decreases rows.len() - k
+    {
+        if !agrees(rows[k], p) { return false; }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn discover(t: Loop, rows: &[Transition]) -> Option<Rule> {
+    if rows.len() < 3 { return None; }
+    let a = rows[0];
+    let mut j: usize = 1;
+    while j < rows.len() && rows[j].x == a.x
+        invariant j <= rows.len()
+        decreases rows.len() - j
+    {
+        j = j + 1;
+    }
+    if j == rows.len() { return None; }
+    let b = rows[j];
+    let mut k: usize = 1;
+    while k < rows.len()
+        invariant k <= rows.len()
+        decreases rows.len() - k
+    {
+        if let Some(p) = propose(a, b, rows[k]) {
+            if replay(&rows, p) && proves(t, p) { return Some(p); }
+            return None;
+        }
+        k = k + 1;
+    }
+    None
+}
+
+#[test]
+fn end_points() {
+    let p = Rule { curve: -32768, mixed: -32768, slope: -32768, weight: -32768, offset: -32768 };
+    let full = direct(p, u16::MAX, u16::MAX);
+    let initial = direct(p, u16::MAX, 0);
+    assert full == -32768 * 6442352641;
+    assert initial == -2147483648;
+}
+
+#[test]
+fn learned_rule_on_unseen_inputs() {
+    let t = Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 };
+    let rows = [Transition { i: 0, x: 0, before: 11, after: 4 },
+                Transition { i: 1, x: 0, before: 4, after: 0 },
+                Transition { i: 0, x: 1, before: 9, after: 7 }];
+    if let Some(p) = discover(t, &rows) {
+        let a = direct(p, 65000, 1024);
+        let b = iterate(t, p, 65000, 1024);
+        assert a == b;
+        assert a == 3 * 523776 + (5 * 65000 - 7) * 1024 - 2 * 65000 + 11;
+    }
+}
+
+#[test]
+fn negative_curve() {
+    let t = Loop { seed: 0, base: 2, clock: -1, input: -3, bias: 1 };
+    let p = Rule { curve: -1, mixed: -3, slope: 1, weight: 0, offset: 2 };
+    let accepted = proves(t, p);
+    assert accepted;
+    let start = iterate(t, p, 3, 0);
+    let one = iterate(t, p, 3, 1);
+    let many = iterate(t, p, 3, 17);
+    assert start == 2;
+    assert one == -6;
+    assert many == -270;
+}

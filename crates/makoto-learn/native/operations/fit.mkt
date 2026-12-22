@@ -1,0 +1,565 @@
+// One table of complete responses. Preserve each scalar's low word.
+// Binary fields supply a broadcast of their Boolean value.
+#[derive(Copy)]
+struct Column {
+    x: [u32; TRAIN_ROWS],
+    high: u64,
+    low: u64,
+}
+
+struct Table {
+    large: [usize; FIELDS],
+    flags: [usize; FIELDS],
+    words: usize,
+    bits: usize,
+    count: usize,
+    y: [u32; TRAIN_ROWS],
+    mixed: bool,
+    adjacent: bool,
+}
+
+struct Report {
+    fields: usize,
+    tried: usize,
+    arity: usize,
+    errors: usize,
+}
+
+fn put(col: &mut Column, i: usize, value: u64) {
+    if i >= TRAIN_ROWS { return; }
+    col.x[i] = value as% u32;
+    if value > col.high { col.high = value; }
+    if value < col.low { col.low = value; }
+}
+
+fn expand(col: &mut Column, n: usize) {
+    if n > TRAIN_ROWS { return; }
+    for i in 0usize..n { col.x[i] = 0u32 -% col.x[i]; }
+}
+
+fn collect(cols: &mut [Column; FIELDS], t: &mut Table, labels: &[u32; TRAIN_ROWS], layout: u8) -> bool {
+    let n = t.count;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut last = false;
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS { put(&mut cols[j], i, row[j]); }
+        t.y[i] = labels[i];
+        let upper = labels[i] >> 8;
+        let mixed = upper > 0 && upper < 16777215;
+        if mixed { t.mixed = true; }
+        if mixed && last { t.adjacent = true; }
+        last = mixed;
+    }
+    for j in 0usize..FIELDS {
+        if cols[j].high > 255 {
+            let k = t.words;
+            if k >= FIELDS { return false; }
+            t.large[k] = j;
+            t.words = k +% 1;
+        }
+        if cols[j].high == 1 && cols[j].low == 0 {
+            let k = t.bits;
+            if k >= FIELDS { return false; }
+            t.flags[k] = j;
+            t.bits = k +% 1;
+            expand(&mut cols[j], n);
+        }
+    }
+    true
+}
+
+fn source(cols: &[Column; FIELDS], field: usize) -> Operand {
+    if field >= FIELDS { return plain(FIELDS, false); }
+    plain(field, cols[field].high == 1 && cols[field].low == 0)
+}
+
+fn value(cols: &[Column; FIELDS], field: usize, i: usize) -> u32 {
+    if field >= FIELDS || i >= TRAIN_ROWS { return 0; }
+    cols[field].x[i]
+}
+
+// A constraint has two eight-bit masks. Low bits require a one and
+// high bits require a zero. One word can already be inconsistent.
+fn require(mask: u32, label: u32, bit: u32) -> u32 {
+    let mut v = 0u32;
+    if (mask & label) != 0 { v = bit; }
+    if (mask & (!label)) != 0 { v = v | (bit <<% 8); }
+    v
+}
+
+fn requirements(x: u32, y: u32, z: u32, label: u32) -> u32 {
+    let a = (!x) & (!y);
+    let b = x & (!y);
+    let c = (!x) & y;
+    let d = x & y;
+    let lo = require(a & (!z), label, 1) | require(b & (!z), label, 2)
+           | require(c & (!z), label, 4) | require(d & (!z), label, 8);
+    let hi = require(a & z, label, 16) | require(b & z, label, 32)
+           | require(c & z, label, 64) | require(d & z, label, 128);
+    lo | hi
+}
+
+fn consistent(req: u32) -> bool {
+    (req & (req >> 8)) == 0
+}
+
+// Exact fit has priority. The optional fallback requires at least
+// one exact word in every adjacent pair. Counts never select a rule.
+fn direct(cols: &[Column; FIELDS], t: &Table, a: usize, b: usize, c: usize, relaxed: bool) -> u32 {
+    let n = t.count;
+    if n == 0 || n > TRAIN_ROWS { return 256; }
+    let mut all = 0u32;
+    let mut previous_bad = false;
+    for i in 0usize..n {
+        let req = requirements(value(&cols, a, i), value(&cols, b, i), value(&cols, c, i), t.y[i]);
+        if !relaxed {
+            all = all | req;
+            if !consistent(all) { return 256; }
+        } else {
+            let bad = !consistent(req);
+            if bad && previous_bad { return 256; }
+            previous_bad = bad;
+        }
+    }
+    if !relaxed { return all % 256; }
+    for k in 0usize..256 {
+        let code = k as% u32;
+        let mut last = false;
+        let mut ok = true;
+        for i in 0usize..n {
+            let pred = operation(code, value(&cols, a, i), value(&cols, b, i), value(&cols, c, i));
+            let bad = pred != t.y[i];
+            if last && bad { ok = false; break; }
+            last = bad;
+        }
+        if ok { return code; }
+    }
+    256
+}
+
+fn raw_trial(m: &mut Operation, cols: &[Column; FIELDS], t: &Table, r: &mut Report,
+             a: usize, b: usize, c: usize) -> bool {
+    r.tried = r.tried +% 1;
+    let code = direct(&cols, &t, a, b, c, m.relaxed);
+    if code >= 256 { return false; }
+    m.left = source(&cols, a);
+    m.right = source(&cols, b);
+    m.third = source(&cols, c);
+    m.arity = if b == FIELDS { 1usize } else { if c == FIELDS { 2usize } else { 3usize } };
+    m.code = code;
+    true
+}
+
+fn raw_search(m: &mut Operation, cols: &[Column; FIELDS], t: &Table, r: &mut Report) -> bool {
+    for a in 0usize..FIELDS {
+        let unary = raw_trial(&mut m, &cols, &t, &mut r, a, FIELDS, FIELDS);
+        if unary { return true; }
+    }
+    // On an exact fit, a label with mixed upper 24 bits needs a
+    // non-byte operand. In the relaxed case a pair of such labels
+    // forces at least one exact match. Flags are uniform in those bits.
+    let must = t.adjacent || (t.mixed && !m.relaxed);
+    let count = if must { t.words } else { FIELDS };
+    if count > FIELDS { return false; }
+    for i in 0usize..count {
+        let a = if must { t.large[i] } else { i };
+        for b in 0usize..FIELDS {
+            if a != b && (a < b || (must && cols[b].high <= 255)) {
+                let pair = raw_trial(&mut m, &cols, &t, &mut r, a, b, FIELDS);
+                if pair { return true; }
+            }
+        }
+    }
+    // Ternary programs require two word operands. Any third field
+    // can participate. A gate and a third word share the same slot.
+    let words = t.words;
+    if words > FIELDS { return false; }
+    for i in 0usize..words {
+        let a = t.large[i];
+        for j in (i +% 1)..words {
+            let b = t.large[j];
+            for c in 0usize..FIELDS {
+                if a != c && b != c && (c > b || cols[c].high <= 255) {
+                    let ternary = raw_trial(&mut m, &cols, &t, &mut r, a, b, c);
+                    if ternary { return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Calibration changes inputs only. The eight operation bits are still
+// common to every output position. Each input may invert a position
+// and may mix in the preceding bit after an arbitrary rotation.
+#[derive(Copy)]
+struct Example { x: u32, y: u32, z: u32, label: u32 }
+
+struct Panel {
+    rows: [Example; TRAIN_ROWS],
+    n: usize,
+    forced: [bool; TRAIN_ROWS],
+}
+
+fn conflict(a: Example, b: Example) -> bool {
+    let diff = (a.x ^ b.x) | (a.y ^ b.y);
+    let changed = diff | previous(diff) | (a.z ^ b.z);
+    ((a.label ^ b.label) & (!changed)) != 0
+}
+
+// A bitset of 256 possible truth codes. A bit is set if that code
+// returns one for the input triple numbered by its key.
+#[derive(Copy)]
+struct Codes { a: u64, b: u64, c: u64, d: u64 }
+
+fn repeated(x: u64) -> Codes {
+    Codes { a: x, b: x, c: x, d: x }
+}
+
+fn masks() -> [Codes; 16] {
+    let full = 0xffffffffffffffffu64;
+    let mut table = [repeated(0); 16];
+    table[0] = repeated(0xaaaaaaaaaaaaaaaau64);
+    table[1] = repeated(0xccccccccccccccccu64);
+    table[2] = repeated(0xf0f0f0f0f0f0f0f0u64);
+    table[3] = repeated(0xff00ff00ff00ff00u64);
+    table[4] = repeated(0xffff0000ffff0000u64);
+    table[5] = repeated(0xffffffff00000000u64);
+    table[6] = Codes { a: 0, b: full, c: 0, d: full };
+    table[7] = Codes { a: 0, b: 0, c: full, d: full };
+    for j in 0usize..8 {
+        let m = table[j];
+        table[j + 8] = Codes { a: !m.a, b: !m.b, c: !m.c, d: !m.d };
+    }
+    table
+}
+
+// At one position any input inversion permutes the set of all 256
+// codes. It suffices to try both neighbor choices on each operand.
+// Requiring a match at this position is weaker than matching the word.
+fn possible_at(rows: &[Example; TRAIN_ROWS], options: &[Codes; 16],
+               count: usize, bit: u32, relaxed: bool) -> bool {
+    if count > TRAIN_ROWS { return false; }
+    for k in 0usize..4 {
+        let mut alive = repeated(0xffffffffffffffffu64);
+        let mut last = alive;
+        for i in 0usize..count {
+            let row = rows[i];
+            let mut x = row.x;
+            let mut y = row.y;
+            if k % 2 == 1 { x = x ^ previous(x); }
+            if k >= 2 { y = y ^ previous(y); }
+            let mut key = 0usize;
+            if (x & bit) != 0 { key = 1; }
+            if (y & bit) != 0 { key = key +% 2; }
+            if (row.z & bit) != 0 { key = key +% 4; }
+            if (row.label & bit) == 0 { key = key +% 8; }
+            if key >= 16 { return false; }
+            let mask = options[key];
+            if relaxed {
+                alive.a = alive.a & (last.a | mask.a);
+                alive.b = alive.b & (last.b | mask.b);
+                alive.c = alive.c & (last.c | mask.c);
+                alive.d = alive.d & (last.d | mask.d);
+            } else {
+                alive.a = alive.a & mask.a;
+                alive.b = alive.b & mask.b;
+                alive.c = alive.c & mask.c;
+                alive.d = alive.d & mask.d;
+            }
+            last = mask;
+            if (alive.a | alive.b | alive.c | alive.d) == 0 { break; }
+        }
+        if (alive.a | alive.b | alive.c | alive.d) != 0 { return true; }
+    }
+    false
+}
+
+// Sound rejection before enumerating operation codes. If two rows
+// have identical possible inputs but different answers at any position,
+// at least one is bad. If row i conflicts with both members of an
+// adjacent pair it must be bad, so its neighbors must be exact.
+// A short prefix only limits work on this shortcut. Every solution
+// still has to satisfy the constraints over the full fitting prefix.
+fn align(p: &mut Panel, options: &[Codes; 16], cols: &[Column; FIELDS], t: &Table, m: &Operation) -> bool {
+    let n = t.count;
+    if n > TRAIN_ROWS { return false; }
+    p.n = n;
+    let mut last_bad = false;
+    for i in 0usize..n {
+        let x = rotate(value(&cols, m.left.field, i), m.left.rotation);
+        let y = rotate(value(&cols, m.right.field, i), m.right.rotation);
+        let z = value(&cols, m.third.field, i);
+        let row = Example { x: x, y: y, z: z, label: t.y[i] };
+        p.rows[i] = row;
+        if i == 63 {
+            let first = possible_at(&p.rows, &options, 64, 1, m.relaxed);
+            if !first { return false; }
+            let second = possible_at(&p.rows, &options, 64, 2, m.relaxed);
+            if !second { return false; }
+        }
+        let mut bad = false;
+        if i < 32 {
+            let mut prior = false;
+            for j in 0usize..i {
+                let clash = conflict(row, p.rows[j]);
+                if clash && !m.relaxed { return false; }
+                if clash && prior { bad = true; break; }
+                prior = clash;
+            }
+        }
+        if last_bad && bad { return false; }
+        p.forced[i] = last_bad || !m.relaxed;
+        if bad && i > 0 { p.forced[i - 1] = true; }
+        last_bad = bad;
+    }
+    true
+}
+
+// Bit j of allowed[k] indicates whether calibration k is still
+// available at position j. The two bits per operand select mix/flip.
+#[derive(Copy)]
+struct Domain { allowed: [u32; 16] }
+
+fn narrow(d: &mut Domain, row: Example, code: u32, other: Example, pair: bool) -> bool {
+    let x = row.x;
+    let y = row.y;
+    let mut live = 0u32;
+    for k in 0usize..16 {
+        if d.allowed[k] != 0 {
+            let mut a = x;
+            let mut b = y;
+            if k % 2 == 1 { a = a ^ previous(x); }
+            if k / 2 % 2 == 1 { a = !a; }
+            if k / 4 % 2 == 1 { b = b ^ previous(y); }
+            if k / 8 == 1 { b = !b; }
+            let mut difference = operation(code, a, b, row.z) ^ row.label;
+            if pair {
+                let mut u = other.x;
+                let mut v = other.y;
+                if k % 2 == 1 { u = u ^ previous(other.x); }
+                if k / 2 % 2 == 1 { u = !u; }
+                if k / 4 % 2 == 1 { v = v ^ previous(other.y); }
+                if k / 8 == 1 { v = !v; }
+                difference = difference & (operation(code, u, v, other.z) ^ other.label);
+            }
+            let keep = d.allowed[k] & (!difference);
+            d.allowed[k] = keep;
+            live = live | keep;
+        }
+    }
+    live == 0xffffffffu32
+}
+
+fn decode(m: &mut Operation, d: &Domain) -> bool {
+    m.left.mix = 0;
+    m.left.flip = 0;
+    m.right.mix = 0;
+    m.right.flip = 0;
+    let mut pending = 0xffffffffu32;
+    for k in 0usize..16 {
+        let use_mask = d.allowed[k] & pending;
+        if k % 2 == 1 { m.left.mix = m.left.mix | use_mask; }
+        if k / 2 % 2 == 1 { m.left.flip = m.left.flip | use_mask; }
+        if k / 4 % 2 == 1 { m.right.mix = m.right.mix | use_mask; }
+        if k / 8 == 1 { m.right.flip = m.right.flip | use_mask; }
+        pending = pending & (!use_mask);
+    }
+    pending == 0
+}
+
+fn violation(p: &Panel, m: &Operation) -> usize {
+    let n = p.n;
+    if n > TRAIN_ROWS { return 0; }
+    let mut last = false;
+    for i in 0usize..n {
+        let row = p.rows[i];
+        let x = row.x ^ (previous(row.x) & m.left.mix) ^ m.left.flip;
+        let y = row.y ^ (previous(row.y) & m.right.mix) ^ m.right.flip;
+        let bad = operation(m.code, x, y, row.z) != row.label;
+        if last && bad { return i; }
+        last = bad;
+    }
+    n
+}
+
+// Branch on a violated pair of whole-word constraints. Both branches
+// eliminate at least one currently chosen calibration at some bit.
+// At most 32 * (16-1) strict removals can keep all positions nonempty.
+const DEPTH: usize = 481;
+fn solve_pairs(p: &Panel, m: &mut Operation, initial: Domain) -> bool {
+    let mut stack = [initial; DEPTH];
+    let mut used = 1usize;
+    for step in 0usize..0xffffffffffffffffusize {
+        if used == 0 { return false; }
+        used = used -% 1;
+        if used >= DEPTH { return false; }
+        let d = stack[used];
+        let ok = decode(&mut m, &d);
+        if !ok { return false; }
+        let i = violation(&p, &m);
+        if i == p.n { return true; }
+        if i == 0 || i >= TRAIN_ROWS { return false; }
+        for j in 0usize..2 {
+            let k = i -% j;
+            if k >= TRAIN_ROWS { return false; }
+            let mut branch = d;
+            let live = narrow(&mut branch, p.rows[k], m.code, p.rows[k], false);
+            if live {
+                if used >= DEPTH { return false; }
+                stack[used] = branch;
+                used = used +% 1;
+            }
+        }
+    }
+    false
+}
+
+fn calibrate(m: &mut Operation, p: &Panel) -> bool {
+    let n = p.n;
+    if n > TRAIN_ROWS { return false; }
+    let codes = if m.arity == 2 { 16usize } else { 256usize };
+    for k in 0usize..codes {
+        m.code = k as% u32;
+        let mut d = Domain { allowed: [0xffffffffu32; 16] };
+        let mut live = true;
+        for i in 0usize..n {
+            if p.forced[i] {
+                live = narrow(&mut d, p.rows[i], m.code, p.rows[i], false);
+            } else {
+                // If both words fail at the same position, this state
+                // cannot satisfy their disjunction. This is necessary
+                // only. solve_pairs still checks exact whole words.
+                if i > 0 {
+                    live = narrow(&mut d, p.rows[i], m.code, p.rows[i - 1], true);
+                }
+            }
+            if !live { break; }
+        }
+        if live {
+            if !m.relaxed { return decode(&mut m, &d); }
+            let solved = solve_pairs(&p, &mut m, d);
+            if solved { return true; }
+        }
+    }
+    false
+}
+
+fn calibrated_search(m: &mut Operation, cols: &[Column; FIELDS], t: &Table, r: &mut Report) -> bool {
+    let words = t.words;
+    let bits = t.bits;
+    if words > FIELDS || bits > FIELDS { return false; }
+    let zero = Example { x: 0, y: 0, z: 0, label: 0 };
+    let mut p = Panel { rows: [zero; TRAIN_ROWS], n: 0, forced: [false; TRAIN_ROWS] };
+    let options = masks();
+    let mut trial = empty_model();
+    trial.relaxed = m.relaxed;
+    for i in 0usize..words {
+        for j in (i +% 1)..words {
+            trial.left = plain(t.large[i], false);
+            trial.right = plain(t.large[j], false);
+            for k in 0usize..(bits +% 1) {
+                trial.arity = 2;
+                trial.third = plain(FIELDS, false);
+                if k < bits && k < FIELDS {
+                    trial.arity = 3;
+                    trial.third = plain(t.flags[k], true);
+                }
+                for a in 0usize..32 {
+                    trial.left.rotation = a as% u32;
+                    for b in 0usize..32 {
+                        trial.right.rotation = b as% u32;
+                        r.tried = r.tried +% 1;
+                        let possible = align(&mut p, &options, &cols, &t, &trial);
+                        if possible {
+                            let found = calibrate(&mut trial, &p);
+                            if found {
+                                m.arity = trial.arity;
+                                m.code = trial.code;
+                                m.left = trial.left;
+                                m.right = trial.right;
+                                m.third = trial.third;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn complete(model: &mut Operation, cols: &[Column; FIELDS], t: &Table, report: &mut Report) -> bool {
+    let n = t.count;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut last = false;
+    let mut errors = 0usize;
+    for i in 0usize..n {
+        let x = transform(model.left, value(&cols, model.left.field, i));
+        let y = transform(model.right, value(&cols, model.right.field, i));
+        let z = value(&cols, model.third.field, i);
+        let out = operation(model.code, x, y, z);
+        let bad = out != t.y[i];
+        if bad {
+            if !model.relaxed || last { return false; }
+            errors = errors +% 1;
+        }
+        last = bad;
+    }
+    report.errors = errors;
+    report.arity = model.arity;
+    true
+}
+
+fn fit_options(model: &mut Operation, labels: &[u32; TRAIN_ROWS], count: usize,
+               layout: u8, allow_errors: bool) -> Report {
+    model.ready = false;
+    model.relaxed = false;
+    model.arity = 0;
+    model.code = 0;
+    model.left = plain(FIELDS, false);
+    model.right = plain(FIELDS, false);
+    model.third = plain(FIELDS, false);
+    let mut report = Report { fields: 0, tried: 0, arity: 0, errors: count };
+    if count == 0 || count > TRAIN_ROWS { return report; }
+    let blank = Column { x: [0; TRAIN_ROWS], high: 0, low: 0xffffffffffffffffu64 };
+    let mut cols = [blank; FIELDS];
+    let mut t = Table { large: [0; FIELDS], flags: [0; FIELDS],
+                        words: 0, bits: 0, count: count, y: [0; TRAIN_ROWS], mixed: false, adjacent: false };
+    let ok = collect(&mut cols, &mut t, &labels, layout);
+    if !ok { return report; }
+    report.fields = FIELDS;
+    let mut constant = true;
+    for i in 0usize..count {
+        if labels[i] != labels[0] { constant = false; }
+    }
+    if constant {
+        model.ready = true;
+        model.code = labels[0];
+        report.errors = 0;
+        return report;
+    }
+    for stage in 0usize..2 {
+        if stage == 1 && (!allow_errors || count < 2) { break; }
+        model.relaxed = stage == 1;
+        let mut found = raw_search(&mut model, &cols, &t, &mut report);
+        if !found { found = calibrated_search(&mut model, &cols, &t, &mut report); }
+        if found {
+            let valid = complete(&mut model, &cols, &t, &mut report);
+            model.ready = valid;
+            return report;
+        }
+    }
+    report
+}
+
+fn fit_report(model: &mut Operation, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Operation, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

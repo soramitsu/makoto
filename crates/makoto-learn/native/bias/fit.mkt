@@ -1,0 +1,124 @@
+// Start each response position at the common root. New sibling pairs
+// are appended in order, as required by the frozen inference format.
+fn fit_position(model: &mut Frozen, policy: &Policy, bank: &Bank,
+                rows: &Region, position: u32) -> bool {
+    let empty = Region { zeros: empty_bits(), ones: empty_bits() };
+    let mut queue = [empty; BATCH];
+    let mut parents = [0usize; BATCH];
+    queue[0] = rows;
+    let mut end = 1usize;
+    for j in 0usize..BATCH {
+        if j >= end { break; }
+        let p = parents[j];
+        if p >= CAP { return false; }
+        let totals_here = totals(&queue[j]);
+        if totals_here.zeros == 0 || totals_here.ones == 0 {
+            model.nodes[p].care = model.nodes[p].care | position;
+            if totals_here.ones != 0 { model.nodes[p].value = model.nodes[p].value | position; }
+        } else {
+            let k = choose(&policy, &bank, &queue[j]);
+            if k >= INPUT_LIMIT { return false; }
+            let mut node = blank_node();
+            node.parent = p;
+            node.col = bank.columns[k].col;
+            node.bit = bank.columns[k].bit;
+            node.wanted = position;
+            for branch in 0usize..2 {
+                let id = model.used;
+                if id >= CAP { return false; }
+                let next = child(&queue[j], &bank.columns[k].rows, branch == 1);
+                let counts = totals(&next);
+                let mut entry = node;
+                if counts.zeros == 0 || counts.ones == 0 {
+                    entry.care = position;
+                    if counts.ones != 0 { entry.value = position; }
+                } else {
+                    if end >= BATCH { return false; }
+                    queue[end] = next;
+                    parents[end] = id;
+                    end = end +% 1;
+                }
+                model.nodes[id] = entry;
+                model.used = id +% 1;
+            }
+        }
+    }
+    true
+}
+
+// Read only the frozen score table and the requested subset of examples.
+// Unrequested positions are zeroed and must be excluded from scoring.
+fn fit_policy(model: &mut Frozen, policy: &Policy, bank: &Bank,
+              labels: &[u32; TRAIN_ROWS], base: usize, count: usize, mask: u32) -> bool {
+    model.used = 0;
+    if base != bank.start || count > bank.count { return false; }
+    if count == 0 || count > BATCH || base > TRAIN_ROWS || count > TRAIN_ROWS -% base { return false; }
+    let mut root = blank_node();
+    root.wanted = ALL;
+    root.care = !mask;
+    model.nodes[0] = root;
+    model.used = 1;
+    for shift in 0u32..32 {
+        let pos = 1u32 <<% shift;
+        if (mask & pos) != 0 {
+            let rows = region(&labels, base, 0, count, pos);
+            let ok = fit_position(&mut model, &policy, &bank, &rows, pos);
+            if !ok { model.used = 0; return false; }
+        }
+    }
+    true
+}
+
+// Select the coarsest resolution with the best worst-order replay.
+// These are calibration diagnostics. They reuse the feedback labels.
+struct Trace {
+    forward: [usize; MAX_STEPS],
+    backward: [usize; MAX_STEPS],
+    last: usize,
+}
+
+fn calibration_score(model: &mut Frozen, policy: &Policy, bank: &Bank,
+                     labels: &[u32; TRAIN_ROWS], cut: usize, mask: u32, layout: u8) -> usize {
+    let ok = fit_policy(&mut model, &policy, &bank, &labels, bank.start, cut, mask);
+    if !ok { return 0; }
+    let mut correct = 0usize;
+    if cut >= BATCH { return 0; }
+    for i in cut..BATCH {
+        let j = bank.start +% i;
+        if j >= TRAIN_ROWS { return 0; }
+        let row = training_row(j, layout);
+        if predict(&model, &row) == ((labels[j] & mask) as u64) {
+            correct = correct +% 1;
+        }
+    }
+    correct
+}
+
+fn refine(best: &mut Policy, trace: &mut Trace, bank: &mut Bank,
+          labels: &[u32; TRAIN_ROWS], cut: usize, mask: u32, layout: u8) -> bool {
+    let mut model = empty_model();
+    let mut steps = 1usize;
+    let mut highest = 0usize;
+    trace.last = 0;
+    for i in 0usize..MAX_STEPS {
+        if steps == 0 || steps > MAX_STEPS { break; }
+        let mut candidate = empty_policy(steps);
+        let ok = calibrate(&mut candidate, &bank, &labels, bank.start, cut, mask);
+        if !ok { return false; }
+        let a = calibration_score(&mut model, &candidate, &bank, &labels, cut, mask, layout);
+        reverse_tests(&mut bank);
+        let b = calibration_score(&mut model, &candidate, &bank, &labels, cut, mask, layout);
+        reverse_tests(&mut bank);
+        trace.forward[i] = a;
+        trace.backward[i] = b;
+        trace.last = i +% 1;
+        let score = if a < b { a } else { b };
+        if i == 0 || score > highest {
+            best = candidate;
+            highest = score;
+        }
+        if highest == BATCH -% cut { break; }
+        steps = steps *% 2;
+    }
+    trace.last != 0
+}

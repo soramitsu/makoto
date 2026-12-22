@@ -70,6 +70,9 @@ impl Gate {
             ItemKind::Trait(_) => return self.unsupported(Unsupported::Traits, item.span),
             ItemKind::Impl(_) => return self.unsupported(Unsupported::Methods, item.span),
             ItemKind::Fn(f) => {
+                if let Some(s) = f.constant {
+                    self.other(codes::UNEXPECTED_TOKEN, s, "constant functions");
+                }
                 if let Some(s) = f.partial {
                     self.unsupported(Unsupported::PartialFn, s);
                 }
@@ -173,7 +176,12 @@ impl Gate {
                     self.expr(&o.value.expr);
                 }
             }
-            ItemKind::Use(u) => self.module_prefix(&u.module),
+            ItemKind::Use(u) => {
+                self.module_prefix(&u.module);
+                if let UseNames::Group { span, .. } = &u.names {
+                    self.other(codes::UNEXPECTED_TOKEN, *span, "grouped imports");
+                }
+            }
             ItemKind::Mod(_) => {}
         }
     }

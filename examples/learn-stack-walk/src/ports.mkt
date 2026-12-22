@@ -1,0 +1,49 @@
+pub fn certify(p: &[Op], b: &[usize], g: &[u8], external: usize, hook: usize, closed: bool) -> bool {
+    if p.len() != g.len() || !flow::certify(&p,&b) { return false; }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && p.len() == b.len() && p.len() == g.len()
+        invariant forall |j in 0..i| shape(p,g,j as int)
+        invariant forall |j in 0..i| site(p,b,g,j as int,external as int,hook as int,closed)
+        decreases p.len()-i
+    {
+        let t = g[i];
+        let x = p[i];
+        if t != 0 {
+            if t > 7 || (closed && t != 4 && t != 5) { return false; }
+            if t == 1 || t == 4 || t == 6 {
+                if x.kind != 0 || x.arg != 0 { return false; }
+            } else {
+                if x.kind != 1 || x.arg != i { return false; }
+                if (t == 2 || t == 7) && x.depth != 0 { return false; }
+            }
+            if b[i] < x.depth { return false; }
+            if t <= 3 && external > b[i]-x.depth { return false; }
+            if t >= 6 && hook > b[i]-x.depth { return false; }
+        }
+        assert shape(p,g,i as int);
+        assert site(p,b,g,i as int,external as int,hook as int,closed);
+        i = i+1;
+    }
+    true
+}
+
+pub fn peak(base: usize, other: usize, callbacks: usize, limit: usize, external: usize, hook: usize) -> usize {
+    if external > limit || hook > limit { return usize::MAX; }
+    let mut cap = base;
+    let a = limit-external;
+    let b = limit-hook;
+    if other > a && other-a > cap { cap = other-a; }
+    if callbacks > b && callbacks-b > cap { cap = callbacks-b; }
+    cap
+}
+
+// Validate an actual transfer site with separate evidence for the
+// handler. The handler graph must already be closed down to leaves.
+pub fn pair(p: &[Op], b: &[usize], g: &[u8], pc: usize, user_cap: usize,
+            handler: &[Op], d: &[usize], handler_cap: usize) -> bool {
+    if !certify(&p,&b,&g,0,0,true) || pc >= g.len() { return false; }
+    if g[pc] != 4 && g[pc] != 5 { return false; }
+    if !flow::certify(&handler,&d) { return false; }
+    b[0] <= user_cap && d[0] <= handler_cap
+}

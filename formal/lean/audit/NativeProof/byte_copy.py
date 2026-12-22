@@ -11,7 +11,8 @@ from byte_reserve import ROOT, section
 HERE = Path(__file__).resolve().parent
 # Review the actual signatures and operations against ByteCopy.lean on changes.
 PINS = {
-    "emitter": "b08342571afbf7aea98e29756ad065a341f32a16a62fc3b325ae40d27fd1f304",
+    "emitter": "8ab83853441cb5010a591857c9bf4705695895c59544cf102ca326f1a1bead19",
+    "constant source": "9044fbe5675f476fe9068e37f29675d905928abdf52239331f6938e959c49149",
     "interpreter": "5b3d91c8ec27a71d84c6faae261478b210aeae88e004be218cbeb8f5f06e7d75",
     "spec": "541dcf0c64c5c54971480dfb379a425f263361158334d6cdc6282fa33de1a34a",
     "sites": "f1edd5349730d7e72a7b8a66dee687d3b1a6a6d9cc1c9c68c1f7cb56902ea36b",
@@ -21,10 +22,13 @@ PINS = {
 def review(process):
     lines = process.splitlines()
     sites = ["\n".join(lines[i-2:i+2]) for i, s in enumerate(lines) if "if (count) memcpy" in s]
+    emit = (ROOT / "crates/makoto-cgen/src/emit_02.rs").read_text(encoding="utf-8")
     inputs = {
         "sites": "\n".join(sites),
-        "emitter": section((ROOT / "crates/makoto-cgen/src/emit_02.rs").read_text(encoding="utf-8"),
-                           "            VecExtendFromSlice => {", "            VecReverse | SliceSwap => {"),
+        "emitter": section(emit, "            VecExtendFromSlice => {", "            VecReverse | SliceSwap => {"),
+        # The four store sites still use shared places. Pin the other source
+        # path too, including its zero count for an empty array constant.
+        "constant source": section(emit, "    fn constant_slice(", "\n    }"),
         "interpreter": section((ROOT / "crates/makoto-interp/src/builtins.rs").read_text(encoding="utf-8"),
                                "            HeapOp::VecExtendFromSlice => {", "            HeapOp::VecReverse => {"),
         "spec": section((ROOT / "std/intrinsics.spec.mkt").read_text(encoding="utf-8"),

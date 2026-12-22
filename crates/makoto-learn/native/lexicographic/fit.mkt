@@ -1,0 +1,430 @@
+// Transpose the fitting prefix in place. One bit per record in each
+// plane lets the moment scan evaluate 64 signs at once.
+const BLOCKS: usize = (TRAIN_ROWS + 63) / 64;
+
+#[derive(Copy)]
+struct Plane { data: [u64; BLOCKS] }
+
+#[derive(Copy)]
+struct Column {
+    bits: [Plane; 64],
+    change: u64,
+}
+
+fn put(p: &mut Plane, block: usize, x: u64) {
+    if block < BLOCKS { p.data[block] = x; }
+}
+
+fn transpose(c: &mut Column, n: usize) -> bool {
+    let mut yes = 0u64;
+    let mut no = 0u64;
+    let blocks = (n +% 63) / 64;
+    if blocks > BLOCKS || n > TRAIN_ROWS { return false; }
+    for b in 0usize..blocks {
+        let mut planes = [0u64; 64];
+        for r in 0usize..64 {
+            let i = b *% 64 +% r;
+            if i >= n { break; }
+            if i >= TRAIN_ROWS { return false; }
+            let x = c.bits[r].data[b];
+            yes = yes | x;
+            no = no | (!x);
+            let flag = 1u64 <<% (r as% u32);
+            let mut rest = x;
+            for j in 0usize..64 {
+                if rest == 0 { break; }
+                if rest % 2 == 1 { planes[j] = planes[j] | flag; }
+                rest = rest / 2;
+            }
+        }
+        for j in 0usize..64 {
+            put(&mut c.bits[j], b, planes[j]);
+        }
+    }
+    c.change = yes & no;
+    true
+}
+
+fn read_table(cols: &mut [Column; FIELDS], count: usize, layout: u8) -> bool {
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            put(&mut cols[j].bits[i % 64], i / 64, row[j]);
+        }
+    }
+    for j in 0usize..FIELDS {
+        let ok = transpose(&mut cols[j], count);
+        if !ok { return false; }
+    }
+    true
+}
+
+fn population(x: u64) -> u64 {
+    let a = x -% ((x >> 1) & 0x5555555555555555u64);
+    let b = (a & 0x3333333333333333u64) +% ((a >> 2) & 0x3333333333333333u64);
+    let c = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0fu64;
+    (c *% 0x0101010101010101u64) >> 56
+}
+
+// One sorted stream per scalar. Only the next direction in each stream
+// needs storage. An exhausted stream has a == 64.
+#[derive(Copy)]
+struct Direction {
+    a: usize,
+    b: usize,
+    strength: u64,
+    flip: bool,
+}
+
+fn exhausted() -> Direction {
+    Direction { a: 64, b: 64, strength: 0, flip: false }
+}
+
+fn precedes(left: Direction, right: Direction) -> bool {
+    if left.a >= 64 { return false; }
+    if right.a >= 64 { return true; }
+    if left.strength != right.strength { return left.strength > right.strength; }
+    let single = left.a == left.b;
+    if single != (right.a == right.b) { return single; }
+    if left.a != right.a { return left.a < right.a; }
+    left.b < right.b
+}
+
+struct Target {
+    n: usize,
+    ones: usize,
+    positive: Plane,
+}
+
+// All singletons and all unordered pairs of varying positions in
+// this field enter the ranking. Even zero association is eligible.
+fn successor(col: &Column, y: &Target, previous: Direction) -> Direction {
+    let mut best = exhausted();
+    let blocks = (y.n +% 63) / 64;
+    if blocks > BLOCKS { return best; }
+    for a in 0usize..64 {
+        if col.change & (1u64 <<% (a as% u32)) == 0 { continue; }
+        let first = col.bits[a];
+        for b in a..64 {
+            if col.change & (1u64 <<% (b as% u32)) == 0 { continue; }
+            let second = col.bits[b];
+            let mut ones = 0u64;
+            let mut both = 0u64;
+            for k in 0usize..blocks {
+                let mut x = first.data[k];
+                if b != a { x = x ^ second.data[k]; }
+                ones = ones +% population(x);
+                both = both +% population(x & y.positive.data[k]);
+            }
+            let xy = both *% (y.n as u64);
+            let prod = ones *% (y.ones as u64);
+            let value = if xy >= prod { xy -% prod } else { prod -% xy };
+            let d = Direction { a: a, b: b, strength: value, flip: xy < prod };
+            if previous.a < 64 && !precedes(previous, d) { continue; }
+            if precedes(d, best) { best = d; }
+        }
+    }
+    best
+}
+
+// Equal prefixes occupy contiguous intervals of the ordered row IDs.
+// On splitting at rank r, both new intervals get r as their parent.
+// A split can never change the membership on either side of an older cut.
+#[derive(Copy)]
+struct Split {
+    test: Criterion,
+    parent: usize,
+    depth: usize,
+}
+
+#[derive(Copy)]
+struct Order {
+    ids: [usize; TRAIN_ROWS],
+    end: [usize; TRAIN_ROWS],
+    parent: [usize; TRAIN_ROWS],
+    split: [Split; TRAIN_ROWS],
+    cuts: usize,
+    rank: usize,
+    width: usize,
+    loss: usize,
+}
+
+fn improve(order: &mut Order, rank: usize, depth: usize, loss: usize) {
+    if loss < order.loss ||
+       (loss == order.loss && (depth < order.width ||
+        (depth == order.width && rank < order.rank))) {
+        order.loss = loss;
+        order.width = depth;
+        order.rank = rank;
+    }
+}
+
+// Refine every tied interval. The error of the new global boundary
+// is the number of positives below it plus negatives above it.
+fn refine(order: &mut Order, y: &Target, field: usize, d: Direction,
+          col: &Column) -> bool {
+    if d.a >= 64 || d.b >= 64 { return false; }
+    let first = col.bits[d.a];
+    let second = col.bits[d.b];
+    let mask = (1u64 <<% (d.a as% u32)) | (1u64 <<% (d.b as% u32));
+    let test = Criterion { field: field, mask: mask, flip: d.flip, follow: false };
+    let mut buffer = [0usize; TRAIN_ROWS];
+    let mut start = 0usize;
+    let mut below = 0usize;
+    for group in 0usize..y.n {
+        if start == y.n { break; }
+        if start >= TRAIN_ROWS { return false; }
+        let end = order.end[start];
+        if end > y.n || end <= start || end > TRAIN_ROWS { return false; }
+        let mut low = start;
+        let mut high = end;
+        let mut positives = 0usize;
+        let mut left = 0usize;
+        for k in start..end {
+            let i = order.ids[k];
+            let block = i / 64;
+            if block >= BLOCKS { return false; }
+            let bit = 1u64 <<% ((i % 64) as% u32);
+            let mut x = first.data[block];
+            if d.a != d.b { x = x ^ second.data[block]; }
+            let positive = (y.positive.data[block] & bit) != 0;
+            if positive { positives = positives +% 1; }
+            let right = ((x & bit) != 0) != d.flip;
+            if right {
+                high = high -% 1;
+                if high >= TRAIN_ROWS { return false; }
+                buffer[high] = i;
+            } else {
+                if low >= TRAIN_ROWS { return false; }
+                buffer[low] = i;
+                low = low +% 1;
+                if positive { left = left +% 1; }
+            }
+        }
+        if low > start && low < end {
+            if low >= TRAIN_ROWS { return false; }
+            for k in start..end { order.ids[k] = buffer[k]; }
+            let parent = order.parent[start];
+            if parent >= TRAIN_ROWS { return false; }
+            let depth = order.split[parent].depth +% 1;
+            order.split[low] = Split { test: test, parent: parent, depth: depth };
+            order.end[start] = low;
+            order.end[low] = end;
+            order.parent[start] = low;
+            order.parent[low] = low;
+            order.cuts = order.cuts +% 1;
+            let false_negative = below +% left;
+            let false_positive = (y.n -% low) -% (y.ones -% false_negative);
+            improve(&mut order, low, depth, false_negative +% false_positive);
+        }
+        below = below +% positives;
+        start = end;
+    }
+    start == y.n
+}
+
+fn arrange(order: &mut Order, cols: &[Column; FIELDS], y: &Target, directions: usize) -> bool {
+    let mut heads = [exhausted(); FIELDS];
+    for j in 0usize..FIELDS { heads[j] = successor(&cols[j], &y, exhausted()); }
+    // There are exactly directions entries in the union of the streams.
+    // Once all rows are distinct, every possible rank has been evaluated.
+    for step in 0usize..directions {
+        if order.cuts +% 1 == y.n { return true; }
+        let mut field = FIELDS;
+        let mut best = exhausted();
+        for j in 0usize..FIELDS {
+            let d = heads[j];
+            if d.a < 64 && (field == FIELDS || d.strength > best.strength) {
+                best = d;
+                field = j;
+            }
+        }
+        if field >= FIELDS { return false; }
+        let ok = refine(&mut order, &y, field, best, &cols[field]);
+        if !ok { return false; }
+        heads[field] = successor(&cols[field], &y, best);
+    }
+    true
+}
+
+struct Report {
+    sweeps: usize,
+    fields: usize,
+    signals: usize,
+    tried: u64,
+    width: usize,
+    errors: usize,
+}
+
+// Walk the winning boundary's ancestors backwards. Each ancestor only
+// needs to remember which side continues toward the chosen boundary.
+fn retain(model: &mut Lexicon, order: &Order, j: usize) -> bool {
+    if j >= 32 { return false; }
+    let end = model.used +% order.width;
+    if end > TERMS { return false; }
+    let mut rank = order.rank;
+    if rank == 0 { model.defaults = model.defaults | (1u32 <<% (j as% u32)); }
+    for k in 0usize..order.width {
+        if rank == 0 || rank >= TRAIN_ROWS { return false; }
+        let step = order.split[rank];
+        let mut t = step.test;
+        t.follow = rank < order.rank;
+        let slot = end -% k -% 1;
+        if slot >= TERMS { return false; }
+        model.terms[slot] = t;
+        rank = step.parent;
+    }
+    model.used = end;
+    model.ends[j] = end;
+    true
+}
+
+// With other outputs fixed, only rows currently correct everywhere
+// else can gain or lose a whole word. Among equally accurate words,
+// minimize the sum of wrong bits and stored comparisons.
+fn revise(order: &mut Order, labels: &[u32; TRAIN_ROWS], wrong: &mut [u32; TRAIN_ROWS],
+          n: usize, mask: u32, stride: usize) -> bool {
+    // Even if every row is identical, both endpoint decisions exist.
+    if n > TRAIN_ROWS { return false; }
+    let mut cost = 0usize;
+    let mut present = order.width;
+    // Rank zero predicts one everywhere. Moving the boundary across
+    // a row changes its answer to zero.
+    for k in 0usize..n {
+        let i = order.ids[k];
+        if i >= TRAIN_ROWS { return false; }
+        let weight = if (wrong[i] & (!mask)) == 0 { stride +% 1 } else { 1usize };
+        if (labels[i] & mask) == 0 { cost = cost +% weight; }
+        if (wrong[i] & mask) != 0 { present = present +% weight; }
+    }
+    let mut best = cost;
+    let mut rank = 0usize;
+    let mut depth = 0usize;
+    for k in 0usize..n {
+        let i = order.ids[k];
+        if i >= TRAIN_ROWS { return false; }
+        let weight = if (wrong[i] & (!mask)) == 0 { stride +% 1 } else { 1usize };
+        if (labels[i] & mask) == 0 { cost = cost -% weight; }
+        else { cost = cost +% weight; }
+        let r = k +% 1;
+        let mut width = 0usize;
+        if r < n {
+            if r >= TRAIN_ROWS { return false; }
+            width = order.split[r].depth;
+            if width == 0 { continue; } // inside a tie of identical rows
+        }
+        if cost +% width < best {
+            best = cost +% width;
+            rank = r;
+            depth = width;
+        }
+    }
+    if best >= present { return false; }
+    for k in 0usize..n {
+        let i = order.ids[k];
+        if i >= TRAIN_ROWS { return false; }
+        wrong[i] = wrong[i] & (!mask);
+        if (k >= rank) != ((labels[i] & mask) != 0) { wrong[i] = wrong[i] | mask; }
+    }
+    order.rank = rank;
+    order.width = depth;
+    true
+}
+
+// Every accepted update strictly lowers the nonnegative integer
+// (64*n+1) * wrong_words + wrong_bits + number_of_tests.
+// The latter two sum to at most 64*n. Even a decrease of one per
+// changing sweep leaves room for a final sweep without changes.
+fn settle(orders: &mut [Order; 32], labels: &[u32; TRAIN_ROWS],
+          wrong: &mut [u32; TRAIN_ROWS], n: usize) -> usize {
+    let stride = 64 *% n +% 1;
+    let states = (n +% 1) *% stride;
+    for pass in 0usize..states {
+        let mut changed = false;
+        for j in 0usize..32 {
+            let mask = 1u32 <<% (j as% u32);
+            let updated = revise(&mut orders[j], &labels, &mut wrong, n, mask, stride);
+            if updated { changed = true; }
+        }
+        if !changed { return pass +% 1; }
+    }
+    0
+}
+
+fn fit_options(model: &mut Lexicon, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8, joint: bool) -> Report {
+    model.ready = false;
+    model.used = 0;
+    model.defaults = 0;
+    let mut report = Report { sweeps: 0, fields: 0, signals: 0, tried: 0, width: 0, errors: count };
+    if count == 0 || count > TRAIN_ROWS || FIELDS == 0 || TRAIN_ROWS == 0 { return report; }
+    let zero = Plane { data: [0; BLOCKS] };
+    let mut cols = [Column { bits: [zero; 64], change: 0 }; FIELDS];
+    let ok = read_table(&mut cols, count, layout);
+    if !ok { return report; }
+    let mut directions = 0usize;
+    for j in 0usize..FIELDS {
+        let d = population(cols[j].change) as% usize;
+        report.signals = report.signals +% d;
+        directions = directions +% d *% (d +% 1) / 2;
+    }
+    report.fields = FIELDS;
+    let mut wrong = [0u32; TRAIN_ROWS];
+    let blank = Criterion { field: FIELDS, mask: 0, flip: false, follow: false };
+    let root = Split { test: blank, parent: 0, depth: 0 };
+    let empty = Order { ids: [0; TRAIN_ROWS], end: [0; TRAIN_ROWS],
+            parent: [0; TRAIN_ROWS], split: [root; TRAIN_ROWS],
+            cuts: 0, rank: count, width: 0, loss: 0 };
+    let mut orders = [empty; 32];
+    for j in 0usize..32 {
+        let mask = 1u32 <<% (j as% u32);
+        let mut y = Target { n: count, ones: 0, positive: zero };
+        for i in 0usize..count {
+            if (labels[i] & mask) != 0 {
+                let b = i / 64;
+                if b >= BLOCKS { return report; }
+                y.ones = y.ones +% 1;
+                y.positive.data[b] = y.positive.data[b] | (1u64 <<% ((i % 64) as% u32));
+            }
+        }
+        let mut order = empty;
+        order.loss = y.ones;
+        improve(&mut order, 0, 0, count -% y.ones);
+        order.end[0] = count;
+        for i in 0usize..count { order.ids[i] = i; }
+        if y.ones > 0 && y.ones < count {
+            let done = arrange(&mut order, &cols, &y, directions);
+            if !done { return report; }
+        }
+        report.tried = report.tried +% (order.cuts as u64);
+        orders[j] = order;
+        for k in 0usize..count {
+            let i = order.ids[k];
+            if i >= TRAIN_ROWS { return report; }
+            if (k >= order.rank) != ((labels[i] & mask) != 0) { wrong[i] = wrong[i] | mask; }
+        }
+    }
+    if joint {
+        report.sweeps = settle(&mut orders, &labels, &mut wrong, count);
+        if report.sweeps == 0 { return report; }
+    }
+    for j in 0usize..32 {
+        if orders[j].width > report.width { report.width = orders[j].width; }
+        let saved = retain(&mut model, &orders[j], j);
+        if !saved { return report; }
+    }
+    report.errors = 0;
+    for i in 0usize..count {
+        if wrong[i] != 0 { report.errors = report.errors +% 1; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit_report(model: &mut Lexicon, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Lexicon, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

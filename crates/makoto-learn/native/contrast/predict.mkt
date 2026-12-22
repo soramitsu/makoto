@@ -1,0 +1,53 @@
+// Scalar observations at arbitrary scales. A block owns its own inputs
+// and responses. Symbols 0 through 3 are valid and 4 means undecided.
+#[derive(Copy)]
+struct Channel {
+    col: usize,
+    scale: u64,
+    levels: usize,
+}
+
+#[derive(Copy)]
+struct Block {
+    axes: [Channel; 3],
+    width: usize,
+    answers: [u8; CELLS],
+}
+
+struct Contrast {
+    ready: bool,
+    blocks: [Block; 16],
+}
+
+fn blank_channel() -> Channel {
+    Channel { col: 0, scale: 1, levels: 1 }
+}
+
+fn blank_block() -> Block {
+    Block { axes: [blank_channel(); 3], width: 0, answers: [4; CELLS] }
+}
+
+fn empty_model() -> Contrast {
+    Contrast { ready: false, blocks: [blank_block(); 16] }
+}
+
+fn predict(model: &Contrast, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut word = 0u32;
+    for i in 0usize..16 {
+        let block = model.blocks[15 - i];
+        let width = block.width;
+        if width > 3 { return None; }
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let a = block.axes[j];
+            if a.col >= FIELDS || a.scale == 0 || a.levels < 2 || a.levels > 4 { return None; }
+            let code = ((row[a.col] / a.scale) % 4) as% usize;
+            if code >= a.levels { return None; }
+            key = key *% a.levels +% code;
+        }
+        if key >= CELLS || block.answers[key] >= 4 { return None; }
+        word = word *% 4 +% (block.answers[key] as u32);
+    }
+    Some(word)
+}

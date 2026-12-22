@@ -1,0 +1,190 @@
+use deduce::Shot;
+use deduce::Assignment;
+
+fn shot(x: i64, d: usize, y: i64) -> Shot {
+    Shot { source: x, delay: d, value: y }
+}
+
+fn sparse(fast: bool, flip: bool) -> u64 {
+    let y = if flip { 123i64 } else { 100i64 };
+    let log = [
+        shot(-7, 2, 13),
+        shot(13, 3, y),
+        shot(y, 4, -7),
+        shot(-7, 2, 13),
+        shot(i64::MIN, 5, -8),
+        shot(i64::MIN, 5, 17),
+    ];
+    let hops = [2usize, 3, 4, 2, 3];
+    let mut path = [0i64; 5];
+    let mut law = [Assignment { source: 0, next: 0 }; 14];
+    let ans = deduce::solve(&log, 1, -7, &hops, fast, &mut path, &mut law);
+    let absent = deduce::infer(&log, 1, -7, 1, fast);
+    let tied = deduce::infer(&log, 1, i64::MIN, 5, fast);
+    if !ans.known
+        || ans.value != y
+        || absent.known
+        || tied.known
+        || path[0] != 13
+        || path[1] != y
+        || path[2] != -7
+        || path[3] != 13
+        || path[4] != y
+        || deduce::replay(&law, -7, 14) != y {
+        return 0;
+    }
+    ans.value as u64
+}
+
+fn smoke() -> bool {
+    let a = sparse(true, false);
+    let b = sparse(false, true);
+    a == 100 && b == 123 && sparse(false, false) == a && sparse(true, true) == b
+}
+example smoke() admits true;
+
+fn rejects() -> bool {
+    let log = [shot(1, 1, 2), shot(2, 1, 3), shot(1, 2, 4)];
+    let hops = [2usize];
+    let mut path = [0i64; 1];
+    let mut law = [Assignment { source: 0, next: 0 }; 4];
+    let a = deduce::solve(&log, 0, 1, &hops, true, &mut path, &mut law);
+    let b = deduce::solve(&log, 0, 1, &hops, false, &mut path, &mut law);
+    !a.known && !b.known
+}
+example rejects() admits true;
+
+// Teacher f(x) = (x*x+1) mod 11 and its relabeling by adding 100.
+// Each of three source/delay pairs has 7 wrong and 25 correct answers.
+fn trial(n: usize, fast: bool, flip: bool) -> u64
+    requires 1 <= n && n <= 3
+{
+    if n == 1 {
+        return sparse(fast, flip);
+    }
+    let offset = if flip { 100i64 } else { 0i64 };
+    let a = offset;
+    let b = offset + 5;
+    let c = offset + 4;
+    let mut log = [Shot { source: 0, delay: 0, value: 0 }; 96];
+    let mut i = 0usize;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        let wrong = 500i64 + (i as i64);
+        log[i] = shot(a, 3, if i < 7 { wrong } else { b });
+        log[i + 32] = shot(b, 3, if i < 7 { wrong } else { c });
+        log[i + 64] = shot(c, 2, if i < 7 { wrong } else { c });
+        i = i + 1;
+    }
+    if n == 2 {
+        let single = deduce::infer(&log, 21, a, 3, fast);
+        if !single.known || single.value != b {
+            return 0;
+        }
+        return single.value as u64;
+    }
+    let mut hops = [2usize; 26];
+    hops[0] = 3;
+    hops[1] = 3;
+    let mut path = [0i64; 26];
+    let mut law = [Assignment { source: 0, next: 0 }; 8];
+    let ans = deduce::solve(&log, 21, a, &hops, fast, &mut path, &mut law);
+    if !ans.known || ans.value != c || path[0] != b || deduce::replay(&law, a, 54) != c {
+        return 0;
+    }
+    let mut j = 1usize;
+    while j < 26
+        invariant 1 <= j && j <= 26
+        decreases 26 - j
+    {
+        if path[j] != c {
+            return 0;
+        }
+        j = j + 1;
+    }
+    ans.value as u64
+}
+
+fn batch(n: usize, calls: usize, fast: bool, swap: bool, keys: &mut [u64]) -> i64
+    uses time
+    requires 1 <= n && n <= 3 && calls >= 2 && keys.len() == 2
+{
+    let start = os_steady_ms();
+    let mut k = 0usize;
+    while k < calls
+        invariant k <= calls && keys.len() == 2
+        decreases calls - k
+    {
+        let j = k % 2;
+        let h = trial(n, fast, (j == 0) == swap);
+        if h == 0 || (k >= 2 && h != keys[j]) {
+            return -1;
+        }
+        keys[j] = h;
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || start > end {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(n: usize, reference: usize, quick: usize) -> bool
+    uses io, time
+    requires 1 <= n && n <= 3 && reference >= 2 && quick >= 2
+{
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let first = i % 2 == 0;
+        let swap = i % 4 < 2;
+        let mut a = [0u64; 2];
+        let mut b = [0u64; 2];
+        let x = batch(n, if first { quick } else { reference }, first, swap, &mut a);
+        let y = batch(n, if first { reference } else { quick }, !first, swap, &mut b);
+        if x < 0 || y < 0 || a[0] != b[0] || a[1] != b[1] || a[0] == a[1] {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(reference as u64);
+        print_str(" ");
+        print_uint(quick as u64);
+        print_str(" ");
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(a[0]);
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !smoke() || !rejects() {
+        return 1;
+    }
+    if !compare(1, 65536, 65536) {
+        return 2;
+    }
+    if !compare(2, 65536, 262144) {
+        return 3;
+    }
+    if !compare(3, 2048, 8192) {
+        return 4;
+    }
+    0
+}

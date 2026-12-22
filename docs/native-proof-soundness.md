@@ -197,9 +197,22 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 29 goals and twelve failures. The [mixed array calls](../formal/lean/audit/S1/array_cases.py)
    add 197 goals and nineteen failures. The [mixed control cases](../formal/lean/audit/S1/cross_cases.py)
    add 163 goals and fifteen failures. The [two-array cases](../formal/lean/audit/S1/multi_cases.py)
-   add 52 goals and eleven failures. Across all 71 fixtures, 73 source
+   add 52 goals and eleven failures. The [three-array cases](../formal/lean/audit/S1/chain_cases.py)
+   add 79 goals and six failures. The [nested mixed cases](../formal/lean/audit/S1/forest_cases.py)
+   add 193 goals and nine failures. The [two-loop cases](../formal/lean/audit/S1/grid_cases.py)
+   add 133 goals and ten false rows in nine edits. The [nested sum cases](../formal/lean/audit/S1/nest_cases.py)
+   add 304 goals and fourteen false rows in thirteen edits. The [weighted cases](../formal/lean/audit/S1/weighted_cases.py)
+   add 330 goals and ten failures. The [signed factor cases](../formal/lean/audit/S1/signed_scale.py)
+   add 42 goals and nine false rows in seven edits. The [interleaved cases](../formal/lean/audit/S1/interleave_cases.py)
+   add 252 goals and seven failures. The [live guard cases](../formal/lean/audit/S1/dispatch_cases.py)
+   add 284 goals and six failures. The [signed slices](../formal/lean/audit/S1/signed_slice.py)
+   add 42 goals and thirteen false rows in eight edits. The [signed call trees](../formal/lean/audit/S1/blend_cases.py)
+   add 249 goals and twelve false rows in eleven edits. Independent signed endpoints
+   for a [store](../formal/lean/audit/S1/dual_slice.py) and a
+   [mixed call](../formal/lean/audit/S1/dual_mix.py) add 54 goals
+   and thirteen false rows in nine edits. Across all 118 fixtures, 120 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 126 other variants. Source diagnostics
+   The release gate refuses 221 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -208,7 +221,11 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    proof for Ukehi's symbolic execution and declarations, coverage of host and
    synchronization adapters, and a verified connection to each evidence
    format. The [host proof](../formal/lean/audit/S1/Host.lean) establishes
-   write confinement under the declared reply restrictions. Those restrictions
+   write confinement under the declared reply restrictions. The 51 operations
+   include file and path metadata reads with a 64-byte write window and
+   no assumption of repeatable contents. The Core reader retains
+   `clear_registers`. Register clearing itself is outside this source model.
+   The reply restrictions
    and the [extraction of host clauses](../formal/lean/audit/S1/host_table.py)
    remain trusted. The [effect proof](../formal/lean/audit/S1/Effects.lean)
    assumes checked primitive and call boundaries. The [binder proof](../formal/lean/audit/S1/Binders.lean)
@@ -290,6 +307,119 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    outputs and preservation of untouched cells for this transfer helper.
    Nonempty else arms, nested loops and repeated transfers of multiple
    moved owners remain outside this family.
+   [ChainRelease](../formal/lean/audit/S1/ChainRelease.lean) handles
+   repeated allocation switches with a shared slice, two mutable slices
+   and a moved byte box on success. Each site can change which of the
+   three distinct roots it reads and which two it writes. The decoded
+   call plans and helper body determine the transfers. The decoded shape
+   supplies the outer control, switches and range endpoints.
+   [ChainSchedule](../formal/lean/audit/S1/ChainSchedule.lean) relates
+   the counter and site choices to a sequential heap oracle. Every
+   attempt consumes an answer. Starting from the arguments, the proof
+   establishes the three output arrays and emptiness of the option and
+   box slots. It assumes the modeled heap operation and leaves physical
+   allocation and reclamation open.
+   [ForestRelease](../formal/lean/audit/S1/ForestRelease.lean) generalizes
+   the caller to any finite list of arrays. Both endpoints of each slice
+   are checked additions to the current counter. Calls may repeat inside
+   nested conditionals, in either arm and after a join. The outer body
+   runs once, in a countdown loop, or under direct recursion.
+   [ForestOrder](../formal/lean/audit/S1/ForestOrder.lean) relates the loop
+   cut to exclusive loans in the decoded plans. The proof retains the
+   incoming version of a shared-only root. Validity of the matched rows
+   is equivalent to the counter interval check and the declared output
+   lengths. [ForestReplay](../formal/lean/audit/S1/ForestReplay.lean)
+   executes decoded call plans and the helper statements. Control and
+   range expressions use the checked projection. The proof assumes the
+   same modeled heap and a fixed helper with three distinct slice roots
+   and a single moved box.
+   [GridRelease](../formal/lean/audit/S1/GridRelease.lean) checks two
+   nested countdowns with one byte comparison and an allocation in
+   each arm. The checked guard index and each slice endpoint may
+   independently use either counter plus an offset. [GridReach](../formal/lean/audit/S1/GridReach.lean)
+   derives the read bound before using a chosen byte to reach a branch.
+   For a zero threshold only the false arm needs valid ranges.
+   [GridRun](../formal/lean/audit/S1/GridRun.lean) threads the current
+   arrays and allocation cursor through both loops. It proves byte
+   provenance and cleanup of the owning slots for every allocation
+   schedule. The same helper and heap assumptions apply.
+   [NestRelease](../formal/lean/audit/S1/NestRelease.lean) generalizes
+   this to a list of countdowns. Each level adds its decremented
+   counter to a checked running sum. The decision retains the dependence
+   between that sum and the innermost counter. Guards compare bytes
+   from two distinct roots and may combine two comparisons on four
+   distinct roots with `&&` or `||`. This independence permits the
+   [valuation proof](../formal/lean/audit/S1/NestLogic.lean) to exercise
+   the second comparison and either final branch. The [execution proof](../formal/lean/audit/S1/NestRunShort.lean)
+   checks the short-circuit path separately. The induction is independent
+   of depth within the existing Core reader's limits.
+   [WeightedRelease](../formal/lean/audit/S1/WeightedRelease.lean) allows
+   a literal unsigned weight and bias at each level. It covers arbitrary
+   trees of negation, conjunction and disjunction over all six byte
+   comparisons. The [valuation proof](../formal/lean/audit/S1/WeightedNecessary.lean)
+   preserves equality of repeated reads from the same cell and requires
+   safety only for the reached reads and selected call. Validity of
+   the matched rows is equivalent to this condition at every permitted
+   loop cut, including the arithmetic checks and length contracts.
+   The [interval check](../formal/lean/audit/S1/WeightedInterval.lean)
+   used by the examples is sufficient and can be conservative.
+   [Execution](../formal/lean/audit/S1/WeightedRun.lean) re-evaluates
+   each guard on the current arrays. The same helper and heap assumptions
+   apply. [SignedScaleRelease](../formal/lean/audit/S1/SignedScaleRelease.lean)
+   proves a separate signed countdown with a runtime factor and bias.
+   The product and sum each require an `i64` range check. Signed integer
+   literals are enabled explicitly for this scalar inventory and for
+   [signed slices](../formal/lean/audit/S1/SignedSliceRelease.lean).
+   The latter uses four corner products to bound two independently
+   varying factors. It checks each signed operation, both conversions
+   to `usize`, the nonempty slice and the helper's byte postcondition.
+   [Writeback](../formal/lean/audit/S1/SignedSliceRun.lean) preserves the
+   other bytes of the fixed array.
+   [InterleaveRelease](../formal/lean/audit/S1/InterleaveRelease.lean)
+   permits mixed calls before, inside and after nested countdowns. It
+   checks a shared runtime unsigned multiplier at each positive cut.
+   Each level can add the product to its parent index. The
+   [valuation](../formal/lean/audit/S1/InterleaveReach.lean) preserves
+   the parent and product together until the checked sum.
+   The [converse](../formal/lean/audit/S1/InterleaveNecessary.lean)
+   uses independently chosen cuts and allocation outcomes. These are
+   models of the generated hypotheses and need not be concrete runs.
+   The [execution proof](../formal/lean/audit/S1/InterleaveRun.lean)
+   checks the actual iteration counts and allocation order separately.
+   [DispatchRelease](../formal/lean/audit/S1/DispatchRelease.lean)
+   models mixed calls, branches and countdowns in arbitrary order. Its
+   decoder requires independent active guard roots and thresholds from
+   1 to 255. The [converse](../formal/lean/audit/S1/DispatchNecessary.lean)
+   uses arrays of zeroes or 255s and earlier allocation failures to
+   exercise either arm. At a loop cut only written roots can receive
+   new colors. [Execution](../formal/lean/audit/S1/DispatchRun.lean)
+   instead computes the schedule from current bytes and actual draws.
+   [BlendRelease](../formal/lean/audit/S1/BlendRelease.lean) checks
+   signed runtime weights and live byte guards in one call tree. Each
+   level selects a coefficient by the decoded multiplier operand.
+   [Guard feasibility](../formal/lean/audit/S1/BlendFeasible.lean) is
+   exact for retained tests of the same cell with a prior byte witness.
+   The [row proof](../formal/lean/audit/S1/BlendSufficient.lean) and
+   [execution proof](../formal/lean/audit/S1/BlendRun.lean) use absolute
+   addresses at each possible index. Comparisons survive a direct call
+   outside both writable ranges, and survive cuts and joins on roots
+   outside the write set. [The converse](../formal/lean/audit/S1/BlendNested.lean)
+   constructs endpoint valuations throughout bounded trees satisfying
+   [address separation](../formal/lean/audit/S1/BlendNestedReach.lean).
+   It derives safety, the length contracts and execution from valid rows
+   without assuming the intermediate arithmetic. For the three cases that
+   depend on a preserved comparison across a change of index or a write
+   to the same array, a pointwise check supplies a sufficient condition.
+   Removing the separation premise for a general converse remains open.
+   [DualSlice](../formal/lean/audit/S1/DualSliceRelease.lean) proves the
+   two independent signed endpoint calculations safe exactly when their
+   corner checks hold. [DualMix](../formal/lean/audit/S1/DualMixRelease.lean)
+   covers a shared dynamic window on three distinct equal-length arrays.
+   A general proof of the Rust generator remains open.
+   The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
+   proposes an existing premise split followed by option constructor
+   splits. The native tree checker regenerates both children at each
+   split and checks all leaves. The search has no role in verification.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary
@@ -482,10 +612,13 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-closed-constructor/1`, `makoto-linear/4-guarded-data/1`,
 `makoto-linear/4-finite-collections/1`, `makoto-linear/4-record-cases/1`,
 `makoto-linear/4-constructor-equality/1`, `makoto-linear/4-record-sequences/1`,
+`makoto-linear/4-finite-contracts/1`, `makoto-linear/4-contract-models/1`,
+`makoto-linear/4-symbolic-models/1`,
 `makoto-linear/4-closed-store/1`, `makoto-linear/4-record-paths/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
 `makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
-`makoto-linear/4-record-concat/1`, `makoto-linear/4-vector-slice/1`\nand `makoto-linear/4-field-slice/1`
+`makoto-linear/4-record-concat/1`, `makoto-linear/4-joined-reads/1`,
+`makoto-linear/4-vector-slice/1` and `makoto-linear/4-field-slice/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
@@ -510,6 +643,16 @@ The goal preparation functions and the branch generator are inputs to the
 model. A proof that the selected goal implies the original claim still
 depends on the particular transformation. See the
 [audit commands and limits](native-proof-tasks.md#independent-audit-boundary).
+
+For joined reads, [the list proof](../formal/lean/audit/S1/BlendCells.lean)
+allows arbitrary elements in a length-preserving reply. The disjunction
+must cover both alternatives, and only the write branch needs to establish
+the window bounds, width and exclusion of the observed index. The
+[Rust matcher](../crates/kamotsu/src/native_proof/linear4/joined_reads.rs)
+remains trusted to select the right equations. The After release used this
+profile for `main::fill#s26.bounds.2`. Both readers accepted all 37 receipts.
+Removing the prepared flag, changing to either plain version 4 or guarded
+data, and zeroing weights each failed replay after rehashing.
 
 ## Deterministic service results
 
@@ -804,7 +947,10 @@ refuse a request. A successful allocation supplies fresh zeroed storage.
 Copying and freeing disjoint storage have their usual effects. The
 [comparison](../formal/lean/audit/NativeProof/byte_reserve.py) pins the
 reviewed code and model and runs the extracted C helpers and Rust
-decision against a common mathematical reference. The correspondence
+decision against a common mathematical reference. It runs the extracted
+allocation counter with a single failure and with a list of failure
+positions. The proof permits either answer at each allocator call.
+The ordering of the configured failures is checked by test. The correspondence
 between the code and Lean definitions still depends on review.
 
 The [element-size proof](../formal/lean/audit/NativeProof/WideReserve.lean)
@@ -3166,7 +3312,7 @@ python3 -B audit/NativeProof/bounds_sources.py --package "$PACKAGE" --ofuda "$OF
 
 For arbitrary Core statement trees, `compiler_admission` proves that acceptance by the projected intrinsic-record checks and compiler ledger gate excludes every declared source axiom and every `assume` in every lemma and function body. The walk visits both executable and ghost branches, every switch and match arm, loop headers and bodies, and nested assertion and quantified-assertion proofs. The property is syntactic, so it includes uncalled items and statements following an unreachable statement. Ukehi skips functions carrying intrinsic tags. Validation requires the fixed and optional intrinsic records to match their canonical bodyless declarations, which covers those skipped slots. [Whole-program theorem](../formal/lean/audit/NativeProof/AssumptionLedger.lean) · [Rust source correspondence](../formal/lean/audit/NativeProof/assumption_ledger.py)
 
-The qualification checks the Core declaration shapes, Rust traversal and gate, and unchanged propagation of the ledger through goal generation. A [compiled observer](../formal/lean/audit/NativeProof/assumption_ledger.rs) finds one unused axiom and twelve assumptions in distinct nested positions. It checks the kind, ID, full span, statement and order of the entries. An uncalled function in a carried 0.2 standard module contributes no capability use to its caller but still contributes an assumption to the ledger. A changed register-clearing flag invalidates a required intrinsic record. The observer distinguishes 14 changes to traversal or admission and nine changes to fields or order. Each of 18 flag changes breaks the Lean proof. The extractor rejects 16 additional source edits. These results depend on the source extractor, Rust compiler, object equality and iteration over the original item tables.
+The qualification checks the Core declaration shapes, Rust traversal and gate, and unchanged propagation of the ledger through goal generation. A [compiled observer](../formal/lean/audit/NativeProof/assumption_ledger.rs) finds one unused axiom and twelve assumptions in distinct nested positions. It checks the kind, ID, full span, statement and order of the entries. An uncalled function in a carried 0.2 standard module contributes no capability use to its caller but still contributes an assumption to the ledger. A changed register-clearing flag invalidates a required intrinsic record. The observer distinguishes 14 changes to traversal or admission and nine changes to fields or order. Each of 18 flag changes breaks the Lean proof. The extractor rejects 22 additional source edits and three new declarations containing statements. It checks the file and declaration of each reviewed copy or borrow of Core statements, including lifetime parameters. These results depend on the source extractor, Rust compiler, object equality and iteration over the original item tables.
 
 ### From projected 0.1 syntax to the ordered ledger
 

@@ -27,7 +27,9 @@ PINS = {
     "interpreter": "63572fba50085c0bfbbb353d20f6f604877f7d77d60aa1ad5f6f5048fb905fec",
     "layout": "1088dc9a0aa5e2215b220f64c8cbb51ecebb6afc6138b17e4aa0ad113f247e0d",
     "wide model": "1508e5fbac8c29a7d19d1de57604f860852e4e3a8e246c2fd44db24090a7c31f",
-    "allocation counter": "8e20c7dfbf592b874fc1b66a36ec800dd6cae1a6192ed58c48e52fdcf52eeadf",
+    # Both the position override and the configured policy return one
+    # Boolean after the same increment, as required by ByteReserve.interp.
+    "allocation counter": "175bcf8054e178d43b72a61a9393d664825c8d5a5e513bb11e26e3e81687b1bb",
     "intrinsic contract": "c2effadaa2ee5b87ff43f689e21c71f03d9ca7a54ad639cdaaaf806fde79cfc7",
     "Lean model": "610f9593c76b90b03d37c785cee94f2d9399b8657184b3ce2c0118e61c4d6a29",
 }
@@ -82,14 +84,17 @@ def fragments(process):
     review("interpreter", limit + "\n" + body)
     review("layout", (interp / "layout.rs").read_text(encoding="utf-8").partition("#[cfg(test)]")[0])
     machine = (interp / "exec.rs").read_text(encoding="utf-8")
-    review("allocation counter", section(machine, "    pub(crate) fn allocate(", "\n    }\n"))
+    counter = section(machine, "    pub(crate) fn allocate(", "\n    }\n")
+    review("allocation counter", counter)
+    scheduler = (interp / "sched.rs").read_text(encoding="utf-8")
+    rng = section(scheduler, "pub(crate) struct SplitMix64(", "\n}\n")
     spec = (ROOT / "std/intrinsics.spec.mkt").read_text(encoding="utf-8")
     review("intrinsic contract", section(spec, "pub fn vec_try_reserve<", "\npub fn vec_push<"))
     for file, pin in (("ByteReserve.lean", "Lean model"), ("WideReserve.lean", "wide model")):
         lean = (HERE / file).read_text(encoding="utf-8")
         review(pin, "\n".join(re.findall(r"^(?:abbrev|structure|inductive|def) .*?(?=\n\n)", lean, re.S | re.M)))
     decision = section(body, "let limit = stride.map_or(", "\n                Value::Bool(ok)")
-    return helpers, limit, decision
+    return helpers, limit, decision, counter + "\n    }", rng + "\n}"
 
 
 def cases():
@@ -208,19 +213,28 @@ int main(void) {
 }
 """
 
-# Compile the exact checked_add match including the original capacity write.
-# The slot adapter represents only the one vector header. Allocator answers
-# come from the same test rows as for the process allocator.
+# Compile the original checked_add match, capacity write and allocation
+# counter. The slot adapter represents only the one vector header.
 RUST_HARNESS = r"""
 use std::io::{self, BufRead};
 @LIMIT@
+@RNG@
 type Header = (u64, u64);
 fn val_mut(params: &mut [Header], k: usize) -> Option<&mut Header> { params.get_mut(k) }
 fn vec_mut(v: &mut Header) -> Option<(&mut u64, &mut u64)> { Some((&mut v.0, &mut v.1)) }
 
-struct Machine { fail: bool, calls: u64 }
+pub enum AllocFailure { Never, At(u64), Seed(u64) }
+struct Machine {
+    alloc_failure: AllocFailure,
+    failure_positions: Option<&'static [u64]>,
+    alloc_rng: SplitMix64,
+    allocations: u64,
+}
 impl Machine {
-    fn allocate(&mut self) -> bool { self.calls += 1; !self.fail }
+    fn new(alloc_failure: AllocFailure, failure_positions: Option<&'static [u64]>) -> Self {
+        Self { alloc_failure, failure_positions, alloc_rng: SplitMix64::new(0), allocations: 0 }
+    }
+@COUNTER@
     fn run(&mut self, params: &mut [Header], n: u64, stride: Option<u64>) -> Option<bool> {
         let (len, cap) = params[0];
         @DECISION@
@@ -228,15 +242,27 @@ impl Machine {
     }
 }
 fn main() {
+    // The override fails attempts 0 and 2 and permits 1 despite At(1).
+    // Neither a size refusal nor a fit consumes the next failure.
+    let mut seq = Machine::new(AllocFailure::At(1), Some(&[0, 2]));
+    let mut vector = [(1, 1)];
+    for (n, ok, cap, attempts) in [
+        (u64::MAX, false, 1, 0), (1, false, 1, 1), (1, true, 2, 2),
+        (1, true, 2, 2), (RESERVE_LIMIT, false, 2, 2), (2, false, 2, 3),
+    ] {
+        let result = seq.run(&mut vector, n, Some(1));
+        assert_eq!((result, vector[0], seq.allocations), (Some(ok), (1, cap), attempts));
+    }
     let mut rows = 0;
     for row in io::stdin().lock().lines() {
         let row = row.unwrap();
         let a: Vec<u64> = row.split_whitespace().map(|s| s.parse().unwrap()).collect();
         let mut header = [(a[0], a[1])];
-        let mut machine = Machine { fail: a[3] != 0, calls: 0 };
+        let policy = if a[3] != 0 { AllocFailure::At(0) } else { AllocFailure::Never };
+        let mut machine = Machine::new(policy, None);
         let stride = (a[7] != 0).then_some(a[7]);
         let ok = machine.run(&mut header, a[2], stride).unwrap();
-        assert_eq!((ok, header[0], machine.calls), (a[4] != 0, (a[0], a[5]), u64::from(a[6] != 0)));
+        assert_eq!((ok, header[0], machine.allocations), (a[4] != 0, (a[0], a[5]), u64::from(a[6] != 0)));
         rows += 1;
     }
     println!("{}", rows);
@@ -277,13 +303,14 @@ def wide_rows():
 
 
 def compare(path):
-    helpers, limit, decision = fragments(path)
+    helpers, limit, decision, counter, rng = fragments(path)
     rows = [" ".join(map(str, (*case, *expected(*case)))) for case in cases()]
     data = "\n".join(rows) + "\n"
     with tempfile.TemporaryDirectory(prefix="byte-reserve-") as tmp:
         work = Path(tmp)
         (work / "growth.c").write_text(c_probe(helpers), encoding="utf-8")
         rust = RUST_HARNESS.replace("@LIMIT@", limit).replace("@DECISION@", decision)
+        rust = rust.replace("@COUNTER@", counter).replace("@RNG@", rng)
         (work / "decision.rs").write_text(rust, encoding="utf-8")
         subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "growth.c", "-o", "growth"], cwd=work, check=True)

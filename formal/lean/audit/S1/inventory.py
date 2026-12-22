@@ -78,9 +78,34 @@ def only(source, pattern, label):
     return matches[0]
 
 
+def operator_families(src):
+    # Interpret the two invocations only with the reviewed expansion. A
+    # change to the generated enum or ALL must trigger another review.
+    template = only(src, r"^macro_rules! operator_family \{(.*?)^\}", "operator_family")
+    expected = """
+        ($(#[$doc:meta])* $ty:ident { $( $(#[$m:meta])* $id:ident, )+ }) => {
+            $(#[$doc])*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+            pub enum $ty { $( $(#[$m])* $id, )+ }
+            impl $ty {
+                pub const ALL: &'static [Self] = &[ $( Self::$id, )+ ];
+            }
+        };
+    """
+    same("operator_family expansion", template.split(), expected.split())
+    calls = re.findall(r"\boperator_family!\s*\{(.*?)^\}", src, re.M | re.S)
+    same("operator_family count", len(calls), 2)
+    for call in calls:
+        match = re.fullmatch(r"\s*(\w+)\s*\{((?:\s*\w+\s*,)+)\s*\}\s*", call)
+        if match is None:
+            raise ValueError("operator_family invocation changed")
+        yield match.groups()
+
+
 def rust_enums(src):
     # Strip payloads before splitting on commas, retaining every top-level name.
     blocks = re.findall(r"^pub enum (\w+) \{(.*?)^\}", src, re.M | re.S)
+    blocks.extend(operator_families(src))
     same("Core enum families", sorted(n for n, _ in blocks), sorted(ENUMS))
     for name, body in blocks:
         flat = re.sub(r"#\[serde\([^\]]*\)\]|\{[^{}]*\}|\([^()]*\)", "", body)
@@ -118,6 +143,7 @@ def model_name(name):
 
 
 def models(files, declared):
+    same("SchemaSyntax.HostOp", constructors(files["SchemaSyntax"], "HostOp"), HOST.split())
     for file, family, names in (
         ("Instructions", "Rvalue", ENUMS["Rvalue"]), ("Instructions", "Unary", ENUMS["UnOp"]),
         ("Words", "Ty", ENUMS["IntTy"]), ("Words", "Binary", ENUMS["BinOp"]),
@@ -152,7 +178,7 @@ def verify(files):
 def check(controls: bool = False):
     paths = {f: CORE / (f + ".rs") for f in ("exec", "ty", "spec", "host", "intrinsics")}
     models_used = ("Instructions", "Control", "Values", "Words", "Heap", "Tasks", "Switch",
-                   "Effects", "Host", "Sync", "Environment")
+                   "Effects", "Host", "Sync", "Environment", "SchemaSyntax")
     paths.update({f: HERE / (f + ".lean") for f in models_used})
     paths["contracts"] = ROOT / "std/intrinsics.spec.mkt"
     files = {k: p.read_text(encoding="utf-8") for k, p in paths.items()}
@@ -161,12 +187,18 @@ def check(controls: bool = False):
         ("exec", "pub enum StmtKind {", "pub enum StmtKind { Extra,", "StmtKind"),
         ("host", 'SignalWait => "os_signal_wait"', 'Extra => "os_signal_wait"', "HostOp"),
         ("Host", "| tlsServerNoClientAuth", "| extraTls", "Host.Record"),
+        ("exec", "BitNot,", "", "UnOp"),
+        ("exec", "ShlWrap,", "ShlOther,", "BinOp"),
+        ("exec", "pub enum $ty {", "pub enum $ty { Extra,", "operator_family"),
+        ("exec", "Self::$id,", "Self::Neg,", "operator_family"),
         ("intrinsics", 'VecPush => "vec_push"', 'VecPush => "vec_append"', "HeapOp"),
         ("contracts", "pub fn vec_new<", "pub fn vec_other<", "standard intrinsic contracts"),
         ("Words", "| shlWrap", "", "Words.Binary"),
         ("Instructions", "| repeatVal", "| repeatOther", "Instructions.Rvalue"),
         ("Switch", "| wildcard", "| catchAll", "Switch.Pattern"),
         ("Control", "def Code.switch ", "def Code.switchOther ", "missing statement primitives"),
+        ("SchemaSyntax", "| PathStat", "| PathSize", "SchemaSyntax.HostOp"),
+        ("Host", "| signalWait", "| signalSend", "Host.Record"),
         ("Heap", "| .sharedClone _ => true", "| .sharedClone _ => false", "Heap.declared"),
     ]
     if controls:

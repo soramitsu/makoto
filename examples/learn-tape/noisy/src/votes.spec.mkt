@@ -1,0 +1,299 @@
+use tape::Sample;
+use tape::Rule;
+use tape::Report;
+use tape::Cursor;
+
+pub spec fn count(log: Seq<Sample>, q: int, v: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        count(log, q, v, n - 1) + (if patch::hit(log, n - 1, q, v) { 1 } else { 0 })
+    }
+}
+
+pub spec fn backs(log: Seq<Sample>, q: int, v: int, a: Rule, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else {
+        patch::hit(log, i, q, v) && tape::same(log[i].rule, a)
+    }
+}
+
+pub spec fn tally(log: Seq<Sample>, q: int, v: int, a: Rule, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        tally(log, q, v, a, n - 1) + (if backs(log, q, v, a, n - 1) { 1 } else { 0 })
+    }
+}
+
+pub spec fn legal(k: int, q: int, v: int, a: Rule) -> bool {
+    1 <= k
+        && k <= 256
+        && 0 <= q
+        && q < usize::MAX
+        && 0 <= v
+        && v < k
+        && a.write < k
+        && a.direction <= 2
+}
+
+pub spec fn strong(log: Seq<Sample>, k: int, min: int, q: int, v: int, a: Rule) -> bool {
+    legal(k, q, v, a)
+        && min <= count(log, q, v, log.len())
+        && 2 * tally(log, q, v, a, log.len()) > count(log, q, v, log.len())
+}
+
+pub spec fn eligible(log: Seq<Sample>, k: int, min: int, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else {
+        strong(log, k, min, log[i].state as int, log[i].read as int, log[i].rule)
+    }
+}
+
+pub spec fn bound(
+    log: Seq<Sample>,
+    q: int,
+    v: int,
+    n: int,
+    c: Rule,
+    b: int,
+    total: int,
+    j: int,
+) -> bool {
+    if j < 0 || j >= log.len() {
+        false
+    } else {
+        let r = log[j].rule;
+        2 * tally(log, q, v, r, n) <= total + (if tape::same(c, r) { b } else { -b })
+    }
+}
+
+#[derive(Copy)]
+pub struct Candidate {
+    pub action: Rule,
+    pub total: usize,
+    pub balance: usize,
+}
+
+#[derive(Copy)]
+pub struct Decision {
+    pub action: Rule,
+    pub total: usize,
+    pub support: usize,
+    pub code: u8,
+}
+
+pub fn decide(log: &[Sample], k: usize, min: usize, q: usize, v: u8) -> Decision
+    ensures result.total == count(log, q as int, v as int, log.len())
+    ensures result.support == tally(log, q as int, v as int, result.action, log.len())
+    ensures result.code <= 4 && result.support <= result.total
+    ensures result.code == 0
+        ==> strong(log, k as int, min as int, q as int, v as int, result.action)
+    ensures result.code == 1 ==> result.total == 0
+    ensures result.code == 2 ==> result.total < min
+    ensures result.code == 3 ==> (result.support as int) * 2 <= result.total
+    ensures result.code == 4 ==> !legal(k as int, q as int, v as int, result.action)
+    ensures forall |i in 0..log.len()|
+        patch::hit(log, i, q as int, v as int) && eligible(log, k as int, min as int, i)
+            ==> result.code == 0 && tape::same(log[i].rule, result.action);
+
+example decide([], 2, 1, 0, 0) admits Decision {
+    action: Rule { next: 0, write: 0, direction: 0, emit: 0 },
+    total: 0,
+    support: 0,
+    code: 1,
+};
+example decide([], 2, 1, 0, 0) forbids Decision {
+    action: Rule { next: 0, write: 0, direction: 0, emit: 0 },
+    total: 0,
+    support: 0,
+    code: 0,
+};
+
+pub spec fn elected(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, j: int) -> bool {
+    if j < 0 || j >= m.len() {
+        false
+    } else {
+        strong(log, k, min, m[j].state as int, m[j].read as int, m[j].rule)
+    }
+}
+
+pub spec fn accounted(
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    d: Seq<usize>,
+    i: int,
+) -> bool {
+    !eligible(log, k, min, i) || patch::retained(log, m, d, i)
+}
+
+/// Returns the number of selected actions. Discard the output buffer on failure.
+pub fn learn(log: &[Sample], k: usize, min: usize, m: &mut [Sample]) -> usize
+    ensures result != usize::MAX ==> k > 0 && k <= 256 && result <= m.len()
+    ensures result != usize::MAX
+        ==> forall |j in 0..result| elected(log, k as int, min as int, m, j);
+
+example learn([], 1, 0, [] => []) admits 0;
+example learn([], 0, 1, [] => []) forbids 0;
+
+pub spec fn ready(log: Seq<Sample>, k: int, min: int, m: Seq<Sample>, d: Seq<usize>) -> bool {
+    (forall |j in 0..m.len()| elected(log, k, min, m, j))
+        && (forall |j in 0..m.len()| patch::fits(m, d, k, j))
+        && (forall |i in 0..log.len()| accounted(log, k, min, m, d, i))
+}
+
+pub fn compile(log: &[Sample], k: usize, min: usize, m: &[Sample], d: &mut [usize]) -> bool
+    ensures result ==> k > 0 && k <= 256
+    ensures result ==> ready(log, k as int, min as int, m, d)
+    ensures result ==> forall |j in 0..m.len()| elected(log, k as int, min as int, m, j)
+    ensures result ==> forall |j in 0..m.len()| patch::fits(m, d, k as int, j)
+    ensures result ==> forall |i in 0..log.len()| accounted(log, k as int, min as int, m, d, i);
+example compile([], 1, 0, [], [] => []) admits true;
+example compile([], 0, 1, [], [] => []) forbids true;
+
+pub spec fn teacher_wins(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    k: int,
+    min: int,
+    m: Seq<Sample>,
+    j: int,
+) -> bool {
+    if j < 0 || j >= m.len() {
+        false
+    } else {
+        let p = (m[j].state as int) * k + (m[j].read as int);
+        if p < 0 || p >= t.len() {
+            false
+        } else {
+            strong(log, k, min, m[j].state as int, m[j].read as int, t[p])
+        }
+    }
+}
+
+pub spec fn unanswered(log: Seq<Sample>, k: int, min: int, q: int, v: int, i: int) -> bool {
+    !patch::hit(log, i, q, v) || !eligible(log, k, min, i)
+}
+
+/// Recheck voting evidence and transfer the supported prefix to a complete
+/// independent teacher. Codes 6 and 7 reject before execution.
+pub fn certified(
+    t: &[Rule],
+    log: &[Sample],
+    k: usize,
+    min: usize,
+    m: &[Sample],
+    d: &[usize],
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report
+    ensures result.code <= 7 && result.cursor.steps <= limit
+    ensures result.code >= 6 ==> result.cursor.steps == 0
+    ensures result.code >= 6 ==> forall |i in 0..work.len()| work[i] == old(work)[i]
+    ensures result.code == 0 ==> result.cursor.steps == limit
+    ensures result.code == 1 ==> result.cursor.control == usize::MAX
+    ensures result.code < 6 ==> forall |j in 0..m.len()| elected(log, k as int, min as int, m, j)
+    ensures result.code < 6 ==> forall |j in 0..m.len()| tape::observed(m, k as int, t, j)
+    ensures result.code == 5 ==> result.cursor.pos < work.len() && result.cursor.steps < limit
+    ensures result.code == 5
+        ==> forall |i in 0..log.len()|
+            unanswered(
+                log,
+                k as int,
+                min as int,
+                result.cursor.control as int,
+                work[result.cursor.pos] as int,
+                i,
+            )
+    ensures result.code < 6
+        ==> tape::tracks(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            start as int,
+            origin as int,
+            result.cursor,
+        )
+    ensures result.code < 6
+        ==> tape::inside(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            origin as int,
+            work.len(),
+        )
+    ensures result.code < 6
+        ==> forall |j in 0..work.len()|
+            tape::live(
+                old(work),
+                origin as int,
+                tape::history(
+                    t,
+                    k as int,
+                    old(work),
+                    start as int,
+                    origin as int,
+                    result.cursor.steps as int,
+                ),
+                work,
+                j,
+            )
+    ensures result.code < 6
+        ==> forall |j in 0..result.cursor.steps|
+            tape::published(t, k as int, old(work), start as int, origin as int, out, j)
+    ensures forall |j in 0..out.len()| j >= result.cursor.steps ==> out[j] == old(out)[j]
+    ensures result.code == 2
+        ==> tape::location(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps + 1,
+            ),
+            origin as int,
+        )
+            == -1
+    ensures result.code == 3
+        ==> tape::location(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps + 1,
+            ),
+            origin as int,
+        )
+            == work.len();
+example certified([], [], 1, 1, [], [], 0, 0, [0] => [0], 1, [71] => [71]) admits Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 6,
+};
+example certified([], [], 1, 1, [], [], 0, 0, [0] => [0], 1, [71] => [71]) forbids Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 0,
+};

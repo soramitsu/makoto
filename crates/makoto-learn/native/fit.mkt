@@ -1,0 +1,184 @@
+// The provider supplies training_row(index, layout) and
+// label(row, layout, task). Both layout and task are opaque to the fit.
+// No holdout rows, type metadata, scalar widths or target code are inputs.
+struct Observations {
+    full: usize,
+    projected: usize,
+    swaps: usize,
+    witness: [usize; DIMENSIONS],
+    probes: usize,
+    grid: usize,
+    errors: usize,
+}
+
+// Find one differing column by interpolating between two complete records
+// in *column order*. The endpoints have different labels. Only comparisons
+// for equality are needed, even when the labels change several times.
+fn screen(model: &mut Frozen, stats: &mut Observations,
+          layout: bool, task: u8, replay: bool) -> bool {
+    let mut selected = [false; FIELDS];
+    let mut used = 0usize;
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let actual = label(&row, layout, task);
+        stats.full = stats.full +% 1;
+        let mut shadow = [0u64; FIELDS];
+        for j in 0usize..row.len() {
+            if selected[j] { shadow[j] = row[j]; }
+        }
+        let base = label(&shadow, layout, task);
+        stats.projected = stats.projected +% 1;
+        if replay {
+            if predict(&model, &row) != actual { stats.errors = stats.errors +% 1; }
+            if predict(&model, &shadow) != base { stats.errors = stats.errors +% 1; }
+        }
+        if actual != base {
+            let mut lo = 0usize;
+            let mut hi = row.len();
+            for round in 0usize..row.len() {
+                if hi <= lo +% 1 { break; }
+                let mid = (lo +% hi) / 2;
+                let mut trial = shadow;
+                for j in 0usize..row.len() {
+                    if j < mid { trial[j] = row[j]; }
+                }
+                let observed = label(&trial, layout, task);
+                stats.swaps = stats.swaps +% 1;
+                if replay && predict(&model, &trial) != observed {
+                    stats.errors = stats.errors +% 1;
+                }
+                if observed == base { lo = mid; } else { hi = mid; }
+            }
+            if lo < row.len() && used < DIMENSIONS {
+                if selected[lo] { return false; }
+                selected[lo] = true;
+                stats.witness[used] = index;
+                if replay {
+                    if model.columns[used] != lo { return false; }
+                } else {
+                    model.columns[used] = lo;
+                }
+                used = used +% 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    if replay { return used == model.count; }
+    model.count = used;
+    true
+}
+
+// Reconstruct the two adjacent prefixes that disagreed during screening.
+// All coordinates already discovered at that point were kept in both.
+fn profiles(model: &mut Frozen, stats: &mut Observations,
+            layout: bool, task: u8, replay: bool) -> bool {
+    let mut size = 1usize;
+    for axis in 0usize..DIMENSIONS {
+        if axis < model.count {
+            let column = model.columns[axis];
+            let witness = training_row(stats.witness[axis], layout);
+            let mut context = [0u64; FIELDS];
+            for j in 0usize..FIELDS {
+                if j < column { context[j] = witness[j]; }
+            }
+            for j in 0usize..DIMENSIONS {
+                let saved = model.columns[j];
+                if j < axis && saved < FIELDS { context[saved] = witness[saved]; }
+            }
+            let mut data = Profile { inputs: [0; PROFILE_SIZE], labels: [0; PROFILE_SIZE] };
+            if column < FIELDS {
+                for i in 0usize..PROFILE_SIZE {
+                    if i < TRAIN_ROWS {
+                        let row = training_row(i, layout);
+                        data.inputs[i] = row[column];
+                    }
+                    context[column] = data.inputs[i];
+                    let observed = label(&context, layout, task);
+                    stats.probes = stats.probes +% 1;
+                    data.labels[i] = observed;
+                    if replay && predict(&model, &context) != observed {
+                        stats.errors = stats.errors +% 1;
+                    }
+                }
+            }
+            if !replay {
+                let mut basis = empty_basis();
+                let learned = learn_basis(&mut basis, &data);
+                if !learned {
+                    model.bases[axis] = basis;
+                    return false;
+                }
+                model.bases[axis] = basis;
+            }
+            let n = model.bases[axis].rank;
+            if n < 2 || n > 65 { return false; }
+            size = size *% n;
+            if size > RESPONSE_BUDGET { return false; }
+        }
+    }
+    if replay { return model.size == size; }
+    model.size = size;
+    true
+}
+
+// Ask for all interactions of the observed landmarks. No rules for
+// combining responses or dropping interactions come from the caller.
+fn fill_grid(model: &mut Frozen, stats: &mut Observations,
+             layout: bool, task: u8, replay: bool) -> bool {
+    for slot in 0usize..model.size {
+        let mut row = [0u64; FIELDS];
+        let mut cursor = slot;
+        for axis in 0usize..DIMENSIONS {
+            if axis < model.count {
+                let n = model.bases[axis].rank;
+                let column = model.columns[axis];
+                if n > 0 && n <= 65 && column < row.len() {
+                    let k = cursor % n;
+                    cursor = cursor / n;
+                    if k < 65 { row[column] = model.bases[axis].points[k]; }
+                } else {
+                    return false;
+                }
+            }
+        }
+        let answer = label(&row, layout, task);
+        stats.grid = stats.grid +% 1;
+        if slot < RESPONSE_BUDGET {
+            if replay {
+                if predict(&model, &row) != answer || model.answers[slot] != answer {
+                    stats.errors = stats.errors +% 1;
+                }
+            } else {
+                model.answers[slot] = answer;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn observations() -> Observations {
+    Observations { full: 0, projected: 0, swaps: 0, witness: [0; DIMENSIONS], probes: 0, grid: 0, errors: 0 }
+}
+
+fn fit(model: &mut Frozen, stats: &mut Observations,
+       layout: bool, task: u8) -> bool {
+    let ok = screen(&mut model, &mut stats, layout, task, false);
+    if !ok { return false; }
+    let ready = profiles(&mut model, &mut stats, layout, task, false);
+    if !ready { return false; }
+    let filled = fill_grid(&mut model, &mut stats, layout, task, false);
+    filled
+}
+
+fn audit(model: &mut Frozen, stats: &mut Observations,
+         layout: bool, task: u8) -> bool {
+    let ok = screen(&mut model, &mut stats, layout, task, true);
+    if !ok { return false; }
+    let ready = profiles(&mut model, &mut stats, layout, task, true);
+    if !ready { return false; }
+    let filled = fill_grid(&mut model, &mut stats, layout, task, true);
+    filled
+}

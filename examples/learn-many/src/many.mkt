@@ -1,0 +1,436 @@
+// y can remain negative, so the most negative multiplier is representable.
+// Orient the addend once, then double it as the multiplier is halved.
+fn multiply(a: i128, b: i128) -> Option<i128>
+    ensures match result { Some(z) => z == a * b, None => true, }
+{
+    if a == 0 { proof { assert a * b == 0; } return Some(0); }
+    if a == 1 { proof { assert a * b == b; } return Some(b); }
+    if a == -1 {
+        if b == i128::MIN { return None; }
+        proof { assert a * b == -b; }
+        return Some(0i128 - b);
+    }
+    let mut x = a;
+    if b < 0 {
+        if a == i128::MIN { return None; }
+        x = 0i128 - a;
+    }
+    proof { orient(a as int, x as int, b as int); }
+    let mut y = b;
+    let mut sum = 0i128;
+    while y != 0
+        invariant sum + x * magnitude(y as int) == a * b
+        decreases magnitude(y as int)
+    {
+        if y % 2 == 0 {
+            let h = y / 2;
+            let twice = match basis::add(x, x) { Some(d) => d, None => { return None; }, };
+            proof {
+                assert 2 * h == y;
+                assert magnitude(y as int) == 2 * magnitude(h as int);
+                doubled(x as int, twice as int, magnitude(y as int), magnitude(h as int));
+            }
+            x = twice;
+            y = h;
+        } else {
+            let next = if y > 0 { y - 1 } else { y + 1 };
+            let total = match basis::add(sum, x) { Some(d) => d, None => { return None; }, };
+            proof {
+                assert magnitude(y as int) == magnitude(next as int) + 1;
+                single(x as int, magnitude(y as int), magnitude(next as int));
+            }
+            sum = total;
+            y = next;
+        }
+    }
+    proof {
+        assert magnitude(y as int) == 0;
+        nothing(x as int, magnitude(y as int));
+        assert sum == a * b;
+    }
+    Some(sum)
+}
+
+fn bound(code: &[Op], width: usize, channels: usize) -> Option<usize>
+    ensures match result { Some(b) => width > 0 && b >= width && b == limit(code, width as int, code.len() as int), None => true, }
+    ensures result != None ==> forall |p in 0..code.len()| code[p].tag < channels + 2
+{
+    if code.len() == 0 || width == 0 || code[0].tag != 0 { return None; }
+    let mut i: usize = 0;
+    let mut b = width;
+    let mut length: usize = 1;
+    while i < code.len()
+        invariant i <= code.len() && width <= b
+        invariant forall |p in 0..i| code[p].tag < channels + 2
+        invariant b == limit(code, width as int, i as int)
+        invariant length == span(code, width as int, i as int)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        if op.dest >= channels || (op.tag >= 2 && op.tag - 2 >= channels) || (op.tag != 0 && (op.coefficient != 0 || op.dest != 0)) { return None; }
+        let cost = if op.tag == 0 { 0usize } else if op.tag == 1 { 1usize } else { width - 1 };
+        proof {
+            assert cost == weight(code[i].tag as int, width as int);
+            assert code[i].tag < channels + 2;
+            valid_prefix(code@, i as int, channels as int);
+        }
+        if op.tag == 0 { length = 1; }
+        else {
+            if cost > usize::MAX - length { return None; }
+            length = length + cost;
+        }
+        proof {
+            assert length == span(code, width as int, i + 1);
+            assert limit(code, width as int, i + 1) == (if b >= length { b as int } else { length as int });
+        }
+        if b < length { b = length; }
+        i = i + 1;
+    }
+    Some(b)
+}
+
+fn expression(code: &[Op], state: &[i128], out: usize, n: usize) -> Option<i128>
+    ensures match result {
+        Some(v) => v == transition(code, state, out as int, n as int),
+        None => true,
+    }
+{
+    let mut sum = 0i128;
+    let mut term = 0i128;
+    let mut i: usize = 0;
+    while i < code.len()
+        invariant i <= code.len()
+        invariant term == raw(code, i as int, state, out as int, n as int, true)
+        invariant sum == raw(code, i as int, state, out as int, n as int, false)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        if op.tag == 0 {
+            sum = match basis::add(sum, term) { Some(v) => v, None => { return None; }, };
+            term = if op.dest == out { op.coefficient } else { 0i128 };
+        } else {
+            let f = if op.tag >= 2 {
+                if op.tag - 2 >= state.len() { return None; }
+                state[op.tag - 2]
+            } else { n as i128 };
+            proof {
+                assert f == factor(op.tag as int, state, n as int);
+                assert raw(code, i + 1, state, out as int, n as int, true) == term * f;
+            }
+            term = match multiply(term, f) { Some(v) => v, None => { return None; }, };
+        }
+        i = i + 1;
+    }
+    match basis::add(sum, term) { Some(v) => Some(v), None => None, }
+}
+
+pub fn advance(code: &[Op], state: &[i128], n: usize, next: &mut [i128]) -> bool {
+    if state.len() == 0 || next.len() != state.len() { return false; }
+    if let None = bound(&code, 1, state.len()) { return false; }
+    let mut j: usize = 0;
+    while j < next.len()
+        invariant j <= next.len()
+        invariant forall |i in 0..j| next[i] == transition(code, state, i, n as int)
+        decreases next.len() - j
+    {
+        let a = match expression(&code, &state, j, n) { Some(v) => v, None => { return false; }, };
+        next[j] = a;
+        j = j + 1;
+    }
+    true
+}
+
+fn load_row(x: &[i128], j: usize, pos: usize, n: usize, row: &mut [i128])
+    requires pos == start(row.len() as int, j as int) && row.len() + pos <= x.len()
+    ensures basis::value(row, 0, n as int) == cell(x, row.len() as int, j as int, 0, n as int)
+{
+    let mut k: usize = 0;
+    while k < row.len()
+        invariant k <= row.len() && pos + row.len() <= x.len()
+        invariant forall |p in 0..k| row[p] == cell(x, row.len() as int, j as int, p, 0)
+        decreases row.len() - k
+    {
+        let a = x[pos + k];
+        proof { assert a == cell(x, row.len() as int, j as int, k as int, 0); }
+        row[k] = a;
+        k = k + 1;
+    }
+    proof { transfer(row@, x@, j as int, 0, n as int); }
+}
+
+fn at(x: &[i128], j: usize, pos: usize, n: usize, row: &mut [i128], work: &mut [i128]) -> Option<i128>
+    requires pos == start(row.len() as int, j as int) && row.len() + pos <= x.len()
+    ensures match result { Some(v) => v == cell(x, row.len() as int, j as int, 0, n as int), None => true, }
+{
+    load_row(&x, j, pos, n, &mut row);
+    if row.len() > 3 {
+        let y = basis::scalar(&row, n, &mut work);
+        return match y { Some(v) => Some(v), None => None, };
+    }
+    let y = system::forecast(&row, &row, n, &mut work);
+    match y { Some(v) => Some(v.x), None => None, }
+}
+
+pub fn forecast(x: &[i128], n: usize, state: &mut [i128], row: &mut [i128], work: &mut [i128]) -> bool {
+    if row.len() == 0 || work.len() != row.len() || state.len() == 0 { return false; }
+    let mut pos: usize = 0;
+    let mut j: usize = 0;
+    while j < state.len()
+        invariant row.len() == work.len() && j <= state.len() && pos <= x.len() && pos == start(row.len() as int, j as int)
+        invariant forall |i in 0..j| state[i] == cell(x, row.len() as int, i, 0, n as int)
+        decreases state.len() - j
+    {
+        if row.len() > x.len() - pos { return false; }
+        proof { assert pos + row.len() == start(row.len() as int, j + 1); }
+        if row.len() <= 3 && state.len() - j >= 2 {
+            // Each short row needs no recurrence scratch. Use both lanes
+            // of the checked quadratic evaluator in a single call.
+            let mut spare = [0i128; 3];
+            let second = pos + row.len();
+            if work.len() > x.len() - second { return false; }
+            load_row(&x, j, pos, n, &mut row);
+            load_row(&x, j + 1, second, n, &mut work);
+            let p = system::forecast(&row, &work, n, &mut spare);
+            let both = match p { Some(v) => v, None => { return false; }, };
+            save(&x, row.len(), n, j, both.x, &mut state);
+            save(&x, row.len(), n, j + 1, both.y, &mut state);
+            proof { assert second + row.len() == start(row.len() as int, j + 2); }
+            pos = second + row.len();
+            j = j + 2;
+        } else {
+            let a = at(&x, j, pos, n, &mut row, &mut work);
+            let b = match a { Some(v) => v, None => { return false; }, };
+            save(&x, row.len(), n, j, b, &mut state);
+            pos = pos + row.len();
+            j = j + 1;
+        }
+    }
+    pos == x.len()
+}
+
+fn check_step(code: &[Op], x: &[i128], n: usize, state: &[i128], row: &mut [i128], work: &mut [i128]) -> bool
+    requires n < usize::MAX
+    requires forall |p in 0..code.len()| code[p].tag < state.len() + 2
+    requires forall |j in 0..state.len()| state[j] == cell(x, row.len() as int, j, 0, n as int)
+    requires forall |j in 0..state.len()| samples(code, x, row.len() as int, j, n as int)
+    ensures result ==> forall |j in 0..state.len()| samples(code, x, row.len() as int, j, n + 1)
+{
+    let mut pos: usize = 0;
+    let mut j: usize = 0;
+    while j < state.len()
+        invariant j <= state.len() && pos <= x.len() && pos == start(row.len() as int, j as int)
+        invariant forall |i in 0..j| samples(code, x, row.len() as int, i, n + 1)
+        decreases state.len() - j
+    {
+        if row.len() > x.len() - pos { return false; }
+        let rule = match expression(&code, &state, j, n) { Some(v) => v, None => { return false; }, };
+        let a = at(&x, j, pos, n + 1, &mut row, &mut work);
+        let candidate = match a { Some(v) => v, None => { return false; }, };
+        if rule != candidate { return false; }
+        proof {
+            relate(code@, state@, x@, row.len() as int, j as int, n as int);
+            assert residual(code, x, row.len() as int, j as int, 0, n as int) == 0;
+            assert samples(code, x, row.len() as int, j as int, n as int);
+            more(code@, x@, row.len() as int, n as int, j as int);
+            assert pos + row.len() == start(row.len() as int, j + 1);
+        }
+        pos = pos + row.len();
+        j = j + 1;
+    }
+    true
+}
+
+pub fn proves(initial: &[i128], code: &[Op], x: &[i128], state: &mut [i128],
+              row: &mut [i128], work: &mut [i128]) -> bool {
+    if state.len() == 0 || initial.len() != state.len() || row.len() == 0 { return false; }
+    let b = match bound(&code, row.len(), state.len()) { Some(v) => v, None => { return false; }, };
+    let mut j: usize = 0;
+    let mut pos: usize = 0;
+    while j < initial.len()
+        invariant j <= initial.len() && pos <= x.len() && pos == start(row.len() as int, j as int)
+        invariant forall |i in 0..j| initial[i] == cell(x, row.len() as int, i, 0, 0)
+        decreases initial.len() - j
+    {
+        if row.len() > x.len() - pos { return false; }
+        if x[pos] != initial[j] { return false; }
+        proof {
+            assert x[pos] == cell(x, row.len() as int, j as int, 0, 0);
+            extend_initial(initial@, x@, row.len() as int, j as int);
+            assert start(row.len() as int, j + 1) == pos + row.len();
+        }
+        j = j + 1;
+        pos = pos + row.len();
+    }
+    if pos != x.len() { return false; }
+    proof {
+        assert forall |i in 0..state.len()| samples(code, x, row.len() as int, i, 0) by {
+            assert samples(code, x, row.len() as int, i, 0);
+        };
+    }
+    let mut n: usize = 0;
+    while n < b
+        invariant n <= b
+        invariant forall |i in 0..state.len()| samples(code, x, row.len() as int, i, n as int)
+        decreases b - n
+    {
+        let ok = forecast(&x, n, &mut state, &mut row, &mut work);
+        if !ok { return false; }
+        let good = check_step(&code, &x, n, &state, &mut row, &mut work);
+        if !good { return false; }
+        n = n + 1;
+    }
+    true
+}
+
+fn fit(observations: &[i128], holdout: usize, x: &mut [i128], w: usize, work: &mut [i128]) -> bool {
+    if w == 0 || holdout == 0 || holdout > usize::MAX - w { return false; }
+    let stride = w + holdout;
+    let mut p: usize = 0;
+    let mut q: usize = 0;
+    while p < x.len()
+        invariant p <= x.len() && q <= observations.len() && stride > 0 && w > 0
+        decreases x.len() - p
+    {
+        if w > x.len() - p || stride > observations.len() - q { return false; }
+        let fitted = trace::infer(&observations[q..q + stride], holdout, &mut x[p..p + w], &mut work);
+        if let None = fitted { return false; }
+        p = p + w;
+        q = q + stride;
+    }
+    q == observations.len()
+}
+
+pub fn discover(initial: &[i128], code: &[Op], observations: &[i128], holdout: usize,
+                x: &mut [i128], state: &mut [i128], row: &mut [i128], work: &mut [i128]) -> bool {
+    if holdout == 0 { return false; }
+    let fitted = fit(&observations, holdout, &mut x, row.len(), &mut work);
+    if !fitted { return false; }
+    let ok = proves(&initial, &code, &x, &mut state, &mut row, &mut work);
+    ok
+}
+
+fn three_changing_channels() -> bool {
+    let x = Op { tag: 2, dest: 0, coefficient: 0 };
+    let y = Op { tag: 3, dest: 0, coefficient: 0 };
+    let z = Op { tag: 4, dest: 0, coefficient: 0 };
+    let n = Op { tag: 1, dest: 0, coefficient: 0 };
+    let a = Op { tag: 0, dest: 0, coefficient: 1 };
+    let b = Op { tag: 0, dest: 1, coefficient: 1 };
+    let c = Op { tag: 0, dest: 2, coefficient: 1 };
+    // Squared differences all equal (n+1)^2 on this trajectory.
+    let code = [a,y,y, Op { tag: 0, dest: 0, coefficient: -2 },x,y, a,x,x,
+                b,z,z, Op { tag: 0, dest: 1, coefficient: -2 },y,z, b,y,y,
+                b,n, Op { tag: 0, dest: 1, coefficient: 2 },
+                c,x,x, Op { tag: 0, dest: 2, coefficient: -2 },x,y, c,y,y,
+                Op { tag: 0, dest: 2, coefficient: 2 },n, Op { tag: 0, dest: 2, coefficient: 4 }];
+    let initial = [0i128, 1, 2];
+    let mut obs = [0i128,1,4,9,16, 1,3,7,13,21, 2,5,10,17,26];
+    let mut coeff = [0i128; 9];
+    let mut state = [0i128; 3];
+    let mut row = [0i128; 3];
+    let mut work = [0i128; 3];
+    let ok = discover(&initial, &code, &obs, 2, &mut coeff, &mut state, &mut row, &mut work);
+    if !(ok) { return false; }
+    if !(coeff[1] == 1 && coeff[4] == 2 && coeff[7] == 3) { return false; }
+    let distant = forecast(&coeff, 1000000000, &mut state, &mut row, &mut work);
+    if !(distant) { return false; }
+    if !(state[0] == 1000000000000000000 && state[1] == 1000000001000000001 && state[2] == 1000000002000000002) { return false; }
+    coeff[8] = 1;
+    let wrong = proves(&initial, &code, &coeff, &mut state, &mut row, &mut work);
+    if !(!wrong) { return false; }
+    obs[14] = 25;
+    let corrupt = discover(&initial, &code, &obs, 2, &mut coeff, &mut state, &mut row, &mut work);
+    if !(!corrupt) { return false; }
+    true
+}
+
+fn eighth_channel_and_arbitrary_degree() -> bool {
+    let a = Op { tag: 0, dest: 0, coefficient: 1 };
+    let b = Op { tag: 0, dest: 7, coefficient: 1 };
+    let x = Op { tag: 2, dest: 0, coefficient: 0 };
+    let y = Op { tag: 9, dest: 0, coefficient: 0 };
+    let code = [a,y,y,y,y,y,y,y, b,x,x,x,x,x,x,x];
+    let initial = [-1i128,0,0,0,0,0,0,-1];
+    let obs = [-1i128,-1, 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, -1,-1];
+    let mut coeff = [0i128; 8];
+    let mut state = [0i128; 8];
+    let mut row = [0i128];
+    let mut work = [0i128];
+    let ok = discover(&initial, &code, &obs, 1, &mut coeff, &mut state, &mut row, &mut work);
+    if !(ok) { return false; }
+    let prior = [-1i128,0,0,0,0,0,0,2];
+    let changed = advance(&code, &prior, 12, &mut state);
+    if !(changed && state[0] == 128 && state[7] == -1) { return false; }
+    true
+}
+
+fn longer_rows_and_delayed_disagreement() -> bool {
+    let n = Op { tag: 1, dest: 0, coefficient: 0 };
+    let a = Op { tag: 0, dest: 0, coefficient: 1 };
+    let code = [a,n,n,n, Op { tag: 0, dest: 0, coefficient: 3 },n,n,
+                Op { tag: 0, dest: 0, coefficient: 3 },n, a];
+    let initial = [0i128];
+    let obs = [0i128,1,8,27,64,125];
+    let mut coeff = [0i128; 4];
+    let mut state = [0i128];
+    let mut row = [0i128; 4];
+    let mut work = [0i128; 4];
+    let ok = discover(&initial, &code, &obs, 2, &mut coeff, &mut state, &mut row, &mut work);
+    if !(ok) { return false; }
+    let far = forecast(&coeff, 50, &mut state, &mut row, &mut work);
+    if !(far && state[0] == 125000) { return false; }
+    let fake = [a,n,n, Op { tag: 0, dest: 0, coefficient: -1 },n];
+    let mut one = [0i128];
+    let mut tmp = [0i128];
+    let wrong = proves(&initial, &fake, &initial, &mut state, &mut one, &mut tmp);
+    if !(!wrong) { return false; }
+    true
+}
+
+fn malformed_and_overflow() -> bool {
+    let t = Op { tag: 2, dest: 0, coefficient: 0 };
+    let bad = [Op { tag: 0, dest: 0, coefficient: 1 }, Op { tag: 3, dest: 0, coefficient: 0 }];
+    let sign = [Op { tag: 0, dest: 0, coefficient: -1 }, t];
+    let state = [i128::MIN];
+    let mut target = [0i128];
+    let index = advance(&bad, &state, 1, &mut target);
+    if !(!index) { return false; }
+    let overflow = advance(&sign, &state, 1, &mut target);
+    if !(!overflow) { return false; }
+    let mut row = [0i128; 2];
+    let mut work = [0i128; 2];
+    let wrong = forecast(&state, 3, &mut target, &mut row, &mut work);
+    if !(!wrong) { return false; }
+    true
+}
+
+fn save(x: &[i128], w: usize, n: usize, j: usize, value: i128, state: &mut [i128])
+    requires j < state.len() && value == cell(x, w as int, j as int, 0, n as int)
+    requires forall |i in 0..j| state[i] == cell(x, w as int, i, 0, n as int)
+    ensures forall |i in 0..j + 1| state[i] == cell(x, w as int, i, 0, n as int)
+{
+    state[j] = value;
+}
+
+#[test]
+fn rejects_incomplete_state() {
+    let code = [Op { tag: 0, dest: 0, coefficient: 3 }];
+    let prior = [1i128, 2];
+    let mut next = [0i128];
+    let ok = advance(&code, &prior, 2, &mut next);
+    assert !ok;
+}
+
+#[test]
+fn rejects_missing_row() {
+    let mut state = [0i128; 2];
+    let mut row = [0i128];
+    let mut work = [0i128];
+    let coeff = [1i128];
+    let ok = forecast(&coeff, 0, &mut state, &mut row, &mut work);
+    assert !ok;
+}
+example three_changing_channels() admits true;
+example eighth_channel_and_arbitrary_degree() admits true;
+example longer_rows_and_delayed_disagreement() admits true;
+example malformed_and_overflow() admits true;

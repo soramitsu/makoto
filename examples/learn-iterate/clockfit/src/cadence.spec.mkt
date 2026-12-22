@@ -1,0 +1,190 @@
+#[derive(Copy)]
+pub struct Row {
+    pub before: usize,
+    pub after: usize,
+}
+
+#[derive(Copy)]
+struct Visit {
+    hit: usize,
+    prior: usize,
+    stop: usize,
+}
+
+#[derive(Copy)]
+pub struct Clock {
+    pub first: usize,
+    pub period: usize,
+    pub prior: usize,
+    pub stop: usize,
+}
+
+#[derive(Copy)]
+pub struct Forecast {
+    pub a: usize,
+    pub b: usize,
+}
+pub spec fn valid(m: Seq<usize>) -> bool {
+    0 < m.len() && m.len() < usize::MAX && (forall |i in 0..m.len()| m[i] < m.len())
+}
+spec fn explains(m: Seq<usize>, row: Row) -> bool {
+    row.before < m.len() && m[row.before] == row.after
+}
+pub spec fn fit(r: Seq<Row>, m: Seq<usize>) -> bool {
+    valid(m) && (forall |i in 0..r.len()| explains(m, r[i]))
+}
+pub spec fn backed(r: Seq<Row>, m: Seq<usize>, w: Seq<usize>) -> bool {
+    w.len() == m.len()
+        && (forall |i in 0..m.len()| w[i] < r.len() && r[w[i]].before == i && r[w[i]].after == m[i])
+}
+pub fn learn(r: &[Row], m: &mut [usize], w: &mut [usize]) -> bool
+    ensures m.len() == old(m).len() && w.len() == old(w).len()
+    ensures result ==> fit(r, m) && backed(r, m, w);
+example learn([Row { before: 0, after: 0 }], [1] => [0], [2] => [0]) admits true;
+example learn([], [1] => [0], [1] => [0]) forbids true;
+
+spec fn step(m: Seq<usize>, x: int) -> int {
+    if x < 0 || x >= m.len() { -1 } else { m[x] as int }
+}
+pub spec fn run(m: Seq<usize>, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { step(m, run(m, x, t - 1)) }
+}
+spec fn occupied(v: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > v.len() {
+        0
+    } else {
+        occupied(v, n - 1) + (if v[n - 1] == 0 { 0 } else { 1 })
+    }
+}
+spec fn earliest(m: Seq<usize>, a: int, b: int, n: int) -> bool {
+    n > 0 && run(m, a, n) == b && (forall |j in 1..n| run(m, a, j) != b)
+}
+spec fn avoids(m: Seq<usize>, a: int, b: int, k: int, n: int) -> bool {
+    0 < k && k < n && run(m, a, k) == run(m, a, n) && (forall |j in 1..n| run(m, a, j) != b)
+}
+spec fn found(m: Seq<usize>, a: int, b: int, v: Visit) -> bool {
+    if v.hit == 0 {
+        avoids(m, a, b, v.prior as int, v.stop as int)
+    } else {
+        earliest(m, a, b, v.hit as int)
+    }
+}
+pub spec fn calibrated(m: Seq<usize>, a: int, b: int, c: Clock) -> bool {
+    if c.first == 0 {
+        c.period == 0 && avoids(m, a, b, c.prior as int, c.stop as int)
+    } else {
+        earliest(m, a, b, c.first as int)
+            && (if c.period == 0 {
+                avoids(m, b, b, c.prior as int, c.stop as int)
+            } else {
+                earliest(m, b, b, c.period as int)
+            })
+    }
+}
+pub spec fn residue(p: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 {
+        0
+    } else {
+        let z = residue(p, t - 1) + 1;
+        if z == p { 0 } else { z }
+    }
+}
+pub spec fn possible(c: Clock, t: int) -> bool {
+    c.first > 0 && t >= c.first && residue(c.period as int, t - c.first) == 0
+}
+
+spec fn stamped(m: Seq<usize>, a: int, i: int, k: int, t: int) -> bool {
+    k == 0 || (0 < k && k <= t && run(m, a, k) == i)
+}
+/// Determine a positive elapsed interval from a start/end observation.
+/// first=0 means impossible. period=0 with first positive means unique.
+pub fn calibrate(m: &[usize], a: usize, b: usize, fast: bool, v: &mut [usize]) -> Clock
+    requires valid(m) && a < m.len() && b < m.len() && v.len() == m.len()
+    ensures v.len() == old(v).len()
+    ensures calibrated(m, a as int, b as int, result);
+example calibrate([1, 2, 1], 0, 1, true, [0, 0, 0] => [0, 0, 1]) admits Clock {
+    first: 1,
+    period: 2,
+    prior: 0,
+    stop: 0,
+};
+example calibrate([1, 2, 1], 0, 1, false, [0, 0, 0] => [0, 0, 1]) forbids Clock {
+    first: 2,
+    period: 2,
+    prior: 0,
+    stop: 0,
+};
+
+pub spec fn projected(m: Seq<usize>, c: Clock, x: int, p: Forecast) -> bool {
+    c.first > 0 && p.a == run(m, x, c.first as int) && p.b == run(m, x, c.first + c.period)
+}
+/// Project a state through every elapsed gap allowed by a clock.
+/// Equal fields force a unique answer. Unequal fields witness ambiguity.
+pub fn forecast(m: &[usize], c: Clock, x: usize) -> Option<Forecast>
+    requires valid(m) && x < m.len()
+    ensures match result {
+        Some(p) => projected(m, c, x as int, p),
+        None => c.first == 0,
+    };
+example forecast(
+    [1, 2, 0],
+    Clock { first: 1, period: 2, prior: 0, stop: 0 },
+    0,
+) admits Some(Forecast { a: 1, b: 0 });
+example forecast(
+    [1, 2, 0],
+    Clock { first: 1, period: 2, prior: 0, stop: 0 },
+    0,
+) forbids Some(Forecast { a: 1, b: 1 });
+
+#[derive(Copy)]
+pub struct Pair {
+    pub left: usize,
+    pub right: usize,
+}
+pub spec fn label(p: Pair, width: int) -> int {
+    p.left * width + p.right
+}
+spec fn linked(a: Seq<usize>, b: Seq<usize>, m: Seq<usize>, v: Seq<Pair>, i: int) -> bool
+    requires 0 <= i && i < m.len() && v.len() == m.len()
+{
+    let p = v[i];
+    p.left < a.len()
+        && p.right < b.len()
+        && label(p, b.len()) == i
+        && m[i] < m.len()
+        && v[m[i]].left == a[p.left]
+        && v[m[i]].right == b[p.right]
+}
+pub spec fn joint(a: Seq<usize>, b: Seq<usize>, m: Seq<usize>, v: Seq<Pair>) -> bool {
+    valid(a)
+        && valid(b)
+        && valid(m)
+        && v.len() == m.len()
+        && m.len() == a.len() * b.len()
+        && (forall |i in 0..m.len()| linked(a, b, m, v, i))
+}
+/// Synchronize two independent observations sharing one unknown gap.
+/// The label for (u,v) is u*b.len()+v. Use a.len()*b.len() slots.
+pub fn synchronize(a: &[usize], b: &[usize], m: &mut [usize], v: &mut [Pair]) -> bool
+    requires valid(a) && valid(b)
+    ensures m.len() == old(m).len() && v.len() == old(v).len()
+    ensures result ==> joint(a, b, m, v);
+example synchronize(
+    [0],
+    [1, 0],
+    [0, 0] => [1, 0],
+    [Pair { left: 0, right: 0 }, Pair { left: 0, right: 0 }] => [
+        Pair { left: 0, right: 0 },
+        Pair { left: 0, right: 1 },
+    ],
+) admits true;
+example synchronize([0], [1, 0], [] => [], [] => []) forbids true;

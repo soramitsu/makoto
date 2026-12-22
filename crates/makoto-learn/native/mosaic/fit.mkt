@@ -1,0 +1,314 @@
+// Cache every unsigned scalar from the fitting prefix. The variation
+// mask gives an exact shortcut for coordinates identical on all rows.
+#[derive(Copy)]
+struct Column {
+    values: [u64; TRAIN_ROWS],
+    change: u64,
+}
+
+fn store_value(c: &mut Column, i: usize, value: u64) {
+    if i < TRAIN_ROWS {
+        c.values[i] = value;
+        c.change = c.change | (c.values[0] ^ value);
+    }
+}
+
+fn read_table(cols: &mut [Column; FIELDS], count: usize, layout: u8) {
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            store_value(&mut cols[j], i, row[j]);
+        }
+    }
+}
+
+// Four independent u16 frequencies per u64. Each row contributes one
+// unit in exactly one lane. Fitting prefixes contain at most 65535 rows.
+const LANES: usize = 4 * TRAIN_ROWS;
+const UNIT: u64 = 16777216;
+
+struct Sample {
+    half: bool,
+    count: usize,
+    groups: usize,
+    id: [usize; TRAIN_ROWS],
+    unit: [u64; TRAIN_ROWS],
+    freq: [u64; TRAIN_ROWS],
+    representative: [usize; TRAIN_ROWS],
+    wrong: [bool; TRAIN_ROWS],
+}
+
+struct Scratch {
+    bins: [u64; LANES],
+    ids: [usize; LANES],
+}
+
+// Smoothed probability of the observed answer when its own row is
+// left out. Sum across rows with the same key before rounding down.
+fn credit(packed: u64, half: bool) -> u64 {
+    if packed == 0 { return 0; }
+    let a = packed % 65536;
+    let b = (packed >> 16) % 65536;
+    let c = (packed >> 32) % 65536;
+    let d = packed >> 48;
+    let n = a +% b +% c +% d;
+    let squares = a *% a +% b *% b +% c *% c +% d *% d;
+    let numerator = if half { 2 *% squares -% n } else { squares };
+    let denominator = if half { 2 *% n +% 2 } else { n +% 3 };
+    if denominator == 0 { return 0; }
+    numerator *% UNIT / denominator
+}
+
+fn answer(packed: u64) -> u64 {
+    let mut best = 0u64;
+    let mut winner = 4u64;
+    let mut rest = packed;
+    for j in 0usize..4 {
+        let n = rest % 65536;
+        if n > best {
+            best = n;
+            winner = j as u64;
+        } else {
+            if n == best { winner = 4; }
+        }
+        rest = rest / 65536;
+    }
+    winner
+}
+
+fn pure(s: &Sample) -> bool {
+    let n = s.groups;
+    if n > TRAIN_ROWS { return false; }
+    for g in 0usize..n {
+        let mut freq = s.freq[g];
+        let mut seen = false;
+        for j in 0usize..4 {
+            if freq % 65536 != 0 {
+                if seen { return false; }
+                seen = true;
+            }
+            freq = freq / 65536;
+        }
+    }
+    true
+}
+
+fn evaluate(s: &Sample, col: &Column, shift: u32, work: &mut Scratch) -> u64 {
+    let n = s.count;
+    let cells = s.groups *% 4;
+    if n > TRAIN_ROWS || cells > LANES { return 0; }
+    for i in 0usize..n {
+        let value = (col.values[i] >> (shift % 64)) % 4;
+        let at = s.id[i] *% 4 +% (value as% usize);
+        if at >= LANES { return 0; }
+        work.bins[at] = work.bins[at] +% s.unit[i];
+    }
+    let mut score = 0u64;
+    for j in 0usize..cells {
+        score = score +% credit(work.bins[j], s.half);
+        work.bins[j] = 0;
+    }
+    score
+}
+
+struct Choice {
+    field: usize,
+    scale: u64,
+    score: u64,
+}
+
+fn best_extension(s: &Sample, cols: &[Column; FIELDS], work: &mut Scratch) -> Choice {
+    let mut current = 0u64;
+    let size = s.groups;
+    if size <= TRAIN_ROWS {
+        for j in 0usize..size {
+            current = current +% credit(s.freq[j], s.half);
+        }
+    }
+    let mut best = Choice { field: FIELDS, scale: 0, score: current };
+    for field in 0usize..FIELDS {
+        let mut diff = cols[field].change;
+        let mut scale = 1u64;
+        for j in 0usize..32 {
+            let mut score = current;
+            if diff % 4 != 0 {
+                score = evaluate(&s, &cols[field], (2 *% j) as% u32, &mut work);
+            }
+            if score > best.score {
+                best = Choice { field: field, scale: scale, score: score };
+            }
+            diff = diff / 4;
+            scale = scale *% 4;
+        }
+    }
+    best
+}
+
+// Assign a dense ID to every observed extension of every existing key.
+// The new IDs denote full tuples, independently of the order of rows.
+fn refine(s: &mut Sample, col: &Column, scale: u64, work: &mut Scratch) -> bool {
+    let n = s.count;
+    let size = s.groups;
+    let cells = size *% 4;
+    if scale == 0 || n > TRAIN_ROWS || cells > LANES { return false; }
+    for j in 0usize..cells { work.ids[j] = TRAIN_ROWS; }
+    let mut next = 0usize;
+    for i in 0usize..n {
+        let digit = (col.values[i] / scale) % 4;
+        let k = s.id[i] *% 4 +% (digit as% usize);
+        if k >= LANES { return false; }
+        let mut g = work.ids[k];
+        if g == TRAIN_ROWS {
+            g = next;
+            if g >= TRAIN_ROWS { return false; }
+            work.ids[k] = g;
+            s.representative[g] = i;
+            s.freq[g] = 0;
+            next = next +% 1;
+        }
+        if g >= TRAIN_ROWS { return false; }
+        s.id[i] = g;
+        s.freq[g] = s.freq[g] +% s.unit[i];
+    }
+    if next <= size || next > n { return false; }
+    s.groups = next;
+    true
+}
+
+struct Report {
+    fields: usize,
+    tried: usize,
+    width: usize,
+    errors: usize,
+}
+
+fn append(model: &mut Mosaic, x: u64) -> bool {
+    let pos = model.length;
+    if pos >= STORAGE { return false; }
+    write_word(&mut model, pos, x);
+    model.length = pos +% 1;
+    true
+}
+
+fn value_at(col: &Column, row: usize) -> u64 {
+    if row >= TRAIN_ROWS { return 0; }
+    col.values[row]
+}
+
+fn save(model: &mut Mosaic, cols: &[Column; FIELDS], s: &mut Sample,
+        fields: &[usize; TRAIN_ROWS], scales: &[u64; TRAIN_ROWS], width: usize) -> bool {
+    let size = s.groups;
+    let count = s.count;
+    let chunks = (width +% 31) / 32;
+    if width >= TRAIN_ROWS || chunks > CHUNKS || size > TRAIN_ROWS || count > TRAIN_ROWS { return false; }
+    let a = append(&mut model, width as u64);
+    let b = append(&mut model, size as u64);
+    if !a || !b { return false; }
+    for k in 0usize..width {
+        let f = append(&mut model, fields[k] as u64);
+        let v = append(&mut model, scales[k]);
+        if !f || !v { return false; }
+    }
+    let mut answers = [4u64; TRAIN_ROWS];
+    for i in 0usize..size {
+        let row = s.representative[i];
+        if row >= TRAIN_ROWS { return false; }
+        let mut key = [0u64; CHUNKS];
+        for k in 0usize..width {
+            let field = fields[k];
+            let scale = scales[k];
+            if field >= FIELDS || scale == 0 { return false; }
+            let symbol = (value_at(&cols[field], row) / scale) % 4;
+            push_symbol(&mut key, k, symbol);
+        }
+        answers[i] = answer(s.freq[i]);
+        let ok = append(&mut model, answers[i]);
+        if !ok { return false; }
+        for k in 0usize..chunks {
+            let done = append(&mut model, key[k]);
+            if !done { return false; }
+        }
+    }
+    let lanes = [1u64, 65536, 4294967296, 281474976710656, 0];
+    for i in 0usize..count {
+        let g = s.id[i];
+        if g >= TRAIN_ROWS { return false; }
+        let y = answers[g] as% usize;
+        if y >= 5 { return false; }
+        if s.unit[i] != lanes[y] { s.wrong[i] = true; }
+    }
+    model.used = model.used +% size;
+    true
+}
+
+fn grow(model: &mut Mosaic, cols: &[Column; FIELDS], s: &mut Sample,
+        work: &mut Scratch, report: &mut Report) -> bool {
+    let mut fields = [0usize; TRAIN_ROWS];
+    let mut scales = [0u64; TRAIN_ROWS];
+    let mut width = 0usize;
+    let count = s.count;
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    // At most n-1 strict refinements, then a final optimality check.
+    // An unchanged partition has exactly the same credit. For pure
+    // cells the per-row credit increases with the number of examples.
+    for step in 0usize..count {
+        if pure(&s) { break; }
+        let next = best_extension(&s, &cols, &mut work);
+        report.tried = report.tried +% FIELDS *% 32;
+        let field = next.field;
+        if field >= FIELDS { break; }
+        let done = refine(&mut s, &cols[field], next.scale, &mut work);
+        if !done || width >= TRAIN_ROWS { return false; }
+        fields[width] = field;
+        scales[width] = next.scale;
+        width = width +% 1;
+    }
+    if width > report.width { report.width = width; }
+    save(&mut model, &cols, &mut s, &fields, &scales, width)
+}
+
+fn fit_options(model: &mut Mosaic, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8, half: bool) -> Report {
+    model.ready = false;
+    model.length = 0;
+    model.used = 0;
+    let mut report = Report { fields: 0, tried: 0, width: 0, errors: 0 };
+    if count == 0 || count > TRAIN_ROWS || count > 65535 { return report; }
+    let mut cols = [Column { values: [0; TRAIN_ROWS], change: 0 }; FIELDS];
+    read_table(&mut cols, count, layout);
+    report.fields = FIELDS;
+    let mut s = Sample { half: half, count: count, groups: 0, id: [0; TRAIN_ROWS], unit: [0; TRAIN_ROWS],
+                         freq: [0; TRAIN_ROWS], representative: [0; TRAIN_ROWS], wrong: [false; TRAIN_ROWS] };
+    let mut work = Scratch { bins: [0; LANES], ids: [0; LANES] };
+    let lanes = [1u64, 65536, 4294967296, 281474976710656];
+    let mut scale = 1073741824u32;
+    for part in 0usize..16 {
+        if scale == 0 { return report; }
+        s.groups = 1;
+        s.freq[0] = 0;
+        s.representative[0] = 0;
+        for i in 0usize..count {
+            let y = ((labels[i] / scale) % 4) as% usize;
+            if y >= 4 { return report; }
+            s.unit[i] = lanes[y];
+            s.id[i] = 0;
+            s.freq[0] = s.freq[0] +% s.unit[i];
+        }
+        let done = grow(&mut model, &cols, &mut s, &mut work, &mut report);
+        if !done { return report; }
+        scale = scale / 4;
+    }
+    for i in 0usize..count {
+        if s.wrong[i] { report.errors = report.errors +% 1; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit_report(model: &mut Mosaic, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Mosaic, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

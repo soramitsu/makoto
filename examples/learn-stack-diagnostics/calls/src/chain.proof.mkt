@@ -1,0 +1,123 @@
+lemma transitive(a: Limit, k: int, b: Limit, j: int, c: Limit)
+    requires includes(a, k, b) && includes(b, j, c)
+    ensures includes(a, k + j, c)
+{}
+
+lemma at(r: Seq<Limit>, e: Seq<Hop>, j: int)
+    requires 0 <= j && j < e.len()
+    requires forall |i in 0..e.len()| weighted(r, e[i])
+    ensures weighted(r, e[j])
+{}
+
+lemma follow(e: Seq<Hop>, ids: Seq<usize>, h: Seq<usize>, sp: Seq<int>, n: int, j: int)
+    requires 0 <= j && j < n && n < ids.len() && n < sp.len() && n <= h.len()
+    requires forall |i in 0..n| h[i] < e.len()
+    requires forall |i in 0..n| e[h[i]].src == ids[i] && e[h[i]].dst == ids[i + 1]
+    requires forall |i in 0..n| sp[i + 1] == sp[i] + e[h[i]].keep
+    ensures h[j] < e.len()
+    ensures e[h[j]].src == ids[j] && e[h[j]].dst == ids[j + 1]
+    ensures sp[j + 1] == sp[j] + e[h[j]].keep
+{}
+
+// An active chain can be longer than the list of bodies. No
+// acyclicity hypothesis or limit on repeated zero-cost transfers.
+pub lemma prefix(r: Seq<Limit>, e: Seq<Hop>, ids: Seq<usize>, h: Seq<usize>, sp: Seq<int>, n: int)
+    requires 0 <= n && n < ids.len() && n < sp.len() && n <= h.len()
+    requires forall |i in 0..e.len()| weighted(r, e[i])
+    requires forall |i in 0..n + 1| ids[i] < r.len()
+    requires r[ids[0]].peak < usize::MAX && sp[0] == 0
+    requires forall |i in 0..n| h[i] < e.len()
+    requires forall |i in 0..n| e[h[i]].src == ids[i] && e[h[i]].dst == ids[i + 1]
+    requires forall |i in 0..n| sp[i + 1] == sp[i] + e[h[i]].keep
+    ensures includes(r[ids[0]], sp[n], r[ids[n]])
+    decreases n
+{
+    if n > 0 {
+        prefix(r, e, ids, h, sp, n - 1);
+        let i = n - 1;
+        follow(e, ids, h, sp, n, i);
+        at(r, e, h[i] as int);
+        transitive(r[ids[0]], sp[i], r[ids[i]], e[h[i]].keep as int, r[ids[n]]);
+    }
+}
+
+// Use the accumulated charge at the last suspended frame. The only
+// external assumption below a checked chain is the *additional*
+// cost beyond a transfer explicitly left unresolved by attach.
+pub lemma active(
+    root: Limit,
+    report: Limit,
+    local: Limit,
+    whole: Limit,
+    prior: int,
+    depth: int,
+    x: Step,
+    owner: int,
+    slot: int,
+    links: Seq<Hop>,
+    further: int,
+    extra: int,
+    room: int,
+)
+    requires includes(root, prior, report) && includes(report, 0, local)
+    requires whole.peak == local.peak && span::point(x, depth, whole)
+    requires mapped(x, depth, owner, slot, links, local)
+    requires span::covers(root, further, room)
+    requires extra == 0
+        || (span::external(x) && x.arg == usize::MAX && 0 < extra && extra <= further)
+    ensures 0 <= prior + depth && prior + depth + extra <= room
+    ensures 0 <= prior + depth + span::delta(x) && prior + depth + span::delta(x) <= room
+    ensures x.bytes <= room - prior
+    ensures root.held == usize::MAX ==> !span::external(x) || x.arg != usize::MAX
+{
+    transitive(root, prior, report, 0, local);
+    assert depth < usize::MAX;
+}
+// One capacity decision on the combined report suffices for every
+// direct and nested site, for any supplied frontier budget.
+pub lemma placement(roots: Seq<Limit>, total: Limit, further: int, room: int, site: int)
+    requires roots.len() == 38 && 0 <= site && site < 38
+    requires forall |i in 0..roots.len()| includes(total, if i < 15 { 0 } else { 128 }, roots[i])
+    requires span::covers(total, further, room)
+    ensures span::covers(roots[site], further, room - (if site < 15 { 0 } else { 128 }))
+{
+    assert includes(total, if site < 15 { 0 } else { 128 }, roots[site]);
+}
+
+pub lemma threshold(t: Limit, further: int, room: int)
+    requires t.peak < usize::MAX && t.held < usize::MAX
+    ensures span::covers(t, further, room)
+        == (t.peak <= room && 0 < further && further <= room - t.held)
+{}
+// Every marked path must remain unresolved under any certificate
+// for these same transfers and terminal obligations. Mark 2 needs
+// no hypotheses about bodies labelled only as unsupported.
+pub lemma necessary(
+    r: Seq<Limit>,
+    e: Seq<Hop>,
+    flags: Seq<u8>,
+    mark: Seq<u8>,
+    via: Seq<usize>,
+    i: int,
+    threshold: int,
+)
+    requires 0 <= i && i < mark.len() && 1 <= threshold && threshold <= mark[i]
+    requires mark.len() == flags.len() && mark.len() == via.len() && mark.len() == r.len()
+    requires forall |j in 0..mark.len()| reason(flags, e, mark, via, j as int)
+    requires forall |j in 0..e.len()| weighted(r, e[j])
+    requires forall |j in 0..r.len()| flags[j] >= threshold ==> r[j].held != usize::MAX
+    ensures r[i].held != usize::MAX
+    decreases mark.len() - i
+{
+    assert reason(flags, e, mark, via, i);
+    if flags[i] >= threshold {
+        assert r[i].held != usize::MAX;
+    } else {
+        let j = via[i] as int;
+        assert 0 <= j && j < e.len();
+        at(r, e, j);
+        let k = e[j].dst as int;
+        assert i < k && k < mark.len();
+        necessary(r, e, flags, mark, via, k, threshold);
+    }
+}

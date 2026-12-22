@@ -1,0 +1,276 @@
+// Preserve each u64 value, including the part above the response width.
+#[derive(Copy)]
+struct Column {
+    value: [u64; TRAIN_ROWS],
+    top: u64,
+}
+
+struct Report {
+    fields: usize,
+    tried: usize,
+    depth: usize,
+    errors: usize,
+}
+
+fn collect(cols: &mut [Column; FIELDS], count: usize, layout: u8) {
+    for i in 0usize..count {
+        if i >= TRAIN_ROWS { return; }
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            cols[j].value[i] = row[j];
+            if row[j] > cols[j].top { cols[j].top = row[j]; }
+        }
+    }
+    for j in 0usize..FIELDS {
+        let mut x = cols[j].top;
+        let mut scale = 1u64;
+        for k in 0usize..63 {
+            if x < 2 { break; }
+            x = x / 2;
+            scale = scale *% 2;
+        }
+        cols[j].top = scale;
+    }
+}
+
+// Pack the two class counts, never the scalar inputs. Up to 2^31-1
+// observations fit in either count and their products fit in u64.
+const ONE: u64 = 4294967296;
+const UNIT: u64 = 4096;
+const VALUES: usize = TRAIN_ROWS + 1;
+struct Costs { terms: [u64; VALUES], field: u64 }
+
+// Log base 2 with 12 fractional bits, using repeated squaring on
+// [1,2). Values here are positive integers below 2^31.
+fn length(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    let mut unit = 1u64;
+    let mut whole = 0u64;
+    for i in 0usize..31 {
+        if unit +% unit > x { break; }
+        unit = unit +% unit;
+        whole = whole +% UNIT;
+    }
+    if unit == 0 { return 0; }
+    let mut z = x *% 1073741824 / unit;
+    let mut step = UNIT;
+    for i in 0usize..12 {
+        step = step / 2;
+        z = z *% z / 1073741824;
+        if z >= 2147483648 {
+            whole = whole +% step;
+            z = z / 2;
+        }
+    }
+    whole
+}
+
+// Entropy of the two class counts in units of 1/4096 bit.
+fn loss(c: &Costs, h: u64) -> u64 {
+    let p = (h / ONE) as% usize;
+    let q = (h % ONE) as% usize;
+    let n = p +% q;
+    if p >= VALUES || q >= VALUES || n >= VALUES { return 0; }
+    c.terms[n] -% c.terms[p] -% c.terms[q]
+}
+
+struct Sample {
+    count: usize,
+    owner: [usize; TRAIN_ROWS],
+    vote: [u64; TRAIN_ROWS],
+    depth: [usize; NODES],
+}
+
+struct Region {
+    count: usize,
+    index: [usize; TRAIN_ROWS],
+    vote: [u64; TRAIN_ROWS],
+    total: u64,
+    charge: u64,
+}
+
+fn prepare(r: &mut Region, s: &Sample, at: usize, c: &Costs) -> bool {
+    let n = s.count;
+    if n > TRAIN_ROWS { return false; }
+    r.count = 0;
+    r.total = 0;
+    for i in 0usize..n {
+        if s.owner[i] != at { continue; }
+        let k = r.count;
+        if k >= TRAIN_ROWS { return false; }
+        r.index[k] = i;
+        r.vote[k] = s.vote[i];
+        r.total = r.total +% s.vote[i];
+        r.count = k +% 1;
+    }
+    r.charge = c.field +% length(r.count as u64);
+    r.count != 0
+}
+
+struct Choice { node: Node, cost: u64 }
+
+// Sort the occupied residues by observed positive fraction. For each
+// boundary test both groups together. Keep the routing for this node
+// only. The predictor has no built-in mapping from residues to outputs.
+fn consider(c: &Costs, r: &Region, h: &[u64; PERIOD], best: &mut Choice,
+            field: usize, scale: u64) {
+    let mut order = [0usize; PERIOD];
+    let mut used = 0usize;
+    for k in 0usize..PERIOD {
+        let value = h[k];
+        if value == 0 { continue; }
+        let mut pos = used;
+        for step in 0usize..PERIOD {
+            if pos == 0 || pos >= PERIOD { break; }
+            let prev = order[pos - 1];
+            if prev >= PERIOD { return; }
+            if (h[prev] / ONE) *% (value % ONE) <= (value / ONE) *% (h[prev] % ONE) { break; }
+            order[pos] = prev;
+            pos = pos - 1;
+        }
+        if pos >= PERIOD { return; }
+        order[pos] = k;
+        used = used +% 1;
+    }
+    if used < 2 || used > PERIOD { return; }
+    let charge = r.charge +% ((used - 2) as u64) *% UNIT;
+    if charge >= best.cost { return; }
+    let mut left = 0u64;
+    let mut cut = 0usize;
+    for i in 1usize..used {
+        let key = order[i - 1];
+        if key >= PERIOD { return; }
+        left = left +% h[key];
+        let score = charge +% loss(&c, left) +% loss(&c, r.total -% left);
+        if score < best.cost {
+            cut = i;
+            best.cost = score;
+        }
+    }
+    if cut == 0 { return; }
+    best.node.field = field;
+    best.node.scale = scale;
+    best.node.branch = [2; PERIOD];
+    for i in 0usize..used {
+        let key = order[i];
+        if key >= PERIOD { return; }
+        best.node.branch[key] = if i < cut { 0u8 } else { 1u8 };
+    }
+}
+
+fn scan(col: &Column, field: usize, r: &Region, c: &Costs, best: &mut Choice) -> usize {
+    let n = r.count;
+    if n > TRAIN_ROWS { return 0; }
+    let mut scale = col.top;
+    let mut tried = 0usize;
+    for step in 0usize..64 {
+        if scale == 0 || best.cost <= r.charge { break; }
+        let mut hist = [0u64; PERIOD];
+        for k in 0usize..n {
+            let i = r.index[k];
+            if i >= TRAIN_ROWS { return tried; }
+            let key = ((col.value[i] / scale) % 12) as% usize;
+            if key >= PERIOD { return tried; }
+            hist[key] = hist[key] +% r.vote[k];
+        }
+        consider(&c, &r, &hist, &mut best, field, scale);
+        tried = tried +% 1;
+        scale = scale / 2;
+    }
+    tried
+}
+
+fn branch(tree: &mut Tree, at: usize, s: &mut Sample, r: &Region,
+          col: &Column, node: Node) -> bool {
+    let a = tree.size;
+    let b = a +% 1;
+    let n = r.count;
+    if at >= NODES || a >= NODES || b >= NODES || n > TRAIN_ROWS { return false; }
+    tree.nodes[at] = node;
+    tree.nodes[at].child = a;
+    s.depth[a] = s.depth[at] +% 1;
+    s.depth[b] = s.depth[a];
+    tree.size = b +% 1;
+    for k in 0usize..n {
+        let i = r.index[k];
+        if i >= TRAIN_ROWS { return false; }
+        let key = residue(col.value[i], node.scale);
+        if key >= PERIOD { return false; }
+        s.owner[i] = a +% (node.branch[key] as usize);
+    }
+    true
+}
+
+fn grow(tree: &mut Tree, cols: &[Column; FIELDS], s: &mut Sample,
+        c: &Costs, report: &mut Report) -> bool {
+    let mut r = Region { count: 0, index: [0; TRAIN_ROWS], vote: [0; TRAIN_ROWS], total: 0, charge: 0 };
+    tree.size = 1;
+    for at in 0usize..NODES {
+        if at >= tree.size { break; }
+        if s.depth[at] > report.depth { report.depth = s.depth[at]; }
+        let ok = prepare(&mut r, &s, at, &c);
+        if !ok { return false; }
+        let answer = if r.total / ONE > r.total % ONE { 1u32 } else { 0u32 };
+        let mut best = Choice { node: leaf(answer), cost: loss(&c, r.total) };
+        for j in 0usize..FIELDS {
+            if best.cost <= r.charge { break; }
+            let tried = scan(&cols[j], j, &r, &c, &mut best);
+            report.tried = report.tried +% tried;
+        }
+        if best.node.scale == 0 {
+            tree.nodes[at] = best.node;
+        } else {
+            let j = best.node.field;
+            if j >= FIELDS { return false; }
+            let split = branch(&mut tree, at, &mut s, &r, &cols[j], best.node);
+            if !split { return false; }
+        }
+    }
+    true
+}
+
+fn fit_report(model: &mut Periodic, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.used = 0;
+    let mut report = Report { fields: 0, tried: 0, depth: 0, errors: count };
+    if count == 0 || count > TRAIN_ROWS || count >= 2147483648 || FIELDS == 0 || FIELDS >= 2147483648 {
+        return report;
+    }
+    let blank = Column { value: [0; TRAIN_ROWS], top: 0 };
+    let mut cols = [blank; FIELDS];
+    collect(&mut cols, count, layout);
+    report.fields = FIELDS;
+    let mut costs = Costs { terms: [0; VALUES], field: length(FIELDS as u64) };
+    for i in 0usize..VALUES {
+        costs.terms[i] = (i as u64) *% length(i as u64);
+    }
+    let mut answers = [0u32; TRAIN_ROWS];
+    let mut scale = 2147483648u32;
+    for j in 0usize..32 {
+        if scale == 0 { return report; }
+        let mut s = Sample { count: count, owner: [0; TRAIN_ROWS], vote: [0; TRAIN_ROWS], depth: [0; NODES] };
+        for i in 0usize..count {
+            s.vote[i] = if labels[i] / scale % 2 == 1 { ONE } else { 1u64 };
+        }
+        let ok = grow(&mut model.trees[j], &cols, &mut s, &costs, &mut report);
+        if !ok { return report; }
+        model.used = model.used +% model.trees[j].size;
+        for i in 0usize..count {
+            let k = s.owner[i];
+            if k >= NODES { return report; }
+            answers[i] = answers[i] *% 2 +% model.trees[j].nodes[k].answer;
+        }
+        scale = scale / 2;
+    }
+    report.errors = 0;
+    for i in 0usize..count {
+        if answers[i] != labels[i] { report.errors = report.errors +% 1; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit(model: &mut Periodic, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

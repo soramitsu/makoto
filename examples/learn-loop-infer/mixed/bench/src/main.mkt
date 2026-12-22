@@ -1,0 +1,117 @@
+// Compare the two annotated loops with direct substitution. Vary all
+// three arguments at runtime; use the same stream for both paths.
+const PAIRS: u32 = 16;
+
+// Regroup the formula by input monomial instead of by index powers.
+fn check(x: u16, y: u16, count: u16) -> bool {
+    let u = x as i128;
+    let v = y as i128;
+    let n = count as i128;
+    let k = n * (n - 1);
+    let a = ((10 - 4 * n + 3 * k) * u * v + (8 * n - 6) * u - k * v
+        + 14 + 18 * n + 2 * k) / 2;
+    let b = ((2 - k) * u * u + (k - 4 * n - 2) * v * v + 2 * n * u * v
+        + 6 * n * v - 8 - 22 * n - 3 * k) / 2;
+    cross::gain(x, y, count) == a && direct::gain(x, y, count) == a
+        && squares::spread(x, y, count) == b && direct::spread(x, y, count) == b
+}
+
+fn validate(n: u16) -> bool {
+    let values = [0u16, 1, 17, 65535];
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        if !check(values[i / 4], values[i % 4], n) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(limit: u16, calls: u32, seed: u32, squared: bool, fast: bool,
+         checksum: &mut u64) -> i64
+    uses time
+    requires limit >= 7
+{
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let x = (state >> 16) as% u16;
+        let y = state as% u16;
+        state = state *% 1664525u32 +% 1013904223u32;
+        let count = limit - (((state >> 16) % 8u32) as u16);
+        let value = if squared {
+            if fast { direct::spread(x, y, count) } else { squares::spread(x, y, count) }
+        } else {
+            if fast { direct::gain(x, y, count) } else { cross::gain(x, y, count) }
+        };
+        sum = sum *% 31u64 +% (value as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(limit: u16, calls: u32, squared: bool) -> bool
+    uses io, time
+    requires limit >= 7
+{
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let seed = i *% 1013904223u32 +% 7u32;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(limit, calls, seed, squared, first, &mut sa);
+        let b = batch(limit, calls, seed, squared, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if squared { print_str("mixed spread "); } else { print_str("mixed gain "); }
+        print_uint(limit as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" optimized "); } else { print_str(" generated "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !validate(0) || !validate(1) || !validate(65535) { return 1; }
+    let mut j = 0u16;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        if !validate(32 - j) || !validate(256 - j) { return 1; }
+        j = j + 1;
+    }
+    print_str("pattern model length calls pair first generated_ms optimized_ms checksum");
+    println();
+    if !measure(32, 2097152, false) { return 2; }
+    if !measure(256, 2097152, false) { return 3; }
+    if !measure(32, 2097152, true) { return 4; }
+    if !measure(256, 2097152, true) { return 5; }
+    0
+}

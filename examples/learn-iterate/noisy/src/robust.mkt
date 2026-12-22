@@ -1,0 +1,1373 @@
+fn copy_roots(pool: &[usize], start: usize, row: &mut [usize])
+    requires start + row.len() <= pool.len()
+    ensures row@ == pool@.subrange(start as int, start + row.len())
+{
+    let mut j: usize = 0;
+    while j < row.len()
+        invariant j <= row.len()
+        invariant forall |k in 0..j| row[k] == pool[start + k]
+        decreases row.len() - j
+    {
+        row[j] = pool[start + j];
+        j = j + 1;
+    }
+    proof {
+        window(pool@, row@, start as int);
+    }
+}
+
+fn copy_seed(pool: &[i128], start: usize, row: &mut [i128])
+    requires start + row.len() <= pool.len()
+    ensures row@ == pool@.subrange(start as int, start + row.len())
+{
+    let mut j: usize = 0;
+    while j < row.len()
+        invariant j <= row.len()
+        invariant forall |k in 0..j| row[k] == pool[start + k]
+        decreases row.len() - j
+    {
+        row[j] = pool[start + j];
+        j = j + 1;
+    }
+    proof {
+        seed_window(pool@, row@, start as int);
+    }
+}
+
+fn step(
+    code: &[Op],
+    roots: &[usize],
+    seeds: &[i128],
+    e: Reading,
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool
+    requires state.len() == roots.len() && seed.len() == roots.len()
+    requires e.seed + roots.len() <= seeds.len()
+    ensures result ==> seed@ == seeds@.subrange(e.seed as int, e.seed + roots.len())
+    ensures result
+        ==> forall |j in 0..state.len()|
+            state[j]
+                == dag::state_at(
+                    code,
+                    roots,
+                    seeds@.subrange(e.seed as int, e.seed + roots.len()),
+                    e.tick as int,
+                    j,
+                )
+{
+    copy_seed(&seeds, e.seed, &mut seed);
+    let ok = dag::run(&code, &roots, &seed, e.tick, &mut state, &mut work);
+    ok
+}
+
+#[derive(Copy)]
+struct Score {
+    valid: bool,
+    count: usize,
+}
+
+// If the running count exceeds the bound, only a lower bound on the
+// final loss is needed. No arithmetic failure can eliminate a candidate.
+fn score(
+    code: &[Op],
+    roots: &[usize],
+    seeds: &[i128],
+    log: &[Reading],
+    limit: usize,
+    fast: bool,
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Score
+    requires state.len() == roots.len() && seed.len() == roots.len()
+    ensures result.valid && result.count <= limit
+        ==> errors(code, roots, seeds, log, log.len()) == result.count
+    ensures result.valid && result.count > limit
+        ==> errors(code, roots, seeds, log, log.len()) > limit
+{
+    let mut base: usize = 0;
+    let mut time: usize = 0;
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant count <= i && errors(code, roots, seeds, log, i as int) == count
+        invariant i > 0 ==> base + roots.len() <= seeds.len()
+        invariant i > 0 ==> seed@ == seeds@.subrange(base as int, base + roots.len())
+        invariant i > 0
+            ==> forall |j in 0..state.len()|
+                state[j]
+                    == dag::state_at(
+                        code,
+                        roots,
+                        seeds@.subrange(base as int, base + roots.len()),
+                        time as int,
+                        j,
+                    )
+        decreases log.len() - i
+    {
+        let e = log[i];
+        if e.channel >= state.len() || e.seed > seeds.len() || seeds.len() - e.seed < roots.len() {
+            return Score { valid: false, count: 0 };
+        }
+        // Continue only within this episode and in increasing tick order.
+        // Equal ticks reuse the current row. A rewind starts from the seed.
+        if !fast || i == 0 || e.seed != base || e.tick < time {
+            let ok = step(&code, &roots, &seeds, e, &mut seed, &mut state, &mut work);
+            if !ok {
+                return Score { valid: false, count: 0 };
+            }
+            base = e.seed;
+            time = e.tick;
+        } else if e.tick > time {
+            let resumed = dag::resume(&code, &roots, &seed, time, e.tick, &mut state, &mut work);
+            if !resumed {
+                return Score { valid: false, count: 0 };
+            }
+            time = e.tick;
+        }
+        proof {
+            cell(code@, roots@, seeds@, e, state@);
+            assert errors(code, roots, seeds, log, i + 1)
+                == errors(code, roots, seeds, log, i as int) + penalty(code, roots, seeds, e);
+        }
+        let observed = state[e.channel];
+        if observed < e.lo || observed > e.hi {
+            proof {
+                assert penalty(code, roots, seeds, e) == 1;
+            }
+            count = count + 1;
+        } else {
+            proof {
+                assert penalty(code, roots, seeds, e) == 0;
+            }
+        }
+        if fast && count > limit {
+            proof {
+                assert count == errors(code, roots, seeds, log, i + 1);
+                monotone(code@, roots@, seeds@, log@, i + 1, log.len());
+            }
+            return Score { valid: true, count: count };
+        }
+        i = i + 1;
+    }
+    Score { valid: true, count: count }
+}
+
+fn trial(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Reading],
+    k: usize,
+    limit: usize,
+    fast: bool,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Score
+    requires state.len() == roots.len()
+        && seed.len() == roots.len()
+        && roots.len() > 0
+        && k < starts.len()
+    ensures result.valid && result.count <= limit
+        ==> loss(code, pool, starts, seeds, log, roots.len(), k as int) == result.count
+    ensures result.valid && result.count > limit
+        ==> loss(code, pool, starts, seeds, log, roots.len(), k as int) > limit
+    ensures result.valid
+        ==> starts[k] + roots.len() <= pool.len()
+            && roots@ == pool@.subrange(starts[k] as int, starts[k] + roots.len())
+{
+    let p = starts[k];
+    if p > pool.len() || pool.len() - p < roots.len() {
+        return Score { valid: false, count: 0 };
+    }
+    copy_roots(&pool, p, &mut roots);
+    if !dag::proves(&code, &roots, &roots) {
+        return Score { valid: false, count: 0 };
+    }
+    let r = score(&code, &roots, &seeds, &log, limit, fast, &mut seed, &mut state, &mut work);
+    proof {
+        assert roots@ == pool@.subrange(p as int, p + roots.len());
+        assert loss(code, pool, starts, seeds, log, roots.len(), k as int)
+            == errors(code, roots, seeds, log, log.len());
+    }
+    r
+}
+
+// Check all coordinates and intervals before any early exits in scoring.
+fn valid_log(log: &[Reading], width: usize, size: usize) -> bool
+    ensures result
+        ==> forall |i in 0..log.len()|
+            log[i].channel < width && log[i].seed + width <= size && log[i].lo <= log[i].hi
+{
+    let mut i: usize = 0;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |k in 0..i|
+            log[k].channel < width && log[k].seed + width <= size && log[k].lo <= log[k].hi
+        decreases log.len() - i
+    {
+        let e = log[i];
+        if e.channel >= width || e.seed > size || size - e.seed < width || e.lo > e.hi {
+            return false;
+        }
+        proof {
+            assert forall |k in 0..i + 1|
+                log[k].channel < width && log[k].seed + width <= size && log[k].lo <= log[k].hi by {
+                if k < i {
+                    assert log[k].channel < width
+                        && log[k].seed + width <= size
+                        && log[k].lo <= log[k].hi;
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn invalid() -> Fit
+    ensures result.status == 0
+{
+    Fit { status: 0, first: 0, other: 0, misses: 0 }
+}
+
+pub fn learn(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Reading],
+    budget: usize,
+    fast: bool,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Fit {
+    if roots.len() == 0
+        || starts.len() == 0
+        || roots.len() != seed.len()
+        || roots.len() != state.len()
+        || work.len() < code.len() {
+        return invalid();
+    }
+    if !valid_log(&log, roots.len(), seeds.len()) {
+        return invalid();
+    }
+    let mut i: usize = 0;
+    let mut first = starts.len();
+    let mut other = starts.len();
+    let mut best = budget;
+    while i < starts.len()
+        invariant i <= starts.len() && best <= budget
+        invariant first == starts.len() || first < i
+        invariant other == starts.len() || (first < other && other < i)
+        invariant first == starts.len() ==> best == budget
+        invariant first < i
+            ==> starts[first] + roots.len() <= pool.len()
+                && loss(code, pool, starts, seeds, log, roots.len(), first as int) == best
+        invariant other < i
+            ==> loss(code, pool, starts, seeds, log, roots.len(), other as int) == best
+        invariant forall |k in 0..i|
+            bound(
+                code,
+                pool,
+                starts,
+                seeds,
+                log,
+                roots.len(),
+                k,
+                best as int,
+                first as int,
+                other as int,
+            )
+        decreases starts.len() - i
+    {
+        let r = trial(
+            &code,
+            &pool,
+            &starts,
+            &seeds,
+            &log,
+            i,
+            best,
+            fast,
+            &mut roots,
+            &mut seed,
+            &mut state,
+            &mut work,
+        );
+        if !r.valid {
+            return invalid();
+        }
+        if r.count <= best {
+            proof {
+                assert loss(code, pool, starts, seeds, log, roots.len(), i as int) == r.count;
+            }
+            if r.count < best || first == starts.len() {
+                proof {
+                    improved(
+                        code@,
+                        pool@,
+                        starts@,
+                        seeds@,
+                        log@,
+                        roots.len(),
+                        i as int,
+                        best as int,
+                        first as int,
+                        other as int,
+                        r.count as int,
+                    );
+                }
+                best = r.count;
+                first = i;
+                other = starts.len();
+            } else if other == starts.len() {
+                proof {
+                    tied(
+                        code@,
+                        pool@,
+                        starts@,
+                        seeds@,
+                        log@,
+                        roots.len(),
+                        i as int,
+                        best as int,
+                        first as int,
+                        other as int,
+                    );
+                }
+                other = i;
+            }
+        }
+        proof {
+            assert bound(
+                code,
+                pool,
+                starts,
+                seeds,
+                log,
+                roots.len(),
+                i as int,
+                best as int,
+                first as int,
+                other as int,
+            );
+            assert forall |k in 0..i + 1|
+                bound(
+                    code,
+                    pool,
+                    starts,
+                    seeds,
+                    log,
+                    roots.len(),
+                    k,
+                    best as int,
+                    first as int,
+                    other as int,
+                ) by {
+                if k < i {
+                    prior(
+                        code@,
+                        pool@,
+                        starts@,
+                        seeds@,
+                        log@,
+                        roots.len(),
+                        i as int,
+                        best as int,
+                        first as int,
+                        other as int,
+                        k,
+                    );
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    if first == starts.len() {
+        proof {
+            assert other == starts.len();
+            assert forall |k in 0..starts.len()|
+                loss(code, pool, starts, seeds, log, roots.len(), k) > budget by {
+                prior(
+                    code@,
+                    pool@,
+                    starts@,
+                    seeds@,
+                    log@,
+                    roots.len(),
+                    i as int,
+                    best as int,
+                    first as int,
+                    other as int,
+                    k,
+                );
+            };
+        }
+        return Fit { status: 1, first: 0, other: 0, misses: 0 };
+    }
+    proof {
+        assert forall |k in 0..starts.len()|
+            loss(code, pool, starts, seeds, log, roots.len(), k) >= best by {
+            prior(
+                code@,
+                pool@,
+                starts@,
+                seeds@,
+                log@,
+                roots.len(),
+                i as int,
+                best as int,
+                first as int,
+                other as int,
+                k,
+            );
+        };
+    }
+    if other != starts.len() {
+        return Fit { status: 3, first: first, other: other, misses: best };
+    }
+    proof {
+        assert forall |k in 0..starts.len()|
+            k != first ==> loss(code, pool, starts, seeds, log, roots.len(), k) > best by {
+            prior(
+                code@,
+                pool@,
+                starts@,
+                seeds@,
+                log@,
+                roots.len(),
+                i as int,
+                best as int,
+                first as int,
+                other as int,
+                k,
+            );
+        };
+    }
+    let p = starts[first];
+    copy_roots(&pool, p, &mut roots);
+    proof {
+        assert loss(code, pool, starts, seeds, log, roots.len(), first as int) == best;
+        assert errors(code, roots, seeds, log, log.len()) == best;
+    }
+    Fit { status: 2, first: first, other: 0, misses: best }
+}
+
+fn unknown() -> Range
+    ensures !result.known
+{
+    Range { known: false, low: 0, high: 0, left: 0, right: 0 }
+}
+
+fn project(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    k: usize,
+    q: Reading,
+    roots: &[usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Option<i128>
+    requires state.len() == roots.len()
+        && seed.len() == roots.len()
+        && roots.len() > 0
+        && k < starts.len()
+    requires q.channel < roots.len() && q.seed + roots.len() <= seeds.len()
+    requires starts[k] + roots.len() <= pool.len()
+        && roots@ == pool@.subrange(starts[k] as int, starts[k] + roots.len())
+    ensures match result {
+        Some(z) => z == value(code, pool, starts, seeds, roots.len(), k as int, q),
+        None => true,
+    }
+{
+    let ok = step(&code, &roots, &seeds, q, &mut seed, &mut state, &mut work);
+    if !ok {
+        return None;
+    }
+    proof {
+        cell(code@, roots@, seeds@, q, state@);
+        assert state[q.channel] == value(code, pool, starts, seeds, roots.len(), k as int, q);
+    }
+    Some(state[q.channel])
+}
+
+fn expand(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Reading],
+    w: usize,
+    budget: usize,
+    q: Reading,
+    i: usize,
+    r: Range,
+    z: i128,
+) -> Range
+    requires i < starts.len() && loss(code, pool, starts, seeds, log, w as int, i as int) <= budget
+    requires z == value(code, pool, starts, seeds, w as int, i as int, q)
+    requires r.known ==> r.low <= r.high
+    requires r.known
+        ==> witness(
+            code,
+            pool,
+            starts,
+            seeds,
+            log,
+            w as int,
+            budget as int,
+            q,
+            r.left as int,
+            r.low as int,
+        )
+    requires r.known
+        ==> witness(
+            code,
+            pool,
+            starts,
+            seeds,
+            log,
+            w as int,
+            budget as int,
+            q,
+            r.right as int,
+            r.high as int,
+        )
+    ensures result.known && result.low <= z && z <= result.high
+    ensures r.known ==> result.low <= r.low && r.high <= result.high
+    ensures witness(
+        code,
+        pool,
+        starts,
+        seeds,
+        log,
+        w as int,
+        budget as int,
+        q,
+        result.left as int,
+        result.low as int,
+    )
+    ensures witness(
+        code,
+        pool,
+        starts,
+        seeds,
+        log,
+        w as int,
+        budget as int,
+        q,
+        result.right as int,
+        result.high as int,
+    )
+{
+    proof {
+        assert witness(
+            code,
+            pool,
+            starts,
+            seeds,
+            log,
+            w as int,
+            budget as int,
+            q,
+            i as int,
+            z as int,
+        );
+    }
+    if !r.known {
+        return Range { known: true, low: z, high: z, left: i, right: i };
+    }
+    if z < r.low {
+        return Range { known: true, low: z, high: r.high, left: i, right: r.right };
+    }
+    if z > r.high {
+        return Range { known: true, low: r.low, high: z, left: r.left, right: i };
+    }
+    r
+}
+
+pub fn predict(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Reading],
+    budget: usize,
+    q: Reading,
+    fast: bool,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Range {
+    if roots.len() == 0
+        || starts.len() == 0
+        || roots.len() != seed.len()
+        || roots.len() != state.len()
+        || work.len() < code.len() {
+        return unknown();
+    }
+    if !valid_log(&log, roots.len(), seeds.len()) {
+        return unknown();
+    }
+    if q.channel >= roots.len() || q.seed > seeds.len() || seeds.len() - q.seed < roots.len() {
+        return unknown();
+    }
+    let mut r = unknown();
+    let mut i: usize = 0;
+    while i < starts.len()
+        invariant i <= starts.len()
+        invariant r.known ==> r.low <= r.high
+        invariant r.known
+            ==> witness(
+                code,
+                pool,
+                starts,
+                seeds,
+                log,
+                roots.len(),
+                budget as int,
+                q,
+                r.left as int,
+                r.low as int,
+            )
+        invariant r.known
+            ==> witness(
+                code,
+                pool,
+                starts,
+                seeds,
+                log,
+                roots.len(),
+                budget as int,
+                q,
+                r.right as int,
+                r.high as int,
+            )
+        invariant forall |k in 0..i|
+            inside(code, pool, starts, seeds, log, roots.len(), budget as int, q, k, r)
+        decreases starts.len() - i
+    {
+        let s = trial(
+            &code,
+            &pool,
+            &starts,
+            &seeds,
+            &log,
+            i,
+            budget,
+            fast,
+            &mut roots,
+            &mut seed,
+            &mut state,
+            &mut work,
+        );
+        if !s.valid {
+            return unknown();
+        }
+        if s.count <= budget {
+            let prediction = project(
+                &code,
+                &pool,
+                &starts,
+                &seeds,
+                i,
+                q,
+                &roots,
+                &mut seed,
+                &mut state,
+                &mut work,
+            );
+            let z = match prediction {
+                Some(v) => v,
+                None => {
+                    return unknown();
+                },
+            };
+            let t = expand(&code, &pool, &starts, &seeds, &log, roots.len(), budget, q, i, r, z);
+            proof {
+                widen(
+                    code@,
+                    pool@,
+                    starts@,
+                    seeds@,
+                    log@,
+                    roots.len(),
+                    budget as int,
+                    q,
+                    i as int,
+                    r,
+                    t,
+                );
+            }
+            r = t;
+        }
+        proof {
+            assert inside(
+                code,
+                pool,
+                starts,
+                seeds,
+                log,
+                roots.len(),
+                budget as int,
+                q,
+                i as int,
+                r,
+            );
+            assert forall |k in 0..i + 1|
+                inside(code, pool, starts, seeds, log, roots.len(), budget as int, q, k, r) by {
+                if k < i {
+                    includes(
+                        code@,
+                        pool@,
+                        starts@,
+                        seeds@,
+                        log@,
+                        roots.len(),
+                        budget as int,
+                        q,
+                        i as int,
+                        r,
+                        k,
+                    );
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall |k in 0..starts.len()|
+            loss(code, pool, starts, seeds, log, roots.len(), k) <= budget
+                ==> r.low <= value(code, pool, starts, seeds, roots.len(), k, q)
+                    && value(code, pool, starts, seeds, roots.len(), k, q) <= r.high by {
+            includes(
+                code@,
+                pool@,
+                starts@,
+                seeds@,
+                log@,
+                roots.len(),
+                budget as int,
+                q,
+                i as int,
+                r,
+                k,
+            );
+        };
+    }
+    r
+}
+
+fn read(seed: usize, tick: usize, channel: usize, lo: i128, hi: i128) -> Reading {
+    Reading { seed: seed, tick: tick, channel: channel, lo: lo, hi: hi }
+}
+
+fn op(tag: u8, a: usize, b: usize) -> Op {
+    Op { tag: tag, a: a, b: b, c: 0, literal: 0 }
+}
+
+// Under the product/sum transition, (2,3) gives (6,5), (30,11),
+// (330,41). The other episode starts at (-2,5). Its second y is
+// -7, but a damaged sensor reported the interval [88,90].
+fn hidden_feedback(fast: bool) -> bool {
+    let code = [
+        op(0, 0, 0),
+        op(0, 1, 0),
+        op(4, 0, 1),
+        op(2, 0, 1),
+        op(3, 0, 1),
+        op(4, 1, 0),
+        op(2, 1, 0),
+    ];
+    let pool = [3usize, 4, 2, 4, 2, 3, 3, 3];
+    let starts = [0usize, 2, 4, 6];
+    let seeds = [2i128, 3, -2, 5];
+    let log = [
+        read(0, 1, 0, 6, 8),
+        read(2, 1, 0, -11, -10),
+        read(0, 3, 0, 329, 330),
+        read(2, 2, 1, 88, 90),
+    ];
+    let mut roots = [0usize; 2];
+    let mut seed = [0i128; 2];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 7];
+    let none = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        0,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if none.status != 1 {
+        return false;
+    }
+    let out = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        2,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if out.status != 2 || out.first != 2 || out.misses != 1 || roots[0] != 2 || roots[1] != 3 {
+        return false;
+    }
+    let teacher = [5usize, 6];
+    let fresh = [1i128, -2];
+    let checked = dag::certified(&code, &teacher, &roots, &fresh, 3, &mut state, &mut work);
+    if !checked || state[0] != -6 || state[1] != -1 {
+        return false;
+    }
+    let q = read(0, 2, 0, 99, -99);
+    let tight = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        q,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !tight.known || tight.low != 30 || tight.high != 30 || tight.left != 2 || tight.right != 2 {
+        return false;
+    }
+    let wider = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        2,
+        q,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !wider.known || wider.low != -6 || wider.high != 30 || wider.left != 1 || wider.right != 2 {
+        return false;
+    }
+    let empty = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        0,
+        q,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if empty.known {
+        return false;
+    }
+    let few = [log[0], log[1], log[3]];
+    let tied_fit = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &few,
+        1,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if tied_fit.status != 3 || tied_fit.misses != 1 || tied_fit.first != 1 || tied_fit.other != 2 {
+        return false;
+    }
+    let reverse = [4usize, 2, 6, 0];
+    let changed = predict(
+        &code,
+        &pool,
+        &reverse,
+        &seeds,
+        &few,
+        1,
+        q,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    changed.known
+        && changed.low == -6
+        && changed.left == 1
+        && changed.high == 30
+        && changed.right == 0
+}
+
+example hidden_feedback(false) admits true;
+example hidden_feedback(true) admits true;
+
+// Missing cells place no constraint. Duplicate contradictory readings
+// contribute separately. Widening a budget cannot select a random tie.
+fn extremes() -> bool {
+    let code = [
+        op(0, 0, 0),
+        Op { tag: 1, a: 0, b: 0, c: 0, literal: i128::MIN },
+        Op { tag: 1, a: 0, b: 0, c: 0, literal: i128::MAX },
+    ];
+    let pool = [1usize, 2, 0];
+    let starts = [0usize, 1, 2];
+    let seeds = [0i128];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 3];
+    let log = [
+        read(0, 2, 0, i128::MIN, i128::MAX),
+        read(0, 2, 0, i128::MIN, i128::MIN),
+        read(0, 2, 0, i128::MAX, i128::MAX),
+    ];
+    let tied_fit = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if tied_fit.status != 3 || tied_fit.misses != 1 || tied_fit.first != 0 || tied_fit.other != 1 {
+        return false;
+    }
+    let q = read(0, 2, 0, 0, 0);
+    let span = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        q,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !span.known || span.low != i128::MIN || span.high != i128::MAX {
+        return false;
+    }
+    let both = [read(0, 1, 0, 0, 0)];
+    let later = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &both,
+        usize::MAX,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if later.status != 2 || later.first != 2 || later.misses != 0 {
+        return false;
+    }
+    let blank: [Reading; 0] = [];
+    let empty = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &blank,
+        0,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if empty.status != 3 {
+        return false;
+    }
+    let t0 = read(0, 0, 0, 0, 0);
+    let agreed = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &blank,
+        0,
+        t0,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    agreed.known && agreed.low == 0 && agreed.high == 0
+}
+
+example extremes() admits true;
+
+fn controls() -> bool {
+    let code = [op(0, 0, 0), op(4, 0, 0)];
+    let pool = [0usize, 1];
+    let starts = [0usize, 1];
+    let seeds = [i128::MAX];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let mut short = [0i128; 1];
+    let overflow = [read(0, 1, 0, 7, 8)];
+    let bad = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &overflow,
+        1,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if bad.status != 0 {
+        return false;
+    }
+    let q = read(0, 1, 0, 7, 8);
+    let zero = [read(0, 0, 0, i128::MAX, i128::MAX)];
+    let unknown_value = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &zero,
+        1,
+        q,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if unknown_value.known {
+        return false;
+    }
+    let tail = [read(0, 0, 0, 1, 3), read(0, 1, 0, 4, 3)];
+    let malformed = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &tail,
+        0,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if malformed.status != 0 {
+        return false;
+    }
+    let outside = [read(usize::MAX, 1, 0, 7, 9)];
+    let missing = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &outside,
+        1,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if missing.status != 0 {
+        return false;
+    }
+    let no_space = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &zero,
+        1,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut short,
+    );
+    if no_space.status != 0 {
+        return false;
+    }
+    let no_row = [0usize, 2];
+    let absent = learn(
+        &code,
+        &pool,
+        &no_row,
+        &seeds,
+        &zero,
+        1,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if absent.status != 0 {
+        return false;
+    }
+    let bogus = [0usize, 10];
+    let invalid_node = learn(
+        &code,
+        &bogus,
+        &starts,
+        &seeds,
+        &zero,
+        1,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    invalid_node.status == 0
+}
+
+example controls() admits true;
+
+#[test]
+fn rejects_empty_bank() {
+    let code = [op(0, 0, 0)];
+    let pool = [0usize];
+    let starts: [usize; 0] = [];
+    let seeds = [7i128];
+    let log = [read(0, 1, 0, 7, 7)];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128];
+    let bad = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        0,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    assert bad.status == 0;
+}
+
+#[test]
+fn rejects_outside_query() {
+    let code = [op(0, 0, 0)];
+    let pool = [0usize];
+    let starts = [0usize];
+    let seeds = [7i128];
+    let log = [read(0, 1, 0, 7, 7)];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128];
+    let q = Reading { seed: 0, tick: 8, channel: 1, lo: 0, hi: 0 };
+    let v = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        q,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    assert !v.known;
+}
+
+// x' = x*x and y' = y+x. The two episodes share x at all positive
+// ticks but disagree on y. Skip, repeat and rewind ticks within a
+// stream, then switch seeds twice without changing the tick.
+fn resume_and_rewind(fast: bool) -> bool {
+    let code = [op(0, 0, 0), op(0, 1, 0), op(4, 0, 0), op(2, 0, 1)];
+    let pool = [2usize, 3, 2, 1];
+    let starts = [0usize, 2];
+    let seeds = [2i128, 3, -2, -7];
+    let log = [
+        read(0, 0, 0, 2, 2),
+        read(0, 1, 1, 5, 5),
+        read(0, 3, 0, 256, 256),
+        read(0, 3, 1, 25, 25),
+        read(0, 1, 1, 5, 5),
+        read(0, 2, 0, 16, 16),
+        read(2, 2, 1, -5, -5),
+        read(2, 3, 1, 11, 11),
+        read(0, 3, 1, 25, 25),
+        read(0, 0, 0, 2, 2),
+    ];
+    let mut roots = [0usize; 2];
+    let mut seed = [0i128; 2];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 4];
+    let fit = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        0,
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if fit.status != 2 || fit.first != 0 || fit.misses != 0 {
+        return false;
+    }
+    let answer = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        0,
+        read(0, 2, 1, 0, 0),
+        fast,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    answer.known && answer.low == 9 && answer.high == 9
+}
+
+example resume_and_rewind(false) admits true;
+example resume_and_rewind(true) admits true;
+
+// Tick six is representable. The next square overflows. Even a
+// generous budget cannot count an unevaluable step as a sensor error.
+fn continuation_failure() -> bool {
+    let code = [op(0, 0, 0), op(4, 0, 0)];
+    let pool = [1usize];
+    let starts = [0usize];
+    let seeds = [2i128];
+    let log = [read(0, 6, 0, 18446744073709551616, 18446744073709551616), read(0, 7, 0, 0, 1)];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let prefix = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log[0..1],
+        0,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if prefix.status != 2 || prefix.misses != 0 {
+        return false;
+    }
+    let fast = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        2,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    let slow = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        2,
+        false,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    let answer = predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        2,
+        read(0, 0, 0, 0, 0),
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    fast.status == 0 && slow.status == 0 && !answer.known
+}
+
+example continuation_failure() admits true;

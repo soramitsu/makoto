@@ -1,0 +1,377 @@
+fn add(a: u8, b: u8) -> u8
+    ensures result == cap(a + b)
+{
+    let sum = (a as u16) + (b as u16);
+    if sum > 255 { 255u8 } else { sum as u8 }
+}
+
+// A frame at position j owns at most capacity - j more levels.
+// After popping it there is room for both children when depth > 1.
+fn push(x: &[Node], r: &mut [usize], s: &mut [usize], t: usize, root: usize, depth: usize) -> usize
+    requires t <= s.len() && s.len() <= r.len()
+    requires depth + t <= s.len()
+    requires forall |j in 0..t| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+    requires forall |j in t..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in result..s.len()| r[j] == 0 && s[j] == 0
+    ensures t <= result && result <= t + 1 && result <= s.len()
+    ensures forall |j in 0..result| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+    ensures pending(x, r, s, result as int, 0) == pending(x, old(r), old(s), t as int, 0) + mass(x, root as int, depth as int, 0)
+    ensures pending(x, r, s, result as int, 1) == pending(x, old(r), old(s), t as int, 1) + mass(x, root as int, depth as int, 1)
+    ensures pending(x, r, s, result as int, 2) == pending(x, old(r), old(s), t as int, 2) + mass(x, root as int, depth as int, 2)
+{
+    if depth == 0 || root >= x.len() {
+        proof {
+            missing(x@, root as int, depth as int, 0);
+            missing(x@, root as int, depth as int, 1);
+            missing(x@, root as int, depth as int, 2);
+        }
+        return t;
+    }
+    r[t] = root;
+    s[t] = depth;
+    proof {
+        append(x@, old(r)@, old(s)@, r@, s@, t as int, root as int, depth as int, 0);
+        append(x@, old(r)@, old(s)@, r@, s@, t as int, root as int, depth as int, 1);
+        append(x@, old(r)@, old(s)@, r@, s@, t as int, root as int, depth as int, 2);
+    }
+    t + 1
+}
+
+// Clear the popped frame, then push in reverse visit order. The three
+// equations preserve both raw totals and consume exactly one unit of work.
+fn step(x: &[Node], r: &mut [usize], s: &mut [usize], t: usize, right: bool) -> Step
+    requires 0 < t && t <= s.len() && s.len() <= r.len()
+    requires forall |j in 0..t| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+    requires forall |j in t..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in result.top..s.len()| r[j] == 0 && s[j] == 0
+    ensures result.top <= s.len()
+    ensures forall |j in 0..result.top| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+    ensures pending(x, old(r), old(s), t as int, 0) == result.a + pending(x, r, s, result.top as int, 0)
+    ensures pending(x, old(r), old(s), t as int, 1) == result.b + pending(x, r, s, result.top as int, 1)
+    ensures pending(x, old(r), old(s), t as int, 2) == 1 + pending(x, r, s, result.top as int, 2)
+{
+    let k = t - 1;
+    let i = r[k];
+    let d = s[k];
+    let n = x[i];
+    let first = if right { n.left } else { n.right };
+    let second = if right { n.right } else { n.left };
+    proof {
+        split(x@, i as int, d as int, first as int, second as int, 0);
+        split(x@, i as int, d as int, first as int, second as int, 1);
+        split(x@, i as int, d as int, first as int, second as int, 2);
+    }
+    r[k] = 0;
+    s[k] = 0;
+    proof {
+        unchanged(x@, old(r)@, old(s)@, r@, s@, k as int, 0);
+        unchanged(x@, old(r)@, old(s)@, r@, s@, k as int, 1);
+        unchanged(x@, old(r)@, old(s)@, r@, s@, k as int, 2);
+    }
+    let u = push(&x, &mut r, &mut s, k, first, d - 1);
+    let v = push(&x, &mut r, &mut s, u, second, d - 1);
+    Step { top: v, a: n.supply, b: n.demand }
+}
+
+fn clear(r: &mut [usize], s: &mut [usize], count: usize)
+    requires count <= s.len() && s.len() == r.len()
+    requires forall |j in count..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+{
+    let mut t = count;
+    while t > 0
+        invariant t <= s.len() && r.len() == s.len()
+        invariant forall |j in t..s.len()| r[j] == 0 && s[j] == 0
+        decreases t
+    {
+        t = t - 1;
+        r[t] = 0;
+        s[t] = 0;
+    }
+}
+
+// The mathematical number of visits can exceed any machine integer.
+// Its only use is to prove termination. No runtime counter is needed.
+fn run(x: &[Node], root: usize, depth: usize, prune: bool, right: bool,
+       start_a: u8, start_b: u8, r: &mut [usize], s: &mut [usize]) -> [u8; 2]
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures result[0] == cap(start_a + mass(x, root as int, depth as int, 0))
+    ensures result[1] == cap(start_b + mass(x, root as int, depth as int, 1))
+{
+    let mut t = push(&x, &mut r, &mut s, 0, root, depth);
+    let mut a = start_a;
+    let mut b = start_b;
+    proof {
+        assert pending(x, r, s, t as int, 0) == mass(x, root as int, depth as int, 0);
+        assert pending(x, r, s, t as int, 1) == mass(x, root as int, depth as int, 1);
+    }
+    while t != 0 && !(prune && a == 255 && b == 255)
+        invariant t <= s.len() && s.len() == r.len()
+        invariant forall |j in 0..t| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+        invariant forall |j in t..s.len()| r[j] == 0 && s[j] == 0
+        invariant cap(a + pending(x, r, s, t as int, 0)) == cap(start_a + mass(x, root as int, depth as int, 0))
+        invariant cap(b + pending(x, r, s, t as int, 1)) == cap(start_b + mass(x, root as int, depth as int, 1))
+        decreases pending(x, r, s, t as int, 2)
+    {
+        proof { nonnegative(x@, r@, s@, t as int, 2); }
+        let n = step(&x, &mut r, &mut s, t, right);
+        t = n.top;
+        proof {
+            nonnegative(x@, r@, s@, t as int, 0);
+            nonnegative(x@, r@, s@, t as int, 1);
+            nonnegative(x@, r@, s@, t as int, 2);
+            carry(a as int, n.a as int, pending(x, r, s, t as int, 0));
+            carry(b as int, n.b as int, pending(x, r, s, t as int, 1));
+        }
+        a = add(a, n.a);
+        b = add(b, n.b);
+    }
+    proof {
+        nonnegative(x@, r@, s@, t as int, 0);
+        nonnegative(x@, r@, s@, t as int, 1);
+        assert a == cap(start_a + mass(x, root as int, depth as int, 0));
+        assert b == cap(start_b + mass(x, root as int, depth as int, 1));
+    }
+    // Only the active prefix needs to be erased on a pruned exit.
+    clear(&mut r, &mut s, t);
+    [a, b]
+}
+
+pub fn full(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize]) -> [u8; 2] {
+    proof {
+        reference(x@, root as int, depth as int, 0);
+        reference(x@, root as int, depth as int, 1);
+    }
+    run(&x, root, depth, false, false, 0, 0, &mut r, &mut s)
+}
+
+pub fn pruned(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize]) -> [u8; 2] {
+    proof {
+        reference(x@, root as int, depth as int, 0);
+        reference(x@, root as int, depth as int, 1);
+    }
+    run(&x, root, depth, true, false, 0, 0, &mut r, &mut s)
+}
+
+pub fn reverse(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize]) -> [u8; 2] {
+    proof {
+        reference(x@, root as int, depth as int, 0);
+        reference(x@, root as int, depth as int, 1);
+    }
+    run(&x, root, depth, true, true, 0, 0, &mut r, &mut s)
+}
+
+pub fn compact(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize]) -> [u8; 2] {
+    prefix(&x, root, depth, &mut r, &mut s, false)
+}
+
+pub fn stream(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize]) -> [u8; 2] {
+    prefix(&x, root, depth, &mut r, &mut s, true)
+}
+
+fn prefix(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize], keep_path: bool) -> [u8; 2]
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures result[0] == walk::value(x, root as int, depth as int, true)
+    ensures result[1] == walk::value(x, root as int, depth as int, false)
+{
+    proof {
+        reference(x@, root as int, depth as int, 0);
+        reference(x@, root as int, depth as int, 1);
+    }
+    let mut i = root;
+    let mut d = depth;
+    let mut a = 0u8;
+    let mut b = 0u8;
+    // Follow a unary path without writing the work buffers. Switch to
+    // the general stack at the first fork, carrying both partial sums.
+    while d > 0 && i < x.len() && !(a == 255 && b == 255)
+        invariant d <= depth && depth <= s.len() && s.len() == r.len()
+        invariant forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+        invariant cap(a + mass(x, i as int, d as int, 0)) == cap(mass(x, root as int, depth as int, 0))
+        invariant cap(b + mass(x, i as int, d as int, 1)) == cap(mass(x, root as int, depth as int, 1))
+        decreases d
+    {
+        let n = x[i];
+        if n.left < x.len() && n.right < x.len() {
+            if keep_path {
+                return resume(&x, i, d, a, b, &mut r, &mut s);
+            }
+            let right = d > 1 && add(add(a, n.supply), x[n.right].supply) == 255
+                && add(add(b, n.demand), x[n.right].demand) == 255;
+            return run(&x, i, d, true, right, a, b, &mut r, &mut s);
+        }
+        let next = if n.left < x.len() { n.left } else { n.right };
+        proof {
+            unary(x@, i as int, d as int, next as int, 0);
+            unary(x@, i as int, d as int, next as int, 1);
+            positive(x@, next as int, d - 1, 0);
+            positive(x@, next as int, d - 1, 1);
+            carry(a as int, n.supply as int, mass(x, next as int, d - 1, 0));
+            carry(b as int, n.demand as int, mass(x, next as int, d - 1, 1));
+        }
+        a = add(a, n.supply);
+        b = add(b, n.demand);
+        d = d - 1;
+        i = next;
+    }
+    proof {
+        finished(x@, i as int, d as int, a as int, 0);
+        finished(x@, i as int, d as int, b as int, 1);
+        assert a == cap(mass(x, root as int, depth as int, 0));
+        assert b == cap(mass(x, root as int, depth as int, 1));
+    }
+    [a, b]
+}
+
+// A pop transfers the top contribution to the local cursor.
+#[derive(Copy)]
+struct Cursor {
+    i: usize,
+    d: usize,
+}
+
+fn pop(x: &[Node], r: &mut [usize], s: &mut [usize], k: usize) -> Cursor
+    requires k < s.len() && s.len() == r.len()
+    requires forall |j in 0..k+1| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+    requires forall |j in k+1..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in k..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..k| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+    ensures result.i < x.len() && result.d > 0 && result.d + k <= s.len()
+    ensures pending(x, old(r), old(s), k+1, 0) == mass(x, result.i as int, result.d as int, 0) + pending(x, r, s, k as int, 0)
+    ensures pending(x, old(r), old(s), k+1, 1) == mass(x, result.i as int, result.d as int, 1) + pending(x, r, s, k as int, 1)
+    ensures pending(x, old(r), old(s), k+1, 2) == mass(x, result.i as int, result.d as int, 2) + pending(x, r, s, k as int, 2)
+{
+    let v = Cursor { i: r[k], d: s[k] };
+    r[k] = 0;
+    s[k] = 0;
+    proof {
+        unchanged(x@, old(r)@, old(s)@, r@, s@, k as int, 0);
+        unchanged(x@, old(r)@, old(s)@, r@, s@, k as int, 1);
+        unchanged(x@, old(r)@, old(s)@, r@, s@, k as int, 2);
+    }
+    v
+}
+
+fn resume(x: &[Node], root: usize, depth: usize, start_a: u8, start_b: u8,
+          r: &mut [usize], s: &mut [usize]) -> [u8; 2]
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures result[0] == cap(start_a + mass(x, root as int, depth as int, 0))
+    ensures result[1] == cap(start_b + mass(x, root as int, depth as int, 1))
+{
+    let mut t = 0usize;
+    let mut i = root;
+    let mut d = depth;
+    let mut a = start_a;
+    let mut b = start_b;
+    // A visit consumes one node and saves at most one sibling. A pop
+    // consumes a frame without visiting a node. Neither calls the loop.
+    while (t > 0 || (d > 0 && i < x.len())) && !(a == 255 && b == 255)
+        invariant d + t <= s.len() && r.len() == s.len()
+        invariant forall |j in 0..t| s[j] + j <= s.len() && s[j] > 0 && r[j] < x.len()
+        invariant forall |j in t..s.len()| r[j] == 0 && s[j] == 0
+        invariant cap(a + mass(x, i as int, d as int, 0) + pending(x, r, s, t as int, 0)) == cap(start_a + mass(x, root as int, depth as int, 0))
+        invariant cap(b + mass(x, i as int, d as int, 1) + pending(x, r, s, t as int, 1)) == cap(start_b + mass(x, root as int, depth as int, 1))
+        decreases 2 * (mass(x, i as int, d as int, 2) + pending(x, r, s, t as int, 2)) + t
+    {
+        proof {
+            positive(x@, i as int, d as int, 2);
+            nonnegative(x@, r@, s@, t as int, 2);
+        }
+        if d == 0 || i >= x.len() {
+            proof {
+                missing(x@, i as int, d as int, 0);
+                missing(x@, i as int, d as int, 1);
+                missing(x@, i as int, d as int, 2);
+            }
+            t = t - 1;
+            let cur = pop(&x, &mut r, &mut s, t);
+            i = cur.i;
+            d = cur.d;
+        } else {
+            let n = x[i];
+            let aa = add(a, n.supply);
+            let bb = add(b, n.demand);
+            let right = n.left >= x.len() || (n.right < x.len() && d > 1
+                && add(aa, x[n.right].supply) == 255 && add(bb, x[n.right].demand) == 255);
+            let next = if right { n.right } else { n.left };
+            let later = if right { n.left } else { n.right };
+            proof {
+                split(x@, i as int, d as int, next as int, later as int, 0);
+                split(x@, i as int, d as int, next as int, later as int, 1);
+                split(x@, i as int, d as int, next as int, later as int, 2);
+            }
+            d = d - 1;
+            i = next;
+            t = push(&x, &mut r, &mut s, t, later, d);
+            proof {
+                positive(x@, i as int, d as int, 0);
+                positive(x@, i as int, d as int, 1);
+                nonnegative(x@, r@, s@, t as int, 0);
+                nonnegative(x@, r@, s@, t as int, 1);
+                carry(a as int, n.supply as int, mass(x, i as int, d as int, 0) + pending(x, r, s, t as int, 0));
+                carry(b as int, n.demand as int, mass(x, i as int, d as int, 1) + pending(x, r, s, t as int, 1));
+            }
+            a = aa;
+            b = bb;
+        }
+    }
+    proof {
+        nonnegative(x@, r@, s@, t as int, 0);
+        nonnegative(x@, r@, s@, t as int, 1);
+        finished(x@, i as int, d as int, a as int, 0);
+        finished(x@, i as int, d as int, b as int, 1);
+        positive(x@, i as int, d as int, 0);
+        positive(x@, i as int, d as int, 1);
+        assert a == cap(start_a + mass(x, root as int, depth as int, 0));
+        assert b == cap(start_b + mass(x, root as int, depth as int, 1));
+    }
+    clear(&mut r, &mut s, t);
+    [a, b]
+}
+
+pub fn equivalent(x: &[Node], root: usize, depth: usize, r: &mut [usize], s: &mut [usize]) -> bool {
+    let a = full(&x, root, depth, &mut r, &mut s);
+    let b = pruned(&x, root, depth, &mut r, &mut s);
+    let c = reverse(&x, root, depth, &mut r, &mut s);
+    let d = compact(&x, root, depth, &mut r, &mut s);
+    let e = stream(&x, root, depth, &mut r, &mut s);
+    a[0] == b[0] && a[1] == b[1] && a[0] == c[0] && a[1] == c[1]
+        && a[0] == d[0] && a[1] == d[1] && a[0] == e[0] && a[1] == e[1]
+}
+
+#[test]
+fn compare_and_reuse() {
+    let x = [Node { supply: 5, demand: 4, left: 1, right: 2 },
+             Node { supply: 2, demand: 0, left: 1, right: 3 },
+             Node { supply: 250, demand: 251, left: 3, right: 3 }];
+    let mut r = [0usize; 9];
+    let mut s = [0usize; 9];
+    let ok = equivalent(&x, 0, 9, &mut r, &mut s);
+    assert ok;
+    let a = compact(&x, 1, 7, &mut r, &mut s);
+    let b = walk::full(&x, 1, 7);
+    assert a[0] == b[0] && a[1] == b[1];
+    assert r[0] == 0 && s[0] == 0;
+}
+
+#[test]
+fn drain_and_reuse() {
+    let x = [Node { supply: 1, demand: 1, left: 1, right: 3 },
+             Node { supply: 2, demand: 2, left: 2, right: 3 },
+             Node { supply: 252, demand: 252, left: 4, right: 4 },
+             Node { supply: 0, demand: 1, left: 4, right: 4 }];
+    let mut r = [0usize; 3];
+    let mut s = [0usize; 3];
+    let a = stream(&x, 0, 3, &mut r, &mut s);
+    assert a[0] == 255 && a[1] == 255;
+    assert r[0] == 0 && s[0] == 0 && r[1] == 0 && s[1] == 0;
+    let b = stream(&x, 0, 2, &mut r, &mut s);
+    assert b[0] == 3 && b[1] == 4;
+    assert r[0] == 0 && s[0] == 0;
+}

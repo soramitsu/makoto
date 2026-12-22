@@ -1,0 +1,215 @@
+use cadence::Row;
+use cadence::Pair;
+
+// Infer the cycle from reverse-ordered examples. In the incompatible
+// workload a second component consists of one isolated fixed point.
+fn train(m: &mut [usize], separate: bool) -> bool
+    ensures m.len() == old(m).len()
+    ensures result ==> cadence::valid(m)
+{
+    let n = m.len();
+    if n < 2 || n > 256 {
+        return false;
+    }
+    let mut r = [Row { before: 0, after: 0 }; 256];
+    let mut w = [0usize; 256];
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let x = n - 1 - i;
+        let y = if separate && x == n - 1 {
+            x
+        } else if x == n - 1 || (separate && x == n - 2) {
+            0usize
+        } else {
+            x + 1
+        };
+        r[i] = Row { before: x, after: y };
+        i = i + 1;
+    }
+    cadence::learn(&r[0..n], &mut m, &mut w[0..n])
+}
+fn solve(m: &[usize], probe: &[usize], separate: bool, fast: bool, j: usize, v: &mut [usize]) -> u64
+    requires cadence::valid(m) && 2 <= m.len() && m.len() <= 256 && v.len() == m.len()
+    requires cadence::valid(probe) && probe.len() == 3
+    ensures v.len() == old(v).len()
+{
+    let n = m.len();
+    let x = if separate { j % (n - 1) } else { j % n };
+    let y = if separate { n - 1 } else { x };
+    let c = cadence::calibrate(&m, x, y, fast, &mut v);
+    let start = j % 3;
+    let answer = cadence::forecast(&probe, c, start);
+    if separate {
+        if c.first != 0 || c.period != 0 || c.prior != 1 || c.stop != n {
+            return 0;
+        }
+        return match answer {
+            Some(_) => 0u64,
+            None => (x as u64) +% 1u64,
+        };
+    }
+    // A return to a state on either product cycle takes n ticks.
+    // The 3-state probe is ambiguous iff the period is not a multiple of 3.
+    if c.first != n || c.period != n || c.prior != 0 || c.stop != 0 {
+        return 0;
+    }
+    let p = match answer {
+        Some(a) => a,
+        None => {
+            return 0;
+        },
+    };
+    if p.a != (start + n) % 3 || p.b != (start + 2 * n) % 3 {
+        return 0;
+    }
+    1u64
+        +% (c.first as u64) *% 257u64
+        +% (c.period as u64) *% 19u64
+        +% (p.a as u64) *% 3u64
+        +% (p.b as u64)
+}
+fn smoke(separate: bool) -> bool {
+    let mut probe = [0usize; 3];
+    let mut m = [0usize; 16];
+    let mut v = [0usize; 16];
+    let a = train(&mut probe, false);
+    let b = train(&mut m, separate);
+    if !a || !b {
+        return false;
+    }
+    let h = solve(&m, &probe, separate, false, 3, &mut v);
+    let k = solve(&m, &probe, separate, true, 3, &mut v);
+    h != 0 && h == k
+}
+example smoke(false) admits true;
+example smoke(true) admits true;
+
+fn batch(
+    m: &[usize],
+    probe: &[usize],
+    separate: bool,
+    calls: usize,
+    fast: bool,
+    digest: &mut u64,
+) -> i64
+    requires cadence::valid(m) && 2 <= m.len() && m.len() <= 256
+    requires cadence::valid(probe) && probe.len() == 3
+    uses time
+{
+    let mut v = [0usize; 256];
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(&m, &probe, separate, fast, i, &mut v[0..m.len()]);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn times(m: &[usize], separate: bool, calls: usize) -> bool
+    requires cadence::valid(m) && 2 <= m.len() && m.len() <= 256
+    uses io, time
+{
+    let mut probe = [0usize; 3];
+    let good = train(&mut probe, false);
+    if !good {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&m, &probe, separate, calls, fast, &mut a);
+        let y = batch(&m, &probe, separate, calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(m.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn single(m: &mut [usize], separate: bool, calls: usize) -> bool
+    uses io, time
+{
+    let n = m.len();
+    if n < 2 || n > 256 {
+        return false;
+    }
+    let good = train(&mut m, separate);
+    if !good {
+        return false;
+    }
+    times(&m, separate, calls)
+}
+fn joint(calls: usize) -> bool
+    uses io, time
+{
+    let mut a = [0usize; 15];
+    let mut b = [0usize; 17];
+    let mut m = [0usize; 255];
+    let mut v = [Pair { left: 0, right: 0 }; 255];
+    let left = train(&mut a, false);
+    let right = train(&mut b, false);
+    if !left || !right {
+        return false;
+    }
+    let good = cadence::synchronize(&a, &b, &mut m, &mut v);
+    if !good {
+        return false;
+    }
+    times(&m, false, calls)
+}
+fn main() -> u8
+    uses io, time
+{
+    print_str("states calls pair reference_ms optimized_ms checksum");
+    println();
+    let mut m = [0usize; 128];
+    let x = single(&mut m[0..16], false, 131072);
+    if !x {
+        return 1;
+    }
+    let y = single(&mut m[0..64], false, 16384);
+    if !y {
+        return 2;
+    }
+    let z = single(&mut m, true, 16384);
+    if !z {
+        return 3;
+    }
+    if !joint(2048) {
+        return 4;
+    }
+    0
+}

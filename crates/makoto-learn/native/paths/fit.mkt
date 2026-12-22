@@ -1,0 +1,82 @@
+// Score all pending output positions at once. Every joint pattern
+// must occur, and a single conflicting label rules out that position.
+fn consistent(samples: &[Selection; TRAIN_ROWS], labels: &[u32; TRAIN_ROWS],
+              mask: &Selection, table: &mut [u32; TRAIN_ROWS],
+              cases: usize, pending: u32) -> u32 {
+    let mut seen = [false; TRAIN_ROWS];
+    let mut count = 0usize;
+    let mut fits = pending;
+    for i in 0usize..TRAIN_ROWS {
+        let key = table_index(&samples[i], &mask);
+        if key >= TRAIN_ROWS || key >= cases { return 0; }
+        if seen[key] {
+            fits = fits & (!(table[key] ^ labels[i]));
+            if fits == 0 { return 0; }
+        } else {
+            seen[key] = true;
+            count = count +% 1;
+            table[key] = labels[i];
+        }
+    }
+    if count != cases { return 0; }
+    fits
+}
+
+// Enumerate one position per read scalar in mixed radix order.
+// A failed search returns no model, including on count overflow.
+fn fit(samples: &[Selection; TRAIN_ROWS], labels: &[u32; TRAIN_ROWS],
+       limits: &[u64; FIELDS]) -> Option<Model> {
+    if READ_COUNT == 0 { return None; }
+    let fields = READS;
+    let mut widths = [0usize; READ_COUNT];
+    let mut candidates = 1usize;
+    let mut cases = 1usize;
+    for j in 0usize..READ_COUNT {
+        let f = fields[j];
+        if f >= FIELDS { return None; }
+        let mut word = limits[f];
+        let mut width = 0usize;
+        for b in 0usize..64 {
+            if word == 0 { break; }
+            if word % 2 == 0 { return None; }
+            width = width +% 1;
+            word = word / 2;
+        }
+        if width == 0 { return None; }
+        widths[j] = width;
+        let next = candidates *% width;
+        if next / width != candidates { return None; }
+        candidates = next;
+        cases = cases *% 2;
+        if cases == 0 || cases > TRAIN_ROWS { return None; }
+    }
+    let blank = Selection { values: [0; READ_COUNT] };
+    let mut model = Model { masks: [blank; 32], table: [0; TRAIN_ROWS] };
+    let mut pending = 0xffffffffu32;
+    for t in 0usize..candidates {
+        let mut code = t;
+        let mut mask = blank;
+        for j in 0usize..READ_COUNT {
+            let radix = widths[j];
+            if radix == 0 { return None; }
+            let shift = (code % radix) as% u32;
+            if shift >= 64 { return None; }
+            mask.values[j] = 1u64 <<% shift;
+            code = code / radix;
+        }
+        let mut table = [0u32; TRAIN_ROWS];
+        let fits = consistent(&samples, &labels, &mask, &mut table, cases, pending);
+        if fits != 0 {
+            for b in 0usize..32 {
+                if fits & (1u32 <<% (b as% u32)) != 0 { model.masks[b] = mask; }
+            }
+            for k in 0usize..cases {
+                if k >= TRAIN_ROWS { return None; }
+                model.table[k] = model.table[k] | (table[k] & fits);
+            }
+            pending = pending & (!fits);
+            if pending == 0 { return Some(model); }
+        }
+    }
+    None
+}

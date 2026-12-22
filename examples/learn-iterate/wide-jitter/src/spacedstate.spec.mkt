@@ -1,0 +1,480 @@
+// One noiseless transition calibration per hidden state. Open
+// transient states have no supplied sensor value.
+#[derive(Copy)]
+pub struct Node {
+    pub next: usize,
+    pub rank: usize,
+    pub open: bool,
+    pub value: i64,
+}
+
+pub spec fn edge(nodes: Seq<Node>, i: int) -> bool {
+    if i < 0 || i >= nodes.len() {
+        false
+    } else {
+        let s = nodes[i];
+        s.next < nodes.len()
+            && s.rank <= nodes[s.next].rank
+            && (s.open ==> s.rank < nodes[s.next].rank)
+    }
+}
+pub spec fn ordered(nodes: Seq<Node>) -> bool {
+    forall |i in 0..nodes.len()| edge(nodes, i as int)
+}
+
+pub spec fn run(nodes: Seq<Node>, s: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 {
+        s
+    } else {
+        let v = run(nodes, s, t - 1);
+        if v < 0 || v >= nodes.len() { -1 } else { nodes[v].next as int }
+    }
+}
+
+spec fn depth(n: int, d: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { depth(n - 1, d) + d + 1 }
+}
+
+#[derive(Copy)]
+pub struct Reading {
+    pub lo: usize,
+    pub hi: usize,
+    pub value: i64,
+}
+
+pub spec fn valid(h: Reading) -> bool {
+    h.lo > 0 && h.lo <= h.hi && h.hi < usize::MAX
+}
+
+pub spec fn possible(nodes: Seq<Node>, s: int, j: int, h: Reading, t: int) -> bool
+    decreases t
+{
+    if t <= 0 {
+        h.lo == 0 && t == 0 && s == j
+    } else if t < h.lo {
+        false
+    } else {
+        run(nodes, s, t) == j || possible(nodes, s, j, h, t - 1)
+    }
+}
+
+spec fn smaller(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+spec fn miss(h: Reading, y: Node) -> int {
+    if y.open || h.value == y.value { 0 } else { 1 }
+}
+
+spec fn via(nodes: Seq<Node>, k: int, j: int, h: Reading, y: Node, u: int, inf: int) -> int {
+    if u >= inf || !possible(nodes, k, j, h, h.hi as int) { inf } else { u + miss(h, y) }
+}
+
+// Prefix cost to end in j after n readings, considering the first k
+// predecessor states on the last step. Every start has initial cost zero.
+spec fn search(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, k: int, fuel: int) -> int
+    decreases fuel
+{
+    if fuel <= 0 {
+        0
+    } else if n <= 0 {
+        0
+    } else if n > log.len() || j < 0 || j >= nodes.len() || k <= 0 {
+        log.len() + 1
+    } else {
+        let p = search(log, nodes, n - 1, k - 1, nodes.len(), fuel - 1);
+        let q = via(nodes, k - 1, j, log[n - 1], nodes[j], p, log.len() + 1);
+        smaller(search(log, nodes, n, j, k - 1, fuel - 1), q)
+    }
+}
+
+pub spec fn best(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, k: int) -> int {
+    search(log, nodes, n, j, k, depth(n, nodes.len()) + k)
+}
+
+pub spec fn distance(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int) -> int {
+    best(log, nodes, n, j, nodes.len())
+}
+
+spec fn row(log: Seq<Reading>, nodes: Seq<Node>, score: Seq<usize>, n: int) -> bool {
+    score.len() == nodes.len()
+        && (forall |j in 0..nodes.len()| score[j] == distance(log, nodes, n, j as int))
+}
+#[derive(Copy)]
+struct Choice {
+    value: usize,
+    source: usize,
+    delay: usize,
+}
+
+spec fn picked(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, c: Choice) -> bool {
+    let d = nodes.len();
+    1 <= n
+        && n <= log.len()
+        && 0 <= j
+        && j < d
+        && c.value <= log.len() + 1
+        && (c.value <= log.len()
+            ==> c.source < d
+                && log[n - 1].lo <= c.delay
+                && c.delay <= log[n - 1].hi
+                && run(nodes, c.source as int, c.delay as int) == j
+                && c.value
+                    == distance(log, nodes, n - 1, c.source as int) + miss(log[n - 1], nodes[j]))
+}
+
+#[derive(Copy)]
+pub struct Query {
+    pub tick: usize,
+    pub hidden: bool,
+}
+pub spec fn ready(log: Seq<Reading>, nodes: Seq<Node>, qry: Query, d: int, m: int) -> bool {
+    1 <= d
+        && nodes.len() == d
+        && d == m
+        && qry.tick > 0
+        && log.len() < usize::MAX
+        && ordered(nodes)
+        && (forall |j in 0..log.len()| valid(log[j]))
+}
+
+#[derive(Copy)]
+pub struct Witness {
+    pub state: usize,
+    pub prediction: i128,
+}
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub first: Witness,
+    pub second: Witness,
+}
+
+pub spec fn feasible(log: Seq<Reading>, nodes: Seq<Node>, b: int, j: int) -> bool {
+    let v = distance(log, nodes, log.len(), j);
+    v <= log.len() && v <= b
+}
+pub spec fn accepts(nodes: Seq<Node>, j: int, qry: Query, y: int) -> bool {
+    let s = run(nodes, j, qry.tick as int);
+    0 <= s
+        && s < nodes.len()
+        && (if qry.hidden {
+            y == s
+        } else if nodes[s].open {
+            i64::MIN <= y && y <= i64::MAX
+        } else {
+            y == nodes[s].value
+        })
+}
+
+pub spec fn witness(log: Seq<Reading>, nodes: Seq<Node>, b: int, qry: Query, w: Witness) -> bool {
+    w.state < nodes.len()
+        && feasible(log, nodes, b, w.state as int)
+        && accepts(nodes, w.state as int, qry, w.prediction as int)
+}
+spec fn consistent(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    b: int,
+    qry: Query,
+    j: int,
+    seen: bool,
+    y: int,
+) -> bool {
+    let s = run(nodes, j, qry.tick as int);
+    feasible(log, nodes, b, j)
+        ==> seen
+            && accepts(nodes, j, qry, y)
+            && (qry.hidden || (0 <= s && s < nodes.len() && !nodes[s].open))
+}
+pub spec fn uniform(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    b: int,
+    qry: Query,
+    seen: bool,
+    y: int,
+) -> bool {
+    forall |j in 0..nodes.len()| consistent(log, nodes, b, qry, j as int, seen, y)
+}
+
+pub spec fn certified(log: Seq<Reading>, nodes: Seq<Node>, b: int, qry: Query, f: Fit) -> bool {
+    1 <= f.status
+        && f.status <= 3
+        && (f.status >= 2 ==> witness(log, nodes, b, qry, f.first))
+        && (f.status == 3
+            ==> f.first.prediction != f.second.prediction && witness(log, nodes, b, qry, f.second))
+        && (f.status != 3 ==> uniform(log, nodes, b, qry, f.status == 2, f.first.prediction as int))
+}
+
+pub fn learn(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    qry: Query,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+) -> Fit
+    ensures (result.status != 0) == ready(log, nodes, qry, score.len(), work.len())
+    ensures result.status != 0 ==> certified(log, nodes, budget as int, qry, result);
+
+// One hop per reading. The last target is the witness state. Each
+// earlier target is the source of the following hop.
+#[derive(Copy)]
+pub struct Hop {
+    pub source: usize,
+    pub delay: usize,
+}
+
+pub spec fn at(path: Seq<Hop>, end: int, i: int) -> int {
+    if i < 0 || i >= path.len() { end } else { path[i].source as int }
+}
+
+spec fn step(nodes: Seq<Node>, h: Reading, p: Hop, j: int) -> bool {
+    p.source < nodes.len()
+        && 0 <= j
+        && j < nodes.len()
+        && h.lo <= p.delay
+        && p.delay <= h.hi
+        && run(nodes, p.source as int, p.delay as int) == j
+}
+
+spec fn optimal(log: Seq<Reading>, nodes: Seq<Node>, i: int, p: Hop, j: int) -> bool {
+    0 <= i
+        && i < log.len()
+        && 0 <= j
+        && j < nodes.len()
+        && step(nodes, log[i], p, j)
+        && distance(log, nodes, i + 1, j)
+            == distance(log, nodes, i, p.source as int) + miss(log[i], nodes[j])
+}
+
+pub spec fn aligned(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>) -> bool {
+    path.len() == log.len()
+        && 0 <= end
+        && end < nodes.len()
+        && (forall |i in 0..log.len()| optimal(log, nodes, i as int, path[i], at(path, end, i + 1)))
+}
+
+pub fn trace(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    qry: Query,
+    w: Witness,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+    path: &mut [Hop],
+) -> bool
+    ensures result
+        == (ready(log, nodes, qry, score.len(), work.len())
+            && path.len() == log.len()
+            && witness(log, nodes, budget as int, qry, w))
+    ensures result ==> aligned(log, nodes, w.state as int, path);
+
+pub spec fn legal(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>) -> bool {
+    path.len() == log.len()
+        && 0 <= end
+        && end < nodes.len()
+        && (forall |i in 0..log.len()| step(nodes, log[i], path[i], at(path, end, i + 1)))
+}
+
+spec fn penalty(h: Reading, nodes: Seq<Node>, j: int) -> int {
+    if j < 0 || j >= nodes.len() { 1 } else { miss(h, nodes[j]) }
+}
+
+pub spec fn errors(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        errors(log, nodes, end, path, n - 1) + penalty(log[n - 1], nodes, at(path, end, n))
+    }
+}
+
+spec fn fixed(nodes: Seq<Node>, labels: Seq<i64>, s: int) -> bool {
+    0 <= s && s < nodes.len() && s < labels.len() && (nodes[s].open || labels[s] == nodes[s].value)
+}
+pub spec fn extends(nodes: Seq<Node>, labels: Seq<i64>) -> bool {
+    labels.len() == nodes.len() && (forall |s in 0..nodes.len()| fixed(nodes, labels, s as int))
+}
+
+spec fn matches(log: Seq<Reading>, nodes: Seq<Node>, labels: Seq<i64>, i: int, j: int) -> bool {
+    0 <= i
+        && i < log.len()
+        && 0 <= j
+        && j < nodes.len()
+        && j < labels.len()
+        && (!nodes[j].open || labels[j] == log[i].value)
+}
+
+pub spec fn trained(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    end: int,
+    path: Seq<Hop>,
+    labels: Seq<i64>,
+    n: int,
+) -> bool {
+    extends(nodes, labels)
+        && 0 <= n
+        && n <= log.len()
+        && (forall |i in 0..n| matches(log, nodes, labels, i as int, at(path, end, i + 1)))
+}
+
+spec fn charge(h: Reading, labels: Seq<i64>, j: int) -> int {
+    if 0 <= j && j < labels.len() && labels[j] == h.value { 0 } else { 1 }
+}
+
+pub spec fn loss(log: Seq<Reading>, labels: Seq<i64>, end: int, path: Seq<Hop>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        loss(log, labels, end, path, n - 1) + charge(log[n - 1], labels, at(path, end, n))
+    }
+}
+
+pub spec fn observed(nodes: Seq<Node>, labels: Seq<i64>, end: int, qry: Query) -> int {
+    let s = run(nodes, end, qry.tick as int);
+    if qry.hidden { s } else if s < 0 || s >= labels.len() { 0 } else { labels[s] as int }
+}
+
+pub fn reconstruct(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    qry: Query,
+    w: Witness,
+    fast: bool,
+    score: &mut [usize],
+    work: &mut [usize],
+    path: &mut [Hop],
+    labels: &mut [i64],
+) -> bool
+    ensures result
+        == (ready(log, nodes, qry, score.len(), work.len())
+            && path.len() == log.len()
+            && labels.len() == nodes.len()
+            && witness(log, nodes, budget as int, qry, w))
+    ensures result
+        ==> aligned(log, nodes, w.state as int, path)
+            && legal(log, nodes, w.state as int, path)
+            && trained(log, nodes, w.state as int, path, labels, log.len())
+            && loss(log, labels, w.state as int, path, log.len()) <= budget
+            && observed(nodes, labels, w.state as int, qry) == w.prediction;
+
+example learn(
+    [],
+    [Node { next: 0, rank: 0, open: false, value: -7 }],
+    0,
+    Query { tick: 2, hidden: false },
+    true,
+    [9] => [0],
+    [9] => [9],
+) admits Fit {
+    status: 2,
+    first: Witness { state: 0, prediction: -7 },
+    second: Witness { state: 0, prediction: 0 },
+};
+example learn([], [], 0, Query { tick: 2, hidden: false }, false, [] => [], [] => []) forbids Fit {
+    status: 2,
+    first: Witness { state: 0, prediction: -7 },
+    second: Witness { state: 0, prediction: 0 },
+};
+example trace(
+    [],
+    [Node { next: 0, rank: 0, open: false, value: -7 }],
+    0,
+    Query { tick: 2, hidden: false },
+    Witness { state: 0, prediction: -7 },
+    true,
+    [9] => [0],
+    [9] => [9],
+    [] => [],
+) admits true;
+example trace(
+    [],
+    [],
+    0,
+    Query { tick: 2, hidden: false },
+    Witness { state: 0, prediction: -7 },
+    true,
+    [] => [],
+    [] => [],
+    [] => [],
+) forbids true;
+example reconstruct(
+    [],
+    [Node { next: 0, rank: 0, open: false, value: -7 }],
+    0,
+    Query { tick: 2, hidden: false },
+    Witness { state: 0, prediction: -7 },
+    true,
+    [9] => [0],
+    [9] => [9],
+    [] => [],
+    [99] => [-7],
+) admits true;
+example reconstruct(
+    [],
+    [],
+    0,
+    Query { tick: 2, hidden: false },
+    Witness { state: 0, prediction: -7 },
+    true,
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+) forbids true;
+
+// The previous k sources are complete. Only source k is restricted to
+// delays ending at t. This is the invariant for one outgoing walk.
+spec fn interim(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    n: int,
+    k: int,
+    p: int,
+    j: int,
+    t: int,
+) -> int {
+    let base = best(log, nodes, n, j, k);
+    if n <= 0 || n > log.len() || j < 0 || j >= nodes.len() {
+        base
+    } else if possible(nodes, k, j, log[n - 1], t) {
+        smaller(base, p + miss(log[n - 1], nodes[j]))
+    } else {
+        base
+    }
+}
+
+spec fn complete(log: Seq<Reading>, nodes: Seq<Node>, n: int, k: int, work: Seq<usize>) -> bool {
+    work.len() == nodes.len()
+        && (forall |j in 0..nodes.len()| work[j] == best(log, nodes, n, j as int, k))
+}
+
+spec fn scanning(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    n: int,
+    k: int,
+    p: int,
+    t: int,
+    work: Seq<usize>,
+) -> bool {
+    work.len() == nodes.len()
+        && (forall |j in 0..nodes.len()| work[j] == interim(log, nodes, n, k, p, j as int, t))
+}

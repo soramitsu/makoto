@@ -286,6 +286,9 @@ impl Printer {
         match k {
             ItemKind::Fn(f) => {
                 let mut v = vec![self.ident(&f.name)];
+                if let Some(s) = f.constant {
+                    v.push(self.head("const", s));
+                }
                 if let Some(s) = f.partial {
                     v.push(self.head("partial", s));
                 }
@@ -409,7 +412,13 @@ impl Printer {
                 }
                 self.list("example", span, v)
             }
-            ItemKind::Use(u) => self.list("use", span, vec![self.ident(&u.module), self.ident(&u.name)]),
+            ItemKind::Use(u) => {
+                let names = match &u.names {
+                    UseNames::One(name) => self.ident(name),
+                    UseNames::Group { names, span } => self.list("group", *span, names.iter().map(|n| self.ident(n)).collect()),
+                };
+                self.list("use", span, vec![self.ident(&u.module), names])
+            }
             ItemKind::Mod(m) => self.list("mod", span, vec![self.ident(&m.name)]),
         }
     }

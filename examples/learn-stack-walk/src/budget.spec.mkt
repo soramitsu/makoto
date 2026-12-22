@@ -1,0 +1,43 @@
+use frames::Op;
+
+// Marks are separate from call targets. A resolved callback is a
+// genuine call or tail transfer and has mark zero. Mark 1 denotes a
+// returning external call. Mark 2 is an unresolved tail, 3 a trap or
+// nonreturning transfer. Each open terminal stops at its own PC.
+pub spec fn charged(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, i: int, extra: int, strict: bool) -> bool
+    requires 0 <= i && i < p.len() && p.len() == b.len() && p.len() == g.len()
+{
+    g[i] == 0 || (!strict && g[i] <= 3 && p[i].depth + extra <= b[i] &&
+       (if g[i] == 1 { p[i].kind == 0 && p[i].arg == 0 }
+        else { p[i].kind == 1 && p[i].arg == i && (g[i] != 2 || p[i].depth == 0) }))
+}
+
+pub fn certify(p: &[Op], b: &[usize], g: &[u8], extra: usize, strict: bool) -> bool
+    ensures result ==> p.len() > 0 && p.len() == b.len() && p.len() == g.len() && p[0].depth == 0
+    ensures result ==> forall |j in 0..p.len()| flow::local(p,b,j as int)
+    ensures result ==> forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    ensures result ==> forall |j in 0..p.len()| charged(p,b,g,j as int,extra as int,strict);
+
+example certify([],[],[],0,true) admits false;
+example certify([Op {kind:6,arg:0,depth:0}],[0],[0],0,true) admits true;
+example certify([Op {kind:1,arg:0,depth:0}],[0],[2],0,true) forbids true;
+example certify([Op {kind:1,arg:0,depth:0}],[48],[2],48,false) admits true;
+example certify([Op {kind:0,arg:0,depth:0},Op {kind:6,arg:0,depth:0}],[47,47],[1,0],48,false) forbids true;
+example certify([Op {kind:0,arg:0,depth:0},Op {kind:6,arg:0,depth:0}],[48,48],[1,0],48,false) admits true;
+example certify([Op {kind:4,arg:32,depth:0},Op {kind:1,arg:1,depth:32}],[64,64],[0,2],32,false) forbids true;
+example certify([Op {kind:4,arg:32,depth:0},Op {kind:1,arg:1,depth:32}],[64,64],[0,3],32,false) admits true;
+
+// A caller with 16 live bytes invokes a two-way dispatch. The alternatives
+// need 0 and 32 bytes. A budget covering only the first target is invalid.
+example certify([Op {kind:4,arg:16,depth:0},Op {kind:3,arg:4,depth:16},
+    Op {kind:5,arg:16,depth:16},Op {kind:6,arg:0,depth:0},
+    Op {kind:2,arg:6,depth:0},Op {kind:7,arg:7,depth:0},Op {kind:7,arg:8,depth:0},
+    Op {kind:6,arg:0,depth:0},Op {kind:4,arg:32,depth:0},
+    Op {kind:5,arg:32,depth:32},Op {kind:6,arg:0,depth:0}],
+    [48,48,48,48,32,32,32,0,32,32,32],[0u8;11],0,true) admits true;
+example certify([Op {kind:4,arg:16,depth:0},Op {kind:3,arg:4,depth:16},
+    Op {kind:5,arg:16,depth:16},Op {kind:6,arg:0,depth:0},
+    Op {kind:2,arg:6,depth:0},Op {kind:7,arg:7,depth:0},Op {kind:7,arg:8,depth:0},
+    Op {kind:6,arg:0,depth:0},Op {kind:4,arg:32,depth:0},
+    Op {kind:5,arg:32,depth:32},Op {kind:6,arg:0,depth:0}],
+    [47,47,47,47,32,32,32,0,32,32,32],[0u8;11],0,true) forbids true;

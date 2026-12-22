@@ -1,0 +1,152 @@
+use frames::Op;
+use spine::Row;
+use nest::Mark;
+
+// All helper bodies share one closed flow graph with global indices.
+// Repeated calls to one helper share its verified entry.
+#[derive(Copy)]
+pub struct Site {
+    pub key: usize,
+    pub entry: usize,
+}
+
+pub spec fn linked(s: Site, key: int, p: Seq<Op>, b: Seq<usize>, room: int) -> bool {
+    s.key == key
+        && p.len() == b.len()
+        && s.entry < p.len()
+        && p[s.entry].depth == 0
+        && b[s.entry] <= room
+}
+
+pub spec fn outer(
+    rows: Seq<Row>,
+    marks: Seq<Mark>,
+    sites: Seq<Site>,
+    p: Seq<Op>,
+    b: Seq<usize>,
+    room: int,
+    i: int,
+) -> bool
+    requires 0 <= i && i < rows.len() && rows.len() == marks.len() && rows.len() == sites.len()
+{
+    rows[i].kind != 8 || marks[i].event == 2 || linked(sites[i], rows[i].arg as int, p, b, room)
+}
+
+pub spec fn inner(sites: Seq<Site>, p: Seq<Op>, b: Seq<usize>, room: int, i: int) -> bool
+    requires 0 <= i && i < sites.len()
+{
+    !gate::opaque(i) || linked(sites[i], i, p, b, room - 128)
+}
+
+// Return the extra reserve on top of the dispatch graph. MAX rejects.
+// The helper itself holds 128 bytes while an inner call is active.
+pub fn verify(
+    rows: &[Row],
+    marks: &[Mark],
+    direct: &[Site],
+    nested: &[Site],
+    p: &[Op],
+    b: &[usize],
+) -> usize
+    ensures result != usize::MAX
+        ==> 128 <= result
+            && rows.len() > 0
+            && rows.len() == marks.len()
+            && direct.len() == rows.len()
+            && nested.len() == 146
+            && p.len() == b.len()
+    ensures result != usize::MAX ==> forall |i in 0..p.len()| flow::local(p, b, i as int)
+    ensures result != usize::MAX ==> forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    ensures result != usize::MAX ==> forall |i in 0..p.len()| flow::fits(p, i as int)
+    ensures result != usize::MAX ==> rows[0].depth == 0 && rows[0].base == 0 && marks[0].phase == 0
+    ensures result != usize::MAX ==> forall |i in 0..rows.len()| spine::sites(rows, i as int)
+    ensures result != usize::MAX ==> forall |i in 0..rows.len()| spine::linear(rows, i as int)
+    ensures result != usize::MAX ==> forall |i in 0..rows.len()| spine::cross(rows, i as int)
+    ensures result != usize::MAX ==> forall |i in 0..rows.len()| nest::shape(rows, marks, i as int)
+    ensures result != usize::MAX
+        ==> forall |i in 0..rows.len()| outer(rows, marks, direct, p, b, result as int, i as int)
+    ensures result != usize::MAX
+        ==> forall |i in 0..nested.len()| inner(nested, p, b, result as int, i as int);
+
+pub fn fits(extra: usize, seed: u32, limit: u32, live: usize, capacity_bytes: usize) -> bool
+    ensures result
+        == (128 <= extra
+            && extra != usize::MAX
+            && live + 736 + 496 * nest::bound(seed as int, limit as int) + extra <= capacity_bytes);
+
+example fits(192, 0, 4, 32, 2448) == true;
+example fits(192, 0, 4, 32, 2447) != true;
+example fits(128, 0, 1, 0, 864) == true;
+example fits(127, 0, 1, 0, 864) != true;
+example verify([], [], [], [], [], []) admits 18446744073709551615;
+example verify([], [], [], [], [], []) forbids 128;
+
+// One half-open region for each transition, empty except at a
+// completed admission. The final active site has no continuation yet.
+pub spec fn recorded(v: Seq<usize>, lo: int, hi: int, d: int, limit: int) -> bool {
+    0 <= lo
+        && lo < hi
+        && hi <= v.len()
+        && hi - lo <= 146
+        && v[lo] == 0
+        && v[hi - 1] == 112
+        && (forall |i in lo + 1..hi| gate::edge(d, limit, v[i - 1] as int, v[i] as int))
+}
+
+pub spec fn matched(
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    cuts: Seq<usize>,
+    v: Seq<usize>,
+    k: int,
+) -> bool
+    requires 1 <= k && k < h.len() && h.len() == d.len() && h.len() == cuts.len()
+{
+    h[k - 1] < a.len()
+        && (if a[h[k - 1]].event == 2 {
+            recorded(v, cuts[k - 1] as int, cuts[k] as int, d[k - 1] as int, limit)
+        } else {
+            cuts[k - 1] == cuts[k]
+        })
+}
+
+pub fn joined(
+    rows: &[Row],
+    marks: &[Mark],
+    h: &[usize],
+    link: &[usize],
+    d: &[u32],
+    limit: u32,
+    cuts: &[usize],
+    v: &[usize],
+) -> bool
+    ensures result
+        ==> rows.len() == marks.len()
+            && h.len() > 0
+            && h.len() == d.len()
+            && h.len() == link.len()
+            && cuts.len() == h.len()
+    ensures result ==> h[0] == 0 && link[0] == 0
+    ensures result ==> forall |i in 0..h.len()| h[i] < rows.len()
+    ensures result ==> forall |i in 1..h.len()| spine::dynamic(rows, h, link, i as int)
+    ensures result ==> cuts[0] == 0 && cuts[cuts.len() - 1] == v.len()
+    ensures result
+        ==> forall |i in 1..h.len()| matched(marks, h, d, limit as int, cuts, v, i as int)
+    ensures result
+        ==> forall |i in 1..h.len()| nest::memory(rows, marks, h, link, d, limit as int, i as int)
+    ensures result
+        ==> spine::rounds(rows, h, h.len() - 1) <= nest::bound(d[0] as int, limit as int);
+
+example joined(
+    [Row { kind: 6, arg: 0, depth: 0, base: 0 }],
+    [Mark { phase: 0, event: 0 }],
+    [0],
+    [0],
+    [0],
+    1,
+    [0],
+    [],
+) admits true;
+example joined([], [], [], [], [], 1, [], []) forbids true;

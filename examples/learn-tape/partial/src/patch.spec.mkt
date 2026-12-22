@@ -1,0 +1,366 @@
+use tape::Sample;
+use tape::Rule;
+use tape::Report;
+use tape::Cursor;
+
+pub spec fn hit(log: Seq<Sample>, i: int, q: int, v: int) -> bool {
+    if i < 0 || i >= log.len() { false } else { log[i].state == q && log[i].read == v }
+}
+
+pub spec fn home(q: int, v: int, n: int) -> int {
+    if n <= 0 { 0 } else { (q * 257 + v) % n }
+}
+
+pub spec fn count(log: Seq<Sample>, d: Seq<usize>) -> int {
+    if d.len() == 0 { log.len() } else { d.len() }
+}
+
+pub spec fn entry(d: Seq<usize>, p: int) -> int {
+    if p < 0 || p >= d.len() { p } else { d[p] as int }
+}
+
+pub spec fn next(p: int, n: int) -> int {
+    if p + 1 == n { 0 } else { p + 1 }
+}
+
+pub spec fn probe(log: Seq<Sample>, d: Seq<usize>, q: int, v: int, p: int, f: int) -> int
+    decreases f
+{
+    if f <= 0 {
+        log.len()
+    } else {
+        let i = entry(d, p);
+        if i >= log.len() {
+            log.len()
+        } else if hit(log, i, q, v) {
+            i
+        } else {
+            probe(log, d, q, v, next(p, count(log, d)), f - 1)
+        }
+    }
+}
+
+pub spec fn lookup(log: Seq<Sample>, d: Seq<usize>, q: int, v: int) -> int {
+    probe(log, d, q, v, home(q, v, d.len()), count(log, d))
+}
+
+pub fn locate(log: &[Sample], d: &[usize], q: usize, v: u8) -> usize
+    ensures result == lookup(log, d, q as int, v as int)
+    ensures result <= log.len()
+    ensures result < log.len() ==> hit(log, result as int, q as int, v as int);
+example locate([], [], 2, 0) admits 0;
+example locate([], [], 2, 0) forbids 1;
+
+pub spec fn covers(log: Seq<Sample>, i: int, more: Seq<Sample>, j: int) -> bool {
+    if i < 0 || i >= log.len() || j < 0 || j >= more.len() {
+        false
+    } else {
+        hit(more, j, log[i].state as int, log[i].read as int)
+            && tape::same(log[i].rule, more[j].rule)
+    }
+}
+
+pub spec fn fits(log: Seq<Sample>, d: Seq<usize>, k: int, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else {
+        log[i].state != usize::MAX
+            && log[i].read < k
+            && log[i].rule.write < k
+            && log[i].rule.direction <= 2
+            && covers(log, i, log, lookup(log, d, log[i].state as int, log[i].read as int))
+    }
+}
+
+/// Fit an index with one slot per distinct key or more.
+/// An empty index selects direct scan. Discard the index on rejection.
+pub fn learn(log: &[Sample], k: usize, d: &mut [usize]) -> bool
+    ensures result ==> k > 0 && k <= 256
+    ensures result ==> forall |i in 0..log.len()| fits(log, d, k as int, i);
+example learn([], 1, [] => []) admits true;
+example learn([], 257, [] => []) forbids true;
+
+pub spec fn read_at(x: Seq<u8>, o: int, h: Seq<int>) -> int {
+    tape::cell(x, o, h, h.len(), tape::location(h, o))
+}
+
+// Only append actions witnessed by a row with this exact key.
+// Missing evidence leaves the action history unchanged.
+pub spec fn tick(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    o: int,
+    h: Seq<int>,
+) -> Seq<int> {
+    let q = tape::state(h, start);
+    let v = read_at(x, o, h);
+    let i = lookup(log, d, q, v);
+    if q == usize::MAX || v < 0 || v >= k {
+        h
+    } else if i < 0 || i >= log.len() {
+        h
+    } else if !hit(log, i, q, v) {
+        h
+    } else {
+        tape::append(h, log[i].rule)
+    }
+}
+
+pub spec fn trace(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    o: int,
+    n: int,
+) -> Seq<int>
+    decreases n
+{
+    if n <= 0 {
+        Seq::empty()
+    } else {
+        tick(log, d, k, x, start, o, trace(log, d, k, x, start, o, n - 1))
+    }
+}
+
+pub spec fn published(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    o: int,
+    out: Seq<u8>,
+    i: int,
+) -> bool {
+    if i < 0 || i >= out.len() {
+        true
+    } else {
+        out[i] == tape::output(trace(log, d, k, x, start, o, i + 1))
+    }
+}
+
+pub spec fn unknown(log: Seq<Sample>, d: Seq<usize>, k: int, work: Seq<u8>, z: Cursor) -> bool {
+    if z.pos >= work.len() {
+        false
+    } else {
+        z.control != usize::MAX
+            && work[z.pos] < k
+            && lookup(log, d, z.control as int, work[z.pos] as int) == log.len()
+    }
+}
+
+pub spec fn at_edge(log: Seq<Sample>, i: int, k: int, work: Seq<u8>, z: Cursor, code: int) -> bool {
+    if z.pos >= work.len() || z.control == usize::MAX || i < 0 || i >= log.len() {
+        false
+    } else {
+        work[z.pos] < k
+            && hit(log, i, z.control as int, work[z.pos] as int)
+            && ((code == 2 && z.pos == 0 && log[i].rule.direction == 1)
+                || (code == 3 && z.pos + 1 == work.len() && log[i].rule.direction == 2))
+    }
+}
+
+pub spec fn blocked(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    work: Seq<u8>,
+    z: Cursor,
+    code: int,
+) -> bool {
+    if z.pos >= work.len() {
+        false
+    } else {
+        at_edge(log, lookup(log, d, z.control as int, work[z.pos] as int), k, work, z, code)
+    }
+}
+
+/// Code 5 requests evidence for the current (control, symbol).
+pub fn run(
+    log: &[Sample],
+    d: &[usize],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report
+    ensures result.code <= 5 && result.cursor.steps <= limit
+    ensures result.code == 0 ==> result.cursor.steps == limit
+    ensures result.code == 1 ==> result.cursor.control == usize::MAX
+    ensures result.code == 2 || result.code == 3
+        ==> blocked(log, d, k as int, work, result.cursor, result.code as int)
+    ensures result.code == 5
+        ==> result.cursor.steps < limit && unknown(log, d, k as int, work, result.cursor)
+    ensures tape::tracks(
+        trace(log, d, k as int, old(work), start as int, origin as int, result.cursor.steps as int),
+        start as int,
+        origin as int,
+        result.cursor,
+    )
+    ensures tape::inside(
+        trace(log, d, k as int, old(work), start as int, origin as int, result.cursor.steps as int),
+        origin as int,
+        work.len(),
+    )
+    ensures forall |j in 0..work.len()|
+        tape::live(
+            old(work),
+            origin as int,
+            trace(
+                log,
+                d,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            work,
+            j,
+        )
+    ensures forall |j in 0..result.cursor.steps|
+        published(log, d, k as int, old(work), start as int, origin as int, out, j)
+    ensures forall |j in 0..out.len()| j >= result.cursor.steps ==> out[j] == old(out)[j];
+
+example run([], [], 1, 0, 0, [0] => [0], 1, [83] => [83]) admits Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 5,
+};
+example run([], [], 1, 0, 0, [0] => [0], 1, [83] => [83]) forbids Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 0,
+};
+
+/// Recheck the index and a supplied complete teacher. Code 6 rejects
+/// the evidence before a single byte of caller state is changed.
+pub fn certified(
+    t: &[Rule],
+    log: &[Sample],
+    d: &[usize],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report
+    ensures result.code <= 6 && result.cursor.steps <= limit
+    ensures result.code == 2
+        ==> tape::location(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps + 1,
+            ),
+            origin as int,
+        )
+            == -1
+    ensures result.code == 3
+        ==> tape::location(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps + 1,
+            ),
+            origin as int,
+        )
+            == work.len()
+    ensures result.code == 6 ==> result.cursor.steps == 0
+    ensures result.code == 6 ==> forall |j in 0..work.len()| work[j] == old(work)[j]
+    ensures result.code == 0 ==> result.cursor.steps == limit
+    ensures result.code == 1 ==> result.cursor.control == usize::MAX
+    ensures result.code == 5
+        ==> result.cursor.steps < limit && unknown(log, d, k as int, work, result.cursor)
+    ensures result.code == 5 ==> result.cursor.pos < work.len()
+    ensures result.code == 5
+        ==> forall |i in 0..log.len()|
+            !hit(log, i, result.cursor.control as int, work[result.cursor.pos] as int)
+    ensures result.code != 6 ==> forall |i in 0..log.len()| tape::observed(log, k as int, t, i)
+    ensures result.code != 6
+        ==> tape::tracks(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            start as int,
+            origin as int,
+            result.cursor,
+        )
+    ensures result.code != 6
+        ==> tape::inside(
+            tape::history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            origin as int,
+            work.len(),
+        )
+    ensures result.code != 6
+        ==> forall |j in 0..work.len()|
+            tape::live(
+                old(work),
+                origin as int,
+                tape::history(
+                    t,
+                    k as int,
+                    old(work),
+                    start as int,
+                    origin as int,
+                    result.cursor.steps as int,
+                ),
+                work,
+                j,
+            )
+    ensures result.code != 6
+        ==> forall |j in 0..result.cursor.steps|
+            tape::published(t, k as int, old(work), start as int, origin as int, out, j)
+    ensures forall |j in 0..out.len()| j >= result.cursor.steps ==> out[j] == old(out)[j];
+
+example certified([], [], [], 1, 0, 0, [0] => [0], 1, [83] => [83]) admits Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 6,
+};
+example certified([], [], [], 1, 0, 0, [0] => [0], 1, [83] => [83]) forbids Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 0,
+};
+
+pub spec fn retained(log: Seq<Sample>, more: Seq<Sample>, b: Seq<usize>, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else {
+        covers(log, i, more, lookup(more, b, log[i].state as int, log[i].read as int))
+    }
+}
+
+/// Check a replacement index against all previously learned evidence.
+pub fn retains(log: &[Sample], more: &[Sample], b: &[usize]) -> bool
+    ensures result ==> forall |i in 0..log.len()| retained(log, more, b, i);
+
+example retains([], [], []) admits true;
+example retains(
+    [Sample { state: 0, read: 0, rule: Rule { next: 1, write: 1, direction: 1, emit: 2 } }],
+    [],
+    [],
+) forbids true;

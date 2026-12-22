@@ -1,0 +1,141 @@
+/// Starting from seed*x + base, apply feedback*c + clock*i + input*x + bias
+/// for i = 0, ..., count - 1. The parameter x is constant throughout a run.
+#[derive(Copy)]
+pub struct Loop {
+    pub seed: i16,
+    pub base: i16,
+    pub feedback: i16,
+    pub clock: i16,
+    pub input: i16,
+    pub bias: i16,
+}
+
+/// A candidate invariant has the form c(i,x) = slope*i + weight*x + offset.
+#[derive(Copy)]
+pub struct Rule {
+    pub slope: i16,
+    pub weight: i16,
+    pub offset: i16,
+}
+
+/// Check initialization and equate all three coefficients of the successor.
+/// The advance lemma in carry.proof.mkt lifts these equalities to any i and x.
+pub fn proves(t: Loop, p: Rule) -> bool
+    ensures t.seed == p.weight && t.base == p.offset
+          && t.feedback * p.slope + t.clock == p.slope
+          && t.feedback * p.weight + t.input == p.weight
+          && t.feedback * p.offset + t.bias == p.offset + p.slope ==> result
+    ensures result ==> t.seed == p.weight && t.base == p.offset
+    ensures result ==> t.feedback * p.slope + t.clock == p.slope
+    ensures result ==> t.feedback * p.weight + t.input == p.weight
+    ensures result ==> t.feedback * p.offset + t.bias == p.offset + p.slope;
+
+/// Evaluate an affine expression. For equivalence to a specific loop use a
+/// rule returned by discover or accepted by proves for that loop.
+pub fn direct(p: Rule, x: u32, count: u32) -> i64
+    ensures result == p.slope * count + p.weight * x + p.offset;
+
+/// Run the original recurrence. The witness p occurs only in proof terms.
+/// The postcondition matches direct for all u32 counts and parameters.
+pub fn iterate(t: Loop, p: Rule, x: u32, count: u32) -> i64
+    requires t.seed == p.weight && t.base == p.offset
+    requires t.feedback * p.slope + t.clock == p.slope
+    requires t.feedback * p.weight + t.input == p.weight
+    requires t.feedback * p.offset + t.bias == p.offset + p.slope
+    ensures result == p.slope * count + p.weight * x + p.offset;
+
+/// An observed step maps (i, x, before) to (i+1, x, after).
+#[derive(Copy)]
+pub struct Transition {
+    pub i: u16,
+    pub x: u16,
+    pub before: i32,
+    pub after: i32,
+}
+
+/// Infer a rule from a trace with at least two distinct parameter values.
+/// Return None for ambiguous, unrepresentable, inconsistent or noninductive
+/// fits. Accepted rules both explain every sample and satisfy the loop proof.
+pub fn discover(t: Loop, observations: &[Transition]) -> Option<Rule>
+    ensures observations.len() < 2 ==> result == None
+    ensures match result {
+        Some(p) => t.seed == p.weight && t.base == p.offset
+            && t.feedback * p.slope + t.clock == p.slope
+            && t.feedback * p.weight + t.input == p.weight
+            && t.feedback * p.offset + t.bias == p.offset + p.slope,
+        None => true,
+    }
+    ensures match result {
+        Some(p) => forall |j in 0..observations.len()|
+            observations[j].before == p.slope * observations[j].i + p.weight * observations[j].x + p.offset
+            && observations[j].after == observations[j].before + p.slope,
+        None => true,
+    };
+
+example proves(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+               Rule { slope: 3, weight: 5, offset: 7 }) admits true;
+example proves(Loop { seed: 5, base: 7, feedback: 2, clock: -2, input: -4, bias: -10 },
+               Rule { slope: 3, weight: 5, offset: 7 }) forbids true;
+
+example direct(Rule { slope: 3, weight: 5, offset: 7 }, 4, 2) admits 33;
+example direct(Rule { slope: 3, weight: 5, offset: 7 }, 4, 2) forbids 36;
+
+example iterate(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                Rule { slope: 3, weight: 5, offset: 7 }, 4, 2) admits 33;
+example iterate(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                Rule { slope: 3, weight: 5, offset: 7 }, 4, 2) forbids 32;
+
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 5, x: 1, before: 27, after: 30 }])
+    admits Some(Rule { slope: 3, weight: 5, offset: 7 });
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -2, input: -4, bias: -10 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 5, x: 1, before: 27, after: 30 }])
+    forbids Some(Rule { slope: 3, weight: 5, offset: 7 });
+
+example discover(Loop { seed: -2, base: 11, feedback: -1, clock: -14, input: -4, bias: 15 },
+                 [Transition { i: 0, x: 1, before: 9, after: 2 },
+                  Transition { i: 1, x: 4, before: -4, after: -11 },
+                  Transition { i: 9, x: 3, before: -58, after: -65 }])
+    admits Some(Rule { slope: -7, weight: -2, offset: 11 });
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 3, x: 4, before: 36, after: 39 },
+                  Transition { i: 5, x: 1, before: 27, after: 30 }])
+    admits Some(Rule { slope: 3, weight: 5, offset: 7 });
+
+// Ambiguous, inconsistent, fractional or out-of-range fits must be rejected.
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 }, [])
+    admits None;
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 3, x: 4, before: 36, after: 39 }]) admits None;
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 5, x: 1, before: 27, after: 30 },
+                  Transition { i: 3, x: 4, before: 36, after: 40 }]) admits None;
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 5, x: 1, before: 26, after: 29 }]) admits None;
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 },
+                 [Transition { i: 65535, x: 0, before: -2147483648, after: 2147483647 },
+                  Transition { i: 5, x: 1, before: 27, after: 30 }]) admits None;
+
+// Adding i + x - 6 to the teacher matches these samples but fails induction.
+example discover(Loop { seed: 5, base: 7, feedback: 2, clock: -2, input: -4, bias: -10 },
+                 [Transition { i: 2, x: 4, before: 33, after: 36 },
+                  Transition { i: 5, x: 1, before: 27, after: 30 }]) admits None;
+
+example discover(Loop { seed: 1, base: 0, feedback: 1, clock: 0, input: 0, bias: -32768 },
+                 [Transition { i: 65535, x: 0, before: -2147450880, after: -2147483648 },
+                  Transition { i: 0, x: 65535, before: 65535, after: 32767 }])
+    admits Some(Rule { slope: -32768, weight: 1, offset: 0 });
+
+// Values that would wrap to a valid rule if the coefficient narrowing were unchecked.
+example discover(Loop { seed: 0, base: 0, feedback: 1, clock: 0, input: 0, bias: 0 },
+                 [Transition { i: 0, x: 0, before: 0, after: 0 },
+                  Transition { i: 0, x: 1, before: 65536, after: 65536 }]) admits None;
+example discover(Loop { seed: 0, base: 0, feedback: 1, clock: 0, input: 0, bias: 0 },
+                 [Transition { i: 0, x: 0, before: 65536, after: 65536 },
+                  Transition { i: 0, x: 1, before: 65536, after: 65536 }]) admits None;

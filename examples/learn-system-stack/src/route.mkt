@@ -1,0 +1,65 @@
+fn straight(p: &[Step], i: usize, limit: usize) -> bool
+    requires i < p.len()
+    ensures result ==> local(p,i as int,limit as int)
+{
+    let x = p[i];
+    if x.depth > limit || x.kind > 9 { return false; }
+    if x.kind == 9 || x.kind == 1 { return true; }
+    if x.kind >= 6 { return x.depth == 0; }
+    if i+1 >= p.len() { return false; }
+    let d = p[i+1].depth;
+    if x.kind == 4 { return x.arg <= limit - x.depth && d == x.depth + x.arg; }
+    if x.kind == 5 { return x.arg <= x.depth && d == x.depth - x.arg; }
+    d == x.depth
+}
+
+fn jump(p: &[Step], i: usize) -> bool
+    requires i < p.len()
+    ensures result ==> target(p,i as int)
+{
+    let x = p[i];
+    if x.kind == 1 || x.kind == 2 || x.kind == 7 {
+        return x.arg < p.len() && p[x.arg].depth == x.depth;
+    }
+    true
+}
+
+pub fn check(p: &[Step], limit: usize, live: usize, closed: bool) -> bool {
+    if p.len() == 0 || p[0].depth != 0 { return false; }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| local(p,j as int,limit as int)
+        invariant forall |j in 0..i| target(p,j as int)
+        invariant forall |j in 0..i| gate(p,j as int,live as int,closed)
+        decreases p.len()-i
+    {
+        if !straight(&p,i,limit) || !jump(&p,i) { return false; }
+        if (p[i].kind == 3 || p[i].kind >= 8) && (closed || p[i].depth > live) { return false; }
+        proof { assert gate(p,i as int,live as int,closed); }
+        i = i+1;
+    }
+    true
+}
+
+pub fn compose(visitor: usize, caller: usize, zone: usize, live: usize,
+               closed: bool, extra: Option<usize>) -> Option<usize> {
+    if zone > usize::MAX-caller { return None; }
+    let mut limit = caller+zone;
+    if limit < visitor { limit = visitor; }
+    if closed { return Some(limit); }
+    let e = match extra {
+        Some(v) => v,
+        None => { return None; },
+    };
+    if live > usize::MAX-caller || e > usize::MAX-(caller+live) { return None; }
+    let internal = caller+live+e;
+    if limit < internal { limit = internal; }
+    Some(limit)
+}
+
+pub fn visible(visitor: usize, caller: usize, peak: usize, live: usize) -> Option<[usize;2]> {
+    if live > peak || caller > visitor || peak > usize::MAX-caller { return None; }
+    let cap = if visitor > caller+peak { visitor } else { caller+peak };
+    Some([cap,caller+live])
+}

@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from rust_lexical import closing, ident, tokens as lex_tokens
-from runtime_entry import MACHINE_INIT
+from runtime_entry import INTERPRETER_INIT, MACHINE_FROM_API, MACHINE_INIT
 from runtime_frames import GHOST_BODY
 from source_mutations import check_mutations
 
@@ -82,8 +82,6 @@ def named(toks, words, core_file=None):
     return None
 
 
-CONSTRUCTOR = """Interpreter { program, limits: Limits::default(), explicit_call_depth: false, check_contracts: true,
-    constants: OnceLock::new(), coverage: None, options: RunOptions::default(), }"""
 MACHINE_SIG = """pub(crate) fn with_options(p: &'p Program, limits: Limits, check: bool,
     coverage: Option<&'p crate::ExecutionCoverage>, options: &RunOptions,) -> Self {"""
 
@@ -94,9 +92,10 @@ def cache(api, interp):
     `Self { .. }`."""
     toks = tokens(api)
     limit_sig = "pub fn with_limits(mut self, limits: Limits) -> Self {"
-    exact(api, limit_sig, """self.explicit_call_depth = true; if self.limits != limits { self.constants.take(); self.limits = limits; }
+    exact(api, limit_sig, """self.explicit_call_depth = true;
+        if self.limits != limits { self.constants.take(); self.limits = limits; }
         self""", "invalidation of cached constants")
-    exact(api, "pub(crate) fn unvalidated(program: &'p Program) -> Self {", CONSTRUCTOR, "initializer")
+    exact(api, "pub(crate) fn unvalidated(program: &'p Program) -> Self {", INTERPRETER_INIT, "initializer")
     allowed = set()
     for signature in ("pub fn check_constants(&self) -> Result<ConstantsReport, Error> {", limit_sig):
         sig = tokens(signature)
@@ -111,7 +110,7 @@ def cache(api, interp):
         other = tokens(text)
         if name != "lib.rs" and any(other[i:i + 2] == [".", "constants"] for i in range(len(other) - 1)):
             raise ValueError(f"interpreter constants cache is used in makoto-interp/{name}")
-        ctor = tokens(CONSTRUCTOR)
+        ctor = tokens(INTERPRETER_INIT)
         for i in range(len(other) - 1):
             if other[i:i + 2] == ["Interpreter", "{"] and other[i:i + len(ctor)] != ctor:
                 raise ValueError(f"unreviewed Interpreter construction or pattern in makoto-interp/{name}")
@@ -169,6 +168,7 @@ def source_facts(api, machine, core, interp):
         "interpreter fields",
     )
     cache(api, interp)
+    exact(api, "fn machine(&self) -> exec::Machine<'_> {", MACHINE_FROM_API, "per-call machine options")
     exact(machine, MACHINE_SIG, MACHINE_INIT, "initial machine state")
     reduction(machine, interp)
     exact(
@@ -388,8 +388,15 @@ def refusals(kernel):
         ("machine", None, "fn leak(i: &crate::Interpreter) -> bool { i.constants.get().is_some() }",
          "another interpreter file reads the cache"),
         ("machine", "layouts: crate::layout::Layouts::default(),", "", "missing layout cache initializer"),
+        ("machine", "failure_positions: None,", "failure_positions: Some(&[1]),",
+         "a call starts with injected allocation failures"),
+        ("api", "explicit_call_depth: false,", "explicit_call_depth: true,", "a changed default depth policy"),
+        ("api", "self.explicit_call_depth = true;", "", "an explicit limit is ignored"),
+        ("api", "machine.explicit_call_depth = self.explicit_call_depth;", "",
+         "the interpreter depth policy is not transferred"),
         ("api", "self.constants.take();", "", "cached constants survive changed limits"),
         ("core", None, "use std::sync::Mutex;", "a Rust mutex rather than a Core type tag"),
+        ("core", None, "struct Trace(std::cell::RefCell<Vec<LocalId>>);", "a slot trace uses interior mutability"),
         ("core", None, "use std::sync::atomic::AtomicU64;", "a Rust atomic rather than a Core operation tag"),
         ("core", None, "static mut SHARED: u8 = 0;", "the Core program gains global mutable state"),
         ("kernel", ".map_err(|e| e.to_string())?;\n    match run.outcome", ".unwrap();\n    match run.outcome",

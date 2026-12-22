@@ -1,0 +1,117 @@
+pub fn joined(x: &[u8], out: &mut [u16]) {
+    if x.len() != out.len() {
+        return;
+    }
+    let mut carry = 0u16;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len() && x.len() == out.len()
+        invariant carry <= 255
+        invariant carry == prefix(x@.subrange(0, i))
+        invariant forall |k in 0..i| out[k] == prefix(x@.subrange(0, k + 1))
+        decreases x.len() - i
+    {
+        let v = carry + (x[i] as u16) * 2;
+        carry = if v > 255 { 255u16 } else { v };
+        proof {
+            assert carry == prefix(x@.subrange(0, i + 1));
+        }
+        out[i] = carry;
+        i = i + 1;
+    }
+}
+
+pub fn split(x: &[u8], out: &mut [u16]) {
+    if x.len() != out.len() {
+        return;
+    }
+    let mut j: usize = 0;
+    while j < x.len()
+        invariant j <= x.len() && x.len() == out.len()
+        invariant forall |k in 0..j| out[k] == x[k] * 2
+        decreases x.len() - j
+    {
+        out[j] = (x[j] as u16) * 2;
+        j = j + 1;
+    }
+
+    let mut carry = 0u16;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len() && x.len() == out.len()
+        invariant carry <= 255
+        invariant carry == prefix(x@.subrange(0, i))
+        invariant forall |k in 0..i| out[k] == prefix(x@.subrange(0, k + 1))
+        invariant forall |k in i..out.len()| out[k] == x[k] * 2
+        decreases x.len() - i
+    {
+        let cell = out[i];
+        proof { assert cell == x[i] * 2; }
+        let v = carry + cell;
+        carry = if v > 255 { 255u16 } else { v };
+        proof {
+            assert carry == prefix(x@.subrange(0, i + 1));
+        }
+        out[i] = carry;
+        i = i + 1;
+    }
+}
+
+pub fn fast(x: &[u8], out: &mut [u16]) {
+    if x.len() != out.len() {
+        return;
+    }
+    let mut carry = 0u16;
+    let mut i: usize = 0;
+    while i < x.len() && carry < 255
+        invariant i <= x.len() && x.len() == out.len()
+        invariant carry <= 255
+        invariant carry == prefix(x@.subrange(0, i))
+        invariant forall |k in 0..i| out[k] == prefix(x@.subrange(0, k + 1))
+        decreases x.len() - i
+    {
+        let v = carry + (x[i] as u16) * 2;
+        carry = if v > 255 { 255u16 } else { v };
+        proof {
+            assert carry == prefix(x@.subrange(0, i + 1));
+        }
+        out[i] = carry;
+        i = i + 1;
+    }
+    if i == x.len() {
+        return;
+    }
+    while i < x.len()
+        invariant i <= x.len() && x.len() == out.len()
+        invariant prefix(x@.subrange(0, i)) == 255
+        invariant forall |k in 0..i| out[k] == prefix(x@.subrange(0, k + 1))
+        decreases x.len() - i
+    {
+        proof {
+            assert prefix(x@.subrange(0, i + 1)) == (if x[i] * 2 + 255 > 255 { 255 } else { x[i] * 2 + 255 });
+            assert prefix(x@.subrange(0, i + 1)) == 255;
+        }
+        out[i] = 255;
+        i = i + 1;
+    }
+}
+
+// Compare the complete buffers, including any unchanged suffix.
+pub fn equivalent(x: &[u8], a: &mut [u16], b: &mut [u16], c: &mut [u16]) {
+    if x.len() != a.len() {
+        split(&x, &mut a);
+        joined(&x, &mut b);
+        fast(&x, &mut c);
+        return;
+    }
+    split(&x, &mut a);
+    joined(&x, &mut b);
+    proof {
+        assert forall |k in 0..a.len()| a[k] == b[k];
+    }
+    fast(&x, &mut c);
+    proof {
+        assert x.len() == c.len();
+        assert forall |k in 0..a.len()| a[k] == c[k];
+    }
+}

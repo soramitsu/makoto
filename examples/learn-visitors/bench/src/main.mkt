@@ -1,0 +1,119 @@
+use walk::Tree;
+
+// Allocate before timing. A failed child allocation cancels the run.
+fn branch(depth: u64) -> Option<Box<Tree>>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 {
+        return box_try_new(Tree { supply: 1, demand: 1, left: None, right: None });
+    }
+    let left = match branch(depth - 1) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let right = match branch(depth - 1) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    box_try_new(Tree { supply: 1, demand: 1, left: Some(left), right: Some(right) })
+}
+
+fn valid(n: &Tree, fuel: u64, a: u8, b: u8) -> bool {
+    let expected = (a as u64) + (b as u64) * 256u64;
+    let full = walk::teacher(&n, fuel);
+    let fast = walk::packed(&n, fuel);
+    full == expected && fast == expected
+}
+
+fn batch(n: &Tree, fast: bool, calls: usize, code: &mut u64) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let mut sum = 0u64;
+    let begin = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let depth = if i % 2 == 0 { 7u64 } else { u64::MAX };
+        let value = if fast {
+            walk::packed(&n, depth)
+        } else {
+            walk::teacher(&n, depth)
+        };
+        sum = (sum *% 31u64) +% value;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    code = sum;
+    if begin < 0 || end <= begin { return 0; }
+    end - begin
+}
+
+fn expected(root: u8, children: u16) -> u8
+    requires children <= 254
+{
+    let total = (root as u16) + children;
+    if total > 255 { 255u8 } else { total as u8 }
+}
+
+fn measure(a: u8, b: u8, calls: usize) -> bool
+    uses alloc, io, time
+{
+    let left = match branch(6) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let right = match branch(6) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let n = Tree { supply: a, demand: b, left: Some(left), right: Some(right) };
+    if !valid(&n, 0, 0, 0) || !valid(&n, 1, a, b) ||
+       !valid(&n, 7, expected(a, 126), expected(b, 126)) ||
+       !valid(&n, 8, expected(a, 254), expected(b, 254)) ||
+       !valid(&n, u64::MAX, expected(a, 254), expected(b, 254)) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let mut first = 0u64;
+        let mut second = 0u64;
+        let fast_first = i % 2 == 1;
+        let t1 = batch(&n, fast_first, calls, &mut first);
+        let t2 = batch(&n, !fast_first, calls, &mut second);
+        if t1 <= 0 || t2 <= 0 || first != second { return false; }
+        print_uint(a as u64);
+        print_str(",");
+        print_uint(b as u64);
+        print_str(",");
+        print_uint(i as u64);
+        if fast_first { print_str(",fast,"); } else { print_str(",full,"); }
+        print_uint(calls as u64);
+        print_str(",");
+        print_int(if fast_first { t2 } else { t1 });
+        print_str(",");
+        print_int(if fast_first { t1 } else { t2 });
+        print_str(",");
+        print_uint(first);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    print_str("supply,demand,pair,first,calls,full_ms,fast_ms,checksum");
+    println();
+    if !measure(0, 0, 65536) { return 1; }
+    if !measure(255, 0, 65536) { return 2; }
+    if !measure(200, 200, 65536) { return 3; }
+    if !measure(255, 255, 4194304) { return 4; }
+    0
+}

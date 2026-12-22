@@ -101,6 +101,92 @@ fn pass(width: usize, depth: usize) -> Network {
 }
 
 #[test]
+fn signed_outputs_share_eight_layers_at_a_root_and_every_vertex() {
+    use makoto_learn::hidden_graph::Scope;
+    let base = pass(2, 8);
+    let mut model = MultiNetwork {
+        node_weights: base.node_weights,
+        edge_weights: base.edge_weights,
+        layers: base.layers,
+        readout: vec![vec![1, 0], vec![0, 1], vec![1, -1]],
+        bias: vec![0, 0, 19],
+    };
+    model.layers[7].incoming[0] = vec![1, -1];
+    let graph = Graph {
+        nodes: vec![vec![21, 3], vec![11, 14], vec![81, 20]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+        edge_features: vec![],
+        root: 1,
+    };
+    for rooted in [true, false] {
+        let mut names = vec!["a", "b", "src", "dst"];
+        let mut params = "a: &[u8], b: &[u8], src: &[u32], dst: &[u32]".to_owned();
+        let col = |xs: &[i128], ty| Value::Array(xs.iter().map(|&x| Value::int(x, ty)).collect());
+        let mut args = vec![
+            col(&[21, 11, 81], IntTy::U8),
+            col(&[3, 14, 20], IntTy::U8),
+            col(&[0, 1, 2], IntTy::U32),
+            col(&[1, 2, 0], IntTy::U32),
+        ];
+        let (ty, zero, scope) = if rooted {
+            names.push("root");
+            params.push_str(", root: u32");
+            args.push(Value::int(graph.root as i128, IntTy::U32));
+            ("u8", "0u8", Scope::Root)
+        } else {
+            ("[u8; 4]", "[0u8; 4]", Scope::Nodes)
+        };
+        let record = ("Totals", vec!["supply", "demand", "balance"]);
+        let (body, _) = emit_multi(
+            &model,
+            &names,
+            "learn",
+            "fallback",
+            (!rooted).then_some(4),
+            Some(&record),
+        )
+        .unwrap();
+        let source = format!(
+            "#[derive(Copy)] struct Totals {{ supply: {ty}, demand: {ty}, balance: {ty}, }}
+             fn fallback({params}) -> Totals {{ Totals {{ supply: {zero}, demand: {zero}, balance: {zero} }} }}
+             fn fitted({params}) -> Totals {{ {body} }}
+             fn main() {{}}"
+        );
+        let p = check_linked_package_as(
+            LanguageProfile::V0_1,
+            &[("src/main.mkt", source.as_bytes())],
+            &Options::default(),
+            &[],
+        )
+        .unwrap()
+        .program;
+        let id = FnId(p.fns.iter().position(|f| f.name.name == "fitted").unwrap() as u32);
+        let makoto_core::Ty::Struct(ty) = p.func(id).ret else {
+            panic!("record")
+        };
+        let rows = model.predict(&graph, scope).unwrap();
+        let fields = (0..3)
+            .map(|c| {
+                if rooted {
+                    Value::int(rows[0][c].into(), IntTy::U8)
+                } else {
+                    col(
+                        &[rows[0][c].into(), rows[1][c].into(), rows[2][c].into(), 0],
+                        IntTy::U8,
+                    )
+                }
+            })
+            .collect();
+        let run = Interpreter::new(&p)
+            .unwrap()
+            .run_function(id, &args, &[], &mut std::io::sink())
+            .unwrap();
+        assert!(run.contracts_ok());
+        assert_eq!(run.outcome, Outcome::Returned(Value::Struct(ty, fields)));
+    }
+}
+
+#[test]
 fn cross_channel_cancellation_retains_large_parallel_sums() {
     let mut model = pass(2, 2);
     model.layers[0].incoming[0] = vec![1, -1];

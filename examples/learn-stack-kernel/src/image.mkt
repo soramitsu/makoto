@@ -1,0 +1,775 @@
+const BAD: usize = usize::MAX;
+
+#[derive(Copy)]
+struct Body {
+    slot: usize,
+    start: usize,
+    words: usize,
+    peak: usize,
+    args: usize,
+    munger: usize,
+}
+
+// Sorted file offsets in the pinned arm64e kernel. Slot 0 denotes a
+// linked helper. args packs sy_arg_bytes and sy_narg as stored on disk.
+fn catalog() -> [Body; 23] {
+    [
+        Body { slot: 0, start: 3690896, words: 14, peak: 384, args: 0, munger: 0 },
+        Body { slot: 0, start: 3690952, words: 82, peak: 352, args: 0, munger: 0 },
+        Body { slot: 0, start: 4119628, words: 37, peak: 16, args: 0, munger: 0 },
+        Body { slot: 0, start: 4844440, words: 56, peak: 32, args: 0, munger: 0 },
+        Body { slot: 372, start: 9234272, words: 7, peak: 0, args: 0, munger: 0 },
+        Body { slot: 312, start: 9234660, words: 22, peak: 32, args: 1835015, munger: 5720088 },
+        Body { slot: 0, start: 9288152, words: 337, peak: 160, args: 0, munger: 0 },
+        Body { slot: 179, start: 9292664, words: 30, peak: 176, args: 2359301, munger: 5720840 },
+        Body { slot: 89, start: 9392056, words: 11, peak: 64, args: 0, munger: 0 },
+        Body { slot: 75, start: 9598916, words: 128, peak: 448, args: 786435, munger: 5719912 },
+        Body { slot: 20, start: 9667252, words: 11, peak: 0, args: 0, munger: 0 },
+        Body { slot: 39, start: 9667296, words: 5, peak: 0, args: 0, munger: 0 },
+        Body { slot: 81, start: 9667316, words: 5, peak: 0, args: 0, munger: 0 },
+        Body { slot: 24, start: 9667512, words: 13, peak: 48, args: 0, munger: 0 },
+        Body { slot: 25, start: 9667564, words: 13, peak: 48, args: 0, munger: 0 },
+        Body { slot: 47, start: 9667760, words: 13, peak: 48, args: 0, munger: 0 },
+        Body { slot: 43, start: 9667812, words: 13, peak: 48, args: 0, munger: 0 },
+        Body { slot: 327, start: 9669164, words: 6, peak: 0, args: 0, munger: 0 },
+        Body { slot: 0, start: 9686596, words: 40, peak: 32, args: 0, munger: 0 },
+        Body { slot: 515, start: 9948628, words: 18, peak: 256, args: 1310724, munger: 5720280 },
+        Body { slot: 544, start: 9948700, words: 484, peak: 192, args: 2097157, munger: 5720320 },
+        Body { slot: 516, start: 9952624, words: 22, peak: 176, args: 1048579, munger: 5720248 },
+        Body { slot: 0, start: 9952712, words: 200, peak: 144, args: 0, munger: 0 },
+    ]
+}
+
+// Non-cryptographic drift check. The caller must still pin the whole file.
+fn stamp(data: &[u8]) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0usize;
+    while i < data.len()
+        invariant i <= data.len()
+        decreases data.len() - i
+    {
+        v = v *% 1000003u64 +% (data[i] as u64);
+        i = i + 1;
+    }
+    v
+}
+
+fn word(data: &[u8], i: usize) -> usize {
+    if i > data.len() || data.len() - i < 4 {
+        return BAD;
+    }
+    (data[i] as usize)
+        + 256 * (data[i + 1] as usize)
+        + 65536 * (data[i + 2] as usize)
+        + 16777216 * (data[i + 3] as usize)
+}
+
+fn header(d: &[u8]) -> bool {
+    d.len() == 17105392
+        && word(&d, 0) == 0xfeedfacf
+        && word(&d, 4) == 0x0100000c
+        && word(&d, 8) == 0xc0000002
+        && word(&d, 12) == 2
+        && word(&d, 16) == 32
+        && word(&d, 20) == 6408
+        && word(&d, 6048) == 27
+        && word(&d, 6052) == 24
+        && word(&d, 6056) == 0x00f528b4
+        && word(&d, 6060) == 0xb438a528
+        && word(&d, 6064) == 0x505cb2a2
+        && word(&d, 6068) == 0xa97eaade
+        && word(&d, 6424) == 38
+        && word(&d, 6428) == 16
+        && word(&d, 6432) == 16731464
+        && word(&d, 6436) == 37920
+}
+
+// A chained IA rebase with the same discriminator and layout as the
+// reviewed sysent. Never dispatch by symbol proximity or nearest address.
+fn entry(d: &[u8], b: Body) -> bool {
+    if b.slot == 0 || b.slot > 544 {
+        return false;
+    }
+    let p = 2265672 + b.slot * 24;
+    let a = if b.munger == 0 { 2150677677usize } else { 2148580525usize };
+    let m = if b.munger == 0 { 0usize } else { 2149591742usize };
+    let ty = if b.slot == 372 { 7usize } else { 1usize };
+    word(&d, p) == b.start
+        && word(&d, p + 4) == a
+        && word(&d, p + 8) == b.munger
+        && word(&d, p + 12) == m
+        && word(&d, p + 16) == ty
+        && word(&d, p + 20) == b.args
+}
+
+// LC_FUNCTION_STARTS contains ULEB128 deltas. Match adjacent starts,
+// including the end of each body. Do not accept interior pointers.
+fn ranges(bytes: &[u8], bodies: &[Body]) -> bool {
+    let mut i = 0usize;
+    let mut pc = 0usize;
+    let mut delta = 0usize;
+    let mut scale = 1usize;
+    let mut k = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len() && k <= bodies.len()
+        decreases bytes.len() - i
+    {
+        let v = bytes[i] as usize;
+        if scale > 2097152 || delta > 16777216 || pc > 16777216 {
+            return false;
+        }
+        let digit = v % 128;
+        if scale == 1 {
+            delta = delta + digit;
+        } else if scale == 128 {
+            delta = delta + digit * 128;
+        } else if scale == 16384 {
+            delta = delta + digit * 16384;
+        } else if scale == 2097152 {
+            delta = delta + digit * 2097152;
+        } else {
+            return false;
+        }
+        if delta > 16777216 {
+            return false;
+        }
+        if v >= 128 {
+            scale = scale * 128;
+        } else {
+            if delta == 0 {
+                return false;
+            }
+            if k >= bodies.len() {
+                return false;
+            }
+            let b = bodies[k];
+            if pc > b.start {
+                return false;
+            }
+            if pc == b.start {
+                if b.words > 512 || delta != b.words * 4 {
+                    return false;
+                }
+                k = k + 1;
+                if k == bodies.len() {
+                    return true;
+                }
+            }
+            pc = pc + delta;
+            scale = 1;
+            delta = 0;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Candidate depths *before* each instruction. The checker verifies
+// every fallthrough, branch, call, tail and return independently.
+fn depth(id: usize, i: usize) -> usize {
+    if i < 2 {
+        return 0;
+    }
+    if id == 0 && i <= 12 {
+        return 32;
+    }
+    if id == 1 && i != 76 {
+        return 352;
+    }
+    if id == 2 && i != 33 {
+        return 16;
+    }
+    if id == 3 && 32 <= i && i <= 46 {
+        return 32;
+    }
+    if id == 5 && i <= 20 {
+        return 32;
+    }
+    if id == 6 && i != 65 && i != 66 && i != 74 && i != 204 && i != 205 {
+        return 160;
+    }
+    if id == 7 && i >= 23 && i <= 27 {
+        return 16;
+    }
+    if id == 8 && i <= 9 {
+        return 32;
+    }
+    if id == 9 && i >= 18 && i != 127 {
+        return 64;
+    }
+    if id >= 13 && id <= 16 && i <= 11 {
+        return 32;
+    }
+    if id == 18 && i != 36 {
+        return 32;
+    }
+    if id == 19 && i <= 16 {
+        return 64;
+    }
+    if id == 20 && i != 41 {
+        return 192;
+    }
+    if id == 21 && i <= 20 {
+        return 32;
+    }
+    if id == 22 && i != 27 {
+        return 144;
+    }
+    0
+}
+
+fn plan(id: usize) -> [usize; 4] {
+    if id == 7 {
+        return [id, 6, 23, 23];
+    }
+    if id == 8 {
+        return [id, 18, 23, 23];
+    }
+    if id == 9 {
+        return [id, 0, 1, 3];
+    }
+    if id >= 13 && id <= 16 {
+        return [id, 2, 23, 23];
+    }
+    if id == 19 {
+        return [id, 20, 23, 23];
+    }
+    if id == 21 {
+        return [id, 22, 23, 23];
+    }
+    return [id, 23, 23, 23];
+}
+
+fn pinned(d: &[u8], id: usize, b: Body) -> bool {
+    let values = [
+        1369290809595594513u64,
+        7683381303959271608u64,
+        12796848445215653102u64,
+        13554004205739462088u64,
+        2708089219719464428u64,
+        4271763220473194788u64,
+        15224739529863929009u64,
+        12453942448184456821u64,
+        13317714924401042188u64,
+        15095031739960827710u64,
+        2246428804692793985u64,
+        17049341115821066297u64,
+        2558496583457476637u64,
+        8950979494943847042u64,
+        14677872390386616111u64,
+        10298604119796537547u64,
+        18184725912345434524u64,
+        12110319234104990917u64,
+        15197314356941846002u64,
+        17169266483869114235u64,
+        15791178838405825419u64,
+        13360554637869046114u64,
+        5863524416205750168u64,
+    ];
+    if id >= 23 || b.start > 11000000 || b.words > 512 {
+        return false;
+    }
+    let stop = b.start + 4 * b.words;
+    stop <= d.len() && stamp(&d[b.start..stop]) == values[id]
+}
+
+// Positive or negative signed immediate, in instruction units.
+fn target(pc: usize, bits: usize, period: usize) -> usize {
+    if pc > 16777216 || period > 67108864 || bits >= period {
+        return BAD;
+    }
+    if bits < period / 2 {
+        return pc + bits;
+    }
+    let back = period - bits;
+    if back > pc {
+        return BAD;
+    }
+    pc - back
+}
+
+// Exclusive end of a reviewed SP-relative memory access. The two
+// negative FP displacements use FP = SP+336 in the 352-byte helper.
+fn extent(w: usize) -> usize {
+    if w == 0xf81d83a8 || w == 0xf85d83a8 {
+        return 304;
+    }
+    if (w / 32) % 32 != 31 {
+        return 0;
+    }
+    let hi = w / 16777216;
+    let pair = (w / 32768) % 128;
+    let offset = (w / 1024) % 4096;
+    if hi == 169 {
+        return pair * 8 + 16;
+    }
+    if hi == 173 {
+        return pair * 16 + 32;
+    }
+    if hi == 249 {
+        return offset * 8 + 8;
+    }
+    if hi == 185 {
+        return offset * 4 + 4;
+    }
+    if hi == 57 {
+        return offset + 1;
+    }
+    if hi == 61 {
+        return offset * 16 + 16;
+    }
+    if hi == 60 {
+        return (w / 4096) % 512 + 16;
+    }
+    0
+}
+
+fn span(b: Body) -> usize {
+    if b.words > 512 {
+        return BAD;
+    }
+    if b.slot == 75 {
+        return b.words + 12;
+    }
+    b.words
+}
+
+// Return [kind, arg, mark]. Local edges stay inside their own body.
+// Never infer the target of an indirect transfer from adjacent code.
+fn decode(
+    w: usize,
+    b: Body,
+    base: usize,
+    i: usize,
+    linked: &[usize],
+    bodies: &[Body],
+) -> [usize; 3] {
+    let no = [BAD; 3];
+    if w > 0xffffffff || base > 512 || i >= b.words || b.words > 512 || b.start > 11000000 {
+        return no;
+    }
+    let hi = w / 16777216;
+    let first = b.start / 4;
+    let pc = first + i;
+    if w == 0xd65f03c0 || w == 0xd65f0fff {
+        return [6, 0, 0];
+    }
+    if w == 0xd71f0a11 && b.slot == 372 {
+        return [1, base + i, 7];
+    }
+    if w == 0xd73f0951 && b.slot == 312 {
+        return [0, 0, 6];
+    }
+    if w == 0xd61f0200 && b.slot == 75 && i == 47 {
+        return [1, base + b.words, 0];
+    }
+    if hi == 214 || hi == 215 || hi == 212 {
+        return no;
+    }
+    if w == 0xa9bf7bfd {
+        return [4, 16, 0];
+    }
+    if w == 0xa9be4ff4 {
+        return [4, 32, 0];
+    }
+    if w == 0xa8c17bfd {
+        return [5, 16, 0];
+    }
+    if w == 0xa8c24ff4 {
+        return [5, 32, 0];
+    }
+    if w % 1024 == 1023 && (hi == 209 || hi == 145) {
+        let size = (w / 1024) % 4096;
+        if size == 0 || size % 16 != 0 || (w / 4194304) % 2 != 0 {
+            return no;
+        }
+        if hi == 209 {
+            return [4, size, 0];
+        }
+        return [5, size, 0];
+    }
+    let call = w / 67108864 == 37;
+    let direct = w / 67108864 == 5 || call;
+    let mut dest = BAD;
+    if direct {
+        dest = target(pc, w % 67108864, 67108864);
+    } else if hi == 84 || hi == 52 || hi == 53 || hi == 180 || hi == 181 {
+        dest = target(pc, (w / 32) % 524288, 524288);
+    } else if hi == 54 || hi == 55 || hi == 182 || hi == 183 {
+        dest = target(pc, (w / 32) % 16384, 16384);
+    } else {
+        // The remaining instructions in these stamped ranges have been
+        // reviewed as straight line with no SP update.
+        return [0, extent(w), 0];
+    }
+    if dest == BAD {
+        return no;
+    }
+    if first <= dest && dest < first + b.words {
+        if call {
+            return no;
+        }
+        let k = if direct { 1usize } else { 2usize };
+        return [k, base + (dest - first), 0];
+    }
+    if !direct {
+        return no;
+    }
+    let mut start = 0usize;
+    let mut j = 0usize;
+    while j < linked.len()
+        invariant j <= linked.len()
+        decreases linked.len() - j
+    {
+        let id = linked[j];
+        if id >= bodies.len() {
+            break;
+        }
+        if bodies[id].start / 4 == dest {
+            if call {
+                return [3, start, 0];
+            }
+            return [7, start, 0];
+        }
+        let n = span(bodies[id]);
+        if start > 512 || n > 512 {
+            return no;
+        }
+        start = start + n;
+        j = j + 1;
+    }
+    if !call {
+        return [1, base + i, 2];
+    }
+    if i + 1 == b.words {
+        return [1, base + i, 3];
+    }
+    return [0, 0, 1];
+}
+
+// The range guard and select at words 35..41 constrain w9/x16 to
+// 0..11. The table is addressed from word 45. Include every alternative,
+// even repeated destinations. Validate each displacement independently.
+fn arm(d: &[u8], i: usize) -> [usize; 3] {
+    let offsets = [12usize, 12, 12, 192, 160, 128, 208, 240, 176, 224, 312, 144];
+    if i >= 12 {
+        return [BAD; 3];
+    }
+    let v = word(&d, 9599428 + 4 * i);
+    if v != offsets[i] || v > 312 {
+        return [BAD; 3];
+    }
+    let kind = if i == 11 { 1usize } else { 2usize };
+    [kind, 45 + v / 4, 0]
+}
+
+// [slot, normalized rows, budget, open direct sites, open indirect sites,
+//  linked calls/tails]. A zero slot always means failure.
+fn solve(d: &[u8], bodies: &[Body], id: usize, strict: bool, charge: usize) -> [usize; 6] {
+    let no = [0usize; 6];
+    if id >= bodies.len() || !entry(&d, bodies[id]) || charge > 65536 {
+        return no;
+    }
+    let linked = plan(id);
+    let mut p = [Op { kind: 0, arg: 0, depth: 0 }; 512];
+    let mut g = [0u8; 512];
+    let mut limits = [0usize; 512];
+    let mut n = 0usize;
+    let mut r = 0usize;
+    let mut direct = 0usize;
+    let mut indirect = 0usize;
+    let mut calls = 0usize;
+    while r < 4
+        invariant r <= 4
+        decreases 4 - r
+    {
+        let index = linked[r];
+        if index == 23 {
+            break;
+        }
+        if index >= bodies.len() {
+            return no;
+        }
+        let b = bodies[index];
+        let size = span(b);
+        if b.start > 11000000 || b.peak > 512 || size > 512 || n > 512 - size {
+            return no;
+        }
+        if !pinned(&d, index, b) {
+            return no;
+        }
+        let mut i = 0usize;
+        while i < size
+            invariant i <= size && size <= 512 && n <= 512 - size
+            decreases size - i
+        {
+            let a = if i < b.words {
+                decode(word(&d, b.start + i * 4), b, n, i, &linked, &bodies)
+            } else {
+                arm(&d, i - b.words)
+            };
+            if a[0] > 7 || a[2] > 7 || direct >= 512 || indirect >= 512 || calls >= 512 {
+                return no;
+            }
+            if a[2] >= 6 {
+                indirect = indirect + 1;
+            } else if a[2] != 0 {
+                direct = direct + 1;
+            }
+            if a[0] == 3 || a[0] == 7 {
+                calls = calls + 1;
+            }
+            p[n + i] = Op { kind: a[0] as u8, arg: a[1], depth: depth(index, i) };
+            g[n + i] = a[2] as u8;
+            limits[n + i] = b.peak + charge;
+            i = i + 1;
+        }
+        n = n + size;
+        r = r + 1;
+    }
+    if n == 0 || n > 512 {
+        return no;
+    }
+    if !dispatch::admit(&p[0..n], &limits[0..n], &g[0..n], charge, charge, strict, 0, limits[0]) {
+        return no;
+    }
+    if strict && !wrapper(bodies[id].slot, &p[0..n], &limits[0..n], limits[0]) {
+        return no;
+    }
+    return [bodies[id].slot, n, limits[0], direct, indirect, calls];
+}
+
+pub fn check(data: &[u8], slot: usize, strict: bool, charge: usize) -> [usize; 6] {
+    let no = [0usize; 6];
+    if data.len() != 17105392 || !header(&data) || slot == 0 {
+        return no;
+    }
+    let bodies = catalog();
+    if !ranges(&data[16731464..16769384], &bodies) {
+        return no;
+    }
+    let mut i = 0usize;
+    while i < 23
+        invariant i <= 23
+        decreases 23 - i
+    {
+        if bodies[i].slot == slot {
+            let x = solve(&data, &bodies, i, strict, charge);
+            if x[0] != slot || x[1] > 512 || (strict && (x[3] != 0 || x[4] != 0)) {
+                return no;
+            }
+            return x;
+        }
+        i = i + 1;
+    }
+    no
+}
+
+// A sorted, immutable range index shared only within this borrow.
+pub fn batch(data: &[u8], cached: bool, charge: usize) -> [usize; 96] {
+    let no = [0usize; 96];
+    if data.len() != 17105392 || !header(&data) {
+        return no;
+    }
+    let bodies = catalog();
+    if cached && !ranges(&data[16731464..16769384], &bodies) {
+        return no;
+    }
+    let mut out = [0usize; 96];
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < 23
+        invariant i <= 23 && k <= 96
+        decreases 23 - i
+    {
+        if bodies[i].slot != 0 {
+            let x = if cached {
+                solve(&data, &bodies, i, false, charge)
+            } else {
+                check(&data, bodies[i].slot, false, charge)
+            };
+            if x[0] == 0 || k > 90 {
+                return no;
+            }
+            let mut j = 0usize;
+            while j < 6
+                invariant j <= 6
+                decreases 6 - j
+            {
+                out[k + j] = x[j];
+                j = j + 1;
+            }
+            k = k + 6;
+        }
+        i = i + 1;
+    }
+    if k != 96 {
+        return no;
+    }
+    out
+}
+
+// User projections of the reviewed libsystem_kernel wrappers and
+// _cerror_nocancel. Include the cache fast path of ___getpid. The call
+// below is made only after a strict kernel certificate has succeeded.
+fn wrapper(slot: usize, p: &[Op], b: &[usize], cap: usize) -> bool {
+    let nop = Op { kind: 0, arg: 0, depth: 0 };
+    let ret = Op { kind: 6, arg: 0, depth: 0 };
+    let keep = Op { kind: 0, arg: 0, depth: 16 };
+    let enter = Op { kind: 4, arg: 16, depth: 0 };
+    let leave = Op { kind: 5, arg: 16, depth: 16 };
+    if slot == 20 {
+        let user = [
+            nop,
+            nop,
+            nop,
+            nop,
+            Op { kind: 2, arg: 6, depth: 0 },
+            ret,
+            nop,
+            nop,
+            Op { kind: 2, arg: 16, depth: 0 },
+            nop,
+            enter,
+            keep,
+            Op { kind: 3, arg: 20, depth: 16 },
+            keep,
+            leave,
+            ret,
+            nop,
+            Op { kind: 2, arg: 19, depth: 0 },
+            nop,
+            ret,
+            nop,
+            nop,
+            nop,
+            nop,
+            Op { kind: 2, arg: 26, depth: 0 },
+            nop,
+            nop,
+            nop,
+            ret,
+        ];
+        let mut marks = [0u8; 29];
+        marks[7] = 4;
+        let limits = [
+            16usize,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        return ports::pair(&user, &limits, &marks, 7, 16, &p, &b, cap);
+    }
+    if slot != 39 && slot != 81 && slot != 327 {
+        return false;
+    }
+    let user = [
+        nop,
+        nop,
+        Op { kind: 2, arg: 10, depth: 0 },
+        nop,
+        enter,
+        keep,
+        Op { kind: 3, arg: 11, depth: 16 },
+        keep,
+        leave,
+        ret,
+        ret,
+        nop,
+        nop,
+        nop,
+        nop,
+        Op { kind: 2, arg: 17, depth: 0 },
+        nop,
+        nop,
+        nop,
+        ret,
+    ];
+    let mut marks = [0u8; 20];
+    marks[1] = 4;
+    let limits = [16usize, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    ports::pair(&user, &limits, &marks, 1, 16, &p, &b, cap)
+}
+
+fn wrappers() -> bool {
+    let p = [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ];
+    let b = [32usize; 3];
+    wrapper(39, &p, &b, 32)
+        && wrapper(20, &p, &b, 32)
+        && !wrapper(39, &p, &b, 31)
+        && !wrapper(20, &p, &b, 31)
+        && !wrapper(0, &p, &b, 32)
+}
+
+fn boundaries() -> bool {
+    let b = [Body { slot: 39, start: 130, words: 3, peak: 0, args: 0, munger: 0 }];
+    let valid = [130u8, 1, 12];
+    let wrong = [130u8, 1, 8];
+    let skipped = [131u8, 1, 12];
+    let interior = [129u8, 1, 12, 12];
+    let overlong = [128u8; 6];
+    let end = [0u8];
+    ranges(&valid, &b)
+        && !ranges(&wrong, &b)
+        && !ranges(&valid[0..2], &b)
+        && !ranges(&skipped, &b)
+        && !ranges(&interior, &b)
+        && !ranges(&overlong, &b)
+        && !ranges(&end, &b)
+}
+
+fn transfers() -> bool {
+    let b = catalog();
+    let ids = plan(19);
+    let call = decode(0x94000004, b[19], 0, 14, &ids, &b);
+    let enter = decode(0xd10303ff, b[20], 18, 1, &ids, &b);
+    let leave = decode(0x910303ff, b[20], 18, 40, &ids, &b);
+    let open = decode(0xd71f0a11, b[4], 0, 6, &ids, &b);
+    let wrong = decode(0xd71f0a11, b[19], 0, 6, &ids, &b);
+    let invalid = decode(0xb4000200, b[11], 0, 1, &ids, &b);
+    call[0] == 3
+        && call[1] == 18
+        && call[2] == 0
+        && enter[0] == 4
+        && enter[1] == 192
+        && leave[0] == 5
+        && leave[1] == 192
+        && open[2] == 7
+        && wrong[0] == BAD
+        && invalid[0] == BAD
+        && extent(0xa9437bfd) == 64
+        && target(2, 16381, 16384) == BAD
+}
+
+example wrappers() admits true;
+example boundaries() admits true;
+example transfers() admits true;

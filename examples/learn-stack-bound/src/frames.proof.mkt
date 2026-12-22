@@ -1,0 +1,54 @@
+// One arbitrary machine step, with any caller displacement base.
+// A call's summary includes its entire subcall tree. Its strictly smaller
+// budget permits induction on nested calls. A balanced callee returns to
+// the fall-through edge at the caller's unchanged stack displacement.
+pub lemma step_bound(p: Seq<Op>, pc: int, base: int, budget: int, limit: int)
+    requires 0 <= pc && pc < p.len()
+    requires 0 <= base && base + budget <= limit
+    requires safe(p, pc, budget) && linked(p, pc)
+    ensures base <= base + p[pc].depth && base + p[pc].depth <= limit
+    ensures base <= base + after(p[pc]) && base + after(p[pc]) <= limit
+    ensures p[pc].kind == 6 ==> base + after(p[pc]) == base
+    ensures p[pc].kind == 3 ==> p[pc].arg < budget && base + p[pc].depth + p[pc].arg <= limit
+    ensures p[pc].kind != 1 && p[pc].kind != 6 ==> pc + 1 < p.len() && p[pc+1].depth == after(p[pc])
+    ensures p[pc].kind == 1 || p[pc].kind == 2 ==> p[pc].arg < p.len() && p[p[pc].arg].depth == after(p[pc])
+{}
+
+lemma lookup(p: Seq<Op>, pc: int, budget: int)
+    requires forall |i in 0..p.len()| safe(p, i as int, budget)
+    requires forall |i in 0..p.len()| linked(p, i as int)
+    requires 0 <= pc && pc < p.len()
+    ensures safe(p, pc, budget) && linked(p, pc)
+{}
+
+// Calls are summarized by their verified budgets and zero net change.
+// No bound on the number of visits to a loop header is required.
+pub lemma trace_bound(p: Seq<Op>, trace: Seq<usize>, n: int, budget: int)
+    requires p.len() > 0 && p[0].depth == 0
+    requires forall |i in 0..p.len()| safe(p, i as int, budget)
+    requires forall |i in 0..p.len()| linked(p, i as int)
+    requires 1 <= n && n <= trace.len() && trace[0] == 0
+    requires forall |k in 0..n| trace[k] < p.len()
+    requires forall |k in 1..n| edge(p, trace[k-1] as int, trace[k] as int)
+    ensures 0 <= used(p, trace, n) && used(p, trace, n) <= budget
+    ensures used(p, trace, n) == after(p[trace[n-1]])
+    ensures p[trace[n-1]].kind == 6 ==> used(p, trace, n) == 0
+    decreases n
+{
+    let cur = trace[n-1] as int;
+    assert 0 <= cur && cur < p.len();
+    if n > 1 {
+        trace_bound(p, trace, n-1, budget);
+        let prev = trace[n-2] as int;
+        assert 0 <= prev && prev < p.len();
+        lookup(p, prev, budget);
+        assert edge(p, trace[n-1-1] as int, trace[n-1] as int);
+        assert after(p[prev]) == p[cur].depth;
+    } else {
+        assert cur == 0;
+        assert used(p, trace, n-1) == 0;
+    }
+    assert used(p, trace, n-1) == p[cur].depth;
+    lookup(p, cur, budget);
+    assert used(p, trace, n) == after(p[cur]);
+}

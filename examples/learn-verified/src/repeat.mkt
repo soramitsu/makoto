@@ -1,0 +1,96 @@
+fn append<T: Copy>(v: &mut Vec<T>, row: T)
+    requires v.len() < capacity(v)
+    requires forall |k in 0..v.len()| v[k] == row
+    ensures v.len() == old(v).len() + 1
+    ensures forall |k in 0..v.len()| v[k] == row
+    ensures capacity(v) == capacity(old(v))
+{
+    vec_push(&mut v, row);
+    proof { appended(old(v)@, v@, row); }
+}
+
+/// Reserve once and expose a simple fill loop to the native optimizer.
+fn fill<T: Copy>(value: T, count: usize) -> Vec<T>
+    uses alloc
+    ensures result.len() == count || capacity(result) == 0
+    ensures count == 0 ==> capacity(result) == 0
+    ensures result.len() == count || result.len() == 0
+    ensures forall |k in 0..result.len()| result[k] == value
+{
+    let mut out: Vec<T> = vec_new();
+    if count == 0 { return out; }
+    let ready = vec_try_reserve(&mut out, count);
+    if !ready { return out; }
+    let mut i: usize = 0;
+    while i < count
+        invariant i == out.len() && i <= count
+        invariant count <= capacity(out)
+        invariant forall |k in 0..i| out[k] == value
+        decreases count - i
+    {
+        append(&mut out, value);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn graph(total: u8, count: usize) -> Vec<u8> {
+    fill(total, count)
+}
+
+pub fn packed(supply: u8, demand: u8, count: usize) -> Vec<u16> {
+    let row = (supply as u16) + (demand as u16) * 256u16;
+    fill(row, count)
+}
+
+fn append_pair(v: &mut Vec<[u8; 2]>, row: [u8; 2])
+    requires v.len() < capacity(v)
+    ensures v.len() == old(v).len() + 1
+    ensures v@ == old(v)@.push(row)
+    ensures capacity(v) == capacity(old(v))
+{
+    vec_push(&mut v, row);
+    proof { appended_pair(old(v)@, v@, row); }
+}
+
+pub fn tree(supply: u8, demand: u8, count: usize) -> Vec<[u8; 2]> {
+    let mut out: Vec<[u8; 2]> = vec_new();
+    if count == 0 { return out; }
+    let ready = vec_try_reserve(&mut out, count);
+    if !ready { return out; }
+    let row = [supply, demand];
+    let mut i: usize = 0;
+    while i < count
+        invariant i == out.len() && i <= count
+        invariant count <= capacity(out)
+        decreases count - i
+    {
+        append_pair(&mut out, row);
+        i = i + 1;
+    }
+    out
+}
+
+#[test]
+fn empty_graph()
+    uses alloc
+{
+    let out = graph(123, 0);
+    assert out.len() == 0;
+}
+
+#[test]
+fn empty_words()
+    uses alloc
+{
+    let out = packed(0, 1, 0);
+    assert out.len() == 0;
+}
+
+#[test]
+fn empty_pairs()
+    uses alloc
+{
+    let out = tree(0, 1, 0);
+    assert out.len() == 0;
+}

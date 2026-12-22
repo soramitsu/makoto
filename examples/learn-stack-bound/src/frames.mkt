@@ -1,0 +1,44 @@
+const JUMP: u8 = 1;
+const COND: u8 = 2;
+const CALL: u8 = 3;
+const ENTER: u8 = 4;
+const LEAVE: u8 = 5;
+const RET: u8 = 6;
+
+fn validate(p: &[Op], i: usize, frame: usize, budget: usize) -> bool
+    requires i < p.len() && 0 < frame && frame <= budget
+    ensures result ==> safe(p, i as int, budget as int)
+    ensures result ==> linked(p, i as int)
+{
+    let x = p[i];
+    if x.kind > RET || x.depth > frame { return false; }
+    if x.kind == RET { return x.depth == 0; }
+    if x.kind == ENTER {
+        if x.arg != frame || x.depth != 0 { return false; }
+        return i + 1 < p.len() && p[i + 1].depth == frame;
+    } else if x.kind == LEAVE {
+        if x.arg != frame || x.depth != frame { return false; }
+        return i + 1 < p.len() && p[i + 1].depth == 0;
+    } else if x.kind == CALL {
+        if x.depth != frame || x.arg > budget - frame { return false; }
+    } else if x.kind == JUMP || x.kind == COND {
+        if x.arg >= p.len() || p[x.arg].depth != x.depth { return false; }
+        if x.kind == JUMP { return true; }
+    }
+    i + 1 < p.len() && p[i + 1].depth == x.depth
+}
+
+pub fn certify(p: &[Op], frame: usize, budget: usize) -> bool {
+    if p.len() == 0 || frame == 0 || frame > budget || p[0].depth != 0 { return false; }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && p.len() > 0 && frame > 0 && frame <= budget
+        invariant forall |j in 0..i| safe(p, j as int, budget as int)
+        invariant forall |j in 0..i| linked(p, j as int)
+        decreases p.len() - i
+    {
+        if !validate(&p, i, frame, budget) { return false; }
+        i = i + 1;
+    }
+    true
+}

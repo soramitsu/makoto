@@ -1,0 +1,261 @@
+use latent::Seed;
+use latent::Reading;
+use latent::Fit;
+use tape::Rule;
+
+// The left-hand cell branches between staying put and visiting
+// the right-hand cell. A right visit flips the remembered bit.
+fn rule(i: usize) -> Rule {
+    if i == 0 {
+        return Rule { next: 1, write: 1, direction: 2, emit: 40 };
+    }
+    if i == 1 {
+        return Rule { next: 0, write: 0, direction: 0, emit: 41 };
+    }
+    if i == 2 {
+        return Rule { next: 0, write: 1, direction: 1, emit: 42 };
+    }
+    Rule { next: 0, write: 0, direction: 1, emit: 43 }
+}
+fn candidate(i: usize) -> Seed {
+    Seed { table: 0, rows: 4, offset: 0, control: 0, pos: i % 16 }
+}
+
+// From two zero bits the machine returns to them every sixth tick.
+// Sample every seventh tick so each phase is visited, corrupting one.
+fn reading(i: usize) -> Reading
+    requires i < 32
+{
+    let cycle = [40u8, 42, 41, 40, 43, 41];
+    Reading { tick: 7 * i + 1, value: if i == 15 { 255u8 } else { cycle[i % 6] } }
+}
+
+fn prepare(bank: &mut [Seed], log: &mut [Reading], tape_bytes: &mut [u8], unique: bool)
+    requires log.len() <= 32
+{
+    let mut i = 0usize;
+    while i < bank.len()
+        invariant i <= bank.len()
+        decreases bank.len() - i
+    {
+        bank[i] = candidate(i);
+        i = i + 1;
+    }
+    i = 0;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        log[i] = reading(i);
+        i = i + 1;
+    }
+    i = 0;
+    while i < tape_bytes.len()
+        invariant i <= tape_bytes.len()
+        decreases tape_bytes.len() - i
+    {
+        tape_bytes[i] = if unique && i != 10 && i != 11 { 1u8 } else { 0u8 };
+        i = i + 1;
+    }
+}
+
+// Validate every decision field against the known hidden position or
+// the first two distinct witnesses to observational equivalence.
+fn correct(f: Fit, unique: bool, offset: usize, count: usize) -> bool
+    requires offset < 16
+{
+    if f.errors != (if count > 15 { 1usize } else { 0usize }) {
+        return false;
+    }
+    if unique {
+        return f.status == 2 && f.first == (26 - offset) % 16 && f.other == 16;
+    }
+    f.status == 3 && f.first == 0 && f.other == 1
+}
+
+fn evaluate(
+    m: &[Rule],
+    seeds: &[u8],
+    bank: &[Seed],
+    log: &[Reading],
+    unique: bool,
+    batch: usize,
+    calls: usize,
+) -> u64
+    requires bank.len() == 32 && calls > 0 && calls <= 65536
+{
+    let mut work = [9u8; 17];
+    let mut out = [99u8; 218];
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let offset = i % 16;
+        let r = latent::learn(
+            &m,
+            2,
+            &seeds,
+            &bank[offset..offset + 16],
+            &log,
+            1,
+            batch,
+            &mut work,
+            &mut out,
+        );
+        if !correct(r, unique, offset, log.len()) {
+            return 0;
+        }
+        let hash = (r.status as u64) *% 4096
+            +% (r.first as u64) *% 128
+            +% (r.other as u64) *% 4
+            +% (r.errors as u64);
+        sum = sum +% hash;
+        i = i + 1;
+    }
+    sum
+}
+
+fn measure(
+    m: &[Rule],
+    seeds: &[u8],
+    bank: &[Seed],
+    log: &[Reading],
+    unique: bool,
+    batch: usize,
+    calls: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires bank.len() == 32 && calls > 0 && calls <= 65536
+{
+    let start = os_steady_ms();
+    let sum = evaluate(&m, &seeds, &bank, &log, unique, batch, calls);
+    let end = os_steady_ms();
+    if start < 0 || end <= start || sum == 0 {
+        return -1;
+    };
+    digest = sum;
+    end - start
+}
+fn compare(unique: bool, readings: usize, base: usize, group: usize, x: usize, y: usize) -> bool
+    uses io, time
+    requires readings > 0 && readings <= 32 && x > 0 && x <= 65536 && y > 0 && y <= 65536
+{
+    let m = [rule(0), rule(1), rule(2), rule(3)];
+    let mut bank = [candidate(0); 32];
+    let mut log = [reading(0); 32];
+    let mut seeds = [0u8; 17];
+    prepare(&mut bank, &mut log, &mut seeds, unique);
+    let check = evaluate(&m, &seeds, &bank, &log[0..readings], unique, base, 16);
+    let fast = evaluate(&m, &seeds, &bank, &log[0..readings], unique, group, 16);
+    if check == 0 || check != fast {
+        return false;
+    }
+    let mut pair = 0usize;
+    while pair < 16
+        invariant pair <= 16
+        decreases 16 - pair
+    {
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let first = pair % 2 == 0;
+        let mut a = 0i64;
+        let mut b = 0i64;
+        if first {
+            a = measure(&m, &seeds, &bank, &log[0..readings], unique, base, x, &mut sa);
+            b = measure(&m, &seeds, &bank, &log[0..readings], unique, group, y, &mut sb);
+        } else {
+            b = measure(&m, &seeds, &bank, &log[0..readings], unique, group, y, &mut sb);
+            a = measure(&m, &seeds, &bank, &log[0..readings], unique, base, x, &mut sa);
+        }
+        if a <= 0 || b <= 0 || sa *% (y as u64) != sb *% (x as u64) {
+            return false;
+        }
+        if unique {
+            print_str("unique ");
+        } else {
+            print_str("tie ");
+        }
+        print_uint(readings as u64);
+        print_str(" ");
+        print_uint(base as u64);
+        print_str(" ");
+        print_uint(group as u64);
+        print_str(" ");
+        print_uint(x as u64);
+        print_str(" ");
+        print_uint(y as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first {
+            print_str(" baseline ");
+        } else {
+            print_str(" grouped ");
+        }
+        print_int(a);
+        print_str(" ");
+        print_int(b);
+        print_str(" ");
+        print_uint(sa);
+        println();
+        pair = pair + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str(
+        "decision readings baseline_batch grouped_batch baseline_calls grouped_calls pair first baseline_ms grouped_ms checksum",
+    );
+    println();
+    if !compare(false, 1, 1, 32, 16384, 16384) {
+        return 1;
+    }
+    if !compare(false, 32, 1, 32, 128, 2048) {
+        return 2;
+    }
+    if !compare(true, 32, 1, 4, 2048, 4096) {
+        return 3;
+    }
+    if !compare(true, 32, 32, 4, 2048, 4096) {
+        return 4;
+    }
+    0
+}
+
+// Run the same evaluator and teacher schedule without host time.
+fn portable(unique: bool, batch: usize, n: usize) -> bool
+    requires n <= 32
+{
+    let m = [rule(0), rule(1), rule(2), rule(3)];
+    let mut bank = [candidate(0); 32];
+    let mut log = [reading(0); 32];
+    let mut seeds = [0u8; 17];
+    prepare(&mut bank, &mut log, &mut seeds, unique);
+    if log[15].value != 255 || log[31].tick != 218 || log[31].value != 42 {
+        return false;
+    }
+    // Compress the known six-step cycle for the checked interpreter.
+    // Keep every label, including the corrupted one, at its phase.
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let v = log[i].value;
+        log[i] = Reading { tick: i % 6 + 1, value: v };
+        i = i + 1;
+    }
+    evaluate(&m, &seeds, &bank, &log[0..n], unique, batch, 1) != 0
+}
+example portable(false, 1, 1) admits true;
+example portable(false, 32, 1) admits true;
+example portable(false, 1, 4) admits true;
+example portable(false, 32, 32) admits true;
+example portable(true, 1, 32) admits true;
+example portable(true, 4, 32) admits true;
+example portable(true, 32, 32) admits true;

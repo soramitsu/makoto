@@ -1,0 +1,164 @@
+// Supervised fit from a fixed table of full records and u32 labels.
+// Each queued region stores the indices of its training examples.
+const BLOCKS: usize = (TRAIN_ROWS + 63) / 64;
+
+#[derive(Copy)]
+struct Rows {
+    blocks: [u64; BLOCKS],
+}
+
+fn contains(rows: &Rows, i: usize) -> bool {
+    let b = i / 64;
+    b < BLOCKS && (rows.blocks[b] & (1u64 <<% ((i % 64) as% u32))) != 0
+}
+
+fn include(rows: &mut Rows, i: usize) {
+    let b = i / 64;
+    if b < BLOCKS { rows.blocks[b] = rows.blocks[b] | (1u64 <<% ((i % 64) as% u32)); }
+}
+
+// A candidate input varies across the region but is constant in at
+// least one of the two observed classes. Thus one branch is pure.
+// The masks evaluate all positions of an anonymous scalar together.
+fn split_on(rows: &Rows, answers: &[u32; TRAIN_ROWS], count: usize,
+            layout: u8, position: u32) -> Node {
+    let mut low_all = [0xffffffffffffffffu64; FIELDS];
+    let mut high_all = low_all;
+    let mut low_any = [0u64; FIELDS];
+    let mut high_any = low_any;
+    let mut test = blank_node();
+    if count > TRAIN_ROWS { return test; }
+    for i in 0usize..count {
+        if contains(&rows, i) {
+            let row = training_row(i, layout);
+            if (answers[i] & position) == 0 {
+                for j in 0usize..FIELDS {
+                    low_all[j] = low_all[j] & row[j];
+                    low_any[j] = low_any[j] | row[j];
+                }
+            } else {
+                for j in 0usize..FIELDS {
+                    high_all[j] = high_all[j] & row[j];
+                    high_any[j] = high_any[j] | row[j];
+                }
+            }
+        }
+    }
+    for j in 0usize..FIELDS {
+        let varies = (low_any[j] | high_any[j]) & (!(low_all[j] & high_all[j]));
+        let fixed = low_all[j] | (!low_any[j]) | high_all[j] | (!high_any[j]);
+        let eligible = varies & fixed;
+        if eligible != 0 {
+            test.col = j;
+            test.bit = eligible & (0u64 -% eligible);
+            test.wanted = position;
+            break;
+        }
+    }
+    test
+}
+
+// Positions selecting the same test in a region share one child pair.
+fn add_test(model: &mut Frozen, first: usize, parent: usize, test: Node) -> bool {
+    let mut node = test;
+    node.parent = parent;
+    let limit = model.used;
+    if limit > CAP || test.bit == 0 { return false; }
+    for k in 0usize..32 {
+        let j = first +% (k *% 2);
+        if j >= limit || j >= CAP { break; }
+        let prior = model.nodes[j];
+        if prior.col == node.col && prior.bit == node.bit {
+            let other = j +% 1;
+            if other >= CAP { return false; }
+            node.wanted = node.wanted | prior.wanted;
+            model.nodes[j] = node;
+            model.nodes[other] = node;
+            return true;
+        }
+    }
+    let other = limit +% 1;
+    if limit >= CAP || other >= CAP { return false; }
+    model.nodes[limit] = node;
+    model.nodes[other] = node;
+    model.used = other +% 1;
+    true
+}
+
+// Fit only the prefix [0,count). Neither the examples nor the labels
+// past that boundary participate in a split or an output assignment.
+fn fit(model: &mut Frozen, answers: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    model.used = 0;
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    let empty = Rows { blocks: [0; BLOCKS] };
+    let mut queue = [empty; CAP];
+    let mut root = empty;
+    for i in 0usize..count { include(&mut root, i); }
+    queue[0] = root;
+    model.used = 1;
+    model.nodes[0] = blank_node();
+    model.nodes[0].wanted = ALL;
+    for j in 0usize..CAP {
+        if j >= model.used { break; }
+        let rows = queue[j];
+        let mut common = ALL;
+        let mut seen = 0u32;
+        let mut any = false;
+        for i in 0usize..count {
+            if contains(&rows, i) {
+                common = common & answers[i];
+                seen = seen | answers[i];
+                any = true;
+            }
+        }
+        if !any { model.used = 0; return false; }
+        let wanted = model.nodes[j].wanted;
+        let care = wanted & (common | (!seen));
+        model.nodes[j].care = care;
+        model.nodes[j].value = common & care;
+        let first = model.used;
+        for shift in 0u32..32 {
+            let position = 1u32 <<% shift;
+            if (position & wanted & (!care)) != 0 {
+                let test = split_on(&rows, &answers, count, layout, position);
+                let ok = add_test(&mut model, first, j, test);
+                if !ok { model.used = 0; return false; }
+            }
+        }
+        // Route a complete example to all new pairs in the same pass.
+        if first < model.used {
+            for i in 0usize..count {
+                if contains(&rows, i) {
+                    let row = training_row(i, layout);
+                    for k in 0usize..32 {
+                        let lo = first +% (k *% 2);
+                        if lo >= model.used || lo >= CAP { break; }
+                        let node = model.nodes[lo];
+                        if node.col >= FIELDS { model.used = 0; return false; }
+                        let dest = if (row[node.col] & node.bit) == 0 { lo } else { lo +% 1 };
+                        if dest >= CAP { model.used = 0; return false; }
+                        let mut child = queue[dest];
+                        include(&mut child, i);
+                        queue[dest] = child;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn membership_crosses_word_boundaries() {
+    let mut rows = Rows { blocks: [0; BLOCKS] };
+    include(&mut rows, 0);
+    let first = contains(&rows, 0);
+    let absent = contains(&rows, 1);
+    assert first && !absent;
+    if TRAIN_ROWS >= 65 {
+        include(&mut rows, 64);
+        let next = contains(&rows, 64);
+        let previous = contains(&rows, 63);
+        assert next && !previous;
+    }
+}

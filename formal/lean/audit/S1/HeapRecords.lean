@@ -55,7 +55,7 @@ private def intrinsic (s : Spec) : Clause := ⟨s, .Intrinsic, dummy⟩
 private def row (op : HeapOp) (spelling name : String)
     (args : List (String × ParamMode × Ty)) (ret : Ty) (effects : List Effect)
     (pre post : List Spec) : Option Func :=
-  some ⟨⟨"@builtin", name ++ "<" ++ spelling ++ ">"⟩, true, false, false, [],
+  some ⟨⟨"@builtin", name ++ "<" ++ spelling ++ ">"⟩, true, false, false, false, [],
     args.zipIdx.map (fun (a,i) => ⟨i,a.2.1⟩), ret,
     args.map (fun (n,_,t) => ⟨.Source n 0,t,false,false,dummy⟩),
     pre.map intrinsic, post.map intrinsic, none, [], effects, none,

@@ -1,0 +1,201 @@
+lemma advance(a: Seq<i64>, b: Seq<i64>, i: int, j: int, w: int)
+    requires i >= 0 && j >= 0 && w > 0 && i < a.len() && j < b.len() && a[i] == b[j]
+    ensures order(a, b, i, j, w) == order(a, b, i + 1, j + 1, w - 1)
+{}
+
+lemma bisect(d: Seq<i64>, b: Seq<i64>, w: int, j: int, lo: int, hi: int, f: int, p: int, c: int)
+    requires lo < hi && f > 0 && p == lo + (hi - lo) / 2 && c == order(d, b, p * w, j, w)
+    ensures c == 0 ==> search(d, b, w, j, lo, hi, f) == p
+    ensures c < 0 ==> search(d, b, w, j, lo, hi, f) == search(d, b, w, j, p + 1, hi, f - 1)
+    ensures c > 0 ==> search(d, b, w, j, lo, hi, f) == search(d, b, w, j, lo, p, f - 1)
+{}
+
+// A successful comparison establishes equality on every coordinate.
+lemma component(d: Seq<i64>, y: Seq<i64>, a: int, b: int, w: int, c: int)
+    requires a >= 0 && b >= 0 && a + w <= d.len() && b + w <= y.len()
+    requires c >= 0 && c < w && order(d, y, a, b, w) == 0
+    ensures d[a + c] == y[b + c]
+    decreases c
+{
+    if c > 0 {
+        component(d, y, a + 1, b + 1, w - 1, c - 1);
+    }
+}
+
+lemma row(d: Seq<i64>, y: Seq<i64>, w: int, m: Seq<usize>, i: int)
+    requires forall |j in 0..m.len()| agreement(d, y, w, m, j)
+    requires 0 <= i && i < m.len()
+    ensures m[i] < m.len()
+    ensures m[i] == search(d, y, w, i * w, 0, m.len(), m.len())
+    ensures order(d, y, (m[i] as int) * w, i * w, w) == 0
+{
+    assert agreement(d, y, w, m, i);
+}
+
+lemma step(m: Seq<usize>, start: int, n: int, i: int)
+    requires n > 0 && orbits::simulated(m, start, n - 1) == i && 0 <= i && i < m.len()
+    ensures orbits::simulated(m, start, n) == m[i]
+{}
+
+// This result holds even outside the component containing the chosen start.
+pub lemma everywhere(d: Seq<i64>, y: Seq<i64>, w: int, m: Seq<usize>, start: int, n: int)
+    requires forall |i in 0..m.len()| agreement(d, y, w, m, i)
+    requires start >= 0 && start < m.len() && n >= 0
+    ensures orbits::simulated(m, start, n) == teacher(d, y, w, m.len(), start, n)
+    ensures 0 <= orbits::simulated(m, start, n) && orbits::simulated(m, start, n) < m.len()
+    decreases n
+{
+    if n > 0 {
+        everywhere(d, y, w, m, start, n - 1);
+        let i = orbits::simulated(m, start, n - 1);
+        row(d, y, w, m, i);
+        step(m, start, n, i);
+    }
+}
+
+pub lemma simultaneous(d: Seq<i64>, y: Seq<i64>, w: int, m: Seq<usize>, start: int, n: int, c: int)
+    requires d.len() == m.len() * w && d.len() == y.len() && 0 <= c && c < w
+    requires forall |i in 0..m.len()| agreement(d, y, w, m, i)
+    requires start >= 0 && start < m.len() && n > 0
+    ensures 0 <= orbits::simulated(m, start, n) * w + c
+        && orbits::simulated(m, start, n) * w + c < d.len()
+    ensures 0 <= teacher(d, y, w, m.len(), start, n - 1) * w + c
+        && teacher(d, y, w, m.len(), start, n - 1) * w + c < y.len()
+    ensures d[orbits::simulated(m, start, n) * w + c]
+        == y[teacher(d, y, w, m.len(), start, n - 1) * w + c]
+{
+    everywhere(d, y, w, m, start, n - 1);
+    let i = orbits::simulated(m, start, n - 1);
+    row(d, y, w, m, i);
+    step(m, start, n, i);
+    bounds(i, w, m.len());
+    bounds(m[i] as int, w, m.len());
+    component(d, y, (m[i] as int) * w, i * w, w, c);
+}
+
+lemma bounds(i: int, w: int, count: int)
+    requires 0 <= i && i < count && w > 0
+    ensures i * w >= 0 && i * w + w <= count * w
+{}
+
+lemma prefix(m: Seq<usize>, start: int, path: Seq<usize>, o: Orbit, n: int)
+    requires orbits::closed(m, start, path, o)
+    requires forall |j in 1..o.size| orbits::hop(m, path, j - 1, j)
+    requires 0 <= n && n < o.size
+    ensures n < path.len() && orbits::simulated(m, start, n) == path[n]
+    decreases n
+{
+    if n > 0 {
+        prefix(m, start, path, o, n - 1);
+        assert orbits::hop(m, path, n - 1, n);
+        step(m, start, n, path[n - 1] as int);
+    }
+}
+
+lemma repeat(m: Seq<usize>, start: int, a: int, b: int, n: int)
+    requires a >= 0 && b >= 0 && n >= 0
+    requires orbits::simulated(m, start, a) == orbits::simulated(m, start, b)
+    ensures orbits::simulated(m, start, a + n) == orbits::simulated(m, start, b + n)
+    decreases n
+{
+    if n > 0 {
+        repeat(m, start, a, b, n - 1);
+        same(m, start, a + n, b + n);
+    }
+}
+
+lemma same(m: Seq<usize>, start: int, a: int, b: int)
+    requires a > 0 && b > 0
+    requires orbits::simulated(m, start, a - 1) == orbits::simulated(m, start, b - 1)
+    ensures orbits::simulated(m, start, a) == orbits::simulated(m, start, b)
+{}
+
+lemma periods(m: Seq<usize>, start: int, a: int, p: int, q: int, r: int)
+    requires a >= 0 && p > 0 && q >= 0 && r >= 0
+    requires orbits::simulated(m, start, a) == orbits::simulated(m, start, a + p)
+    ensures orbits::simulated(m, start, a + q * p + r) == orbits::simulated(m, start, a + r)
+    decreases q
+{
+    if q > 0 {
+        periods(m, start, a, p, q - 1, r);
+        product(q - 1, p);
+        repeat(m, start, a, a + p, (q - 1) * p + r);
+    }
+}
+
+lemma product(q: int, p: int)
+    requires q >= 0 && p > 0
+    ensures q * p >= 0 && (q + 1) * p == q * p + p
+{}
+
+lemma divide(n: int, p: int)
+    requires n >= 0 && p > 0
+    ensures n / p >= 0 && n % p >= 0 && n % p < p && (n / p) * p + n % p == n
+{}
+
+lemma wrap(m: Seq<usize>, start: int, a: int, p: int, n: int)
+    requires a >= 0 && p > 0 && n >= a
+    requires orbits::simulated(m, start, a) == orbits::simulated(m, start, a + p)
+    ensures orbits::simulated(m, start, n) == orbits::simulated(m, start, a + (n - a) % p)
+    ensures 0 <= a + (n - a) % p && a + (n - a) % p < a + p
+{
+    divide(n - a, p);
+    periods(m, start, a, p, (n - a) / p, (n - a) % p);
+}
+
+pub lemma exact(
+    d: Seq<i64>,
+    y: Seq<i64>,
+    w: int,
+    m: Seq<usize>,
+    start: int,
+    path: Seq<usize>,
+    o: Orbit,
+    n: int,
+)
+    requires orbits::closed(m, start, path, o) && n >= 0
+    requires forall |j in 1..o.size| orbits::hop(m, path, j - 1, j)
+    requires forall |i in 0..m.len()| agreement(d, y, w, m, i)
+    ensures 0 <= orbits::at(path, o, n) && orbits::at(path, o, n) < m.len()
+    ensures orbits::at(path, o, n) == teacher(d, y, w, m.len(), start, n)
+    ensures orbits::at(path, o, n) == orbits::simulated(m, start, n)
+{
+    everywhere(d, y, w, m, start, n);
+    if n >= o.size {
+        prefix(m, start, path, o, o.entry as int);
+        prefix(m, start, path, o, o.size - 1);
+        assert orbits::hop(m, path, o.size - 1, o.entry as int);
+        step(m, start, o.size as int, path[o.size - 1] as int);
+        wrap(m, start, o.entry as int, o.size - o.entry, n);
+    }
+    prefix(m, start, path, o, orbits::position(o, n));
+}
+
+lemma result_at(
+    d: Seq<i64>,
+    y: Seq<i64>,
+    w: int,
+    m: Seq<usize>,
+    start: int,
+    n: int,
+    c: int,
+    k: int,
+    v: int,
+)
+    requires d.len() == m.len() * w && d.len() == y.len() && 0 <= c && c < w
+    requires forall |i in 0..m.len()| agreement(d, y, w, m, i)
+    requires start >= 0 && start < m.len() && n >= 0
+    requires k == orbits::simulated(m, start, n)
+    requires 0 <= k && k * w + c < d.len() && d[k * w + c] == v
+    ensures answer(d, y, w, m.len(), start, n, c, v)
+{
+    if n > 0 {
+        simultaneous(d, y, w, m, start, n, c);
+        assert d[k * w + c] == y[teacher(d, y, w, m.len(), start, n - 1) * w + c];
+        assert cell(y, teacher(d, y, w, m.len(), start, n - 1) * w + c, v);
+    } else {
+        assert k == start;
+        bounds(start, w, m.len());
+        assert cell(d, start * w + c, v);
+    }
+}

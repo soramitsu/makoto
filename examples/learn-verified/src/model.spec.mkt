@@ -1,0 +1,98 @@
+/// A complete constant sequence. A graph row contains a, a tree row contains [a,b].
+#[derive(Copy)]
+pub struct Run {
+    pub a: u8,
+    pub b: u8,
+    pub rows: usize,
+}
+
+pub spec fn graph_run(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, steps: usize, r: Run) -> bool {
+    r.b == 0 && r.rows <= steps && (if graph::valid(x.len(), send, recv) {
+        r.a == graph::pooled(x, send, send.len()) && r.rows == deadline::graph_rows(r.a, steps)
+    } else { r.a == 0 && r.rows == 0 })
+}
+
+pub fn graph_full(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Run
+    ensures graph_run(x@, send@, recv@, steps, result);
+
+pub fn graph_fast(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Run
+    ensures graph_run(x@, send@, recv@, steps, result);
+
+pub fn graph_equal(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> bool
+    ensures result;
+
+example graph_full([2,3], [0,1], [1,1], 999) admits Run { a: 5, b: 0, rows: 267 };
+example graph_full([], [], [], 5) forbids Run { a: 0, b: 0, rows: 5 };
+example graph_fast([1], [0], [0], usize::MAX) admits Run { a: 1, b: 0, rows: 259 };
+example graph_fast([7], [], [], 1024) admits Run { a: 0, b: 0, rows: 257 };
+example graph_fast([255], [0,0], [0,1], 33) admits Run { a: 0, b: 0, rows: 0 };
+example graph_fast([0], [2], [0], 33) forbids Run { a: 0, b: 0, rows: 33 };
+example graph_equal([20,99], [0,0,0,1], [0,1,0,1], 1) admits true;
+example graph_equal([1,2], [0,1], [1,0], 765) forbids false;
+
+pub spec fn tree_run(x: Seq<u8>, y: Seq<u8>, steps: usize, r: Run) -> bool {
+    r.rows <= steps && (if x.len() > 0 && x.len() == y.len() {
+        r.a == forest::total(x, x.len()) && r.b == forest::total(y, y.len())
+        && r.rows == deadline::tree_rows(r.a, r.b, steps)
+    } else { r.a == 0 && r.b == 0 && r.rows == 0 })
+}
+
+pub fn tree_full(x: &[u8], y: &[u8], steps: usize) -> Run
+    ensures tree_run(x@, y@, steps, result);
+
+pub fn tree_fast(x: &[u8], y: &[u8], steps: usize) -> Run
+    ensures tree_run(x@, y@, steps, result);
+
+pub fn tree_equal(x: &[u8], y: &[u8], steps: usize) -> bool
+    ensures result;
+
+example tree_full([1], [2], 512) admits Run { a: 1, b: 2, rows: 270 };
+example tree_full([2], [0,1], 512) forbids Run { a: 2, b: 1, rows: 271 };
+example tree_fast([3,4], [8,7], 1024) admits Run { a: 7, b: 15, rows: 314 };
+example tree_fast([127,128,0], [0,8,1], 1600) admits Run { a: 255, b: 9, rows: 1046 };
+example tree_fast([255,7], [255,0], usize::MAX) admits Run { a: 255, b: 255, rows: 1538 };
+example tree_fast([], [], 8) forbids Run { a: 0, b: 0, rows: 8 };
+example tree_equal([0,1,2], [2,3,5], 1024) admits true;
+example tree_equal([255], [255], 1537) forbids false;
+
+/// Both execution paths have the same element and stopping semantics.
+pub fn graph_values(x: &[u8], send: &[u32], recv: &[u32], steps: usize, optimized: bool) -> Vec<u8>
+    uses alloc
+    ensures result.len() <= steps
+    ensures result.len() == 0 ==> capacity(result) == 0
+    ensures result.len() > 0 ==> graph::valid(x.len(), send@, recv@)
+    ensures result.len() > 0 ==> result.len() == deadline::graph_rows(result[0], steps)
+    ensures result.len() > 0 ==> result[0] % 7u8 != 3u8
+    ensures forall |k in 0..result.len()| result[k] == graph::pooled(x@, send@, send.len() as int);
+
+spec fn tree_size(x: Seq<u8>, y: Seq<u8>, steps: int) -> int {
+    let cutoff = 263 + 3 * forest::total(x, x.len()) + 2 * forest::total(y, y.len());
+    if steps < cutoff { steps } else { cutoff }
+}
+
+/// Both channels are observable in one word. The low byte is supply.
+pub fn tree_values(x: &[u8], y: &[u8], steps: usize, optimized: bool) -> Vec<u16>
+    uses alloc
+    ensures result.len() <= steps
+    ensures result.len() == 0 ==> capacity(result) == 0
+    ensures result.len() > 0 ==> x.len() > 0 && x.len() == y.len()
+    ensures result.len() > 0 ==> result.len() == tree_size(x@, y@, steps as int)
+    ensures forall |k in 0..result.len()|
+        result[k] == forest::total(x@, x.len()) + 256 * forest::total(y@, y.len());
+
+pub fn tree_pairs(x: &[u8], y: &[u8], steps: usize, optimized: bool) -> Vec<[u8;2]>
+    uses alloc
+    ensures result.len() <= steps
+    ensures result.len() == 0 ==> capacity(result) == 0
+    ensures x.len() == 0 || x.len() != y.len() ==> result.len() == 0
+    ensures result.len() > 0 ==> result.len() == tree_size(x@, y@, steps as int);
+
+example graph_values([2,3], [0,1], [1,1], 3, false) admits [5,5,5];
+example graph_values([2,3], [0,1], [1,1], 3, true) admits [5,5,5];
+example graph_values([2,3], [0,1], [1,1], 3, true) forbids [5,5,4];
+example tree_values([1,1], [3,1], 2, false) admits [1026,1026];
+example tree_values([1,1], [3,1], 2, true) admits [1026,1026];
+example tree_values([1,1], [3,1], 2, true) forbids [516,516];
+example tree_pairs([1,1], [3,1], 2, false) admits [[2,4],[2,4]];
+example tree_pairs([1,1], [3,1], 2, true) admits [[2,4],[2,4]];
+example tree_pairs([1,1], [3], 2, true) forbids [[2,3]];

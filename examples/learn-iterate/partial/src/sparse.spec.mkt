@@ -1,0 +1,210 @@
+use dag::Op;
+
+#[derive(Copy)]
+pub struct Observation {
+    pub seed: usize,
+    pub tick: usize,
+    pub channel: usize,
+    pub value: i128,
+}
+
+#[derive(Copy)]
+pub struct Decision {
+    pub status: u8,
+    pub first: usize,
+    pub other: usize,
+}
+
+// One observed cell, in an episode anchored at seeds[e.seed..e.seed+w].
+pub spec fn recorded(code: Seq<Op>, roots: Seq<usize>, seeds: Seq<i128>, e: Observation) -> bool {
+    if e.channel >= roots.len() || e.seed + roots.len() > seeds.len() {
+        false
+    } else {
+        e.value
+            == dag::state_at(
+                code,
+                roots,
+                seeds.subrange(e.seed as int, e.seed + roots.len()),
+                e.tick as int,
+                e.channel as int,
+            )
+    }
+}
+
+pub spec fn explains(
+    code: Seq<Op>,
+    roots: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+) -> bool {
+    forall |j in 0..log.len()| recorded(code, roots, seeds, log[j])
+}
+
+pub spec fn fits(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    width: int,
+    k: int,
+) -> bool {
+    if k < 0 || k >= starts.len() || width <= 0 {
+        false
+    } else if starts[k] + width > pool.len() {
+        false
+    } else {
+        explains(code, pool.subrange(starts[k] as int, starts[k] + width), seeds, log)
+    }
+}
+
+/// Match sparse observations against a bank of complete candidate programs.
+/// Status 0 means invalid or inconclusive, 1 no fit, 2 unique, 3 ambiguous.
+/// On unique success roots contains the learned transition.
+pub fn learn(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    shared: bool,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Decision
+    ensures result.status <= 3
+    ensures result.status != 0 ==> roots.len() > 0 && starts.len() > 0
+    ensures result.status != 0
+        ==> forall |k in 0..log.len()|
+            log[k].channel < roots.len() && log[k].seed + roots.len() <= seeds.len()
+    ensures result.status == 1
+        ==> forall |k in 0..starts.len()| !fits(code, pool, starts, seeds, log, roots.len(), k)
+    ensures result.status >= 2
+        ==> result.first < starts.len()
+            && fits(code, pool, starts, seeds, log, roots.len(), result.first as int)
+    ensures result.status == 3
+        ==> result.first < result.other
+            && result.other < starts.len()
+            && fits(code, pool, starts, seeds, log, roots.len(), result.other as int)
+    ensures result.status == 2
+        ==> forall |k in 0..starts.len()|
+            k != result.first ==> !fits(code, pool, starts, seeds, log, roots.len(), k)
+    ensures result.status == 2 ==> explains(code, roots, seeds, log)
+    ensures result.status == 2
+        ==> result.first < starts.len()
+            && starts[result.first] + roots.len() <= pool.len()
+            && roots@
+                == pool@.subrange(starts[result.first] as int, starts[result.first] + roots.len());
+
+#[derive(Copy)]
+pub struct Estimate {
+    pub known: bool,
+    pub witness: usize,
+    pub value: i128,
+}
+
+pub spec fn projected(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    w: int,
+    i: int,
+    q: Observation,
+) -> int {
+    if i < 0 || i >= starts.len() || w <= 0 {
+        0
+    } else if starts[i] + w > pool.len() || q.seed + w > seeds.len() || q.channel >= w {
+        0
+    } else {
+        dag::state_at(
+            code,
+            pool.subrange(starts[i] as int, starts[i] + w),
+            seeds.subrange(q.seed as int, q.seed + w),
+            q.tick as int,
+            q.channel as int,
+        )
+    }
+}
+
+/// Project a single missing cell only when at least one candidate fits and
+/// every fitting candidate agrees on the answer. q.value is ignored.
+pub fn estimate(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    q: Observation,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Estimate
+    ensures result.known ==> q.channel < roots.len() && q.seed + roots.len() <= seeds.len()
+    ensures result.known
+        ==> result.witness < starts.len()
+            && fits(code, pool, starts, seeds, log, roots.len(), result.witness as int)
+    ensures result.known
+        ==> forall |k in 0..starts.len()|
+            fits(code, pool, starts, seeds, log, roots.len(), k)
+                ==> projected(code, pool, starts, seeds, roots.len(), k, q) == result.value;
+
+spec fn supports(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    w: int,
+    q: Observation,
+    first: int,
+    value: int,
+    k: int,
+) -> bool {
+    !fits(code, pool, starts, seeds, log, w, k)
+        || (first < starts.len() && projected(code, pool, starts, seeds, w, k, q) == value)
+}
+
+example learn(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    [0],
+    [0],
+    [7],
+    [Observation { seed: 0, tick: 3, channel: 0, value: 7 }],
+    true,
+    [0] => [0],
+    [0] => [7],
+    [0] => [7],
+    [0] => [7],
+) admits Decision { status: 2, first: 0, other: 0 };
+example learn([], [], [], [], [], false, [] => [], [] => [], [] => [], [] => []) forbids Decision {
+    status: 2,
+    first: 0,
+    other: 0,
+};
+example estimate(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    [0],
+    [0],
+    [7],
+    [Observation { seed: 0, tick: 3, channel: 0, value: 7 }],
+    Observation { seed: 0, tick: 8, channel: 0, value: 42 },
+    [0] => [0],
+    [0] => [7],
+    [0] => [7],
+    [0] => [7],
+) admits Estimate { known: true, witness: 0, value: 7 };
+example estimate(
+    [],
+    [],
+    [],
+    [],
+    [],
+    Observation { seed: 0, tick: 0, channel: 0, value: 0 },
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+) forbids Estimate { known: true, witness: 0, value: 0 };

@@ -1,0 +1,87 @@
+use frontier::Entry;
+use frontier::Port;
+use saturate::Label;
+
+// A head is the first use of a shared requirement. Its retained
+// amount and credit constrain every use, possibly at different jobs.
+#[derive(Copy)]
+pub struct Term {
+    pub head: usize,
+    pub keep: usize,
+    pub credit: usize,
+}
+pub spec fn share(x: Port, key: int) -> bool {
+    key < usize::MAX && x.kind != 9 && frontier::may_return(x)
+}
+pub spec fn covered(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    i: int,
+) -> bool
+    requires p.len() == keys.len()
+        && p.len() == pick.len()
+        && p.len() == out.len()
+        && 0 <= i
+        && i < p.len()
+{
+    let x = p[i];
+    let j = pick[i] as int;
+    let h = out[i].head as int;
+    x.owner < a.len()
+        && (if j < usize::MAX {
+            j < w.len()
+                && w[j].rank == usize::MAX
+                && w[j].peak < usize::MAX
+                && h == usize::MAX
+                && a[x.owner].live as int + x.depth + w[j].peak <= known
+        } else {
+            0 <= h
+                && h <= i
+                && out[h].head == h
+                && pick[h] == usize::MAX
+                && out[h].credit <= x.depth
+                && a[x.owner].live as int + x.depth <= out[h].keep
+                && out[h].keep < usize::MAX
+                && (h == i
+                    || (share(x, keys[i] as int)
+                        && share(p[h], keys[h] as int)
+                        && keys[i] == keys[h]))
+        })
+}
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+) -> usize
+    ensures result < usize::MAX
+        ==> p.len() == keys.len() && p.len() == pick.len() && p.len() == out.len()
+    ensures result < usize::MAX
+        ==> forall |j in 0..p.len()| covered(p, keys, pick, a, w, out, result as int, j as int);
+pub fn solve(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &mut [Term],
+    index: &mut [usize],
+    fast: bool,
+) -> usize
+    ensures out.len() == old(out).len() && index.len() == old(index).len()
+    ensures result < usize::MAX
+        ==> p.len() == keys.len() && p.len() == pick.len() && p.len() == out.len()
+    ensures result < usize::MAX
+        ==> forall |j in 0..p.len()| covered(p, keys, pick, a, w, out, result as int, j as int);
+example check([], [], [], [], [], [], 0) admits 0;
+example check([], [0], [], [], [], [], usize::MAX) forbids 0;
+example solve([], [], [], [], [], [] => [], [] => [], true) admits 0;
+example solve([], [0], [], [], [], [] => [], [] => [], false) forbids 1;

@@ -1,0 +1,216 @@
+// A hidden deterministic machine emits one exact u64 per state.
+// Observation i uses state[i]. Its elapsed time is not supplied.
+pub spec fn recorded(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, d: int, i: int) -> bool {
+    0 <= i
+        && i < log.len()
+        && i < state.len()
+        && d <= emit.len()
+        && 0 <= state[i]
+        && state[i] < d
+        && emit[state[i]] == log[i]
+}
+
+// This relaxation drops all constraints on movement. A lower bound
+// here also applies to every deterministic transition rule and schedule.
+pub spec fn explains(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, d: int) -> bool {
+    0 < d
+        && d <= emit.len()
+        && log.len() == state.len()
+        && (forall |i in 0..log.len()| recorded(log, emit, state, d, i))
+}
+
+spec fn named(log: Seq<u64>, emit: Seq<u64>, first: Seq<usize>, j: int) -> bool {
+    if j < 0 || j >= emit.len() || j >= first.len() {
+        false
+    } else {
+        0 <= first[j]
+            && first[j] < log.len()
+            && log[first[j]] == emit[j]
+            && (j == 0 || emit[j - 1] < emit[j])
+    }
+}
+
+pub spec fn learned(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    state: Seq<usize>,
+    d: int,
+) -> bool {
+    explains(log, emit, state, d)
+        && d <= first.len()
+        && d <= log.len()
+        && (forall |j in 0..d| named(log, emit, first, j))
+}
+
+pub fn audit(log: &[u64], emit: &[u64], first: &[usize], state: &[usize], d: usize) -> bool
+    ensures result ==> learned(log, emit, first, state, d as int);
+
+example audit([9, 4, 9], [4, 9], [1, 0], [1, 0, 1], 2) admits true;
+example audit([9, 4, 9], [4, 9], [1, 0], [1, 0, 0], 2) forbids true;
+
+pub fn learn(
+    log: &[u64],
+    emit: &mut [u64],
+    first: &mut [usize],
+    state: &mut [usize],
+    fast: bool,
+) -> usize
+    ensures result > 0 ==> learned(log, emit, first, state, result as int)
+    ensures log.len() == 0 || state.len() != log.len() ==> result == 0;
+
+example learn([9, 4, 9], [0, 0] => [4, 9], [0, 0] => [1, 0], [0, 0, 0] => [1, 0, 1], true) admits 2;
+example learn(
+    [9, 4, 9],
+    [0, 0] => [4, 9],
+    [0, 0] => [1, 0],
+    [0, 0, 0] => [1, 0, 1],
+    false,
+) forbids 1;
+// Send each distinct observed emission to the state occupied at its
+// representative observation in a competing realization.
+spec fn rep(first: Seq<usize>, z: Seq<usize>, k: int) -> int {
+    if k < 0 || k >= first.len() {
+        -1
+    } else if first[k] >= z.len() {
+        -1
+    } else {
+        z[first[k]] as int
+    }
+}
+spec fn assigned(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    m: int,
+    k: int,
+) -> bool {
+    0 <= k
+        && k < emit.len()
+        && k < first.len()
+        && 0 <= first[k]
+        && first[k] < z.len()
+        && 0 <= z[first[k]]
+        && z[first[k]] < m
+        && m <= other.len()
+        && other[z[first[k]]] == emit[k]
+        && (k == 0 || emit[k - 1] < emit[k])
+}
+spec fn injection(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+) -> bool {
+    0 <= d && 0 <= m && (forall |k in 0..d| assigned(emit, first, other, z, m, k))
+}
+spec fn count(first: Seq<usize>, z: Seq<usize>, a: int, b: int) -> int
+    decreases a
+{
+    if a <= 0 {
+        0
+    } else {
+        count(first, z, a - 1, b) + (if rep(first, z, a - 1) < b { 1 } else { 0 })
+    }
+}
+// A deterministic ring of d states visits any prescribed successor
+// after a positive delay. Repeated observations take one full circuit.
+pub spec fn step(d: int, x: int) -> int {
+    if x + 1 < d { x + 1 } else { 0 }
+}
+pub spec fn walk(d: int, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { step(d, walk(d, x, t - 1)) }
+}
+pub spec fn delay(d: int, x: int, y: int) -> int {
+    if x < y { y - x } else { d - x + y }
+}
+
+pub fn advance(d: usize, x: usize) -> usize
+    requires x < d
+    ensures result < d && result == step(d as int, x as int);
+
+pub fn gap(d: usize, x: usize, y: usize) -> usize
+    requires x < d && y < d
+    ensures 0 < result && result <= d
+    ensures result == delay(d as int, x as int, y as int)
+    ensures walk(d as int, x as int, result as int) == y;
+
+example advance(3, 2) == 0;
+example advance(3, 1) != 0;
+example gap(3, 1, 1) == 3;
+example gap(3, 2, 0) != 0;
+
+// State d is a new copy carrying the label at position p. Only that
+// occurrence moves. All other occurrences retain their original states.
+pub spec fn clone_at(state: Seq<usize>, d: int, p: int, i: int) -> int {
+    if i == p { d } else if i < 0 || i >= state.len() { -1 } else { state[i] as int }
+}
+
+pub spec fn copied(emit: Seq<u64>, d: int, label: int, x: int) -> int {
+    if x == d { label } else if x < 0 || x >= d || x >= emit.len() { -1 } else { emit[x] as int }
+}
+
+// Minimum state count that allows positions i and j to be distinguished.
+// A zero answer denotes two references to the very same observation.
+pub fn separation(
+    log: &[u64],
+    emit: &[u64],
+    first: &[usize],
+    state: &[usize],
+    d: usize,
+    i: usize,
+    j: usize,
+) -> u128
+    requires learned(log, emit, first, state, d as int) && i < log.len() && j < log.len()
+    ensures i == j ==> result == 0
+    ensures i != j && log[i] != log[j] ==> result == d
+    ensures i != j && log[i] == log[j] ==> result == d + 1;
+
+example separation([4, 9, 4], [4, 9], [0, 1], [0, 1, 0], 2, 0, 2) == 3;
+example separation([4, 9, 4], [4, 9], [0, 1], [0, 1, 0], 2, 0, 1) != 3;
+pub fn fork(state: &[usize], d: usize, p: usize, i: usize) -> usize
+    requires i < state.len() && p < state.len() && state[i] < d
+    ensures result <= d && result == clone_at(state, d as int, p as int, i as int)
+    ensures (result == d) == (p == i);
+
+example fork([1, 0, 1], 2, 2, 2) == 2;
+example fork([1, 0, 1], 2, 2, 0) != 2;
+
+// The alternative deterministic chain inserts h fresh states immediately
+// after observation p. Each inserted state and the sink emit a free label.
+pub spec fn position(p: int, h: int, i: int) -> int {
+    if i <= p { i } else { i + h }
+}
+pub spec fn chain(n: int, t: int) -> int {
+    if t < 0 { 0 } else if t < n { t } else { n }
+}
+pub spec fn signal(log: Seq<u64>, p: int, h: int, label: int, x: int) -> int {
+    if x < 0 || x >= log.len() + h {
+        label
+    } else if x <= p && x < log.len() {
+        log[x] as int
+    } else if x > p + h && 0 <= x - h && x - h < log.len() {
+        log[x - h] as int
+    } else {
+        label
+    }
+}
+
+pub fn instant(p: usize, h: u64, i: usize) -> u128
+    ensures result == position(p as int, h as int, i as int);
+
+pub fn witness(log: &[u64], p: usize, h: u64, label: u64, t: u128) -> u64
+    requires p < log.len()
+    ensures result == signal(log, p as int, h as int, label as int, chain(log.len() + h, t as int))
+    ensures h > 0 && t == p + h ==> result == label
+    ensures t == p ==> result == log[p];
+
+example instant(2, 7, 3) == 10;
+example instant(2, 7, 2) != 9;
+example witness([12, 12, 7], 1, 9, 13, 10) == 13;
+example witness([12, 12, 7], 1, 9, 13, 11) != 13;

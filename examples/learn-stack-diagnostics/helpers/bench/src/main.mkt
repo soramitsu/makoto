@@ -1,0 +1,263 @@
+use frames::Op;
+use spine::Row;
+use nest::Mark;
+use ledger::Site;
+
+// The reference replays the entire path for each fresh reading.
+// The optimized version checks a return template once per group.
+fn decisions(h: &[usize], count: usize, stride: usize, shift: usize) -> usize {
+    if stride == 0 || shift > 255 || count > 1048576 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut yes = 0usize;
+    while i < count
+        invariant i <= count && yes <= i
+        decreases count - i
+    {
+        if stride != 1 && i % stride == 0 && !gate::prepare(&h) {
+            return 0;
+        }
+        let d = ((i + shift) % 16) as u32;
+        let lim = if i % 19 == 0 { u32::MAX } else { ((i / 16) % 16) as u32 };
+        let pass = if stride == 1 { gate::trace(&h, d, lim) } else { gate::returns(d, lim) };
+        if pass != (d < lim && lim != u32::MAX) {
+            return 0;
+        }
+        if pass {
+            yes = yes + 1;
+        }
+        i = i + 1;
+    }
+    yes + 1
+}
+
+// Query at exact capacity, then one byte short, varying the seed,
+// limit and existing stack. Validate the graph inside the timer.
+fn reserves(count: usize, stride: usize, shift: usize) -> usize {
+    if stride == 0 || shift > 255 || count > 1048576 {
+        return 0;
+    }
+    let rows = [
+        Row { kind: 4, arg: 496, depth: 0, base: 0 },
+        Row { kind: 0, arg: 0, depth: 496, base: 0 },
+        Row { kind: 8, arg: 1, depth: 496, base: 0 },
+        Row { kind: 8, arg: 2, depth: 496, base: 0 },
+        Row { kind: 9, arg: 0, depth: 496, base: 0 },
+    ];
+    let marks = [
+        Mark { phase: 0, event: 0 },
+        Mark { phase: 0, event: 1 },
+        Mark { phase: 1, event: 0 },
+        Mark { phase: 1, event: 2 },
+        Mark { phase: 2, event: 0 },
+    ];
+    let direct = [Site { key: 1, entry: 4 }; 5];
+    let mut nested = [Site { key: 0, entry: 0 }; 146];
+    let mut i = 0usize;
+    while i < 146
+        invariant i <= 146
+        decreases 146 - i
+    {
+        nested[i].key = i;
+        i = i + 1;
+    }
+    let prog = [
+        Op { kind: 4, arg: 16, depth: 0 },
+        Op { kind: 3, arg: 4, depth: 16 },
+        Op { kind: 5, arg: 16, depth: 16 },
+        Op { kind: 6, arg: 0, depth: 0 },
+        Op { kind: 4, arg: 48, depth: 0 },
+        Op { kind: 0, arg: 48, depth: 48 },
+        Op { kind: 5, arg: 48, depth: 48 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ];
+    let caps = [64usize, 64, 64, 64, 48, 48, 48, 48];
+    let mut j = 0usize;
+    let mut yes = 0usize;
+    let mut extra = 0usize;
+    while j < count
+        invariant j <= count && yes <= j
+        decreases count - j
+    {
+        if j % stride == 0 {
+            extra = ledger::verify(&rows, &marks, &direct, &nested, &prog, &caps);
+            if extra != 192 {
+                return 0;
+            }
+        }
+        let live = (j + shift) % 256;
+        let seed = (j / 2) % 8;
+        let lim = 33 + (j % 32);
+        let full = live + 928 + 496 * (lim - 1 - seed);
+        let pass = ledger::fits(extra, seed as u32, lim as u32, live, full - j % 2);
+        if pass != (j % 2 == 0) {
+            return 0;
+        }
+        if pass {
+            yes = yes + 1;
+        }
+        j = j + 1;
+    }
+    yes + 1
+}
+
+fn smoke() -> bool {
+    let h = [
+        0usize,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+    ];
+    let a = decisions(&h, 80, 1, 5);
+    a > 1
+        && a == decisions(&h, 80, 8, 5)
+        && a == decisions(&h, 80, 32, 5)
+        && reserves(10, 1, 3) == 6
+        && reserves(10, 8, 3) == 6
+        && reserves(10, 32, 3) == 6
+        && decisions(&h, 2, 0, 5) == 0
+        && reserves(10, 0, 3) == 0
+}
+example smoke() admits true;
+example decisions([0, 112], 8, 4, 7) admits 0;
+example reserves(1, 1, 256) admits 0;
+
+fn timed(h: &[usize], mode: usize, stride: usize, shift: usize) -> usize
+    uses io, time
+{
+    // Time one call on each side. A pure, identical inner repetition
+    // could otherwise be hoisted by the optimizing backend.
+    let count = if mode == 0 { 1048576usize } else { 262144usize };
+    let start = os_steady_ms();
+    let checksum = if mode == 0 {
+        decisions(&h, count, stride, shift)
+    } else {
+        reserves(count, stride, shift)
+    };
+    let end = os_steady_ms();
+    if start < 0 || end < start {
+        return 0;
+    }
+    print_uint(mode as u64);
+    print_str(" ");
+    print_uint(shift as u64);
+    print_str(" ");
+    print_uint(stride as u64);
+    print_str(" ");
+    print_uint(count as u64);
+    print_str(" ");
+    print_int(end - start);
+    print_str(" ");
+    print_uint(checksum as u64);
+    println();
+    checksum
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let h = [
+        0usize,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+    ];
+    if !smoke() {
+        return 1;
+    }
+    let mut i = 0usize;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        let mode = i % 2;
+        let stride = if i % 4 < 2 { 8usize } else { 32usize };
+        let forward = i % 8 < 4;
+        let x = timed(&h, mode, if forward { 1usize } else { stride }, i);
+        let y = timed(&h, mode, if forward { stride } else { 1usize }, i);
+        if x == 0 || x != y {
+            return 2;
+        }
+        i = i + 1;
+    }
+    0
+}

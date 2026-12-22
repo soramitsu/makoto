@@ -1,0 +1,190 @@
+pub struct Tree {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: Option<Box<Tree>>,
+    pub right: Option<Box<Tree>>,
+}
+
+#[derive(Copy)]
+pub struct State {
+    pub supply: u8,
+    pub demand: u8,
+}
+
+spec fn cap(v: int) -> int {
+    if v > 255 { 255 } else { v }
+}
+
+spec fn join(a: int, b: int, c: int) -> int {
+    if a >= 255 { 255 } else if a + b >= 255 { 255 } else { cap(a + b + c) }
+}
+
+spec fn supply1(t: Option<Box<Tree>>) -> int {
+    match t { Some(kid) => kid.supply as int, None => 0, }
+}
+
+spec fn demand1(t: Option<Box<Tree>>) -> int {
+    match t { Some(kid) => kid.demand as int, None => 0, }
+}
+
+// This also checks the equivalence of early saturation and a single widened sum.
+fn clip(a: u8, b: u8, c: u8) -> u8
+    ensures result == cap(a + b + c)
+    ensures result == join(a as int, b as int, c as int);
+
+fn blend(n: &Tree, l: State, r: State) -> State
+    ensures result.supply == join(n.supply as int, l.supply as int, r.supply as int)
+    ensures result.demand == join(n.demand as int, l.demand as int, r.demand as int);
+
+fn read(t: &Option<Box<Tree>>) -> State
+    ensures result.supply == supply1(t)
+    ensures result.demand == demand1(t);
+
+fn full2(n: &Tree) -> State
+    ensures result.supply == join(n.supply as int, supply1(n.left), supply1(n.right))
+    ensures result.demand == join(n.demand as int, demand1(n.left), demand1(n.right));
+
+fn fast2(n: &Tree) -> State
+    ensures result.supply == join(n.supply as int, supply1(n.left), supply1(n.right))
+    ensures result.demand == join(n.demand as int, demand1(n.left), demand1(n.right));
+
+spec fn supply2(t: Option<Box<Tree>>) -> int {
+    match t { Some(kid) => join(kid.supply as int, supply1(kid.left), supply1(kid.right)), None => 0, }
+}
+
+spec fn demand2(t: Option<Box<Tree>>) -> int {
+    match t { Some(kid) => join(kid.demand as int, demand1(kid.left), demand1(kid.right)), None => 0, }
+}
+
+fn full_child2(t: &Option<Box<Tree>>) -> State
+    ensures result.supply == supply2(t)
+    ensures result.demand == demand2(t);
+
+fn fast_child2(t: &Option<Box<Tree>>) -> State
+    ensures result.supply == supply2(t)
+    ensures result.demand == demand2(t);
+
+// Name the three-level summaries so the checker can reuse the child contracts
+// without unfolding all possible shapes when it matches a boxed child.
+spec fn total_supply(n: u8, l: Option<Box<Tree>>, r: Option<Box<Tree>>) -> int {
+    join(n as int, supply2(l), supply2(r))
+}
+
+spec fn total_demand(n: u8, l: Option<Box<Tree>>, r: Option<Box<Tree>>) -> int {
+    join(n as int, demand2(l), demand2(r))
+}
+
+fn full3(n: &Tree) -> State
+    ensures result.supply == total_supply(n.supply, n.left, n.right)
+    ensures result.demand == total_demand(n.demand, n.left, n.right);
+
+fn fast3(n: &Tree) -> State
+    ensures result.supply == total_supply(n.supply, n.left, n.right)
+    ensures result.demand == total_demand(n.demand, n.left, n.right);
+
+spec fn supply3(t: Option<Box<Tree>>) -> int {
+    match t { Some(kid) => total_supply(kid.supply, kid.left, kid.right), None => 0, }
+}
+
+spec fn demand3(t: Option<Box<Tree>>) -> int {
+    match t { Some(kid) => total_demand(kid.demand, kid.left, kid.right), None => 0, }
+}
+
+fn full_child3(t: &Option<Box<Tree>>) -> State
+    ensures result.supply == supply3(t)
+    ensures result.demand == demand3(t);
+
+fn fast_child3(t: &Option<Box<Tree>>) -> State
+    ensures result.supply == supply3(t)
+    ensures result.demand == demand3(t);
+
+/// Accumulate four levels including the root. All missing children contribute zero.
+pub fn full(n: &Tree) -> State
+    ensures result.supply == join(n.supply as int, supply3(n.left), supply3(n.right))
+    ensures result.demand == join(n.demand as int, demand3(n.left), demand3(n.right));
+
+/// Skip descendants once both local totals reach 255.
+pub fn fast(n: &Tree) -> State
+    ensures result.supply == join(n.supply as int, supply3(n.left), supply3(n.right))
+    ensures result.demand == join(n.demand as int, demand3(n.left), demand3(n.right));
+
+/// Check equality of independent calls on every input tree.
+pub fn agree(n: &Tree) -> bool
+    ensures result;
+
+example full(Tree { supply: 9, demand: 1, left: None, right: None })
+    admits State { supply: 9, demand: 1 };
+example full(Tree { supply: 9, demand: 1, left: None, right: None })
+    forbids State { supply: 8, demand: 1 };
+
+// The left and right paths need not have the same shape.
+example full(Tree {
+    supply: 1, demand: 2,
+    left: Some(Tree {
+        supply: 3, demand: 5,
+        left: None,
+        right: Some(Tree { supply: 7, demand: 11, left: None, right: None }),
+    }),
+    right: Some(Tree { supply: 13, demand: 17, left: None, right: None }),
+}) admits State { supply: 24, demand: 35 };
+
+// Saturation in just one channel must leave the other active.
+example fast(Tree {
+    supply: 255, demand: 0,
+    left: Some(Tree { supply: 9, demand: 7, left: None, right: None }),
+    right: Some(Tree { supply: 10, demand: 8, left: None, right: None }),
+}) admits State { supply: 255, demand: 15 };
+example fast(Tree {
+    supply: 0, demand: 255,
+    left: Some(Tree { supply: 7, demand: 19, left: None, right: None }),
+    right: Some(Tree { supply: 8, demand: 17, left: None, right: None }),
+}) admits State { supply: 15, demand: 255 };
+example fast(Tree {
+    supply: 250, demand: 246,
+    left: Some(Tree { supply: 5, demand: 8, left: None, right: None }),
+    right: Some(Tree { supply: 0, demand: 1, left: None, right: None }),
+}) forbids State { supply: 255, demand: 254 };
+
+// Both channels reach 255 exactly after taking the left subtree.
+example fast(Tree {
+    supply: 10, demand: 8,
+    left: Some(Tree {
+        supply: 240, demand: 244,
+        left: Some(Tree { supply: 5, demand: 3, left: None, right: None }),
+        right: None,
+    }),
+    right: Some(Tree { supply: 9, demand: 13, left: None, right: None }),
+}) admits State { supply: 255, demand: 255 };
+
+// The fifth level is beyond the model's receptive field.
+example fast(Tree {
+    supply: 1, demand: 2,
+    left: None,
+    right: Some(Tree {
+        supply: 3, demand: 4, right: None,
+        left: Some(Tree {
+            supply: 5, demand: 6,
+            left: Some(Tree {
+                supply: 7, demand: 8,
+                left: Some(Tree { supply: 255, demand: 255, left: None, right: None }),
+                right: None,
+            }),
+            right: None,
+        }),
+    }),
+}) admits State { supply: 16, demand: 20 };
+
+example agree(Tree {
+    supply: 255, demand: 255,
+    left: Some(Tree { supply: 9, demand: 19, left: None, right: None }),
+    right: Some(Tree { supply: 7, demand: 23, left: None, right: None }),
+}) admits true;
+example agree(Tree {
+    supply: 0, demand: 0,
+    left: Some(Tree {
+        supply: 248, demand: 249,
+        left: Some(Tree { supply: 11, demand: 17, left: None, right: None }),
+        right: Some(Tree { supply: 8, demand: 21, left: None, right: None }),
+    }),
+    right: None,
+}) forbids false;

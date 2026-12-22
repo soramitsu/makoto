@@ -1,0 +1,256 @@
+use frames::Op;
+
+// A zero target denotes a fully accounted operation. 3 marks an
+// unresolved indirect call, 4 a breakpoint. Direct targets are byte
+// offsets in their image. Indices and addresses belong to one graph.
+#[derive(Copy)]
+pub struct Link {
+    pub target: usize,
+    pub rank: usize,
+}
+
+#[derive(Copy)]
+pub struct Site {
+    pub pc: usize,
+    pub target: usize,
+    pub held: usize,
+}
+
+#[derive(Copy)]
+pub struct Claim {
+    pub pc: usize,
+    pub target: usize,
+    pub bytes: usize,
+}
+
+pub spec fn indexed(
+    p: Seq<Op>,
+    b: Seq<usize>,
+    g: Seq<Link>,
+    t: Seq<Site>,
+    count: int,
+    i: int,
+) -> bool
+    requires p.len() == b.len()
+        && p.len() == g.len()
+        && 0 <= i
+        && i < p.len()
+        && 0 <= count
+        && count <= t.len()
+{
+    let j = g[i].rank as int;
+    g[i].target == 0
+        || (j < count
+            && g[i].target >= 3
+            && p[i].kind <= 1
+            && ((p[i].kind == 0 && p[i].arg == 0) || (p[i].kind == 1 && p[i].arg == i))
+            && b[i] <= b[0]
+            && p[i].depth <= b[i]
+            && t[j].pc == i
+            && t[j].target == g[i].target
+            && t[j].held as int == b[0] as int - b[i] as int + p[i].depth as int)
+}
+
+pub spec fn refers(g: Seq<Link>, t: Seq<Site>, j: int) -> bool
+    requires 0 <= j && j < t.len()
+{
+    t[j].pc < g.len()
+        && g[t[j].pc].rank == j
+        && g[t[j].pc].target == t[j].target
+        && t[j].target != 0
+}
+
+pub fn verify(p: &[Op], b: &[usize], g: &[Link], t: &[Site], count: usize, closed: bool) -> bool
+    ensures result
+        ==> p.len() == b.len()
+            && p.len() == g.len()
+            && p.len() > 0
+            && p[0].depth == 0
+            && count <= t.len()
+    ensures result ==> forall |i in 0..p.len()| flow::local(p, b, i as int)
+    ensures result ==> forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    ensures result ==> forall |i in 0..p.len()| flow::fits(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| indexed(p, b, g, t, count as int, i as int)
+    ensures result && closed ==> count == 0
+    ensures result ==> forall |j in 0..count| refers(g, t, j as int);
+example verify(
+    [Op { kind: 6, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 0, rank: 0 }],
+    [],
+    0,
+    true,
+) admits true;
+example verify(
+    [Op { kind: 1, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 4, rank: 0 }],
+    [],
+    0,
+    true,
+) forbids true;
+example verify(
+    [Op { kind: 1, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 4, rank: 0 }],
+    [Site { pc: 0, target: 4, held: 0 }],
+    1,
+    false,
+) admits true;
+example verify(
+    [Op { kind: 1, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 4, rank: 0 }],
+    [Site { pc: 0, target: 4, held: 0 }],
+    1,
+    true,
+) forbids true;
+
+pub spec fn covered(t: Seq<Site>, c: Seq<Claim>, j: int, live: int, room: int) -> bool
+    requires 0 <= j && j < t.len() && j < c.len()
+{
+    c[j].pc == t[j].pc
+        && c[j].target == t[j].target
+        && c[j].bytes != usize::MAX
+        && t[j].held as int + c[j].bytes as int + live <= room
+}
+
+// Query only the compact list after verifying a graph once. Claims
+// must bound the entire continuation, including reentry. MAX is unknown.
+pub fn fits(t: &[Site], count: usize, c: &[Claim], cap: usize, live: usize, room: usize) -> bool
+    ensures result
+        ==> count <= t.len() && count == c.len() && live as int + cap as int <= room as int
+    ensures result ==> forall |j in 0..count| covered(t, c, j as int, live as int, room as int);
+example fits([], 0, [], 32, 16, 48) admits true;
+example fits([], 0, [], 32, 16, 47) forbids true;
+example fits(
+    [Site { pc: 3, target: 4, held: 32 }],
+    1,
+    [Claim { pc: 3, target: 4, bytes: 96 }],
+    64,
+    16,
+    144,
+) admits true;
+example fits(
+    [Site { pc: 3, target: 4, held: 32 }],
+    1,
+    [Claim { pc: 3, target: 4, bytes: 96 }],
+    64,
+    16,
+    143,
+) forbids true;
+example fits(
+    [Site { pc: 3, target: 4, held: 32 }],
+    1,
+    [Claim { pc: 4, target: 4, bytes: 96 }],
+    64,
+    16,
+    144,
+) forbids true;
+example fits(
+    [Site { pc: 3, target: 4, held: 32 }],
+    1,
+    [Claim { pc: 3, target: 3, bytes: 96 }],
+    64,
+    16,
+    144,
+) forbids true;
+example fits([Site { pc: 3, target: 4, held: 32 }], 1, [], 64, 16, 144) forbids true;
+example fits(
+    [Site { pc: 3, target: 4, held: 0 }],
+    1,
+    [Claim { pc: 3, target: 4, bytes: usize::MAX }],
+    0,
+    0,
+    usize::MAX,
+) forbids true;
+example fits([], 0, [], 1, usize::MAX, usize::MAX) forbids true;
+
+#[derive(Copy)]
+pub struct Peak {
+    pub known: bool,
+    pub bytes: usize,
+    pub index: usize,
+}
+
+// A successful summary is the least common budget for this fixed
+// graph and this exact set of claims. index == count denotes the
+// internal graph budget. Any smaller budget fails at the witness.
+pub fn summarize(t: &[Site], count: usize, c: &[Claim], cap: usize) -> Peak
+    ensures result.known
+        ==> count <= t.len() && count == c.len() && result.bytes >= cap && result.index <= count
+    ensures result.known ==> forall |j in 0..count| covered(t, c, j as int, 0, result.bytes as int)
+    ensures result.known && result.index == count ==> result.bytes == cap
+    ensures result.known && result.index < count
+        ==> t[result.index].held as int + c[result.index].bytes as int == result.bytes as int;
+example summarize([], 0, [], 16) admits Peak { known: true, bytes: 16, index: 0 };
+example summarize([], 0, [], 16) forbids Peak { known: true, bytes: 15, index: 0 };
+example summarize(
+    [Site { pc: 4, target: 4096, held: 32 }],
+    1,
+    [Claim { pc: 4, target: 4096, bytes: 96 }],
+    64,
+) admits Peak { known: true, bytes: 128, index: 0 };
+example summarize(
+    [Site { pc: 4, target: 4096, held: 1 }],
+    1,
+    [Claim { pc: 4, target: 4096, bytes: 18446744073709551614usize }],
+    64,
+) admits Peak { known: true, bytes: usize::MAX, index: 0 };
+example summarize(
+    [Site { pc: 4, target: 4096, held: 2 }],
+    1,
+    [Claim { pc: 4, target: 4096, bytes: 18446744073709551614usize }],
+    64,
+) admits Peak { known: false, bytes: 0, index: 0 };
+example summarize(
+    [Site { pc: 4, target: 4096, held: 0 }],
+    1,
+    [Claim { pc: 4, target: 4096, bytes: usize::MAX }],
+    64,
+) admits Peak { known: false, bytes: 0, index: 0 };
+
+pub spec fn linked(g: Seq<Link>, i: int) -> bool
+    requires 0 <= i && i < g.len()
+{
+    g[i].target == 0
+}
+
+// Authorize a direct continuation only after checking its whole graph.
+// The translation and its actual entry address must be authenticated
+// with the same image as the parent. Unresolved dispatch cannot bind.
+pub fn bind(s: Site, entry: usize, p: &[Op], b: &[usize], g: &[Link]) -> Claim
+    ensures result.pc == s.pc && result.target == s.target
+    ensures result.bytes != usize::MAX
+        ==> entry == s.target
+            && entry >= 4096
+            && p.len() == b.len()
+            && p.len() == g.len()
+            && p.len() > 0
+            && p[0].depth == 0
+            && result.bytes == b[0]
+    ensures result.bytes != usize::MAX ==> forall |i in 0..p.len()| flow::local(p, b, i as int)
+    ensures result.bytes != usize::MAX ==> forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    ensures result.bytes != usize::MAX ==> forall |i in 0..p.len()| flow::fits(p, i as int)
+    ensures result.bytes != usize::MAX ==> forall |i in 0..g.len()| linked(g, i as int);
+example bind(
+    Site { pc: 1, target: 8192, held: 16 },
+    8192,
+    [Op { kind: 6, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 0, rank: 0 }],
+) admits Claim { pc: 1, target: 8192, bytes: 0 };
+example bind(
+    Site { pc: 1, target: 8192, held: 16 },
+    4096,
+    [Op { kind: 6, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 0, rank: 0 }],
+) forbids Claim { pc: 1, target: 8192, bytes: 0 };
+example bind(
+    Site { pc: 1, target: 4, held: 16 },
+    4,
+    [Op { kind: 6, arg: 0, depth: 0 }],
+    [0],
+    [Link { target: 0, rank: 0 }],
+) forbids Claim { pc: 1, target: 4, bytes: 0 };

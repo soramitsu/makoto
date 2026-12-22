@@ -1,0 +1,298 @@
+lemma extend(m: Seq<Rule>, k: int, bytes: Seq<u8>, a: Seq<Sample>, b: Seq<Sample>, i: int)
+    requires 0 <= i && i < bytes.len() && bytes.len() == a.len() && a.len() == b.len()
+    requires forall |j in 0..i| selected(m, k, bytes, a, j)
+    requires forall |j in 0..i| b[j] == a[j]
+    requires selected(m, k, bytes, b, i)
+    ensures forall |j in 0..i + 1| selected(m, k, bytes, b, j)
+{
+    assert forall |j in 0..i + 1| selected(m, k, bytes, b, j) by {
+        if j < i {
+            assert selected(m, k, bytes, a, j);
+            assert b[j] == a[j];
+            if j > 0 {
+                assert b[j - 1] == a[j - 1];
+            }
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma unique(m: Seq<Rule>, lo: int, hi: int, v: int, i: int, a: int, b: int)
+    requires 0 <= lo && lo <= hi && hi <= m.len() && 0 <= i && i < m.len()
+    requires a == m.len() || a == b
+    requires lo <= i && i < hi && m[i].emit == v ==> b == i
+    requires forall |j in lo..i| j < hi && j != a ==> m[j].emit != v
+    ensures forall |j in lo..i + 1| j < hi && j != b ==> m[j].emit != v
+{
+    assert forall |j in lo..i + 1| j < hi && j != b ==> m[j].emit != v by {
+        if j < hi && j != b {
+            if j < i {
+                assert j != a;
+                assert m[j].emit != v;
+            } else {
+                assert j == i;
+            }
+        }
+    };
+}
+
+lemma decoded(
+    m: Seq<Rule>,
+    k: int,
+    bytes: Seq<u8>,
+    t: Seq<Sample>,
+    i: int,
+    lo: int,
+    hi: int,
+    j: int,
+)
+    requires 0 < k && 0 <= i && i < bytes.len() && i < t.len() && 0 <= j && j < m.len()
+    requires only(m, lo, hi, bytes[i] as int, j)
+    requires i == 0 ==> lo == 0 && hi == m.len()
+    requires i > 0 ==> lo == (t[i - 1].rule.next as int) * k && hi == lo + k
+    requires i > 0 ==> t[i - 1].rule.next == t[i].state
+    requires j == (t[i].state as int) * k + (t[i].read as int)
+    requires t[i].read < k && t[i].rule == m[j]
+    requires t[i].state == j / k && t[i].read == j % k
+    ensures selected(m, k, bytes, t, i)
+{
+    assert tape::same(m[j], t[i].rule);
+}
+
+lemma moved(h: Seq<Sample>, c: int, i: int, p: int, d: int)
+    requires 0 <= i && i < h.len() && p == at(h, c, i)
+    requires d == tape::advance(p, h[i].rule.direction as int)
+    ensures d == at(h, c, i + 1)
+{}
+
+lemma narrower(h: Seq<Sample>, c: int, i: int, d: int, a: int, b: int, l: int, r: int)
+    requires c >= 0 && i >= 0 && d == at(h, c, i + 1)
+    requires interval(h, c, a, b, i)
+    requires l == (if a < c - d { c - d } else { a })
+    requires r == (if b > 2 * c - d { 2 * c - d } else { b })
+    ensures interval(h, c, l, r, i + 1)
+{
+    assert forall |p in 0..c + 1| within(h, c, p, i + 1) == (l <= p && p <= r) by {
+        assert within(h, c, p, i) == (a <= p && p <= b);
+        assert within(h, c, p, i + 1) == (within(h, c, p, i) && 0 <= p + d - c && p + d - c <= c);
+    };
+}
+
+lemma changed(h: Seq<Sample>, c: int, i: int, p: int, a: Seq<Slot>, b: Seq<Slot>)
+    requires 0 <= i && i < h.len() && 0 <= p && p < a.len() && a.len() == b.len()
+    requires p == at(h, c, i)
+    requires forall |j in 0..a.len()| mapped(h, c, a, j, i)
+    requires forall |j in 0..b.len()| j != p ==> b[j] == a[j]
+    requires b[p].last == h[i].rule.write
+    requires b[p].initial == (if a[p].last == 256 { h[i].read as int } else { a[p].initial as int })
+    ensures forall |j in 0..b.len()| mapped(h, c, b, j, i + 1)
+{
+    assert forall |j in 0..b.len()| mapped(h, c, b, j, i + 1) by {
+        assert mapped(h, c, a, j, i);
+        if j != p {
+            assert b[j] == a[j];
+        } else {
+            assert a[p].last == latest(h, c, p, i);
+        }
+    };
+}
+lemma lookup(h: Seq<Sample>, c: int, n: int, x: Seq<Slot>, j: int)
+    requires 0 <= j && j < x.len()
+    requires forall |i in 0..x.len()| mapped(h, c, x, i, n)
+    ensures mapped(h, c, x, j, n)
+{}
+
+lemma cleared(a: Seq<Slot>, b: Seq<Slot>, i: int)
+    requires 0 <= i && i < b.len() && a.len() == b.len()
+    requires forall |j in 0..i| a[j].initial == 256 && a[j].last == 256
+    requires forall |j in 0..b.len()| j != i ==> b[j] == a[j]
+    requires b[i].initial == 256 && b[i].last == 256
+    ensures forall |j in 0..i + 1| b[j].initial == 256 && b[j].last == 256
+{
+    assert forall |j in 0..i + 1| b[j].initial == 256 && b[j].last == 256 by {
+        if j < i {
+            assert b[j] == a[j];
+            assert a[j].initial == 256 && a[j].last == 256;
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma shift(h: Seq<Sample>, c: int, p: int, n: int)
+    requires 0 <= n && n <= h.len()
+    ensures at(h, p, n) == p + at(h, c, n) - c
+    decreases n
+{
+    if n > 0 {
+        shift(h, c, p, n - 1);
+        slide(at(h, p, n - 1), at(h, c, n - 1), h[n - 1].rule.direction as int, p - c);
+    }
+}
+lemma translated(h: Seq<Sample>, c: int, p: int, n: int, j: int)
+    requires 0 <= n && n <= h.len()
+    ensures latest(h, p, p + j - c, n) == latest(h, c, j, n)
+    decreases n
+{
+    if n > 0 {
+        shift(h, c, p, n - 1);
+        translated(h, c, p, n - 1, j);
+    }
+}
+lemma fits(h: Seq<Sample>, c: int, p: int, n: int)
+    requires 0 <= n && n <= h.len()
+    ensures stays(h, p, c + 1, n) == within(h, c, p, n)
+    ensures stays(h, p, c + 1, n) ==> 0 <= p && p <= c
+    decreases n
+{
+    if n > 0 {
+        fits(h, c, p, n - 1);
+        shift(h, c, p, n);
+    }
+}
+lemma frozen(h: Seq<Sample>, c: int, j: int, i: int, n: int)
+    requires 0 <= i && i < n && n <= h.len()
+    requires j == at(h, c, i) && latest(h, c, j, i) == 256
+    ensures latest(h, c, j, n) != 256
+    ensures first(h, c, j, n) == h[i].read
+    decreases n - i
+{
+    if n > i + 1 {
+        frozen(h, c, j, i, n - 1);
+    } else {
+        assert n == i + 1;
+    }
+}
+lemma necessary(h: Seq<Sample>, c: int, x: Seq<u8>, p: int, j: int, n: int)
+    requires 0 <= n && n <= h.len()
+    requires forall |i in 0..h.len()| reads(h, x, p, i)
+    ensures first(h, c, j, n) == 256 || first(h, c, j, n) == tape::blank(x, p + j - c)
+    decreases n
+{
+    if n > 0 {
+        necessary(h, c, x, p, j, n - 1);
+        if at(h, c, n - 1) == j && latest(h, c, j, n - 1) == 256 {
+            shift(h, c, p, n - 1);
+            translated(h, c, p, n - 1, j);
+            assert reads(h, x, p, n - 1);
+            assert h[n - 1].read == tape::blank(x, p + j - c);
+        }
+    }
+}
+lemma sufficient(h: Seq<Sample>, x: Seq<u8>, p: int, slots: Seq<Slot>, i: int)
+    requires 0 <= i && i < h.len()
+    requires access(h, x.len() - 1, slots.len(), i)
+    requires forall |j in 0..slots.len()| mapped(h, x.len() - 1, slots, j, h.len())
+    requires forall |j in 0..slots.len()| agrees(x, p, slots, j)
+    ensures reads(h, x, p, i)
+{
+    let c = x.len() - 1;
+    let j = at(h, c, i);
+    shift(h, c, p, i);
+    translated(h, c, p, i, j);
+    if latest(h, c, j, i) == 256 {
+        frozen(h, c, j, i, h.len());
+        lookup(h, c, h.len(), slots, j);
+        peek(x, p, slots, j);
+        assert slots[j].initial == h[i].read;
+        assert h[i].read == tape::blank(x, p + j - c);
+    }
+}
+
+// Exact set equality, including the final move and unseen cells.
+// This is conditional on the selected actions being the observed trace.
+pub lemma exact(h: Seq<Sample>, x: Seq<u8>, q: int, p: int, r: Family, slots: Seq<Slot>)
+    requires recovered(h, x.len(), slots, r)
+    ensures compatible(h, x, q, p) == accepts(r, slots, x, q, p)
+{
+    let c = x.len() - 1;
+    facts(h, x.len(), slots, r);
+    fits(h, c, p, h.len());
+    if 0 <= p && p <= c {
+        assert within(h, c, p, h.len()) == (r.low <= p && p <= r.high);
+    }
+    if compatible(h, x, q, p) {
+        assert forall |j in 0..slots.len()| agrees(x, p, slots, j) by {
+            lookup(h, c, h.len(), slots, j);
+            necessary(h, c, x, p, j, h.len());
+        };
+    }
+    if accepts(r, slots, x, q, p) {
+        assert forall |i in 0..h.len()| reads(h, x, p, i) by {
+            valid_read(h, c, slots.len(), i);
+            sufficient(h, x, p, slots, i);
+        };
+    }
+}
+
+lemma slide(a: int, b: int, d: int, x: int)
+    requires a == b + x
+    ensures tape::advance(a, d) == tape::advance(b, d) + x
+{}
+lemma peek(x: Seq<u8>, p: int, s: Seq<Slot>, j: int)
+    requires 0 <= j && j < s.len()
+    requires forall |i in 0..s.len()| agrees(x, p, s, i)
+    ensures agrees(x, p, s, j)
+{}
+lemma valid_read(h: Seq<Sample>, c: int, size: int, i: int)
+    requires 0 <= i && i < h.len()
+    requires forall |j in 0..h.len()| access(h, c, size, j)
+    ensures access(h, c, size, i)
+{}
+lemma unanimous(s: Seq<Slot>, p: int, lo: int, d: int, v: int)
+    requires 0 <= lo && lo <= p && p <= d && d - p < s.len()
+    requires forall |j in lo..p| d - j < s.len() && s[d - j].initial == v
+    requires s[d - p].initial == v
+    ensures forall |j in lo..p + 1| d - j < s.len() && s[d - j].initial == v
+{
+    assert forall |j in lo..p + 1| d - j < s.len() && s[d - j].initial == v by {
+        if j < p {
+            assert d - j < s.len() && s[d - j].initial == v;
+        } else {
+            assert j == p;
+        }
+    };
+}
+
+lemma facts(h: Seq<Sample>, w: int, s: Seq<Slot>, r: Family)
+    requires recovered(h, w, s, r)
+    ensures 0 < w && h.len() > 0 && r.control == h[0].state && r.low <= r.high && r.high < w
+    ensures interval(h, w - 1, r.low as int, r.high as int, h.len())
+    ensures forall |j in 0..s.len()| mapped(h, w - 1, s, j, h.len())
+    ensures forall |j in 0..h.len()| access(h, w - 1, s.len(), j)
+{}
+pub lemma projection(
+    h: Seq<Sample>,
+    x: Seq<u8>,
+    q: int,
+    p: int,
+    r: Family,
+    s: Seq<Slot>,
+    cell: int,
+    v: int,
+)
+    requires recovered(h, x.len(), s, r)
+    requires compatible(h, x, q, p)
+    requires 0 <= cell && cell < x.len() && 0 <= v && v < 256
+    requires forall |j in r.low..r.high + 1|
+        x.len() - 1 + cell - j < s.len() && s[x.len() - 1 + cell - j].initial == v
+    ensures x[cell] == v
+{
+    facts(h, x.len(), s, r);
+    exact(h, x, q, p, r, s);
+    let i = x.len() - 1 + cell - p;
+    assert i < s.len() && s[i].initial == v;
+    peek(x, p, s, i);
+    assert v == tape::blank(x, p + i - (x.len() - 1));
+}
+
+pub lemma choice(m: Seq<Rule>, lo: int, hi: int, v: int, a: int, b: int)
+    requires only(m, lo, hi, v, a)
+    requires 0 <= b && b < m.len() && lo <= b && b < hi && m[b].emit == v
+    ensures a == b
+{
+    if b != a {
+        assert m[b].emit != v;
+    }
+}

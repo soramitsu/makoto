@@ -1,0 +1,399 @@
+fn present(t: &Option<Box<Tree>>) -> bool {
+    match t {
+        Some(n) => true,
+        None => false,
+    }
+}
+
+pub fn join(
+    p: &mut Option<Box<Tree>>,
+    x: &mut Option<Box<Tree>>,
+    y: &mut Option<Box<Tree>>,
+    a: u8,
+    b: u8,
+    ghost k: int,
+    ghost d: int,
+) -> bool {
+    let cell = mem_replace(&mut p, None);
+    let mut n = match cell {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    proof {
+        pop(n, k);
+    }
+    // Keep the no-drop branch visible to the native compiler.
+    if present(&(*n).right) {
+        p = Some(n);
+        return false;
+    }
+    let left = mem_replace(&mut x, None);
+    let right = mem_replace(&mut y, None);
+    p = mem_replace(&mut (*n).left, left);
+    (*n).right = right;
+    (*n).supply = a;
+    (*n).demand = b;
+    proof {
+        wrap_node(n, d + 1);
+        expand(n, d + 1, true);
+        expand(n, d + 1, false);
+    }
+    x = Some(n);
+    true
+}
+fn plus(a: u8, b: u8) -> u8 {
+    let s = (a as u16) + (b as u16);
+    if s >= 255 { 255u8 } else { s as u8 }
+}
+fn flip(n: &mut Box<Tree>, ghost d: int)
+    requires d > 0
+    requires has(n.right) && cost(n, d) >= 0
+    ensures cost(n, d) >= 0 && cost(n, d) == cost(old(n), d)
+    ensures total(n, d, true) == total(old(n), d, true)
+    ensures total(n, d, false) == total(old(n), d, false)
+{
+    proof {
+        unfold(n, d);
+        reverse(n, d, true);
+        reverse(n, d, false);
+    }
+    let left = mem_replace(&mut (*n).left, None);
+    (*n).left = mem_replace(&mut (*n).right, left);
+    proof {
+        wrap_node(n, d);
+    }
+    proof {
+        expand(n, d, true);
+        expand(n, d, false);
+    }
+}
+
+// Move ownership into the pool without allocating or dropping a box.
+fn recycle(n: Box<Tree>, p: &mut Option<Box<Tree>>, ghost k: int)
+    requires free(p, k) && k >= 0 && !has(n.right) && !has(n.left)
+    ensures free(p, k + 1)
+{
+    let mut v = n;
+    (*v).supply = 0;
+    (*v).demand = 0;
+    (*v).left = mem_replace(&mut p, None);
+    proof {
+        cons(v, k);
+    }
+    p = Some(v);
+}
+
+fn add_both(n: &Box<Tree>, a: [u8; 2], fast: bool) -> [u8; 2]
+    ensures result[0] == add(a[0] as int, n.supply as int)
+    ensures result[1] == add(a[1] as int, n.demand as int)
+{
+    if fast && a[0] == 255 && a[1] == 255 {
+        return a;
+    }
+    return [plus(a[0], (*n).supply), plus(a[1], (*n).demand)];
+}
+
+// A single child can replace its parent without saving a frame.
+// The raise lemma accounts for the extra level in its proof bound.
+fn unary(
+    n: Box<Tree>,
+    t: &mut Option<Box<Tree>>,
+    p: &mut Option<Box<Tree>>,
+    ghost d: int,
+    ghost k: int,
+)
+    requires !has(t) && !has(n.right) && cost(n, d) >= 0 && free(p, k) && k >= 0
+    ensures free(p, k + 1) && work(t, d) >= 0
+    ensures work(t, d) + 1 == cost(n, d)
+    ensures part(t, d, true) == part(n.left, d - 1, true)
+    ensures part(t, d, false) == part(n.left, d - 1, false)
+{
+    proof {
+        unfold(n, d);
+        one(n, d);
+        raise_child(n.left, n, d - 1);
+    }
+    let mut v = n;
+    t = mem_replace(&mut (*v).left, None);
+    recycle(v, &mut p, k);
+}
+
+// Keep a predecessor link on the left and a deferred child on the right.
+fn enter(
+    n: Box<Tree>,
+    t: &mut Option<Box<Tree>>,
+    q: &mut Option<Box<Tree>>,
+    ghost d: int,
+    ghost h: int,
+)
+    requires !has(t) && cost(n, d) >= 0 && pending(q, d, h) >= 0 && h >= 0
+    ensures pending(q, d - 1, h + 1) >= 0 && work(t, d - 1) >= 0
+    ensures work(t, d - 1) + pending(q, d - 1, h + 1) == cost(n, d) + pending(old(q), d, h)
+    ensures part(t, d - 1, true) == part(n.left, d - 1, true)
+    ensures part(t, d - 1, false) == part(n.left, d - 1, false)
+    ensures stack(q, d - 1, h + 1, 0) == part(n.right, d - 1, true) + stack(old(q), d, h, 0)
+    ensures stack(q, d - 1, h + 1, 1) == part(n.right, d - 1, false) + stack(old(q), d, h, 1)
+{
+    proof {
+        unfold(n, d);
+        debit(work(n.left, d - 1), work(n.right, d - 1), pending(q, d, h));
+    }
+    let mut v = n;
+    let prev = mem_replace(&mut q, None);
+    t = mem_replace(&mut (*v).left, prev);
+    proof {
+        open(v, d - 1, h + 1, 0);
+        open(v, d - 1, h + 1, 1);
+        frame(v, d - 1, h + 1);
+    }
+    q = Some(v);
+}
+
+fn visit(
+    t: &mut Option<Box<Tree>>,
+    q: &mut Option<Box<Tree>>,
+    p: &mut Option<Box<Tree>>,
+    a: [u8; 2],
+    fast: bool,
+    ghost d: int,
+    ghost h: int,
+    ghost k: int,
+) -> Step
+    requires has(t) && work(t, d) >= 0 && pending(q, d, h) >= 0
+    requires free(p, k) && k >= 0 && h >= 0
+    ensures d > 0
+    ensures result.saved ==> free(p, k) && pending(q, d - 1, h + 1) >= 0 && work(t, d - 1) >= 0
+    ensures result.saved ==> units(t, q, d - 1, h + 1) == units(old(t), old(q), d, h)
+    ensures result.saved
+        ==> score(t, q, d - 1, h + 1, result.a[0] as int, 0)
+            == score(old(t), old(q), d, h, a[0] as int, 0)
+    ensures result.saved
+        ==> score(t, q, d - 1, h + 1, result.a[1] as int, 1)
+            == score(old(t), old(q), d, h, a[1] as int, 1)
+    ensures !result.saved ==> free(p, k + 1) && q == old(q) && work(t, d) >= 0
+    ensures !result.saved ==> work(t, d) + 1 == work(old(t), d)
+    ensures !result.saved
+        ==> score(t, q, d, h, result.a[0] as int, 0) == score(old(t), old(q), d, h, a[0] as int, 0)
+    ensures !result.saved
+        ==> score(t, q, d, h, result.a[1] as int, 1) == score(old(t), old(q), d, h, a[1] as int, 1)
+{
+    let node = mem_replace(&mut t, None);
+    let mut n = match node {
+        Some(v) => v,
+        None => {
+            return Step { a: a, saved: false };
+        },
+    };
+    proof {
+        unfold(n, d);
+    }
+    if fast && !present(&(*n).left) && present(&(*n).right) {
+        flip(&mut n, d);
+    }
+    proof {
+        rolled(n, q, d, h, a[0] as int, 0);
+        rolled(n, q, d, h, a[1] as int, 1);
+    }
+    let out = add_both(&n, a, fast);
+    if fast && !present(&(*n).right) {
+        proof {
+            vacant(n.right, d - 1);
+        }
+        unary(n, &mut t, &mut p, d, k);
+        return Step { a: out, saved: false };
+    }
+    enter(n, &mut t, &mut q, d, h);
+    Step { a: out, saved: true }
+}
+
+// Resume a saved frame. It either yields its right child or joins the pool.
+fn resume(
+    t: &mut Option<Box<Tree>>,
+    q: &mut Option<Box<Tree>>,
+    p: &mut Option<Box<Tree>>,
+    ghost d: int,
+    ghost h: int,
+    ghost k: int,
+) -> bool
+    requires !has(t) && has(q) && pending(q, d, h) >= 0
+    requires free(p, k) && k >= 0
+    ensures h > 0
+    ensures result || has(t)
+    ensures !result ==> free(p, k) && pending(q, d, h) >= 0 && work(t, d) >= 0
+    ensures !result ==> work(t, d) + pending(q, d, h) == pending(old(q), d, h)
+    ensures !result ==> part(t, d, true) + stack(q, d, h, 0) == stack(old(q), d, h, 0)
+    ensures !result ==> part(t, d, false) + stack(q, d, h, 1) == stack(old(q), d, h, 1)
+    ensures result ==> free(p, k + 1) && pending(q, d + 1, h - 1) >= 0 && !has(t)
+    ensures result ==> pending(q, d + 1, h - 1) + 1 == pending(old(q), d, h)
+    ensures result ==> stack(q, d + 1, h - 1, 0) == stack(old(q), d, h, 0)
+    ensures result ==> stack(q, d + 1, h - 1, 1) == stack(old(q), d, h, 1)
+{
+    let node = mem_replace(&mut q, None);
+    let mut n = match node {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    proof {
+        debt_open(n, d, h);
+        open(n, d, h, 0);
+        open(n, d, h, 1);
+    }
+    if present(&(*n).right) {
+        proof {
+            next(work(n.right, d), pending(n.left, d + 1, h - 1));
+        }
+        t = mem_replace(&mut (*n).right, None);
+        proof {
+            open(n, d, h, 0);
+            open(n, d, h, 1);
+            frame(n, d, h);
+        }
+        q = Some(n);
+        return false;
+    }
+    q = mem_replace(&mut (*n).left, None);
+    recycle(n, &mut p, k);
+    true
+}
+
+// The proof counts every owned node once, wherever it currently lives.
+// A transfer to a pending frame increases height. A return decreases the
+// number of owned nodes outside the pool. Resuming a child clears the
+// empty-cursor bit. Each transition strictly decreases the loop measure.
+pub fn consume(
+    t: Box<Tree>,
+    p: &mut Option<Box<Tree>>,
+    fast: bool,
+    ghost bound: int,
+    ghost slots: int,
+) -> [u8; 2] {
+    ghost let root = t;
+    ghost let capacity = slots + cost(t, bound);
+    proof {
+        unfold(t, bound);
+    }
+    proof {
+        bounded(t, bound, true);
+        bounded(t, bound, false);
+    }
+    let mut current = Some(t);
+    let mut q: Option<Box<Tree>> = None;
+    let mut a = [0u8, 0u8];
+    while true
+        invariant 0 <= height(q, bound) && height(q, bound) <= bound
+        invariant work(current, bound - height(q, bound)) >= 0
+        invariant pending(q, bound - height(q, bound), height(q, bound)) >= height(q, bound)
+        invariant units(current, q, bound - height(q, bound), height(q, bound)) <= capacity
+        invariant free(p, capacity - units(current, q, bound - height(q, bound), height(q, bound)))
+        invariant score(current, q, bound - height(q, bound), height(q, bound), a[0] as int, 0)
+            == total(root, bound, true)
+        invariant score(current, q, bound - height(q, bound), height(q, bound), a[1] as int, 1)
+            == total(root, bound, false)
+        decreases 4 * units(current, q, bound - height(q, bound), height(q, bound))
+            - 2 * height(q, bound)
+            + (if has(current) { 0 } else { 1 })
+    {
+        ghost let h = height(q, bound);
+        ghost let d = bound - h;
+        ghost let k = capacity - units(current, q, d, h);
+        ghost let origin = current;
+        ghost let prior = q;
+        ghost let count = units(current, q, d, h);
+        if present(&current) {
+            let step = visit(&mut current, &mut q, &mut p, a, fast, d, h, k);
+            a = step.a;
+            if step.saved {
+                proof {
+                    fit(q, root, d - 1, h + 1);
+                }
+                proof {
+                    assert units(current, q, d - 1, h + 1) + k == capacity;
+                }
+                continue;
+            }
+            proof {
+                assert units(current, q, d, h) + k + 1 == capacity;
+            }
+            proof {
+                debit_work(count, units(current, q, d, h), h, h, has(origin), has(current));
+            }
+            continue;
+        } else {
+            if !present(&q) {
+                proof {
+                    finish(current, q, d, h, a[0] as int, 0);
+                    finish(current, q, d, h, a[1] as int, 1);
+                }
+                return a;
+            }
+            proof {
+                vacant(current, d);
+            }
+            let done = resume(&mut current, &mut q, &mut p, d, h, k);
+            if done {
+                proof {
+                    fit(q, root, d + 1, h - 1);
+                }
+                proof {
+                    vacant(current, d + 1);
+                    assert units(current, q, d + 1, h - 1) + k + 1 == capacity;
+                    stitch(origin, prior, current, q, d, h, d + 1, h - 1, a[0] as int, 0);
+                    stitch(origin, prior, current, q, d, h, d + 1, h - 1, a[1] as int, 1);
+                    debit_work(
+                        count,
+                        units(current, q, d + 1, h - 1),
+                        h,
+                        h - 1,
+                        has(origin),
+                        has(current),
+                    );
+                }
+                continue;
+            } else {
+                proof {
+                    fit(q, root, d, h);
+                }
+                proof {
+                    assert units(current, q, d, h) + k == capacity;
+                }
+                proof {
+                    stitch(origin, prior, current, q, d, h, d, h, a[0] as int, 0);
+                    stitch(origin, prior, current, q, d, h, d, h, a[1] as int, 1);
+                    debit_work(count, units(current, q, d, h), h, h, has(origin), has(current));
+                }
+            }
+        }
+    }
+    [0u8, 0u8]
+}
+
+fn trial(p: &mut Option<Box<Tree>>, a: u8, b: u8, fast: bool) -> bool
+    requires free(p, 1)
+    ensures result && free(p, 1)
+{
+    let mut t: Option<Box<Tree>> = None;
+    let mut other: Option<Box<Tree>> = None;
+    let ok = join(&mut p, &mut t, &mut other, a, b, 1, 0);
+    assert ok;
+    let refused = join(&mut p, &mut t, &mut other, 99, 99, 0, 1);
+    assert !refused;
+    let root = match t {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    let score = consume(root, &mut p, fast, 1, 0);
+    assert score[0] == a && score[1] == b;
+    true
+}
+
+fn round_trip(p: &mut Option<Box<Tree>>) -> bool {
+    let first = trial(&mut p, 13, 17, false);
+    let second = trial(&mut p, 19, 23, true);
+    first && second
+}

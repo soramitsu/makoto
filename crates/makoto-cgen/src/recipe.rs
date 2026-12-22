@@ -1099,6 +1099,43 @@ fn compile_program(stage: &Stage, c_source: &str, recipe: &DarwinRecipe, probes:
 }
 
 fn compile_generated(stage: &Stage, c_source: &str, recipe: &DarwinRecipe, probes: bool, sanitizer: Option<Sanitizer>) -> Result<(), Diagnostics> {
+    compile_unit_c(stage, c_source, recipe, probes, sanitizer, false)
+}
+
+/// Observations from an additional compile of the program unit. The object is
+/// discarded without linking. This report is never input to an artifact or proof.
+pub struct CompilerRemarks {
+    pub stack_usage: String,
+    pub optimizations: String,
+}
+
+/// Use the recipe's measured compiler, flags and header checks in a separate
+/// stage. Require exactly the translation unit that produced the built artifact.
+pub fn performance_remarks(
+    program: &makoto_core::Program, runtime: &crate::Runtime, mode: crate::Mode, recipe: &Recipe,
+    expected_c: Digest, parent: &Path,
+) -> Result<Option<CompilerRemarks>, Diagnostics> {
+    let PlatformRecipe::Darwin(darwin) = &recipe.platform else { return Ok(None) };
+    let release = mode == crate::Mode::Release;
+    let tune = if release { crate::target::Target::from_recipe(Some(recipe.target())) } else { crate::target::Target::Portable };
+    let c = crate::emit_c_with_runtime_for_target(program, mode, runtime, tune)?;
+    if generated_c_digest(&c) != expected_c {
+        return Err(diagnostic(BUILD, "performance report source differs from the built translation unit"));
+    }
+    check_translation_unit(&c)?;
+    check_tools(darwin)?;
+    let probes = crate::HostNeeds::of_program(program).runtime() && (release || crate::profile::uses_02(program));
+    let stage = Stage::new(parent)?;
+    compile_unit_c(&stage, &c, darwin, probes, None, true)?;
+    let read = |file: &str| fs::read_to_string(stage.0.join(file))
+        .map_err(|_| diagnostic(IO, "could not read compiler performance records"));
+    Ok(Some(CompilerRemarks { stack_usage: read("program.su")?, optimizations: read("program.opt.yaml")? }))
+}
+
+fn compile_unit_c(
+    stage: &Stage, c_source: &str, recipe: &DarwinRecipe, probes: bool,
+    sanitizer: Option<Sanitizer>, remarks: bool,
+) -> Result<(), Diagnostics> {
     fs::write(stage.0.join("program.c"), c_source)
         .map_err(|_| diagnostic(IO, "could not write generated C in the build stage"))?;
     let mut cc = command("clang");
@@ -1113,6 +1150,12 @@ fn compile_generated(stage: &Stage, c_source: &str, recipe: &DarwinRecipe, probe
     }
     if let Some(san) = sanitizer {
         san.instrument(&mut cc);
+    }
+    if remarks {
+        cc.args([
+            "-fstack-usage", "-fsave-optimization-record=yaml",
+            "-foptimization-record-passes=^(inline|loop-vectorize|loop-unroll|slp-vectorizer)$",
+        ]);
     }
     cc.args(COMPILE);
     run(

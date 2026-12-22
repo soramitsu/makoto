@@ -1,0 +1,128 @@
+pub fn reserve(top: &mut usize, limit: usize, count: usize) -> bool
+{
+    if count > limit - top { return false; }
+    top = top + count;
+    true
+}
+
+fn build(x: Record) -> Node
+    ensures decoded(x, result)
+{
+    Node { supply: x.supply, demand: x.demand, left: x.left as usize, right: x.right as usize }
+}
+
+fn blank() -> Node
+    ensures vacant(result)
+{
+    Node { supply: 0, demand: 0, left: usize::MAX, right: usize::MAX }
+}
+
+fn write(p: &mut [Node], i: usize, value: Node)
+    requires i < p.len()
+    ensures p[i] == value
+    ensures forall |j in 0..i| old(p)[j] == p[j]
+{
+    p[i] = value;
+}
+
+fn put(x: &[Record], p: &mut [Node], i: usize)
+    requires i < x.len() && x.len() == p.len()
+    requires loaded(x, p, i as int)
+    ensures loaded(x, p, (i as int) + 1)
+{
+    let node = build(x[i]);
+    write(&mut p, i, node);
+    proof {
+        assert decoded(x[i], p[i]);
+        preserve(x, old(p), p, i as int);
+    }
+}
+
+fn load(x: &[Record], p: &mut [Node])
+    requires x.len() == p.len()
+    ensures loaded(x, p, x.len())
+{
+    let mut i = 0usize;
+    while i < x.len()
+        invariant i <= x.len() && x.len() == p.len()
+        invariant loaded(x, p, i as int)
+        decreases x.len() - i
+    {
+        put(&x, &mut p, i);
+        i = i + 1;
+    }
+}
+
+fn wipe(p: &mut [Node], i: usize)
+    requires i < p.len() && erased(p, i as int)
+    ensures erased(p, (i as int) + 1)
+{
+    let node = blank();
+    write(&mut p, i, node);
+    proof {
+        assert vacant(p[i]);
+        keep_empty(old(p), p, i as int);
+    }
+}
+
+fn scrub(p: &mut [Node])
+    ensures erased(p, p.len())
+{
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant erased(p, i as int)
+        decreases p.len() - i
+    {
+        wipe(&mut p, i);
+        i = i + 1;
+    }
+}
+
+pub fn release(top: &mut usize, mark: usize)
+{
+    top = mark;
+}
+
+pub fn evaluate(x: &[Record], p: &mut [Node], root: usize, depth: usize,
+                r: &mut [usize], s: &mut [usize], fast: bool) -> [u8; 2]
+{
+    load(&x, &mut p);
+    proof {
+        bridge(x, p, root as int, depth as int, true);
+        bridge(x, p, root as int, depth as int, false);
+    }
+    let out = if !fast {
+        dfs::full(&p, root, depth, &mut r, &mut s)
+    } else if dense(&p, root) {
+        dfs::pruned(&p, root, depth, &mut r, &mut s)
+    } else {
+        dfs::stream(&p, root, depth, &mut r, &mut s)
+    };
+    scrub(&mut p);
+    out
+}
+
+pub fn run(x: &[Record], root: usize, depth: usize, fast: bool,
+           p: &mut [Node], top: &mut usize, r: &mut [usize], s: &mut [usize]) -> [u8; 3] {
+    if depth > s.len() { return [0u8, 0u8, 0u8]; }
+    let mark = top;
+    let ok = reserve(&mut top, p.len(), x.len());
+    if !ok { return [0u8, 0u8, 0u8]; }
+    let out = evaluate(&x, &mut p[mark..top], root, depth, &mut r, &mut s, fast);
+    release(&mut top, mark);
+    [1u8, out[0], out[1]]
+}
+
+// Two consecutive forks suggest that pushing ordinary DFS frames will
+// be cheaper than testing each edge for a unary path. Either schedule
+// satisfies the same contract even if the estimate is wrong.
+fn fork(p: &[Node], i: usize) -> bool {
+    if i >= p.len() { return false; }
+    p[i].left < p.len() && p[i].right < p.len()
+}
+
+fn dense(p: &[Node], root: usize) -> bool {
+    if root >= p.len() || !fork(&p, root) { return false; }
+    fork(&p, p[root].left) || fork(&p, p[root].right)
+}

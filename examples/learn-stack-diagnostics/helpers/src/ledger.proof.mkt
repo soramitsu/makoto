@@ -1,0 +1,379 @@
+// Discharge the exact dispatch transition for a completed helper.
+// No admission hypothesis is needed for the transition being proved.
+pub lemma returned(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    k: int,
+    g: Seq<usize>,
+    m: int,
+)
+    requires 0 <= limit && limit <= 4294967295
+    requires p.len() == a.len() && h.len() == link.len() && h.len() == d.len()
+    requires 1 <= k && k < h.len() && h[k - 1] < p.len()
+    requires p[h[k - 1]].kind == 8 && a[h[k - 1]].event == 2 && d[k] == d[k - 1]
+    requires 1 <= m && m <= g.len() && g[0] == 0 && g[m - 1] == 112
+    requires forall |i in 0..m| g[i] < 146
+    requires forall |i in 1..m| gate::edge(d[k - 1] as int, limit, g[i - 1] as int, g[i] as int)
+    ensures nest::memory(p, a, h, link, d, limit, k)
+    ensures gate::charged(g, m - 1) == 0
+{
+    gate::ordinary(d[k - 1] as int, limit, g, m);
+}
+
+// At a selected call, tie each concrete prefix to the checked
+// graph entry. The reserve includes every internal call and return.
+pub lemma child(
+    p: Seq<Op>,
+    b: Seq<usize>,
+    site: Site,
+    key: int,
+    room: int,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+)
+    requires linked(site, key, p, b, room)
+    requires forall |j in 0..p.len()| flow::local(p, b, j as int)
+    requires forall |j in 0..p.len()| flow::jump(p, b, j as int)
+    requires forall |j in 0..p.len()| flow::fits(p, j as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == site.entry && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p, h, link, k as int)
+    ensures 0 <= frames::used(p, h, n) && frames::used(p, h, n) <= room
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0 ==> frames::used(p, h, n) == 0
+    ensures p[h[n - 1]].kind == 0 ==> p[h[n - 1]].arg <= frames::used(p, h, n)
+{
+    flow::from_entry(p, b, h, link, n);
+    let j = h[n - 1] as int;
+    extent(p, j);
+    if p[j].kind == 0 {
+        assert p[j].arg <= p[j].depth;
+        assert frames::after(p[j]) == p[j].depth;
+    }
+}
+
+pub lemma direct_site(
+    rows: Seq<Row>,
+    marks: Seq<Mark>,
+    sites: Seq<Site>,
+    p: Seq<Op>,
+    b: Seq<usize>,
+    room: int,
+    j: int,
+)
+    requires rows.len() == marks.len() && sites.len() == rows.len() && 0 <= j && j < rows.len()
+    requires forall |i in 0..rows.len()| outer(rows, marks, sites, p, b, room, i as int)
+    requires rows[j].kind == 8 && marks[j].event != 2
+    ensures linked(sites[j], rows[j].arg as int, p, b, room)
+{
+    assert outer(rows, marks, sites, p, b, room, j);
+}
+
+pub lemma nested_site(sites: Seq<Site>, p: Seq<Op>, b: Seq<usize>, room: int, j: int)
+    requires sites.len() == 146 && 0 <= j && j < 146 && gate::opaque(j)
+    requires forall |i in 0..sites.len()| inner(sites, p, b, room, i as int)
+    ensures linked(sites[j], j, p, b, room - 128)
+{
+    assert inner(sites, p, b, room, j);
+}
+
+pub lemma through(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    seed: int,
+    extra: int,
+    live: int,
+    room: int,
+    active: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| nest::memory(p, a, h, link, d, limit, i as int)
+    requires seed == d[0] || seed == 4294967295
+    requires 0 <= live && 128 <= extra && 0 <= active && active <= extra
+    requires active == 0 || p[h[n - 1]].kind == 8
+    requires live + 736 + 496 * nest::bound(seed, limit) + extra <= room
+    ensures 0 <= spine::rounds(p, h, n - 1)
+        && spine::rounds(p, h, n - 1) <= nest::bound(seed, limit)
+    ensures live <= live + spine::used(p, h, n - 1) + active
+        && live + spine::used(p, h, n - 1) + active <= room
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0
+        ==> live + spine::used(p, h, n - 1) + active == live
+{
+    nest::finite(p, a, h, link, d, limit, n);
+    nest::universal(d[0] as int, limit);
+    if seed == 4294967295 {} else {
+        assert seed == d[0];
+    }
+    assert spine::rounds(p, h, n - 1) <= nest::bound(seed, limit);
+    spine::allowance(p, h, link, n, live, nest::bound(seed, limit), extra, active, room);
+}
+
+pub lemma nested(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    seed: int,
+    extra: int,
+    live: int,
+    room: int,
+    active: int,
+    g: Seq<usize>,
+    m: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| nest::memory(p, a, h, link, d, limit, i as int)
+    requires seed == d[0] || seed == 4294967295
+    requires p[h[n - 1]].kind == 8 && a[h[n - 1]].event == 2
+    requires 1 <= m && m <= g.len() && g[0] == 0
+    requires forall |i in 0..m| g[i] < 146
+    requires forall |i in 1..m| gate::edge(d[n - 1] as int, limit, g[i - 1] as int, g[i] as int)
+    requires 0 <= live && 128 <= extra && 0 <= active && active <= extra - 128
+    requires active == 0 || gate::opaque(g[m - 1] as int)
+    requires live + 736 + 496 * nest::bound(seed, limit) + extra <= room
+    ensures live <= live + spine::used(p, h, n - 1) + gate::charged(g, m - 1) + active
+        && live + spine::used(p, h, n - 1) + gate::charged(g, m - 1) + active <= room
+    ensures g[m - 1] == 112 ==> gate::charged(g, m - 1) + active == 0
+{
+    gate::stack(d[n - 1] as int, limit, g, m, 0, extra, extra - 128, active);
+    through(p, a, h, link, d, limit, n, seed, extra, live, room, gate::charged(g, m - 1) + active);
+}
+
+lemma extent(p: Seq<Op>, i: int)
+    requires 0 <= i && i < p.len()
+    requires forall |k in 0..p.len()| flow::fits(p, k as int)
+    ensures flow::fits(p, i)
+{}
+
+pub lemma inside(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    seed: int,
+    extra: int,
+    live: int,
+    room: int,
+    sites: Seq<Site>,
+    prog: Seq<Op>,
+    budgets: Seq<usize>,
+    path: Seq<usize>,
+    saved: Seq<usize>,
+    end: int,
+    g: Seq<usize>,
+    m: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| nest::memory(p, a, h, link, d, limit, i as int)
+    requires seed == d[0] || seed == 4294967295
+    requires p[h[n - 1]].kind == 8 && a[h[n - 1]].event == 2
+    requires 1 <= m && m <= g.len() && g[0] == 0
+    requires forall |i in 0..m| g[i] < 146
+    requires forall |i in 1..m| gate::edge(d[n - 1] as int, limit, g[i - 1] as int, g[i] as int)
+    requires 0 <= live
+        && 128 <= extra
+        && live + 736 + 496 * nest::bound(seed, limit) + extra <= room
+    requires sites.len() == 146 && gate::opaque(g[m - 1] as int)
+    requires forall |i in 0..sites.len()| inner(sites, prog, budgets, extra, i as int)
+    requires prog.len() == budgets.len()
+    requires forall |j in 0..prog.len()| flow::local(prog, budgets, j as int)
+    requires forall |j in 0..prog.len()| flow::jump(prog, budgets, j as int)
+    requires forall |j in 0..prog.len()| flow::fits(prog, j as int)
+    requires 1 <= end && end <= path.len() && path.len() == saved.len() && saved[0] == 0
+    requires path[0] == sites[g[m - 1]].entry
+    requires forall |k in 0..end| path[k] < prog.len()
+    requires forall |k in 1..end| flow::follows(prog, path, saved, k as int)
+    ensures live
+        <= live + spine::used(p, h, n - 1) + gate::charged(g, m - 1) + frames::used(prog, path, end)
+        && live + spine::used(p, h, n - 1) + gate::charged(g, m - 1) + frames::used(prog, path, end)
+            <= room
+    ensures prog[path[end - 1]].kind == 6 && saved[end - 1] == 0
+        ==> frames::used(prog, path, end) == 0
+    ensures prog[path[end - 1]].kind == 0
+        ==> prog[path[end - 1]].arg <= frames::used(prog, path, end)
+{
+    nested_site(sites, prog, budgets, extra, g[m - 1] as int);
+    child(prog, budgets, sites[g[m - 1]], g[m - 1] as int, extra - 128, path, saved, end);
+    nested(
+        p,
+        a,
+        h,
+        link,
+        d,
+        limit,
+        n,
+        seed,
+        extra,
+        live,
+        room,
+        frames::used(prog, path, end),
+        g,
+        m,
+    );
+}
+
+pub lemma outside(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    seed: int,
+    extra: int,
+    live: int,
+    room: int,
+    sites: Seq<Site>,
+    prog: Seq<Op>,
+    budgets: Seq<usize>,
+    path: Seq<usize>,
+    saved: Seq<usize>,
+    end: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| nest::memory(p, a, h, link, d, limit, i as int)
+    requires seed == d[0] || seed == 4294967295
+    requires 0 <= live
+        && 128 <= extra
+        && live + 736 + 496 * nest::bound(seed, limit) + extra <= room
+    requires sites.len() == p.len() && p[h[n - 1]].kind == 8 && a[h[n - 1]].event != 2
+    requires forall |i in 0..p.len()| outer(p, a, sites, prog, budgets, extra, i as int)
+    requires prog.len() == budgets.len()
+    requires forall |j in 0..prog.len()| flow::local(prog, budgets, j as int)
+    requires forall |j in 0..prog.len()| flow::jump(prog, budgets, j as int)
+    requires forall |j in 0..prog.len()| flow::fits(prog, j as int)
+    requires 1 <= end && end <= path.len() && path.len() == saved.len() && saved[0] == 0
+    requires path[0] == sites[h[n - 1]].entry
+    requires forall |k in 0..end| path[k] < prog.len()
+    requires forall |k in 1..end| flow::follows(prog, path, saved, k as int)
+    ensures live <= live + spine::used(p, h, n - 1) + frames::used(prog, path, end)
+        && live + spine::used(p, h, n - 1) + frames::used(prog, path, end) <= room
+    ensures prog[path[end - 1]].kind == 6 && saved[end - 1] == 0
+        ==> frames::used(prog, path, end) == 0
+    ensures prog[path[end - 1]].kind == 0
+        ==> prog[path[end - 1]].arg <= frames::used(prog, path, end)
+{
+    direct_site(p, a, sites, prog, budgets, extra, h[n - 1] as int);
+    child(prog, budgets, sites[h[n - 1]], p[h[n - 1]].arg as int, extra, path, saved, end);
+    through(p, a, h, link, d, limit, n, seed, extra, live, room, frames::used(prog, path, end));
+}
+
+// Before using through, inside or outside, discharge the entire
+// dispatch memory premise from recorded paths. At an admission we
+// require counter stability only. The comparison is a conclusion.
+lemma receipt(d: int, limit: int, v: Seq<usize>, lo: int, hi: int)
+    requires 0 <= d && d <= 4294967295 && 0 <= limit && limit <= 4294967295
+    requires recorded(v, lo, hi, d, limit)
+    ensures nest::passes(d, limit)
+    ensures gate::charged(v, hi) == gate::charged(v, lo)
+{
+    gate::interval(d, limit, v, lo, hi);
+    assert gate::facts(d, limit, 112);
+    assert nest::comparison(d, limit);
+    nest::below(d, limit);
+    assert gate::charged(v, hi) == gate::charged(v, hi - 1) + gate::change(112);
+}
+
+pub lemma records(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    cuts: Seq<usize>,
+    v: Seq<usize>,
+    n: int,
+)
+    requires p.len() == a.len()
+        && h.len() == link.len()
+        && h.len() == d.len()
+        && h.len() == cuts.len()
+    requires 1 <= n && n <= h.len() && 0 <= limit && limit <= 4294967295 && cuts[0] == 0
+    requires forall |k in 1..n| matched(a, h, d, limit, cuts, v, k as int)
+    requires forall |k in 1..n|
+        h[k - 1] < p.len()
+            && (if a[h[k - 1]].event == 2 {
+                p[h[k - 1]].kind == 8 && d[k] == d[k - 1]
+            } else {
+                nest::memory(p, a, h, link, d, limit, k as int)
+            })
+    ensures forall |k in 1..n| nest::memory(p, a, h, link, d, limit, k as int)
+    ensures gate::charged(v, cuts[n - 1] as int) == 0
+    decreases n
+{
+    if n > 1 {
+        let k = n - 1;
+        records(p, a, h, link, d, limit, cuts, v, k);
+        assert matched(a, h, d, limit, cuts, v, k);
+        assert h[k - 1] < p.len()
+            && (if a[h[k - 1]].event == 2 {
+                p[h[k - 1]].kind == 8 && d[k] == d[k - 1]
+            } else {
+                nest::memory(p, a, h, link, d, limit, k)
+            });
+        if a[h[k - 1]].event == 2 {
+            receipt(d[k - 1] as int, limit, v, cuts[k - 1] as int, cuts[k] as int);
+        }
+        assert nest::memory(p, a, h, link, d, limit, k);
+        assert forall |j in 1..n| nest::memory(p, a, h, link, d, limit, j as int) by {
+            if j < k {
+                assert nest::memory(p, a, h, link, d, limit, j as int);
+            } else {
+                assert j == k;
+            }
+        };
+    }
+}

@@ -6,10 +6,14 @@ use crate::history::{Execution, Step};
 use makoto_base::{Diagnostic, Span};
 
 pub fn run(ctx: &Ctx) -> i32 {
-    Execution::build(ctx, |history| build(ctx, history))
+    run_with_report(ctx, false)
 }
 
-fn build(ctx: &Ctx, history: &mut Execution) -> i32 {
+pub fn run_with_report(ctx: &Ctx, explain_performance: bool) -> i32 {
+    Execution::build(ctx, |history| build(ctx, history, explain_performance))
+}
+
+fn build(ctx: &Ctx, history: &mut Execution, explain_performance: bool) -> i32 {
     let r = ctx.reporter;
     let Some(pkg) = history.load(ctx, None, false) else { return FAILURE };
     let verified = match crate::compiler::check_recorded(ctx, &pkg, Some(history)) {
@@ -18,6 +22,9 @@ fn build(ctx: &Ctx, history: &mut Execution) -> i32 {
     };
     if pkg.manifest.library.is_some() {
         r.status("Kamotsu", "source library proved; its modules build into each consuming executable");
+        if explain_performance {
+            super::performance::report(ctx, &verified, makoto_cgen::Mode::Checked, None);
+        }
         return SUCCESS;
     }
     history.enter(Step::Native);
@@ -61,6 +68,9 @@ fn build(ctx: &Ctx, history: &mut Execution) -> i32 {
         return FAILURE;
     }
     r.status("cc", format!("linked {} ({} bytes, {})", dest.display(), built.size, built.digest));
+    if explain_performance {
+        super::performance::report(ctx, &verified, makoto_cgen::Mode::Checked, Some((built.generated_c, work.path())));
+    }
     SUCCESS
 }
 

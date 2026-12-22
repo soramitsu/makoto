@@ -1,6 +1,6 @@
 import audit.NativeProof.LoopCut
 
-/- The initialization summary records one partial bit transfer per local.
+/- The initialization summary records one optional bit transfer per local.
    A missing key preserves the incoming bit. A false key kills it, and
    a true key generates it. The control proof needs a sound summary of
    one successful iteration, not an induction hypothesis supplied for

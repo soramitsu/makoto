@@ -1,0 +1,168 @@
+use shutter::Band;
+use shutter::Tick;
+use shutter::State;
+use shutter::Reading;
+use shutter::Choice;
+
+fn prepare(m: &mut [State]) -> bool
+    ensures m.len() == old(m).len() && (result ==> shutter::valid(m))
+{
+    if m.len() < 2 || m.len() > 64 {
+        return false;
+    }
+    let mut log = [Tick { source: 0, target: 0 }; 64];
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        decreases m.len() - i
+    {
+        let x = m.len() - 1 - i;
+        log[i] = Tick { source: x, target: if x + 1 == m.len() { 0usize } else { x + 1 } };
+        i = i + 1;
+    }
+    shutter::train(&log[0..m.len()], &mut m)
+}
+fn solve(m: &[State], r: &[Reading], marker: bool, fast: bool) -> u64
+    requires shutter::valid(m) && m.len() <= 64
+{
+    let n = m.len();
+    let mut p = [0usize; 64];
+    let mut v = [Choice { gap: 0, next: 0, alternate: 0, different: 0 }; 64];
+    let mut b = [Band { tag: 0, lo: 0, hi: 0 }; 64];
+    shutter::infer(&m, &r, fast, &mut p[0..n], &mut v[0..n], &mut b[0..n]);
+    let s = shutter::summarize(&v[0..n]);
+    if s.first != 0 || s.starts != n || s.conflict != n {
+        return 0;
+    }
+    let expected = if marker { 10i64 } else { -3i64 };
+    let mut sum = s.starts as u64;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let c = v[i];
+        if c.gap != 1 || c.next != expected || c.alternate != 0 {
+            return 0;
+        }
+        sum = sum *% 97u64
+            +% (c.gap as u64) *% 31u64
+            +% (c.alternate as u64) *% 37u64
+            +% (c.next as% u64) *% 17u64
+            +% (c.different as% u64);
+        i = i + 1;
+    }
+    sum
+}
+fn smoke() -> bool {
+    let mut m = [State { next: 0, row: 0 }; 8];
+    let ok = prepare(&mut m);
+    if !ok {
+        return false;
+    }
+    let r = [Reading { lo: -3, hi: -3 }; 8];
+    let a = solve(&m, &r, false, true);
+    let b = solve(&m, &r, false, false);
+    a != 0 && a == b
+}
+example smoke() admits true;
+
+fn batch(
+    m: &[State],
+    r: &[Reading],
+    marker: bool,
+    calls: usize,
+    fast: bool,
+    digest: &mut u64,
+) -> i64
+    requires shutter::valid(m) && m.len() <= 64
+    uses time
+{
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(&m, &r, marker, fast);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn times(m: &mut [State], marker: bool, calls: usize) -> bool
+    uses io, time
+{
+    let ok = prepare(&mut m);
+    if !ok || m.len() > 64 {
+        return false;
+    }
+    let mut r = [Reading { lo: -3, hi: -3 }; 64];
+    if marker {
+        let mut j = 0usize;
+        while j < 64
+            invariant j <= 65
+            decreases 65 - j
+        {
+            r[j] = Reading { lo: 10, hi: 10 };
+            j = j + 2;
+        }
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&m, &r[0..m.len()], marker, calls, fast, &mut a);
+        let y = batch(&m, &r[0..m.len()], marker, calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(m.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    let mut m = [State { next: 0, row: 0 }; 64];
+    print_str("states calls pair reference_ms optimized_ms checksum");
+    println();
+    let a = times(&mut m[0..8], false, 4096);
+    if !a {
+        return 1;
+    }
+    let b = times(&mut m[0..32], false, 64);
+    if !b {
+        return 2;
+    }
+    let c = times(&mut m, true, 8);
+    if !c {
+        return 3;
+    }
+    0
+}

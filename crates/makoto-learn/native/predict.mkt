@@ -1,0 +1,51 @@
+// A nonconstant dimension needs at least two samples. With 16,384
+// responses even fourteen two-point dimensions fill the entire store.
+const RESPONSE_BUDGET: usize = 16384;
+const DIMENSIONS: usize = 14;
+
+struct Frozen {
+    count: usize,
+    columns: [usize; DIMENSIONS],
+    bases: [Basis; DIMENSIONS],
+    size: usize,
+    answers: [u64; RESPONSE_BUDGET],
+}
+
+fn empty_model() -> Frozen {
+    let first = empty_basis();
+    Frozen {
+        count: 0,
+        columns: [0; DIMENSIONS],
+        bases: [first; DIMENSIONS],
+        size: 1,
+        answers: [0; RESPONSE_BUDGET],
+    }
+}
+
+// The fastest-varying column is contracted first. Every stored answer
+// participates, with the same scalar weight for the entire output word.
+fn predict(model: &Frozen, row: &[u64; FIELDS]) -> u64 {
+    let mut values = model.answers;
+    let mut remaining = model.size;
+    for axis in 0usize..DIMENSIONS {
+        if axis < model.count {
+            let column = model.columns[axis];
+            let n = model.bases[axis].rank;
+            if column < row.len() && n > 0 && n <= 65 && remaining <= RESPONSE_BUDGET {
+                let mix = weights(&model.bases[axis], row[column]);
+                remaining = remaining / n;
+                for i in 0usize..remaining {
+                    let mut value = 0u64;
+                    for j in 0usize..n {
+                        let k = i *% n +% j;
+                        if k < RESPONSE_BUDGET {
+                            value = plus(value, times(mix[j], values[k]));
+                        }
+                    }
+                    if i < RESPONSE_BUDGET { values[i] = value; }
+                }
+            }
+        }
+    }
+    values[0]
+}

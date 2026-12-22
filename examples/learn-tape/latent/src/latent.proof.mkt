@@ -1,0 +1,313 @@
+// Each tick appends at most one complete action. A full execution up
+// to n therefore also produced every emission at ticks 1 through n.
+lemma size(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, n: int)
+    requires 0 <= n
+    ensures tape::history(m, k, x, c.control as int, c.pos as int, n).len() <= 4 * n
+    decreases n
+{
+    if n > 0 {
+        size(m, k, x, c, n - 1);
+        length_step(m, k, x, c, n);
+    }
+}
+
+lemma length_step(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, n: int)
+    requires 0 < n
+    ensures tape::history(m, k, x, c.control as int, c.pos as int, n).len()
+        <= tape::history(m, k, x, c.control as int, c.pos as int, n - 1).len() + 4
+{
+    let q = c.control as int;
+    let p = c.pos as int;
+    let h = tape::history(m, k, x, q, p, n - 1);
+    let i = tape::slot(k, x, q, p, h);
+    let a = tape::history(m, k, x, q, p, n);
+    assert a == tape::tick(m, k, x, q, p, h);
+    if 0 <= i && i < m.len() {
+        assert a == tape::append(h, m[i]);
+        assert a.len() == h.len() + 4;
+    }
+}
+
+lemma packed(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, n: int, t: int)
+    requires 0 < t && t <= n
+    requires tape::history(m, k, x, c.control as int, c.pos as int, n).len() == 4 * n
+    ensures tape::history(m, k, x, c.control as int, c.pos as int, t).len() == 4 * t
+    decreases n - t
+{
+    if n > t {
+        length_step(m, k, x, c, n);
+        size(m, k, x, c, n - 1);
+        packed(m, k, x, c, n - 1, t);
+    }
+}
+
+lemma output_at(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, out: Seq<u8>, r: Report, t: int)
+    requires 0 < t && t <= out.len()
+    requires tape::tracks(
+        tape::history(m, k, x, c.control as int, c.pos as int, r.cursor.steps as int),
+        c.control as int,
+        c.pos as int,
+        r.cursor,
+    )
+    requires t > r.cursor.steps ==> r.cursor.control == usize::MAX
+    requires forall |j in 0..r.cursor.steps|
+        tape::published(m, k, x, c.control as int, c.pos as int, out, j)
+    ensures t <= r.cursor.steps ==> signal(m, k, x, c, t) == out[t - 1]
+    ensures t > r.cursor.steps ==> signal(m, k, x, c, t) == -1
+{
+    let n = r.cursor.steps as int;
+    if t <= n {
+        packed(m, k, x, c, n, t);
+        assert tape::published(m, k, x, c.control as int, c.pos as int, out, t - 1);
+    } else {
+        tape::halted(m, k, x, c.control as int, c.pos as int, n, t - n);
+    }
+}
+lemma monotone(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, log: Seq<Reading>, n: int, i: int)
+    requires 0 <= i && i <= n && n <= log.len()
+    ensures loss(m, k, x, c, log, i) <= loss(m, k, x, c, log, n)
+    decreases n - i
+{
+    if n > i {
+        monotone(m, k, x, c, log, n - 1, i);
+        assert loss(m, k, x, c, log, n) >= loss(m, k, x, c, log, n - 1);
+    }
+}
+
+lemma add_point(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, log: Seq<Reading>, i: int)
+    requires 0 <= i && i < log.len()
+    ensures loss(m, k, x, c, log, i + 1)
+        == loss(m, k, x, c, log, i)
+            + (if signal(m, k, x, c, log[i].tick as int) == log[i].value { 0 } else { 1 })
+{}
+
+lemma longer(log: Seq<Reading>, lo: int, i: int, a: int, b: int)
+    requires 0 <= lo && lo <= i && i < log.len() && a <= b && log[i].tick <= b
+    requires forall |j in lo..i| log[j].tick <= a
+    ensures forall |j in lo..i + 1| log[j].tick <= b
+{
+    assert forall |j in lo..i + 1| log[j].tick <= b by {
+        if j < i {
+            assert log[j].tick <= a;
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma window(pool: Seq<Rule>, k: int, seeds: Seq<u8>, w: int, c: Seed, log: Seq<Reading>)
+    requires 0 <= w && c.table + c.rows <= pool.len() && c.offset + w <= seeds.len()
+    ensures cost(pool, k, seeds, w, c, log)
+        == loss(
+            pool.subrange(c.table as int, c.table + c.rows),
+            k,
+            seeds.subrange(c.offset as int, c.offset + w),
+            c,
+            log,
+            log.len(),
+        )
+{}
+
+lemma extend(
+    pool: Seq<Rule>,
+    k: int,
+    seeds: Seq<u8>,
+    w: int,
+    bank: Seq<Seed>,
+    log: Seq<Reading>,
+    i: int,
+    a: int,
+    b: int,
+)
+    requires 0 <= i && i < bank.len() && a >= b
+    requires forall |j in 0..i| cost(pool, k, seeds, w, bank[j], log) >= a
+    requires cost(pool, k, seeds, w, bank[i], log) >= b
+    ensures forall |j in 0..i + 1| cost(pool, k, seeds, w, bank[j], log) >= b
+{
+    assert forall |j in 0..i + 1| cost(pool, k, seeds, w, bank[j], log) >= b by {
+        if j < i {
+            assert cost(pool, k, seeds, w, bank[j], log) >= a;
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma strict(
+    pool: Seq<Rule>,
+    k: int,
+    seeds: Seq<u8>,
+    w: int,
+    bank: Seq<Seed>,
+    log: Seq<Reading>,
+    i: int,
+    a: int,
+    b: int,
+    p: int,
+    q: int,
+)
+    requires 0 <= i && i < bank.len() && a >= b
+    requires forall |j in 0..i| cost(pool, k, seeds, w, bank[j], log) >= a
+    requires a == b ==> forall |j in 0..i| j != p ==> cost(pool, k, seeds, w, bank[j], log) > a
+    requires a == b ==> p == q || p >= i
+    requires i != q ==> cost(pool, k, seeds, w, bank[i], log) > b
+    ensures forall |j in 0..i + 1| j != q ==> cost(pool, k, seeds, w, bank[j], log) > b
+{
+    assert forall |j in 0..i + 1| j != q ==> cost(pool, k, seeds, w, bank[j], log) > b by {
+        if j != q {
+            if j < i {
+                assert cost(pool, k, seeds, w, bank[j], log) >= a;
+                if a == b {
+                    assert j != p;
+                    assert cost(pool, k, seeds, w, bank[j], log) > a;
+                }
+            } else {
+                assert j == i;
+            }
+        }
+    };
+}
+
+lemma row(pool: Seq<Rule>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+
+lemma symbol(pool: Seq<u8>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+
+lemma rows(pool: Seq<Rule>, m: Seq<Rule>, start: int)
+    requires 0 < m.len()
+    requires 0 <= start && start + m.len() <= pool.len()
+    requires forall |i in 0..m.len()| m[i] == pool[start + i]
+    ensures pool.subrange(start, start + m.len()).len() == m.len()
+    ensures forall |i in 0..m.len()| tape::aligned(pool.subrange(start, start + m.len()), m, i)
+{
+    row(pool, start, start + m.len(), 0);
+    let r = pool.subrange(start, start + m.len());
+    assert r.len() == m.len();
+    assert pool.subrange(start, start + m.len()).len() == m.len();
+    assert forall |i in 0..m.len()| tape::aligned(r, m, i) by {
+        row(pool, start, start + m.len(), i);
+        assert m[i] == pool[start + i];
+        assert r[i] == pool[start + i];
+    };
+}
+
+lemma symbols(pool: Seq<u8>, x: Seq<u8>, start: int)
+    requires 0 <= start && start + x.len() <= pool.len()
+    requires forall |i in 0..x.len()| x[i] == pool[start + i]
+    ensures x == pool.subrange(start, start + x.len())
+{
+    let t = pool.subrange(start, start + x.len());
+    assert t.len() == x.len();
+    assert forall |i in 0..x.len()| x[i] == t[i] by {
+        symbol(pool, start, start + x.len(), i);
+        assert x[i] == pool[start + i];
+        assert t[i] == pool[start + i];
+    };
+}
+
+lemma identical(t: Seq<Rule>, m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, log: Seq<Reading>, n: int)
+    requires t.len() == m.len()
+    requires forall |i in 0..m.len()| tape::aligned(t, m, i)
+    requires 0 <= n && n <= log.len()
+    ensures loss(t, k, x, c, log, n) == loss(m, k, x, c, log, n)
+    decreases n
+{
+    if n > 0 {
+        identical(t, m, k, x, c, log, n - 1);
+        tape::exact(t, m, k, x, c.control as int, c.pos as int, log[n - 1].tick as int);
+        assert signal(t, k, x, c, log[n - 1].tick as int)
+            == signal(m, k, x, c, log[n - 1].tick as int);
+        add_point(t, k, x, c, log, n - 1);
+        add_point(m, k, x, c, log, n - 1);
+    }
+}
+
+lemma triangle(
+    m: Seq<Rule>,
+    x: Seq<u8>,
+    a: Seed,
+    t: Seq<Rule>,
+    y: Seq<u8>,
+    b: Seed,
+    k: int,
+    log: Seq<Reading>,
+    n: int,
+)
+    requires 0 <= n && n <= log.len()
+    ensures separation(m, x, a, t, y, b, k, log, n)
+        <= loss(m, k, x, a, log, n) + loss(t, k, y, b, log, n)
+    decreases n
+{
+    if n > 0 {
+        triangle(m, x, a, t, y, b, k, log, n - 1);
+        add_point(m, k, x, a, log, n - 1);
+        add_point(t, k, y, b, log, n - 1);
+        let tick = log[n - 1].tick as int;
+        gap(m, x, a, t, y, b, k, log, n);
+        local_bound(
+            signal(m, k, x, a, tick),
+            signal(t, k, y, b, tick),
+            log[n - 1].value as int,
+            separation(m, x, a, t, y, b, k, log, n) - separation(m, x, a, t, y, b, k, log, n - 1),
+            loss(m, k, x, a, log, n) - loss(m, k, x, a, log, n - 1),
+            loss(t, k, y, b, log, n) - loss(t, k, y, b, log, n - 1),
+        );
+    }
+}
+
+// If a teacher is within f corrupt readings, any rival differing on
+// more than 2f observations must lose. No independence assumption.
+pub lemma separated(
+    m: Seq<Rule>,
+    x: Seq<u8>,
+    a: Seed,
+    t: Seq<Rule>,
+    y: Seq<u8>,
+    b: Seed,
+    k: int,
+    log: Seq<Reading>,
+    f: int,
+)
+    requires loss(m, k, x, a, log, log.len()) <= f
+    requires separation(m, x, a, t, y, b, k, log, log.len()) > 2 * f
+    ensures loss(t, k, y, b, log, log.len()) > f
+{
+    triangle(m, x, a, t, y, b, k, log, log.len());
+}
+lemma gap(
+    m: Seq<Rule>,
+    x: Seq<u8>,
+    a: Seed,
+    t: Seq<Rule>,
+    y: Seq<u8>,
+    b: Seed,
+    k: int,
+    log: Seq<Reading>,
+    n: int,
+)
+    requires 0 < n && n <= log.len()
+    ensures separation(m, x, a, t, y, b, k, log, n) - separation(m, x, a, t, y, b, k, log, n - 1)
+        == (if signal(m, k, x, a, log[n - 1].tick as int)
+            == signal(t, k, y, b, log[n - 1].tick as int) {
+            0
+        } else {
+            1
+        })
+{}
+lemma local_bound(u: int, v: int, w: int, d: int, p: int, q: int)
+    requires d == (if u == v { 0 } else { 1 })
+    requires p == (if u == w { 0 } else { 1 })
+    requires q == (if v == w { 0 } else { 1 })
+    ensures d <= p + q
+{}

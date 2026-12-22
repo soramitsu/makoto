@@ -23,7 +23,7 @@ private def validLocal (d : Schema.LocalDecl) : Bool :=
     | _,_ => false
 
 def ordinary (f : Schema.Func) : Bool :=
-  !f.isPublic && !f.test && !f.inlineAlways && !f.mayDiverge &&
+  !f.isPublic && !f.test && !f.inlineAlways && !f.clearRegisters && !f.mayDiverge &&
   f.contractCases.isEmpty && f.traitContract.isNone &&
   f.intrinsic.isNone && f.effects.isEmpty &&
   !f.name.modName.isEmpty && !f.name.name.isEmpty && f.name.modName != "@builtin" &&
@@ -535,6 +535,7 @@ private def accepts (ss : List Schema.Stmt) (decreases : List Schema.Spec := [])
   let p : Schema.Program := ⟨"pkg",[],[],[],[],[],[],[],none⟩
   let proc : Schema.Func := {
     name := ⟨"test","drain"⟩, isPublic := false, test := false, inlineAlways := false
+    clearRegisters := false
     contractCases := [], params := [⟨0,.RefMut⟩,⟨1,.Ref⟩], ret := .Int .U32
     locals := [⟨.Source "x" 0,.Int .U32,false,false,span⟩,⟨.Source "y" 0,.Int .U32,false,false,span⟩,
                ⟨.Temp 0,.Bool,false,false,span⟩,⟨.Temp 1,.Int .U32,false,false,span⟩]

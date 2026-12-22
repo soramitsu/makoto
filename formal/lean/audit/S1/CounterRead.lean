@@ -12,7 +12,7 @@ set_option maxRecDepth 65536
 set_option maxHeartbeats 12000000
 
 def shared (f : Schema.Func) (name : String) :=
-  f.intrinsic.isNone && f.effects.isEmpty && !f.test && !f.isPublic && !f.inlineAlways &&
+  f.intrinsic.isNone && f.effects.isEmpty && !f.test && !f.isPublic && !f.inlineAlways && !f.clearRegisters &&
   !f.mayDiverge && f.decreases.isEmpty && f.contractCases.isEmpty && f.traitContract.isNone &&
   f.name.modName == "main" && f.name.name == name &&
   f.locals.all (fun l => !l.ghost) &&

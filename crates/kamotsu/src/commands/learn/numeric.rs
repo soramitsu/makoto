@@ -1,4 +1,4 @@
-use super::data::{evaluate, Observations};
+use super::data::{evaluate, Measurements, Observations};
 use super::dynamic::{self, Emitter, Encoding};
 use super::options::{Sampling, Task};
 use super::shape::Shape;
@@ -19,6 +19,7 @@ pub(super) struct Numeric {
     shape: Shape,
     encoding: Option<Features>,
     data: Observations,
+    probes: Option<Json>,
     labels: Vec<Vec<i64>>,
     steps: u64,
     searches: Vec<Search>,
@@ -34,12 +35,14 @@ impl Numeric {
             architecture,
             objective,
             sampling,
+            probes,
+            band_prior,
             ..
         } = task
         else {
             unreachable!()
         };
-        let (shape, data, encoding) =
+        let (shape, mut data, encoding) =
             if let Some((kind, encoding)) = dynamic::load(p, teacher, sampling)? {
                 let Encoding {
                     input_digest,
@@ -82,12 +85,15 @@ impl Numeric {
             && f.ret == Ty::Int(IntTy::U8);
         // Preserve the original exhaustive channel command unless a search
         // or a different objective/distribution was explicitly requested.
-        let default =
-            if channel && *objective == Objective::Latency && *sampling == Sampling::Exhaustive {
-                Architecture::Scale
-            } else {
-                Architecture::Auto
-            };
+        let default = if probes.is_none()
+            && channel
+            && *objective == Objective::Latency
+            && *sampling == Sampling::Exhaustive
+        {
+            Architecture::Scale
+        } else {
+            Architecture::Auto
+        };
         let config = Config {
             max_error: *max_error,
             architecture: architecture.unwrap_or(default),
@@ -97,7 +103,30 @@ impl Numeric {
             return Err("scale expects fn(u16) -> u8".into());
         }
         let inputs = shape.inputs();
-        let (labels, steps) = evaluate(p, teacher, &shape, &data)?;
+        if config.architecture == Architecture::Radial {
+            if shape.outputs().len() != 1 {
+                return Err("radial requires a single output".into());
+            }
+            makoto_learn::radial::domain(&inputs)?;
+        }
+        if config.architecture == Architecture::Conic {
+            if shape.outputs().len() != 1 {
+                return Err("conic requires a single output".into());
+            }
+            makoto_learn::conic::domain(&inputs)?;
+        }
+        let Measurements {
+            labels,
+            steps,
+            probes,
+        } = data.acquire(
+            p,
+            teacher,
+            &shape,
+            *probes,
+            config.architecture,
+            *band_prior,
+        )?;
         let mut searches = Vec::new();
         for (i, output) in shape.outputs().into_iter().enumerate() {
             let rows: Vec<_> = data
@@ -135,6 +164,7 @@ impl Numeric {
             shape,
             encoding,
             data,
+            probes,
             labels,
             steps,
             searches,
@@ -304,6 +334,9 @@ impl Numeric {
         if let Some(features) = &self.encoding {
             result["inputs_digest"] = json!(features.input_digest);
         }
+        if let Some(probes) = &self.probes {
+            result["probes"] = probes.clone();
+        }
         Ok(result)
     }
 
@@ -402,6 +435,25 @@ pub(super) fn parameters(m: &Model) -> Json {
             "readout":coefficients(readout), "divisor":divisor
         }),
         Model::Tree(tree) => json!({"tree":branch(tree)}),
+        Model::Radial(cut) => json!({
+            "center":cut.center,"degree":cut.degree,"thresholds":cut.thresholds,"values":cut.values
+        }),
+        Model::Conic(cut) => json!({
+            "center":cut.center,"weights":cut.weights,"threshold":cut.threshold,
+            "below":cut.below,"above":cut.above
+        }),
+        Model::Geometry { coordinates, tree } => {
+            let axes: Vec<_> = coordinates
+                .iter()
+                .map(|axis| {
+                    json!({
+                        "first": coefficients(&axis.first),
+                        "second": axis.second.as_ref().map(coefficients),
+                    })
+                })
+                .collect();
+            json!({"coordinates":axes,"tree":branch(tree)})
+        }
     }
 }
 
@@ -429,6 +481,20 @@ pub(super) fn mark_columns(model: &Model, used: &mut [bool]) {
     match model {
         Model::Constant(_) => {}
         Model::Tree(tree) => visit(tree, used),
+        Model::Radial(_) => used.fill(true),
+        Model::Conic(cut) => {
+            let [a, b, c] = cut.weights;
+            used[0] |= a != 0 || b != 0;
+            used[1] |= b != 0 || c != 0;
+        }
+        Model::Geometry { coordinates, .. } => {
+            for axis in coordinates {
+                mark(&axis.first);
+                if let Some(second) = &axis.second {
+                    mark(second);
+                }
+            }
+        }
         Model::Affine { linear, .. } => mark(linear),
         Model::Relu { linear, hidden, .. } => {
             mark(linear);

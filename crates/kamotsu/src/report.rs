@@ -5,6 +5,10 @@
 //! Wording follows `kotowari/00-charter.md` §3: trusted steps are "generated", Saniwa
 //! "accepted" evidence, and nothing is called verified or validated that was not.
 
+mod classroom;
+mod goals;
+
+pub(crate) use goals::GoalHints;
 use makoto_base::{Diagnostic, Diagnostics, Severity, SourceMap};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -27,18 +31,25 @@ pub struct Reporter {
     format: Format,
     json_to_stderr: bool,
     quiet: bool,
+    classroom: bool,
     lock: Mutex<()>,
     errors: Mutex<usize>,
 }
 
 impl Reporter {
     pub fn new(format: Format) -> Reporter {
-        Reporter { format, json_to_stderr: false, quiet: false, lock: Mutex::new(()), errors: Mutex::new(0) }
+        Reporter { format, json_to_stderr: false, quiet: false, classroom: false, lock: Mutex::new(()), errors: Mutex::new(0) }
     }
 
     /// A reporter that prints nothing (library callers and tests).
     pub fn silent() -> Reporter {
         Reporter { quiet: true, ..Reporter::new(Format::Human) }
+    }
+
+    /// Keep the original diagnostic and attach a short lesson as a note.
+    pub fn with_classroom(mut self, enabled: bool) -> Reporter {
+        self.classroom = enabled;
+        self
     }
 
     pub fn with_json_on_stderr(mut self) -> Reporter {
@@ -131,6 +142,15 @@ impl Reporter {
     }
 
     pub fn diagnostic(&self, d: &Diagnostic, map: &SourceMap) {
+        if self.classroom {
+            if let Some(note) = classroom::source(&d.code) {
+                return self.emit_diagnostic(&classroom::explain(d.clone(), note), map);
+            }
+        }
+        self.emit_diagnostic(d, map);
+    }
+
+    fn emit_diagnostic(&self, d: &Diagnostic, map: &SourceMap) {
         if d.severity == Severity::Error {
             if let Ok(mut n) = self.errors.lock() {
                 *n += 1;

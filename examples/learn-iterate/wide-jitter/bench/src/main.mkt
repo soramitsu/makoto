@@ -1,0 +1,353 @@
+use spacedstate::Node;
+use spacedstate::Reading;
+use spacedstate::Hop;
+use spacedstate::Query;
+use spacedstate::Witness;
+
+fn smoke(fast: bool) -> bool {
+    let nodes = [Node { next: 64, rank: 0, open: false, value: -9 }; 65];
+    let mut score = [999usize; 65];
+    let mut work = [999usize; 65];
+    let log: [Reading; 0] = [];
+    let f = spacedstate::learn(
+        &log,
+        &nodes,
+        0,
+        Query { tick: 1, hidden: true },
+        fast,
+        &mut score,
+        &mut work,
+    );
+    f.status == 2 && f.first.prediction == 64
+}
+example smoke(false) admits true;
+example smoke(true) admits true;
+
+// Independent replay of a reconstructed explanation in the release run.
+fn audit(
+    log: &[Reading],
+    nodes: &[Node],
+    budget: usize,
+    q: Query,
+    w: Witness,
+    fast: bool,
+    open: bool,
+) -> bool
+    requires log.len() == 3 && 1 <= nodes.len() && nodes.len() <= 129
+{
+    let d = nodes.len();
+    let mut score = [0usize; 129];
+    let mut work = [0usize; 129];
+    let mut labels = [0i64; 129];
+    let mut path = [Hop { source: 999, delay: 0 }; 3];
+    let ok = spacedstate::reconstruct(
+        &log,
+        &nodes,
+        budget,
+        q,
+        w,
+        fast,
+        &mut score[0..d],
+        &mut work[0..d],
+        &mut path,
+        &mut labels[0..d],
+    );
+    if !ok {
+        return false;
+    }
+    let mut bad = 0usize;
+    let mut s = path[0].source;
+    let mut i = 0usize;
+    while i < 3
+        invariant i <= 3 && bad <= i
+        decreases 3 - i
+    {
+        let h = log[i];
+        let p = path[i];
+        if s != p.source || p.delay < h.lo || p.delay > h.hi {
+            return false;
+        }
+        let mut k = 0usize;
+        while k < p.delay
+            invariant k <= p.delay
+            decreases p.delay - k
+        {
+            if s >= d {
+                return false;
+            }
+            s = nodes[s].next;
+            k = k + 1;
+        }
+        if s >= d {
+            return false;
+        }
+        if labels[s] != h.value {
+            bad = bad + 1;
+        }
+        if open && i < 2 && (!nodes[s].open || labels[s] != h.value) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if s != w.state || bad != budget {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < q.tick
+        invariant k <= q.tick
+        decreases q.tick - k
+    {
+        if s >= d {
+            return false;
+        }
+        s = nodes[s].next;
+        k = k + 1;
+    }
+    s < d && w.prediction == (if q.hidden { s as i128 } else { labels[s] as i128 })
+}
+
+// A nonuniform transient chain feeds one calibrated sink. The first
+// two reports require learning distinct labels. The corrupted report
+// in cases 2 and 3 comes after a gap long enough to force the sink.
+fn run(n: usize, fast: bool, flip: bool, check: bool) -> u64
+    requires 1 <= n && n <= 3
+{
+    let d = if n == 3 { 97usize } else { 129usize };
+    let y = if flip { 37i64 } else { 11i64 };
+    let sink = Node { next: d - 1, rank: d - 1, open: false, value: y };
+    let mut nodes = [sink; 129];
+    let mut i = 0usize;
+    while i < d - 1
+        invariant i < d
+        decreases d - 1 - i
+    {
+        let j = if i % 7 == 5 && i + 2 < d { i + 2 } else { i + 1 };
+        nodes[i] = Node { next: j, rank: i, open: true, value: 0 };
+        i = i + 1;
+    }
+    let hi = if n == 3 { 30usize } else { 4usize };
+    let end = if n == 1 {
+        Reading { lo: 3, hi: 7, value: -19 }
+    } else {
+        Reading { lo: d, hi: d + (if n == 3 { 12 } else { 2 }), value: -19 }
+    };
+    let log = [Reading { lo: 2, hi: hi, value: 81 }, Reading { lo: 3, hi: hi + 2, value: -2 }, end];
+    let b = if n == 1 { 0usize } else { 1usize };
+    let q = Query { tick: d, hidden: false };
+    let mut score = [0usize; 129];
+    let mut work = [0usize; 129];
+    let f = spacedstate::learn(&log, &nodes[0..d], b, q, fast, &mut score[0..d], &mut work[0..d]);
+    if f.status != 2 || f.first.prediction != y as i128 {
+        return 0;
+    }
+    if check {
+        if !audit(&log, &nodes[0..d], b, q, f.first, fast, true) {
+            return 0;
+        }
+        let h = Query { tick: 1, hidden: false };
+        let g = spacedstate::learn(
+            &log,
+            &nodes[0..d],
+            b,
+            h,
+            fast,
+            &mut score[0..d],
+            &mut work[0..d],
+        );
+        if n == 1 {
+            if g.status != 3
+                || g.first.prediction == g.second.prediction
+                || !audit(&log, &nodes[0..d], b, h, g.first, fast, true)
+                || !audit(&log, &nodes[0..d], b, h, g.second, fast, true) {
+                return 0;
+            }
+        } else if g.status != 2 || g.first.state != d - 1 || g.first.prediction != y as i128 {
+            return 0;
+        }
+        let state = Query { tick: d, hidden: true };
+        let j = spacedstate::learn(
+            &log,
+            &nodes[0..d],
+            b,
+            state,
+            fast,
+            &mut score[0..d],
+            &mut work[0..d],
+        );
+        if j.status != 2
+            || j.first.prediction != (d - 1) as i128
+            || !audit(&log, &nodes[0..d], b, state, j.first, fast, true) {
+            return 0;
+        }
+    }
+    y as u64
+}
+
+// A long transient enters a three-cycle. Neither the sensor assignments
+// nor the transitions here have the absorbing shape of cases 1 through 3.
+fn orbit(fast: bool, flip: bool, check: bool) -> u64 {
+    let y = if flip { 37i64 } else { 11i64 };
+    let mut nodes = [Node { next: 16, rank: 0, open: false, value: y }; 19];
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        nodes[i] = Node { next: i + 1, rank: 0, open: false, value: -91 };
+        i = i + 1;
+    }
+    nodes[16] = Node { next: 17, rank: 0, open: false, value: -7 };
+    nodes[17] = Node { next: 18, rank: 0, open: false, value: -3 };
+    let log = [
+        Reading { lo: 1024, hi: 4096, value: -7 },
+        Reading { lo: 256, hi: 1536, value: -3 },
+        Reading { lo: 512, hi: 2048, value: y },
+    ];
+    let q = Query { tick: 3072, hidden: false };
+    let mut score = [0usize; 19];
+    let mut work = [0usize; 19];
+    let f = spacedstate::learn(&log, &nodes, 0, q, fast, &mut score, &mut work);
+    if f.status != 2 || f.first.state != 18 || f.first.prediction != y as i128 {
+        return 0;
+    }
+    if check && !audit(&log, &nodes, 0, q, f.first, fast, false) {
+        return 0;
+    }
+    y as u64
+}
+
+// Only fast mode is practical here. The upper endpoints, singleton
+// phases and the horizon exercise checked arithmetic up to usize::MAX.
+fn maximum() -> bool {
+    let nodes = [
+        Node { next: 1, rank: 0, open: false, value: 11 },
+        Node { next: 2, rank: 0, open: false, value: 22 },
+        Node { next: 0, rank: 0, open: false, value: 33 },
+        Node { next: 3, rank: 0, open: false, value: 44 },
+    ];
+    let d = usize::MAX - 1;
+    let log = [Reading { lo: 1, hi: d, value: 11 }, Reading { lo: d, hi: d, value: 33 }];
+    let mut score = [0usize; 4];
+    let mut work = [0usize; 4];
+    let mut path = [Hop { source: 99, delay: 0 }; 2];
+    let q = Query { tick: usize::MAX, hidden: false };
+    let f = spacedstate::learn(&log, &nodes, 0, q, true, &mut score, &mut work);
+    if f.status != 2 || f.first.prediction != 33 || f.first.state != 2 {
+        return false;
+    }
+    let ok = spacedstate::trace(
+        &log,
+        &nodes,
+        0,
+        q,
+        f.first,
+        true,
+        &mut score,
+        &mut work,
+        &mut path,
+    );
+    ok && path[0].source == 0 && path[0].delay == 3 && path[1].source == 0 && path[1].delay == d
+}
+
+fn trial(n: usize, fast: bool, flip: bool) -> u64
+    requires 1 <= n && n <= 4
+{
+    if n == 4 { orbit(fast, flip, false) } else { run(n, fast, flip, false) }
+}
+fn batch(n: usize, calls: usize, fast: bool, swap: bool, keys: &mut [u64]) -> i64
+    uses time
+    requires 1 <= n && n <= 4 && calls >= 2 && keys.len() == 2
+{
+    let start = os_steady_ms();
+    let mut k = 0usize;
+    while k < calls
+        invariant k <= calls && keys.len() == 2
+        decreases calls - k
+    {
+        let j = k % 2;
+        let h = trial(n, fast, (j == 0) == swap);
+        if h == 0 || (k >= 2 && h != keys[j]) {
+            return -1;
+        }
+        keys[j] = h;
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || start > end {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(n: usize, reference: usize, quick: usize) -> bool
+    uses io, time
+    requires 1 <= n && n <= 4 && reference >= 2 && quick >= 2
+{
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let first = i % 2 == 0;
+        let swap = i % 4 < 2;
+        let mut a = [0u64; 2];
+        let mut b = [0u64; 2];
+        let x = batch(n, if first { quick } else { reference }, first, swap, &mut a);
+        let y = batch(n, if first { reference } else { quick }, !first, swap, &mut b);
+        if x < 0 || y < 0 || a[0] != b[0] || a[1] != b[1] || a[0] == a[1] {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(reference as u64);
+        print_str(" ");
+        print_uint(quick as u64);
+        print_str(" ");
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(a[0]);
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !smoke(true) || !smoke(false) {
+        return 1;
+    }
+    let mut i = 1usize;
+    while i <= 3
+        invariant 1 <= i && i <= 4
+        decreases 4 - i
+    {
+        if run(i, false, false, true) != 11 || run(i, true, true, true) != 37 {
+            return 5;
+        }
+        i = i + 1;
+    }
+    if !maximum() || orbit(false, false, true) != 11 || orbit(true, true, true) != 37 {
+        return 6;
+    }
+    if !compare(1, 48, 512) {
+        return 2;
+    }
+    if !compare(2, 8, 512) {
+        return 3;
+    }
+    if !compare(3, 16, 512) {
+        return 4;
+    }
+    if !compare(4, 4, 4096) {
+        return 7;
+    }
+    0
+}

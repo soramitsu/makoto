@@ -1,0 +1,268 @@
+// Whole-model timings. Build input graphs and forests once, outside
+// the timed region. Include production and release of every result.
+use model::Tree;
+
+const PAIRS: usize = 16;
+const LIMIT: usize = 4096;
+
+fn clip(x: u64) -> u8 {
+    if x > 255 { 255u8 } else { x as u8 }
+}
+
+fn signal(i: usize) -> u8 {
+    if i % 4 == 3 { 0u8 } else { ((i % 3) as u8) + 1 }
+}
+
+// Exactly one of x and roots is nonempty in each workload.
+fn infer(x: &[u8], send: &[u32], recv: &[u32], roots: &[Tree], steps: usize, fast: bool) -> Vec<[u8; 2]>
+    uses alloc
+{
+    if roots.len() == 0 {
+        if fast {
+            return model::graph_fast(&x, &send, &recv, steps);
+        }
+        return model::graph_full(&x, &send, &recv, steps);
+    }
+    if fast {
+        return model::tree_fast(&roots, steps);
+    }
+    model::tree_full(&roots, steps)
+}
+
+fn matches(rows: &Vec<[u8; 2]>, n: usize, a: u8, b: u8) -> bool {
+    if rows.len() != n {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < rows.len()
+        invariant k <= rows.len()
+        decreases rows.len() - k
+    {
+        if rows[k][0] != a || rows[k][1] != b {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+// Test the budget and both sides of the natural deadline. An empty
+// output due to a failed allocation is never timed as a success.
+fn validate(x: &[u8], send: &[u32], recv: &[u32], roots: &[Tree],
+            steps: usize, a: u8, b: u8) -> bool
+    uses alloc
+{
+    let stop = 263usize + (a as usize) * 3usize + (b as usize) * 2usize;
+    let limits = [0usize, steps, stop - 1, stop, stop + 1];
+    let mut i: usize = 0;
+    while i < limits.len()
+        invariant i <= limits.len()
+        decreases limits.len() - i
+    {
+        let cap = limits[i];
+        let expected = if stop < cap { stop } else { cap };
+        let full = infer(&x, &send, &recv, &roots, cap, false);
+        let fast = infer(&x, &send, &recv, &roots, cap, true);
+        if !matches(&full, expected, a, b) || !matches(&fast, expected, a, b) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(x: &[u8], send: &[u32], recv: &[u32], roots: &[Tree],
+         steps: usize, count: usize, fast: bool, digest: &mut u64) -> i64
+    uses alloc, time
+{
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let out = infer(&x, &send, &recv, &roots, steps, fast);
+        if out.len() == 0 {
+            return -1;
+        }
+        // Mix the length and both final bytes into an observable result.
+        let k = out.len() - 1;
+        let row = out[k];
+        if row.len() != 2 { return -1; }
+        let word = (row[0] as u64) + (row[1] as u64) * 256u64;
+        sum = (sum *% 31u64) +% word +% ((out.len() as u64) *% 65536u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn measure(x: &[u8], send: &[u32], recv: &[u32], roots: &[Tree],
+           children: bool, steps: usize, calls: usize, a: u8, b: u8) -> bool
+    uses io, alloc, time
+{
+    if !validate(&x, &send, &recv, &roots, steps, a, b) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let mut da = 0u64;
+        let mut db = 0u64;
+        let ta = batch(&x, &send, &recv, &roots, steps, calls, first, &mut da);
+        let tb = batch(&x, &send, &recv, &roots, steps, calls, !first, &mut db);
+        if ta <= 0 || tb <= 0 || da != db {
+            return false;
+        }
+        if roots.len() == 0 {
+            print_str("graph ");
+            print_uint(x.len() as u64);
+            print_str(" ");
+            print_uint(send.len() as u64);
+        } else {
+            print_str("tree ");
+            print_uint(roots.len() as u64);
+            print_str(" ");
+            print_uint(if children { (roots.len() as u64) *% 2u64 } else { 0u64 });
+        }
+        print_str(" ");
+        print_uint(steps as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" fast "); } else { print_str(" full "); }
+        print_int(if first { tb } else { ta });
+        print_str(" ");
+        print_int(if first { ta } else { tb });
+        print_str(" ");
+        print_uint(da);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn graph(n: usize, edges: usize, steps: usize, calls: usize, high: bool) -> bool
+    uses io, alloc, time
+    requires 0 < n && edges <= n && n <= LIMIT
+{
+    let mut values = [0u8; LIMIT];
+    let mut send = [0u32; LIMIT];
+    let mut recv = [0u32; LIMIT];
+    let mut total = 0u64;
+    let mut active = 0u64;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let v = signal(i);
+        values[i] = v;
+        send[i] = i as u32;
+        // The high-destination case keeps the same degree pattern but
+        // forces the readout to visit the entire buffer, even for few edges.
+        let dst = if high { n - 1 - i / 2 } else { i / 2 };
+        recv[i] = dst as u32;
+        // Each pair of adjacent senders targets one destination.
+        // Its first sender always has a nonzero reading.
+        if i < edges {
+            total = total +% (v as u64);
+            if i % 2 == 0 {
+                active = active +% 1u64;
+            }
+        }
+        i = i + 1;
+    }
+    let empty: Vec<Tree> = vec_new();
+    measure(&values[0..n], &send[0..edges], &recv[0..edges], &empty[0..0],
+            false, steps, calls, clip(total), clip(active))
+}
+
+fn leaf(value: u8) -> Tree {
+    Tree { value: value, left: None, right: None }
+}
+
+fn forest(n: usize, children: bool, steps: usize, calls: usize, last_only: bool) -> bool
+    uses io, alloc, time
+    requires 0 < n && n <= LIMIT
+{
+    let mut roots: Vec<Tree> = vec_new();
+    let ok = vec_try_reserve(&mut roots, n);
+    if !ok {
+        return false;
+    }
+    let mut total = 0u64;
+    let mut active = 0u64;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= capacity(roots)
+        decreases n - i
+    {
+        if roots.len() >= n {
+            return false;
+        }
+        let v = if last_only {
+            if i + 1 == n { 7u8 } else { 0u8 }
+        } else { signal(i) };
+        let mut weight = v as u64;
+        if children {
+            let a = if i % 16 == 15 { 255u8 } else { signal(i + 1) };
+            let b = signal(i + 2);
+            let left = match box_try_new(leaf(a)) {
+                None => { return false; },
+                Some(child) => child,
+            };
+            let right = match box_try_new(leaf(b)) {
+                None => { return false; },
+                Some(child) => child,
+            };
+            vec_push(&mut roots, Tree { value: v, left: Some(left), right: Some(right) });
+            weight = weight + (a as u64) + (b as u64);
+        } else {
+            vec_push(&mut roots, leaf(v));
+        }
+        // Sum the original readings in a wide accumulator, without
+        // calling the recursive fold or copying its clipping logic.
+        total = total +% weight;
+        if weight > 0 {
+            active = active +% 1u64;
+        }
+        i = i + 1;
+    }
+    if roots.len() != n {
+        return false;
+    }
+    let none = [0u32; 0];
+    let empty = [0u8; 0];
+    measure(&empty, &none, &none, &roots[0..n], children, steps, calls,
+            clip(total), clip(active))
+}
+
+fn main() -> u8
+    uses io, alloc, time
+{
+    print_str("model sites edges steps calls pair first full_ms fast_ms checksum");
+    println();
+    if !graph(1, 1, 2, 1600000, false) { return 1; }
+    if !graph(31, 31, 80, 192000, false) { return 2; }
+    if !graph(256, 256, 2048, 81920, false) { return 3; }
+    if !graph(4096, 8, 16, 393216, false) { return 4; }
+    if !graph(4096, 4096, 2048, 6144, false) { return 5; }
+    if !graph(4096, 9, 16, 98304, true) { return 11; }
+    if !forest(1, false, 2, 1200000, false) { return 6; }
+    if !forest(31, true, 80, 131072, false) { return 7; }
+    if !forest(256, false, 2048, 49152, false) { return 8; }
+    if !forest(4096, false, 16, 40960, false) { return 9; }
+    if !forest(4096, true, 2048, 20480, false) { return 10; }
+    if !forest(4095, false, 16, 4096, true) { return 12; }
+    0
+}

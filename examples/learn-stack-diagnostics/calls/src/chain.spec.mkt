@@ -1,0 +1,167 @@
+use span::Limit;
+use span::Step;
+
+// One suspended call. A body may have several outgoing edges.
+// A transfer without a verified target stays in the local held field.
+#[derive(Copy)]
+pub struct Hop {
+    pub src: usize,
+    pub dst: usize,
+    pub keep: usize,
+}
+
+pub spec fn includes(parent: Limit, keep: int, child: Limit) -> bool {
+    parent.peak != usize::MAX
+        && child.peak != usize::MAX
+        && 0 <= keep
+        && keep + child.peak <= parent.peak
+        && (child.held == usize::MAX
+            || (parent.held != usize::MAX && keep + child.held <= parent.held))
+}
+
+pub spec fn weighted(r: Seq<Limit>, h: Hop) -> bool {
+    h.src < r.len() && h.dst < r.len() && includes(r[h.src], h.keep as int, r[h.dst])
+}
+
+pub fn certify(local: &[Limit], links: &[Hop], reports: &[Limit]) -> bool
+    ensures result ==> local.len() > 0 && local.len() == reports.len()
+    ensures result ==> forall |i in 0..local.len()| includes(reports[i], 0, local[i])
+    ensures result ==> forall |i in 0..links.len()| weighted(reports, links[i]);
+
+// Calculate candidate reports. Every successful answer is independently
+// checked. The fast order normally settles a parent after its children.
+pub fn solve(local: &[Limit], links: &[Hop], reports: &mut [Limit], fast: bool) -> bool
+    ensures reports.len() == old(reports).len()
+    ensures result ==> local.len() > 0 && local.len() == reports.len()
+    ensures result ==> forall |i in 0..local.len()| includes(reports[i], 0, local[i])
+    ensures result ==> forall |i in 0..links.len()| weighted(reports, links[i]);
+
+example certify([], [], []) admits false;
+example certify(
+    [Limit { peak: 0, held: usize::MAX }],
+    [],
+    [Limit { peak: 0, held: usize::MAX }],
+) admits true;
+example certify(
+    [Limit { peak: 0, held: 0 }],
+    [],
+    [Limit { peak: 0, held: usize::MAX }],
+) forbids true;
+example solve([], [], [] => [], true) admits false;
+example solve([], [], [] => [], false) forbids true;
+// For transfers, Step.arg now names a checked child or MAX for
+// uncovered work. map[i] indexes this body's consecutive links.
+// A local certificate still checks all branch and stack labels.
+pub spec fn mapped(x: Step, d: int, owner: int, link: int, hops: Seq<Hop>, b: Limit) -> bool {
+    d == usize::MAX
+        || !span::external(x)
+        || (if x.arg == usize::MAX {
+            b.held != usize::MAX && d <= b.held
+        } else {
+            0 <= link
+                && link < hops.len()
+                && hops[link].src == owner
+                && hops[link].dst == x.arg
+                && hops[link].keep == d
+        })
+}
+
+pub fn attach(
+    p: &[Step],
+    d: &[usize],
+    map: &[usize],
+    links: &[Hop],
+    owner: usize,
+    whole: Limit,
+    local: Limit,
+) -> bool
+    ensures result ==> p.len() > 0 && d.len() == p.len() && map.len() == p.len() && d[0] == 0
+    ensures result ==> whole.peak == local.peak && whole.peak < usize::MAX
+    ensures result ==> forall |i in 0..p.len()| span::consistent(p, d, whole, i as int)
+    ensures result
+        ==> forall |i in 0..p.len()|
+            mapped(p[i], d[i] as int, owner as int, map[i] as int, links, local);
+
+example attach(
+    [],
+    [],
+    [],
+    [],
+    0,
+    Limit { peak: 0, held: 0 },
+    Limit { peak: 0, held: 0 },
+) admits false;
+example attach(
+    [],
+    [],
+    [],
+    [],
+    1,
+    Limit { peak: 0, held: 0 },
+    Limit { peak: 0, held: 0 },
+) forbids true;
+// Collapse the caller alternatives once per immutable report set.
+// The known peak and the maximum suspended frontier need not come
+// from the same site. Only the nested group includes admission.
+pub fn combine(s: &[Limit]) -> Limit
+    ensures result.peak != usize::MAX ==> s.len() == 38 && result.peak >= 128
+    ensures result.peak != usize::MAX
+        ==> forall |i in 0..s.len()| includes(result, if i < 15 { 0 } else { 128 }, s[i]);
+
+pub fn cost(t: Limit, further: usize) -> usize
+    ensures result != usize::MAX ==> span::covers(t, further as int, result as int)
+    ensures result != usize::MAX
+        ==> (result == t.peak || (t.held != usize::MAX && result == t.held + further))
+    ensures result == usize::MAX ==> !span::covers(t, further as int, 18446744073709551614);
+
+example combine([]) admits Limit { peak: usize::MAX, held: 0 };
+example combine([]) forbids Limit { peak: 128, held: 0 };
+example cost(Limit { peak: 128, held: 64 }, 80) admits 144;
+example cost(Limit { peak: 128, held: 64 }, 80) forbids 143;
+example cost(Limit { peak: 128, held: usize::MAX }, 0) admits 128;
+example cost(Limit { peak: 128, held: 0 }, 0) forbids 128;
+// Reasons describe the current projection, not the feasibility of
+// taking a particular branch. 0 unmarked, 1 unsupported body,
+// 2 outstanding transfer independent of expansion depth.
+pub spec fn reason(flags: Seq<u8>, links: Seq<Hop>, mark: Seq<u8>, via: Seq<usize>, i: int) -> bool
+    requires flags.len() == mark.len() && flags.len() == via.len() && 0 <= i && i < flags.len()
+{
+    let j = via[i] as int;
+    flags[i] <= mark[i]
+        && mark[i] <= 2
+        && (flags[i] == mark[i]
+            || (0 <= j
+                && j < links.len()
+                && links[j].src == i
+                && i < links[j].dst
+                && links[j].dst < mark.len()
+                && mark[links[j].dst] == mark[i]))
+}
+
+pub spec fn marked(flags: Seq<u8>, local: Seq<Limit>, i: int) -> bool
+    requires 0 <= i && i < flags.len() && i < local.len()
+{
+    flags[i] == 0 || local[i].held != usize::MAX
+}
+pub spec fn dominates(links: Seq<Hop>, mark: Seq<u8>, i: int) -> bool
+    requires 0 <= i && i < links.len()
+{
+    let h = links[i];
+    h.src < h.dst && h.dst < mark.len() && mark[h.src] >= mark[h.dst]
+}
+
+pub fn explain(
+    local: &[Limit],
+    flags: &[u8],
+    links: &[Hop],
+    mark: &mut [u8],
+    via: &mut [usize],
+) -> bool
+    ensures result
+        ==> mark.len() == local.len() && mark.len() == flags.len() && mark.len() == via.len()
+    ensures result ==> forall |i in 0..local.len()| marked(flags, local, i as int)
+    ensures result ==> forall |i in 0..local.len()| reason(flags, links, mark, via, i as int)
+    ensures result ==> forall |i in 0..links.len()| dominates(links, mark, i as int);
+
+example explain([], [], [], [] => [], [] => []) admits true;
+example explain([], [1], [], [] => [], [] => []) forbids true;

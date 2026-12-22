@@ -1,0 +1,197 @@
+// Compare the three library functions. A nonzero exit means that
+// validation failed or the platform clock could not resolve a batch.
+const LIMIT: usize = 4096;
+const PAIRS: usize = 16;
+
+fn check(x: &[u8], out: &mut [u16]) -> bool
+    requires x.len() == out.len()
+{
+    poison(&mut out);
+    scan::split(&x, &mut out);
+    if !matches_oracle(&x, &out) {
+        return false;
+    }
+    poison(&mut out);
+    scan::joined(&x, &mut out);
+    if !matches_oracle(&x, &out) {
+        return false;
+    }
+    poison(&mut out);
+    scan::fast(&x, &mut out);
+    matches_oracle(&x, &out)
+}
+
+fn poison(out: &mut [u16]) {
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len()
+        decreases out.len() - i
+    {
+        out[i] = 65535u16;
+        i = i + 1;
+    }
+}
+
+fn matches_oracle(x: &[u8], out: &[u16]) -> bool
+    requires x.len() == out.len()
+{
+    // Accumulate unscaled input without clipping and scale only at readout.
+    if x.len() > LIMIT { return false; }
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len() && x.len() <= LIMIT
+        invariant sum <= i * 255
+        decreases x.len() - i
+    {
+        sum = sum + (x[i] as u64);
+        let expected = if sum >= 128 { 255u16 } else { (sum * 2) as u16 };
+        if out[i] != expected { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn all_byte_pairs() -> bool {
+    let mut a: usize = 0;
+    while a < 256
+        invariant a <= 256
+        decreases 256 - a
+    {
+        let mut b: usize = 0;
+        while b < 256
+            invariant b <= 256
+            decreases 256 - b
+        {
+            let x = [a as u8, b as u8, a as u8];
+            let mut cells = [65535u16; 3];
+            let ok = check(&x, &mut cells);
+            if !ok {
+                return false;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    true
+}
+
+// Even at the maximum length the sparse input never reaches 255.
+// The dense input saturates after at most 43 cells.
+fn fill(x: &mut [u8], seed: u8, dense: bool) {
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len()
+        decreases x.len() - i
+    {
+        if dense {
+            x[i] = 3u8 + ((i as% u8 +% seed) % 8u8);
+        } else {
+            x[i] = if i % 521 == (seed as usize) { 1u8 } else { 0u8 };
+        }
+        i = i + 1;
+    }
+}
+
+fn batch(x: &mut [u8], out: &mut [u16], count: usize, seed: u8, dense: bool,
+         fused: bool, fast: bool, digest: &mut u64) -> i64
+    uses time
+    requires x.len() > 0 && x.len() == out.len()
+{
+    fill(&mut x, seed, dense);
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    let mut sum = 0u64;
+    let start = os_steady_ms();
+    while i < count
+        invariant i <= count
+        invariant k < x.len() && x.len() == out.len()
+        decreases count - i
+    {
+        if !fused {
+            scan::split(&x, &mut out);
+        } else if fast {
+            scan::fast(&x, &mut out);
+        } else {
+            scan::joined(&x, &mut out);
+        }
+        // Perturb the first reading to change the following prefixes.
+        sum = (sum *% 31u64) +% (out[k] as u64) +% (out[0] as u64);
+        x[0] = x[0] ^ 1u8;
+        k = if k + 1 == x.len() { 0usize } else { k + 1 };
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn measure(n: usize, count: usize, dense: bool, fast: bool) -> bool
+    uses io, time
+    requires n > 0 && n <= LIMIT
+{
+    let mut x = [0u8; LIMIT];
+    let mut out = [65535u16; LIMIT];
+    fill(&mut x[0..n], 17, dense);
+    let ok = check(&x[0..n], &mut out[0..n]);
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u8) *% 43u8 +% 7u8;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&mut x[0..n], &mut out[0..n], count, seed, dense, first, fast, &mut sa);
+        let b = batch(&mut x[0..n], &mut out[0..n], count, seed, dense, !first, fast, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb {
+            return false;
+        }
+        if dense { print_str("dense "); } else { print_str("sparse "); }
+        if fast { print_str("fast "); } else { print_str("joined "); }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" candidate "); } else { print_str(" split "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(n: usize, calls: usize, dense: bool) -> bool
+    uses io, time
+    requires n > 0 && n <= LIMIT
+{
+    if !measure(n, calls, dense, false) { return false; }
+    measure(n, calls, dense, true)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !all_byte_pairs() { return 1; }
+    print_str("pattern candidate length calls pair first split_ms candidate_ms checksum");
+    println();
+    if !workload(17, 500000, false) { return 2; }
+    if !workload(256, 50000, false) { return 3; }
+    if !workload(4096, 3200, false) { return 4; }
+    if !workload(17, 500000, true) { return 5; }
+    if !workload(256, 250000, true) { return 6; }
+    if !workload(4096, 40000, true) { return 7; }
+    0
+}

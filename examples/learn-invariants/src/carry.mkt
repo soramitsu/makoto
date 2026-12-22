@@ -1,0 +1,151 @@
+pub fn proves(t: Loop, p: Rule) -> bool {
+    let r = t.feedback as i64;
+    t.seed == p.weight && t.base == p.offset
+        && r * (p.slope as i64) + (t.clock as i64) == (p.slope as i64)
+        && r * (p.weight as i64) + (t.input as i64) == (p.weight as i64)
+        && r * (p.offset as i64) + (t.bias as i64) == (p.offset as i64) + (p.slope as i64)
+}
+
+pub fn direct(p: Rule, x: u32, count: u32) -> i64 {
+    (p.slope as i64) * (count as i64) + (p.weight as i64) * (x as i64) + (p.offset as i64)
+}
+
+pub fn iterate(t: Loop, p: Rule, x: u32, count: u32) -> i64 {
+    let mut carry = (t.seed as i64) * (x as i64) + (t.base as i64);
+    let mut i = 0u32;
+    while i < count
+        invariant i <= count
+        invariant carry == p.slope * i + p.weight * x + p.offset
+        decreases count - i
+    {
+        proof {
+            advance(t.feedback as int, t.clock as int, t.input as int, t.bias as int,
+                    p.slope as int, p.weight as int, p.offset as int,
+                    i as int, x as int, carry as int);
+        }
+        let next = (t.feedback as i128) * (carry as i128)
+            + (t.clock as i128) * (i as i128)
+            + (t.input as i128) * (x as i128) + (t.bias as i128);
+        proof { assert next == p.slope * (i + 1) + p.weight * x + p.offset; }
+        carry = next as i64;
+        i = i + 1;
+    }
+    carry
+}
+
+// Use a transition's two endpoints to determine the slope. Subtract the
+// changing part, then solve for the remaining two coefficients at distinct x.
+fn propose(first: Transition, second: Transition) -> Option<Rule> {
+    let a = (first.after as i64) - (first.before as i64);
+    if a < -32768 || a > 32767 {
+        return None;
+    }
+    let dx = (second.x as i64) - (first.x as i64);
+    let y = (first.before as i64) - a * (first.i as i64);
+    let z = (second.before as i64) - a * (second.i as i64);
+    let b = match ratio(z - y, dx) {
+        Some(value) => value,
+        None => { return None; },
+    };
+    let d = y - (b as i64) * (first.x as i64);
+    if d < -32768 || d > 32767 {
+        return None;
+    }
+    Some(Rule { slope: a as i16, weight: b, offset: d as i16 })
+}
+
+// Exact replay also excludes nonintegral weights truncated by division.
+fn replay(rows: &[Transition], p: Rule) -> bool
+    ensures result ==> forall |j in 0..rows.len()|
+        rows[j].before == p.slope * rows[j].i + p.weight * rows[j].x + p.offset
+        && rows[j].after == rows[j].before + p.slope
+{
+    let mut k: usize = 0;
+    while k < rows.len()
+        invariant k <= rows.len()
+        invariant forall |j in 0..k|
+            rows[j].before == p.slope * rows[j].i + p.weight * rows[j].x + p.offset
+        invariant forall |j in 0..k| rows[j].after == rows[j].before + p.slope
+        decreases rows.len() - k
+    {
+        if !agrees(rows[k], p) { return false; }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn discover(t: Loop, observations: &[Transition]) -> Option<Rule> {
+    if observations.len() < 2 { return None; }
+    let first = observations[0];
+    let mut j: usize = 1;
+    while j < observations.len()
+        invariant j <= observations.len()
+        decreases observations.len() - j
+    {
+        if observations[j].x != first.x {
+            let p = match propose(first, observations[j]) {
+                Some(q) => q,
+                None => { return None; },
+            };
+            if replay(&observations, p) && proves(t, p) {
+                return Some(p);
+            }
+            return None;
+        }
+        j = j + 1;
+    }
+    None
+}
+
+fn ratio(y: i64, x: i64) -> Option<i16> {
+    if x == 0 { return None; }
+    let yy = y as i128;
+    let xx = x as i128;
+    let q = if xx > 0 { yy / xx } else { (-yy) / (-xx) };
+    if q < -32768 || q > 32767 { return None; }
+    Some(q as i16)
+}
+
+fn agrees(row: Transition, p: Rule) -> bool
+    ensures result ==> row.before == p.slope * row.i + p.weight * row.x + p.offset
+    ensures result ==> row.after == row.before + p.slope
+{
+    let before = direct(p, row.x as u32, row.i as u32);
+    let after = (row.before as i64) + (p.slope as i64);
+    before == (row.before as i64) && after == (row.after as i64)
+}
+
+#[test]
+fn descending() {
+    let t = Loop { seed: -2, base: 11, feedback: -1, clock: -14, input: -4, bias: 15 };
+    let p = Rule { slope: -7, weight: -2, offset: 11 };
+    let valid = proves(t, p);
+    assert valid;
+    let start = iterate(t, p, 3, 0);
+    let end = iterate(t, p, 3, 1024);
+    let pred = direct(p, 3, 1024);
+    assert start == 5;
+    assert end == -7163;
+    assert pred == end;
+}
+
+#[test]
+fn full_width() {
+    let p = Rule { slope: -32768, weight: -32768, offset: -32768 };
+    let out = direct(p, u32::MAX, u32::MAX);
+    assert out == -281474976677888;
+}
+
+#[test]
+fn fit() {
+    let t = Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 };
+    let rows = [Transition { i: 2, x: 4, before: 33, after: 36 },
+                Transition { i: 5, x: 1, before: 27, after: 30 }];
+    let fit_result = discover(t, &rows);
+    if let Some(p) = fit_result {
+        let slow = iterate(t, p, 65000, 1024);
+        let fast = direct(p, 65000, 1024);
+        assert slow == fast;
+        assert slow == 328079;
+    }
+}

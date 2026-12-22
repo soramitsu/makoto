@@ -502,50 +502,65 @@ impl Rvalue {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UnOp {
-    /// Checked negation of a signed integer.
-    Neg,
-    /// Logical negation of a `bool`.
-    Not,
-    /// Bitwise complement of an integer.
-    BitNot,
+macro_rules! operator_family {
+    ($(#[$doc:meta])* $ty:ident { $( $(#[$m:meta])* $id:ident, )+ }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $ty { $( $(#[$m])* $id, )+ }
+
+        impl $ty {
+            /// Every operator, in declaration order.
+            pub const ALL: &'static [Self] = &[ $( Self::$id, )+ ];
+        }
+    };
 }
 
-/// Executable binary operators (`kotowari/01-language.md` §6.1). Both operands have the same
-/// integer type, except that the right operand of a shift is `u32`. `&&` and `||` do not
-/// exist in Core: they are lowered to control flow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BinOp {
-    /// Checked: the exact result must be representable.
-    Add,
-    Sub,
-    Mul,
-    /// Modulo `2^N`.
-    AddWrap,
-    SubWrap,
-    MulWrap,
-    /// Truncating division; divisor non-zero and not `MIN / -1`.
-    Div,
-    /// Remainder with the sign of the dividend; same domain as `Div`.
-    Rem,
-    /// Checked left shift: amount `< N` and no bits lost (`lhs * 2^rhs` representable).
-    Shl,
-    /// Left shift discarding high bits; amount `< N`.
-    ShlWrap,
-    /// Right shift (zero-fill for unsigned, sign-extending for signed); amount `< N`.
-    Shr,
-    BitAnd,
-    BitOr,
-    BitXor,
-    /// Structural equality on any Copy type; result `bool`.
-    Eq,
-    Ne,
-    /// Numeric order on integers; result `bool`.
-    Lt,
-    Le,
-    Gt,
-    Ge,
+operator_family! {
+    UnOp {
+        /// Checked negation of a signed integer.
+        Neg,
+        /// Logical negation of a `bool`.
+        Not,
+        /// Bitwise complement of an integer.
+        BitNot,
+    }
+}
+
+operator_family! {
+    /// Executable binary operators (`kotowari/01-language.md` §6.1). Both operands have the same
+    /// integer type, except that the right operand of a shift is `u32`. `&&` and `||` do not
+    /// exist in Core: they are lowered to control flow.
+    BinOp {
+        /// Checked: the exact result must be representable.
+        Add,
+        Sub,
+        Mul,
+        /// Modulo `2^N`.
+        AddWrap,
+        SubWrap,
+        MulWrap,
+        /// Truncating division; divisor non-zero and not `MIN / -1`.
+        Div,
+        /// Remainder with the sign of the dividend; same domain as `Div`.
+        Rem,
+        /// Checked left shift: amount `< N` and no bits lost (`lhs * 2^rhs` representable).
+        Shl,
+        /// Left shift discarding high bits; amount `< N`.
+        ShlWrap,
+        /// Right shift (zero-fill for unsigned, sign-extending for signed); amount `< N`.
+        Shr,
+        BitAnd,
+        BitOr,
+        BitXor,
+        /// Structural equality on any Copy type; result `bool`.
+        Eq,
+        Ne,
+        /// Numeric order on integers; result `bool`.
+        Lt,
+        Le,
+        Gt,
+        Ge,
+    }
 }
 
 impl BinOp {

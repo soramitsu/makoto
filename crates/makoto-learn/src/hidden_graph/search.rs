@@ -1,7 +1,8 @@
-//! Bounded integer search using only labels at the designated roots.
+//! Bounded integer search using joint error over all vertices and output channels.
 use super::*;
 
-const WEIGHTS: [i32; 5] = [0, 1, -1, 2, -2];
+use super::readout::WEIGHTS;
+use crate::length::Gate;
 
 fn identity(rows: usize, columns: usize) -> Vec<Vec<i32>> {
     (0..rows)
@@ -9,18 +10,18 @@ fn identity(rows: usize, columns: usize) -> Vec<Vec<i32>> {
         .collect()
 }
 
-fn initial(n: usize, e: usize, w: usize, depth: usize) -> Network {
+fn initial(n: usize, e: usize, w: usize, depth: usize, outputs: usize) -> MultiNetwork {
     let pass = Layer {
         own: vec![vec![0; w]; w],
         incoming: identity(w, w),
         bias: vec![0; w],
     };
-    Network {
+    MultiNetwork {
         node_weights: identity(w, n),
         edge_weights: identity(w, e),
         layers: vec![pass; depth],
-        readout: vec![0; w],
-        bias: 0,
+        readout: vec![vec![0; w]; outputs],
+        bias: vec![0; outputs],
     }
 }
 
@@ -31,137 +32,113 @@ struct Loss {
     cost: u32,
 }
 
-const WORST: Loss = Loss {
-    squared: u64::MAX,
-    max: 255,
-    cost: u32::MAX,
-};
-
-fn readouts(width: usize) -> Vec<Vector> {
-    // All 5^width signed combinations, with cheap sparse readouts first.
-    let mut out = Vec::new();
-    for mut i in 0..5usize.pow(width as u32) {
-        let mut w = [0; MAX_WIDTH];
-        for x in &mut w[..width] {
-            *x = WEIGHTS[i % 5];
-            i /= 5;
-        }
-        out.push(w);
-    }
-    out.sort_by_key(|w| w.iter().map(|x| x.abs()).sum::<i32>());
-    out
-}
+type Example<'a> = (&'a Graph, &'a [Vec<u8>]);
 
 struct Search<'a> {
-    graphs: Vec<(&'a Graph, i32)>,
+    graphs: Vec<Example<'a>>,
+    scope: Scope,
     scratch: Scratch,
-    roots: Vec<(Vector, i32)>,
+    states: Vec<Vector>,
+    labels: Vec<Vec<u8>>,
+    emissions: Option<Vec<Vec<usize>>>,
     readouts: &'a [Vector],
 }
 
 impl<'a> Search<'a> {
-    fn new(graphs: Vec<(&'a Graph, i32)>, readouts: &'a [Vector]) -> Self {
+    fn new(
+        graphs: Vec<Example<'a>>,
+        readouts: &'a [Vector],
+        scope: Scope,
+        gate: Option<Gate>,
+    ) -> Self {
+        let labels = (0..graphs[0].1[0].len())
+            .map(|j| {
+                graphs
+                    .iter()
+                    .flat_map(|(_, ys)| ys.iter().map(move |row| row[j]))
+                    .collect()
+            })
+            .collect();
         Self {
+            emissions: gate.map(|gate| {
+                graphs
+                    .iter()
+                    .map(|(g, _)| {
+                        g.nodes
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(i, n)| {
+                                std::iter::repeat_n(i, gate.count(i64::from(n[gate.feature])))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }),
             graphs,
             readouts,
-            roots: Vec::new(),
+            scope,
+            labels,
+            states: Vec::new(),
             scratch: Scratch::default(),
         }
     }
 
-    fn evaluate(&mut self, model: &mut Network, local: bool) -> Loss {
-        self.roots.clear();
-        self.roots.extend(
-            self.graphs
-                .iter()
-                .map(|(g, y)| (self.scratch.run(g, model), *y)),
-        );
-        let width = model.readout.len();
-        let mut best = WORST;
-        let mut head = [0; MAX_WIDTH];
-        let mut bias = 0;
-        // One-coordinate changes number at most 17, independent of the
-        // size of the full 5^width readout table.
-        let mut nearby = [[0; MAX_WIDTH]; 1 + 4 * MAX_WIDTH];
-        let shortlist = local && width > 2;
-        let readouts = if shortlist {
-            nearby[0][..width].copy_from_slice(&model.readout);
-            let mut n = 1;
-            for c in 0..width {
-                for w in WEIGHTS {
-                    if w != nearby[0][c] {
-                        nearby[n] = nearby[0];
-                        nearby[n][c] = w;
-                        n += 1;
-                    }
-                }
-            }
-            &nearby[..n]
-        } else {
-            self.readouts
-        };
-        for w in readouts {
-            // Each interior label determines the bias exactly. Endpoints
-            // impose one-sided bounds. For inexact models also consider
-            // zero and the mean residual over the unsaturated labels.
-            let (mut lower, mut upper) = (-255, 255);
-            let (mut sum, mut count) = (0, 0);
-            for &(x, y) in &self.roots {
-                let residual = y - dot(w, &x);
-                if y > 0 {
-                    lower = lower.max(residual);
-                }
-                if y < 255 {
-                    upper = upper.min(residual);
-                }
-                if y > 0 && y < 255 {
-                    sum += residual;
-                    count += 1;
-                }
-            }
-            let offset = if lower <= upper {
-                0.clamp(lower, upper)
-            } else if count > 0 {
-                (sum / count).clamp(-255, 255)
+    fn evaluate(&mut self, model: &mut MultiNetwork, local: bool) -> Loss {
+        self.states.clear();
+        for (i, (g, _)) in self.graphs.iter().enumerate() {
+            let rows = self.scratch.run(g, model, self.scope);
+            if let Some(selected) = &self.emissions {
+                self.states.extend(selected[i].iter().map(|&j| rows[j]));
             } else {
-                ((lower + upper) / 2).clamp(-255, 255)
-            };
-            let weight = w.iter().map(|v| v.unsigned_abs()).sum::<u32>();
-            for b in std::iter::once(offset).chain((offset != 0).then_some(0)) {
-                let mut loss = Loss {
-                    squared: 0,
-                    max: 0,
-                    cost: weight + b.unsigned_abs(),
-                };
-                for &(x, y) in &self.roots {
-                    let d = (dot(w, &x) + b).clamp(0, 255).abs_diff(y) as u8;
-                    loss.squared += u64::from(d).pow(2);
-                    loss.max = loss.max.max(d);
-                    if loss.squared > best.squared {
-                        break;
-                    }
-                }
-                if loss < best {
-                    best = loss;
-                    head = *w;
-                    bias = b;
-                }
-            }
-            if !shortlist && best.squared == 0 && best.cost <= weight {
-                break;
+                self.states.extend_from_slice(rows);
             }
         }
-        model.readout.copy_from_slice(&head[..width]);
-        model.bias = bias;
-        best
+        let width = model.node_weights.len();
+        let mut loss = Loss {
+            squared: 0,
+            max: 0,
+            cost: 0,
+        };
+        for ((row, bias), labels) in model
+            .readout
+            .iter_mut()
+            .zip(&mut model.bias)
+            .zip(&self.labels)
+        {
+            let mut nearby = [[0; MAX_WIDTH]; 1 + 4 * MAX_WIDTH];
+            let choices = if local && width > 2 {
+                nearby[0][..width].copy_from_slice(row);
+                let mut count = 1;
+                for i in 0..width {
+                    for w in WEIGHTS {
+                        if w != row[i] {
+                            nearby[count] = nearby[0];
+                            nearby[count][i] = w;
+                            count += 1;
+                        }
+                    }
+                }
+                nearby[..count].sort_unstable_by_key(|w| readout::cost(w, 0));
+                &nearby[..count]
+            } else {
+                self.readouts
+            };
+            let (w, b, sse, max) = fit_head(&self.states, labels, choices);
+            row.copy_from_slice(&w[..width]);
+            *bias = b;
+            loss.squared += sse;
+            loss.max = loss.max.max(max);
+            loss.cost += readout::cost(&w, b);
+        }
+        loss
     }
 }
 
 impl Search<'_> {
     // Explore projections, cross-channel connections, self connections
     // and thresholds, keeping only strict improvements in the fitted head.
-    fn refine(&mut self, model: &mut Network, loss: &mut Loss) {
-        let width = model.readout.len();
+    fn refine(&mut self, model: &mut MultiNetwork, loss: &mut Loss) {
+        let width = model.node_weights.len();
         let steps = model.layers.len();
         let n = model.node_weights[0].len();
         let e = model.edge_weights[0].len();
@@ -172,11 +149,19 @@ impl Search<'_> {
             .iter()
             .map(|(g, _)| g.nodes.len() + g.edges.len())
             .sum::<usize>();
-        let mut remaining = (1 << 23) / (steps * volume);
+        // All-node fits score every vertex once per readout, even on a
+        // sparse graph. Bound refinement by both operations. Full scoring
+        // still covers every label and every output after refinement.
+        let work = if self.scope == Scope::Nodes {
+            steps * volume + self.states.len() * self.labels.len() * (1 + 4 * width)
+        } else {
+            steps * volume
+        };
+        let mut remaining = (1 << 23) / work;
         for _ in 0..2 {
             let before = *loss;
             let mut change =
-                |slot: &dyn Fn(&mut Network) -> &mut i32, value: i32, relative: bool| {
+                |slot: &dyn Fn(&mut MultiNetwork) -> &mut i32, value: i32, relative: bool| {
                     if loss.squared == 0 || remaining == 0 {
                         return;
                     }
@@ -192,17 +177,23 @@ impl Search<'_> {
                     remaining -= 1;
                     // Restore only the changed entry and its fitted head on a
                     // rejected proposal. Copying all matrices allocates per trial.
-                    let mut previous = [0; MAX_WIDTH];
-                    previous[..width].copy_from_slice(&model.readout);
-                    let bias = model.bias;
+                    let mut previous = [[0; MAX_WIDTH]; MAX_OUTPUTS];
+                    let mut bias = [0; MAX_OUTPUTS];
+                    for (dst, src) in previous.iter_mut().zip(&model.readout) {
+                        dst[..width].copy_from_slice(src);
+                    }
+                    let outputs = model.bias.len();
+                    bias[..outputs].copy_from_slice(&model.bias);
                     *slot(model) = value;
                     let score = self.evaluate(model, true);
                     if score < *loss {
                         *loss = score;
                     } else {
                         *slot(model) = old;
-                        model.bias = bias;
-                        model.readout.copy_from_slice(&previous[..width]);
+                        model.bias.copy_from_slice(&bias[..outputs]);
+                        for (dst, src) in model.readout.iter_mut().zip(previous) {
+                            dst.copy_from_slice(&src[..width]);
+                        }
                     }
                 };
             for k in (0..steps).rev() {
@@ -242,8 +233,8 @@ impl Search<'_> {
         }
     }
 
-    fn depth(&mut self, initial: Network, previous: Option<&Network>) -> Network {
-        let w = initial.readout.len();
+    fn depth(&mut self, initial: MultiNetwork, previous: Option<&MultiNetwork>) -> MultiNetwork {
+        let w = initial.node_weights.len();
         let mut best = initial.clone();
         let mut loss = self.evaluate(&mut best, false);
         if loss.squared == 0 {
@@ -257,7 +248,8 @@ impl Search<'_> {
                 .iter()
                 .any(|(other, z)| y != z && g == other)
         });
-        let mut consider = |mut trial: Network| {
+        let gated = self.emissions.is_some();
+        let mut consider = |mut trial: MultiNetwork| {
             if loss.squared != 0 {
                 let score = self.evaluate(&mut trial, false);
                 if score < loss {
@@ -276,6 +268,14 @@ impl Search<'_> {
             l.own = identity(w, w);
         }
         consider(residual);
+        if gated {
+            let mut local = initial.clone();
+            for l in &mut local.layers {
+                l.own = identity(w, w);
+                l.incoming = vec![vec![0; w]; w];
+            }
+            consider(local);
+        }
         // A delay line represents successive path lengths even when
         // nodes have a single channel. Store the preceding state from
         // channel i−1 in channel i while channel zero propagates.
@@ -326,6 +326,96 @@ pub fn fit(
     if !(2..=MAX_WIDTH).contains(&width) {
         return Err(format!("expected 2..={MAX_WIDTH} hidden channels"));
     }
+    if labels.len() != graphs.len()
+        || labels.len() > 4096
+        || labels.iter().any(|v| !(0..=255).contains(v))
+    {
+        return Err("expected one byte label per graph".into());
+    }
+    let labels = labels
+        .iter()
+        .map(|&y| vec![vec![y as u8]])
+        .collect::<Vec<_>>();
+    Ok(fit_multi(
+        graphs,
+        &labels,
+        node_width,
+        edge_width,
+        max_hops,
+        width,
+        Scope::Root,
+    )?
+    .into_iter()
+    .map(|mut m| Network {
+        node_weights: m.node_weights,
+        edge_weights: m.edge_weights,
+        layers: m.layers,
+        readout: m.readout.remove(0),
+        bias: m.bias[0],
+    })
+    .collect())
+}
+
+/// Learn a single network with one to eight readouts. Labels are arranged
+/// by graph, then by vertex (one row for Root), then by output channel.
+/// Every proposed layer is scored against all heads using one propagation.
+pub fn fit_multi(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    scope: Scope,
+) -> Result<Vec<MultiNetwork>, String> {
+    train(
+        graphs,
+        labels,
+        (node_width, edge_width),
+        max_hops,
+        width,
+        scope,
+        None,
+    )
+}
+
+pub(crate) fn fit_gated(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    channels: (usize, usize),
+    max_hops: usize,
+    width: usize,
+    gate: Gate,
+    outputs: usize,
+) -> Result<Vec<MultiNetwork>, String> {
+    train(
+        graphs,
+        labels,
+        channels,
+        max_hops,
+        width,
+        Scope::Nodes,
+        Some((gate, outputs)),
+    )
+}
+
+fn train(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    (node_width, edge_width): (usize, usize),
+    max_hops: usize,
+    width: usize,
+    scope: Scope,
+    gated: Option<(Gate, usize)>,
+) -> Result<Vec<MultiNetwork>, String> {
+    if !(1..=MAX_WIDTH).contains(&width) {
+        return Err("expected 1..=4 hidden channels".into());
+    }
+    let outputs = gated.map_or_else(
+        || labels.first().and_then(|ys| ys.first()).map_or(0, Vec::len),
+        |(_, channels)| channels,
+    );
+    let gate = gated.map(|(g, _)| g);
     if !(1..=MAX_CHANNELS).contains(&node_width) || edge_width > MAX_CHANNELS {
         return Err("expected 1..=8 node channels and 0..=8 edge channels".into());
     }
@@ -334,35 +424,64 @@ pub fn fit(
     }
     if !(1..=4096).contains(&graphs.len())
         || labels.len() != graphs.len()
-        || labels.iter().any(|&y| !(0..=255).contains(&y))
-        || graphs.iter().any(|g| !g.valid(node_width, edge_width))
+        || !(1..=MAX_OUTPUTS).contains(&outputs)
+        || graphs.iter().zip(labels).any(|(g, ys)| {
+            !g.valid(node_width, edge_width)
+                || ys.len()
+                    != if let Some(gate) = gate {
+                        g.nodes
+                            .iter()
+                            .map(|n| gate.count(i64::from(n[gate.feature])))
+                            .sum()
+                    } else if scope == Scope::Root {
+                        1
+                    } else {
+                        g.nodes.len()
+                    }
+                || ys.iter().any(|y| y.len() != outputs)
+        })
     {
         return Err(
-            "expected 1..=4096 valid rooted feature graphs with one byte label each".into(),
+            "expected 1..=4096 valid graphs with matching vertex rows and 1..=8 byte outputs"
+                .into(),
         );
     }
-    let heads = readouts(width);
     let mut all: Vec<_> = graphs
         .iter()
         .zip(labels)
-        .map(|(g, &y)| (g, y as i32))
+        // A graph with no emitted rows has no readout observations.
+        // Its length was still checked against the selected gate above.
+        .filter(|(_, y)| !y.is_empty())
+        .map(|(g, y)| (g, y.as_slice()))
         .collect();
-    all.sort_by_key(|&(_, y)| y);
-    let mut full = Search::new(all, &heads);
+    if all.is_empty() {
+        return Ok(vec![initial(node_width, edge_width, width, 1, outputs)]);
+    }
+    let heads = readouts(width);
+    all.sort_by_key(|(_, ys)| ys[0][0]);
+    let len = all.len();
+    let mut full = Search::new(all, &heads, scope, gate);
+    fn compact(graph: &Graph, hops: usize, scope: Scope) -> std::borrow::Cow<'_, Graph> {
+        if scope == Scope::Root {
+            graph.compact(hops)
+        } else {
+            std::borrow::Cow::Borrowed(graph)
+        }
+    }
     // Remove components outside the maximum radius once. At shallower
     // depths the compact graph also reveals indistinguishable roots.
-    let count = graphs.len().min(128);
-    let visible = indices(graphs.len(), count)
+    let count = len.min(128);
+    let visible = indices(len, count)
         .map(|i| {
             let (graph, y) = full.graphs[i];
-            (graph.compact(max_hops), y)
+            (compact(graph, max_hops, scope), y)
         })
         .collect::<Vec<_>>();
     let mut out = vec![];
     for depth in 1..=max_hops {
         let examples = visible
             .iter()
-            .map(|(graph, y)| (graph.compact(depth), *y))
+            .map(|(graph, y)| (compact(graph, depth, scope), *y))
             .collect::<Vec<_>>();
         let volume = examples
             .iter()
@@ -372,11 +491,14 @@ pub fn fit(
         let sample = indices(count, size)
             .map(|i| (examples[i].0.as_ref(), examples[i].1))
             .collect();
-        let mut search = Search::new(sample, &heads);
-        let mut model = search.depth(initial(node_width, edge_width, width, depth), out.last());
+        let mut search = Search::new(sample, &heads, scope, gate);
+        let mut model = search.depth(
+            initial(node_width, edge_width, width, depth, outputs),
+            out.last(),
+        );
         // Reuse the compact rows when every example participated. Otherwise
         // refit on the original dataset, including the unsampled examples.
-        let score = if size == graphs.len() {
+        let score = if size == len {
             search.evaluate(&mut model, false)
         } else {
             full.evaluate(&mut model, false)

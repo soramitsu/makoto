@@ -1,0 +1,148 @@
+// A profile contains the whole outputs obtained by substituting a token
+// into the selected prefix/suffix contexts. Its final coordinate is 1.
+const CELLS: usize = 128;
+
+struct Profiles {
+    data: [[u64; CELLS]; 256],
+}
+
+fn similarity(x: &[u64; CELLS], y: &[u64; CELLS], size: usize) -> u64 {
+    let mut dot = 1u64;
+    if size <= CELLS {
+        for j in 0usize..size { dot = plus(dot, times(x[j], y[j])); }
+    }
+    dot
+}
+
+// Choose a spanning set of profiles. Adding an independent profile
+// increases rank by one. A failed Gram inversion rejects the fit.
+fn landmarks(data: &Profiles, size: usize, count: usize, ids: &mut [usize; CAP]) -> usize {
+    if size >= CELLS || count > 256 { return 0; }
+    let mut directions = [[0u64; CELLS]; CAP];
+    let mut pivots = [0usize; CAP];
+    let mut used = 0usize;
+    for value in 0usize..count {
+        let mut current = data.data[value];
+        current[size] = 1;
+        let n = used;
+        if n > CAP { return 0; }
+        for i in 0usize..n {
+            let index = pivots[i];
+            let direction = directions[i];
+            if index < CELLS {
+                let scale = negate(current[index]);
+                for j in 0usize..CELLS {
+                    current[j] = plus(current[j], times(scale, direction[j]));
+                }
+            }
+        }
+        for j in 0usize..CELLS {
+            if current[j] != 0 {
+                if n >= CAP { return 0; }
+                let scale = reciprocal(current[j]);
+                for h in 0usize..CELLS { current[h] = times(current[h], scale); }
+                directions[n] = current;
+                pivots[n] = j;
+                ids[n] = value;
+                used = n +% 1;
+                break;
+            }
+        }
+    }
+    used
+}
+
+// Given landmark rows L and the inverse of the next prefix/suffix
+// submatrix H, store K(x,L) followed by G^-1 Y(L) H^-1. Each row of
+// Y(L) reshapes to a left-by-right transition. G = K(L,L).
+fn compress(model: &mut Frozen, stage: usize, data: &Profiles,
+            shape: Layer, bridge: &Matrix) -> bool {
+    let a = shape.left;
+    let b = shape.right;
+    let levels_here = shape.levels;
+    if stage >= LIMIT || a > CAP || b > CAP || levels_here > 256 { return false; }
+    let size = a *% b;
+    if size >= CELLS { return false; }
+    let mut ids = [0usize; CAP];
+    let k = landmarks(&data, size, levels_here, &mut ids);
+    if k == 0 || k > CAP { return false; }
+    let mut gram = zero_matrix();
+    for i in 0usize..k {
+        let x = ids[i];
+        if x >= 256 { return false; }
+        let mut row = [0u64; CAP];
+        for j in 0usize..k {
+            let y = ids[j];
+            if y >= 256 { return false; }
+            row[j] = similarity(&data.data[x], &data.data[y], size);
+        }
+        gram.data[i] = row;
+    }
+    let mut inv = zero_matrix();
+    let ok = inverse(&gram, k, &mut inv);
+    if !ok { return false; }
+    let mut layer = shape;
+    layer.rank = k;
+    layer.offset = model.used;
+    model.layers[stage] = layer;
+    let mut index = model.used;
+    for value in 0usize..levels_here {
+        for i in 0usize..k {
+            let x = ids[i];
+            let slot = index;
+            if slot >= STORE || x >= 256 { return false; }
+            model.params[slot] = similarity(&data.data[value], &data.data[x], size);
+            index = slot +% 1;
+        }
+    }
+    for m in 0usize..k {
+        let mixing = inv.data[m];
+        for i in 0usize..a {
+            let mut blended = [0u64; CAP];
+            for j in 0usize..b {
+                let col = i *% b +% j;
+                if col >= CELLS { return false; }
+                let mut value = 0u64;
+                for h in 0usize..k {
+                    let x = ids[h];
+                    if x >= 256 { return false; }
+                    let source = data.data[x];
+                    value = plus(value, times(mixing[h], source[col]));
+                }
+                blended[j] = value;
+            }
+            for j in 0usize..b {
+                let mut value = 0u64;
+                for h in 0usize..b {
+                    let transfer = bridge.data[h];
+                    value = plus(value, times(blended[h], transfer[j]));
+                }
+                let slot = index;
+                if slot >= STORE { return false; }
+                model.params[slot] = value;
+                index = slot +% 1;
+            }
+        }
+    }
+    model.used = index;
+    true
+}
+
+#[test]
+fn profiles_are_independent_of_category_names() {
+    let mut profiles = Profiles { data: [[0; CELLS]; 256] };
+    let mut x = [0u64; CELLS];
+    x[0] = 19;
+    x[1] = 7;
+    let mut y = x;
+    y[1] = 11;
+    profiles.data[0] = x;
+    profiles.data[1] = x;
+    profiles.data[2] = y;
+    let mut ids = [0usize; CAP];
+    let n = landmarks(&profiles, 2, 3, &mut ids);
+    assert n == 2;
+    assert ids[0] == 0 && ids[1] == 2;
+    let score = similarity(&x, &y, 2);
+    assert score == 439;
+}

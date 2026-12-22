@@ -1,0 +1,309 @@
+use pool::Tree;
+
+// A closed set of provider packages. Each owes the same output equation.
+#[derive(Copy)]
+enum Project {
+    Scan,
+    Index,
+}
+
+fn invoke(callback: Project, h: &[u8], p: &[u8], key: u8) -> u8
+    requires bins::valid(h@, p@)
+    ensures result == p[key as int]
+{
+    match callback {
+        Project::Scan => scan::project(&h, &p, key),
+        Project::Index => index::project(&h, &p, key),
+    }
+}
+
+// Only provision and shutdown use the platform heap. A failed allocation
+// returns the length already created, for iterative shutdown by the caller.
+fn provision(p: &mut Option<Box<Tree>>, size: usize) -> usize
+    uses alloc
+    requires !pool::has(p)
+    ensures result <= size && pool::free(p, result as int)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, i as int)
+        decreases size - i
+    {
+        let mut n = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+            Some(v) => v,
+            None => {
+                return i;
+            },
+        };
+        (*n).left = mem_replace(&mut p, None);
+        proof {
+            pool::cons(n, i as int);
+        }
+        p = Some(n);
+        i = i + 1;
+    }
+    i
+}
+
+// Detach every link before returning the backing boxes to the OS.
+fn shutdown(p: &mut Option<Box<Tree>>, size: usize) -> bool
+    requires pool::free(p, size as int)
+    ensures result && !pool::has(p)
+{
+    let mut i = size;
+    while i > 0
+        invariant pool::free(p, i as int)
+        decreases i
+    {
+        let head = mem_replace(&mut p, None);
+        let mut n = match head {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        proof {
+            pool::pop(n, i as int);
+        }
+        p = mem_replace(&mut (*n).left, None);
+        proof {
+            assert !pool::has(n.left) && !pool::has(n.right);
+        }
+        i = i - 1;
+    }
+    proof {
+        pool::empty(p);
+    }
+    true
+}
+
+fn orient(t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>, right: bool, ghost d: int)
+    requires pool::work(t, d) == d && d >= 0 && !pool::has(r)
+    ensures pool::work(t, d) >= 0 && pool::work(r, d) >= 0
+    ensures pool::work(t, d) + pool::work(r, d) == d
+{
+    if right {
+        let child = mem_replace(&mut t, None);
+        let other = mem_replace(&mut r, child);
+        t = other;
+    }
+}
+
+// Each requested tree projects a pair of byte features through the
+// selected provider. Score only the leaf so its full value is observable.
+fn turn(
+    p: &mut Option<Box<Tree>>,
+    t: &mut Option<Box<Tree>>,
+    r: &mut Option<Box<Tree>>,
+    size: usize,
+    key: u8,
+    right: bool,
+    callback: Project,
+    h: &[u8],
+    prefix: &[u8],
+) -> [u8; 2]
+    requires size > 0 && pool::free(p, size as int) && !pool::has(t) && !pool::has(r)
+    requires bins::valid(h@, prefix@) && key < 128
+    ensures pool::free(p, size as int) && !pool::has(t) && !pool::has(r)
+{
+    let supply = invoke(callback, &h, &prefix, key);
+    let demand = invoke(callback, &h, &prefix, key + 127);
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size
+            && pool::free(p, size - i)
+            && !pool::has(r)
+            && pool::work(t, i as int) == i
+        decreases size - i
+    {
+        let a = if i == 0 { supply } else { 0u8 };
+        let b = if i == 0 { demand } else { 0u8 };
+        orient(&mut t, &mut r, right && i % 2 == 1, i as int);
+        let ok = pool::join(&mut p, &mut t, &mut r, a, b, size - i, i as int);
+        if !ok {
+            return [0u8, 0u8];
+        }
+        proof {
+            assert pool::work(t, i + 1) == i + 1;
+        }
+        i = i + 1;
+    }
+    let root = mem_replace(&mut t, None);
+    let tree = match root {
+        Some(n) => n,
+        None => {
+            return [0u8, 0u8];
+        },
+    };
+    pool::consume(tree, &mut p, true, size as int, 0)
+}
+
+fn batch(
+    p: &mut Option<Box<Tree>>,
+    t: &mut Option<Box<Tree>>,
+    r: &mut Option<Box<Tree>>,
+    size: usize,
+    reps: usize,
+    fast: bool,
+    h: &[u8],
+    prefix: &[u8],
+    seed: u32,
+) -> [u64; 2]
+    requires size > 0 && pool::free(p, size as int) && !pool::has(t) && !pool::has(r)
+    requires bins::valid(h@, prefix@)
+    ensures pool::free(p, size as int) && !pool::has(t) && !pool::has(r)
+{
+    let provider = if fast { Project::Index } else { Project::Scan };
+    let mut i = 0usize;
+    let mut state = seed;
+    let mut sum = 0u64;
+    while i < reps
+        invariant i <= reps && pool::free(p, size as int) && !pool::has(t) && !pool::has(r)
+        decreases reps - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let x = ((state / 65536) % 128) as u8;
+        let left = turn(&mut p, &mut t, &mut r, size, x, false, provider, &h, &prefix);
+        if left[0] != prefix[x as usize] || left[1] != prefix[(x as usize) + 127] {
+            return [0u64, 0u64];
+        }
+        sum = sum *% 257u64 +% (left[0] as u64) +% ((left[1] as u64) * 256);
+        let y = ((state / 256) % 128) as u8;
+        let right = turn(&mut p, &mut t, &mut r, size, y, true, provider, &h, &prefix);
+        if right[0] != prefix[y as usize] || right[1] != prefix[(y as usize) + 127] {
+            return [0u64, 0u64];
+        }
+        sum = sum *% 257u64 +% (right[0] as u64) +% ((right[1] as u64) * 256);
+        i = i + 1;
+    }
+    [1u64, sum]
+}
+
+fn fit(h: &mut [u8], prefix: &mut [u8], seed: u32)
+    requires h.len() == 256 && prefix.len() == 256
+    ensures bins::valid(h@, prefix@)
+{
+    let mut state = seed;
+    let mut i = 0usize;
+    while i < 256
+        invariant i <= 256 && h.len() == 256
+        decreases 256 - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        h[i] = ((state / 65536) % 3) as u8;
+        i = i + 1;
+    }
+    bins::build(&h, &mut prefix);
+}
+
+fn run(size: usize, reps: usize) -> bool
+    uses alloc, time, io
+    requires size > 0
+{
+    let mut p: Option<Box<Tree>> = None;
+    let actual = provision(&mut p, size);
+    if actual < size {
+        let cleared = shutdown(&mut p, actual);
+        return false;
+    }
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let mut ok = true;
+    let mut pair = 0usize;
+    while pair < 12
+        invariant pair <= 12 && pool::free(p, size as int)
+        invariant !pool::has(t) && !pool::has(r)
+        decreases 12 - pair
+    {
+        let first = pair % 2 == 1;
+        let seed = 53u32 + (pair as u32);
+        let mut hist = [0u8; 256];
+        let mut prefix = [0u8; 256];
+        fit(&mut hist, &mut prefix, seed);
+        let before = os_steady_ms();
+        let a = batch(&mut p, &mut t, &mut r, size, reps, first, &hist, &prefix, seed);
+        let middle = os_steady_ms();
+        let b = batch(&mut p, &mut t, &mut r, size, reps, !first, &hist, &prefix, seed);
+        let end = os_steady_ms();
+        if before < 0
+            || middle <= before
+            || end <= middle
+            || a[0] == 0
+            || b[0] == 0
+            || a[1] != b[1] {
+            ok = false;
+            break;
+        }
+        let left = middle - before;
+        let right = end - middle;
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(reps as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first {
+            print_str(" index ");
+        } else {
+            print_str(" scan ");
+        }
+        print_int(if first { right } else { left });
+        print_str(" ");
+        print_int(if first { left } else { right });
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        pair = pair + 1;
+    }
+    let cleared = shutdown(&mut p, size);
+    ok && cleared
+}
+
+fn main() -> u8
+    uses io, alloc, time
+{
+    print_str("nodes double_turns pair first scan_ms index_ms checksum");
+    println();
+    if !run(1, 262144) {
+        return 1;
+    }
+    if !run(31, 65536) {
+        return 2;
+    }
+    if !run(131072, 16) {
+        return 3;
+    }
+    0
+}
+
+#[test]
+fn all_byte_keys() {
+    let mut h = [0u8; 256];
+    let mut p = [0u8; 256];
+    fit(&mut h, &mut p, 911);
+    let mut i = 0usize;
+    while i < 256
+        invariant i <= 256
+        decreases 256 - i
+    {
+        let a = invoke(Project::Scan, &h, &p, i as u8);
+        let b = invoke(Project::Index, &h, &p, i as u8);
+        assert a == b;
+        i = i + 1;
+    }
+}
+
+#[test]
+fn clipped_second_bin() {
+    let mut h = [0u8; 256];
+    let mut p = [0u8; 256];
+    h[0] = 254;
+    h[1] = 3;
+    bins::build(&h, &mut p);
+    let a = invoke(Project::Scan, &h, &p, 0);
+    let b = invoke(Project::Index, &h, &p, 1);
+    proof {
+        assert p[0] == 254;
+        assert p[1] == bins::plus(p[0] as int, h[1] as int);
+    }
+    assert a == 254 && b == 255;
+}

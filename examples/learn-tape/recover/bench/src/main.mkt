@@ -1,0 +1,223 @@
+use tape::Rule;
+use tape::Sample;
+use recover::Slot;
+
+// Even controls visit the right cell. Odd controls return left.
+// Four starting controls have unique initial emission markers.
+fn rule(i: usize, n: usize) -> Rule
+    requires 8 <= n && n <= 256 && i < 4 * n
+{
+    let q = i / 4;
+    let v = i % 4;
+    let emit = if q < 8 && q % 2 == 0 && v == 0 { (200 + q) as u8 } else { (10 + v) as u8 };
+    let dir = if q % 2 == 0 { 2u8 } else { 1u8 };
+    let write = if v == 0 { 1u8 } else { 0u8 };
+    Rule { next: (q + 1) % n, write: write, direction: dir, emit: emit }
+}
+
+fn init(m: &mut [Rule], bytes: &mut [u8], n: usize)
+    requires 8 <= n && n <= 256 && m.len() == 4 * n && bytes.len() == 512
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        decreases m.len() - i
+    {
+        m[i] = rule(i, n);
+        i = i + 1;
+    }
+    // From [0,1] the visited symbols cycle through 0,1,1,0.
+    i = 0;
+    while i < 512
+        invariant i <= 512
+        decreases 512 - i
+    {
+        let q = (2 * (i / 128) + i % 128) % n;
+        let phase = i % 4;
+        let marker = phase == 0 && q < 8;
+        bytes[i] = if marker {
+            (200 + q) as u8
+        } else if phase == 1 || phase == 2 {
+            11u8
+        } else {
+            10u8
+        };
+        i = i + 1;
+    }
+}
+
+fn fits(m: &[Rule], bytes: &[u8], count: usize, scoped: bool, calls: usize) -> u64
+    requires count > 0 && count <= 128 && bytes.len() == 512
+{
+    let mut trace = [Sample { state: 0, read: 0, rule: rule(0, 8) }; 128];
+    let mut slots = [Slot { initial: 99, last: 99 }; 9];
+    let mut k = 0usize;
+    let mut total = 0u64;
+    while k < calls
+        invariant k <= calls
+        decreases calls - k
+    {
+        let v = k % 4;
+        let off = v * 128;
+        let width = 2 + v;
+        let r = recover::learn(
+            &m,
+            4,
+            &bytes[off..off + count],
+            width,
+            scoped,
+            &mut trace[0..count],
+            &mut slots,
+        );
+        if r.code != 0
+            || r.control != 2 * v
+            || r.low != 0
+            || r.high != v
+            || slots[width - 1].initial != 0
+            || (count > 1 && slots[width].initial != 1)
+            || (count == 1 && slots[width].initial != 256) {
+            return 0;
+        }
+        let mut sum = 1u64 +% (r.control as u64) +% 8u64 *% (r.high as u64);
+        let mut i = 0usize;
+        while i < count
+            invariant i <= count
+            decreases count - i
+        {
+            let s = trace[i];
+            if s.rule.emit != bytes[off + i] {
+                return 0;
+            }
+            let term = (s.state as u64)
+                +% (s.read as u64)
+                +% (s.rule.write as u64)
+                +% (s.rule.direction as u64)
+                +% (s.rule.emit as u64)
+                +% (s.rule.next as u64);
+            sum = sum +% term *% ((i as u64) +% 1);
+            i = i + 1;
+        }
+        i = 0;
+        while i < 9
+            invariant i <= 9
+            decreases 9 - i
+        {
+            sum = sum +% (slots[i].initial as u64) *% ((i as u64) +% 1) +% (slots[i].last as u64);
+            i = i + 1;
+        }
+        total = total +% sum;
+        k = k + 1;
+    }
+    total
+}
+fn timed(
+    m: &[Rule],
+    bytes: &[u8],
+    count: usize,
+    scoped: bool,
+    calls: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires count > 0 && count <= 128 && bytes.len() == 512
+{
+    let begin = os_steady_ms();
+    let sum = fits(&m, &bytes, count, scoped, calls);
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin || sum == 0 {
+        return -1;
+    }
+    digest = sum;
+    end - begin
+}
+
+fn compare(n: usize, count: usize, x: usize, y: usize) -> bool
+    uses io, time
+    requires n >= 8 && n <= 256 && count > 0 && count <= 128
+{
+    let mut m = [rule(0, 8); 1024];
+    let mut bytes = [0u8; 512];
+    let rows = 4 * n;
+    init(&mut m[0..rows], &mut bytes, n);
+    let p = fits(&m[0..rows], &bytes, count, false, 4);
+    let q = fits(&m[0..rows], &bytes, count, true, 4);
+    if p == 0 || p != q {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let mut a = 0i64;
+        let mut b = 0i64;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let left = i % 2 == 0;
+        if left {
+            a = timed(&m[0..rows], &bytes, count, false, x, &mut sa);
+            b = timed(&m[0..rows], &bytes, count, true, y, &mut sb);
+        } else {
+            b = timed(&m[0..rows], &bytes, count, true, y, &mut sb);
+            a = timed(&m[0..rows], &bytes, count, false, x, &mut sa);
+        }
+        if a <= 0 || b <= 0 || sa *% (y as u64) != sb *% (x as u64) {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(x as u64);
+        print_str(" ");
+        print_uint(y as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if left {
+            print_str(" scan ");
+        } else {
+            print_str(" scoped ");
+        }
+        print_int(a);
+        print_str(" ");
+        print_int(b);
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    print_str("controls ticks scan_calls scoped_calls pair first scan_ms scoped_ms checksum");
+    println();
+    if !compare(64, 1, 32768, 32768) {
+        return 1;
+    }
+    if !compare(8, 128, 4096, 8192) {
+        return 2;
+    }
+    if !compare(64, 128, 512, 8192) {
+        return 3;
+    }
+    if !compare(256, 128, 128, 4096) {
+        return 4;
+    }
+    0
+}
+
+fn portable(n: usize, scoped: bool) -> bool
+    requires 1 <= n && n <= 4
+{
+    let mut m = [rule(0, 8); 32];
+    let mut bytes = [0u8; 512];
+    init(&mut m, &mut bytes, 8);
+    let v = fits(&m, &bytes, n, scoped, 4);
+    v > 0 && bytes[0] == 200 && bytes[1] == 11 && bytes[2] == 11 && bytes[3] == 10
+}
+example portable(1, false) admits true;
+example portable(1, true) admits true;
+example portable(4, false) admits true;
+example portable(4, true) admits true;

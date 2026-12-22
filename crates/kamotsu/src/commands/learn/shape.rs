@@ -3,12 +3,120 @@
 use makoto_core::{FnId, IntTy, ParamMode, Program, Ty, TypeDef, TypeId};
 use makoto_interp::Value;
 use makoto_learn::Bounds;
+use serde_json::Value as Json;
 
 pub(super) struct Shape {
     params: Vec<Node>,
     result: Node,
     inputs: Vec<Bounds>,
     outputs: Vec<Bounds>,
+}
+
+/// Search uses an unsigned offset from each scalar's minimum. Even the full
+/// i128 and u128 domains have a representable last offset.
+pub(super) struct SearchShape {
+    params: Vec<Node>,
+    // None denotes a boolean, displayed as a numeric coordinate.
+    axes: Vec<Option<IntTy>>,
+}
+
+const MAX_SEARCH_INPUTS: usize = 256;
+
+impl SearchShape {
+    pub(super) fn new(p: &Program, teacher: FnId) -> Result<Self, String> {
+        Shape::check_signature(p, teacher, teacher)?;
+        let mut axes = Vec::new();
+        let params = Node::parameters(p, teacher, &mut Layout::Search(&mut axes))?;
+        Ok(Self { params, axes })
+    }
+
+    pub(super) fn maxes(&self) -> Vec<u128> {
+        self.axes
+            .iter()
+            .map(|axis| axis.map_or(1, |ty| u128::MAX >> (128 - ty.bits())))
+            .collect()
+    }
+
+    pub(super) fn encode(&self, row: &[Json]) -> Result<Vec<u128>, String> {
+        if row.len() != self.axes.len() {
+            return Err(format!(
+                "expected {} input coordinates, got {}",
+                self.axes.len(),
+                row.len()
+            ));
+        }
+        self.axes
+            .iter()
+            .zip(row)
+            .enumerate()
+            .map(|(i, (&axis, value))| {
+                offset(axis, value).ok_or_else(|| {
+                    let ty = axis.map_or("bool", IntTy::name);
+                    format!("coordinate {} needs an exact {ty} value, use decimal strings for large integers", i + 1)
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn arguments(&self, row: &[u128]) -> Vec<Value> {
+        assert_eq!(row.len(), self.axes.len());
+        let scalar = |i: usize, axis: Option<IntTy>| match axis {
+            None => Value::Bool(row[i] != 0),
+            Some(IntTy::U128) => Value::int_big(row[i].into(), IntTy::U128),
+            Some(ty) => {
+                // Adding as an unsigned offset also covers i128::MIN + u128::MAX.
+                let value = ty.min().checked_add_unsigned(row[i]).expect("valid offset");
+                Value::int(value, ty)
+            }
+        };
+        self.params
+            .iter()
+            .map(|param| param.value(&scalar))
+            .collect()
+    }
+
+    pub(super) fn display(&self, row: &[u128]) -> Vec<String> {
+        assert_eq!(row.len(), self.axes.len());
+        self.axes
+            .iter()
+            .zip(row)
+            .map(|(axis, &offset)| match axis {
+                Some(ty) => (ty.min_big() + offset).to_string(),
+                None => offset.to_string(),
+            })
+            .collect()
+    }
+}
+
+// A JSON number parsed as a float may already have lost low bits.
+fn offset(axis: Option<IntTy>, value: &Json) -> Option<u128> {
+    if let (None, Json::Bool(b)) = (axis, value) {
+        return Some(u128::from(*b));
+    }
+    if axis == Some(IntTy::U128) {
+        return match value {
+            Json::Number(n) => n.as_u128(),
+            Json::String(s) => s.parse().ok(),
+            _ => None,
+        };
+    }
+    let x = match value {
+        Json::Number(n) => n.as_i128()?,
+        Json::String(s) => s.parse::<i128>().ok()?,
+        _ => return None,
+    };
+    match axis {
+        Some(ty) if ty.contains(x) => Some(x.abs_diff(ty.min())),
+        None if matches!(x, 0 | 1) => Some(x as u128),
+        _ => None,
+    }
+}
+
+/// Fitting needs signed bounds for source emission. Search records the
+/// original types instead, to keep all 128 bits of each coordinate.
+enum Layout<'a> {
+    Fit(&'a mut Vec<Bounds>, usize),
+    Search(&'a mut Vec<Option<IntTy>>),
 }
 
 enum Node {
@@ -34,38 +142,50 @@ impl Shape {
         target: FnId,
         encoded: Option<Vec<Bounds>>,
     ) -> Result<Self, String> {
-        let (a, b) = (p.func(teacher), p.func(target));
-        if !a.requires.is_empty() || !b.requires.is_empty() {
-            return Err("general learning needs functions without preconditions".into());
-        }
-        if a.ret != b.ret || a.params.len() != b.params.len() {
-            return Err("learning needs matching parameter and result types".into());
-        }
-        if a.params.is_empty() {
-            return Err("learning needs at least one input".into());
-        }
+        Self::check_signature(p, teacher, target)?;
+        let b = p.func(target);
         let mut inputs = Vec::new();
-        let mut params = Vec::new();
-        for (u, v) in a.params.iter().zip(&b.params) {
-            let ty = &b.locals[v.local.index()].ty;
-            if u.mode != v.mode || &a.locals[u.local.index()].ty != ty {
-                return Err("learning needs matching parameter types and modes".into());
-            }
-            if !matches!(v.mode, ParamMode::Value | ParamMode::Ref) {
-                return Err("learning accepts only values and shared references".into());
-            }
-            if encoded.is_none() {
-                params.push(Node::read(p, ty, &b.name.module, &mut inputs, 16, 0)?);
-            }
-        }
+        let params = if encoded.is_none() {
+            Node::parameters(p, target, &mut Layout::Fit(&mut inputs, 16))?
+        } else {
+            Vec::new()
+        };
         let mut outputs = Vec::new();
-        let result = Node::read(p, &b.ret, &b.name.module, &mut outputs, 8, 0)?;
+        let result = Node::read(
+            p,
+            &b.ret,
+            &b.name.module,
+            &mut Layout::Fit(&mut outputs, 8),
+            0,
+        )?;
         Ok(Self {
             params,
             result,
             inputs: encoded.unwrap_or(inputs),
             outputs,
         })
+    }
+
+    pub(super) fn check_signature(p: &Program, teacher: FnId, target: FnId) -> Result<(), String> {
+        Self::matching_signature(p, teacher, target)?;
+        if p.func(target)
+            .params
+            .iter()
+            .any(|v| !matches!(v.mode, ParamMode::Value | ParamMode::Ref))
+        {
+            return Err("learning accepts only values and shared references in this mode. For mutable transitions use learn --synthesize with --equivalence full-state or --equivalence lean-full-state".into());
+        }
+        Ok(())
+    }
+
+    // The strict state comparison also supports mutable parameters. Fitting
+    // and finite-domain checks still require check_signature above.
+    pub(super) fn matching_signature(
+        p: &Program,
+        teacher: FnId,
+        target: FnId,
+    ) -> Result<(), String> {
+        makoto_core::equivalence::matching_signature(p, teacher, target)
     }
 
     pub(super) fn inputs(&self) -> Vec<Bounds> {
@@ -78,7 +198,14 @@ impl Shape {
 
     pub(super) fn arguments(&self, row: &[i64]) -> Vec<Value> {
         assert_eq!(row.len(), self.inputs.len());
-        self.params.iter().map(|param| param.value(row)).collect()
+        let scalar = |i: usize, axis: Option<IntTy>| match axis {
+            None => Value::Bool(row[i] != 0),
+            Some(ty) => Value::int(row[i].into(), ty),
+        };
+        self.params
+            .iter()
+            .map(|param| param.value(&scalar))
+            .collect()
     }
 
     pub(super) fn flatten(&self, value: &Value) -> Result<Vec<i64>, String> {
@@ -103,33 +230,58 @@ impl Shape {
 }
 
 impl Node {
+    fn parameters(p: &Program, id: FnId, layout: &mut Layout<'_>) -> Result<Vec<Self>, String> {
+        let f = p.func(id);
+        f.params
+            .iter()
+            .map(|v| {
+                let ty = &f.locals[v.local.index()].ty;
+                Self::read(p, ty, &f.name.module, layout, 0)
+            })
+            .collect()
+    }
+
     fn read(
         p: &Program,
         ty: &Ty,
         module: &str,
-        bounds: &mut Vec<Bounds>,
-        limit: usize,
+        layout: &mut Layout<'_>,
         depth: usize,
     ) -> Result<Self, String> {
         // Reject empty aggregates and stop before expanding an oversized tree.
-        if bounds.len() >= limit {
-            return Err("learning supports at most 16 input and 8 result coordinates".into());
-        }
+        let index = match layout {
+            Layout::Fit(bounds, limit) if bounds.len() >= *limit => {
+                return Err("learning supports at most 16 input and 8 result coordinates".into());
+            }
+            Layout::Search(axes) if axes.len() >= MAX_SEARCH_INPUTS => {
+                return Err(format!(
+                    "minimization supports at most {MAX_SEARCH_INPUTS} input coordinates"
+                ));
+            }
+            Layout::Fit(bounds, _) => bounds.len(),
+            Layout::Search(axes) => axes.len(),
+        };
         if depth > 32 {
             return Err("learning supports up to 32 levels of nesting".into());
         }
-        let index = bounds.len();
-        let mut child = |t: &Ty| Self::read(p, t, module, bounds, limit, depth + 1);
+        let wide = matches!(layout, Layout::Search(_));
+        let mut child = |t: &Ty| Self::read(p, t, module, layout, depth + 1);
         match ty {
             Ty::Bool => {
-                bounds.push(Bounds { min: 0, max: 1 });
+                match layout {
+                    Layout::Fit(bounds, _) => bounds.push(Bounds { min: 0, max: 1 }),
+                    Layout::Search(axes) => axes.push(None),
+                }
                 Ok(Self::Bool(index))
             }
-            Ty::Int(t) if t.bits() <= 32 => {
-                bounds.push(Bounds {
-                    min: (*t).min() as i64,
-                    max: (*t).max() as i64,
-                });
+            Ty::Int(t) if wide || t.bits() <= 32 => {
+                match layout {
+                    Layout::Fit(bounds, _) => bounds.push(Bounds {
+                        min: (*t).min() as i64,
+                        max: (*t).max() as i64,
+                    }),
+                    Layout::Search(axes) => axes.push(Some(*t)),
+                }
                 Ok(Self::Int(index, *t))
             }
             Ty::Array(t, n) if *n != 0 => {
@@ -162,21 +314,33 @@ impl Node {
                     fields,
                 })
             }
-            _ => Err(format!(
-                "unsupported type {ty:?}, expected bool, an 8/16/32-bit integer, \
-                 a nonempty fixed array or a Copy struct"
-            )),
+            _ => {
+                let int = if wide {
+                    "an integer"
+                } else {
+                    "an 8/16/32-bit integer"
+                };
+                Err(format!(
+                    "unsupported type {ty:?}, expected bool, {int}, \
+                     a nonempty fixed array or a Copy struct"
+                ))
+            }
         }
     }
 
-    fn value(&self, row: &[i64]) -> Value {
+    fn value(&self, scalar: &impl Fn(usize, Option<IntTy>) -> Value) -> Value {
         match self {
-            Self::Bool(i) => Value::Bool(row[*i] != 0),
-            Self::Int(i, t) => Value::int(row[*i].into(), *t),
-            Self::Array(items) => Value::Array(items.iter().map(|item| item.value(row)).collect()),
+            Self::Bool(i) => scalar(*i, None),
+            Self::Int(i, t) => scalar(*i, Some(*t)),
+            Self::Array(items) => {
+                Value::Array(items.iter().map(|item| item.value(scalar)).collect())
+            }
             Self::Record { id, fields, .. } => Value::Struct(
                 *id,
-                fields.iter().map(|(_, field)| field.value(row)).collect(),
+                fields
+                    .iter()
+                    .map(|(_, field)| field.value(scalar))
+                    .collect(),
             ),
         }
     }
@@ -261,6 +425,138 @@ mod tests {
 
     fn id(p: &Program, name: &str) -> FnId {
         FnId(p.fns.iter().position(|f| f.name.name == name).unwrap() as u32)
+    }
+
+    #[test]
+    fn search_offsets_are_exact_through_the_interpreter() {
+        let src = b"
+            #[derive(Copy)]
+            struct Data { active: bool, pair: [i128; 2], count: usize }
+            fn read(data: &Data, x: u128) -> u128 { if data.active { x } else { 0 } }
+            fn main() {}
+        ";
+        let p = makoto_front::check_linked_package_as(
+            makoto_front::LanguageProfile::V0_2,
+            &[("src/main.mkt", src)],
+            &makoto_front::Options {
+                package: "p".into(),
+                granted: None,
+            },
+            &[],
+        )
+        .unwrap()
+        .program;
+        let read = id(&p, "read");
+        let shape = SearchShape::new(&p, read).unwrap();
+        let high = u128::MAX;
+        let count = u128::from(u64::MAX);
+        assert_eq!(shape.maxes(), [1, high, high, count, high]);
+        let interp = Interpreter::new(&p).unwrap();
+        for x in [0, (1 << 127) - 1, 1 << 127, high - 1, high] {
+            let row = [1, 0, high, count, x];
+            let strings: Vec<Json> = shape.display(&row).into_iter().map(Json::String).collect();
+            assert_eq!(shape.encode(&strings).unwrap(), row);
+            assert_eq!(
+                shape.display(&row),
+                [
+                    "1".to_string(),
+                    i128::MIN.to_string(),
+                    i128::MAX.to_string(),
+                    count.to_string(),
+                    x.to_string(),
+                ]
+            );
+            let args = shape.arguments(&row);
+            let Value::Struct(_, fields) = &args[0] else {
+                panic!()
+            };
+            assert_eq!(
+                fields,
+                &[
+                    Value::Bool(true),
+                    Value::Array(vec![
+                        Value::int(i128::MIN, IntTy::I128),
+                        Value::int(i128::MAX, IntTy::I128),
+                    ]),
+                    Value::int(u64::MAX.into(), IntTy::Usize),
+                ]
+            );
+            let run = interp
+                .run_function(read, &args, &[], &mut std::io::sink())
+                .unwrap();
+            assert_eq!(
+                run.outcome,
+                Outcome::Returned(Value::int_big(x.into(), IntTy::U128))
+            );
+        }
+        let mid = 1u128 << 127;
+        assert_eq!(
+            shape.display(&[0, mid - 1, mid, 0, 0]),
+            ["0", "-1", "0", "0", "0"]
+        );
+        let invalid: Json =
+            serde_json::from_str("340282366920938463463374607431768211455").unwrap();
+        assert_eq!(offset(Some(IntTy::U128), &invalid), None);
+        assert_eq!(
+            offset(Some(IntTy::I128), &Json::from(high.to_string())),
+            None
+        );
+        assert_eq!(offset(Some(IntTy::U128), &Json::from("-1")), None);
+    }
+
+    #[test]
+    fn search_pool_checks_every_coordinate_and_rejects_floats() {
+        use serde_json::json;
+        let p = program("fn mixed(x: bool, y: i8, z: u64) -> u8 { 0 }");
+        let shape = SearchShape::new(&p, id(&p, "mixed")).unwrap();
+        let encode = |row: Json| shape.encode(row.as_array().unwrap());
+        assert_eq!(encode(json!([true, 127, u64::MAX])).unwrap(), shape.maxes());
+        for x in [json!(false), json!(0), json!("0")] {
+            assert_eq!(encode(json!([x, -128, "0"])).unwrap(), [0, 0, 0]);
+        }
+        for row in [
+            json!([false, 0]),
+            json!([false, 0, 0, 0]),
+            json!([2, 0, 0]),
+            json!([0, 128, 0]),
+            json!([0, "-129", 0]),
+            json!([0, 0, -1]),
+            json!([1, 1.0, 0]),
+            json!([1, true, 0]),
+            json!([1, 0, "1e3"]),
+            json!([1, 0, null]),
+        ] {
+            assert!(encode(row).is_err());
+        }
+    }
+
+    #[test]
+    fn search_accepts_large_boxes_but_rejects_ineligible_parameters() {
+        let p = program(
+            "
+            fn upper(x: [i64; 256]) -> u8 { 0 }
+            fn too_many(x: [i64; 257]) -> u8 { 0 }
+            fn mutating(x: &mut u8) -> u8 { x }
+            fn positive(x: i8) -> i8 requires x > 0 { x }
+            fn mixed(x: i8, y: u16, z: &u64) -> u8 { 0 }
+        ",
+        );
+        let shape = |name| SearchShape::new(&p, id(&p, name));
+        assert_eq!(shape("upper").unwrap().maxes(), [u128::from(u64::MAX); 256]);
+        for name in ["too_many", "mutating", "positive", "main"] {
+            assert!(shape(name).is_err(), "{name}");
+        }
+        let mixed = shape("mixed").unwrap();
+        assert_eq!(mixed.maxes(), [255, 65535, u128::from(u64::MAX)]);
+        assert_eq!(mixed.display(&[0, 0, 0]), ["-128", "0", "0"]);
+        assert_eq!(
+            mixed.arguments(&mixed.maxes()),
+            [
+                Value::int(127, IntTy::I8),
+                Value::int(65535, IntTy::U16),
+                Value::int(u64::MAX.into(), IntTy::U64),
+            ]
+        );
     }
 
     #[test]

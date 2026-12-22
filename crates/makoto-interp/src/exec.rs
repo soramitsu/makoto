@@ -229,6 +229,7 @@ pub(crate) struct Machine<'p> {
     consts: BTreeMap<u32, Value>,
     // --- [0.2] the inputs of an execution beyond the console: allocation oracle, world.
     alloc_failure: AllocFailure,
+    pub(crate) failure_positions: Option<&'p [u64]>,
     alloc_rng: crate::sched::SplitMix64,
     pub(crate) allocations: u64,
     pub(crate) layouts: crate::layout::Layouts,
@@ -481,6 +482,7 @@ impl<'p> Machine<'p> {
             owning_locals: Vec::new(),
             consts: BTreeMap::new(),
             alloc_failure: options.alloc_failure,
+            failure_positions: None,
             alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
             allocations: 0,
             layouts: crate::layout::Layouts::default(),
@@ -668,6 +670,9 @@ impl<'p> Machine<'p> {
     pub(crate) fn allocate(&mut self) -> bool {
         let index = self.allocations;
         self.allocations += 1;
+        if let Some(failures) = self.failure_positions {
+            return failures.binary_search(&index).is_err();
+        }
         match self.alloc_failure {
             AllocFailure::Never => true,
             AllocFailure::At(n) => index != n,
@@ -685,7 +690,7 @@ impl<'p> Machine<'p> {
 
     /// Run one task's frames until its first frame returns or it reaches a switch point.
     pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event<'p>> {
-        // An eligible fold only calls itself and cannot yield to the scheduler.
+        // An eligible fold only calls itself and synchronous vector intrinsics.
         // Its continuation stack therefore lives within this execution segment.
         let mut folds = fold::Folds::default();
         loop {
@@ -1638,11 +1643,17 @@ impl<'p> Machine<'p> {
         // The normal binder and checks above still run for every child.
         // Only the allocation of the child frame is elided.
         if *fid == fr.fid && matches!(fr.slots.first(), Some(Slot::Borrowed(_)))
-            && *fr.foldable.get_or_insert_with(|| fold::eligible(*fid, target))
+            && *fr.foldable.get_or_insert_with(|| fold::eligible(p, *fid, target))
         {
-            let (Some(dst), [Slot::Borrowed(node), Slot::Val(Value::Int(fuel, IntTy::U64))]) =
+            let (Some(dst), [Slot::Borrowed(node), Slot::Val(Value::Int(fuel, IntTy::U64)), ..]) =
                 (dst, params.as_slice()) else { return internal("invalid fold arguments") };
-            return Ok(Step::Descend { dst, node, fuel: *fuel });
+            let (node, fuel) = (*node, *fuel);
+            if params.len() == 3 {
+                // The binder transferred the exclusive output to the child.
+                // Every suspended frame writes it back to this same slot.
+                fr.slots[2] = std::mem::replace(&mut params[2], Slot::Uninit);
+            }
+            return Ok(Step::Descend { dst, node, fuel });
         }
         let frame = self.enter(*fid, params, Some(pending))?;
         Ok(Step::Call(Box::new(frame)))

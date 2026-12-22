@@ -1,0 +1,79 @@
+// Each view stores several empirical maps on nested tuples. A path
+// shares the common prefix. Zero is a missing link, other links start at 1.
+#[derive(Copy)]
+struct Axis {
+    col: usize,
+    scale: u64,
+}
+
+#[derive(Copy)]
+struct View {
+    start: usize,
+    stop: usize,
+    root: usize,
+}
+
+#[derive(Copy)]
+struct Node {
+    low: u16,
+    high: u16,
+    answer: u8,
+}
+
+fn silent() -> Node {
+    Node { low: 0, high: 0, answer: 2 }
+}
+
+struct Ballot {
+    ready: bool,
+    used: usize,
+    axes_used: usize,
+    views: [View; 32],
+    axes: [Axis; AXES],
+    nodes: [Node; NODES],
+}
+
+fn empty_model() -> Ballot {
+    let view = View { start: 0, stop: 0, root: 0 };
+    let axis = Axis { col: 0, scale: 1 };
+    Ballot { ready: false, used: 0, axes_used: 0,
+             views: [view; 32], axes: [axis; AXES], nodes: [silent(); NODES] }
+}
+
+fn unpack(code: u64) -> Node {
+    let links = code / 3;
+    Node { low: (links / 65536) as% u16, high: (links % 65536) as% u16,
+           answer: (code % 3) as% u8 }
+}
+
+fn predict(model: &Ballot, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready || model.used > NODES || model.axes_used > AXES { return None; }
+    let mut word = 0u32;
+    for j in 0usize..32 {
+        let view = model.views[j];
+        if view.start > view.stop || view.stop > model.axes_used { return None; }
+        let mut at = view.root;
+        let mut zero = 0usize;
+        let mut one = 0usize;
+        for k in view.start..(view.stop +% 1) {
+            if at >= model.used || at >= NODES { return None; }
+            let node = model.nodes[at];
+            if node.answer == 0 { zero = zero +% 1; }
+            if node.answer == 1 { one = one +% 1; }
+            if k == view.stop { break; }
+            if k >= AXES { return None; }
+            let axis = model.axes[k];
+            if axis.col >= FIELDS || axis.scale == 0 { return None; }
+            let high = row[axis.col] / axis.scale % 2 == 1;
+            let link = if high { node.high } else { node.low };
+            if link == 0 { break; }
+            let next = (link as usize) -% 1;
+            if next <= at { return None; }
+            at = next;
+        }
+        if zero == one { return None; }
+        word = word +% word;
+        if one > zero { word = word +% 1; }
+    }
+    Some(word)
+}

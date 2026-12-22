@@ -156,6 +156,7 @@ diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard 
 | `workspace-member` | `member`, `root`, `phase` and the member's `exit_code` on completion |
 | `build-history` | `root`, `operation`, `exit_code`, `plan_digest` (null if discovery failed), `replaced` (`NAME=DIR` per local replacement), and `recorded` |
 | `witness-cache` | `package`, `profile`, `searches`, `replays`, `cache_hits`, `rejected`, `bytes_read`, `bytes_written` |
+| `performance` | [Build performance](../../docs/performance.md) with `--explain-performance` gives `package`, `mode`, `functions`, `compiler_status` and `compiler` (null for source-only reports) |
 | `proof-coverage` | Native replay totals, ordered `obligations`, `translation_counts`, definition diagnostics and `generic_items` grouped by qualified template name |
 | `rebuild` | latest attempt's `root`, `operation`, `exit_code`, `plan_digest`, `replaced`, requested `step`, `step_status`, `changes`, `first_affected_step`, and native proof work |
 | `diagnostic` | `severity`, `code`, `message`, `location` (`file`, `line`, `column`, `end_line`, `end_column` or `null`), `labels`, `notes` (`Diagnostic::to_json`) |

@@ -1,0 +1,158 @@
+// Read the system listing and a bounded, newline-terminated binding plan.
+fn main() -> u8
+    uses time, env, fs, io, alloc
+{
+    let mut file = [0u8;4096];
+    let mut policy = [0u8;4096];
+    let len = os_arg(1,&mut file);
+    let m = os_arg(2,&mut policy);
+    if len <= 0 || len > 4096 || m <= 0 || m > 4096 { return 2; }
+    let mut plan = [0u8;16385];
+    let count = read_file(&mut plan,&policy[0..m as usize]);
+    if count == 0 || count > 16384 { return 3; }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 8388609);
+    if !reserved { return 4; }
+    let mut k = 0usize;
+    while k < 8388609
+        invariant k <= 8388609 && capacity(buf) >= 8388609
+        decreases 8388609 - k
+    {
+        if buf.len() >= 8388609 { return 4; }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 8388609 { return 4; }
+    let mut generated = 0usize;
+    let mut listing_file = [0u8;4096];
+    let mut entry = [0u8;128];
+    let f = os_arg(4,&mut listing_file);
+    let e = os_arg(5,&mut entry);
+    if f > 0 || e > 0 {
+        if f <= 0 || f > 4096 || e <= 0 || e > 128 { return 2; }
+        if count < 6 || plan[0] != 95 || plan[1] != 102 || plan[2] != 114 ||
+            plan[3] != 101 || plan[4] != 101 || plan[5] != 10 { return 2; }
+        let n = read_file(&mut buf[0..8388609],&listing_file[0..f as usize]);
+        if buf.len() != 8388609 || n == 0 || n > 8388608 { return 3; }
+        generated = listing::owned(&buf[0..n],&entry[0..e as usize]);
+        if generated < 32 { return 1; }
+    }
+    if buf.len() != 8388609 { return 3; }
+    let i = read_file(&mut buf[0..8388609],&file[0..len as usize]);
+    if buf.len() != 8388609 || i == 0 || i > 8388608 { return 3; }
+    let mut mode = [0u8;16];
+    let a = os_arg(3,&mut mode);
+    if a == 7 && mode[0] == 45 && mode[1] == 45 && mode[2] == 98 && mode[3] == 101
+              && mode[4] == 110 && mode[5] == 99 && mode[6] == 104 {
+        if generated != 0 { return 2; }
+        return measure(&buf[0..i],&plan[0..count]);
+    }
+    let open = a == 6 && mode[0] == 45 && mode[1] == 45 && mode[2] == 111
+              && mode[3] == 112 && mode[4] == 101 && mode[5] == 110;
+    if a > 0 && !open { return 2; }
+    let stats = walker::survey(&buf[0..i],&plan[0..count],4080,!open);
+    if stats[0] == 0 { return 1; }
+    print_str("scope bodies rows visible external hooks svc traps callback_calls callback_tails with_external_4080 with_hook_4080 choices");
+    println();
+    if open { print_str("conditional"); } else { print_str("user"); }
+    let mut j = 0usize;
+    while j < 12
+        invariant j <= 12
+        decreases 12-j
+    {
+        print_str(" ");
+        print_uint(stats[j] as u64);
+        j = j+1;
+    }
+    println();
+    if generated >= 32 {
+        let live = generated-32;
+        if stats[2] > usize::MAX-live { return 1; }
+        let peak = if stats[2] > 32 { live + stats[2] } else { generated };
+        if open { print_str("visitor_visible "); } else { print_str("visitor_user "); }
+        print_uint(peak as u64);
+        println();
+    }
+    0
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 { return 0; }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 8388609 { break; }
+        let count = m as usize;
+        if count > n - i { break; }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 { return 0; }
+    i
+}
+
+
+fn time_one(text: &[u8], plan: &[u8], expected: &[usize], cached: bool, trial: usize) -> bool
+    uses time, io
+    requires expected.len() == 256
+{
+    let before = os_steady_ms();
+    let costs = walker::grid(&text,&plan,cached);
+    let after = os_steady_ms();
+    if before < 0 || after <= before { return false; }
+    let mut i = 0usize;
+    let mut hash = 0u64;
+    while i < 256
+        invariant i <= 256
+        decreases 256-i
+    {
+        if costs[i] != expected[i] || costs[i] == usize::MAX { return false; }
+        hash = hash *% 37 +% (costs[i] as u64);
+        i = i+1;
+    }
+    if cached { print_str("cached "); } else { print_str("solve "); }
+    print_uint(trial as u64);
+    print_str(" ");
+    print_int(after-before);
+    print_str(" ");
+    print_uint(costs[0] as u64);
+    print_str(" ");
+    print_uint(costs[255] as u64);
+    print_str(" ");
+    print_uint(hash);
+    println();
+    true
+}
+
+fn measure(text: &[u8], plan: &[u8]) -> u8
+    uses io, time
+{
+    let refcost = walker::grid(&text,&plan,false);
+    if refcost[0] == usize::MAX { return 1; }
+    let first = walker::survey(&text,&plan,4080,false);
+    if first[0] == 0 || first[2] != refcost[0] || first[9] != refcost[240] || first[10] != refcost[15] { return 2; }
+    print_str("method trial elapsed_ms visible with_4080 checksum");
+    println();
+    let mut trial = 0usize;
+    while trial < 16
+        invariant trial <= 16
+        decreases 16-trial
+    {
+        if !time_one(&text,&plan,&refcost,trial%2 == 1,trial) { return 4; }
+        if !time_one(&text,&plan,&refcost,trial%2 == 0,trial) { return 5; }
+        trial = trial+1;
+    }
+    0
+}

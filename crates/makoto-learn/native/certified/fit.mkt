@@ -1,0 +1,130 @@
+// Exact region learning. A concrete object supplies each candidate value.
+// Only a successful universal check can authorize writing that value.
+const BITS: usize = FIELDS * 64;
+
+struct Evidence {
+    labels: usize,
+    questions: usize,
+    max_depth: usize,
+    exhausted: bool,
+}
+
+fn evidence() -> Evidence {
+    Evidence { labels: 0, questions: 0, max_depth: 0, exhausted: false }
+}
+
+fn ask(stats: &mut Evidence, row: &[u64; FIELDS], free: &[u64; FIELDS],
+       layout: u8, task: u8) -> u32 {
+    stats.questions = stats.questions +% 1;
+    invariant_positions(&row, &free, layout, task)
+}
+
+// Fix the first 'end' storage bits to their representative values.
+// Padding and bits already fixed by ancestors are skipped implicitly.
+fn restrict(free: &[u64; FIELDS], end: usize) -> [u64; FIELDS] {
+    let mut remaining = free;
+    let whole = end / 64;
+    let shift = (end % 64) as% u32;
+    for j in 0usize..FIELDS {
+        if j < whole { remaining[j] = 0; }
+        else if j == whole { remaining[j] = remaining[j] & (0xffffffffffffffffu64 <<% shift); }
+    }
+    remaining
+}
+
+// Neither branch inherits any inference from the search. Bisection
+// just chooses an input to read. Both children must prove their writes.
+fn branch(model: &mut Frozen, stats: &mut Evidence, parent: usize,
+          row: &[u64; FIELDS], free: &[u64; FIELDS], todo: u32,
+          layout: u8, task: u8) -> bool {
+    let mut pending = todo;
+    for step in 0usize..32 {
+        if pending == 0 { return true; }
+        let left = model.used;
+        let right = left +% 1;
+        if left >= CAP || right >= CAP { stats.exhausted = true; return false; }
+        let mut low = 0usize;
+        let mut high = BITS;
+        // At the far endpoint no inputs can vary. The first prefix
+        // that settles any pending positions identifies a useful split.
+        let mut group = pending;
+        for round in 0usize..64 {
+            if high <= low +% 1 { break; }
+            let mid = low +% ((high -% low) / 2);
+            let restricted = restrict(&free, mid);
+            let proven = ask(&mut stats, &row, &restricted, layout, task);
+            if (proven & pending) == 0 {
+                low = mid;
+            } else {
+                high = mid;
+                group = proven & pending;
+            }
+        }
+        let col = low / 64;
+        let bit = 1u64 <<% ((low % 64) as% u32);
+        if high != low +% 1 || col >= FIELDS || (free[col] & bit) == 0 { return false; }
+        let child = Node { parent: parent, col: col, bit: bit, wanted: group, care: 0, value: 0 };
+        model.nodes[left] = child;
+        model.nodes[right] = child;
+        model.used = right +% 1;
+        pending = pending & (!group);
+    }
+    pending == 0
+}
+
+fn fit(model: &mut Frozen, stats: &mut Evidence, layout: u8, task: u8) -> bool {
+    stats = evidence();
+    if TRAIN_ROWS == 0 { return false; }
+    let widths = field_masks(layout);
+    model.used = 1;
+    model.nodes[0] = blank_node();
+    model.nodes[0].wanted = ALL;
+    for i in 0usize..CAP {
+        if i >= model.used { return true; }
+        let mut free = widths;
+        let mut row = training_row(i % TRAIN_ROWS, layout);
+        let mut at = i;
+        let mut depth = 0usize;
+        for step in 0usize..CAP {
+            let j = at;
+            if j == 0 { break; }
+            if j >= CAP { return false; }
+            let path = model.nodes[j];
+            let col = path.col;
+            if col >= FIELDS || path.parent >= j { return false; }
+            free[col] = free[col] & (!path.bit);
+            if j % 2 == 0 { row[col] = row[col] | path.bit; }
+            else { row[col] = row[col] & (!path.bit); }
+            at = path.parent;
+            depth = depth +% 1;
+        }
+        if at != 0 { return false; }
+        if depth > stats.max_depth { stats.max_depth = depth; }
+        let wanted = model.nodes[i].wanted;
+        let stable = ask(&mut stats, &row, &free, layout, task);
+        let care = stable & wanted;
+        model.nodes[i].care = care;
+        if care != 0 {
+            let answer = label(&row, layout, task);
+            stats.labels = stats.labels +% 1;
+            model.nodes[i].value = answer & care;
+        }
+        let todo = wanted & (!care);
+        if todo != 0 {
+            let ok = branch(&mut model, &mut stats, i, &row, &free, todo, layout, task);
+            if !ok { return false; }
+        }
+    }
+    model.used == CAP
+}
+
+#[test]
+fn partial_prefix_respects_known_bits() {
+    let mut mask = [0u64; FIELDS];
+    mask[0] = 255;
+    mask[1] = 85;
+    let a = restrict(&mask, 2);
+    let b = restrict(&mask, 68);
+    assert a[0] == 252 && a[1] == 85;
+    assert b[0] == 0 && b[1] == 80;
+}

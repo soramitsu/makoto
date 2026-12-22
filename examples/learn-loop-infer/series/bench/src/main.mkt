@@ -1,0 +1,165 @@
+// Compare the inferred loops and an end-to-end fit against reusing the
+// certified coefficients when only the scalar forecast is needed.
+const PAIRS: u32 = 16;
+
+// Independent multiplicative binomial formula, outside the timed loop.
+fn choose(n: usize, k: usize) -> i64
+    requires n <= 99 && k <= 96
+{
+    if n < k { return 0; }
+    let mut i = 0usize;
+    let mut v = 1i64;
+    let order = if k < n - k { k } else { n - k };
+    while i < order
+        invariant i <= order && order <= n && n <= 99
+        decreases order - i
+    {
+        if v < 0 || v > 100000000000000 { return -1; }
+        let factor = (n - i) as i64;
+        if factor > 99 { return -1; }
+        // The guards limit the product to 99 * 10^14, safely within i64.
+        v = v *% factor / ((i + 1) as i64);
+        i = i + 1;
+    }
+    v
+}
+
+fn run(coeff: &[i128], count: usize, kind: u8, reuse_only: bool,
+       row: &mut [i128], scratch: &mut [i128]) -> Option<i128>
+    requires coeff.len() > 0 && row.len() == coeff.len()
+{
+    if reuse_only {
+        let fast = basis::scalar(&coeff, count, &mut row);
+        return fast;
+    }
+    if kind == 0 { return seventh::forecast(count); }
+    if kind == 1 {
+        let delta = [-2i128, 4, 0, 0, 0, 0, 1];
+        let obs = [3i128, 1, 3, 9, 19, 33, 51, 74];
+        let learned = reuse::learn(3, &delta, &obs, count, &mut row, &mut scratch);
+        return learned;
+    }
+    // Both paths receive immutable initial coefficients and scratch.
+    let mut i = 0usize;
+    while i < coeff.len()
+        invariant i <= coeff.len() && row.len() == coeff.len()
+        decreases coeff.len() - i
+    {
+        row[i] = coeff[i];
+        i = i + 1;
+    }
+    let ok = project::shift(&mut row, count);
+    if !ok { return None; }
+    Some(row[0])
+}
+
+fn validate(coeff: &[i128], count: usize, kind: u8) -> bool
+    requires 1 <= coeff.len() && coeff.len() <= 97 && count <= 99
+{
+    let mut row = [0i128; 97];
+    let mut scratch = [0i128; 97];
+    let width = coeff.len();
+    let extra = choose(count, width - 1);
+    if extra < 0 || extra > 100000000000000 { return false; }
+    let n = count as i64;
+    let polynomial = 3 - 2 * n + 2 * n * (n - 1);
+    let expected = (polynomial as i128) + (extra as i128);
+    let a = run(&coeff, count, kind, false, &mut row[0..width], &mut scratch[0..width]);
+    let b = run(&coeff, count, kind, true, &mut row[0..width], &mut scratch[0..width]);
+    let generated = match a { Some(v) => v, None => { return false; } };
+    let fast = match b { Some(v) => v, None => { return false; } };
+    generated == expected && fast == expected
+}
+
+fn batch(coeff: &[i128], limit: usize, calls: u32, seed: u32, kind: u8, fast: bool,
+         checksum: &mut u64) -> i64
+    uses time
+    requires 1 <= coeff.len() && coeff.len() <= 97 && limit >= 3
+{
+    let mut row = [0i128; 97];
+    let mut scratch = [0i128; 97];
+    let width = coeff.len();
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let count = limit - (((state >> 16) % 4u32) as usize);
+        let pred = run(&coeff, count, kind, fast, &mut row[0..width], &mut scratch[0..width]);
+        let value = match pred { Some(v) => v, None => { return -1; } };
+        sum = sum *% 31u64 +% (value as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(kind: u8, degree: usize, limit: usize, calls: u32) -> bool
+    uses io, time
+    requires 7 <= degree && degree <= 96 && 3 <= limit && limit <= 99
+{
+    let mut coefficients = [0i128; 97];
+    coefficients[0] = 3;
+    coefficients[1] = -2;
+    coefficients[2] = 4;
+    coefficients[degree] = 1;
+    let width = degree + 1;
+    let mut j = 0usize;
+    while j < 4
+        invariant j <= 4
+        decreases 4 - j
+    {
+        if !validate(&coefficients[0..width], limit - j, kind) { return false; }
+        j = j + 1;
+    }
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let seed = i *% 1013904223u32 +% 7u32;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&coefficients[0..width], limit, calls, seed, kind, first, &mut sa);
+        let b = batch(&coefficients[0..width], limit, calls, seed, kind, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if kind == 0 { print_str("series literal "); }
+        else if kind == 1 { print_str("series learn "); }
+        else if degree == 7 { print_str("series shift7 "); }
+        else { print_str("series shift96 "); }
+        print_uint(limit as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" optimized "); } else { print_str(" generated "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("pattern model length calls pair first generated_ms optimized_ms checksum");
+    println();
+    if !measure(0, 7, 32, 65536) { return 1; }
+    if !measure(1, 7, 32, 65536) { return 2; }
+    if !measure(2, 7, 32, 65536) { return 3; }
+    if !measure(2, 96, 32, 32768) { return 4; }
+    if !measure(2, 96, 99, 2048) { return 5; }
+    0
+}

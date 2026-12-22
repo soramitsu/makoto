@@ -11,7 +11,7 @@ import loop_cut
 
 HERE = Path(__file__).resolve().parent
 MASK = loop_cut.CRATES/"ukehi/src/symex/initialization.rs"
-REPORT = "54c97814dcd9473eac18b901e0770e50e1704c2da6d547ee5bb6c1dbf59b6876"
+REPORT = "0f1e640b9717e73d980d67b996c6eb2a8b30f9a12c66165778ce3c66de8eb342"
 RUST = """
 fn mask(i: u32) -> Mask {
     let mut value = Mask::default();

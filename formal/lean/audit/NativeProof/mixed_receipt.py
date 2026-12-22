@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from fixture_cli import rehearsal_flags
+from fixture_cli import lean_environment, rehearsal_flags
 
 import core_witness as core
 import dag_witness as dag
@@ -217,7 +217,7 @@ def qualify(kamotsu, harness, lean_bin, lean_path, work, source_text, goal_id, k
                                         product_premise=product_premise)
     (work / "Source.lean").write_text(source_proof)
     (work / "Receipt.lean").write_text(receipt_proof)
-    penv = dict(os.environ, LEAN_PATH=os.pathsep.join([str(work),str(lean_path),str(core.FORMAL / ".lake/build/lib/lean")]))
+    penv = lean_environment(lean_bin, work, lean_path, core.FORMAL / ".lake/build/lib/lean")
     for name in ("Source", "Matched", "Receipt"):
         run([lean_bin / "lean", "-DwarningAsError=true", "-o", name+".olean", name+".lean"], work, penv)
         run([lean_bin / "leanchecker", name], work, penv)

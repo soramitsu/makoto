@@ -1,0 +1,54 @@
+// Cross every choice of field complements with an orthogonal sequence
+// for the bit positions. All sizes here are powers of two, so wrapping
+// to zero detects exactly the designs that cannot fit in usize.
+fn design_rows(fields: &[usize], limits: &[u64; FIELDS]) -> usize {
+    if fields.len() == 0 || fields.len() > FIELDS { return 0; }
+    let mut flips = 1usize;
+    let mut widest = 0u64;
+    for j in 0usize..fields.len() {
+        let f = fields[j];
+        if f >= FIELDS { return 0; }
+        for k in 0usize..j {
+            if fields[k] == f { return 0; }
+        }
+        let mask = limits[f];
+        if mask == 0 || (mask & (mask +% 1)) != 0 { return 0; }
+        if mask > widest { widest = mask; }
+        flips = flips *% 2;
+        if flips == 0 { return 0; }
+    }
+    let mut groups = 1usize;
+    for b in 0usize..64 {
+        if widest == 0 { break; }
+        if b == groups { groups = groups *% 2; }
+        widest = widest >> 1;
+    }
+    groups *% flips
+}
+
+// For group g, bit b in the base word is parity(g & b). Every two
+// distinct positions agree in exactly half of the groups. The low
+// bits of the row number independently complement the selected fields.
+fn vary(row: &mut [u64; FIELDS], fields: &[usize], limits: &[u64; FIELDS], i: usize) -> bool {
+    let n = design_rows(&fields, &limits);
+    if i >= n { return false; }
+    let mut g = i;
+    for k in 0usize..fields.len() { g = g / 2; }
+    let mut word = 0u64;
+    for b in 0usize..64 {
+        let mut x = g & b;
+        x = x ^ (x >> 4);
+        x = x ^ (x >> 2);
+        x = x ^ (x >> 1);
+        if x % 2 == 1 { word = word | (1u64 <<% (b as% u32)); }
+    }
+    let mut flips = i;
+    for j in 0usize..fields.len() {
+        let f = fields[j];
+        if f >= FIELDS { return false; }
+        let value = if flips % 2 == 0 { word } else { !word };
+        row[f] = value & limits[f];
+        flips = flips / 2;
+    }
+    true
+}

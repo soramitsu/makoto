@@ -1,0 +1,280 @@
+fn listed(local: &[Limit], p: Port) -> bool
+    ensures result ==> attached(local, p)
+{
+    if p.owner >= local.len() {
+        return false;
+    }
+    let l = local[p.owner];
+    if l.held == usize::MAX || p.depth > l.held || p.depth > l.peak {
+        return false;
+    }
+    if p.kind == 9 {
+        return p.slot == usize::MAX && p.depth == 0;
+    }
+    (p.kind == 3 || p.kind == 7 || p.kind == 8) && p.slot < usize::MAX && p.depth < usize::MAX
+}
+fn witness(e: &[Hop], p: &[Port], r: &[Limit], w: &[Route], i: usize) -> bool
+    requires i < w.len() && w.len() == r.len()
+    ensures result ==> explains(e, p, r, w, i as int)
+{
+    let k = w[i].port;
+    let j = w[i].via;
+    if r[i].held == usize::MAX {
+        return j == usize::MAX && k == usize::MAX && w[i].kept == 0;
+    }
+    if k == usize::MAX || k >= p.len() {
+        return false;
+    }
+    if j == usize::MAX {
+        return p[k].owner == i && w[i].kept == p[k].depth;
+    }
+    if j >= e.len() {
+        return false;
+    }
+    let edge = e[j];
+    edge.src == i
+        && i < edge.dst
+        && edge.dst < w.len()
+        && w[edge.dst].port == k
+        && edge.keep <= w[i].kept
+        && w[i].kept - edge.keep == w[edge.dst].kept
+}
+pub fn check(local: &[Limit], e: &[Hop], p: &[Port], r: &[Limit], w: &[Route]) -> bool {
+    if r.len() != w.len() || !chain::certify(&local, &e, &r) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| attached(local, p[j])
+        decreases p.len() - i
+    {
+        if !listed(&local, p[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < w.len()
+        invariant i <= w.len()
+        invariant forall |j in 0..i| explains(e, p, r, w, j as int)
+        decreases w.len() - i
+    {
+        if !witness(&e, &p, &r, &w, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn priority(p: &[Port], pref: &[usize], k: usize) -> u8 {
+    if k >= p.len() {
+        return 0;
+    }
+    let x = p[k];
+    if x.kind != 9 && x.owner < pref.len() && x.slot == pref[x.owner] {
+        return 2;
+    }
+    1
+}
+fn offer(p: &[Port], pref: &[usize], w: &mut [Route], owner: usize, c: Route) -> bool
+    ensures w.len() == old(w).len()
+{
+    if owner >= w.len() {
+        return false;
+    }
+    if priority(&p, &pref, c.port) > priority(&p, &pref, w[owner].port) {
+        w[owner] = c;
+        return true;
+    }
+    false
+}
+
+pub fn solve(
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    preferred: &[usize],
+    w: &mut [Route],
+    fast: bool,
+) -> bool {
+    let n = w.len();
+    if n == 0 || n != r.len() || n != preferred.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && w.len() == n
+        decreases n - i
+    {
+        w[i] = Route { port: usize::MAX, via: usize::MAX, kept: 0 };
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.len()
+        invariant i <= p.len() && w.len() == n
+        decreases p.len() - i
+    {
+        let accepted = offer(
+            &p,
+            &preferred,
+            &mut w,
+            p[i].owner,
+            Route { port: i, via: usize::MAX, kept: p[i].depth },
+        );
+        i = i + 1;
+    }
+    // Only use a single reverse sweep when links are parent ordered.
+    let mut pass = 0usize;
+    while pass < n
+        invariant pass <= n && w.len() == n
+        decreases n - pass
+    {
+        let mut changed = false;
+        let mut before = n;
+        let mut sorted = true;
+        i = 0;
+        while i < e.len()
+            invariant i <= e.len() && w.len() == n
+            decreases e.len() - i
+        {
+            let j = if fast { e.len() - 1 - i } else { i };
+            let h = e[j];
+            if h.src >= h.dst || h.dst >= n {
+                return false;
+            }
+            if h.src > before {
+                sorted = false;
+            }
+            before = h.src;
+            let k = w[h.dst].port;
+            let v = w[h.dst].kept;
+            if v > usize::MAX - h.keep {
+                return false;
+            }
+            let accepted = offer(
+                &p,
+                &preferred,
+                &mut w,
+                h.src,
+                Route { port: k, via: j, kept: v + h.keep },
+            );
+            if accepted {
+                changed = true;
+            }
+            i = i + 1;
+        }
+        if !changed || (fast && sorted) {
+            break;
+        }
+        pass = pass + 1;
+    }
+    check(&local, &e, &p, &r, &w)
+}
+pub fn admit(local: &[Limit], e: &[Hop], p: &[Port], r: &[Limit], w: &[Route], i: usize) -> usize {
+    if i >= r.len() || !check(&local, &e, &p, &r, &w) {
+        return usize::MAX;
+    }
+    if i >= w.len() || r[i].held != usize::MAX || w[i].port != usize::MAX {
+        return usize::MAX;
+    }
+    r[i].peak
+}
+
+fn routes(fast: bool, reverse: bool) -> bool {
+    let base = [
+        Limit { peak: 48, held: 8 },
+        Limit { peak: 32, held: usize::MAX },
+        Limit { peak: 16, held: 0 },
+        Limit { peak: 20, held: usize::MAX },
+    ];
+    let top = Hop { src: 0, dst: 1, keep: 24 };
+    let next = Hop { src: 1, dst: 2, keep: 16 };
+    let mut e = [top, next];
+    if reverse {
+        e[0] = next;
+        e[1] = top;
+    }
+    let mut p = [
+        Port { owner: 0, slot: 3, depth: 8, kind: 3 },
+        Port { owner: 2, slot: 4, depth: 0, kind: 7 },
+    ];
+    let pref = [usize::MAX, usize::MAX, 4, usize::MAX];
+    let mut r = [Limit { peak: 0, held: 0 }; 4];
+    let mut w = [Route { port: 0, via: 0, kept: 0 }; 4];
+    let ok = chain::solve(&base, &e, &mut r, fast);
+    if !ok || r[0].peak != 56 || r[0].held != 40 {
+        return false;
+    }
+    let ready = solve(&base, &e, &p, &r, &pref, &mut w, fast);
+    if !ready || w[0].port != 1 || w[0].kept != 40 || w[2].kept != 0 {
+        return false;
+    }
+    if admit(&base, &e, &p, &r, &w, 0) != usize::MAX || admit(&base, &e, &p, &r, &w, 3) != 20 {
+        return false;
+    }
+    let saved = w[0];
+    w[0] = Route { port: 1, via: saved.via, kept: 39 };
+    if check(&base, &e, &p, &r, &w) {
+        return false;
+    }
+    w[0] = Route { port: 0, via: saved.via, kept: 40 };
+    if check(&base, &e, &p, &r, &w) {
+        return false;
+    }
+    w[0] = Route { port: 1, via: usize::MAX, kept: 40 };
+    if check(&base, &e, &p, &r, &w) {
+        return false;
+    }
+    w[0] = saved;
+    if check(&base, &e, &p[0..1], &r, &w) {
+        return false;
+    }
+    p[1] = Port { owner: 2, slot: 4, depth: 1, kind: 7 };
+    if check(&base, &e, &p, &r, &w) {
+        return false;
+    }
+    p[1] = Port { owner: 2, slot: usize::MAX, depth: 0, kind: 9 };
+    if !check(&base, &e, &p, &r, &w) {
+        return false;
+    }
+    r[0] = Limit { peak: 56, held: usize::MAX };
+    w[0] = Route { port: usize::MAX, via: usize::MAX, kept: 0 };
+    !check(&base, &e, &p, &r, &w)
+}
+example routes(true, false) admits true;
+example routes(true, true) admits true;
+example routes(false, true) admits true;
+example routes(false, false) admits true;
+
+fn malformed() -> bool {
+    let a = [Limit { peak: 16, held: 8 }];
+    let mut p = [Port { owner: 0, slot: 1, depth: 8, kind: 8 }];
+    let mut w = [Route { port: 0, via: 0, kept: 8 }];
+    let pref = [1usize];
+    let looped = [Hop { src: 0, dst: 0, keep: 0 }];
+    if check(&a, &looped, &p, &a, &w) {
+        return false;
+    }
+    let cycle = solve(&a, &looped, &p, &a, &pref, &mut w, true);
+    if cycle {
+        return false;
+    }
+    let missing = solve(&a, &looped[0..0], &p[0..0], &a, &pref, &mut w, false);
+    if missing {
+        return false;
+    }
+    let good = solve(&a, &looped[0..0], &p, &a, &pref, &mut w, true);
+    if !good || w[0].kept != 8 {
+        return false;
+    }
+    p[0] = Port { owner: 1, slot: 1, depth: 8, kind: 8 };
+    if check(&a, &looped[0..0], &p, &a, &w) {
+        return false;
+    }
+    p[0] = Port { owner: 0, slot: 1, depth: 8, kind: 9 };
+    !check(&a, &looped[0..0], &p, &a, &w)
+}
+example malformed() admits true;

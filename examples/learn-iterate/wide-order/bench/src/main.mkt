@@ -1,0 +1,223 @@
+// Enumerate every smaller and equal-size orbit by direct forward replay.
+// For minimum-size ties check all return edges and next samples.
+fn oracle(log: &[u64], z: &mut [usize], fast: bool) -> bool {
+    let n = log.len();
+    if n == 0 || n > 64 || z.len() != n {
+        return false;
+    }
+    let f = wide::learn(&log, &mut z, fast);
+    if f.states == 0 || f.states > n || f.entry >= f.states {
+        return false;
+    }
+    let mut d = 1usize;
+    let mut found = false;
+    while d <= f.states
+        invariant 1 <= d && d <= 65
+        decreases 65 - d
+    {
+        let mut a = 0usize;
+        while a < d
+            invariant a <= d
+            decreases d - a
+        {
+            let mut i = 0usize;
+            let mut s = 0usize;
+            let mut fits = true;
+            while i < n
+                invariant i <= n && s < d
+                decreases n - i
+            {
+                if log[s] != log[i] {
+                    fits = false;
+                }
+                let next = if s + 1 == d { a } else { s + 1 };
+                if wide::advance(d, a, s) != next {
+                    return false;
+                }
+                s = next;
+                i = i + 1;
+            }
+            if d < f.states {
+                if fits {
+                    return false;
+                }
+            } else {
+                let ok = wide::possible(&log, &z, f, a);
+                if ok != fits {
+                    return false;
+                }
+                if ok {
+                    if wide::forecast(&log, f.states, a) != log[s] {
+                        return false;
+                    }
+                    if a == f.entry {
+                        found = true;
+                    }
+                }
+            }
+            a = a + 1;
+        }
+        d = d + 1;
+    }
+    found
+}
+
+fn exhaustive() -> bool {
+    let mut log = [0u64; 9];
+    let mut z = [77usize; 9];
+    let mut v = 0u64;
+    while v < 512
+        invariant v <= 512
+        decreases 512 - v
+    {
+        let mut i = 0usize;
+        let mut bits = v;
+        while i < 9
+            invariant i <= 9
+            decreases 9 - i
+        {
+            log[i] = bits % 2;
+            bits = bits / 2;
+            i = i + 1;
+        }
+        let a = oracle(&log, &mut z, false);
+        let b = oracle(&log, &mut z, true);
+        if !a || !b {
+            return false;
+        }
+        v = v + 1;
+    }
+    true
+}
+
+fn controls() -> bool {
+    let log = [3u64, 3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7];
+    let mut z = [11usize; 12];
+    let ok = oracle(&log, &mut z, true);
+    if !ok {
+        return false;
+    }
+    let f = wide::learn(&log, &mut z, true);
+    if f.states != 3 || f.entry != 0 || !wide::possible(&log, &z, f, 0) {
+        return false;
+    }
+    wide::forecast(&log, f.states, 0) == 3 && !wide::possible(&log, &z, f, 1)
+}
+
+fn batch(log: &[u64], z: &mut [usize], expected: usize, count: usize, fast: bool) -> u64 {
+    let n = log.len();
+    if n < 4 || z.len() != n {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    while i < count
+        invariant i <= count && z.len() == n
+        decreases count - i
+    {
+        let f = wide::learn(&log, &mut z, fast);
+        if f.states == 0 || f.states != expected || f.entry != f.states - 1 {
+            return 0;
+        }
+        if !wide::possible(&log, &z, f, 0) || !wide::possible(&log, &z, f, f.entry) {
+            return 0;
+        }
+        if wide::forecast(&log, f.states, 0) != u64::MAX
+            || wide::forecast(&log, f.states, f.entry) != 0 {
+            return 0;
+        }
+        sum = sum *% 37 +% (f.states as u64);
+        sum = sum *% 37 +% (z[i % n] as u64);
+        i = i + 1;
+    }
+    sum
+}
+
+fn smoke() -> bool {
+    let log = [0u64, 0, 0, u64::MAX, 0, 0, 0, 0];
+    let mut z = [0usize; 8];
+    let ok = oracle(&log, &mut z, true);
+    if !ok {
+        return false;
+    }
+    let a = batch(&log, &mut z, 5, 2, false);
+    let b = batch(&log, &mut z, 5, 2, true);
+    a != 0 && a == b
+}
+
+example controls() admits true;
+example smoke() admits true;
+
+fn timed(n: usize, expected: usize, count: usize, fast: bool, out: &mut u64) -> i64
+    uses time
+    requires 4 <= n && n <= 4096 && expected <= n
+{
+    let mut log = [0u64; 4096];
+    let mut z = [0usize; 4096];
+    let half = n / 2;
+    if half == 0 || half > n {
+        return -1;
+    }
+    log[half - 1] = u64::MAX;
+    let start = os_steady_ms();
+    let value = batch(&log[0..n], &mut z[0..n], expected, count, fast);
+    let end = os_steady_ms();
+    out = value;
+    if start < 0 || end <= start || value == 0 {
+        return -1;
+    }
+    end - start
+}
+fn compare(n: usize, expected: usize, count: usize) -> bool
+    uses io, time
+    requires 4 <= n && n <= 4096 && expected <= n
+{
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = timed(n, expected, count, fast, &mut a);
+        let y = timed(n, expected, count, !fast, &mut b);
+        if x < 0 || y < 0 || a != b {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(expected as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !controls() || !smoke() || !exhaustive() {
+        return 1;
+    }
+    if !compare(64, 33, 16384) {
+        return 2;
+    }
+    if !compare(512, 257, 2048) {
+        return 3;
+    }
+    if !compare(4096, 2049, 256) {
+        return 4;
+    }
+    0
+}

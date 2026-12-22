@@ -1,0 +1,110 @@
+// 0 ordinary, 1 jump, 2 conditional, 3 external call, 4 reserve,
+// 5 release, 6 return, 7 resolved tail, 8 open tail, 9 terminal trap.
+// A returning external call resumes at the same SP under the ABI.
+// Strict certificates permit no external calls, open tails or traps.
+#[derive(Copy)]
+pub struct Step {
+    pub kind: u8,
+    pub arg: usize,
+    pub depth: usize,
+}
+
+pub spec fn after(x: Step) -> int {
+    if x.kind == 4 { x.depth + x.arg }
+    else if x.kind == 5 { x.depth - x.arg }
+    else { x.depth as int }
+}
+
+pub spec fn local(p: Seq<Step>, i: int, limit: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    x.kind <= 9 && x.depth <= limit && 0 <= after(x) && after(x) <= limit
+        && ((x.kind != 6 && x.kind != 7 && x.kind != 8) || x.depth == 0)
+        && (x.kind == 1 || x.kind >= 6 ||
+            (i+1 < p.len() && p[i+1].depth == after(x)))
+}
+
+pub spec fn target(p: Seq<Step>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    (x.kind != 1 && x.kind != 2 && x.kind != 7)
+        || (x.arg < p.len() && p[x.arg].depth == x.depth)
+}
+
+pub spec fn gate(p: Seq<Step>, i: int, live: int, closed: bool) -> bool
+    requires 0 <= i && i < p.len()
+{
+    (p[i].kind != 3 && p[i].kind < 8) || (!closed && p[i].depth <= live)
+}
+
+pub fn check(p: &[Step], limit: usize, live: usize, closed: bool) -> bool
+    ensures result ==> p.len() > 0 && p[0].depth == 0
+    ensures result ==> forall |i in 0..p.len()| local(p,i as int,limit as int)
+    ensures result ==> forall |i in 0..p.len()| target(p,i as int)
+    ensures result ==> forall |i in 0..p.len()| gate(p,i as int,live as int,closed);
+
+// Reconstruct SP movement without reading proposed depths.
+pub spec fn used(p: Seq<Step>, h: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else if n > h.len() { 0 } else if h[n-1] >= p.len() { 0 }
+    else {
+        let x = p[h[n-1]];
+        let delta = if x.kind == 4 { x.arg as int } else if x.kind == 5 { 0 - x.arg as int } else { 0 };
+        used(p,h,n-1) + delta
+    }
+}
+
+pub spec fn edge(p: Seq<Step>, i: int, j: int) -> bool {
+    if i < 0 || i >= p.len() || j < 0 || j >= p.len() { false }
+    else {
+        let x = p[i];
+        ((x.kind == 1 || x.kind == 2 || x.kind == 7) && j == x.arg)
+            || (x.kind != 1 && x.kind < 6 && j == i+1)
+    }
+}
+
+// Compose a verified visitor with a system route. The open budget
+// applies only while an unexpanded callee runs. A missing budget
+// cannot be silently converted to zero.
+pub fn compose(visitor: usize, caller: usize, zone: usize, live: usize,
+               closed: bool, extra: Option<usize>) -> Option<usize>
+    ensures match result {
+        Some(v) => visitor <= v && caller+zone <= v &&
+            (closed || match extra { Some(e) => caller+live+e <= v, None => false, }),
+        None => true,
+    };
+
+example check([],0,0,true) admits false;
+example check([Step {kind:6,arg:0,depth:0}],0,0,true) admits true;
+example check([Step {kind:4,arg:32,depth:0}, Step {kind:2,arg:1,depth:32},
+               Step {kind:5,arg:32,depth:32}, Step {kind:6,arg:0,depth:0}],32,0,true) admits true;
+example check([Step {kind:4,arg:32,depth:0}, Step {kind:6,arg:0,depth:32}],32,0,true) forbids true;
+example check([Step {kind:4,arg:32,depth:0}, Step {kind:3,arg:0,depth:32},
+               Step {kind:5,arg:32,depth:32}, Step {kind:6,arg:0,depth:0}],32,32,false) admits true;
+example check([Step {kind:4,arg:32,depth:0}, Step {kind:3,arg:0,depth:32},
+               Step {kind:5,arg:32,depth:32}, Step {kind:6,arg:0,depth:0}],32,31,false) forbids true;
+example check([Step {kind:8,arg:0,depth:0}],0,0,true) forbids true;
+example check([Step {kind:7,arg:1,depth:0}, Step {kind:6,arg:0,depth:0}],0,0,true) admits true;
+example check([Step {kind:9,arg:0,depth:0}],0,0,false) admits true;
+example compose(128,96,64,64,false,None) forbids Some(160);
+example compose(128,96,64,64,false,Some(64)) admits Some(224);
+example compose(128,96,64,0,true,None) admits Some(160);
+example compose(128,96,0,0,true,None) admits Some(128);
+example compose(128,96,64,64,false,Some(18446744073709551615)) admits None;
+
+
+// The first entry bounds decoded instructions. The second is the live
+// stack at the boundary, to which a nested bound would still be added.
+pub fn visible(visitor: usize, caller: usize, peak: usize, live: usize) -> Option<[usize;2]>
+    ensures match result {
+        Some(v) => v[0] >= visitor && v[0] >= caller+peak && v[1] == caller+live && v[1] <= v[0],
+        None => true,
+    };
+
+example visible(128,96,64,64) admits Some([160,160]);
+example visible(128,96,128,112) admits Some([224,208]);
+example visible(128,96,64,65) forbids Some([160,161]);
+example visible(128,96,18446744073709551615,32) admits None;

@@ -1,0 +1,134 @@
+/// Start at seed*x + base. Add clock*i + input*x + bias at each step i.
+#[derive(Copy)]
+pub struct Loop {
+    pub seed: i16,
+    pub base: i16,
+    pub clock: i16,
+    pub input: i16,
+    pub bias: i16,
+}
+
+/// Coefficients of choose(i, 2), i*x, i, x and 1, in that order.
+#[derive(Copy)]
+pub struct Rule {
+    pub curve: i16,
+    pub mixed: i16,
+    pub slope: i16,
+    pub weight: i16,
+    pub offset: i16,
+}
+
+#[derive(Copy)]
+pub struct Transition {
+    pub i: u16,
+    pub x: u16,
+    pub before: i64,
+    pub after: i64,
+}
+
+/// Independently check the initial value and the forward difference.
+pub fn proves(t: Loop, p: Rule) -> bool
+    ensures result == (t.seed == p.weight && t.base == p.offset && t.clock == p.curve
+        && t.input == p.mixed && t.bias == p.slope);
+
+/// Twice the result is a polynomial, including when the clock coefficient is odd.
+pub fn direct(p: Rule, x: u16, count: u16) -> i64
+    ensures 2 * result == p.curve * count * (count - 1)
+        + 2 * (p.mixed * count * x + p.slope * count + p.weight * x + p.offset);
+
+/// The loop body does not use p to compute any transition.
+pub fn iterate(t: Loop, p: Rule, x: u16, count: u16) -> i64
+    requires t.seed == p.weight && t.base == p.offset && t.clock == p.curve
+    requires t.input == p.mixed && t.bias == p.slope
+    ensures 2 * result == p.curve * count * (count - 1)
+        + 2 * (p.mixed * count * x + p.slope * count + p.weight * x + p.offset);
+
+/// Three non-collinear (i, x) steps determine the rule. The inferred rule must
+/// satisfy every transition and pass the independent induction check.
+pub fn discover(t: Loop, rows: &[Transition]) -> Option<Rule>
+    ensures rows.len() < 3 ==> result == None
+    ensures match result {
+        Some(p) => t.seed == p.weight && t.base == p.offset && t.clock == p.curve
+            && t.input == p.mixed && t.bias == p.slope,
+        None => true,
+    }
+    ensures match result {
+        Some(p) => forall |j in 0..rows.len()|
+            2 * rows[j].before == p.curve * rows[j].i * (rows[j].i - 1)
+                + 2 * (p.mixed * rows[j].i * rows[j].x + p.slope * rows[j].i
+                    + p.weight * rows[j].x + p.offset)
+            && rows[j].after == rows[j].before + p.curve * rows[j].i
+                + p.mixed * rows[j].x + p.slope,
+        None => true,
+    };
+
+example proves(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+               Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 }) admits true;
+example proves(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+               Rule { curve: 2, mixed: 5, slope: -7, weight: -2, offset: 11 }) forbids true;
+
+example direct(Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 }, 3, 2) admits 24;
+example direct(Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 }, 3, 2) forbids 25;
+example iterate(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+                Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 }, 3, 2) admits 24;
+example iterate(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+                Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 }, 2, 3) forbids 24;
+
+example discover(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+                 [Transition { i: 0, x: 0, before: 11, after: 4 },
+                  Transition { i: 1, x: 0, before: 4, after: 0 },
+                  Transition { i: 0, x: 1, before: 9, after: 7 }])
+    admits Some(Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 });
+
+// Off-origin observations, repeated points and a held-out transition.
+example discover(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+                 [Transition { i: 2, x: 3, before: 24, after: 38 },
+                  Transition { i: 2, x: 3, before: 24, after: 38 },
+                  Transition { i: 3, x: 2, before: 25, after: 37 },
+                  Transition { i: 1, x: 1, before: 7, after: 8 },
+                  Transition { i: 3, x: 1, before: 12, after: 19 }])
+    admits Some(Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 });
+example discover(Loop { seed: 0, base: 2, clock: -1, input: -3, bias: 1 },
+                 [Transition { i: 0, x: 0, before: 2, after: 3 },
+                  Transition { i: 0, x: 2, before: 2, after: -3 },
+                  Transition { i: 1, x: 0, before: 3, after: 3 }])
+    admits Some(Rule { curve: -1, mixed: -3, slope: 1, weight: 0, offset: 2 });
+
+// Rows can fit perfectly when the loop initialization is wrong.
+example discover(Loop { seed: -2, base: 12, clock: 3, input: 5, bias: -7 },
+                 [Transition { i: 0, x: 0, before: 11, after: 4 },
+                  Transition { i: 1, x: 0, before: 4, after: 0 },
+                  Transition { i: 0, x: 1, before: 9, after: 7 }]) admits None;
+example discover(Loop { seed: -2, base: 11, clock: 4, input: 5, bias: -7 },
+                 [Transition { i: 0, x: 0, before: 11, after: 4 },
+                  Transition { i: 1, x: 0, before: 4, after: 0 },
+                  Transition { i: 0, x: 1, before: 9, after: 7 }])
+    forbids Some(Rule { curve: 3, mixed: 5, slope: -7, weight: -2, offset: 11 });
+
+// Too few rows, a constant parameter, and collinear coordinates.
+example discover(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 }, []) admits None;
+example discover(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+                 [Transition { i: 1, x: 1, before: 7, after: 8 },
+                  Transition { i: 2, x: 1, before: 8, after: 12 },
+                  Transition { i: 3, x: 1, before: 12, after: 19 }]) admits None;
+example discover(Loop { seed: 0, base: 0, clock: 0, input: 0, bias: 0 },
+                 [Transition { i: 0, x: 0, before: 0, after: 0 },
+                  Transition { i: 2, x: 2, before: 0, after: 0 },
+                  Transition { i: 1, x: 1, before: 0, after: 0 }]) admits None;
+
+// Fractional curve and a corrupted extra row must both fail replay.
+example discover(Loop { seed: 0, base: 0, clock: 0, input: 0, bias: 0 },
+                 [Transition { i: 0, x: 0, before: 0, after: 0 },
+                  Transition { i: 2, x: 0, before: 0, after: 1 },
+                  Transition { i: 0, x: 1, before: 0, after: 0 }]) admits None;
+example discover(Loop { seed: -2, base: 11, clock: 3, input: 5, bias: -7 },
+                 [Transition { i: 0, x: 0, before: 11, after: 4 },
+                  Transition { i: 1, x: 0, before: 4, after: 0 },
+                  Transition { i: 0, x: 1, before: 9, after: 7 },
+                  Transition { i: 3, x: 1, before: 12, after: 18 }]) admits None;
+
+// The differences of these endpoints exceed the signed 64-bit range.
+example discover(Loop { seed: 0, base: 0, clock: 0, input: 0, bias: 0 },
+                 [Transition { i: 0, x: 0, before: -9223372036854775808, after: 9223372036854775807 },
+                  Transition { i: 65535, x: 0, before: 9223372036854775807, after: -9223372036854775808 },
+                  Transition { i: 0, x: 65535, before: 0, after: 0 }]) admits None;

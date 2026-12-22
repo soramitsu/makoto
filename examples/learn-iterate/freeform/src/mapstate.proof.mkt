@@ -1,0 +1,146 @@
+// Every deterministic completion has to reproduce the observation.
+pub lemma observed(rows: Seq<Edge>, next: Seq<usize>, i: int, other: int)
+    requires indexed(rows, next)
+    requires 0 <= i && i < rows.len()
+    ensures apply(rows, next, rows[i].source as int, other) == rows[i].target
+{
+    assert marked(rows, next, rows[i]);
+}
+lemma matched(rows: Seq<Edge>, x: int, y: int, i: int)
+    requires obeys(rows, x, y) && 0 <= i && i < rows.len()
+    requires rows[i].source == x
+    ensures rows[i].target == y
+{
+    assert agrees(rows[i], x, y);
+}
+
+// A non-abstaining step follows its recorded edge. An arbitrary
+// continuation respecting that edge must take exactly the same step.
+lemma forced(rows: Seq<Edge>, next: Seq<usize>, x: int, y: int)
+    requires indexed(rows, next) && obeys(rows, x, y)
+    requires apply(rows, next, x, next.len()) < next.len()
+    ensures apply(rows, next, x, next.len()) == y
+{
+    assert 0 <= x && x < next.len();
+    assert backed(rows, next, x);
+    let witness = next[x] as int;
+    assert 0 <= witness && witness < rows.len() && rows[witness].source == x;
+    matched(rows, x, y, witness);
+    assert rows[witness].target == y;
+}
+
+// Stronger than determinism. Even continuations which make unrelated
+// choices at different visits to a missing input cannot disagree.
+pub lemma universal(rows: Seq<Edge>, next: Seq<usize>, path: Seq<usize>, h: int)
+    requires indexed(rows, next) && trajectory(rows, path, h)
+    requires 0 <= h && h < path.len() && path[0] < next.len()
+    requires answer(rows, next, path[0] as int, h) < next.len()
+    ensures answer(rows, next, path[0] as int, h) == path[h]
+    decreases h
+{
+    if h > 0 {
+        let start = path[0] as int;
+        let x = answer(rows, next, start, h - 1);
+        assert answer(rows, next, start, h) == apply(rows, next, x, next.len());
+        assert 0 <= x && x < next.len();
+        assert trajectory(rows, path, h - 1);
+        universal(rows, next, path, h - 1);
+        assert x == path[h - 1];
+        assert obeys(rows, x, path[h] as int);
+        forced(rows, next, x, path[h] as int);
+    }
+}
+lemma paired(rows: Seq<Edge>, next: Seq<usize>, x: int, y: int, other: int)
+    requires indexed(rows, next) && 0 <= x && x <= next.len() && other >= next.len()
+    requires y == (if x == next.len() { other } else { x })
+    ensures 0 <= apply(rows, next, x, next.len()) && apply(rows, next, x, next.len()) <= next.len()
+    ensures apply(rows, next, y, other)
+        == (if apply(rows, next, x, next.len()) == next.len() {
+            other
+        } else {
+            apply(rows, next, x, next.len())
+        })
+{
+    if x == next.len() {
+        assert y == other;
+        assert apply(rows, next, y, other) == other;
+        assert apply(rows, next, x, next.len()) == next.len();
+    } else {
+        assert y == x;
+        assert backed(rows, next, x);
+        if next[x] < rows.len() {
+            assert 0 <= rows[next[x]].target && rows[next[x]].target < next.len();
+            assert apply(rows, next, x, next.len()) == rows[next[x]].target;
+        } else {
+            assert apply(rows, next, x, next.len()) == next.len();
+        }
+    }
+}
+
+// For every fresh ID, the deterministic total function apply(...,other)
+// agrees with all observations by observed. It reaches exactly other on
+// every abstention, including later horizons after an unknown step.
+pub lemma completion(rows: Seq<Edge>, next: Seq<usize>, start: int, h: int, other: int)
+    requires indexed(rows, next) && 0 <= start && start < next.len()
+    requires h >= 0 && other >= next.len()
+    ensures 0 <= answer(rows, next, start, h) && answer(rows, next, start, h) <= next.len()
+    ensures walk(rows, next, start, h, other)
+        == (if answer(rows, next, start, h) == next.len() {
+            other
+        } else {
+            answer(rows, next, start, h)
+        })
+    decreases h
+{
+    if h > 0 {
+        completion(rows, next, start, h - 1, other);
+        let x = answer(rows, next, start, h - 1);
+        let y = walk(rows, next, start, h - 1, other);
+        assert answer(rows, next, start, h) == apply(rows, next, x, next.len());
+        assert walk(rows, next, start, h, other) == apply(rows, next, y, other);
+        paired(rows, next, x, y, other);
+    }
+}
+
+pub lemma ambiguous(rows: Seq<Edge>, next: Seq<usize>, start: int, h: int)
+    requires indexed(rows, next) && 0 <= start && start < next.len() && h >= 0
+    requires answer(rows, next, start, h) == next.len()
+    ensures walk(rows, next, start, h, next.len()) != walk(rows, next, start, h, next.len() + 1)
+{
+    completion(rows, next, start, h, next.len() + 1);
+}
+lemma succ(rows: Seq<Edge>, next: Seq<usize>, s: int, t: int, x: int, y: int)
+    requires t >= 0 && x == answer(rows, next, s, t)
+    requires y == apply(rows, next, x, next.len())
+    ensures answer(rows, next, s, t + 1) == y
+{
+    assert answer(rows, next, s, t + 1) == apply(rows, next, x, next.len());
+}
+
+// Equal states produce equal futures independently of the path to them.
+lemma shifted(rows: Seq<Edge>, next: Seq<usize>, s: int, a: int, b: int, d: int)
+    requires a >= 0 && b >= 0 && d >= 0
+    requires answer(rows, next, s, a) == answer(rows, next, s, b)
+    ensures answer(rows, next, s, a + d) == answer(rows, next, s, b + d)
+    decreases d
+{
+    if d > 0 {
+        shifted(rows, next, s, a, b, d - 1);
+        let x = answer(rows, next, s, a + d - 1);
+        let y = apply(rows, next, x, next.len());
+        succ(rows, next, s, a + d - 1, x, y);
+        succ(rows, next, s, b + d - 1, x, y);
+    }
+}
+
+lemma missing(rows: Seq<Edge>, next: Seq<usize>, s: int, i: int, h: int)
+    requires 0 <= i && i <= h
+    requires answer(rows, next, s, i) == next.len()
+    ensures answer(rows, next, s, h) == next.len()
+    decreases h - i
+{
+    if i < h {
+        missing(rows, next, s, i, h - 1);
+        assert answer(rows, next, s, h) == apply(rows, next, next.len(), next.len());
+    }
+}

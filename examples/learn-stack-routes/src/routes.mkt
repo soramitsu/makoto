@@ -1,0 +1,1225 @@
+const BAD: usize = usize::MAX;
+#[derive(Copy)]
+struct Body {
+    start: usize,
+    words: usize,
+}
+
+// Offsets are relative to the unslid image base. Entries 21..26 and
+// 36 are in the pthread component of the boot collection.
+fn catalog() -> [Body; 47] {
+    return [
+        Body { start: 0x9277c4, words: 128 }, // 0 madvise
+        Body { start: 0x49eb98, words: 56 },
+        Body { start: 0x8f4fb8, words: 11 }, // 2 getdtablesize
+        Body { start: 0x93ce44, words: 40 },
+        Body { start: 0x4f6ea4, words: 16 },
+        Body { start: 0x8dcb78, words: 30 }, // 5 kdebug_trace64
+        Body { start: 0x8db9d8, words: 337 },
+        Body { start: 0x8ce8e4, words: 22 }, // 7 psynch_cvclrprepost
+        Body { start: 0x8ce760, words: 7 }, // 8 thread_selfid
+        Body { start: 0x97cdd4, words: 18 }, // 9 ulock_wait
+        Body { start: 0x97ce1c, words: 484 }, // 10 ulock_wait2
+        Body { start: 0x97dd70, words: 22 }, // 11 ulock_wake
+        Body { start: 0x97ddc8, words: 200 },
+        Body { start: 0x3edc4c, words: 37 }, // 13 owner validation
+        Body { start: 0x44b760, words: 1008 }, // 14 page query
+        Body { start: 0x44b744, words: 7 },
+        Body { start: 0x49f8fc, words: 20 },
+        Body { start: 0x8ce150, words: 11 },
+        Body { start: 0xab32d0, words: 12 },
+        Body { start: 0x4f36a8, words: 3 },
+        Body { start: 0x3c6738, words: 4 },
+        Body { start: 0x1b139a0, words: 17 }, // 21 pthread self
+        Body { start: 0x1b18a48, words: 111 }, // 22 pthread prepost
+        Body { start: 0x1b15ac4, words: 316 },
+        Body { start: 0x1b1a0c8, words: 4 },
+        Body { start: 0x1b19e48, words: 4 },
+        Body { start: 0x1b19e28, words: 4 },
+        Body { start: 0x9383b8, words: 13 }, // 27..30 credentials
+        Body { start: 0x9383ec, words: 13 },
+        Body { start: 0x9384e4, words: 13 },
+        Body { start: 0x9384b0, words: 13 },
+        Body { start: 0x4e7b3c, words: 83 }, // 31 atomic load
+        Body { start: 0x4e7a78, words: 49 },
+        Body { start: 0x30cca8, words: 10 },
+        Body { start: 0x3e8dfc, words: 42 },
+        Body { start: 0x8cea64, words: 30 }, // 35 registration
+        Body { start: 0x1b15630, words: 11 },
+        Body { start: 3690896, words: 14 }, // madvise logging
+        Body { start: 3690952, words: 82 },
+        Body { start: 0x354930, words: 33 }, // 39
+        Body { start: 0x3db62c, words: 27 },
+        Body { start: 0x4e6e58, words: 43 },
+        Body { start: 0xcba720, words: 44 },
+        Body { start: 0x8ce1d8, words: 3 }, // 43 reverse pthread calls
+        Body { start: 0x4f6ef4, words: 2 },
+        Body { start: 0x351444, words: 21 }, // 45 preemption
+        Body { start: 0xcad804, words: 14 },
+    ];
+}
+fn provider(id: usize) -> bool {
+    (21 <= id && id <= 26) || id == 36
+}
+fn stamp(data: &[u8]) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0usize;
+    while i < data.len()
+        invariant i <= data.len()
+        decreases data.len() - i
+    {
+        v = v *% 1000003u64 +% (data[i] as u64);
+        i = i + 1;
+    }
+    v
+}
+
+fn word(data: &[u8], i: usize) -> usize {
+    if i > data.len() || data.len() - i < 4 {
+        return BAD;
+    }
+    (data[i] as usize)
+        + 256 * (data[i + 1] as usize)
+        + 65536 * (data[i + 2] as usize)
+        + 16777216 * (data[i + 3] as usize)
+}
+
+fn header(d: &[u8]) -> bool {
+    d.len() == 17105392
+        && word(&d, 0) == 0xfeedfacf
+        && word(&d, 4) == 0x0100000c
+        && word(&d, 8) == 0xc0000002
+        && word(&d, 12) == 2
+        && word(&d, 16) == 32
+        && word(&d, 20) == 6408
+        && word(&d, 6048) == 27
+        && word(&d, 6052) == 24
+        && word(&d, 6056) == 0x00f528b4
+        && word(&d, 6060) == 0xb438a528
+        && word(&d, 6064) == 0x505cb2a2
+        && word(&d, 6068) == 0xa97eaade
+        && word(&d, 6424) == 38
+        && word(&d, 6428) == 16
+        && word(&d, 6432) == 16731464
+        && word(&d, 6436) == 37920
+}
+
+fn fingerprint(data: &[u8], b: Body, id: usize) -> bool {
+    let stamps = [
+        15095031739960827710u64,
+        13554004205739462088u64,
+        13317714924401042188u64,
+        15197314356941846002u64,
+        7470907146580749060u64,
+        12453942448184456821u64,
+        15224739529863929009u64,
+        4271763220473194788u64,
+        2708089219719464428u64,
+        17169266483869114235u64,
+        15791178838405825419u64,
+        13360554637869046114u64,
+        5863524416205750168u64,
+        12796848445215653102u64,
+        1584322197175314892u64,
+        10794444793438834515u64,
+        8130343988970380058u64,
+        6966160671127030199u64,
+        6110954886759629911u64,
+        2665325315407926642u64,
+        74289444481054220u64,
+        13971828265898091600u64,
+        10466765656148584461u64,
+        3781429487562751308u64,
+        13143286005363710177u64,
+        15917547139907275090u64,
+        13123934104815582994u64,
+        8950979494943847042u64,
+        14677872390386616111u64,
+        18184725912345434524u64,
+        10298604119796537547u64,
+        10957914135631335033u64,
+        5733017336628769156u64,
+        7683802599955228325u64,
+        16768860278253996473u64,
+        3341916178222617439u64,
+        10426837677721253376u64,
+        1369290809595594513u64,
+        7683381303959271608u64,
+        4189221557259084630u64,
+        1408952802266227550u64,
+        6605092804387918821u64,
+        5719475863714230839u64,
+        1612574940679471767u64,
+        6212998350531213797u64,
+        6287324177161064501u64,
+        6689107568099776467u64,
+    ];
+    if id >= 47 || b.start > 30000000 || b.words > 1024 {
+        return false;
+    }
+    let end = b.start + b.words * 4;
+    end <= data.len() && stamp(&data[b.start..end]) == stamps[id]
+}
+
+// Each plan starts at the corresponding syscall, then lists only the
+// allowed bodies. Slot numbers never identify a helper by themselves.
+fn root(slot: usize, mode: usize) -> usize
+    ensures result < 37 ==> allowed(slot as int, mode as int)
+{
+    if slot == 75 && (mode == 1 || mode == 2) {
+        return 0;
+    }
+    if slot == 89 && (mode == 3 || mode == 4) {
+        return 2;
+    }
+    if slot == 179 && (mode == 5 || mode == 6) {
+        return 5;
+    }
+    if slot == 312 && mode == 8 {
+        return 7;
+    }
+    if slot == 372 && mode == 7 {
+        return 8;
+    }
+    if mode >= 9 && mode <= 11 {
+        if slot == 515 {
+            return 9;
+        }
+        if slot == 544 {
+            return 10;
+        }
+    }
+    if slot == 516 && (mode == 12 || mode == 13) {
+        return 11;
+    }
+    if mode == 14 {
+        if slot == 24 {
+            return 27;
+        }
+        if slot == 25 {
+            return 28;
+        }
+        if slot == 43 {
+            return 29;
+        }
+        if slot == 47 {
+            return 30;
+        }
+    }
+    BAD
+}
+
+fn plan(id: usize, mode: usize) -> [usize; 13] {
+    if mode == 0 && id == 2 {
+        return [2, 3, 4, 45, 46, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if mode == 0 && id == 7 {
+        return [7, 22, 23, 26, 18, 13, 17, 15, 14, 16, 42, 43, 44];
+    }
+    if mode == 0 && id == 11 {
+        return [11, 12, 14, 16, 40, 42, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 5 && mode == 0 {
+        return [5, 6, 4, 45, 46, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 0 && mode == 0 {
+        return [0, 1, 37, 38, 41, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 0 {
+        return [0, 1, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 2 {
+        return [2, 3, 4, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 5 {
+        return [5, 6, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 7 {
+        return [7, 22, 23, 26, 18, 13, 17, 15, 14, 16, BAD, BAD, BAD];
+    }
+    if id == 8 {
+        return [8, 21, 25, 19, 24, 20, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 9 || id == 10 {
+        let helper = if id == 9 { 10usize } else { BAD };
+        if mode == 0 {
+            return [id, helper, 14, 16, 31, 32, 33, 34, 39, 42, BAD, BAD, BAD];
+        }
+        if mode == 10 {
+            return [id, helper, 14, 16, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+        }
+        if mode == 11 {
+            return [id, helper, 31, 32, 33, 34, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+        }
+        return [id, helper, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    if id == 11 {
+        if mode == 13 {
+            return [11, 12, 14, 16, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+        }
+        return [11, 12, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+    }
+    return [id, 13, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD];
+}
+
+fn entry(d: &[u8], slot: usize, b: Body) -> bool {
+    if slot > 544 {
+        return false;
+    }
+    let args = if slot == 75 {
+        786435usize
+    } else if slot == 179 {
+        2359301usize
+    } else if slot == 312 {
+        1835015usize
+    } else if slot == 515 {
+        1310724usize
+    } else if slot == 516 {
+        1048579usize
+    } else if slot == 544 {
+        2097157usize
+    } else {
+        0usize
+    };
+    let munger = if slot == 75 {
+        5719912usize
+    } else if slot == 179 {
+        5720840usize
+    } else if slot == 312 {
+        5720088usize
+    } else if slot == 515 {
+        5720280usize
+    } else if slot == 516 {
+        5720248usize
+    } else if slot == 544 {
+        5720320usize
+    } else {
+        0usize
+    };
+    let p = 2265672 + slot * 24;
+    let a = if munger == 0 { 2150677677usize } else { 2148580525usize };
+    let m = if munger == 0 { 0usize } else { 2149591742usize };
+    let ty = if slot == 372 { 7usize } else { 1usize };
+    word(&d, p) == b.start
+        && word(&d, p + 4) == a
+        && word(&d, p + 8) == munger
+        && word(&d, p + 12) == m
+        && word(&d, p + 16) == ty
+        && word(&d, p + 20) == args
+}
+
+// Bind the pthread function table, its imported __auth_stubs and
+// all four reviewed reverse callbacks in the kernel's registration table.
+fn bindings(k: &[u8], boot: &[u8], a: &[Body]) -> bool {
+    if a.len() != 47 || boot.len() != 125943808 || word(&boot, 1274016) != 0xfeedfacf {
+        return false;
+    }
+    if !fingerprint(&k, a[35], 35) || !fingerprint(&boot, a[36], 36) {
+        return false;
+    }
+    let u = 1274016usize + 1464;
+    let base = 16203776usize;
+    word(&boot, u) == 0xe3defd6a
+        && word(&boot, u + 4) == 0xaa397248
+        && word(&boot, u + 8) == 0xdc5d3eb8
+        && word(&boot, u + 12) == 0x110eb744
+        && word(&boot, base + 104) == a[21].start
+        && word(&boot, base + 108) == 0x8030e4fe
+        && word(&boot, base + 168) == a[22].start
+        && word(&boot, base + 172) == 0x801065a1
+        && imported(&boot, base + 0x4a8, a[18].start)
+        && imported(&boot, base + 0x4b8, a[19].start)
+        && imported(&boot, base + 0x5a8, a[35].start)
+        && imported(&boot, base + 0x5f8, a[20].start)
+        && word(&boot, 0x1b1a028) == 0xd0ffa2d1
+        && word(&boot, 0x1b1a02c) == 0x9116a231
+        && word(&boot, 0x1b1a030) == 0xf9400230
+        && word(&boot, 0x1b1a034) == 0xd71f0a11
+        && word(&k, 0x20e3d8 + 0x118) == a[15].start
+        && word(&k, 0x20e3d8 + 0x11c) == 0x801043b3
+        && word(&k, 0x20e3d8 + 0x1c8) == a[17].start
+        && word(&k, 0x20e3d8 + 0x1cc) == 0x80308550
+        && word(&k, 0x20e3d8 + 0xb8) == a[43].start
+        && word(&k, 0x20e3d8 + 0xbc) == 0x80100423
+        && word(&k, 0x20e3d8 + 0x148) == a[44].start
+        && word(&k, 0x20e3d8 + 0x14c) == 0x80304a27
+}
+
+fn imported(boot: &[u8], p: usize, off: usize) -> bool {
+    if p > 30000000 || off > 12000000 {
+        return false;
+    }
+    word(&boot, p) == off + 0x4954000 && word(&boot, p + 4) == 0x80110000
+}
+
+// Return 0 for both successors, 1 for the target and 2 for fallthrough.
+// The numbers are local instruction indices in the stamped ranges.
+// Each forced edge is justified by a named entry condition in the guide.
+fn force(id: usize, i: usize, mode: usize) -> usize
+    ensures mode == 0 ==> result == 0
+{
+    if mode == 0 {
+        return 0;
+    }
+    if id == 0 {
+        if mode == 1 && (i == 24 || i == 50) {
+            return 1;
+        }
+        if mode == 2 && i == 36 {
+            return 1;
+        }
+    }
+    if id == 1 {
+        if i == 12 {
+            return 2;
+        }
+        if i == 18 {
+            return 1;
+        }
+    }
+    if id == 3 && (i == 23 || (mode == 3 && i == 29)) {
+        return 2;
+    }
+    if id == 4 && i == 10 {
+        return 1;
+    }
+    if id == 5 && mode == 5 && i == 9 {
+        return 2;
+    }
+    if id == 6 {
+        if i == 16 {
+            return 2;
+        }
+        if i == 19 {
+            return 1;
+        }
+    }
+    if id == 10 {
+        // No accepted wait requests cancellation. In the basic profile,
+        // reaching the alignment check implies a nonzero misaligned pointer.
+        if i == 11 {
+            return 1;
+        }
+        if mode == 9 && i == 84 {
+            return 1;
+        }
+        if mode == 10 && i == 86 {
+            return 2;
+        }
+        if mode == 10 && i == 113 {
+            return 1;
+        }
+        if mode == 11 {
+            if i == 86 || i == 134 {
+                return 1;
+            }
+            if i == 124 || i == 223 {
+                return 2;
+            }
+        }
+    }
+    if id == 12 {
+        if mode == 12 && i == 33 {
+            return 1;
+        }
+        if mode == 13 && i == 42 {
+            return 2;
+        }
+        if mode == 13 && i == 75 {
+            return 2;
+        }
+    }
+    if id == 13 && (i == 10 || i == 18 || i == 27 || i == 30) {
+        return 2;
+    }
+    if id == 14 {
+        // The caller asks for one byte. A sentinel exits immediately.
+        // Otherwise the last-page round-up fails for null and non-null maps.
+        if i == 61 {
+            return 1;
+        }
+        if i == 39 || i == 51 || i == 70 || i == 990 {
+            return 2;
+        }
+        if i == 78 {
+            return 1;
+        }
+    }
+    if id == 21 && (i == 6 || i == 7) {
+        return 2;
+    }
+    if id == 22 && i == 26 {
+        return 1;
+    }
+    if id == 23 && (i == 20 || i == 36) {
+        return 2;
+    }
+    if id == 31 && (i == 10 || i == 65) {
+        return 2;
+    }
+    if id == 32 && (i == 5 || i == 31) {
+        return 2;
+    }
+    if id == 34 && i == 8 {
+        return 1;
+    }
+    0
+}
+
+fn target(pc: usize, bits: usize, period: usize) -> usize {
+    if pc > 16777216 || period > 67108864 || bits >= period {
+        return BAD;
+    }
+    if bits < period / 2 {
+        return pc + bits;
+    }
+    let back = period - bits;
+    if back > pc {
+        return BAD;
+    }
+    pc - back
+}
+
+// Exclusive end of direct SP-relative memory accesses in these ranges.
+fn extent(w: usize) -> usize {
+    if w == 0xf81d83a8 || w == 0xf85d83a8 {
+        return 304;
+    }
+    if (w / 32) % 32 != 31 {
+        return 0;
+    }
+    let hi = w / 16777216;
+    let pair = (w / 32768) % 128;
+    let offset = (w / 1024) % 4096;
+    if hi == 41 {
+        return pair * 4 + 8;
+    }
+    if hi == 253 {
+        return offset * 8 + 8;
+    }
+    if hi == 169 {
+        return pair * 8 + 16;
+    }
+    if hi == 173 {
+        return pair * 16 + 32;
+    }
+    if hi == 249 {
+        return offset * 8 + 8;
+    }
+    if hi == 185 {
+        return offset * 4 + 4;
+    }
+    if hi == 121 {
+        return offset * 2 + 2;
+    }
+    if hi == 57 {
+        return offset + 1;
+    }
+    if hi == 61 {
+        return offset * 16 + 16;
+    }
+    if hi == 60 {
+        return (w / 4096) % 512 + 16;
+    }
+    0
+}
+
+fn jump(kind: usize, id: usize, base: &[usize]) -> [usize; 3] {
+    if id >= base.len() || base[id] == BAD {
+        return [BAD; 3];
+    }
+    return [kind, base[id], 1];
+}
+
+fn decode(
+    w: usize,
+    b: Body,
+    id: usize,
+    i: usize,
+    mode: usize,
+    base: &[usize],
+    a: &[Body],
+) -> [usize; 3] {
+    let no = [BAD; 3];
+    if w > 0xffffffff
+        || id >= base.len()
+        || base[id] >= 2048
+        || b.words > 1024
+        || b.start > 30000000
+        || i >= b.words {
+        return no;
+    }
+    let hi = w / 16777216;
+    let first = b.start / 4;
+    let pc = first + i;
+    if w == 0xd65f03c0 || w == 0xd65f0fff {
+        return [6, 0, 0];
+    }
+    if w == 0xd71f0a11 {
+        if id == 8 && i == 6 {
+            return jump(7, 21, &base);
+        }
+        if id == 24 && i == 3 {
+            return jump(7, 20, &base);
+        }
+        if id == 25 && i == 3 {
+            return jump(7, 19, &base);
+        }
+        if id == 26 && i == 3 {
+            return jump(7, 18, &base);
+        }
+    }
+    if w == 0xd73f0951 && id == 7 && i == 18 {
+        return jump(3, 22, &base);
+    }
+    if w == 0xd73f0911 && id == 23 && i == 29 {
+        return jump(3, 17, &base);
+    }
+    if w == 0xd73f0a91 && id == 23 && i == 35 {
+        return jump(3, 15, &base);
+    }
+    if w == 0xd61f0200 && id == 0 && i == 47 {
+        return [1, 128, 0];
+    }
+    if id == 14 {
+        if w == 0xa9ba6ffc {
+            return [4, 96, 0];
+        }
+        if w == 0x927ae53f {
+            return [4, 528, 0];
+        }
+        if w == 0xd10143bf {
+            return [5, 528, 0];
+        }
+        if w == 0xa8c66ffc {
+            return [5, 96, 0];
+        }
+    }
+    // Only the unrestricted pass can emit pending transfers. A BRK
+    // suspends this trace. Its handler and continuation are an obligation.
+    if mode == 0 {
+        if (id == 21 && w == 0xd4200020) || (id == 23 && w == 0xd437ffa0) {
+            return [1, base[id] + i, 4];
+        }
+        if w == 0xd73f0911 && id == 22 && i == 97 {
+            return jump(3, 44, &base);
+        }
+        if w == 0xd73f0911 && id == 23 && (i == 47 || i == 115) {
+            return jump(3, 43, &base);
+        }
+    }
+    if hi == 214 || hi == 215 || hi == 212 {
+        return no;
+    }
+    if w == 0xa9bf7bfd {
+        return [4, 16, 0];
+    }
+    if w == 0xa9be4ff4 {
+        return [4, 32, 0];
+    }
+    if w == 0xa8c17bfd {
+        return [5, 16, 0];
+    }
+    if w == 0xa8c24ff4 {
+        return [5, 32, 0];
+    }
+    if w % 1024 == 1023 && (hi == 209 || hi == 145) {
+        let size = (w / 1024) % 4096;
+        if size == 0 || size % 16 != 0 || (w / 4194304) % 2 != 0 {
+            return no;
+        }
+        if hi == 209 {
+            return [4, size, 0];
+        }
+        return [5, size, 0];
+    }
+    let call = w / 67108864 == 37;
+    let direct = w / 67108864 == 5 || call;
+    let mut dest = BAD;
+    if direct {
+        dest = target(pc, w % 67108864, 67108864);
+    } else if hi == 84 || hi == 52 || hi == 53 || hi == 180 || hi == 181 {
+        dest = target(pc, (w / 32) % 524288, 524288);
+    } else if hi == 54 || hi == 55 || hi == 182 || hi == 183 {
+        dest = target(pc, (w / 32) % 16384, 16384);
+    } else {
+        // The remaining instructions in these stamped ranges have been
+        // reviewed as straight line with no SP update.
+        return [0, extent(w), 0];
+    }
+    if dest == BAD {
+        return no;
+    }
+    if first <= dest && dest < first + b.words {
+        if call {
+            return no;
+        }
+        let where_to = base[id] + (dest - first);
+        if direct {
+            return [1, where_to, 0];
+        }
+        let decision = force(id, i, mode);
+        if decision == 1 {
+            return [1, where_to, 2];
+        }
+        if decision == 2 {
+            return [0, 0, 2];
+        }
+        return [2, where_to, 0];
+    }
+    if !direct {
+        return no;
+    }
+    let mut j = 0usize;
+    while j < a.len()
+        invariant j <= a.len()
+        decreases a.len() - j
+    {
+        if a[j].start / 4 == dest {
+            let t = if call { 3usize } else { 7usize };
+            return jump(t, j, &base);
+        }
+        j = j + 1;
+    }
+    if mode == 0 && dest >= 1024 && dest < 33554432 {
+        // A tail or a terminal call has no local continuation. Returning
+        // external calls retain the ordinary fallthrough as well.
+        if !call || i + 1 == b.words {
+            return [1, base[id] + i, 4 * dest];
+        }
+        return [0, 0, 4 * dest];
+    }
+    no
+}
+
+fn step(
+    k: &[u8],
+    boot: &[u8],
+    mode: usize,
+    pc: usize,
+    base: &[usize],
+    owned: &[usize],
+    a: &[Body],
+) -> [usize; 3] {
+    if pc >= owned.len() {
+        return [BAD; 3];
+    }
+    let id = owned[pc];
+    if id >= a.len() || id >= base.len() || base[id] > pc || pc >= 2048 {
+        return [BAD; 3];
+    }
+    let local = pc - base[id];
+    let b = a[id];
+    if id == 0 && local >= 128 {
+        let offsets = [12usize, 12, 12, 192, 160, 128, 208, 240, 176, 224, 312, 144];
+        let v = word(&k, 9599428 + 4 * (local - 128));
+        if local >= 140 || v != offsets[local - 128] || v > 312 {
+            return [BAD; 3];
+        }
+        let kind = if local == 139 { 1usize } else { 2usize };
+        return [kind, 45 + v / 4, 0];
+    }
+    if b.start > 30000000 {
+        return [BAD; 3];
+    }
+    let pos = b.start + local * 4;
+    let w = if provider(id) { word(&boot, pos) } else { word(&k, pos) };
+    decode(w, b, id, local, mode, &base, &a)
+}
+
+// The worklist is only a certificate producer. No unresolved escape
+// is treated as a leaf. A join must preserve both SP and the allowance.
+fn schedule(
+    pc: usize,
+    d: usize,
+    limit: usize,
+    p: &mut [Op],
+    b: &mut [usize],
+    q: &mut [usize],
+    tail: &mut usize,
+) -> bool {
+    if limit == BAD || pc >= p.len() || pc >= b.len() || d > limit {
+        return false;
+    }
+    if b[pc] != BAD {
+        return b[pc] == limit && p[pc].depth == d;
+    }
+    if tail >= q.len() {
+        return false;
+    }
+    b[pc] = limit;
+    p[pc] = Op { kind: 255, arg: 0, depth: d };
+    q[tail] = pc;
+    tail = tail + 1;
+    true
+}
+
+fn bind(
+    k: &[u8],
+    boot: &[u8],
+    a: &[Body],
+    ids: &[usize],
+    base: &mut [usize],
+    owned: &mut [usize],
+) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < ids.len()
+        invariant i <= ids.len()
+        decreases ids.len() - i
+    {
+        let id = ids[i];
+        if id != BAD {
+            if id >= a.len() || id >= base.len() || base[id] != BAD {
+                return 0;
+            }
+            let x = a[id];
+            let ok = if provider(id) { fingerprint(&boot, x, id) } else { fingerprint(&k, x, id) };
+            if !ok || x.words > 1024 {
+                return 0;
+            }
+            let size = if id == 0 { 140usize } else { x.words };
+            if n > owned.len() || size > owned.len() - n {
+                return 0;
+            }
+            base[id] = n;
+            let mut j = 0usize;
+            while j < size
+                invariant j <= size && n <= owned.len() && size <= owned.len() - n
+                decreases size - j
+            {
+                owned[n + j] = id;
+                j = j + 1;
+            }
+            n = n + size;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn walk(
+    k: &[u8],
+    boot: &[u8],
+    a: &[Body],
+    mode: usize,
+    base: &[usize],
+    owned: &[usize],
+    cap: usize,
+    p: &mut [Op],
+    b: &mut [usize],
+    g: &mut [Link],
+    sites: &mut [Site],
+) -> [usize; 5] {
+    let no = [0usize; 5];
+    let n = owned.len();
+    if n == 0 || n > 2048 || p.len() != n || b.len() != n {
+        return no;
+    }
+    let mut q = [0usize; 2048];
+    let mut tail = 0usize;
+    let first = schedule(0, 0, cap, &mut p, &mut b, &mut q, &mut tail);
+    if !first {
+        return no;
+    }
+    let mut head = 0usize;
+    let mut calls = 0usize;
+    let mut marks = 0usize;
+    let mut ends = 0usize;
+    while head < tail
+        invariant head <= 2048 && n <= 2048 && n == owned.len()
+        decreases 2048 - head
+    {
+        if head >= 2048 || calls > head || marks > head || ends > head {
+            return no;
+        }
+        let pc = q[head];
+        if pc >= n || pc >= p.len() || pc >= b.len() || p[pc].kind != 255 {
+            return no;
+        }
+        let v = step(&k, &boot, mode, pc, &base, &owned, &a);
+        let t = v[0];
+        let arg = v[1];
+        let d = p[pc].depth;
+        let limit = b[pc];
+        if t > 7 || d > limit || limit > cap {
+            return no;
+        }
+        if v[2] == 2 {
+            if mode == 0 {
+                return no;
+            }
+            marks = marks + 1;
+        } else if v[2] > 2 {
+            if mode != 0 || pc >= g.len() || marks >= sites.len() {
+                return no;
+            }
+            let held = cap - (limit - d);
+            sites[marks] = Site { pc: pc, target: v[2], held: held };
+            g[pc] = Link { target: v[2], rank: marks };
+            marks = marks + 1;
+        }
+        p[pc] = Op { kind: t as u8, arg: arg, depth: d };
+        if t == 6 {
+            ends = ends + 1;
+        }
+        if t == 1 || t == 2 || t == 3 || t == 7 {
+            let nested = t == 3 || t == 7;
+            if nested {
+                calls = calls + 1;
+            }
+            let child = if nested { 0usize } else { d };
+            let grant = if nested { limit - d } else { limit };
+            let edge = schedule(arg, child, grant, &mut p, &mut b, &mut q, &mut tail);
+            if !edge {
+                return no;
+            }
+        }
+        if t != 1 && t < 6 {
+            if pc + 1 >= n || owned[pc + 1] != owned[pc] {
+                return no;
+            }
+            let mut next = d;
+            if t == 4 {
+                if arg > limit - d {
+                    return no;
+                }
+                next = d + arg;
+            }
+            if t == 5 {
+                if arg > d {
+                    return no;
+                }
+                next = d - arg;
+            }
+            let fall = schedule(pc + 1, next, limit, &mut p, &mut b, &mut q, &mut tail);
+            if !fall {
+                return no;
+            }
+        }
+        head = head + 1;
+    }
+    // Unreached entries are isolated returns. A reached but unprocessed
+    // placeholder has kind 255 and the independent validator rejects it.
+    if ends == 0 || !certify(&p, &b, cap) {
+        return no;
+    }
+    return [head, b[0], calls, marks, ends];
+}
+
+fn project(
+    k: &[u8],
+    boot: &[u8],
+    slot: usize,
+    mode: usize,
+    cap: usize,
+    conditioned: bool,
+    p: &mut [Op],
+    b: &mut [usize],
+) -> [usize; 5] {
+    let no = [0usize; 5];
+    if k.len() != 17105392 || !header(&k) || cap == BAD {
+        return no;
+    }
+    let id = root(slot, mode);
+    if id >= 37 {
+        return no;
+    }
+    let a = catalog();
+    if !entry(&k, slot, a[id]) {
+        return no;
+    }
+    if (id == 7 || id == 8) && !bindings(&k, &boot, &a) {
+        return no;
+    }
+    let ids = plan(id, mode);
+    let mut base = [BAD; 47];
+    let mut owned = [BAD; 2048];
+    let n = bind(&k, &boot, &a, &ids, &mut base, &mut owned);
+    if n == 0 || n > 2048 {
+        return no;
+    }
+    if n > p.len() || n > b.len() {
+        return no;
+    }
+    let selected = if conditioned { mode } else { 0usize };
+    let mut g = [Link { target: 0, rank: 0 }; 1];
+    let mut t = [Site { pc: 0, target: 0, held: 0 }; 1];
+    let result_row = walk(
+        &k,
+        &boot,
+        &a,
+        selected,
+        &base,
+        &owned[0..n],
+        cap,
+        &mut p[0..n],
+        &mut b[0..n],
+        &mut g[0..0],
+        &mut t[0..0],
+    );
+    if result_row[0] > 2048 || result_row[1] != cap || result_row[4] == 0 {
+        return no;
+    }
+    result_row
+}
+
+pub fn fits(cap: usize, live: usize, room: usize) -> bool {
+    live <= room && cap <= room - live
+}
+
+pub fn certify(p: &[Op], b: &[usize], cap: usize) -> bool {
+    flow::certify(&p, &b) && b[0] <= cap
+}
+
+// Repeat the same worklist without any guard-based branch reductions.
+// Every conditional branch must retain both successors.
+pub fn unguarded(k: &[u8], boot: &[u8], slot: usize, mode: usize, cap: usize) -> bool {
+    if k.len() != 17105392 || mode == 0 {
+        return false;
+    }
+    let mut p = [Op { kind: 6, arg: 0, depth: 0 }; 2048];
+    let mut b = [BAD; 2048];
+    let x = project(&k, &boot, slot, mode, cap, false, &mut p, &mut b);
+    x[0] != 0 && x[3] == 0
+}
+
+pub fn inspect(k: &[u8], boot: &[u8], slot: usize, mode: usize, cap: usize) -> [usize; 5] {
+    if k.len() != 17105392 || cap == BAD {
+        return [0usize; 5];
+    }
+    let mut p = [Op { kind: 6, arg: 0, depth: 0 }; 2048];
+    let mut b = [BAD; 2048];
+    let x = project(&k, &boot, slot, mode, cap, true, &mut p, &mut b);
+    if x[0] > 2048 || x[1] != cap || x[4] == 0 {
+        return [0usize; 5];
+    }
+    x
+}
+
+fn transfer_cases() -> bool {
+    let a = catalog();
+    let mut base = [BAD; 47];
+    base[21] = 7;
+    let x = decode(0xd71f0a11, a[8], 8, 6, 7, &base, &a);
+    let y = decode(0xd73f0951, a[7], 7, 18, 8, &base, &a);
+    base[8] = 0;
+    let z = decode(0xd71f0a11, a[8], 8, 6, 7, &base, &a);
+    let w = decode(0xd4200020, a[8], 8, 6, 7, &base, &a);
+    x[0] == BAD && y[0] == BAD && z[0] == 7 && z[1] == 7 && w[0] == BAD
+}
+fn profiles() -> bool {
+    let mut i = 0usize;
+    let a = catalog();
+    while i < 47
+        invariant i <= 47
+        decreases 47 - i
+    {
+        let mut j = 0usize;
+        let n = a[i].words;
+        while j < n
+            invariant j <= n
+            decreases n - j
+        {
+            if force(i, j, 0) != 0 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    root(75, 6) == BAD
+        && root(544, 7) == BAD
+        && root(372, 7) == 8
+        && root(24, 14) == 27
+        && root(89, 3) == 2
+}
+example transfer_cases() admits true;
+example profiles() admits true;
+
+// Export a reusable normalized certificate. Reinitialize all rows, even
+// on a shorter second query. The independent final check deliberately
+// sees the very same full slices that a downstream proof receives.
+pub fn audit(
+    k: &[u8],
+    boot: &[u8],
+    slot: usize,
+    e: Evidence,
+    cap: usize,
+    live: usize,
+    room: usize,
+    p: &mut [Op],
+    b: &mut [usize],
+) -> usize {
+    let mode = guard::select(e);
+    if mode == 0
+        || root(slot, mode) >= 37
+        || !fits(cap, live, room)
+        || cap == BAD
+        || p.len() == 0
+        || p.len() > 2048
+        || b.len() != p.len() {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && p.len() == b.len()
+        decreases p.len() - i
+    {
+        p[i] = Op { kind: 6, arg: 0, depth: 0 };
+        b[i] = BAD;
+        i = i + 1;
+    }
+    let x = project(&k, &boot, slot, mode, cap, true, &mut p, &mut b);
+    if x[0] == 0 || x[1] != cap || !certify(&p, &b, cap) {
+        return 0;
+    }
+    if b[0] != cap {
+        return 0;
+    }
+    mode
+}
+
+fn empty_graph() -> bool {
+    let mut p = [Op { kind: 6, arg: 0, depth: 0 }; 1];
+    let mut b = [0usize; 1];
+    let e = Evidence::Advice(0, 2);
+    let data = [0u8; 1];
+    let x = audit(&data, &data, 75, e, 64, 0, 64, &mut p, &mut b);
+    let y = audit(&data, &data, 75, e, 64, 1, 64, &mut p, &mut b);
+    let z = audit(&data, &data, 75, Evidence::Advice(8, 1), 64, 0, 64, &mut p, &mut b);
+    x == 0 && y == 0 && z == 0
+}
+example empty_graph() admits true;
+
+// Choose only a handler entry. The subsequently decoded graph always
+// uses mode zero, regardless of the arguments of the syscall.
+fn start(slot: usize) -> usize {
+    if slot == 75 {
+        return 0;
+    }
+    if slot == 89 {
+        return 2;
+    }
+    if slot == 179 {
+        return 5;
+    }
+    if slot == 312 {
+        return 7;
+    }
+    if slot == 372 {
+        return 8;
+    }
+    if slot == 515 {
+        return 9;
+    }
+    if slot == 544 {
+        return 10;
+    }
+    if slot == 516 {
+        return 11;
+    }
+    root(slot, 14)
+}
+
+pub fn explore(
+    k: &[u8],
+    boot: &[u8],
+    slot: usize,
+    cap: usize,
+    closed: bool,
+    p: &mut [Op],
+    b: &mut [usize],
+    g: &mut [Link],
+    t: &mut [Site],
+) -> [usize; 5] {
+    let no = [0usize; 5];
+    let id = start(slot);
+    if id >= 37
+        || k.len() != 17105392
+        || !header(&k)
+        || cap == BAD
+        || p.len() > 2048
+        || p.len() != g.len()
+        || p.len() != b.len() {
+        return no;
+    }
+    let a = catalog();
+    if !entry(&k, slot, a[id]) || ((id == 7 || id == 8) && !bindings(&k, &boot, &a)) {
+        return no;
+    }
+    let ids = plan(id, 0);
+    let mut base = [BAD; 47];
+    let mut owned = [BAD; 2048];
+    let n = bind(&k, &boot, &a, &ids, &mut base, &mut owned);
+    if n == 0 || n > 2048 || n > p.len() {
+        return no;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && p.len() == b.len() && p.len() == g.len()
+        decreases p.len() - i
+    {
+        p[i] = Op { kind: 6, arg: 0, depth: 0 };
+        b[i] = BAD;
+        g[i] = Link { target: 0, rank: 0 };
+        i = i + 1;
+    }
+    let v = walk(
+        &k,
+        &boot,
+        &a,
+        0,
+        &base,
+        &owned[0..n],
+        cap,
+        &mut p[0..n],
+        &mut b[0..n],
+        &mut g[0..n],
+        &mut t,
+    );
+    if v[0] == 0 || v[1] != cap || !paths::verify(&p, &b, &g, &t, v[3], closed) {
+        return no;
+    }
+    if b[0] != cap {
+        return no;
+    }
+    v
+}
+
+// Preserve every alternative, including loop back edges, when no
+// route was supplied. An unlinked call has both a precise target
+// and a local continuation. A terminal transfer has no fallthrough.
+fn boundary_cases() -> bool {
+    let a = catalog();
+    let mut b = [BAD; 47];
+    b[21] = 7;
+    b[13] = 90;
+    b[23] = 160;
+    b[43] = 1800;
+    let x = decode(0xb4000120, a[21], 21, 6, 0, &b, &a);
+    let y = decode(0xd4200020, a[21], 21, 15, 0, &b, &a);
+    let z = decode(0xd73f0911, a[23], 23, 47, 0, &b, &a);
+    let call = decode(0x94000040, a[13], 13, 35, 0, &b, &a);
+    let stop = decode(0x94000040, a[13], 13, 36, 0, &b, &a);
+    let other = decode(0x94000040, a[13], 13, 36, 14, &b, &a);
+    let back = decode(0x54ffffe1, a[13], 13, 10, 0, &b, &a);
+    let bad = decode(0xd4200000, a[13], 13, 10, 0, &b, &a);
+    x[0] == 2
+        && x[1] == 22
+        && y[0] == 1
+        && y[1] == 22
+        && y[2] == 4
+        && z[0] == 3
+        && z[1] == 1800
+        && call[0] == 0
+        && call[2] == 0x3eddd8
+        && stop[0] == 1
+        && stop[1] == 126
+        && stop[2] == 0x3edddc
+        && other[0] == BAD
+        && back[0] == 2
+        && back[1] == 99
+        && bad[0] == BAD
+}
+example boundary_cases() admits true;

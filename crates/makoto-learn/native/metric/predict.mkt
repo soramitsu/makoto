@@ -1,0 +1,63 @@
+// The leading part of each layer contains similarities to learned
+// landmarks. The second part mixes those similarities into state updates.
+const LIMIT: usize = 24;
+const STORE: usize = 49152;
+
+#[derive(Copy)]
+struct Layer {
+    column: usize,
+    levels: usize,
+    left: usize,
+    right: usize,
+    rank: usize,
+    offset: usize,
+}
+
+struct Frozen {
+    count: usize,
+    used: usize,
+    layers: [Layer; LIMIT],
+    params: [u64; STORE],
+}
+
+fn empty_model() -> Frozen {
+    let blank = Layer { column: 0, levels: 0, left: 0, right: 0, rank: 0, offset: 0 };
+    Frozen { count: 0, used: 0, layers: [blank; LIMIT], params: [0; STORE] }
+}
+
+// Tokens serve only as opaque indices. No arithmetic relates two token IDs.
+fn predict(model: &Frozen, row: &[u8; TOKENS]) -> u64 {
+    let mut state = [0u64; CAP];
+    state[0] = 1;
+    if model.count == 0 { return model.params[0]; }
+    if model.count > LIMIT { return MODULUS; }
+    for stage in 0usize..model.count {
+        let layer = model.layers[stage];
+        let col = layer.column;
+        let a = layer.left;
+        let b = layer.right;
+        let k = layer.rank;
+        if col >= TOKENS || a > CAP || b > CAP || k > CAP { return MODULUS; }
+        let id = row[col] as usize;
+        if id >= layer.levels { return MODULUS; }
+        let start = layer.offset +% id *% k;
+        let mut cursor = layer.offset +% layer.levels *% k;
+        let mut next = [0u64; CAP];
+        for m in 0usize..k {
+            let entry = start +% m;
+            if entry >= STORE { return MODULUS; }
+            let similarity = model.params[entry];
+            for i in 0usize..a {
+                let weight = times(state[i], similarity);
+                for j in 0usize..b {
+                    let index = cursor;
+                    if index >= STORE { return MODULUS; }
+                    next[j] = plus(next[j], times(weight, model.params[index]));
+                    cursor = index +% 1;
+                }
+            }
+        }
+        state = next;
+    }
+    state[0]
+}

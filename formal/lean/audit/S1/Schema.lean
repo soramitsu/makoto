@@ -496,7 +496,8 @@ private def HostOp.wire : Wire HostOp where
     | .PathStat => .str "PathStat"
     | .SignalWait => .str "SignalWait"
 
-example (op : HostOp) : HostOp.wire.read (HostOp.wire.emit op) = some op := by
+theorem host_roundtrip (op : HostOp) :
+    HostOp.wire.read (HostOp.wire.emit op) = some op := by
   cases op <;> rfl
 
 private def Intrinsic.wire : Wire Intrinsic where
@@ -1356,6 +1357,7 @@ private def Func.wire : Wire Func where
     (← flag.get j "public"),
     (← flag.get j "test"),
     (← flag.defaulted j "inline_always" false),
+    (← flag.defaulted j "clear_registers" false),
     (← (vec text).defaulted j "contract_cases" []),
     (← (vec Param.wire).get j "params"),
     (← (Ty.wire depth).get j "ret"),
@@ -1371,6 +1373,7 @@ private def Func.wire : Wire Func where
     (← Span.wire.get j "span")⟩
   emit := fun x => .obj (List.reduceOption [
     some ("body", (opt (vec (Stmt.wire depth))).emit x.body),
+    if x.clearRegisters then some ("clear_registers", flag.emit x.clearRegisters) else none,
     if !x.contractCases.isEmpty then some ("contract_cases", (vec text).emit x.contractCases) else none,
     some ("decreases", (vec (Spec.wire depth)).emit x.decreases),
     some ("effects", (vec Effect.wire).emit x.effects),
@@ -1549,7 +1552,7 @@ theorem function_table (h : decode j = some p) :
 theorem local_table (f : Func) :
     field f.json "locals" = some (.arr (f.locals.map LocalDecl.json)) := by
   dsimp only [Func.json, Func.wire]
-  cases e : f.contractCases.isEmpty <;> cases b : f.inlineAlways <;> rfl
+  cases f.clearRegisters <;> cases f.contractCases.isEmpty <;> cases f.inlineAlways <;> rfl
 
 theorem parameter {i : Nat} {f : Func} (h : decode j = some p) (atFn : p.fns[i]? = some f)
     {a : Param} (arg : a ∈ f.params) :
@@ -1585,7 +1588,7 @@ theorem signature (f : Func) :
     field f.json "ensures" = some (.arr (f.ensures.map Clause.json)) ∧
     field f.json "ret" = some f.ret.json := by
   dsimp only [Func.json, Func.wire]
-  cases a : f.contractCases.isEmpty <;> cases b : f.inlineAlways <;>
+  cases f.clearRegisters <;> cases a : f.contractCases.isEmpty <;> cases b : f.inlineAlways <;>
     cases c : f.mayDiverge <;> exact ⟨rfl,rfl,rfl⟩
 
 namespace Controls
@@ -1628,6 +1631,7 @@ private def func : Func where
   isPublic := true
   test := false
   inlineAlways := true
+  clearRegisters := false
   contractCases := ["ok"]
   params := [⟨0,.RefMut⟩]
   ret := .Unit
@@ -1646,6 +1650,11 @@ private def library (f : Func) : Program :=
   ⟨"pkg",["file"],[],[],[],[],[f],[],none⟩
 
 example : decode (encode (library func)) = some (library func) := by core_refl
+example : decode (encode (library {func with inlineAlways := false, clearRegisters := true})) =
+    some (library {func with inlineAlways := false, clearRegisters := true}) := by core_refl
+example : field func.json "clear_registers" = none := by core_refl
+example : field ({func with clearRegisters := true} : Func).json "clear_registers" =
+    some (.bool true) := by core_refl
 example : decode (encode {library func with entry := some 1}) = none := by core_refl
 example : decode (encode (library {func with locals := []})) = none := by core_refl
 example : decode (encode (library {func with params := func.params ++ func.params})) =

@@ -1,0 +1,518 @@
+use orbits::Pair;
+use orbits::Edge;
+use orbits::Orbit;
+
+#[derive(Copy)]
+pub struct Sample {
+    pub before: i64,
+    pub after: i64,
+}
+
+pub fn times(d: i128, p: usize, q: usize) -> Option<i128>
+    ensures match result {
+        Some(x) => x == d * q,
+        None => true,
+    };
+example times(2, 1, 7) admits Some(14);
+example times(-1, 1, 4) forbids Some(4);
+
+pub spec fn input(log: Seq<Edge>, seen: Seq<Sample>, w: int, delta: Seq<i64>, j: int) -> bool {
+    if w <= 0 || j < 0 || j >= seen.len() {
+        false
+    } else {
+        let i = j / w;
+        if i < 0 || i >= log.len() {
+            false
+        } else {
+            let k = (log[i].before as int) * w + j % w;
+            if k < 0 || k >= delta.len() {
+                false
+            } else {
+                delta[k] == (seen[j].after as int) - (seen[j].before as int)
+            }
+        }
+    }
+}
+
+pub fn learn(
+    log: &[Edge],
+    seen: &[Sample],
+    w: usize,
+    m: &mut [usize],
+    delta: &mut [i64],
+    witness: &mut [usize],
+) -> bool
+    ensures result ==> w > 0 && m.len() > 0 && witness.len() == m.len()
+    ensures result ==> seen.len() == log.len() * (w as int) && delta.len() == m.len() * (w as int)
+    ensures result ==> forall |j in 0..m.len()| orbits::supported(log, witness, m, j)
+    ensures result ==> forall |j in 0..log.len()| orbits::observed(log, m, j)
+    ensures result ==> forall |j in 0..seen.len()| input(log, seen, w as int, delta, j);
+example learn(
+    [Edge { before: 0, after: 0 }],
+    [Sample { before: -2, after: 3 }],
+    1,
+    [9] => [0],
+    [9] => [5],
+    [9] => [0],
+) admits true;
+example learn([], [], 1, [] => [], [] => [], [] => []) forbids true;
+
+pub spec fn increment(d: Seq<i64>, w: int, row: int, c: int) -> int {
+    let k = row * w + c;
+    if k < 0 || k >= d.len() { 0 } else { d[k] as int }
+}
+
+pub spec fn carry(t: Seq<Pair>, cols: int, d: Seq<i64>, w: int, start: int, c: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        carry(t, cols, d, w, start, c, n - 1)
+            + increment(d, w, orbits::teacher(t, cols, start, n - 1), c)
+    }
+}
+
+pub spec fn total(m: Seq<usize>, d: Seq<i64>, w: int, start: int, c: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        total(m, d, w, start, c, n - 1) + increment(d, w, orbits::simulated(m, start, n - 1), c)
+    }
+}
+
+// Cache row 0 is zero. Each subsequent row adds all increments
+// selected by the same old control state.
+pub spec fn prefix_cell(path: Seq<usize>, d: Seq<i64>, w: int, b: Seq<i128>, j: int) -> bool {
+    if w <= 0 || j < 0 || j >= b.len() {
+        false
+    } else if j < w {
+        b[j] == 0
+    } else {
+        let row = j / w - 1;
+        if row < 0 || row >= path.len() {
+            false
+        } else {
+            b[j] == b[j - w] + increment(d, w, path[row] as int, j % w)
+        }
+    }
+}
+
+/// Return a zero-size descriptor on failure. Cache must fit the orbit
+/// and a final row after its closing transition.
+pub fn prepare(
+    t: &[Pair],
+    cols: usize,
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    b: &mut [i128],
+) -> Orbit
+    ensures result.size > 0 ==> w > 0 && d.len() == m.len() * (w as int) && d.len() == delta.len()
+    ensures result.size > 0 ==> forall |k in 0..d.len()| d[k] == delta[k]
+    ensures result.size > 0 ==> orbits::shape(t.len(), cols as int) && t.len() == m.len()
+    ensures result.size > 0 ==> orbits::closed(m, start as int, path, result)
+    ensures result.size > 0 ==> forall |i in 0..m.len()| orbits::mapped(t, cols as int, m, i)
+    ensures result.size > 0 ==> forall |j in 1..result.size| orbits::hop(m, path, j - 1, j)
+    ensures result.size > 0 ==> (result.size + 1) * (w as int) <= b.len()
+    ensures result.size > 0
+        ==> forall |j in 0..(result.size + 1) * (w as int)| prefix_cell(path, d, w as int, b, j);
+example prepare(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [4],
+    1,
+    [0],
+    [4],
+    0,
+    [9] => [0],
+    [9] => [0],
+    [7, 7] => [0, 4],
+) admits Orbit { size: 1, entry: 0 };
+example prepare(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [4],
+    1,
+    [0],
+    [3],
+    0,
+    [9] => [9],
+    [9] => [9],
+    [7, 7] => [7, 7],
+) forbids Orbit { size: 1, entry: 0 };
+
+pub spec fn cell(b: Seq<i128>, w: int, row: int, c: int) -> int {
+    let j = row * w + c;
+    if j < 0 || j >= b.len() { 0 } else { b[j] as int }
+}
+
+pub spec fn gain(b: Seq<i128>, w: int, o: Orbit, c: int) -> int {
+    cell(b, w, o.size as int, c) - cell(b, w, o.entry as int, c)
+}
+
+pub spec fn jump(b: Seq<i128>, w: int, o: Orbit, n: int, c: int) -> int {
+    let i = orbits::position(o, n);
+    if n < o.size || o.entry >= o.size {
+        cell(b, w, i, c)
+    } else {
+        cell(b, w, i, c) + ((n - o.entry) / (o.size - o.entry)) * gain(b, w, o, c)
+    }
+}
+
+/// Read one channel in constant time from a previously verified cache.
+pub fn forecast(b: &[i128], w: usize, o: Orbit, n: usize, c: usize, seed: i64) -> Option<i128>
+    ensures match result {
+        Some(x) => c < w
+            && o.entry < o.size
+            && (o.size + 1) * (w as int) <= b.len()
+            && x == seed + jump(b, w as int, o, n as int, c as int),
+        None => true,
+    };
+example forecast([0, 5, 7, 6], 1, Orbit { size: 3, entry: 1 }, 9, 0, 2) admits Some(11);
+example forecast([0, 5, 7, 6], 1, Orbit { size: 3, entry: 1 }, 9, 0, 2) forbids Some(7);
+
+/// Reuse the position and quotient when forecasting an entire vector.
+pub fn vector(b: &[i128], o: Orbit, n: usize, seed: &[i64], out: &mut [i128]) -> bool
+    ensures result ==> seed.len() == out.len() && seed.len() > 0 && o.entry < o.size
+    ensures result ==> (o.size + 1) * seed.len() <= b.len()
+    ensures result
+        ==> forall |c in 0..seed.len()| out[c] == seed[c] + jump(b, seed.len(), o, n as int, c);
+example vector(
+    [0, 0, 2, -1],
+    Orbit { size: 1, entry: 0 },
+    4,
+    [8, 9],
+    [0, 0] => [16, 5],
+) admits true;
+example vector([], Orbit { size: 1, entry: 0 }, 4, [8, 9], [0, 0] => [0, 0]) forbids true;
+
+/// Execute the learned transition table one update at a time.
+pub fn run(
+    m: &[usize],
+    delta: &[i64],
+    w: usize,
+    start: usize,
+    n: usize,
+    c: usize,
+    seed: i64,
+) -> Option<i128>
+    ensures match result {
+        Some(v) => c < w
+            && start < m.len()
+            && delta.len() == m.len() * (w as int)
+            && v == seed + total(m, delta, w as int, start as int, c as int, n as int),
+        None => true,
+    };
+example run([1, 0], [4, -1, 0, -2], 2, 0, 3, 1, 5) admits Some(1);
+example run([1, 0], [4, -1, 0, -2], 2, 0, 3, 1, 5) forbids Some(5);
+
+/// Recheck all inputs before predicting. Use forecast for repeated queries.
+pub fn certified(
+    t: &[Pair],
+    cols: usize,
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    b: &mut [i128],
+    n: usize,
+    c: usize,
+    seed: i64,
+) -> Option<i128>
+    ensures match result {
+        Some(x) => c < w
+            && start < t.len()
+            && x == seed + carry(t, cols as int, d, w as int, start as int, c as int, n as int),
+        None => true,
+    };
+example certified(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [2],
+    1,
+    [0],
+    [2],
+    0,
+    [8] => [0],
+    [8] => [0],
+    [7, 7] => [0, 2],
+    1,
+    0,
+    -3,
+) admits Some(-1);
+example certified([], 1, [], 1, [], [], 0, [] => [], [] => [], [] => [], 1, 0, 1) forbids Some(2);
+
+/// Narrow only at the API boundary. Intermediate carries can exceed i64.
+pub fn narrow(v: i128) -> Option<i64>
+    ensures match result {
+        Some(x) => v == x,
+        None => v < i64::MIN || v > i64::MAX,
+    };
+example narrow(-9) admits Some(-9);
+example narrow(9223372036854775808) forbids Some(0);
+example narrow(-9223372036854775809) admits None;
+
+example learn(
+    [Edge { before: 0, after: 0 }, Edge { before: 0, after: 0 }],
+    [Sample { before: -1, after: 2 }, Sample { before: 5, after: 8 }],
+    1,
+    [8] => [0],
+    [9] => [3],
+    [0] => [1],
+) admits true;
+example learn(
+    [Edge { before: 0, after: 0 }, Edge { before: 0, after: 0 }],
+    [Sample { before: -1, after: 2 }, Sample { before: 5, after: 9 }],
+    1,
+    [8] => [0],
+    [9] => [4],
+    [0] => [1],
+) admits false;
+example learn(
+    [Edge { before: 0, after: 0 }],
+    [],
+    1,
+    [0] => [0],
+    [2] => [2],
+    [0] => [0],
+) admits false;
+example learn(
+    [Edge { before: 0, after: 1 }],
+    [Sample { before: 1, after: 3 }],
+    1,
+    [8] => [8],
+    [9] => [9],
+    [0] => [0],
+) admits false;
+example learn(
+    [Edge { before: 0, after: 0 }],
+    [Sample { before: 1, after: 3 }],
+    1,
+    [8] => [8],
+    [] => [],
+    [0] => [0],
+) admits false;
+example learn(
+    [Edge { before: 0, after: 0 }],
+    [Sample { before: 1, after: 3 }],
+    0,
+    [8] => [8],
+    [9] => [9],
+    [0] => [0],
+) admits false;
+example learn(
+    [Edge { before: 0, after: 0 }],
+    [Sample { before: 1, after: 3 }],
+    1,
+    [8, 8] => [8, 8],
+    [9, 9] => [9, 9],
+    [0, 0] => [0, 0],
+) admits false;
+example prepare(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [5],
+    1,
+    [0],
+    [5],
+    0,
+    [9] => [0],
+    [9] => [0],
+    [7] => [7],
+) admits Orbit { size: 0, entry: 0 };
+example prepare(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [5],
+    1,
+    [0],
+    [],
+    0,
+    [9] => [9],
+    [9] => [9],
+    [7] => [7],
+) admits Orbit { size: 0, entry: 0 };
+example prepare(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [5],
+    1,
+    [0],
+    [5],
+    1,
+    [9] => [9],
+    [9] => [9],
+    [7] => [7],
+) admits Orbit { size: 0, entry: 0 };
+example prepare(
+    [Pair { x: 0, y: 0 }, Pair { x: 0, y: 1 }],
+    2,
+    [5, 8],
+    1,
+    [0, 1],
+    [5, 7],
+    0,
+    [9, 9] => [9, 9],
+    [9, 9] => [9, 9],
+    [7, 7] => [7, 7],
+) admits Orbit { size: 0, entry: 0 };
+example prepare(
+    [Pair { x: 0, y: 0 }, Pair { x: 0, y: 0 }],
+    2,
+    [5, 8],
+    1,
+    [0, 1],
+    [5, 8],
+    0,
+    [9, 9] => [0, 9],
+    [9, 9] => [0, 9],
+    [7, 7] => [7, 7],
+) admits Orbit { size: 0, entry: 0 };
+
+example times(3, 0, 3) admits None;
+example times(9223372036854775808, 1, 9) admits None;
+example times(9223372036854775808, 2, 9) admits Some(83010348331692982272);
+example times(-9223372036854775809, 2, 9) admits Some(-83010348331692982281);
+example times(9223372036854775808, 2, usize::MAX) admits None;
+example forecast([0, 5, 7, 6], 1, Orbit { size: 3, entry: 1 }, 0, 0, -8) admits Some(-8);
+example forecast([0, 5, 7, 6], 1, Orbit { size: 3, entry: 1 }, 3, 0, 0) admits Some(6);
+example forecast([0, -2, 0], 1, Orbit { size: 2, entry: 0 }, usize::MAX, 0, -3) admits Some(-5);
+example forecast(
+    [0, 1],
+    1,
+    Orbit { size: 1, entry: 0 },
+    usize::MAX,
+    0,
+    1,
+) admits Some(18446744073709551616);
+example forecast([0, 1], 1, Orbit { size: 1, entry: 1 }, 3, 0, 1) admits None;
+example forecast([0, 1], 1, Orbit { size: usize::MAX, entry: 1 }, 3, 0, 1) admits None;
+example forecast([0, 1], 1, Orbit { size: 1, entry: 0 }, 1, 1, 1) admits None;
+example forecast([0], 1, Orbit { size: 1, entry: 0 }, 1, 0, 1) admits None;
+example vector([0, 0, 2, -1], Orbit { size: 1, entry: 0 }, 4, [8, 9], [0] => [0]) admits false;
+example vector([0, 0, 2, -1], Orbit { size: 1, entry: 0 }, 0, [8, 9], [0, 0] => [8, 9]) admits true;
+example run([0], [1], 1, 1, 0, 0, 0) admits None;
+example run([1], [1], 1, 0, 1, 0, 0) admits None;
+example run([0], [1], 1, 0, 1, 1, 0) admits None;
+example run([0], [], 1, 0, 1, 0, 0) admits None;
+example run([0], [1], 1, 0, 0, 0, 7) admits Some(7);
+example certified(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [2],
+    1,
+    [0],
+    [2],
+    0,
+    [8] => [8],
+    [8] => [8],
+    [7, 7] => [7, 7],
+    1,
+    1,
+    -3,
+) admits None;
+
+/// Validate an imported control path and prefix cache before reuse.
+pub fn verifies(
+    t: &[Pair],
+    cols: usize,
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    start: usize,
+    path: &[usize],
+    o: Orbit,
+    b: &[i128],
+) -> bool
+    ensures result ==> w > 0 && d.len() == m.len() * (w as int) && d.len() == delta.len()
+    ensures result ==> forall |k in 0..d.len()| d[k] == delta[k]
+    ensures result ==> orbits::shape(t.len(), cols as int) && t.len() == m.len()
+    ensures result ==> orbits::closed(m, start as int, path, o)
+    ensures result ==> forall |i in 0..m.len()| orbits::mapped(t, cols as int, m, i)
+    ensures result ==> forall |j in 1..o.size| orbits::hop(m, path, j - 1, j)
+    ensures result ==> (o.size + 1) * (w as int) <= b.len()
+    ensures result
+        ==> forall |j in 0..(o.size + 1) * (w as int)| prefix_cell(path, d, w as int, b, j);
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [3],
+    1,
+    [0],
+    [3],
+    0,
+    [0],
+    Orbit { size: 1, entry: 0 },
+    [0, 3],
+) admits true;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [3],
+    1,
+    [0],
+    [3],
+    0,
+    [0],
+    Orbit { size: 1, entry: 0 },
+    [0, 2],
+) forbids true;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [3],
+    1,
+    [0],
+    [3],
+    0,
+    [0],
+    Orbit { size: 1, entry: 0 },
+    [1, 4],
+) admits false;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [3],
+    1,
+    [0],
+    [3],
+    0,
+    [0],
+    Orbit { size: 1, entry: 0 },
+    [0],
+) admits false;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [3],
+    1,
+    [0],
+    [3],
+    0,
+    [1],
+    Orbit { size: 1, entry: 0 },
+    [0, 3],
+) admits false;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [3],
+    1,
+    [0],
+    [4],
+    0,
+    [0],
+    Orbit { size: 1, entry: 0 },
+    [0, 3],
+) admits false;

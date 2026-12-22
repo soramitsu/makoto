@@ -26,7 +26,7 @@ PROVIDER = {"crypto", "tls"}
 GROUPS = {"reviewed": CONSOLE | SERVICES, "provider": PROVIDER}
 COUNTS = {"transfer": 28, "search": 53, "divrem": 42, "mask": 11, "codec": 52,
           "fill": 54, "ledger": 77, "octet": 11, "workspace": 80, "pair": 20,
-          "gate": 8, "files": 16, "echo": 233, "crypto": 43, "tls": 113}
+          "gate": 8, "files": 16, "echo": 233, "crypto": 43, "tls": 119}
 REVIEWS = approval.REVIEWS
 
 

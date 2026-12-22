@@ -1,0 +1,177 @@
+#[derive(Copy)]
+pub struct Op {
+    pub tag: usize,
+    pub dest: usize,
+    pub coefficient: i128,
+}
+
+spec fn magnitude(n: int) -> int {
+    if n < 0 { -n } else { n }
+}
+
+pub spec fn start(w: int, j: int) -> int
+    decreases j
+{
+    if j <= 0 { 0 } else { start(w, j - 1) + w }
+}
+
+pub spec fn cell(x: Seq<i128>, w: int, row: int, k: int, n: int) -> int
+    decreases n
+{
+    if k < 0 || k >= w { 0 }
+    else if n <= 0 {
+        let offset = start(w, row) + k;
+        if offset < 0 || offset >= x.len() { 0 } else { x[offset] as int }
+    } else {
+        cell(x, w, row, k, n - 1) + cell(x, w, row, k + 1, n - 1)
+    }
+}
+
+spec fn input(tag: int, x: Seq<i128>, w: int, k: int, n: int) -> int {
+    if tag >= 2 { cell(x, w, tag - 2, k, n) }
+    else if k == 0 { n } else if k == 1 { 1 } else { 0 }
+}
+
+spec fn literal(op: Op, out: int) -> int {
+    if op.dest == out { op.coefficient as int } else { 0 }
+}
+
+spec fn part(code: Seq<Op>, i: int, x: Seq<i128>, w: int, out: int, n: int, term: bool) -> int
+    decreases i
+{
+    if i <= 0 { 0 } else if i > code.len() { 0 }
+    else {
+        let op = code[i - 1];
+        if op.tag == 0 {
+            if term { literal(op, out) }
+            else { part(code, i - 1, x, w, out, n, false) + part(code, i - 1, x, w, out, n, true) }
+        } else {
+            if term { part(code, i - 1, x, w, out, n, true) * input(op.tag as int, x, w, 0, n) }
+            else { part(code, i - 1, x, w, out, n, false) }
+        }
+    }
+}
+
+spec fn diff(code: Seq<Op>, i: int, x: Seq<i128>, w: int, out: int, term: bool, k: int, n: int) -> int
+    decreases k
+{
+    if k <= 0 {
+        part(code, i, x, w, out, n, term)
+    } else {
+        diff(code, i, x, w, out, term, k - 1, n + 1) - diff(code, i, x, w, out, term, k - 1, n)
+    }
+}
+
+// r further differences of (the order-a difference of the partial
+// monomial) times (the order-b difference of its next factor).
+spec fn product(code: Seq<Op>, i: int, x: Seq<i128>, w: int, out: int, tag: int,
+                a: int, b: int, r: int, n: int) -> int
+    decreases r
+{
+    if r <= 0 { diff(code, i, x, w, out, true, a, n) * input(tag, x, w, b, n) }
+    else {
+        product(code, i, x, w, out, tag, a, b, r - 1, n + 1)
+            - product(code, i, x, w, out, tag, a, b, r - 1, n)
+    }
+}
+
+spec fn weight(tag: int, w: int) -> int {
+    if tag == 0 { 0 } else if tag >= 2 { w - 1 } else { 1 }
+}
+
+// One plus the current monomial degree. A coefficient starts a fresh term.
+spec fn span(code: Seq<Op>, w: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { 1 } else if i > code.len() { 1 }
+    else if code[i - 1].tag == 0 { 1 }
+    else { span(code, w, i - 1) + weight(code[i - 1].tag as int, w) }
+}
+
+// A strict upper bound on the degrees of all prefixes and all carries.
+pub spec fn limit(code: Seq<Op>, w: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { w } else if i > code.len() { w }
+    else {
+        let previous = limit(code, w, i - 1);
+        let current = span(code, w, i);
+        if previous >= current { previous } else { current }
+    }
+}
+
+// The row law is the next state itself. Its residual is candidate(n + 1)
+// minus the polynomial evaluated on all candidate values at count n.
+pub spec fn residual(code: Seq<Op>, x: Seq<i128>, w: int, out: int, k: int, n: int) -> int {
+    let target = cell(x, w, out, k, n + 1);
+    target - diff(code, code.len(), x, w, out, false, k, n) - diff(code, code.len(), x, w, out, true, k, n)
+}
+
+spec fn factor(tag: int, state: Seq<i128>, n: int) -> int {
+    if tag < 2 { n } else if tag - 2 >= state.len() { 0 } else { state[tag - 2] as int }
+}
+
+spec fn raw(code: Seq<Op>, i: int, state: Seq<i128>, out: int, n: int, term: bool) -> int
+    decreases i
+{
+    if i <= 0 { 0 } else if i > code.len() { 0 }
+    else {
+        let op = code[i - 1];
+        if op.tag == 0 {
+            if term { literal(op, out) }
+            else { raw(code, i - 1, state, out, n, false) + raw(code, i - 1, state, out, n, true) }
+        } else {
+            if term { raw(code, i - 1, state, out, n, true) * factor(op.tag as int, state, n) }
+            else { raw(code, i - 1, state, out, n, false) }
+        }
+    }
+}
+
+pub spec fn transition(code: Seq<Op>, state: Seq<i128>, out: int, n: int) -> int {
+    raw(code, code.len(), state, out, n, false) + raw(code, code.len(), state, out, n, true)
+}
+
+pub spec fn samples(code: Seq<Op>, x: Seq<i128>, w: int, out: int, b: int) -> bool
+    decreases b
+{
+    if b <= 0 { true } else {
+        samples(code, x, w, out, b - 1) && residual(code, x, w, out, 0, b - 1) == 0
+    }
+}
+
+pub fn advance(code: &[Op], state: &[i128], n: usize, next: &mut [i128]) -> bool
+    ensures result ==> next.len() == state.len() && state.len() > 0
+    ensures result ==> forall |j in 0..next.len()| next[j] == transition(code, state, j, n as int);
+
+pub fn forecast(x: &[i128], n: usize, state: &mut [i128], row: &mut [i128], work: &mut [i128]) -> bool
+    ensures result ==> row.len() > 0 && state.len() > 0 && start(row.len() as int, state.len() as int) == x.len()
+    ensures result ==> forall |j in 0..state.len()| state[j] == cell(x, row.len() as int, j, 0, n as int);
+
+example advance([Op { tag: 0, dest: 0, coefficient: 3 }], [1], 0, [0] => [3]) admits true;
+example advance([Op { tag: 0, dest: 1, coefficient: 3 }], [1], 0, [0, 0] => [0, 0]) forbids true;
+example forecast([3], 1, [0] => [3], [0] => [3], [0] => [0]) admits true;
+example forecast([3, 1], 1, [0] => [0], [0] => [3], [0] => [0]) forbids true;
+
+/// Certify the complete vector, including its initial state. Each output
+/// reads the same old state, even when terms are interleaved.
+pub fn proves(initial: &[i128], code: &[Op], x: &[i128], state: &mut [i128],
+              row: &mut [i128], work: &mut [i128]) -> bool
+    ensures result ==> row.len() > 0 && initial.len() > 0 && x.len() == start(row.len() as int, initial.len() as int)
+    ensures result ==> forall |p in 0..code.len()| code[p].tag < initial.len() + 2
+    ensures result ==> forall |j in 0..initial.len()| initial[j] == cell(x, row.len() as int, j, 0, 0)
+    ensures result ==> forall |j in 0..initial.len()| samples(code, x, row.len() as int, j, limit(code, row.len() as int, code.len() as int));
+
+/// The final holdout observations per row are excluded from fitting.
+pub fn discover(initial: &[i128], code: &[Op], observations: &[i128], holdout: usize,
+                x: &mut [i128], state: &mut [i128], row: &mut [i128], work: &mut [i128]) -> bool
+    ensures result ==> holdout > 0 && row.len() > 0 && initial.len() > 0 && x.len() == start(row.len() as int, initial.len() as int)
+    ensures result ==> forall |p in 0..code.len()| code[p].tag < initial.len() + 2
+    ensures result ==> forall |j in 0..initial.len()| initial[j] == cell(x, row.len() as int, j, 0, 0)
+    ensures result ==> forall |j in 0..initial.len()| samples(code, x, row.len() as int, j, limit(code, row.len() as int, code.len() as int));
+
+example proves([1], [Op { tag: 0, dest: 0, coefficient: 1 }], [1], [0] => [1], [0] => [1], [0] => [0]) admits true;
+example proves([2], [Op { tag: 0, dest: 0, coefficient: 1 }], [1], [0] => [0], [0] => [0], [0] => [0]) forbids true;
+example discover([1], [Op { tag: 0, dest: 0, coefficient: 1 }], [1, 1], 1,
+    [0] => [1], [0] => [1], [0] => [1], [0] => [1]) admits true;
+example discover([1], [Op { tag: 0, dest: 0, coefficient: 1 }], [1, 1], 0,
+    [0] => [0], [0] => [0], [0] => [0], [0] => [0]) forbids true;

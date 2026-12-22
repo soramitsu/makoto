@@ -1,0 +1,71 @@
+use span::Step;
+use span::Limit;
+
+// Distances signed in the proof. A concrete label records FP - SP
+// in bytes, with MAX for an unknown value. An untracked value may
+// never supply the operand of a stack-pointer restoration.
+// 0 preserve FP, 1 forget, 2 FP := SP + k, 3 SP := FP + k,
+// 4 SP := FP - k. All assignments refer to the incoming values.
+#[derive(Copy)]
+pub struct Effect {
+    pub kind: u8,
+    pub offset: u16,
+}
+pub spec fn change(x: Step, a: Effect, b: int) -> int {
+    if a.kind == 3 {
+        0 - b - a.offset
+    } else if a.kind == 4 {
+        a.offset as int - b
+    } else {
+        span::delta(x)
+    }
+}
+pub spec fn compatible(x: Step, a: Effect, b: int) -> bool {
+    a.kind <= 4
+        && (a.kind != 2 || (x.kind == 0 && x.bytes == 0))
+        && (a.kind < 3
+            || (b != usize::MAX
+                && (x.kind == 4 || x.kind == 5)
+                && x.bytes == 0
+                && change(x, a, b) == span::delta(x)))
+}
+pub spec fn carries(x: Step, a: Effect, b: int, next: int) -> bool {
+    next == usize::MAX
+        || (if a.kind == 2 {
+            next == a.offset
+        } else {
+            a.kind != 1 && b != usize::MAX && next == b + span::delta(x)
+        })
+}
+pub spec fn valid(p: Seq<Step>, d: Seq<usize>, a: Seq<Effect>, b: Seq<usize>, i: int) -> bool
+    requires 0 <= i && i < p.len() && p.len() == d.len() && p.len() == a.len() && p.len() == b.len()
+{
+    let x = p[i];
+    d[i] == usize::MAX
+        || (compatible(x, a[i], b[i] as int)
+            && (!span::cont(x)
+                || (i + 1 < p.len() && carries(x, a[i], b[i] as int, b[i + 1] as int)))
+            && ((x.kind != 1 && x.kind != 2)
+                || (x.arg < p.len() && carries(x, a[i], b[i] as int, b[x.arg] as int))))
+}
+
+pub fn certify(p: &[Step], d: &[usize], a: &[Effect], b: &[usize], t: Limit) -> bool
+    ensures result ==> p.len() > 0 && p.len() == d.len() && p.len() == a.len() && p.len() == b.len()
+    ensures result ==> b[0] == usize::MAX && d[0] == 0 && t.peak < usize::MAX
+    ensures result ==> forall |i in 0..p.len()| span::consistent(p, d, t, i as int)
+    ensures result ==> forall |i in 0..p.len()| valid(p, d, a, b, i as int);
+
+example certify([], [], [], [], Limit { peak: 0, held: 0 }) admits false;
+example certify([], [], [], [], Limit { peak: 0, held: 0 }) forbids true;
+
+// Mapping to a constant grow or shrink must preserve the actual
+// displacement at every admitted FP value.
+pub fn reset(a: Effect, b: usize) -> Step
+    ensures result.kind != 9 ==> (a.kind == 3 || a.kind == 4) && compatible(result, a, b as int);
+example reset(Effect { kind: 4, offset: 8 }, 24) admits Step { kind: 5, arg: 16, bytes: 0 };
+example reset(Effect { kind: 3, offset: 8 }, 24) forbids Step { kind: 5, arg: 16, bytes: 0 };
+// g is the actual signed FP - SP history. A clobber leaves its
+// next value arbitrary. A reset uses the actual FP, not its label.
+pub spec fn transition(x: Step, a: Effect, g: int, next: int) -> bool {
+    a.kind == 1 || (if a.kind == 2 { next == a.offset } else { next == g + change(x, a, g) })
+}

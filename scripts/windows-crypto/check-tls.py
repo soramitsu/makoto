@@ -22,15 +22,19 @@ def certificates(tool, directory):
         result = subprocess.run([tool, *args], cwd=directory, input=b"", capture_output=True, timeout=30)
         require(result.returncode == 0, (args, result.stderr))
 
-    for name in ("root", "other", "server", "client"):
+    server_names = {"server": "DNS:localhost,IP:127.0.0.1",
+                    "partial": "DNS:f*.example.test", "wildcard": "DNS:*.example.test"}
+    for name in ("root", "other", "client", "cn", *server_names):
+        subject = "cn.example.test" if name == "cn" else name
         request = ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                   "-nodes", "-subj", f"/CN={name}", "-keyout", f"{name}.key"]
+                   "-nodes", "-subj", f"/CN={subject}", "-keyout", f"{name}.key"]
         if name in ("root", "other"):
             openssl(*request, "-x509", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE",
                     "-out", f"{name}.pem")
         else:
-            extension = ["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"] if name == "server" else []
-            openssl(*request, *extension, "-addext", f"extendedKeyUsage={name}Auth", "-out", f"{name}.csr")
+            extension = ["-addext", "subjectAltName=" + server_names[name]] if name in server_names else []
+            role = "client" if name == "client" else "server"
+            openssl(*request, *extension, "-addext", f"extendedKeyUsage={role}Auth", "-out", f"{name}.csr")
             openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "root.pem", "-CAkey", "root.key",
                     "-CAcreateserial", "-days", "1", "-copy_extensions", "copy", "-out", f"{name}.pem")
 
@@ -39,18 +43,17 @@ def exercise(binary, directory):
     def pem(name):
         return (directory / name).read_text(encoding="ascii")
 
-    server_der = ssl.PEM_cert_to_DER_cert(pem("server.pem"))
     client_der = ssl.PEM_cert_to_DER_cert(pem("client.pem"))
     empty = directory / "empty"
     empty.mkdir()
     runs = 0
 
     def case(mode, *, name="localhost", protocol="h2", expected=0, store="root", ca=None,
-             mutual=False, key="client", tls12=False, credentials=None):
+             mutual=False, key="client", tls12=False, credentials=None, leaf="server"):
         nonlocal runs
         runs += 1
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(directory / "server.pem", directory / "server.key")
+        context.load_cert_chain(directory / f"{leaf}.pem", directory / f"{leaf}.key")
         if tls12:
             context.maximum_version = ssl.TLSVersion.TLSv1_2
         else:
@@ -113,6 +116,7 @@ def exercise(binary, directory):
         output = f"{expected}\n".encode()
         if not expected:
             require(names == [None if name == "127.0.0.1" else name], ("wrong SNI", names))
+            server_der = ssl.PEM_cert_to_DER_cert(pem(f"{leaf}.pem"))
             output += server_der + (protocol or "").encode("ascii") + b"!pong!"
         require(result.stdout == output, detail)
 
@@ -126,6 +130,11 @@ def exercise(binary, directory):
     case("V", store="windows", expected=-71)
     case("M", ca="root", store="windows")
     case("V", tls12=True, expected=-71)
+    # For DNS names both verified modes require a DNS SAN and reject partial wildcards (D-209).
+    for mode, roots in (("V", None), ("M", "root")):
+        case(mode, ca=roots, leaf="cn", name="cn.example.test", expected=-71)
+        case(mode, ca=roots, leaf="partial", name="foo.example.test", expected=-71)
+        case(mode, ca=roots, leaf="wildcard", name="foo.example.test")
     case("M", ca="root", store="other", mutual=True, protocol="http/1.1")
     case("M", ca="root", name="127.0.0.1")
     case("M", ca="root", protocol=None)

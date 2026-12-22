@@ -1,0 +1,191 @@
+lemma lookup(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, i: int, external: int, hook: int, closed: bool)
+    requires 0 <= i && i < p.len() && p.len() == b.len() && p.len() == g.len()
+    requires forall |j in 0..p.len()| shape(p,g,j as int)
+    requires forall |j in 0..p.len()| site(p,b,g,j as int,external,hook,closed)
+    ensures closed ==> g[i] == 0 || g[i] == 4 || g[i] == 5
+    ensures g[i] == 4 ==> p[i].kind == 0
+    ensures g[i] == 5 ==> p[i].kind == 1 && p[i].arg == i
+    ensures g[i] != 0 ==> frames::after(p[i]) == p[i].depth
+    ensures 1 <= g[i] && g[i] <= 3 ==> frames::after(p[i]) + external <= b[i]
+    ensures g[i] >= 6 ==> frames::after(p[i]) + hook <= b[i]
+{
+    assert shape(p,g,i);
+    assert site(p,b,g,i,external,hook,closed);
+    if g[i] != 0 {
+        assert p[i].kind == 0 || p[i].kind == 1;
+        assert frames::after(p[i]) == p[i].depth;
+        assert !closed || g[i] == 4 || g[i] == 5;
+        assert g[i] > 3 || p[i].depth + external <= b[i];
+        assert g[i] < 6 || p[i].depth + hook <= b[i];
+    }
+}
+
+// For each trace prefix reaching a boundary, include every live caller.
+// The bound supplied for a user hook must cover all of its descendants.
+pub lemma endpoint(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, h: Seq<usize>, link: Seq<usize>,
+                   n: int, external: int, hook: int, closed: bool)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires forall |j in 0..p.len()| shape(p,g,j as int)
+    requires forall |j in 0..p.len()| site(p,b,g,j as int,external,hook,closed)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p,h,link,k as int)
+    requires h[n-1] < p.len()
+    ensures 0 <= frames::used(p,h,n) && frames::used(p,h,n) <= b[0]
+    ensures 1 <= g[h[n-1]] && g[h[n-1]] <= 3 ==> frames::used(p,h,n) + external <= b[0]
+    ensures g[h[n-1]] >= 6 ==> frames::used(p,h,n) + hook <= b[0]
+    ensures closed ==> g[h[n-1]] == 0 || g[h[n-1]] == 4 || g[h[n-1]] == 5
+    ensures p[h[n-1]].kind == 6 && link[n-1] == 0 ==> frames::used(p,h,n) == 0
+{
+    flow::bound(p,b,h,link,n);
+    lookup(p,b,g,h[n-1] as int,external,hook,closed);
+}
+
+// Each active transfer is either an external routine or an indirect
+// hook, never both. Three endpoint certificates suffice for the whole
+// rectangle of smaller allowances, including the axes and origin.
+pub lemma envelope(p: Seq<Op>, b: Seq<usize>, a: Seq<usize>, c: Seq<usize>,
+                   g: Seq<u8>, h: Seq<usize>, link: Seq<usize>, n: int,
+                   limit: int, external: int, hook: int, nested: int, cap: int)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires p.len() == a.len() && p.len() == c.len()
+    requires forall |j in 0..p.len()| flow::local(p,a,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,a,j as int)
+    requires forall |j in 0..p.len()| flow::local(p,c,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,c,j as int)
+    requires forall |j in 0..p.len()| shape(p,g,j as int)
+    requires forall |j in 0..p.len()| site(p,b,g,j as int,0,0,false)
+    requires forall |j in 0..p.len()| site(p,a,g,j as int,limit,0,false)
+    requires forall |j in 0..p.len()| site(p,c,g,j as int,0,limit,false)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p,h,link,k as int)
+    requires h[n-1] < p.len()
+    requires 0 <= external && external <= limit && 0 <= hook && hook <= limit
+    requires nested >= 0 && (nested > 0 ==>
+        (1 <= g[h[n-1]] && g[h[n-1]] <= 3 && nested <= external)
+         || (g[h[n-1]] >= 6 && nested <= hook))
+    requires cap >= b[0] && cap >= a[0] - (limit - external) && cap >= c[0] - (limit - hook)
+    ensures 0 <= frames::used(p,h,n) + nested && frames::used(p,h,n) + nested <= cap
+{
+    endpoint(p,b,g,h,link,n,0,0,false);
+    if nested > 0 {
+        if g[h[n-1]] >= 6 {
+            endpoint(p,c,g,h,link,n,0,limit,false);
+        } else {
+            endpoint(p,a,g,h,link,n,limit,0,false);
+        }
+    }
+}
+
+lemma resume(p: Seq<Op>, h: Seq<usize>, link: Seq<usize>, n: int)
+    requires 1 <= n && n < h.len() && h.len() == link.len() && h[n-1] < p.len()
+    requires flow::follows(p,h,link,n)
+    requires p[h[n-1]].kind == 0 || p[h[n-1]].kind == 1
+    ensures link[n] == link[n-1]
+    ensures p[h[n-1]].kind == 0 ==> h[n] == h[n-1]+1
+    ensures p[h[n-1]].kind == 1 ==> h[n] == p[h[n-1]].arg
+{}
+
+// Supervisor entry preserves the user displacement. A returning svc
+// resumes at its successor with the same link. A terminal brk may only
+// stutter in the user projection, even if it interrupted a live frame.
+pub lemma transfer(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, h: Seq<usize>, link: Seq<usize>,
+                   n: int, external: int, hook: int, closed: bool)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires forall |j in 0..p.len()| shape(p,g,j as int)
+    requires forall |j in 0..p.len()| site(p,b,g,j as int,external,hook,closed)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p,h,link,k as int)
+    requires h[n-1] < p.len()
+    requires g[h[n-1]] == 4 || g[h[n-1]] == 5
+    requires n < h.len() ==> flow::follows(p,h,link,n)
+    ensures frames::used(p,h,n-1) == frames::used(p,h,n) && frames::used(p,h,n) <= b[0]
+    ensures n < h.len() ==> link[n] == link[n-1]
+    ensures n < h.len() && g[h[n-1]] == 4 ==> h[n] == h[n-1] + 1
+    ensures n < h.len() && g[h[n-1]] == 5 ==> h[n] == h[n-1]
+{
+    let i = h[n-1] as int;
+    flow::bound(p,b,h,link,n);
+    lookup(p,b,g,i,external,hook,closed);
+    assert p[i].kind == 0 || p[i].kind == 1;
+    if n < h.len() {
+        resume(p,h,link,n);
+    }
+}
+
+// A handler uses a separate stack. Its entry graph and matched trace
+// are independent evidence, with no assumption that its cost is zero.
+pub lemma separated(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, h: Seq<usize>, link: Seq<usize>,
+                   n: int, external: int, hook: int, closed: bool,
+                   q: Seq<Op>, d: Seq<usize>, t: Seq<usize>, save: Seq<usize>, m: int)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires forall |j in 0..p.len()| shape(p,g,j as int)
+    requires forall |j in 0..p.len()| site(p,b,g,j as int,external,hook,closed)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p,h,link,k as int)
+    requires h[n-1] < p.len()
+    requires g[h[n-1]] == 4 || g[h[n-1]] == 5
+    requires n < h.len() ==> flow::follows(p,h,link,n)
+    requires q.len() == d.len() && q.len() > 0 && q[0].depth == 0
+    requires forall |j in 0..q.len()| flow::local(q,d,j as int)
+    requires forall |j in 0..q.len()| flow::jump(q,d,j as int)
+    requires 1 <= m && m <= t.len() && t.len() == save.len() && t[0] == 0 && save[0] == 0
+    requires forall |k in 0..m| t[k] < q.len()
+    requires forall |k in 1..m| flow::follows(q,t,save,k as int)
+    requires t[m-1] < q.len()
+    ensures frames::used(p,h,n-1) == frames::used(p,h,n)
+    ensures 0 <= frames::used(p,h,n) && frames::used(p,h,n) <= b[0]
+    ensures 0 <= frames::used(q,t,m) && frames::used(q,t,m) <= d[0]
+    ensures q[t[m-1]].kind == 6 && save[m-1] == 0 ==> frames::used(q,t,m) == 0
+    ensures n < h.len() && g[h[n-1]] == 4 ==> h[n] == h[n-1] + 1 && link[n] == link[n-1]
+    ensures n < h.len() && g[h[n-1]] == 5 ==> h[n] == h[n-1]
+{
+    transfer(p,b,g,h,link,n,external,hook,closed);
+    endpoint(p,b,g,h,link,n,external,hook,closed);
+    flow::bound(q,d,t,save,m);
+}
+
+// The free summary in listing::owned is the zero-cost wrapper. The
+// empty-link destructor carries a distinct 32-byte allowance.
+pub lemma release(v: Seq<Op>, t: Seq<usize>, k: int, generated: int, caller: int,
+                  p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, h: Seq<usize>, link: Seq<usize>,
+                  n: int, external: int, hook: int, closed: bool, nested: int, capacity: int)
+    requires v.len() > 0 && v[0].depth == 0
+    requires forall |j in 0..v.len()| frames::safe(v,j as int,generated)
+    requires forall |j in 0..v.len()| frames::linked(v,j as int)
+    requires 1 <= k && k <= t.len() && t[0] == 0
+    requires forall |j in 0..k| t[j] < v.len()
+    requires forall |j in 1..k| frames::edge(v,t[j-1] as int,t[j] as int)
+    requires t[k-1] < v.len() && v[t[k-1]].kind == 3 && v[t[k-1]].arg == 0 && v[t[k-1]].depth == caller
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires forall |j in 0..p.len()| shape(p,g,j as int)
+    requires forall |j in 0..p.len()| site(p,b,g,j as int,external,hook,closed)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |j in 0..n| h[j] < p.len()
+    requires forall |j in 1..n| flow::follows(p,h,link,j as int)
+    requires h[n-1] < p.len()
+    requires nested >= 0 && (nested > 0 ==>
+        (1 <= g[h[n-1]] && g[h[n-1]] <= 3 && nested <= external)
+         || (g[h[n-1]] >= 6 && nested <= hook))
+    requires generated <= capacity && caller + b[0] <= capacity
+    ensures frames::used(v,t,k) + frames::used(p,h,n) + nested <= capacity
+    ensures p[h[n-1]].kind == 6 && link[n-1] == 0 ==> frames::used(v,t,k) + frames::used(p,h,n) == caller
+{
+    frames::trace_bound(v,t,k,generated);
+    assert frames::used(v,t,k) == caller;
+    endpoint(p,b,g,h,link,n,external,hook,closed);
+}
+

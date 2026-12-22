@@ -3,7 +3,7 @@ import audit.NativeProof.LoopCutSource
 /-! Loop cut facts in an abstract local-slot semantics of rules-1 Core blocks.
 
 At a `while` statement Ukehi gives a fresh version to each local of the
-modified set of the head and body that `initialization::pre_head` selects and that has a
+modified set of the head and body that `initialization::pre_head` retains and that has a
 version, drops the version of every other modified local (or it was already
 absent), and keeps every other version and every fact gathered before the loop
 (`while_` in symex.rs, ch. 04 §2.6). This module gives conditional results
@@ -49,7 +49,7 @@ supplying the abstract `covers` premise from Rust's set needs that inclusion
 under a slot translation, and Lean itself only uses the supplied premise.
 Binder identities are a counter (`Sym.next`), not Rust's `names::version`
 strings with typed carriers; `alloc` cannot fail here.
-`preInit` is an arbitrary predicate: the soundness of Rust's `initialization::pre_head`, the
+`preInit` is an arbitrary predicate. The soundness of Rust's `initialization::pre_head`, the
 type, slice-length and invariant facts added after the cut, the translation of
 Rust terms into `Sim`, and the choice between checked and erased ghost
 execution for entry simulation are outside this module.
@@ -447,7 +447,7 @@ def setCur (S : Sym V) (l : Nat) (x : Option (Valuation V → V)) : Sym V :=
   { S with cur := fun k => if k = l then x else S.cur k }
 
 /-- A modified local gets a fresh version at the cut when it is selected by the
-supplied `preInit` (Rust's `cut_mask.keeps`) and has a
+supplied `preInit` (Rust's `cut_mask.keeps`, computed by `initialization::pre_head`) and has a
 version before the loop. -/
 def chosen (preInit : Nat → Bool) (S : Sym V) (l : Nat) : Bool :=
   (if checkInit then preInit l else true) && (S.cur l).isSome

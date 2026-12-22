@@ -1,0 +1,262 @@
+// Benchmark the generated, certified loops against their optimized counterparts.
+// Reject mismatched outputs, checksums, and batches below the clock resolution.
+const LIMIT: usize = 4096;
+const PAIRS: usize = 16;
+
+// Cover both sides of the unrolled block and the short-scan cutoff. Every
+// position is checked against the raw prefix oracle before timing starts.
+fn scan_boundaries() -> bool {
+    let high = [255u8; 65];
+    let mut late = [0u8; 65];
+    let mut out = [65535u16; 65];
+    late[0] = 57;
+    let mut n = 0usize;
+    while n <= 65
+        invariant n <= 66
+        decreases 66 - n
+    {
+        if n > 1 { late[n - 1] = 1; }
+        let a = check(&high[0..n], &mut out[0..n], true, true);
+        let b = check(&late[0..n], &mut out[0..n], true, true);
+        if !a || !b { return false; }
+        if n > 1 { late[n - 1] = 0; }
+        n = n + 1;
+    }
+    true
+}
+
+fn run(x: &[u8], out: &mut [u16], scan: bool, optimized: bool) {
+    if scan {
+        if optimized { faster::saturated(&x, &mut out); }
+        else { sums::run(&x, &mut out); }
+    } else {
+        if optimized { faster::direct(&x, &mut out); }
+        else { window::run(&x, &mut out); }
+    }
+}
+
+fn check(x: &[u8], out: &mut [u16], scan: bool, optimized: bool) -> bool
+    requires x.len() == out.len() && x.len() <= LIMIT
+{
+    let mut j: usize = 0;
+    while j < out.len()
+        invariant j <= out.len()
+        decreases out.len() - j
+    {
+        out[j] = 65535;
+        j = j + 1;
+    }
+    run(&x, &mut out, scan, optimized);
+    // Check every cell. For the scan, accumulate raw samples without clipping
+    // and apply the scale and threshold only to the expected output.
+    let mut sum = 0u64;
+    let mut previous = 0u16;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len() && x.len() <= LIMIT
+        invariant sum <= i * 255 && previous <= 262
+        decreases x.len() - i
+    {
+        sum = sum + (x[i] as u64);
+        let current = (x[i] as u16) + 7;
+        let expected = if scan {
+            if sum >= 58 { 173u16 } else { (sum * 3) as u16 }
+        } else { previous + current };
+        if out[i] != expected { return false; }
+        previous = current;
+        i = i + 1;
+    }
+    true
+}
+
+fn all_byte_pairs() -> bool {
+    let mut a: usize = 0;
+    while a < 256
+        invariant a <= 256
+        decreases 256 - a
+    {
+        let mut b: usize = 0;
+        while b < 256
+            invariant b <= 256
+            decreases 256 - b
+        {
+            let x = [a as u8, b as u8, a as u8];
+            let mut out = [65535u16; 3];
+            let u = check(&x, &mut out, false, false);
+            let v = check(&x, &mut out, false, true);
+            let w = check(&x, &mut out, true, false);
+            let z = check(&x, &mut out, true, true);
+            if !u || !v || !w || !z { return false; }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    true
+}
+
+// Sparse inputs stay below the threshold at every tested length. Dense
+// inputs reach it in at most 15 samples, even with the first byte toggled.
+fn fill(x: &mut [u8], seed: u8, dense: bool) {
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len()
+        decreases x.len() - i
+    {
+        if dense {
+            x[i] = 4u8 + (((i as% u8) +% seed) % 8u8);
+        } else {
+            x[i] = if i % 113 == ((seed as usize) % 113) { 1u8 } else { 0u8 };
+        }
+        i = i + 1;
+    }
+}
+
+fn batch(x: &mut [u8], out: &mut [u16], calls: usize, seed: u8, dense: bool,
+         scan: bool, optimized: bool, digest: &mut u64) -> i64
+    uses time
+    requires x.len() > 0 && x.len() == out.len() && x.len() <= LIMIT
+{
+    fill(&mut x, seed, dense);
+    let ok = check(&x, &mut out, scan, optimized);
+    if !ok { return -1; }
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    let mut sum = 0u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        invariant k < x.len() && x.len() == out.len()
+        decreases calls - i
+    {
+        run(&x, &mut out, scan, optimized);
+        // Cycle through the output buffer and perturb the next input.
+        sum = (sum *% 31u64) +% (out[k] as u64) +% (out[0] as u64);
+        x[0] = x[0] ^ 1u8;
+        k = if k + 1 == x.len() { 0usize } else { k + 1 };
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(n: usize, calls: usize, dense: bool, scan: bool) -> bool
+    uses io, time
+    requires n > 0 && n <= LIMIT
+{
+    let mut x = [0u8; LIMIT];
+    let mut out = [65535u16; LIMIT];
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u8) *% 43u8 +% 7u8;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&mut x[0..n], &mut out[0..n], calls, seed, dense, scan, first, &mut sa);
+        let b = batch(&mut x[0..n], &mut out[0..n], calls, seed, dense, scan, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if dense { print_str("dense "); } else { print_str("sparse "); }
+        if scan { print_str("sums "); } else { print_str("window "); }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" optimized "); } else { print_str(" generated "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(dense: bool) -> bool
+    uses io, time
+{
+    if !measure(17, 1000000, dense, false) { return false; }
+    if !measure(4096, 24000, dense, false) { return false; }
+    if !measure(17, 2000000, dense, true) { return false; }
+    measure(4096, if dense { 40000usize } else { 3200usize }, dense, true)
+}
+
+fn predictions(n: u32, seed: u32, calls: usize, falling: bool, direct: bool, checksum: &mut u64) -> i64
+    uses time
+{
+    if n < 4 { return 0; }
+    let mut i = 0usize;
+    let mut x = seed;
+    let mut sum = 0u64;
+    let begin = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        x = x *% 1664525u32 +% 1013904223u32;
+        let count = n - (x % 4u32);
+        let v = if falling {
+            if direct { faster::descend(x, count) } else { offset::descend(x, count) }
+        } else {
+            if direct { faster::forecast(x, count) } else { feedback::forecast(x, count) }
+        };
+        sum = (sum *% 31u64) +% (v as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if begin < 0 || end <= begin { return 0; }
+    end - begin
+}
+
+fn scalar(falling: bool) -> bool
+    uses io, time
+{
+    let mut i: usize = 0;
+    let calls = 4194304usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = i as% u32;
+        let first = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let ta = predictions(32, seed, calls, falling, first, &mut a);
+        let tb = predictions(32, seed, calls, falling, !first, &mut b);
+        if ta <= 0 || tb <= 0 || a != b { return false; }
+        if falling { print_str("scalar offset 32 "); } else { print_str("scalar feedback 32 "); }
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" optimized "); } else { print_str(" generated "); }
+        print_int(if first { tb } else { ta });
+        print_str(" ");
+        print_int(if first { ta } else { tb });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !all_byte_pairs() { return 1; }
+    if !scan_boundaries() { return 6; }
+    print_str("pattern model length calls pair first generated_ms optimized_ms checksum");
+    println();
+    if !workload(false) { return 2; }
+    if !workload(true) { return 3; }
+    if !scalar(false) { return 4; }
+    if !scalar(true) { return 5; }
+    0
+}

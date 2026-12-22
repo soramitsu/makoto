@@ -1,0 +1,89 @@
+// A flat relation for each response position. Each group's key is a row
+// of masked scalar values. Its state records all observed answers.
+#[derive(Copy)]
+struct Term {
+    col: usize,
+    mask: u64,
+}
+
+#[derive(Copy)]
+struct View {
+    start: usize,
+    width: usize,
+    first: usize,
+    groups: usize,
+    base: usize,
+}
+
+struct Relation {
+    ready: bool,
+    term_count: usize,
+    group_count: usize,
+    value_count: usize,
+    views: [View; 32],
+    terms: [Term; TERM_LIMIT],
+    states: [u8; GROUP_LIMIT],
+    values: [u64; VALUE_LIMIT],
+}
+
+struct Evidence {
+    zeros: u32,
+    ones: u32,
+}
+
+fn empty_relation() -> Relation {
+    let view = View { start: 0, width: 0, first: 0, groups: 0, base: 0 };
+    let term = Term { col: 0, mask: 0 };
+    Relation {
+        ready: false, term_count: 0, group_count: 0, value_count: 0,
+        views: [view; 32], terms: [term; TERM_LIMIT],
+        states: [0; GROUP_LIMIT], values: [0; VALUE_LIMIT],
+    }
+}
+
+// Equality is checked on all selected scalar masks. There is no
+// ordering among the groups and no default group for an unseen key.
+fn same_key(model: &Relation, view: View, group: usize, row: &[u64; FIELDS]) -> bool {
+    if view.width > TERM_LIMIT || group >= view.groups { return false; }
+    let base = view.base +% group *% view.width;
+    for j in 0usize..view.width {
+        let i = view.start +% j;
+        let k = base +% j;
+        if i >= TERM_LIMIT || k >= VALUE_LIMIT { return false; }
+        let t = model.terms[i];
+        if t.col >= FIELDS || (row[t.col] & t.mask) != model.values[k] { return false; }
+    }
+    true
+}
+
+fn evidence(model: &Relation, row: &[u64; FIELDS]) -> Evidence {
+    let absent = Evidence { zeros: 0, ones: 0 };
+    if !model.ready { return absent; }
+    let mut zeros = 0u32;
+    let mut ones = 0u32;
+    for j in 0usize..32 {
+        let v = model.views[j];
+        let position = 1u32 <<% (j as% u32);
+        if v.groups > GROUP_LIMIT { return absent; }
+        for g in 0usize..v.groups {
+            if same_key(&model, v, g, &row) {
+                let k = v.first +% g;
+                if k >= GROUP_LIMIT { return absent; }
+                let state = model.states[k];
+                if (state & 1) != 0 { zeros = zeros | position; }
+                if (state & 2) != 0 { ones = ones | position; }
+                break;
+            }
+        }
+    }
+    Evidence { zeros: zeros, ones: ones }
+}
+
+fn predict(model: &Relation, row: &[u64; FIELDS]) -> Option<u32> {
+    let e = evidence(&model, &row);
+    if (e.zeros | e.ones) == 0xffffffffu32 && (e.zeros & e.ones) == 0 {
+        Some(e.ones)
+    } else {
+        None
+    }
+}

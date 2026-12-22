@@ -1,0 +1,83 @@
+// Sixteen independent tables. Each table has at most n observed keys
+// of width at most n-1, since each addition must refine an observed key.
+const CHUNKS: usize = (TRAIN_ROWS + 31) / 32;
+const PAGES: usize = 16 * (5 + CHUNKS);
+const STORAGE: usize = PAGES * TRAIN_ROWS;
+
+#[derive(Copy)]
+struct Page { words: [u64; TRAIN_ROWS] }
+
+struct Mosaic {
+    ready: bool,
+    used: usize,
+    length: usize,
+    data: [Page; PAGES],
+}
+
+fn empty_model() -> Mosaic {
+    Mosaic { ready: false, used: 0, length: 0, data: [Page { words: [0; TRAIN_ROWS] }; PAGES] }
+}
+
+fn read_word(model: &Mosaic, offset: usize) -> u64 {
+    let page = offset / TRAIN_ROWS;
+    if page >= PAGES { return 0; }
+    model.data[page].words[offset % TRAIN_ROWS]
+}
+
+fn write_word(model: &mut Mosaic, offset: usize, value: u64) {
+    let page = offset / TRAIN_ROWS;
+    if page < PAGES { model.data[page].words[offset % TRAIN_ROWS] = value; }
+}
+
+// The representation is a lossless list of base-four symbols in
+// selection order. Restart packing every 32 symbols.
+fn push_symbol(key: &mut [u64; CHUNKS], position: usize, symbol: u64) {
+    let k = position / 32;
+    if k < CHUNKS { key[k] = key[k] *% 4 +% symbol; }
+}
+
+fn predict(model: &Mosaic, row: &[u64; FIELDS]) -> Option<u32> {
+    let end = model.length;
+    if !model.ready || end > STORAGE { return None; }
+    let mut offset = 0usize;
+    let mut out = 0u32;
+    for part in 0usize..16 {
+        if offset >= STORAGE { return None; }
+        let width = read_word(&model, offset) as% usize;
+        offset = offset +% 1;
+        if offset >= STORAGE { return None; }
+        let size = read_word(&model, offset) as% usize;
+        offset = offset +% 1;
+        if width >= TRAIN_ROWS || size == 0 || size > TRAIN_ROWS { return None; }
+        let chunks = (width +% 31) / 32;
+        if chunks > CHUNKS { return None; }
+        let mut key = [0u64; CHUNKS];
+        for j in 0usize..width {
+            if offset >= STORAGE { return None; }
+            let field = read_word(&model, offset) as% usize;
+            offset = offset +% 1;
+            if offset >= STORAGE { return None; }
+            let scale = read_word(&model, offset);
+            offset = offset +% 1;
+            if field >= FIELDS || scale == 0 { return None; }
+            push_symbol(&mut key, j, (row[field] / scale) % 4);
+        }
+        let mut answer = 4u64;
+        for i in 0usize..size {
+            if offset >= STORAGE { return None; }
+            let value = read_word(&model, offset);
+            offset = offset +% 1;
+            let mut equal = true;
+            for k in 0usize..chunks {
+                if offset >= STORAGE { return None; }
+                if key[k] != read_word(&model, offset) { equal = false; }
+                offset = offset +% 1;
+            }
+            if equal { answer = value; }
+        }
+        if answer >= 4 || offset > end { return None; }
+        out = out *% 4 +% (answer as% u32);
+    }
+    if offset != end { return None; }
+    Some(out)
+}

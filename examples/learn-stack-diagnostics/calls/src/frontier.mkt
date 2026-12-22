@@ -1,0 +1,479 @@
+fn attained(a: &[Entry], links: &[Hop], roots: usize, i: usize) -> bool
+    requires i < a.len()
+    ensures result ==> source(a, links, roots as int, i as int)
+{
+    let x = a[i];
+    if x.live == usize::MAX {
+        return false;
+    }
+    if i < roots {
+        return x.via == usize::MAX && x.live == (if i < 15 { 0usize } else { 128usize });
+    }
+    if x.via >= links.len() {
+        return false;
+    }
+    let e = links[x.via];
+    e.dst == i && e.src < i && e.keep <= x.live && a[e.src].live == x.live - e.keep
+}
+fn above(a: &[Entry], e: Hop) -> bool
+    ensures result ==> bound(a, e)
+{
+    e.src < e.dst
+        && e.dst < a.len()
+        && a[e.dst].live >= e.keep
+        && a[e.src].live <= a[e.dst].live - e.keep
+}
+pub fn check(a: &[Entry], links: &[Hop], roots: usize) -> bool {
+    if roots == 0 || roots > a.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len()
+        invariant forall |j in 0..i| source(a, links, roots as int, j as int)
+        decreases a.len() - i
+    {
+        if !attained(&a, &links, roots, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < links.len()
+        invariant i <= links.len()
+        invariant forall |j in 0..i| bound(a, links[j])
+        decreases links.len() - i
+    {
+        if !above(&a, links[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn push(a: &mut [Entry], e: Hop, i: usize) -> u8
+    ensures a.len() == old(a).len()
+{
+    if e.src >= e.dst || e.dst >= a.len() {
+        return 2;
+    }
+    let x = a[e.src].live;
+    if x == usize::MAX {
+        return 0;
+    }
+    if e.keep >= usize::MAX - x {
+        return 2;
+    }
+    let live = x + e.keep;
+    if a[e.dst].live == usize::MAX || a[e.dst].live < live {
+        a[e.dst] = Entry { live: live, via: i };
+        return 1;
+    }
+    0
+}
+pub fn trace(links: &[Hop], roots: usize, a: &mut [Entry], fast: bool) -> bool {
+    if roots == 0 || roots > a.len() {
+        return false;
+    }
+    let n = a.len();
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && a.len() == n
+        decreases n - i
+    {
+        let k = if i >= roots { usize::MAX } else if i < 15 { 0usize } else { 128usize };
+        a[i] = Entry { live: k, via: usize::MAX };
+        i = i + 1;
+    }
+    let mut pass = 0usize;
+    while pass < n
+        invariant pass <= n && a.len() == n
+        decreases n - pass
+    {
+        let mut changed = false;
+        i = 0;
+        while i < links.len()
+            invariant i <= links.len() && a.len() == n
+            decreases links.len() - i
+        {
+            let j = if fast { i } else { links.len() - 1 - i };
+            let r = push(&mut a, links[j], j);
+            if r == 2 {
+                return false;
+            }
+            if r == 1 {
+                changed = true;
+            }
+            i = i + 1;
+        }
+        // A non-topological input can require more passes. Accept
+        // the early exit only with a complete certificate.
+        if fast && pass == 0 && check(&a, &links, roots) {
+            return true;
+        }
+        if !changed {
+            break;
+        }
+        pass = pass + 1;
+    }
+    check(&a, &links, roots)
+}
+pub fn peak(local: &[Limit], a: &[Entry]) -> usize {
+    if a.len() == 0 || a.len() != local.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut best = 0usize;
+    while i < a.len()
+        invariant i <= a.len()
+        decreases a.len() - i
+    {
+        let k = a[i].live;
+        if local[i].peak >= usize::MAX - k {
+            return usize::MAX;
+        }
+        if k + local[i].peak > best {
+            best = k + local[i].peak;
+        }
+        i = i + 1;
+    }
+    if !covers(&local, &a, best) {
+        return usize::MAX;
+    }
+    best
+}
+fn small(a: Entry, x: Limit, k: usize) -> bool
+    ensures result ==> within(a, x, k as int)
+{
+    a.live <= k && x.peak <= k - a.live
+}
+fn covers(local: &[Limit], a: &[Entry], best: usize) -> bool
+    requires a.len() == local.len()
+    ensures result ==> forall |i in 0..a.len()| within(a[i], local[i], best as int)
+{
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len()
+        invariant forall |j in 0..i| within(a[j], local[j], best as int)
+        decreases a.len() - i
+    {
+        if !small(a[i], local[i], best) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn pending(x: Step, d: usize) -> bool
+    ensures result == outstanding(x, d as int)
+{
+    d < usize::MAX && (x.kind == 3 || x.kind == 7 || x.kind == 8) && x.arg == usize::MAX
+}
+fn matches(port: Port, owner: usize, i: usize, x: Step, d: usize) -> bool
+    ensures result ==> same(port, owner as int, i as int, x, d as int)
+{
+    port.owner == owner && port.slot == i && port.depth == d && port.kind == x.kind
+}
+fn seen(
+    p: &[Step],
+    d: &[usize],
+    q: &[usize],
+    ports: &[Port],
+    n: usize,
+    owner: usize,
+    i: usize,
+) -> bool
+    requires i < p.len() && p.len() == d.len() && p.len() == q.len() && n <= ports.len()
+    ensures result ==> listed(p, d, q, ports, n as int, owner as int, i as int)
+{
+    !pending(p[i], d[i]) || (q[i] < n && matches(ports[q[i]], owner, i, p[i], d[i]))
+}
+fn real(p: &[Step], d: &[usize], q: &[usize], port: Port, owner: usize, j: usize) -> bool
+    requires p.len() == d.len() && p.len() == q.len()
+    ensures result ==> original(p, d, q, port, owner as int, j as int)
+{
+    let i = port.slot;
+    i < p.len() && q[i] == j && pending(p[i], d[i]) && matches(port, owner, i, p[i], d[i])
+}
+pub fn inventory(
+    p: &[Step],
+    d: &[usize],
+    q: &[usize],
+    ports: &[Port],
+    n: usize,
+    owner: usize,
+) -> bool {
+    if p.len() != d.len() || p.len() != q.len() || n > ports.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| listed(p, d, q, ports, n as int, owner as int, j as int)
+        decreases p.len() - i
+    {
+        if !seen(&p, &d, &q, &ports, n, owner, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < n
+        invariant i <= n
+        invariant forall |j in 0..i| original(p, d, q, ports[j], owner as int, j as int)
+        decreases n - i
+    {
+        if !real(&p, &d, &q, ports[i], owner, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+pub fn gather(p: &[Step], d: &[usize], q: &mut [usize], ports: &mut [Port], owner: usize) -> usize {
+    if p.len() != d.len() || p.len() != q.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && p.len() == q.len() && ports.len() == old(ports).len()
+        decreases p.len() - i
+    {
+        let x = p[i];
+        if pending(x, d[i]) {
+            if n >= ports.len() {
+                return usize::MAX;
+            }
+            ports[n] = Port { owner: owner, slot: i, depth: d[i], kind: x.kind };
+            q[i] = n;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if !inventory(&p, &d, &q, &ports, n, owner) {
+        return usize::MAX;
+    }
+    n
+}
+fn well_formed(x: Port) -> bool
+    ensures result == valid(x)
+{
+    if x.kind == 9 {
+        return x.slot == usize::MAX && x.depth == 0;
+    }
+    (x.kind == 3 || x.kind == 7 || x.kind == 8) && x.slot != usize::MAX && x.depth != usize::MAX
+}
+pub fn available(a: &[Entry], port: Port, room: usize) -> usize {
+    if room == usize::MAX || port.owner >= a.len() || !well_formed(port) {
+        return usize::MAX;
+    }
+    let start = a[port.owner].live;
+    if start > room || port.depth > room - start {
+        return usize::MAX;
+    }
+    room - start - port.depth
+}
+fn remains(x: Step, d: usize) -> bool
+    ensures result ==> stays(x, d as int)
+{
+    d == usize::MAX || x.kind != 6
+}
+fn no_return(p: &[Step], d: &[usize]) -> bool
+    requires p.len() == d.len()
+    ensures result ==> forall |i in 0..p.len()| stays(p[i], d[i] as int)
+{
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| stays(p[j], d[j] as int)
+        decreases p.len() - i
+    {
+        if !remains(p[i], d[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+pub fn discharge(a: &[Entry], port: Port, room: usize, p: &[Step], d: &[usize], t: Limit) -> bool {
+    let credit = available(&a, port, room);
+    if credit == usize::MAX || t.peak > credit || t.held != usize::MAX {
+        return false;
+    }
+    assert port.owner < a.len();
+    let start = a[port.owner].live;
+    assert start as int + port.depth + credit == room;
+    assert fits(port, start as int, t.peak as int, room as int);
+    if !span::certify(&p, &d, t) {
+        return false;
+    }
+    port.kind == 3 || port.kind == 9 || port.depth == 0 || no_return(&p, &d)
+}
+fn receipt(a: &[Entry], port: Port, room: usize, g: Program, p: &[Step], d: &[usize]) -> bool
+    requires p.len() == d.len()
+    ensures result ==> assigned(a, port, g, p.len(), room as int)
+{
+    if g.port.owner != port.owner
+        || g.port.slot != port.slot
+        || g.port.depth != port.depth
+        || g.port.kind != port.kind {
+        return false;
+    }
+    let k = g.first;
+    if g.len == 0 || k > p.len() || g.len > p.len() - k {
+        return false;
+    }
+    let end = k + g.len;
+    discharge(&a, port, room, &p[k..end], &d[k..end], g.report)
+}
+pub fn provide(
+    a: &[Entry],
+    ports: &[Port],
+    room: usize,
+    bank: &[Program],
+    p: &[Step],
+    d: &[usize],
+) -> bool {
+    if room == usize::MAX || ports.len() != bank.len() || p.len() != d.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bank.len()
+        invariant i <= bank.len()
+        invariant forall |j in 0..i| assigned(a, ports[j], bank[j], p.len(), room as int)
+        decreases bank.len() - i
+    {
+        if !receipt(&a, ports[i], room, bank[i], &p, &d) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+// A shared child has two unequal incoming charges. The longer path
+// determines the headroom. Replacing its witness with a lighter edge
+// must fail even if the proposed total is unchanged.
+fn diamond(fast: bool) -> bool {
+    let u = usize::MAX;
+    let edges = [
+        Hop { src: 0, dst: 2, keep: 16 },
+        Hop { src: 1, dst: 2, keep: 40 },
+        Hop { src: 2, dst: 3, keep: 8 },
+    ];
+    let empty = Entry { live: u, via: u };
+    let mut a = [empty; 4];
+    let ok = trace(&edges, 2, &mut a, fast);
+    if !ok || a[2].live != 40 || a[3].live != 48 {
+        return false;
+    }
+    let mut local = [Limit { peak: 48, held: u }; 4];
+    if peak(&local, &a) != 96 {
+        return false;
+    }
+    local[3] = Limit { peak: u - 48, held: u };
+    if peak(&local, &a) != u {
+        return false;
+    }
+    a[2] = Entry { live: 40, via: 0 };
+    if check(&a, &edges, 2) {
+        return false;
+    }
+    a[2] = Entry { live: 16, via: 0 };
+    if check(&a, &edges, 2) {
+        return false;
+    }
+    a[2] = Entry { live: 41, via: 1 };
+    if check(&a, &edges, 2) {
+        return false;
+    }
+    let missing = [edges[0], edges[1]];
+    let isolated = trace(&missing, 2, &mut a, fast);
+    let huge = [edges[0], edges[1], Hop { src: 2, dst: 3, keep: u - 40 }];
+    let overflow = trace(&huge, 2, &mut a, fast);
+    let looped = [edges[0], edges[1], edges[2], Hop { src: 3, dst: 0, keep: 0 }];
+    let cyclic = trace(&looped, 2, &mut a, fast);
+    let reversed = [edges[2], edges[1], edges[0]];
+    let other = trace(&reversed, 2, &mut a, fast);
+    let mut roots = [empty; 16];
+    let no_links = [edges[0]];
+    let nested = trace(&no_links[0..0], 16, &mut roots, fast);
+    !isolated
+        && !overflow
+        && !cyclic
+        && other
+        && nested
+        && roots[14].live == 0
+        && roots[15].live == 128
+}
+example diamond(true) admits true;
+example diamond(false) admits true;
+
+fn handoff() -> bool {
+    let u = usize::MAX;
+    let a = [Entry { live: 16, via: u }];
+    let call = Port { owner: 0, slot: 1, depth: 16, kind: 3 };
+    let exit = Port { owner: 0, slot: 2, depth: 16, kind: 8 };
+    let opaque = Port { owner: 0, slot: u, depth: 0, kind: 9 };
+    let wrong = Port { owner: 0, slot: 1, depth: 0, kind: 9 };
+    let end = Step { kind: 6, arg: 0, bytes: 0 };
+    let p = [
+        Step { kind: 4, arg: 32, bytes: 32 },
+        Step { kind: 5, arg: 32, bytes: 32 },
+        end,
+        Step { kind: 1, arg: 0, bytes: 0 },
+    ];
+    let d = [0usize, 32, 0, 0];
+    let lim = Limit { peak: 32, held: u };
+    let r = Program { port: call, first: 0, len: 3, report: lim };
+    let s = Program { port: exit, first: 3, len: 1, report: Limit { peak: 0, held: u } };
+    let bank = [r, s];
+    let wants = [call, exit];
+    let swapped = [s, r];
+    let broken = [0usize, 32, 16, 0];
+    let overrun = [r, Program { port: exit, first: 3, len: 2, report: lim }];
+    let other = [r, Program { port: exit, first: 0, len: 3, report: lim }];
+    let still_open = [Step { kind: 7, arg: u, bytes: 0 }];
+    available(&a, call, 64) == 32
+        && available(&a, call, 32) == 0
+        && available(&a, call, 31) == u
+        && available(&a, call, u) == u
+        && available(&a, wrong, 64) == u
+        && provide(&a, &wants, 64, &bank, &p, &d)
+        && !provide(&a, &wants, 63, &bank, &p, &d)
+        && !provide(&a, &wants, 64, &bank[0..1], &p, &d)
+        && !provide(&a, &wants, 64, &bank, &p, &broken)
+        && !provide(&a, &wants, 64, &swapped, &p, &d)
+        && !provide(&a, &wants, 64, &overrun, &p, &d)
+        && !provide(&a, &wants, 64, &other, &p, &d)
+        && discharge(&a, opaque, 48, &p[0..3], &d[0..3], lim)
+        && !discharge(&a, opaque, 47, &p[0..3], &d[0..3], lim)
+        && !discharge(&a, call, 64, &still_open, &d[0..1], lim)
+        && !discharge(&a, call, 64, &still_open, &d[0..1], Limit { peak: 0, held: 0 })
+}
+example handoff() admits true;
+fn exact_list() -> bool {
+    let u = usize::MAX;
+    let x = Step { kind: 3, arg: u, bytes: 0 };
+    let y = Step { kind: 7, arg: u, bytes: 0 };
+    let p = [x, Step { kind: 3, arg: 2, bytes: 0 }, y, x];
+    let d = [8usize, 8, 0, u];
+    let mut q = [u; 4];
+    let mut ports = [Port { owner: 9, slot: u, depth: 0, kind: 9 }; 3];
+    let short = gather(&p, &d, &mut q, &mut ports[0..1], 4);
+    let n = gather(&p, &d, &mut q, &mut ports, 4);
+    if short != u || n != 2 || ports[1].slot != 2 || ports[0].depth != 8 {
+        return false;
+    }
+    if inventory(&p, &d, &q, &ports, n, 5) || inventory(&p, &d, &q, &ports, n - 1, 4) {
+        return false;
+    }
+    ports[2] = ports[0];
+    if inventory(&p, &d, &q, &ports, 3, 4) {
+        return false;
+    }
+    q[0] = 1;
+    !inventory(&p, &d, &q, &ports, n, 4)
+}
+example exact_list() admits true;

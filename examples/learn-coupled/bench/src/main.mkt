@@ -1,0 +1,254 @@
+// Caller-owned storage limits for this benchmark alone.
+const CAP: usize = 9;
+const BLOCK: usize = 16;
+const PAIRS: usize = 16;
+const TEACHER: u8 = 0;
+const SCALAR: u8 = 1;
+const REFIT: u8 = 2;
+const CERTIFY: u8 = 3;
+const WINDOW: u8 = 4;
+
+fn teacher() -> system::Loop {
+    system::Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 }
+}
+
+// Forcing Delta(x+y) = C(i,d-2) gives x+y = 3 + C(i,d-1).
+// Use closed forms independent of the fitter and both evaluators.
+fn oracle(degree: usize, n: usize) -> Option<system::State>
+    requires n <= 1024
+{
+    let t = n as i128;
+    let a = t * (t - 1);
+    let b = a * (t - 2) * (t - 3);
+    let c = b * (t - 4) * (t - 5) * (t - 6);
+    let lower = if degree == 2 { t } else if degree == 4 { a * (t - 2) / 6 } else { c / 5040 };
+    let upper = if degree == 2 { a / 2 } else if degree == 4 { b / 24 } else { c * (t - 7) / 40320 };
+    // At most eight factors of magnitude 1024 give the bound 2^80.
+    let limit = 1208925819614629174706176i128;
+    if lower < 0 || upper < 0 || lower > limit || upper > limit { return None; }
+    Some(system::State { x: 1 + 6*t + lower + 2*upper, y: 2 - 6*t - 2*upper })
+}
+
+fn same(state: Option<system::State>, truth: system::State) -> bool {
+    match state { Some(z) => z.x == truth.x && z.y == truth.y, None => false, }
+}
+
+fn mix(digest: u64, x: i128, y: i128) -> u64 {
+    (digest *% 31u64 +% (x as% u64)) *% 37u64 +% (y as% u64)
+}
+
+fn ordinary(x: &[i128], y: &[i128], n: usize, work: &mut [i128]) -> Option<system::State> {
+    let first = basis::scalar(&x, n, &mut work);
+    let a = match first { Some(v) => v, None => { return None; }, };
+    let second = basis::scalar(&y, n, &mut work);
+    let b = match second { Some(v) => v, None => { return None; }, };
+    Some(system::State { x: a, y: b })
+}
+
+fn validate(degree: usize, lo: usize, p: &[i128], q: &[i128],
+            xs: &[i128], ys: &mut [i128], x: &mut [i128], y: &mut [i128]) -> bool
+    requires 2 <= degree && degree < CAP && lo <= 990
+    requires x.len() == degree + 1 && y.len() == x.len() && p.len() == x.len() && q.len() == x.len()
+    requires ys.len() == x.len() + 2 && xs.len() == ys.len()
+{
+    let mut wx = [0i128; CAP];
+    let mut wy = [0i128; CAP];
+    let w = x.len();
+    let last = ys.len() - 1;
+    let saved = ys[last];
+    ys[last] = saved +% 1;
+    let bad = system::discover(&xs, &ys, 2, &mut x, &mut y, &mut wx);
+    if bad { return false; }
+    ys[last] = saved;
+    let learned = system::discover(&xs, &ys, 2, &mut x, &mut y, &mut wx);
+    let t = teacher();
+    if !learned || !system::proves(t, &p, &q, &x, &y) { return false; }
+    let mut tx = [0i128; BLOCK];
+    let mut ty = [0i128; BLOCK];
+    let mut n = lo;
+    while n < lo + 8
+        invariant lo <= n <= lo + 8 && 0 < w <= CAP && x.len() == w && y.len() == w
+        decreases lo + 8 - n
+    {
+        let truth = match oracle(degree, n) { Some(v) => v, None => { return false; }, };
+        let direct = system::run(t, &p[0..degree - 1], &q[0..1], n,
+                                 &mut wx[0..degree - 1], &mut wy[0..1]);
+        let generic = ordinary(&x, &y, n, &mut wx);
+        let fast = system::forecast(&x, &y, n, &mut wx);
+        let checked = system::certified(t, &p, &q, &x, &y, n, &mut wx);
+        if !same(direct, truth) || !same(generic, truth) || !same(fast, truth) || !same(checked, truth) {
+            return false;
+        }
+        let ok = system::window(&x, &y, n, &mut tx, &mut ty, &mut wx[0..w], &mut wy[0..w]);
+        if !ok { return false; }
+        let mut j: usize = 0;
+        while j < BLOCK
+            invariant j <= BLOCK && n < lo + 8
+            decreases BLOCK - j
+        {
+            let target = match oracle(degree, n + j) { Some(v) => v, None => { return false; }, };
+            if tx[j] != target.x || ty[j] != target.y { return false; }
+            j = j + 1;
+        }
+        n = n + 1;
+    }
+    if degree == 2 {
+        let far = system::certified(t, &p, &q, &x, &y, 1000000000, &mut wx);
+        if !same(far, system::State { x: 1000000006000000001, y: -1000000004999999998 }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn batch(mode: u8, lo: usize, calls: usize, seed: u32, fast: bool, p: &[i128], q: &[i128],
+         xs: &[i128], ys: &[i128], x: &mut [i128], y: &mut [i128], digest: &mut u64) -> i64
+    uses time
+    requires 3 <= p.len() <= CAP && q.len() == p.len() && lo <= 990
+{
+    let t = teacher();
+    let w = p.len();
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let mut wx = [0i128; CAP];
+    let mut wy = [0i128; CAP];
+    let mut tx = [0i128; BLOCK];
+    let mut ty = [0i128; BLOCK];
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let n = lo + (((state / 65536u32) % 8u32) as usize);
+        if !fast && mode == REFIT {
+            let fitted = system::discover(&xs, &ys, 2, &mut x, &mut y, &mut wx);
+            if !fitted || !system::proves(t, &p, &q, &x, &y) { return -1; }
+        }
+        if fast && mode == WINDOW {
+            let valid = system::window(&x, &y, n, &mut tx, &mut ty, &mut wx[0..w], &mut wy[0..w]);
+            if !valid { return -1; }
+            let mut j: usize = 0;
+            while j < BLOCK
+                invariant j <= BLOCK
+                decreases BLOCK - j
+            {
+                sum = mix(sum, tx[j], ty[j]);
+                j = j + 1;
+            }
+        } else {
+            let len = if mode == WINDOW { BLOCK } else { 1usize };
+            let mut j: usize = 0;
+            while j < len
+                invariant j <= len && len <= BLOCK
+                decreases len - j
+            {
+                let answer = if !fast && mode == TEACHER {
+                    // Do not charge the teacher for padded zero forcing columns.
+                    let v = system::run(t, &p[0..w - 2], &q[0..1], n,
+                                        &mut wx[0..w - 2], &mut wy[0..1]);
+                    v
+                } else if !fast && mode == SCALAR {
+                    let v = ordinary(&x, &y, n, &mut wx);
+                    v
+                } else if !fast && mode == CERTIFY {
+                    let v = system::certified(t, &p, &q, &x, &y, n, &mut wx);
+                    v
+                } else {
+                    let v = system::forecast(&x, &y, n + j, &mut wx);
+                    v
+                };
+                let value = match answer { Some(v) => v, None => { return -1; }, };
+                sum = mix(sum, value.x, value.y);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn workload(degree: usize, mode: u8, lo: usize, calls: usize) -> bool
+    uses io, time
+    requires degree == 2 || degree == 4 || degree == 8
+    requires lo <= 990
+{
+    let w = degree + 1;
+    let len = w + 2;
+    let mut p = [0i128; CAP];
+    let q = [0i128; CAP];
+    p[degree - 2] = 1;
+    let mut xs = [0i128; 11];
+    let mut ys = [0i128; 11];
+    let mut x = [0i128; CAP];
+    let mut y = [0i128; CAP];
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 11
+        decreases len - k
+    {
+        let pair = match oracle(degree, k) { Some(v) => v, None => { return false; }, };
+        xs[k] = pair.x;
+        ys[k] = pair.y;
+        k = k + 1;
+    }
+    let valid = validate(degree, lo, &p[0..w], &q[0..w], &xs[0..len], &mut ys[0..len],
+                         &mut x[0..w], &mut y[0..w]);
+    if !valid { return false; }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(mode, lo, calls, seed, first, &p[0..w], &q[0..w], &xs[0..len], &ys[0..len],
+                      &mut x[0..w], &mut y[0..w], &mut sa);
+        let b = batch(mode, lo, calls, seed, !first, &p[0..w], &q[0..w], &xs[0..len], &ys[0..len],
+                      &mut x[0..w], &mut y[0..w], &mut sb);
+        if a <= 1 || b <= 1 || sa != sb { return false; }
+        if mode == TEACHER { print_str("teacher "); }
+        else if mode == SCALAR { print_str("generic "); }
+        else if mode == REFIT { print_str("refit "); }
+        else if mode == CERTIFY { print_str("certify "); }
+        else { print_str("individual "); }
+        if mode == WINDOW { print_str("window "); } else { print_str("forecast "); }
+        print_uint(degree as u64);
+        print_str(" ");
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" candidate "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("baseline candidate degree start calls pair first baseline_ms candidate_ms checksum");
+    println();
+    if !workload(2, TEACHER, 0, 262144) { return 1; }
+    if !workload(2, TEACHER, 64, 65536) { return 2; }
+    if !workload(2, SCALAR, 256, 65536) { return 3; }
+    if !workload(2, REFIT, 8, 131072) { return 4; }
+    if !workload(2, CERTIFY, 8, 131072) { return 5; }
+    if !workload(4, TEACHER, 32, 16384) { return 6; }
+    if !workload(8, WINDOW, 32, 8192) { return 7; }
+    0
+}

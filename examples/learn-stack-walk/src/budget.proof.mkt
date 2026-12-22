@@ -1,0 +1,63 @@
+lemma lookup(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, i: int, extra: int, strict: bool)
+    requires 0 <= i && i < p.len() && p.len() == b.len() && p.len() == g.len()
+    requires forall |j in 0..p.len()| charged(p,b,g,j as int,extra,strict)
+    ensures g[i] != 0 ==> p[i].kind == 0 || p[i].kind == 1
+    ensures g[i] != 0 ==> !strict && frames::after(p[i]) + extra <= b[i]
+{
+    assert charged(p,b,g,i,extra,strict);
+}
+
+// A trace includes the bodies of linked calls, callbacks and their
+// descendants. A matched return restores the link of its caller. Only
+// at an explicitly marked site may the nested term be nonzero.
+pub lemma inside(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, h: Seq<usize>, link: Seq<usize>,
+                 n: int, extra: int, strict: bool, nested: int)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires forall |j in 0..p.len()| charged(p,b,g,j as int,extra,strict)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p,h,link,k as int)
+    requires h[n-1] < p.len()
+    requires 0 <= nested && (nested > 0 ==> g[h[n-1]] != 0 && nested <= extra)
+    ensures 0 <= frames::used(p,h,n) + nested && frames::used(p,h,n) + nested <= b[0]
+    ensures strict ==> g[h[n-1]] == 0 && nested == 0
+    ensures p[h[n-1]].kind == 6 && link[n-1] == 0 ==> frames::used(p,h,n) + nested == 0
+{
+    flow::bound(p,b,h,link,n);
+    lookup(p,b,g,h[n-1] as int,extra,strict);
+    if nested > 0 {
+        assert p[h[n-1]].kind == 0 || p[h[n-1]].kind == 1;
+    }
+}
+
+// The free summary in listing::owned is the zero-cost wrapper. The
+// empty-link destructor carries a distinct 32-byte allowance.
+pub lemma release(v: Seq<Op>, t: Seq<usize>, k: int, generated: int, caller: int,
+                  p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, h: Seq<usize>, link: Seq<usize>,
+                  n: int, extra: int, strict: bool, nested: int, capacity: int)
+    requires v.len() > 0 && v[0].depth == 0
+    requires forall |j in 0..v.len()| frames::safe(v,j as int,generated)
+    requires forall |j in 0..v.len()| frames::linked(v,j as int)
+    requires 1 <= k && k <= t.len() && t[0] == 0
+    requires forall |j in 0..k| t[j] < v.len()
+    requires forall |j in 1..k| frames::edge(v,t[j-1] as int,t[j] as int)
+    requires t[k-1] < v.len() && v[t[k-1]].kind == 3 && v[t[k-1]].arg == 0 && v[t[k-1]].depth == caller
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p,b,j as int)
+    requires forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    requires forall |j in 0..p.len()| charged(p,b,g,j as int,extra,strict)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |j in 0..n| h[j] < p.len()
+    requires forall |j in 1..n| flow::follows(p,h,link,j as int)
+    requires h[n-1] < p.len()
+    requires 0 <= nested && (nested > 0 ==> g[h[n-1]] != 0 && nested <= extra)
+    requires generated <= capacity && caller + b[0] <= capacity
+    ensures frames::used(v,t,k) + frames::used(p,h,n) + nested <= capacity
+    ensures p[h[n-1]].kind == 6 && link[n-1] == 0 ==> frames::used(v,t,k) + frames::used(p,h,n) + nested == caller
+{
+    frames::trace_bound(v,t,k,generated);
+    assert frames::used(v,t,k) == caller;
+    inside(p,b,g,h,link,n,extra,strict,nested);
+}

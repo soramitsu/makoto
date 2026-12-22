@@ -11,19 +11,31 @@ import tempfile
 
 import accumulator
 import array_cases
+import blend_cases
+import chain_cases
 import control_cases
 import cross_cases
+import dispatch_cases
+import dual_mix
+import dual_slice
 import dynamic_cases
 import extended
 import flow_controls
 import flow_terms
+import forest_cases
+import grid_cases
 import heap_cases
 import host_table
+import interleave_cases
 import linear_cases
 import multi_cases
 import mutable_cases
+import nest_cases
 import projection_cases
+import signed_scale
+import signed_slice
 import tuple_cases
+import weighted_cases
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -491,4 +503,16 @@ end {label}
         array_cases.generate(directory, exe, work, controls, kamotsu)
         cross_cases.generate(directory, exe, work, controls, kamotsu)
         multi_cases.generate(directory, exe, work, controls, kamotsu)
+        chain_cases.generate(directory, exe, work, controls, kamotsu)
+        forest_cases.generate(directory, exe, work, controls, kamotsu)
+        grid_cases.generate(directory, exe, work, controls, kamotsu)
+        nest_cases.generate(directory, exe, work, controls, kamotsu)
+        weighted_cases.generate(directory, exe, work, controls, kamotsu)
+        signed_scale.generate(directory, exe, work, controls, kamotsu)
+        interleave_cases.generate(directory, exe, work, controls, kamotsu)
+        signed_slice.generate(directory, exe, work, controls, kamotsu)
+        dispatch_cases.generate(directory, exe, work, controls, kamotsu)
+        blend_cases.generate(directory, exe, work, controls, kamotsu)
+        dual_slice.generate(directory, exe, work, controls, kamotsu)
+        dual_mix.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

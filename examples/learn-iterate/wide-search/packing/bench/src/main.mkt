@@ -1,0 +1,143 @@
+use wander::Sample;
+use wander::Band;
+
+fn solve(log: &[Sample], s: &mut [usize], fast: bool) -> u64
+    requires s.len() == log.len()
+    ensures s.len() == old(s).len()
+{
+    let k = packing::bound(&log, &mut s, fast);
+    let mut h = 1u64;
+    let mut j = 0usize;
+    while j < k
+        invariant j <= k
+        decreases k - j
+    {
+        let x = s[j];
+        if x >= log.len() {
+            return 0;
+        }
+        let a = log[x].value;
+        if a.hi as% u64 != (j as u64) *% 4u64 +% 2u64 || a.lo as% u64 != (j as u64) *% 4u64 {
+            return 0;
+        }
+        h = h *% 37u64 +% (x as u64) *% 17u64 +% (a.hi as% u64);
+        j = j + 1;
+    }
+    if k > usize::MAX / 2 {
+        return 0;
+    }
+    if k + k != log.len() {
+        return 0;
+    }
+    h
+}
+fn prepare(log: &mut [Sample])
+    requires log.len() <= 2048
+    ensures log.len() == old(log).len()
+{
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        decreases log.len() - j
+    {
+        let x = log.len() - j - 1;
+        let y = x / 2;
+        let d = x % 2;
+        if y > 2048 || d > 1 {
+            return;
+        }
+        let lo = (y as i64) * 4 + (d as i64);
+        let gap = if j == 0 { 0usize } else { 1usize };
+        log[j] = Sample { first: gap, last: gap, value: Band { lo: lo, hi: lo + 2 } };
+        j = j + 1;
+    }
+}
+fn smoke() -> bool {
+    let mut log = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 8];
+    let mut s = [0usize; 8];
+    prepare(&mut log);
+    let a = solve(&log, &mut s, true);
+    let b = solve(&log, &mut s, false);
+    a != 0 && a == b
+}
+example smoke() admits true;
+fn batch(r: &[Sample], calls: usize, fast: bool, digest: &mut u64) -> i64
+    requires r.len() <= 2048
+    uses time
+{
+    let mut s = [0usize; 2048];
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(&r, &mut s[0..r.len()], fast);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn times(r: &mut [Sample], calls: usize) -> bool
+    requires r.len() <= 2048
+    uses io, time
+{
+    prepare(&mut r);
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&r, calls, fast, &mut a);
+        let y = batch(&r, calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(r.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    let mut r = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 2048];
+    print_str("readings calls pair reference_ms optimized_ms checksum");
+    println();
+    let a = times(&mut r[0..128], 2048);
+    if !a {
+        return 1;
+    }
+    let b = times(&mut r[0..512], 256);
+    if !b {
+        return 2;
+    }
+    let c = times(&mut r, 32);
+    if !c {
+        return 3;
+    }
+    0
+}

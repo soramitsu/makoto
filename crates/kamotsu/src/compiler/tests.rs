@@ -36,7 +36,7 @@ fn reversing_conservation_reopens_each_return_and_both_positive_examples() {
             None,
         )
         .unwrap_or_else(|error| panic!("{:?}", error.diagnostics()));
-        let refusal = admit(&package, &goals, &outcomes)
+        let refusal = admit(&package, &goals, &outcomes, crate::report::GoalHints::default())
             .err()
             .map(|e| (e.exit_status(), e.count));
         let results = goals

@@ -190,11 +190,15 @@ fn optimized_inline_rust_matches_scalar_and_slice_oracles() {
     source.push_str(&bundle.rust_inline[&symbol]);
     source.push_str(&format!("\nuse {symbol} as quotient;\n"));
     source.push_str(DRIVER);
+    run("oracles", &source);
+}
 
-    let dir = std::env::temp_dir().join(format!("makoto-cgen-inline-{}", std::process::id()));
+pub(super) fn run(case: &str, source: &str) {
+    let dir =
+        std::env::temp_dir().join(format!("makoto-cgen-inline-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let binary = dir.join(format!("driver{}", std::env::consts::EXE_SUFFIX));
-    fs::write(dir.join("driver.rs"), &source).unwrap();
+    fs::write(dir.join("driver.rs"), source).unwrap();
     let compiled = Command::new("rustc")
         .current_dir(&dir)
         .args(["--edition=2021", "-O", "--deny", "warnings", "driver.rs"])

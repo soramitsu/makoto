@@ -72,6 +72,7 @@ pub(crate) enum Def {
     Lemma(usize),
     Type(usize),
     Const(usize),
+    ConstFn(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -333,6 +334,8 @@ pub(crate) struct Env<'a> {
     pub lemmas: Vec<LemmaRec<'a>>,
     pub types: Vec<TypeRec<'a>>,
     pub consts: Vec<ConstRec<'a>>,
+    pub const_fns: Vec<(Src<'a>, &'a ast::FnItem)>,
+    pub const_stack: Vec<usize>,
     pub examples: Vec<ExampleRec<'a>>,
     /// Core type id to index in `types`.
     pub core_types: Vec<usize>,
@@ -469,6 +472,8 @@ impl<'a> Env<'a> {
             lemmas: Vec::new(),
             types: Vec::new(),
             consts: Vec::new(),
+            const_fns: Vec::new(),
+            const_stack: Vec::new(),
             examples: Vec::new(),
             core_types: Vec::new(),
             mod_edges: BTreeMap::new(),
@@ -541,6 +546,11 @@ impl<'a> Env<'a> {
             for item in &tree.items {
                 let src = Src { module: m, role, item, imp: None, instance: None };
                 match &item.kind {
+                    ItemKind::Fn(f) if f.constant.is_some() => {
+                        let idx = self.const_fns.len();
+                        self.const_fns.push((src, f));
+                        self.define(m, &f.name, Def::ConstFn(idx));
+                    }
                     ItemKind::Fn(f) => {
                         let is_decl = f.body.is_none();
                         // An implementation attaches to the contract declaration of the same name.
@@ -819,6 +829,7 @@ impl<'a> Env<'a> {
             Def::Lemma(_) => false,
             Def::Type(i) => self.types[i].src.role == FileRole::Spec,
             Def::Const(i) => self.consts[i].src.role == FileRole::Spec,
+            Def::ConstFn(i) => self.const_fns[i].0.role == FileRole::Spec,
         }
     }
 
@@ -830,6 +841,7 @@ impl<'a> Env<'a> {
             Def::Lemma(i) => self.lemmas[i].src.module,
             Def::Type(i) => self.types[i].src.module,
             Def::Const(i) => self.consts[i].src.module,
+            Def::ConstFn(i) => self.const_fns[i].0.module,
         }
     }
 
@@ -847,6 +859,7 @@ impl<'a> Env<'a> {
             ),
             Def::Type(i) => self.types[i].public(),
             Def::Const(i) => self.consts[i].src.item.vis.is_pub(),
+            Def::ConstFn(i) => self.const_fns[i].0.item.vis.is_pub(),
         }
     }
 
@@ -858,6 +871,7 @@ impl<'a> Env<'a> {
             Def::Lemma(i) => (self.lemmas[i].src.module, &self.lemmas[i].name),
             Def::Type(i) => (self.types[i].src.module, &self.types[i].name),
             Def::Const(i) => (self.consts[i].src.module, &self.consts[i].name),
+            Def::ConstFn(i) => (self.const_fns[i].0.module, &self.const_fns[i].1.name.name),
         };
         format!("{}::{}", self.module_name(m), n)
     }
@@ -866,82 +880,93 @@ impl<'a> Env<'a> {
         let mut imported_modules = BTreeMap::new();
         let mut companion_imports = BTreeSet::new();
         for (role, _file, tree) in self.files_of(m) {
-            for item in &tree.items {
-                let ItemKind::Use(u) = &item.kind else { continue };
+            let uses = tree.items.iter().filter_map(|item| match &item.kind {
+                ItemKind::Use(u) => Some((u, item.span)),
+                _ => None,
+            });
+            // Each name in a group is a distinct reference. Keep the historical
+            // whole-item span for an ungrouped import.
+            let bindings = uses.flat_map(|(u, item_span)| {
+                u.names().iter().map(move |name| {
+                    let span = if matches!(u.names, ast::UseNames::One(_)) { item_span } else { name.span };
+                    (&u.module, name, span)
+                })
+            });
+            for (module, import, span) in bindings {
                 // The dedicated Spawn operation is available in the 0.2 task
                 // namespace even before the optional task library is linked.
                 // An ordinary user module must never impersonate this import.
-                if self.v02() && u.module.name == "std" && u.name.name == "task" && !self.std_modules.contains("task") {
+                if self.v02() && module.name == "std" && import.name == "task" && !self.std_modules.contains("task") {
                     if self.is_module("task") || self.module_ids.get("std").is_some_and(|&id| self.ns[id].contains_key("task")) {
-                        self.err(codes::AMBIGUOUS_PATH, item.span, "the built-in task namespace conflicts with a user module or item");
-                    } else if self.ns[m].contains_key("task") || imported_modules.insert("task".into(), u.name.span).is_some() {
-                        self.err(codes::DUPLICATE_DEFINITION, item.span, "task is already defined or imported");
+                        self.err(codes::AMBIGUOUS_PATH, span, "the built-in task namespace conflicts with a user module or item");
+                    } else if self.ns[m].contains_key("task") || imported_modules.insert("task".into(), import.span).is_some() {
+                        self.err(codes::DUPLICATE_DEFINITION, span, "task is already defined or imported");
                     }
                     continue;
                 }
                 // A carried module is already in the flat module table. An
                 // explicit `use std::task;` records that same dependency and
                 // reserves the imported name across companion files.
-                if self.v02() && u.module.name == "std" && self.std_modules.contains(&u.name.name) {
-                    let name = &u.name.name;
+                if self.v02() && module.name == "std" && self.std_modules.contains(&import.name) {
+                    let name = &import.name;
                     let Some(&target) = self.module_ids.get(name) else {
-                        self.err(codes::BAD_IMPORT, u.name.span, format!("the toolchain did not link `std::{name}`"));
+                        self.err(codes::BAD_IMPORT, import.span, format!("the toolchain did not link `std::{name}`"));
                         continue;
                     };
                     if self.module_ids.get("std").is_some_and(|&id| self.ns[id].contains_key(name)) {
-                        self.err(codes::AMBIGUOUS_PATH, item.span, format!("`std::{name}` names both an item and a toolchain module"));
+                        self.err(codes::AMBIGUOUS_PATH, span, format!("`std::{name}` names both an item and a toolchain module"));
                     } else if self.ns[m].contains_key(name) || !companion_imports.insert((name.clone(), role_slot(role))) {
-                        self.err(codes::DUPLICATE_DEFINITION, u.name.span, format!("`{name}` is already defined or imported"));
+                        self.err(codes::DUPLICATE_DEFINITION, import.span, format!("`{name}` is already defined or imported"));
                     } else if role == FileRole::Spec && self.loaded.modules[target].files[role_slot(role)].is_none() {
-                        self.err(codes::SPEC_FILE_REFERENCE, item.span, format!("`std::{name}` has no specification file"));
+                        self.err(codes::SPEC_FILE_REFERENCE, span, format!("`std::{name}` has no specification file"));
                     } else if m != target {
-                        imported_modules.insert(name.clone(), u.name.span);
-                        self.mod_edges.entry((m, target)).or_insert(item.span);
+                        imported_modules.insert(name.clone(), import.span);
+                        self.mod_edges.entry((m, target)).or_insert(span);
                         if role == FileRole::Spec {
                             self.spec_deps[m].insert(target);
                         }
                     }
                     continue;
                 }
-                let Some(target_mod) = self.module_id(&u.module.name) else {
-                    self.err(codes::BAD_IMPORT, u.module.span, format!("`{}` is not a module of this package", u.module.name));
+                let Some(target_mod) = self.module_id(&module.name) else {
+                    self.err(codes::BAD_IMPORT, module.span, format!("`{}` is not a module of this package", module.name));
                     continue;
                 };
-                let Some(entry) = self.ns[target_mod].get(&u.name.name).filter(|e| !e.imported).cloned() else {
+                let Some(entry) = self.ns[target_mod].get(&import.name).filter(|e| !e.imported).cloned() else {
                     self.err(
                         codes::BAD_IMPORT,
-                        u.name.span,
-                        format!("module `{}` has no item `{}` (there are no re-exports in 0.1)", u.module.name, u.name.name),
+                        import.span,
+                        format!("module `{}` has no item `{}` (there are no re-exports in 0.1)", module.name, import.name),
                     );
                     continue;
                 };
                 let cx = Ctx { module: m, role, imp: None, instance: None, record: None };
-                if !self.check_access(cx, entry.def, item.span) {
+                if !self.check_access(cx, entry.def, span) {
                     continue;
                 }
-                if self.services_operations(m) && reserved_operation(&u.name.name, true) {
+                if self.services_operations(m) && reserved_operation(&import.name, true) {
                     self.err(
                         codes::DUPLICATE_DEFINITION,
-                        u.name.span,
+                        import.span,
                         format!(
                             "refer to `{}::{}` by its qualified name because `{}` is a built-in operation in 0.2",
-                            u.module.name, u.name.name, u.name.name,
+                            module.name, import.name, import.name,
                         ),
                     );
                     continue;
                 }
-                if let Some(prev) = self.ns[m].get(&u.name.name).map(|entry| entry.span).or_else(|| imported_modules.get(&u.name.name).copied()) {
+                if let Some(prev) = self.ns[m].get(&import.name).map(|entry| entry.span).or_else(|| imported_modules.get(&import.name).copied()) {
                     self.push_diag(
                         Diagnostic::error(
                             codes::DUPLICATE_DEFINITION,
-                            u.name.span,
-                            format!("`{}` is imported, but the name is already defined or imported in module `{}`", u.name.name, self.module_name(m)),
+                            import.span,
+                            format!("`{}` is imported, but the name is already defined or imported in module `{}`", import.name, self.module_name(m)),
                         )
                         .with_label(prev, "first defined here"),
                     );
                     continue;
                 }
-                self.ns[m].insert(u.name.name.clone(), NsEntry { def: entry.def, span: u.name.span, imported: true });
+                self.ns[m].insert(import.name.clone(), NsEntry { def: entry.def, span: import.span, imported: true });
             }
         }
     }

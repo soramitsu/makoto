@@ -1,0 +1,383 @@
+use forest::Tree;
+
+const PAIRS: usize = 16;
+const DEEP: u64 = 131072;
+// Roughly one million nodes per timing sample on both shapes.
+const BALANCED_CALLS: usize = 8192;
+const CHAIN_CALLS: usize = 8;
+const BALANCED: u8 = 0;
+const SUPPLY_ONLY: u8 = 1;
+const AFTER_LEFT: u8 = 2;
+const AT_ROOT: u8 = 3;
+const CHAIN: u8 = 4;
+const SKIP_CHAIN: u8 = 5;
+const CUT_CHAIN: u8 = 6;
+const LEFT_HIT: u8 = 7;
+const RIGHT_HIT: u8 = 8;
+const FULL: u8 = 0;
+const FAST: u8 = 1;
+const RIGHT: u8 = 2;
+
+// Only the small balanced fixture uses recursion. Its depth is seven.
+fn branch(levels: u8) -> Option<Box<Tree>>
+    uses alloc
+    decreases levels
+{
+    if levels <= 1 {
+        return box_try_new(Tree { supply: 1, demand: 2, left: None, right: None });
+    }
+    let left = match branch(levels - 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    let right = match branch(levels - 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    box_try_new(Tree { supply: 1, demand: 2, left: Some(left), right: Some(right) })
+}
+
+// Allocate each empty parent before linking the previous level. On failure
+// the partially built chain can still be cleaned up without recursive drop.
+fn chain(kind: u8, odd: bool) -> Option<Box<Tree>>
+    uses alloc
+{
+    let end = if odd { 11u8 } else { 9u8 };
+    let mut q = box_try_new(Tree { supply: 7, demand: end, left: None, right: None });
+    if let None = q {
+        return None;
+    }
+    let mut level = 1u64;
+    while level < DEEP
+        invariant 1 <= level && level <= DEEP
+        decreases DEEP - level
+    {
+        let skip = kind == SKIP_CHAIN && level == DEEP - 1;
+        let x = if skip { 255u8 } else { 0u8 };
+        let mut n = match box_try_new(Tree { supply: x, demand: x, left: None, right: None }) {
+            Some(node) => node,
+            None => {
+                if let Some(abandoned) = q {
+                    let ignored = forest::full(abandoned, 0);
+                }
+                return None;
+            },
+        };
+        if level % 2 == 0 {
+            (*n).left = q;
+        } else {
+            (*n).right = q;
+        }
+        q = Some(n);
+        level = level + 1;
+    }
+    q
+}
+
+// Allocate the deep child last, so a failed allocation never drops a
+// completed chain through the compiler's recursive release routine.
+fn mirror(kind: u8, odd: bool) -> Option<Box<Tree>>
+    uses alloc
+{
+    let mut root = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    let leaf = match box_try_new(Tree { supply: 255, demand: 255, left: None, right: None }) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    let long = match chain(CHAIN, odd) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    if kind == LEFT_HIT {
+        (*root).left = Some(leaf);
+        (*root).right = Some(long);
+    } else {
+        (*root).left = Some(long);
+        (*root).right = Some(leaf);
+    }
+    Some(root)
+}
+
+fn strategy(kind: u8, candidate: bool) -> u8 {
+    if kind >= LEFT_HIT {
+        if candidate { RIGHT } else { FAST }
+    } else {
+        if candidate { FAST } else { FULL }
+    }
+}
+
+fn observe(n: Box<Tree>, arm: u8, limit: u64) -> [u8; 2] {
+    if arm == RIGHT {
+        return forest::right_first(n, limit);
+    }
+    if arm == FAST {
+        return forest::fast(n, limit);
+    }
+    forest::full(n, limit)
+}
+
+fn label(arm: u8)
+    uses io
+{
+    if arm == RIGHT {
+        print_str("right_first");
+    }
+    if arm == FAST {
+        print_str("fast");
+    }
+    if arm == FULL {
+        print_str("full");
+    }
+}
+
+fn prepare(kind: u8, odd: bool) -> Option<Box<Tree>>
+    uses alloc
+{
+    if kind >= LEFT_HIT {
+        return mirror(kind, odd);
+    }
+    if kind >= CHAIN {
+        return chain(kind, odd);
+    }
+    let left = match branch(6) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    let right = match branch(6) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    let x = if kind == AT_ROOT || kind == SUPPLY_ONLY {
+        255u8
+    } else if kind == AFTER_LEFT {
+        192u8
+    } else {
+        0u8
+    };
+    let y = if kind == AT_ROOT {
+        255u8
+    } else if kind == AFTER_LEFT {
+        129u8
+    } else if odd {
+        1u8
+    } else {
+        0u8
+    };
+    box_try_new(Tree { supply: x, demand: y, left: Some(left), right: Some(right) })
+}
+
+fn depth(kind: u8) -> u64 {
+    if kind == CUT_CHAIN { 3u64 } else { u64::MAX }
+}
+
+fn preflight(kind: u8, odd: bool, candidate: bool) -> bool
+    uses alloc
+{
+    let tree = match prepare(kind, odd) {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    let value = observe(tree, strategy(kind, candidate), depth(kind));
+    if kind == CUT_CHAIN {
+        return value[0] == 0 && value[1] == 0;
+    }
+    if kind == CHAIN {
+        return value[0] == 7 && value[1] == (if odd { 11u8 } else { 9u8 });
+    }
+    if kind == BALANCED || kind == SUPPLY_ONLY {
+        return value[0] == (if kind == BALANCED { 126u8 } else { 255u8 })
+            && value[1] == (if odd { 253u8 } else { 252u8 });
+    }
+    value[0] == 255 && value[1] == 255
+}
+
+fn consume(slot: &mut Option<Box<Tree>>, arm: u8, limit: u64) -> u64 {
+    let sample = mem_replace(&mut slot, None);
+    match sample {
+        Some(n) => {
+            let state = observe(n, arm, limit);
+            (state[0] as u64) + (state[1] as u64) * 256u64
+        },
+        None => 0u64,
+    }
+}
+
+fn run(samples: &mut [Option<Box<Tree>>], arm: u8, limit: u64) -> u64 {
+    let mut i = 0usize;
+    let mut sum = 0u64;
+    while i < samples.len()
+        invariant i <= samples.len()
+        decreases samples.len() - i
+    {
+        let value = consume(&mut samples[i], arm, limit);
+        sum = (sum *% 31u64) +% value;
+        i = i + 1;
+    }
+    sum
+}
+
+// Time one pass including iterative release, with every input built before
+// the clock starts. Each arm consumes a fresh, identically shaped batch.
+fn batch(kind: u8, calls: usize, candidate: bool, checksum: &mut u64) -> i64
+    uses alloc, time
+{
+    let mut nodes: Vec<Option<Box<Tree>>> = vec_new();
+    let ok = vec_try_reserve(&mut nodes, calls);
+    if !ok {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < calls
+        invariant i <= calls && i == nodes.len()
+        invariant calls <= capacity(nodes)
+        decreases calls - i
+    {
+        let sample = prepare(kind, i % 2 == 1);
+        match sample {
+            Some(n) => {
+                vec_push(&mut nodes, Some(n));
+            },
+            None => {
+                let ignored = run(&mut nodes, FULL, 0);
+                return 0;
+            },
+        }
+        i = i + 1;
+    }
+    let limit = depth(kind);
+    let arm = strategy(kind, candidate);
+    let start = os_steady_ms();
+    let code = run(&mut nodes, arm, limit);
+    let stop = os_steady_ms();
+    checksum = code;
+    if start < 0 || stop <= start {
+        return 0;
+    }
+    stop - start
+}
+fn measure(kind: u8, calls: usize) -> bool
+    uses alloc, time, io
+{
+    if !preflight(kind, false, false)
+        || !preflight(kind, true, false)
+        || !preflight(kind, false, true)
+        || !preflight(kind, true, true) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let mut first = 0u64;
+        let mut second = 0u64;
+        let candidate_first = i % 2 == 1;
+        let t1 = batch(kind, calls, candidate_first, &mut first);
+        let t2 = batch(kind, calls, !candidate_first, &mut second);
+        if t1 <= 0 || t2 <= 0 || first != second {
+            return false;
+        }
+        if kind == BALANCED {
+            print_str("sparse");
+        }
+        if kind == SUPPLY_ONLY {
+            print_str("supply_only");
+        }
+        if kind == AFTER_LEFT {
+            print_str("after_left");
+        }
+        if kind == AT_ROOT {
+            print_str("at_root");
+        }
+        if kind == CHAIN {
+            print_str("chain");
+        }
+        if kind == SKIP_CHAIN {
+            print_str("skip_chain");
+        }
+        if kind == CUT_CHAIN {
+            print_str("cut_chain");
+        }
+        if kind == LEFT_HIT {
+            print_str("left_hit");
+        }
+        if kind == RIGHT_HIT {
+            print_str("right_hit");
+        }
+        print_str(",");
+        label(strategy(kind, false));
+        print_str(",");
+        label(strategy(kind, true));
+        print_str(",");
+        print_uint(i as u64);
+        print_str(",");
+        label(strategy(kind, candidate_first));
+        print_str(",");
+        print_uint(calls as u64);
+        print_str(",");
+        print_uint(if kind < CHAIN { 127u64 } else if kind < LEFT_HIT { DEEP } else { DEEP + 2 });
+        print_str(",");
+        print_int(if candidate_first { t2 } else { t1 });
+        print_str(",");
+        print_int(if candidate_first { t1 } else { t2 });
+        print_str(",");
+        print_uint(first);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses alloc, time, io
+{
+    print_str("case,baseline,candidate,pair,first,calls,nodes,baseline_ms,candidate_ms,checksum");
+    println();
+    if !measure(BALANCED, BALANCED_CALLS) {
+        return 1;
+    }
+    if !measure(SUPPLY_ONLY, BALANCED_CALLS) {
+        return 2;
+    }
+    if !measure(AFTER_LEFT, BALANCED_CALLS) {
+        return 3;
+    }
+    if !measure(AT_ROOT, BALANCED_CALLS) {
+        return 4;
+    }
+    if !measure(CHAIN, CHAIN_CALLS) {
+        return 5;
+    }
+    if !measure(SKIP_CHAIN, CHAIN_CALLS) {
+        return 6;
+    }
+    if !measure(CUT_CHAIN, CHAIN_CALLS) {
+        return 7;
+    }
+    if !measure(LEFT_HIT, CHAIN_CALLS) {
+        return 8;
+    }
+    if !measure(RIGHT_HIT, CHAIN_CALLS) {
+        return 9;
+    }
+    0
+}

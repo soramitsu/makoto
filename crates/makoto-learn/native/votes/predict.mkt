@@ -1,0 +1,76 @@
+// A four-class score vector for each observed category. Every output
+// owns its intercept, selected input channels and learned coefficients.
+#[derive(Copy)]
+struct Head {
+    start: usize,
+    end: usize,
+    bias: [i64; 4],
+}
+
+#[derive(Copy)]
+struct Vote {
+    column: usize,
+    scale: u64,
+    weights: [i64; 16],
+}
+
+struct Votes {
+    ready: bool,
+    heads: [Head; 16],
+    terms: [Vote; TERMS],
+    used: usize,
+}
+
+fn empty_model() -> Votes {
+    let head = Head { start: 0, end: 0, bias: [0; 4] };
+    let term = Vote { column: 0, scale: 0, weights: [0; 16] };
+    Votes { ready: false, heads: [head; 16], terms: [term; TERMS], used: 0 }
+}
+
+// Inputs use adjacent pairs. A response class combines two places
+// sixteen apart. No input channel coincides with a response channel.
+fn response(word: u32, unit: u64) -> usize {
+    if unit == 0 { return 0; }
+    let x = (word as u64) / unit;
+    ((x % 2) + 2 * ((x / 65536) % 2)) as% usize
+}
+
+fn winner(scores: &[i64; 4]) -> usize {
+    let mut best = 0usize;
+    let mut tied = false;
+    for k in 1usize..4 {
+        if best >= 4 { return 4; }
+        if scores[k] > scores[best] {
+            best = k;
+            tied = false;
+        } else if scores[k] == scores[best] { tied = true; }
+    }
+    if tied { 4 } else { best }
+}
+
+fn predict(model: &Votes, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready || model.used > TERMS { return None; }
+    let mut word = 0u64;
+    let mut unit = 1u64;
+    for j in 0usize..16 {
+        let head = model.heads[j];
+        let mut scores = head.bias;
+        if head.start > head.end || head.end > TERMS || head.end > model.used { return None; }
+        for t in head.start..head.end {
+            let term = model.terms[t];
+            if term.column >= FIELDS || term.scale == 0 { return None; }
+            let level = ((row[term.column] / term.scale) % 4) as% usize;
+            for k in 0usize..4 {
+                let index = 4 *% level +% k;
+                if index >= 16 { return None; }
+                scores[k] = scores[k] +% term.weights[index];
+            }
+        }
+        let y = winner(&scores);
+        if y >= 4 { return None; }
+        let v = y as u64;
+        word = word +% unit *% (v % 2 +% 65536 *% (v / 2));
+        unit = unit *% 2;
+    }
+    Some(word as% u32)
+}

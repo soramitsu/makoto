@@ -1,0 +1,438 @@
+// Transpose the input table in place. Each plane is one bit of a
+// scalar across records, and each id names its complete equality class.
+// Neither the input cache nor the model needs a candidate-count limit.
+const BLOCKS: usize = (TRAIN_ROWS + 63) / 64;
+const SLOTS: usize = 2 * TRAIN_ROWS + 1;
+const ONE: u64 = 4294967296;
+const UNIT: u64 = 4096;
+
+#[derive(Copy)]
+struct Plane { data: [u64; BLOCKS] }
+
+#[derive(Copy)]
+struct Column {
+    bits: [Plane; 64],
+    id: [u16; TRAIN_ROWS],
+    change: u64,
+}
+
+fn put(p: &mut Plane, block: usize, x: u64) {
+    if block < BLOCKS { p.data[block] = x; }
+}
+
+fn transpose(c: &mut Column, n: usize) -> bool {
+    let mut slots = [TRAIN_ROWS; SLOTS];
+    let mut keys = [0u64; TRAIN_ROWS];
+    let mut different = 0usize;
+    let mut yes = 0u64;
+    let mut no = 0u64;
+    let blocks = (n +% 63) / 64;
+    if blocks > BLOCKS || n > TRAIN_ROWS || SLOTS == 0 { return false; }
+    for b in 0usize..blocks {
+        let mut planes = [0u64; 64];
+        for r in 0usize..64 {
+            let i = b *% 64 +% r;
+            if i >= n { break; }
+            if i >= TRAIN_ROWS { return false; }
+            let x = c.bits[r].data[b];
+            yes = yes | x;
+            no = no | (!x);
+            let mut slot = (x as% usize) % SLOTS;
+            for step in 0usize..SLOTS {
+                if slot >= SLOTS { return false; }
+                let k = slots[slot];
+                if k >= TRAIN_ROWS {
+                    if different >= TRAIN_ROWS { return false; }
+                    keys[different] = x;
+                    slots[slot] = different;
+                    different = different +% 1;
+                    break;
+                }
+                if keys[k] == x { break; }
+                slot = (slot +% 1) % SLOTS;
+            }
+            if slot >= SLOTS { return false; }
+            c.id[i] = slots[slot] as% u16;
+            let flag = 1u64 <<% (r as% u32);
+            let mut rest = x;
+            for j in 0usize..64 {
+                if rest == 0 { break; }
+                if rest % 2 == 1 { planes[j] = planes[j] | flag; }
+                rest = rest / 2;
+            }
+        }
+        for j in 0usize..64 {
+            put(&mut c.bits[j], b, planes[j]);
+        }
+    }
+    c.change = yes & no;
+    true
+}
+
+fn read_table(cols: &mut [Column; FIELDS], count: usize, layout: u8) -> bool {
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            put(&mut cols[j].bits[i % 64], i / 64, row[j]);
+        }
+    }
+    for j in 0usize..FIELDS {
+        let ok = transpose(&mut cols[j], count);
+        if !ok { return false; }
+    }
+    true
+}
+
+fn raw(col: &Column, i: usize) -> u64 {
+    let b = i / 64;
+    if b >= BLOCKS { return 0; }
+    let mask = 1u64 <<% ((i % 64) as% u32);
+    let mut word = 0u64;
+    for j in 0usize..64 {
+        if (col.bits[j].data[b] & mask) != 0 {
+            word = word | (1u64 <<% (j as% u32));
+        }
+    }
+    word
+}
+
+// Log base 2 with 12 fractional bits, using repeated squaring on
+// [1,2). Values here are positive integers below 2^31.
+fn length(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    let mut unit = 1u64;
+    let mut whole = 0u64;
+    for i in 0usize..31 {
+        if unit +% unit > x { break; }
+        unit = unit +% unit;
+        whole = whole +% UNIT;
+    }
+    if unit == 0 { return 0; }
+    let mut z = x *% 1073741824 / unit;
+    let mut step = UNIT;
+    for i in 0usize..12 {
+        step = step / 2;
+        z = z *% z / 1073741824;
+        if z >= 2147483648 {
+            whole = whole +% step;
+            z = z / 2;
+        }
+    }
+    whole
+}
+
+const VALUES: usize = TRAIN_ROWS + 2;
+struct Costs {
+    factorial: [u64; VALUES],
+    single: u64,
+    pair: u64,
+    entire: u64,
+}
+
+// A branch transmits its positive count, then the subset of records
+// with that count. Both empty and singleton groups have finite costs.
+// The low and high halves of totals count negatives and positives.
+fn loss(c: &Costs, totals: u64) -> u64 {
+    let pos = (totals / ONE) as% usize;
+    let neg = (totals % ONE) as% usize;
+    let k = pos +% neg +% 1;
+    if k >= VALUES || pos >= VALUES || neg >= VALUES { return 0; }
+    c.factorial[k] -% c.factorial[pos] -% c.factorial[neg]
+}
+
+fn population(x: u64) -> u64 {
+    let a = x -% ((x >> 1) & 0x5555555555555555u64);
+    let b = (a & 0x3333333333333333u64) +% ((a >> 2) & 0x3333333333333333u64);
+    let c = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0fu64;
+    (c *% 0x0101010101010101u64) >> 56
+}
+
+struct Region {
+    low: Plane,
+    high: Plane,
+    blocks: usize,
+    count: usize,
+    rows: [usize; TRAIN_ROWS],
+    votes: [u64; TRAIN_ROWS],
+    totals: u64,
+}
+
+fn marginal(p: &Plane, r: &Region) -> u64 {
+    let n = r.blocks;
+    let mut pair = 0u64;
+    if n > BLOCKS { return 0; }
+    for j in 0usize..n {
+        let x = p.data[j];
+        pair = pair +% population(x & r.low.data[j]) +% ONE *% population(x & r.high.data[j]);
+    }
+    pair
+}
+
+fn overlap(p: &Plane, q: &Plane, r: &Region) -> u64 {
+    let n = r.blocks;
+    let mut pair = 0u64;
+    if n > BLOCKS { return 0; }
+    for j in 0usize..n {
+        let x = p.data[j] & q.data[j];
+        pair = pair +% population(x & r.low.data[j]) +% ONE *% population(x & r.high.data[j]);
+    }
+    pair
+}
+
+struct Report {
+    fields: usize,
+    tried: usize,
+    depth: usize,
+    errors: usize,
+}
+
+struct Choice {
+    field: usize,
+    a: u64,
+    b: u64,
+    cost: u64,
+}
+
+// One histogram reused for every full-field projection. Reset just
+// the occupied entries, including the ones containing a single row.
+struct Histogram {
+    counts: [u64; TRAIN_ROWS],
+    touched: [usize; TRAIN_ROWS],
+}
+
+fn categorical(col: &Column, r: &Region, c: &Costs, h: &mut Histogram) -> u64 {
+    let n = r.count;
+    if n > TRAIN_ROWS { return 0xffffffffffffffff; }
+    let mut used = 0usize;
+    for i in 0usize..n {
+        let row = r.rows[i];
+        if row >= TRAIN_ROWS { return 0xffffffffffffffff; }
+        let key = col.id[row] as usize;
+        if key >= TRAIN_ROWS || used >= TRAIN_ROWS { return 0xffffffffffffffff; }
+        if h.counts[key] == 0 {
+            h.touched[used] = key;
+            used = used +% 1;
+        }
+        h.counts[key] = h.counts[key] +% r.votes[i];
+    }
+    if used > TRAIN_ROWS { return 0xffffffffffffffff; }
+    let mut score = c.entire;
+    for k in 0usize..used {
+        let key = h.touched[k];
+        if key >= TRAIN_ROWS { return 0xffffffffffffffff; }
+        score = score +% loss(&c, h.counts[key]);
+        h.counts[key] = 0;
+    }
+    score
+}
+
+// A constant position gives the same partition as omitting it.
+// Compute marginal counts once per source and stream every pair.
+// No candidate is kept for comparison against a later tree node.
+fn scan(col: &Column, field: usize, r: &Region, c: &Costs,
+        h: &mut Histogram, best: &mut Choice) -> usize {
+    let all = r.totals;
+    let mut tried = 1usize;
+    let mut cost = categorical(&col, &r, &c, &mut h);
+    if cost < best.cost {
+        best.cost = cost;
+        best.field = field;
+        best.a = 0;
+        best.b = 0;
+    }
+    let mut margins = [0u64; 64];
+    let mut varying = 0usize;
+    let mut indices = [0usize; 64];
+    for i in 0usize..64 {
+        let scale = 1u64 <<% (i as% u32);
+        if (col.change & scale) == 0 { continue; }
+        let right = marginal(&col.bits[i], &r);
+        if right == 0 || right == all { continue; }
+        tried = tried +% 1;
+        cost = c.single +% loss(&c, right) +% loss(&c, all -% right);
+        if cost < best.cost {
+            best.cost = cost;
+            best.field = field;
+            best.a = scale;
+            best.b = 0;
+        }
+        if varying >= 64 { return tried; }
+        for j in 0usize..varying {
+            let k = indices[j];
+            if k >= 64 { return tried; }
+            let both = overlap(&col.bits[k], &col.bits[i], &r);
+            let left = margins[k];
+            let only = left -% both;
+            let neither = all -% right -% only;
+            cost = c.pair +% loss(&c, both) +% loss(&c, only)
+                +% loss(&c, right -% both) +% loss(&c, neither);
+            tried = tried +% 1;
+            if cost < best.cost {
+                best.cost = cost;
+                best.field = field;
+                best.a = 1u64 <<% (k as% u32);
+                best.b = scale;
+            }
+        }
+        indices[varying] = i;
+        margins[i] = right;
+        varying = varying +% 1;
+    }
+    tried
+}
+
+struct Sample {
+    count: usize,
+    owner: [usize; TRAIN_ROWS],
+    positive: [bool; TRAIN_ROWS],
+    wrong: [bool; TRAIN_ROWS],
+    depth: [usize; NODES],
+}
+
+fn include(p: &mut Plane, i: usize) {
+    let b = i / 64;
+    if b < BLOCKS { p.data[b] = p.data[b] | (1u64 <<% ((i % 64) as% u32)); }
+}
+
+fn prepare(s: &Sample, at: usize, r: &mut Region) -> bool {
+    let n = s.count;
+    if n > TRAIN_ROWS { return false; }
+    r.low = Plane { data: [0; BLOCKS] };
+    r.high = Plane { data: [0; BLOCKS] };
+    r.totals = 0;
+    r.blocks = (n +% 63) / 64;
+    let mut used = 0usize;
+    for i in 0usize..n {
+        if s.owner[i] != at { continue; }
+        if used >= TRAIN_ROWS { return false; }
+        let positive = s.positive[i];
+        if positive { include(&mut r.high, i); }
+        else { include(&mut r.low, i); }
+        let vote = if positive { ONE } else { 1u64 };
+        r.totals = r.totals +% vote;
+        r.rows[used] = i;
+        r.votes[used] = vote;
+        used = used +% 1;
+    }
+    r.count = used;
+    used > 0
+}
+
+fn branch(tree: &mut Tree, s: &mut Sample, r: &Region, col: &Column,
+          best: &Choice, at: usize) -> bool {
+    let n = r.count;
+    if n > TRAIN_ROWS || at >= NODES { return false; }
+    // The two-position encoding can name key 3 even in a tiny table.
+    let mut child = [NODES; TRAIN_ROWS + 4];
+    let mut used = tree.size;
+    let mut node = tree.nodes[at];
+    node.field = best.field;
+    node.a = best.a;
+    node.b = best.b;
+    node.start = used;
+    for j in 0usize..n {
+        let row = r.rows[j];
+        if row >= TRAIN_ROWS { return false; }
+        let x = raw(&col, row);
+        let key = category(x, best.a, best.b);
+        let id = if best.a == 0 { col.id[row] as usize } else { key as% usize };
+        if id >= TRAIN_ROWS + 4 { return false; }
+        if child[id] == NODES {
+            if used >= NODES { return false; }
+            child[id] = used;
+            tree.nodes[used] = terminal(key);
+            s.depth[used] = s.depth[at] +% 1;
+            used = used +% 1;
+        }
+        s.owner[row] = child[id];
+    }
+    if used <= node.start +% 1 { return false; }
+    node.end = used;
+    tree.nodes[at] = node;
+    tree.size = used;
+    true
+}
+
+fn grow(tree: &mut Tree, cols: &[Column; FIELDS], s: &mut Sample,
+        c: &Costs, report: &mut Report) -> bool {
+    let blank = Plane { data: [0; BLOCKS] };
+    let mut r = Region { low: blank, high: blank, blocks: 0, count: 0,
+                         rows: [0; TRAIN_ROWS], votes: [0; TRAIN_ROWS], totals: 0 };
+    let mut h = Histogram { counts: [0; TRAIN_ROWS], touched: [0; TRAIN_ROWS] };
+    tree.size = 1;
+    tree.nodes[0] = terminal(0);
+    for at in 0usize..NODES {
+        if at >= tree.size { break; }
+        if s.depth[at] > report.depth { report.depth = s.depth[at]; }
+        let ok = prepare(&s, at, &mut r);
+        if !ok { return false; }
+        let pos = r.totals / ONE;
+        let neg = r.totals % ONE;
+        let answer = pos > neg;
+        tree.nodes[at].answer = if answer { 1u32 } else { 0u32 };
+        let mut best = Choice { field: FIELDS, a: 0, b: 0, cost: loss(&c, r.totals) };
+        if pos != 0 && neg != 0 {
+            for j in 0usize..FIELDS {
+                let tried = scan(&cols[j], j, &r, &c, &mut h, &mut best);
+                report.tried = report.tried +% tried;
+            }
+        }
+        let field = best.field;
+        if field < FIELDS {
+            let split = branch(&mut tree, &mut s, &r, &cols[field], &best, at);
+            if !split { return false; }
+        } else {
+            let n = r.count;
+            if n > TRAIN_ROWS { return false; }
+            for j in 0usize..n {
+                let i = r.rows[j];
+                if i >= TRAIN_ROWS { return false; }
+                if s.positive[i] != answer { s.wrong[i] = true; }
+            }
+        }
+    }
+    true
+}
+
+fn fit_report(model: &mut Stream, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.used = 0;
+    let mut report = Report { fields: 0, tried: 0, depth: 0, errors: 0 };
+    if count == 0 || count > TRAIN_ROWS || count > 65536 { return report; }
+    let blank = Plane { data: [0; BLOCKS] };
+    let empty = Column { bits: [blank; 64], id: [0; TRAIN_ROWS], change: 0 };
+    let mut cols = [empty; FIELDS];
+    let ok = read_table(&mut cols, count, layout);
+    if !ok { return report; }
+    report.fields = FIELDS;
+    let base = length(FIELDS as u64) +% 2 *% UNIT;
+    let mut c = Costs { factorial: [0; VALUES], single: base +% 6 *% UNIT,
+                        pair: base +% length(2016), entire: base };
+    for i in 1usize..VALUES {
+        c.factorial[i] = c.factorial[i - 1] +% length(i as u64);
+    }
+    let mut s = Sample { count: count, owner: [0; TRAIN_ROWS], positive: [false; TRAIN_ROWS],
+                         wrong: [false; TRAIN_ROWS], depth: [0; NODES] };
+    let mut words = [0u32; TRAIN_ROWS];
+    for i in 0usize..count { words[i] = labels[i]; }
+    for j in 0usize..32 {
+        for i in 0usize..count {
+            s.owner[i] = 0;
+            s.positive[i] = words[i] >= 2147483648;
+            words[i] = words[i] +% words[i];
+        }
+        let done = grow(&mut model.trees[j], &cols, &mut s, &c, &mut report);
+        if !done { return report; }
+        model.used = model.used +% model.trees[j].size;
+    }
+    for i in 0usize..count {
+        if s.wrong[i] { report.errors = report.errors +% 1; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit(model: &mut Stream, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

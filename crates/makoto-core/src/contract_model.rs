@@ -13,6 +13,18 @@ use makoto_base::{digest, to_canonical, DigestKind, Span};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+mod scalar;
+pub use scalar::{scalar_model, ScalarFunction, ScalarModel, ScalarRegion};
+mod control;
+pub use control::{control_model, ControlFunction, ControlModel, ControlRegion};
+mod state;
+pub use state::{state_model, StateModel};
+mod loops;
+pub use loops::{loop_model, LoopModel, LoopRewrite};
+mod reservations;
+mod fusion;
+pub use fusion::{fusion_model, fusion_model_with_failures, FusionModel, FusionRewrite};
+
 /// Digest of [`contract_model_bytes`] in the Makoto Core domain, as 64 lowercase hex digits.
 pub fn contract_model_digest(p: &Program, root: FnId) -> Option<String> {
     Some(digest(DigestKind::Core, &contract_model_bytes(p, root)?).to_hex())
@@ -26,9 +38,32 @@ pub fn contract_model_bytes(p: &Program, root: FnId) -> Option<Vec<u8>> {
     if !pure_call_closure(p, root) {
         return None;
     }
+    model_bytes(p, root, "makoto.contract-model.v1")
+}
+
+/// Identity for a checked learner that constructs a local output vector.
+/// This is deliberately separate from the pure contract model. It binds
+/// allocation and each concrete vector operation, including unused branches.
+/// No host, task, scratch or other heap operation is eligible.
+pub fn vector_model_digest(p: &Program, root: FnId) -> Option<String> {
+    let bytes = vector_model_bytes(p, root)?;
+    Some(digest(DigestKind::Core, &bytes).to_hex())
+}
+
+/// Canonical bytes of the checked executable closure, including local
+/// vector operations. Use the bytes for exact equality without a hash assumption.
+pub fn vector_model_bytes(p: &Program, root: FnId) -> Option<Vec<u8>> {
+    model_bytes(p, root, "makoto.vector-model.v1")
+}
+
+fn model_bytes(p: &Program, root: FnId, format: &'static str) -> Option<Vec<u8>> {
+    encode(model(p, root, format)?)
+}
+
+fn model(p: &Program, root: FnId, format: &'static str) -> Option<Model> {
     let mut ids = Ids::default();
     ids.fns.intern(root.0)?;
-    let mut model = Model { format: "makoto.contract-model.v1", fns: vec![], consts: vec![], types: vec![] };
+    let mut model = Model { format, fns: vec![], consts: vec![], types: vec![] };
     while let Some(&id) = ids.fns.order.get(model.fns.len()) {
         model.fns.push(ids.function(p.fns.get(id as usize)?)?);
     }
@@ -47,6 +82,10 @@ pub fn contract_model_bytes(p: &Program, root: FnId) -> Option<Vec<u8>> {
     while let Some(&id) = ids.types.order.get(model.types.len()) {
         model.types.push(ids.layout(p.types.get(id as usize)?)?);
     }
+    Some(model)
+}
+
+fn encode(model: Model) -> Option<Vec<u8>> {
     let value = serde_json::to_value(model).ok()?;
     Some(to_canonical(&value).ok()?.into_bytes())
 }
@@ -65,6 +104,10 @@ struct Function {
     ret: Ty,
     locals: Vec<Ty>,
     body: Block,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intrinsic: Option<crate::Intrinsic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<crate::Effect>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +152,21 @@ struct Ids {
 }
 
 impl Ids {
+    /// Further passes over a rooted model preserve its canonical table IDs.
+    fn preserving(m: &Model) -> Option<Self> {
+        let mut ids = Self::default();
+        for (tab, count) in [
+            (&mut ids.fns, m.fns.len()),
+            (&mut ids.consts, m.consts.len()),
+            (&mut ids.types, m.types.len()),
+        ] {
+            for i in 0..u32::try_from(count).ok()? {
+                tab.intern(i)?;
+            }
+        }
+        Some(ids)
+    }
+
     fn named(&mut self, id: &mut TypeId) -> Option<()> {
         id.0 = self.types.intern(id.0)?;
         Some(())
@@ -207,12 +265,24 @@ impl Ids {
         }
         let mut ret = f.ret.clone();
         self.ty(&mut ret)?;
-        let mut body = f.body.clone()?;
-        self.block(&slots, &mut body)?;
-        Some(Function { params, ret, locals, body })
+        use crate::{Effect, HeapOp, Intrinsic};
+        if f.partial || f.test || f.effects.iter().any(|e| *e != Effect::Alloc) {
+            return None;
+        }
+        let mut body = match f.intrinsic {
+            Some(Intrinsic::Heap(
+                HeapOp::VecNew | HeapOp::VecTryReserve | HeapOp::VecPush
+                | HeapOp::VecExtendFromSlice | HeapOp::VecCapacity | HeapOp::VecTruncate
+                | HeapOp::VecReverse | HeapOp::VecPop,
+            )) if f.body.is_none() => vec![],
+            None => f.body.clone()?,
+            _ => return None,
+        };
+        self.block(&mut slots, &mut body)?;
+        Some(Function { params, ret, locals, body, intrinsic: f.intrinsic, effects: f.effects.clone() })
     }
 
-    fn block(&mut self, slots: &Slots, block: &mut Block) -> Option<()> {
+    fn block(&mut self, slots: &mut Slots, block: &mut Block) -> Option<()> {
         block.retain(|s| !matches!(s.kind, StmtKind::Ghost(_)));
         for stmt in block {
             stmt.site = Site(0);
@@ -299,7 +369,7 @@ impl Ids {
         Some(())
     }
 
-    fn rvalue(&mut self, slots: &Slots, rv: &mut Rvalue) -> Option<()> {
+    fn rvalue(&mut self, slots: &mut Slots, rv: &mut Rvalue) -> Option<()> {
         match rv {
             Rvalue::Use(x)
             | Rvalue::Coerce(x)
@@ -334,22 +404,37 @@ impl Ids {
 /// Erasing ghost declarations changes the slot numbers of later executable
 /// locals. An executable use of an erased or missing slot must fail closed.
 #[derive(Default)]
-struct Slots(Vec<Option<LocalId>>);
+struct Slots(Vec<Option<LocalId>>, Option<Vec<LocalId>>);
+
+/// All executable slot occurrences, including destinations and projection
+/// indices. Reuse the model traversal without following a called function.
+pub(crate) fn executable_slots(f: &Func, stmt: &crate::Stmt) -> Option<Vec<LocalId>> {
+    let mut trace = Slots(
+        (0..f.locals.len()).map(|i| Some(LocalId(i as u32))).collect(),
+        Some(vec![]),
+    );
+    Ids::default().block(&mut trace, &mut vec![stmt.clone()])?;
+    trace.1
+}
 
 impl Slots {
-    fn local(&self, id: &mut LocalId) -> Option<()> {
+    fn local(&mut self, id: &mut LocalId) -> Option<()> {
+        // Record original IDs in visit order before renaming, including implicit uses.
+        if let Some(uses) = &mut self.1 {
+            uses.push(*id);
+        }
         *id = self.0.get(id.index()).copied().flatten()?;
         Some(())
     }
 
-    fn operand(&self, operand: &mut Operand) -> Option<()> {
+    fn operand(&mut self, operand: &mut Operand) -> Option<()> {
         match operand {
             Operand::Copy(id) | Operand::Move(id) => self.local(id),
             Operand::Const(_) => Some(()),
         }
     }
 
-    fn place(&self, place: &mut Place) -> Option<()> {
+    fn place(&mut self, place: &mut Place) -> Option<()> {
         self.local(&mut place.local)?;
         for projection in &mut place.proj {
             match projection {
@@ -369,7 +454,7 @@ impl Slots {
 mod tests {
     use super::*;
     use crate::{
-        ConstDef, ConstVal, Effect, EnumDef, GhostKind, IntTy, LocalDecl, LocalOrigin, QName, Stmt, StructDef,
+        ConstDef, ConstVal, Effect, EnumDef, GhostKind, HeapOp, IntTy, Intrinsic, LocalDecl, LocalOrigin, QName, Stmt, StructDef,
     };
     use makoto_base::FileId;
 
@@ -533,6 +618,27 @@ mod tests {
     }
 
     #[test]
+    fn vector_identity_binds_intrinsics_without_changing_the_pure_boundary() {
+        let mut p = fixture(false);
+        let id = FnId(0);
+        let plain = contract_model_digest(&p, id).unwrap();
+        assert_ne!(vector_model_digest(&p, id).unwrap(), plain);
+        p.fns[1].effects.push(Effect::Alloc);
+        p.fns[1].body = None;
+        p.fns[1].intrinsic = Some(Intrinsic::Heap(HeapOp::VecTryReserve));
+        let reserve = vector_model_digest(&p, id).unwrap();
+        assert!(contract_model_digest(&p, id).is_none());
+        p.fns[1].effects.clear();
+        p.fns[1].intrinsic = Some(Intrinsic::Heap(HeapOp::VecPush));
+        assert_ne!(reserve, vector_model_digest(&p, id).unwrap());
+        assert!(contract_model_digest(&p, id).is_none());
+        for op in [Intrinsic::Heap(HeapOp::VecEnvCopy), Intrinsic::ReadByte] {
+            p.fns[1].intrinsic = Some(op);
+            assert!(vector_model_digest(&p, id).is_none());
+        }
+    }
+
+    #[test]
     fn rejects_incomplete_or_impure_dependencies() {
         let mut p = fixture(false);
         let call = p.fns[0].body.as_mut().unwrap()[0].clone();
@@ -546,6 +652,7 @@ mod tests {
             let mut copy = p.clone();
             edit(&mut copy);
             assert!(contract_model_digest(&copy, FnId(0)).is_none());
+            assert!(vector_model_digest(&copy, FnId(0)).is_none());
         };
         denied(|p| p.fns[1].effects.push(Effect::Io));
         denied(|p| p.fns[1].body = None);

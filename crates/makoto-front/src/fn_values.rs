@@ -247,6 +247,7 @@ impl Family {
         ));
         items.push(item(
             ItemKind::Fn(FnItem {
+                constant: None,
                 partial: self.sig.partial,
                 name,
                 generics: None,
@@ -314,6 +315,7 @@ fn lift(c: &Closure, name: Ident, family: &Family, captures: &[(Ident, Type)]) -
     }
     item(
         ItemKind::Fn(FnItem {
+            constant: None,
             partial: None,
             name,
             generics: None,

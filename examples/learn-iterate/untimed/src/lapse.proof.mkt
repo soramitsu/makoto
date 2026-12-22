@@ -1,0 +1,279 @@
+lemma straight(n: int, c: int, r: int, d: int)
+    requires 0 <= c && c <= n && 0 <= r && 0 <= d && r + d < n
+    ensures walk(n, c, r, d) == r + d
+    decreases d
+{
+    if d > 0 {
+        straight(n, c, r, d - 1);
+        assert walk(n, c, r, d) == step(n, c, r + d - 1);
+    }
+}
+
+lemma wrap(n: int, c: int, r: int, s: int)
+    requires 0 <= c && c <= s && s < n && 0 <= r && r < n
+    ensures walk(n, c, r, n - r + s - c) == s
+    decreases s - c
+{
+    if s == c {
+        straight(n, c, r, n - r - 1);
+        assert walk(n, c, r, n - r) == step(n, c, n - 1);
+    } else {
+        wrap(n, c, r, s - 1);
+        assert walk(n, c, r, n - r + s - c) == step(n, c, s - 1);
+    }
+}
+
+pub lemma travel(n: int, c: int, r: int, s: int)
+    requires 0 <= c && c <= n && 0 <= r && r < n && 0 <= s && s < n
+    ensures delay(n, c, r, s) >= 0 && delay(n, c, r, s) <= n
+    ensures (delay(n, c, r, s) > 0) == (r < s || s >= c)
+    ensures delay(n, c, r, s) > 0 ==> walk(n, c, r, delay(n, c, r, s)) == s
+{
+    if r < s {
+        straight(n, c, r, s - r);
+    } else if s >= c {
+        wrap(n, c, r, s);
+    }
+}
+
+// The witness separates every pair whose positive reachability is
+// not forced. Once a transient rank is left, it can never be revisited.
+pub lemma excluded(n: int, c: int, r: int, s: int, d: int)
+    requires 0 <= c && c <= n && 0 <= r && r < n && 0 <= s && s <= r && s < c && d > 0
+    ensures s < walk(n, c, r, d) && walk(n, c, r, d) <= n
+    decreases d
+{
+    if d > 1 {
+        excluded(n, c, r, s, d - 1);
+    }
+    let x = walk(n, c, r, d - 1);
+    assert s <= x && x <= n;
+    assert walk(n, c, r, d) == step(n, c, x);
+}
+// Shift an equality forward an arbitrary number of ticks.
+lemma compose(update: Seq<int>, x: int, t: int, d: int)
+    requires t >= 0 && d >= 0
+    ensures iterate(update, x, t + d) == iterate(update, iterate(update, x, t), d)
+    decreases d
+{
+    if d > 0 {
+        compose(update, x, t, d - 1);
+        let y = iterate(update, x, t + d - 1);
+        assert iterate(update, x, t + d) == advance(update, y);
+        assert iterate(update, iterate(update, x, t), d) == advance(update, y);
+    }
+}
+
+lemma returns(update: Seq<int>, x: int, p: int, k: int)
+    requires k >= 0 && p > 0 && iterate(update, x, p) == x
+    ensures later(k, p) > k && iterate(update, x, later(k, p)) == x
+    decreases k
+{
+    if k > 0 {
+        returns(update, x, p, k - 1);
+        compose(update, x, later(k - 1, p), p);
+    }
+}
+
+lemma ordered(log: Seq<usize>, update: Seq<int>, epoch: Seq<int>, i: int, j: int)
+    requires matches(log, update, epoch) && 0 <= i && i <= j && j < log.len()
+    ensures 0 <= epoch[i] && epoch[i] <= epoch[j] && (i < j ==> epoch[i] < epoch[j])
+    ensures iterate(update, log[i] as int, epoch[j] - epoch[i]) == log[j]
+    decreases j - i
+{
+    assert timed(log, update, epoch, i);
+    assert timed(log, update, epoch, j);
+    if i < j {
+        ordered(log, update, epoch, i, j - 1);
+    }
+    assert 0 <= epoch[i] && epoch[i] <= epoch[j];
+    compose(update, log[0] as int, epoch[i], epoch[j] - epoch[i]);
+}
+
+// The gap between the repeated snapshots is a period of every later
+// state. It need not be the shortest period.
+pub lemma periodic(log: Seq<usize>, update: Seq<int>, epoch: Seq<int>, f: Fit, j: int)
+    requires matches(log, update, epoch) && anchored(log, f)
+    requires f.cut <= j && j < log.len()
+    ensures f.again < epoch.len() && epoch[f.again] > epoch[f.cut]
+    ensures iterate(update, log[j] as int, epoch[f.again] - epoch[f.cut]) == log[j]
+{
+    let c = f.cut as int;
+    let a = f.again as int;
+    assert 0 <= c && c < a && a < log.len() && log[c] == log[a];
+    ordered(log, update, epoch, c, a);
+    ordered(log, update, epoch, c, j);
+    let x = log[c] as int;
+    let p = epoch[a] - epoch[c];
+    let t = epoch[j] - epoch[c];
+    assert iterate(update, x, p) == x;
+    assert iterate(update, x, t) == log[j];
+    compose(update, x, p, t);
+    compose(update, x, t, p);
+}
+
+// Each compatible deterministic update has its own positive delay.
+// The measured times are quantified, never guessed by the learner.
+pub lemma forced(log: Seq<usize>, update: Seq<int>, epoch: Seq<int>, f: Fit, i: int, j: int)
+    requires matches(log, update, epoch) && anchored(log, f)
+    requires 0 <= i && i < log.len() && 0 <= j && j < log.len()
+    requires i < j || j >= f.cut
+    ensures wait(epoch, f, i, j) > 0
+    ensures iterate(update, log[i] as int, wait(epoch, f, i, j)) == log[j]
+{
+    if i < j {
+        ordered(log, update, epoch, i, j);
+    } else {
+        ordered(log, update, epoch, j, i);
+        periodic(log, update, epoch, f, j);
+        let p = epoch[f.again] - epoch[f.cut];
+        let t = epoch[i] - epoch[j];
+        let x = log[j] as int;
+        returns(update, x, p, t);
+        assert wait(epoch, f, i, j) == later(t, p) - t;
+        compose(update, x, t, later(t, p) - t);
+    }
+}
+lemma roundtrip(log: Seq<usize>, order: Seq<usize>, rank: Seq<usize>, f: Fit, r: int)
+    requires learned(log, order, rank, f) && 0 <= r && r <= f.count
+    ensures encode(order, rank, f, decode(order, rank, f, r)) == r
+{
+    if r < f.count {
+        assert inverse(order, rank, r);
+        assert decode(order, rank, f, r) == order[r];
+    }
+}
+
+lemma follows(log: Seq<usize>, order: Seq<usize>, rank: Seq<usize>, f: Fit, r: int, d: int)
+    requires learned(log, order, rank, f)
+    requires 0 <= r && r < f.count && d >= 0
+    ensures 0 <= walk(f.count as int, f.cut as int, r, d)
+        && walk(f.count as int, f.cut as int, r, d) <= f.count
+    ensures run(order, rank, f, decode(order, rank, f, r), d)
+        == decode(order, rank, f, walk(f.count as int, f.cut as int, r, d))
+    decreases d
+{
+    if d > 0 {
+        follows(log, order, rank, f, r, d - 1);
+        let x = decode(order, rank, f, r);
+        let before = walk(f.count as int, f.cut as int, r, d - 1);
+        roundtrip(log, order, rank, f, before);
+        let after = step(f.count as int, f.cut as int, before);
+        assert walk(f.count as int, f.cut as int, r, d) == after;
+        assert run(order, rank, f, x, d) == update(order, rank, f, decode(order, rank, f, before));
+        assert update(order, rank, f, decode(order, rank, f, before))
+            == decode(order, rank, f, after);
+    }
+}
+
+// The learned deterministic witness reproduces every forward pair and
+// every return required by the repeated suffix, using strictly positive gaps.
+pub lemma replay(log: Seq<usize>, order: Seq<usize>, rank: Seq<usize>, f: Fit, i: int, j: int)
+    requires learned(log, order, rank, f)
+    requires 0 <= i && i < log.len() && 0 <= j && j < log.len() && (i < j || j >= f.cut)
+    ensures delay(f.count as int, f.cut as int, rank[log[i]] as int, rank[log[j]] as int) > 0
+    ensures run(
+        order,
+        rank,
+        f,
+        log[i] as int,
+        delay(f.count as int, f.cut as int, rank[log[i]] as int, rank[log[j]] as int),
+    )
+        == log[j]
+{
+    assert placed(log, order, rank, f, i);
+    assert placed(log, order, rank, f, j);
+    let r = rank[log[i]] as int;
+    let s = rank[log[j]] as int;
+    let n = f.count as int;
+    let c = f.cut as int;
+    assert r < s || s >= c;
+    travel(n, c, r, s);
+    let d = delay(n, c, r, s);
+    assert walk(n, c, r, d) == s;
+    assert decode(order, rank, f, r) == log[i] && decode(order, rank, f, s) == log[j];
+    follows(log, order, rank, f, r, d);
+}
+
+// One compatible update is enough to refute a universally forced path.
+pub lemma counterexample(
+    log: Seq<usize>,
+    order: Seq<usize>,
+    rank: Seq<usize>,
+    f: Fit,
+    i: int,
+    j: int,
+    d: int,
+)
+    requires learned(log, order, rank, f)
+    requires 0 <= j && j <= i && i < log.len() && j < f.cut && d > 0
+    ensures run(order, rank, f, log[i] as int, d) != log[j]
+{
+    assert placed(log, order, rank, f, i);
+    assert placed(log, order, rank, f, j);
+    let r = rank[log[i]] as int;
+    let s = rank[log[j]] as int;
+    let n = f.count as int;
+    let c = f.cut as int;
+    assert s <= r && s < c;
+    excluded(n, c, r, s, d);
+    let t = walk(n, c, r, d);
+    roundtrip(log, order, rank, f, t);
+    roundtrip(log, order, rank, f, s);
+    assert decode(order, rank, f, s) != decode(order, rank, f, t);
+    assert decode(order, rank, f, r) == log[i] && decode(order, rank, f, s) == log[j];
+    follows(log, order, rank, f, r, d);
+}
+// Each ring has distinct state labels. A full state has exactly one
+// outgoing transition, even when that state was never observed.
+pub lemma injective(n: int, p: int, h: int, t: int, second: bool)
+    requires 0 <= p && p < n && h >= 0 && 0 <= t && t < n + h
+    ensures unsymbol(n, p, h, symbol(n, p, h, t, second), second) == t
+{
+    if p < t && t <= p + h {
+        assert symbol(n, p, h, t, second) >= n;
+    } else {
+        assert symbol(n, p, h, t, second) < n;
+    }
+}
+
+lemma kept(n: int, p: int, h: int, r: int, second: bool)
+    requires 0 <= p && p < n && h >= 0 && 0 <= r && r < n
+    ensures 0 <= slot(p, h, r) && slot(p, h, r) < n + h
+    ensures symbol(n, p, h, slot(p, h, r), second) == r
+{
+    if r > p {
+        assert slot(p, h, r) > p + h;
+    }
+}
+
+// Both completions can replay ANY consecutive observations in their
+// supplied order. The gaps are strictly positive even for identical pairs.
+pub lemma compatible(n: int, p: int, h: int, r: int, s: int, second: bool)
+    requires 0 <= p && p < n && h >= 0 && 0 <= r && r < n && 0 <= s && s < n
+    ensures delay(n + h, 0, slot(p, h, r), slot(p, h, s)) > 0
+    ensures symbol(n, p, h, slot(p, h, r), second) == r
+    ensures symbol(
+        n,
+        p,
+        h,
+        walk(n + h, 0, slot(p, h, r), delay(n + h, 0, slot(p, h, r), slot(p, h, s))),
+        second,
+    )
+        == s
+{
+    kept(n, p, h, r, second);
+    kept(n, p, h, s, second);
+    let a = slot(p, h, r);
+    let b = slot(p, h, s);
+    travel(n + h, 0, a, b);
+    assert walk(n + h, 0, a, delay(n + h, 0, a, b)) == b;
+}
+
+pub lemma different(n: int, p: int, h: int)
+    requires 0 <= p && p < n && h > 0
+    ensures symbol(n, p, h, walk(n + h, 0, p, h), false)
+        != symbol(n, p, h, walk(n + h, 0, p, h), true)
+{
+    straight(n + h, 0, p, h);
+}

@@ -1,0 +1,87 @@
+use cadence::Row;
+use gap::Query;
+use gap::Report;
+
+// Clean updates are 1 -> 2 -> 0 -> 2 -> ... . Each experiment
+// receives different evidence. The first two get no single steps.
+fn order_only(fast: bool) -> bool {
+    let log = [1usize, 0, 0, 2];
+    let mut order = [0usize; 3];
+    let mut rank = [0usize; 3];
+    let fit = lapse::learn(&log, &mut order, &mut rank, fast);
+    if fit.count != 3 || fit.cut != 1 {
+        return false;
+    }
+    // From the final observation a return to 0 is forced. A return
+    // to the initial 1 is not forced. The actual time is unknown.
+    lapse::reach(&log, &order, &rank, fit, 3, 1) > 0
+        && lapse::reach(&log, &order, &rank, fit, 3, 0) == 0
+}
+
+fn report(x: usize, y: usize) -> Report {
+    Report { source: x, lo: 2, hi: 3, value: y }
+}
+fn uncertain(fast: bool) -> bool {
+    let a = report(0, 2);
+    let b = report(0, 0);
+    let c = report(2, 0);
+    let d = report(2, 2);
+    // One corrupt endpoint, no exact delays. Only IDs 0,1,2 exist.
+    let log = [a, a, b, b, c, c, d, d, report(1, 0), report(0, 1)];
+    let mut table = [0usize; 3];
+    let mut gaps = [0usize; 10];
+    let timing = Query { timing: true, index: 0, tick: 0 };
+    let gap = gap::learn(&log, 1, timing, fast, &mut table);
+    if gap.status != 2 || gap.value != 3 {
+        return false;
+    }
+    let aligned = gap::timeline(&log, gap.model, timing, gap.value, fast, &mut table, &mut gaps);
+    if !aligned || gaps[0] != 3 || gaps[2] != 2 {
+        return false;
+    }
+    let from_zero = Query { timing: false, index: 0, tick: 5 };
+    let known = gap::learn(&log, 1, from_zero, fast, &mut table);
+    let from_one = Query { timing: false, index: 1, tick: 1 };
+    let open = gap::learn(&log, 1, from_one, fast, &mut table);
+    known.status == 2 && known.value == 2 && open.status == 3 && open.value != open.other
+}
+
+fn shared(fast: bool) -> bool {
+    let rows = [
+        Row { before: 1, after: 2 },
+        Row { before: 0, after: 2 },
+        Row { before: 2, after: 0 },
+    ];
+    let mut m = [0usize; 3];
+    let mut v = [0usize; 3];
+    let ok = cadence::learn(&rows, &mut m, &mut v);
+    if !ok {
+        return false;
+    }
+    let clock = cadence::calibrate(&m, 0, 2, fast, &mut v);
+    if clock.first != 1 || clock.period != 2 {
+        return false;
+    }
+    match cadence::forecast(&m, clock, 1) {
+        Some(y) => y.a == 2 && y.b == 2,
+        None => false,
+    }
+}
+fn main() -> u8 {
+    if !order_only(false) || !order_only(true) {
+        return 1;
+    }
+    if !uncertain(false) || !uncertain(true) {
+        return 2;
+    }
+    if !shared(false) || !shared(true) {
+        return 3;
+    }
+    0
+}
+example order_only(false) admits true;
+example order_only(true) admits true;
+example uncertain(false) admits true;
+example uncertain(true) admits true;
+example shared(false) admits true;
+example shared(true) admits true;

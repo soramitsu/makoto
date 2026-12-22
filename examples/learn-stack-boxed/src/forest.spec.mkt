@@ -1,0 +1,272 @@
+pub struct Tree {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: Option<Box<Tree>>,
+    pub right: Option<Box<Tree>>,
+}
+
+// The default keeps the projection total. It is never traversed.
+spec fn unwrap(t: Option<Box<Tree>>, default: Box<Tree>) -> Box<Tree> {
+    match t {
+        Some(kid) => kid,
+        None => default,
+    }
+}
+
+spec fn has(t: Option<Box<Tree>>) -> bool {
+    match t {
+        Some(kid) => true,
+        None => false,
+    }
+}
+
+spec fn add(a: int, b: int) -> int {
+    if a >= 255 { 255 } else if a + b > 255 { 255 } else { a + b }
+}
+
+/// Always include both subtrees. The supply and demand projections
+/// share the shape and the depth budget, but have independent sums.
+pub spec fn total(n: Box<Tree>, d: int, supply: bool) -> int
+    decreases d
+{
+    if d <= 0 {
+        0
+    } else {
+        let v = if supply { n.supply as int } else { n.demand as int };
+        let l = if has(n.left) { total(unwrap(n.left, n), d - 1, supply) } else { 0 };
+        let r = if has(n.right) { total(unwrap(n.right, n), d - 1, supply) } else { 0 };
+        add(add(v, l), r)
+    }
+}
+
+spec fn part(t: Option<Box<Tree>>, d: int, supply: bool) -> int {
+    match t {
+        Some(kid) => total(kid, d, supply),
+        None => 0,
+    }
+}
+
+// Mode 0 is supply, 1 is demand and 2 is remaining work.
+spec fn cap(v: int) -> int {
+    if v >= 255 { 255 } else { v }
+}
+// A full binary subtree at depth d has at most room(d) transitions.
+// Each node is entered once, may switch to a sibling, and is released once.
+// This mathematical bound is used only for the termination proof.
+spec fn room(d: int) -> int
+    decreases d
+{
+    if d <= 0 { 0 } else { 3 + 2 * room(d - 1) }
+}
+spec fn work(t: Option<Box<Tree>>, d: int) -> int {
+    if has(t) { room(d) } else { 0 }
+}
+spec fn extra(t: Option<Box<Tree>>, d: int, m: int) -> int {
+    if m == 2 { if has(t) { 2 + room(d) } else { 1 } } else { part(t, d, m == 0) }
+}
+// At each frame, the right child still contributes at the current depth.
+// Following the left link undoes one descent and restores one level.
+spec fn debt(n: Box<Tree>, d: int, h: int, m: int) -> int
+    decreases h
+{
+    if h <= 0 {
+        0
+    } else {
+        let prev = if has(n.left) { debt(unwrap(n.left, n), d + 1, h - 1, m) } else { 0 };
+        extra(n.right, d, m) + prev
+    }
+}
+spec fn stack(t: Option<Box<Tree>>, d: int, h: int, m: int) -> int {
+    match t {
+        Some(n) => debt(n, d, h, m),
+        None => 0,
+    }
+}
+// The clipped sum of the processed prefix and all unvisited contributions.
+spec fn score(t: Option<Box<Tree>>, q: Option<Box<Tree>>, d: int, h: int, a: int, m: int) -> int {
+    cap(a + part(t, d, m == 0) + stack(q, d, h, m))
+}
+spec fn fuel(t: Option<Box<Tree>>, q: Option<Box<Tree>>, d: int, h: int) -> int {
+    work(t, d) + stack(q, d, h, 2)
+}
+fn plus(a: u8, b: u8) -> u8
+    ensures result == add(a as int, b as int);
+
+fn descend(n: &mut Box<Tree>, t: &mut Option<Box<Tree>>, d: u64, h: u64, a: [u8; 2]) -> [u8; 2]
+    requires d > 0
+    ensures cap(a[0] + total(old(n), d as int, true) + stack(old(t), d as int, h as int, 0))
+        == cap(result[0] + part(t, d - 1, true) + debt(n, d - 1, h + 1, 0))
+    ensures cap(a[1] + total(old(n), d as int, false) + stack(old(t), d as int, h as int, 1))
+        == cap(result[1] + part(t, d - 1, false) + debt(n, d - 1, h + 1, 1))
+    ensures work(t, d - 1) + debt(n, d - 1, h + 1, 2)
+        < room(d as int) + stack(old(t), d as int, h as int, 2);
+
+fn push(t: &mut Option<Box<Tree>>, q: &mut Option<Box<Tree>>, right: bool, d: u64, h: u64, a: [u8; 2]) -> [u8; 2]
+    requires d > 0 && has(t)
+    ensures score(old(t), old(q), d as int, h as int, a[0] as int, 0)
+        == score(t, q, d - 1, h + 1, result[0] as int, 0)
+    ensures score(old(t), old(q), d as int, h as int, a[1] as int, 1)
+        == score(t, q, d - 1, h + 1, result[1] as int, 1)
+    ensures fuel(t, q, d - 1, h + 1) < fuel(old(t), old(q), d as int, h as int);
+
+fn side(t: &mut Option<Box<Tree>>, q: &mut Option<Box<Tree>>, d: u64, h: u64) -> bool
+    requires h > 0 && has(q)
+    ensures result
+        ==> part(t, d as int, true) + stack(q, d as int, h as int, 0)
+            == stack(old(q), d as int, h as int, 0)
+    ensures result
+        ==> part(t, d as int, false) + stack(q, d as int, h as int, 1)
+            == stack(old(q), d as int, h as int, 1)
+    ensures result
+        ==> work(t, d as int) + stack(q, d as int, h as int, 2)
+            < stack(old(q), d as int, h as int, 2)
+    ensures !result ==> !has(t)
+    ensures !result ==> stack(q, d + 1, h - 1, 0) == stack(old(q), d as int, h as int, 0)
+    ensures !result ==> stack(q, d + 1, h - 1, 1) == stack(old(q), d as int, h as int, 1)
+    ensures !result ==> stack(q, d + 1, h - 1, 2) < stack(old(q), d as int, h as int, 2);
+fn present(t: &Option<Box<Tree>>) -> bool
+    ensures result == has(t);
+/// Consume the tree in preorder, always processing both children in range.
+pub fn full(n: Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false);
+
+/// Consume the same tree, skipping work once both channels reach 255.
+pub fn fast(n: Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false);
+/// Prefer right children and skip the left side when both totals saturate.
+pub fn right_first(n: Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false);
+
+fn reference(n: &Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false)
+    decreases depth;
+
+/// Compare against a recursive reference before transferring ownership.
+/// Modes 0, 1 and 2 select full, fast and right_first respectively.
+/// Only the audit entry point calls the recursive implementation.
+pub fn audit(n: Box<Tree>, depth: u64, mode: u8) -> bool
+    ensures result;
+
+example full(Tree { supply: 7, demand: 2, left: None, right: None }, 1) admits [7, 2];
+example full(Tree { supply: 7, demand: 2, left: None, right: None }, 0) forbids [7, 2];
+example fast(Tree { supply: 7, demand: 2, left: None, right: None }, 0) admits [0, 0];
+example fast(Tree { supply: 7, demand: 2, left: None, right: None }, 1) forbids [0, 0];
+
+// Full traversal must restore the depth before moving to another branch.
+example full(
+    Tree {
+        supply: 1,
+        demand: 2,
+        left: Some(Tree {
+            supply: 3,
+            demand: 5,
+            left: Some(Tree { supply: 201, demand: 202, left: None, right: None }),
+            right: None,
+        }),
+        right: Some(Tree { supply: 7, demand: 11, left: None, right: None }),
+    },
+    2,
+) admits [11, 18];
+example full(
+    Tree {
+        supply: 1,
+        demand: 2,
+        left: Some(Tree {
+            supply: 3,
+            demand: 5,
+            left: Some(Tree { supply: 201, demand: 202, left: None, right: None }),
+            right: None,
+        }),
+        right: Some(Tree { supply: 7, demand: 11, left: None, right: None }),
+    },
+    u64::MAX,
+) admits [212, 220];
+
+// One saturated channel never permits omitting a nonzero sibling.
+example fast(
+    Tree {
+        supply: 255,
+        demand: 0,
+        left: Some(Tree { supply: 7, demand: 10, left: None, right: None }),
+        right: Some(Tree { supply: 11, demand: 8, left: None, right: None }),
+    },
+    u64::MAX,
+) admits [255, 18];
+example fast(
+    Tree {
+        supply: 3,
+        demand: 200,
+        left: Some(Tree { supply: 4, demand: 55, left: None, right: None }),
+        right: Some(Tree { supply: 5, demand: 6, left: None, right: None }),
+    },
+    2,
+) forbids [7, 255];
+example fast(
+    Tree {
+        supply: 3,
+        demand: 200,
+        left: Some(Tree { supply: 4, demand: 55, left: None, right: None }),
+        right: Some(Tree { supply: 5, demand: 6, left: None, right: None }),
+    },
+    2,
+) admits [12, 255];
+
+example audit(
+    Tree {
+        supply: 90,
+        demand: 55,
+        left: Some(Tree { supply: 165, demand: 200, left: None, right: None }),
+        right: Some(Tree { supply: 1, demand: 2, left: None, right: None }),
+    },
+    u64::MAX,
+    1,
+) admits true;
+example audit(
+    Tree {
+        supply: 255,
+        demand: 255,
+        left: Some(Tree { supply: 47, demand: 89, left: None, right: None }),
+        right: None,
+    },
+    2,
+    1,
+) forbids false;
+example audit(
+    Tree {
+        supply: 8,
+        demand: 9,
+        left: None,
+        right: Some(Tree { supply: 10, demand: 11, left: None, right: None }),
+    },
+    2,
+    0,
+) admits true;
+
+example right_first(
+    Tree {
+        supply: 5, demand: 9,
+        left: Some(Tree { supply: 8, demand: 6, left: None, right: None }),
+        right: Some(Tree { supply: 250, demand: 244, left: None, right: None }),
+    },
+    2,
+) admits [255, 255];
+example right_first(
+    Tree {
+        supply: 5, demand: 9,
+        left: Some(Tree { supply: 8, demand: 6, left: None, right: None }),
+        right: Some(Tree { supply: 250, demand: 244, left: None, right: None }),
+    },
+    2,
+) forbids [255, 253];
+example audit(
+    Tree {
+        supply: 4, demand: 3,
+        left: Some(Tree { supply: 4, demand: 7, left: None, right: None }),
+        right: Some(Tree { supply: 251, demand: 252, left: None, right: None }),
+    },
+    u64::MAX, 2,
+) admits true;

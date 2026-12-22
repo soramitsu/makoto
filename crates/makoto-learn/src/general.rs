@@ -50,6 +50,13 @@ pub enum Model {
         divisor: i64,
     },
     Tree(Tree),
+    Conic(crate::conic::Cut),
+    Radial(crate::radial::Cut),
+    /// Learn a decision tree in integer coordinates derived from the inputs.
+    Geometry {
+        coordinates: Vec<crate::oblique::Coordinate>,
+        tree: Tree,
+    },
 }
 
 impl Linear {
@@ -73,6 +80,11 @@ impl Model {
         let raw = match self {
             Self::Constant(c) => *c,
             Self::Tree(tree) => tree.predict(row)?,
+            Self::Conic(cut) => cut.predict(row)?,
+            Self::Radial(cut) => cut.predict(row)?,
+            Self::Geometry { coordinates, tree } => {
+                tree.evaluate(|i| coordinates.get(i)?.value(row))?
+            }
             Self::Affine { linear, divisor } if *divisor > 0 => linear.value(row)? / divisor,
             Self::Relu {
                 linear,
@@ -118,6 +130,9 @@ pub enum Architecture {
     Relu,
     Deep,
     Scale,
+    Geometry,
+    Conic,
+    Radial,
 }
 impl Architecture {
     pub fn name(self) -> &'static str {
@@ -129,6 +144,9 @@ impl Architecture {
             Self::Relu => "relu",
             Self::Deep => "deep",
             Self::Scale => "scale",
+            Self::Geometry => "geometry",
+            Self::Conic => "conic",
+            Self::Radial => "radial",
         }
     }
 }
@@ -246,6 +264,24 @@ fn fit(
             models.push((Tree, depth, Some(Model::Tree(m))));
         }
     }
+    // Opt in explicitly. Keep ordinary auto searches and their costs stable.
+    if config.architecture == Conic {
+        models.push((Conic, 2, crate::conic::fit(rows, inputs)));
+    }
+    if config.architecture == Radial {
+        let model = crate::radial::fit(rows, inputs);
+        let capacity = match &model {
+            Some(Model::Radial(cut)) => cut.thresholds.len(),
+            _ => 0,
+        };
+        models.push((Radial, capacity, model));
+    }
+    if config.architecture == Geometry {
+        let path = crate::oblique::path(rows, DEPTHS);
+        for (&depth, model) in DEPTHS.iter().zip(path) {
+            models.push((Geometry, depth, Some(model)));
+        }
+    }
     if wants(Relu) {
         let path = regression::relu_path(rows, output, WIDTHS);
         for &width in WIDTHS {
@@ -278,6 +314,14 @@ fn shuffle(rows: &mut [usize]) {
     }
 }
 
+/// Use the same initial training indices for feature screening and fitting.
+pub(crate) fn partition(count: usize) -> (Vec<usize>, usize) {
+    let mut indices: Vec<_> = (0..count).collect();
+    shuffle(&mut indices);
+    let n = count.min(4096);
+    (indices, n - n.div_ceil(5).min(n - 1))
+}
+
 /// Fit on a bounded, shuffled partition. Compare pre-refit errors on a disjoint
 /// validation set. Refit with those rows included, then enforce the error
 /// budget over every supplied row. Unobserved inputs have no error guarantee.
@@ -299,15 +343,27 @@ pub fn search(
     {
         return Err("expected 1..=65536 bounded observations with 1..=16 integer features".into());
     }
-    let mut indices: Vec<usize> = (0..rows.len()).collect();
-    shuffle(&mut indices);
+    if config.architecture == Architecture::Conic {
+        crate::conic::domain(inputs)?;
+    }
+    if config.architecture == Architecture::Radial {
+        crate::radial::domain(inputs)?;
+    }
+    let (indices, split) = partition(rows.len());
+    // A single boundary point can determine an exact radial cutoff.
+    // Keep the training split bounded but include every row in that refit.
+    let limit = if config.architecture == Architecture::Radial {
+        rows.len()
+    } else {
+        4096
+    };
     let subset: Vec<_> = indices
         .iter()
-        .take(4096)
+        .take(limit)
         .map(|&i| rows[i].clone())
         .collect();
-    let split = subset.len() - subset.len().div_ceil(5).min(subset.len() - 1);
-    let (train, valid) = subset.split_at(split);
+    let n = subset.len().min(4096);
+    let (train, valid) = subset[..n].split_at(split);
     // The legacy one-dimensional scale fitter is an exact interval sweep.
     // Retain its full-domain feasibility and tie-breaking guarantees.
     let refit = if config.architecture == Architecture::Scale {

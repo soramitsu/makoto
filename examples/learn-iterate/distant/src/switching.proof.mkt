@@ -1,0 +1,247 @@
+// A trajectory is the larger of its two affine segments. This identity
+// holds even if the initial state already exceeds the switching threshold.
+pub lemma explicit(x: int, c: int, t: int)
+    requires t >= 0
+    ensures state(x, c, t) == value(x, delay(x, c), t)
+    decreases t
+{
+    if t > 0 {
+        explicit(x, c, t - 1);
+        let prior = state(x, c, t - 1);
+        if t <= delay(x, c) {
+            assert prior == x + t - 1 && prior < c;
+        } else {
+            assert prior == x - delay(x, c) + 2 * (t - 1) && prior >= c;
+        }
+    }
+}
+
+lemma selected(rows: Seq<Reading>, n: int, b: int, i: int)
+    requires 0 <= i && i < n && n <= rows.len()
+    ensures request(rows[i]) <= need(rows[i], b) && need(rows[i], b) <= bottom(rows, n, b)
+    decreases n
+{
+    let r = rows[n - 1];
+    assert bottom(rows, n, b) == bigger(bottom(rows, n - 1, b), need(r, b));
+    if i < n - 1 {
+        selected(rows, n - 1, b, i);
+        assert bottom(rows, n - 1, b) <= bottom(rows, n, b);
+    } else {
+        assert i == n - 1;
+        assert request(r) <= need(r, b);
+        assert need(rows[i], b) == need(r, b);
+    }
+}
+
+lemma read_high(rows: Seq<Reading>, n: int, i: int)
+    requires 0 <= i && i < n && n <= rows.len()
+    ensures upper(rows, n) <= limit(rows[i]) && top(rows, n) <= rows[i].high - rows[i].tick
+    decreases n
+{
+    let r = rows[n - 1];
+    assert upper(rows, n) == smaller(upper(rows, n - 1), limit(r));
+    assert top(rows, n) == smaller(top(rows, n - 1), r.high - r.tick);
+    if i < n - 1 {
+        read_high(rows, n - 1, i);
+        assert upper(rows, n) <= upper(rows, n - 1);
+        assert top(rows, n) <= top(rows, n - 1);
+    } else {
+        assert i == n - 1;
+        assert limit(rows[i]) == limit(r);
+        assert rows[i].high - rows[i].tick == r.high - r.tick;
+    }
+}
+
+lemma read_late(rows: Seq<Reading>, n: int, x: int, i: int)
+    requires 0 <= i && i < n && n <= rows.len()
+    ensures active(rows[i], x) <= required(rows, n, x)
+    decreases n
+{
+    let r = rows[n - 1];
+    assert required(rows, n, x) == bigger(required(rows, n - 1, x), active(r, x));
+    if i < n - 1 {
+        read_late(rows, n - 1, x, i);
+        assert required(rows, n - 1, x) <= required(rows, n, x);
+    } else {
+        assert i == n - 1;
+        assert active(rows[i], x) == active(r, x);
+        assert active(r, x) <= required(rows, n, x);
+    }
+}
+
+lemma one(r: Reading, x: int, c: int)
+    requires r.low <= state(x, c, r.tick as int) && state(x, c, r.tick as int) <= r.high
+    ensures x <= r.high - r.tick && x - delay(x, c) <= limit(r)
+    ensures x >= request(r)
+    ensures x < r.low - r.tick ==> x - delay(x, c) >= request(r)
+{
+    explicit(x, c, r.tick as int);
+    assert delay(x, c) >= 0;
+    assert r.low <= value(x, delay(x, c), r.tick as int)
+        && value(x, delay(x, c), r.tick as int) <= r.high;
+}
+
+lemma at(rows: Seq<Reading>, x: int, c: int, i: int)
+    requires fits(rows, x, c) && 0 <= i && i < rows.len()
+    ensures rows[i].low <= state(x, c, rows[i].tick as int)
+        && state(x, c, rows[i].tick as int) <= rows[i].high
+{}
+
+lemma necessary_high(rows: Seq<Reading>, x: int, c: int, n: int)
+    requires fits(rows, x, c) && 1 <= n && n <= rows.len()
+    ensures x <= top(rows, n) && x - delay(x, c) <= upper(rows, n)
+    decreases n
+{
+    let r = rows[n - 1];
+    at(rows, x, c, n - 1);
+    one(r, x, c);
+    if n > 1 {
+        necessary_high(rows, x, c, n - 1);
+    } else {
+        assert n - 1 == 0;
+        assert upper(rows, n - 1) == 10000000000000000000;
+        assert top(rows, n - 1) == 10000000000000000000;
+        assert x <= 10000000000000000000;
+        assert x - delay(x, c) <= 10000000000000000000;
+    }
+    assert upper(rows, n) == smaller(upper(rows, n - 1), limit(r));
+    assert top(rows, n) == smaller(top(rows, n - 1), r.high - r.tick);
+}
+
+lemma merge(a: int, b: int, z: int)
+    requires a == -50000000000000000000 || a <= z
+    requires b == -50000000000000000000 || b <= z
+    ensures bigger(a, b) == -50000000000000000000 || bigger(a, b) <= z
+{}
+
+lemma necessary_low(rows: Seq<Reading>, x: int, c: int, n: int, b: int)
+    requires fits(rows, x, c) && 1 <= n && n <= rows.len() && x - delay(x, c) <= b
+    ensures bottom(rows, n, b) <= x
+    ensures required(rows, n, x) == -50000000000000000000 || required(rows, n, x) <= x - delay(x, c)
+    decreases n
+{
+    let r = rows[n - 1];
+    at(rows, x, c, n - 1);
+    one(r, x, c);
+    assert x >= need(r, b);
+    assert active(r, x) == -50000000000000000000 || active(r, x) <= x - delay(x, c);
+    if n > 1 {
+        necessary_low(rows, x, c, n - 1, b);
+    } else {
+        assert n - 1 == 0;
+        assert bottom(rows, n - 1, b) == -50000000000000000000;
+        assert required(rows, n - 1, x) == -50000000000000000000;
+        assert x >= -50000000000000000000;
+    }
+    assert bottom(rows, n - 1, b) <= x;
+    assert bottom(rows, n, b) == bigger(bottom(rows, n - 1, b), need(r, b));
+    assert bottom(rows, n, b) <= x;
+    merge(required(rows, n - 1, x), active(r, x), x - delay(x, c));
+    assert required(rows, n, x) == bigger(required(rows, n - 1, x), active(r, x));
+}
+
+// Every possible initial state is contained in the reported interval.
+pub lemma complete(rows: Seq<Reading>, r: Band, x: int, c: int)
+    requires solved(rows, r) && fits(rows, x, c)
+    ensures r.low <= x && x <= r.high && x - delay(x, c) <= r.cap
+{
+    necessary_high(rows, x, c, rows.len());
+    necessary_low(rows, x, c, rows.len(), r.cap as int);
+}
+
+// Each state in the interval has a constructive witness. The fastest
+// permissible trajectory uses the smaller of x and cap for its intercept.
+pub lemma witness(rows: Seq<Reading>, r: Band, x: int)
+    requires solved(rows, r) && r.low <= x && x <= r.high
+    ensures fits(rows, x, x + bigger(0, x - r.cap))
+{
+    let d = bigger(0, x - r.cap);
+    let c = x + d;
+    assert delay(x, c) == d;
+    assert x - d == smaller(x, r.cap as int);
+    assert forall |i in 0..rows.len()|
+        rows[i].low <= state(x, c, rows[i].tick as int)
+            && state(x, c, rows[i].tick as int) <= rows[i].high by {
+        let q = rows[i];
+        selected(rows, rows.len(), r.cap as int, i as int);
+        read_high(rows, rows.len(), i as int);
+        explicit(x, c, q.tick as int);
+        assert x >= need(q, r.cap as int);
+        assert x - d <= limit(q);
+        if request(q) > r.cap {
+            assert x + q.tick >= q.low;
+        } else {
+            assert x - d + 2 * q.tick >= q.low;
+        }
+        assert q.low <= value(x, d, q.tick as int) && value(x, d, q.tick as int) <= q.high;
+    };
+}
+
+lemma maximum(rows: Seq<Reading>, n: int, b: int, x: int)
+    requires 0 <= n && n <= rows.len()
+    ensures required(rows, n, x) <= bottom(rows, n, b)
+    decreases n
+{
+    if n > 0 {
+        maximum(rows, n - 1, b, x);
+        let r = rows[n - 1];
+        assert active(r, x) <= need(r, b);
+        assert bottom(rows, n, b) == bigger(bottom(rows, n - 1, b), need(r, b));
+        assert required(rows, n, x) == bigger(required(rows, n - 1, x), active(r, x));
+    }
+}
+
+lemma sufficient(rows: Seq<Reading>, x: int, c: int)
+    requires x <= top(rows, rows.len()) && x - delay(x, c) <= upper(rows, rows.len())
+    requires required(rows, rows.len(), x) == -50000000000000000000
+        || required(rows, rows.len(), x) <= x - delay(x, c)
+    ensures fits(rows, x, c)
+{
+    let d = delay(x, c);
+    assert forall |i in 0..rows.len()|
+        rows[i].low <= state(x, c, rows[i].tick as int)
+            && state(x, c, rows[i].tick as int) <= rows[i].high by {
+        let q = rows[i];
+        read_late(rows, rows.len(), x, i as int);
+        read_high(rows, rows.len(), i as int);
+        explicit(x, c, q.tick as int);
+        assert x - d <= limit(q);
+        if x + q.tick < q.low {
+            assert active(q, x) == request(q);
+            assert active(q, x) > -50000000000000000000;
+            assert x - d + 2 * q.tick >= q.low;
+        }
+        assert q.low <= value(x, d, q.tick as int) && value(x, d, q.tick as int) <= q.high;
+    };
+}
+
+// A threshold is possible exactly when its switch tick lies in the
+// returned window. This includes all thresholds at or below the seed.
+pub lemma exact(rows: Seq<Reading>, x: int, w: Window, c: int)
+    requires rows.len() > 0 && scheduled(rows, x, w)
+    ensures fits(rows, x, c) == accepts(w, delay(x, c))
+{
+    let n = rows.len();
+    let b = upper(rows, n);
+    let a = required(rows, n, x);
+    let d = delay(x, c);
+    if fits(rows, x, c) {
+        necessary_high(rows, x, c, n);
+        necessary_low(rows, x, c, n, b);
+        assert w.first == bigger(0, x - b);
+        if a == -50000000000000000000 {
+            assert w.last == -1;
+        } else {
+            assert d <= w.last;
+        }
+    } else if accepts(w, d) {
+        assert bottom(rows, n, b) <= x && x <= top(rows, n);
+        assert x - d <= b;
+        maximum(rows, n, b, x);
+        if a != -50000000000000000000 {
+            assert w.last == x - a && w.last >= 0;
+            assert a <= x - d;
+        }
+        sufficient(rows, x, c);
+    }
+}

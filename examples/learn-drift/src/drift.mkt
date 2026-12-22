@@ -1,0 +1,654 @@
+pub fn times(d: i128, p: usize, q: usize) -> Option<i128> {
+    if p > 0 && d >= (i64::MIN as i128) && d <= (i64::MAX as i128) {
+        proof {
+            scale(1, q as int, d as int);
+        }
+        return Some((q as i128) * d);
+    }
+    if p == 0 || (p as u128) * (q as u128) > (usize::MAX as u128) {
+        return None;
+    }
+    if d < (i64::MIN as i128) * (p as i128) || d > (i64::MAX as i128) * (p as i128) {
+        return None;
+    }
+    proof {
+        scale(p as int, q as int, d as int);
+    }
+    Some((q as i128) * d)
+}
+
+fn layout(n: usize, w: usize, rows: usize) -> bool
+    ensures result ==> w > 0 && rows > 0 && n == (rows as int) * (w as int)
+{
+    w > 0 && rows > 0 && (n as u128) == (rows as u128) * (w as u128)
+}
+
+fn offset(row: usize, w: usize, c: usize, limit: usize) -> usize
+    ensures result <= limit
+    ensures result < limit ==> result == (row as int) * (w as int) + c
+{
+    let j = (row as u128) * (w as u128) + (c as u128);
+    if j >= (limit as u128) {
+        return limit;
+    }
+    j as usize
+}
+
+fn difference(s: Sample) -> i128
+    ensures result == (s.after as int) - (s.before as int)
+{
+    (s.after as i128) - (s.before as i128)
+}
+
+fn infer(x: &[Sample], w: usize, witness: &[usize], delta: &mut [i64]) -> bool
+    requires w > 0
+{
+    let mut j = 0usize;
+    while j < delta.len()
+        invariant j <= delta.len()
+        decreases delta.len() - j
+    {
+        let r = j / w;
+        if r >= witness.len() {
+            return false;
+        }
+        let i = offset(witness[r], w, j % w, x.len());
+        if i >= x.len() {
+            return false;
+        }
+        let value = difference(x[i]);
+        if value < (i64::MIN as i128) || value > (i64::MAX as i128) {
+            return false;
+        }
+        delta[j] = value as i64;
+        j = j + 1;
+    }
+    true
+}
+
+fn replay(log: &[Edge], x: &[Sample], w: usize, delta: &[i64]) -> bool
+    requires w > 0
+    ensures result ==> forall |i in 0..x.len()| input(log, x, w as int, delta, i)
+{
+    let mut i = 0usize;
+    while i < x.len()
+        invariant i <= x.len()
+        invariant forall |j in 0..i| input(log, x, w as int, delta, j)
+        decreases x.len() - i
+    {
+        let r = i / w;
+        if r >= log.len() {
+            return false;
+        }
+        let k = offset(log[r].before, w, i % w, delta.len());
+        if k >= delta.len() || (delta[k] as i128) != difference(x[i]) {
+            return false;
+        }
+        proof {
+            assert input(log, x, w as int, delta, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(
+    log: &[Edge],
+    seen: &[Sample],
+    w: usize,
+    m: &mut [usize],
+    delta: &mut [i64],
+    witness: &mut [usize],
+) -> bool {
+    if !layout(seen.len(), w, log.len()) || !layout(delta.len(), w, m.len()) {
+        return false;
+    }
+    let fit = orbits::learn(&log, 1, &mut m, &mut witness);
+    if !fit {
+        return false;
+    }
+    let ok = infer(&seen, w, &witness, &mut delta);
+    ok && replay(&log, &seen, w, &delta)
+}
+
+fn add(a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(v) => v == a + b,
+        None => a + b < i128::MIN || a + b > i128::MAX,
+    }
+{
+    if b > 0 && a > i128::MAX - b {
+        return None;
+    }
+    if b < 0 && a < i128::MIN - b {
+        return None;
+    }
+    Some(a + b)
+}
+
+fn equal(d: &[i64], delta: &[i64]) -> bool
+    ensures result ==> d.len() == delta.len()
+    ensures result ==> forall |k in 0..d.len()| d[k] == delta[k]
+{
+    if d.len() != delta.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < d.len()
+        invariant i <= d.len() && d.len() == delta.len()
+        invariant forall |j in 0..i| d[j] == delta[j]
+        decreases d.len() - i
+    {
+        if d[i] != delta[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn fill(path: &[usize], d: &[i64], w: usize, b: &mut [i128], length: usize) -> bool
+    requires w > 0 && length <= b.len()
+{
+    let mut j = 0usize;
+    while j < length
+        invariant j <= length && length <= b.len()
+        decreases length - j
+    {
+        if j < w {
+            b[j] = 0;
+        } else {
+            let i = (j - w) / w;
+            if i >= path.len() {
+                return false;
+            }
+            let p = offset(path[i], w, j % w, d.len());
+            if p >= d.len() {
+                return false;
+            }
+            let x = match add(b[j - w], d[p] as i128) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            b[j] = x;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn verify_cache(path: &[usize], d: &[i64], w: usize, b: &[i128], length: usize) -> bool
+    requires w > 0 && length <= b.len()
+    ensures result ==> forall |j in 0..length| prefix_cell(path, d, w as int, b, j)
+{
+    let mut j = 0usize;
+    while j < length
+        invariant j <= length && length <= b.len()
+        invariant forall |k in 0..j| prefix_cell(path, d, w as int, b, k)
+        decreases length - j
+    {
+        if j < w {
+            if b[j] != 0 {
+                return false;
+            }
+        } else {
+            let q = j / w;
+            if q == 0 || q - 1 >= path.len() {
+                return false;
+            }
+            let p = offset(path[q - 1], w, j % w, d.len());
+            if p >= d.len() {
+                return false;
+            }
+            let x = match add(b[j - w], d[p] as i128) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            if b[j] != x {
+                return false;
+            }
+            proof {
+                assert increment(d, w as int, path[q - 1] as int, (j as int) % (w as int)) == d[p];
+            }
+        }
+        proof {
+            assert prefix_cell(path, d, w as int, b, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+pub fn prepare(
+    t: &[Pair],
+    cols: usize,
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    b: &mut [i128],
+) -> Orbit {
+    let bad = Orbit { size: 0, entry: 0 };
+    if !layout(d.len(), w, m.len()) || !equal(&d, &delta) {
+        return bad;
+    }
+    let o = orbits::compile(&m, cols, start, &mut path, &mut scratch);
+    if o.size == 0 || !orbits::verifies(&t, cols, &m, start, &path, o) {
+        return bad;
+    }
+    let length = ((o.size as u128) + 1) * (w as u128);
+    if length > (b.len() as u128) {
+        return bad;
+    }
+    let ok = fill(&path, &delta, w, &mut b, length as usize);
+    if !ok || !verify_cache(&path, &d, w, &b, length as usize) {
+        return bad;
+    }
+    o
+}
+
+fn subtract(a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(v) => v == a - b,
+        None => a - b < i128::MIN || a - b > i128::MAX,
+    }
+{
+    if b > 0 && a < i128::MIN + b {
+        return None;
+    }
+    if b < 0 && a > i128::MAX + b {
+        return None;
+    }
+    Some(a - b)
+}
+
+fn valid(length: usize, w: usize, o: Orbit) -> bool
+    ensures result
+        ==> o.size < usize::MAX && w > 0 && o.entry < o.size && (o.size + 1) * (w as int) <= length
+{
+    if o.size == usize::MAX {
+        return false;
+    }
+    w > 0 && o.entry < o.size && ((o.size + 1) as u128) * (w as u128) <= (length as u128)
+}
+
+fn plan(o: Orbit, n: usize) -> [usize; 2]
+    requires o.entry < o.size
+    ensures result[0] == orbits::position(o, n as int) && result[0] < o.size
+    ensures n < o.size ==> result[1] == 0
+    ensures n >= o.size ==> result[1] == (n - o.entry) / (o.size - o.entry)
+{
+    if n < o.size {
+        return [n, 0];
+    }
+    let p = o.size - o.entry;
+    let k = n - o.entry;
+    proof {
+        divide(k as int, p as int);
+    }
+    if p == 1 {
+        return [o.entry, k];
+    }
+    return [o.entry + k % p, k / p];
+}
+
+fn get(b: &[i128], w: usize, rows: usize, r: usize, c: usize) -> i128
+    requires c < w && r <= rows && (rows + 1) * (w as int) <= b.len()
+    ensures result == cell(b, w as int, r as int, c as int)
+{
+    proof {
+        bounds(r as int, w as int, rows + 1);
+    }
+    b[r * w + c]
+}
+
+fn score(
+    b: &[i128],
+    w: usize,
+    o: Orbit,
+    n: usize,
+    c: usize,
+    seed: i64,
+    q: [usize; 2],
+) -> Option<i128>
+    requires c < w && o.entry < o.size && (o.size + 1) * (w as int) <= b.len()
+    requires q[0] == orbits::position(o, n as int) && q[0] < o.size
+    requires n >= o.size ==> q[1] == (n - o.entry) / (o.size - o.entry)
+    ensures match result {
+        Some(v) => v == seed + jump(b, w as int, o, n as int, c as int),
+        None => true,
+    }
+{
+    let prefix = get(&b, w, o.size, q[0], c);
+    let start = match add(prefix, seed as i128) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    if n < o.size {
+        return Some(start);
+    }
+    let end = get(&b, w, o.size, o.size, c);
+    let entry = get(&b, w, o.size, o.entry, c);
+    let h = match subtract(end, entry) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    let drift = match times(h, o.size - o.entry, q[1]) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    proof {
+        combine(
+            b,
+            w as int,
+            o,
+            n as int,
+            c as int,
+            seed as int,
+            start as int,
+            h as int,
+            q[1] as int,
+            drift as int,
+        );
+    }
+    add(start, drift)
+}
+
+pub fn forecast(b: &[i128], w: usize, o: Orbit, n: usize, c: usize, seed: i64) -> Option<i128> {
+    if c >= w || !valid(b.len(), w, o) {
+        return None;
+    }
+    score(&b, w, o, n, c, seed, plan(o, n))
+}
+
+fn store(out: &mut [i128], c: usize, v: i128)
+    requires c < out.len()
+    ensures out[c] == v
+    ensures forall |j in 0..c| old(out)[j] == out[j]
+{
+    out[c] = v;
+}
+
+pub fn vector(b: &[i128], o: Orbit, n: usize, seed: &[i64], out: &mut [i128]) -> bool {
+    let w = seed.len();
+    if w != out.len() || !valid(b.len(), w, o) {
+        return false;
+    }
+    let q = plan(o, n);
+    let mut c = 0usize;
+    while c < w
+        invariant c <= w && w == seed.len() && w == out.len()
+        invariant forall |j in 0..c| out[j] == seed[j] + jump(b, seed.len(), o, n as int, j)
+        decreases w - c
+    {
+        let x = match score(&b, w, o, n, c, seed[c], q) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        insert(&b, &seed, o, n, &mut out, c, x);
+        c = c + 1;
+    }
+    true
+}
+
+fn insert(b: &[i128], seed: &[i64], o: Orbit, n: usize, out: &mut [i128], c: usize, x: i128)
+    requires c < seed.len() && seed.len() == out.len()
+    requires x == seed[c] + jump(b, seed.len(), o, n as int, c as int)
+    requires forall |j in 0..c| out[j] == seed[j] + jump(b, seed.len(), o, n as int, j)
+    ensures forall |j in 0..c + 1| out[j] == seed[j] + jump(b, seed.len(), o, n as int, j)
+{
+    store(&mut out, c, x);
+    proof {
+        assert forall |j in 0..c + 1| out[j] == seed[j] + jump(b, seed.len(), o, n as int, j) by {
+            if j < c {
+                assert old(out)[j] == out[j];
+                assert old(out)[j] == seed[j] + jump(b, seed.len(), o, n as int, j);
+            } else {
+                assert j == c;
+            }
+        };
+    }
+}
+
+pub fn run(
+    m: &[usize],
+    delta: &[i64],
+    w: usize,
+    start: usize,
+    n: usize,
+    c: usize,
+    seed: i64,
+) -> Option<i128> {
+    if c >= w || start >= m.len() || !layout(delta.len(), w, m.len()) {
+        return None;
+    }
+    let mut value = seed as i128;
+    let mut state = start;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && state < m.len()
+        invariant state == orbits::simulated(m, start as int, i as int)
+        invariant value == seed + total(m, delta, w as int, start as int, c as int, i as int)
+        invariant (i64::MIN as int) * (i + 1) <= value && value <= (i64::MAX as int) * (i + 1)
+        decreases n - i
+    {
+        let next = m[state];
+        if next >= m.len() {
+            return None;
+        }
+        let amount = value_at(&delta, w, state, c, m.len());
+        proof {
+            widen(i as int, value as int, amount as int);
+        }
+        let updated = value + (amount as i128);
+        proof {
+            simulate(m, delta, w as int, start as int, c as int, i + 1, state as int);
+        }
+        state = next;
+        value = updated;
+        i = i + 1;
+    }
+    Some(value)
+}
+
+pub fn certified(
+    t: &[Pair],
+    cols: usize,
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    b: &mut [i128],
+    n: usize,
+    c: usize,
+    seed: i64,
+) -> Option<i128> {
+    if c >= w {
+        return None;
+    }
+    let o = prepare(&t, cols, &d, w, &m, &delta, start, &mut path, &mut scratch, &mut b);
+    if o.size == 0 {
+        return None;
+    }
+    proof {
+        exact(
+            t,
+            cols as int,
+            d,
+            w as int,
+            m,
+            start as int,
+            path,
+            o,
+            b,
+            c as int,
+            n as int,
+            seed as int,
+        );
+    }
+    forecast(&b, w, o, n, c, seed)
+}
+
+pub fn narrow(v: i128) -> Option<i64> {
+    if v < (i64::MIN as i128) || v > (i64::MAX as i128) {
+        return None;
+    }
+    Some(v as i64)
+}
+
+// The old Boolean controls map (x,y) to (y,1-x*y), with
+// simultaneous increments (x+1, 1-3*y). The path is 0,1,3,2,1.
+fn boolean_trace() -> bool {
+    let t = [Pair { x: 0, y: 1 }, Pair { x: 1, y: 1 }, Pair { x: 0, y: 1 }, Pair { x: 1, y: 0 }];
+    let d = [1i64, 1, 1, -2, 2, 1, 2, -2];
+    let keys = [0usize, 1, 3, 2, 1];
+    let obs = [
+        Sample { before: 10, after: 11 },
+        Sample { before: 0, after: 1 },
+        Sample { before: 11, after: 12 },
+        Sample { before: 1, after: -1 },
+        Sample { before: 12, after: 14 },
+        Sample { before: -1, after: -3 },
+        Sample { before: 14, after: 16 },
+        Sample { before: -3, after: -2 },
+    ];
+    let mut log = [Edge { before: 0, after: 0 }; 4];
+    let mut model = [0usize; 4];
+    let mut scratch = [0usize; 4];
+    let mut delta = [0i64; 8];
+    let mut path = [0usize; 4];
+    let mut b = [0i128; 10];
+    let linked = orbits::transitions(&keys, &mut log);
+    if !linked {
+        return false;
+    }
+    let fit = learn(&log, &obs, 2, &mut model, &mut delta, &mut scratch);
+    if !fit {
+        return false;
+    }
+    let o = prepare(&t, 2, &d, 2, &model, &delta, 0, &mut path, &mut scratch, &mut b);
+    if o.size != 4 || o.entry != 1 {
+        return false;
+    }
+    let mut out = [0i128; 2];
+    let seeds = [10i64, 0];
+    let ok = vector(&b, o, 1000000000, &seeds, &mut out);
+    if !ok || out[0] != 1666666676 || out[1] != -999999998 {
+        return false;
+    }
+    let x = certified(
+        &t,
+        2,
+        &d,
+        2,
+        &model,
+        &delta,
+        0,
+        &mut path,
+        &mut scratch,
+        &mut b,
+        1000000000,
+        0,
+        10,
+    );
+    x == Some(1666666676)
+}
+example boolean_trace() admits true;
+
+fn extremes() -> bool {
+    let o = Orbit { size: 1, entry: 0 };
+    let bottom = i64::MIN as i128;
+    let floor_data = [0i128, bottom];
+    let floor = forecast(&floor_data, 1, o, usize::MAX, 0, i64::MIN);
+    if floor != Some(i128::MIN) {
+        return false;
+    }
+    let invalid_data = [i128::MIN, i128::MAX];
+    let invalid = forecast(&invalid_data, 1, o, 1, 0, 0);
+    let reversed_data = [i128::MAX, i128::MIN];
+    let reversed = forecast(&reversed_data, 1, o, 1, 0, 0);
+    let high_data = [i128::MAX, i128::MAX];
+    let high = forecast(&high_data, 1, o, 0, 0, 1);
+    let low_data = [i128::MIN, i128::MIN];
+    let low = forecast(&low_data, 1, o, 0, 0, -1);
+    let bad_data = [0i128, i128::MIN];
+    let bad = forecast(&bad_data, 1, o, 1, 0, 0);
+    let mut out = [0i128; 1];
+    let outdata = [0i128, i128::MAX];
+    let input_seed = [1i64];
+    let overflow = vector(&outdata, o, 1, &input_seed, &mut out);
+    if invalid != None
+        || reversed != None
+        || high != None
+        || low != None
+        || bad != None
+        || overflow {
+        return false;
+    }
+    let edges = [Edge { before: 0, after: 0 }];
+    let mut model = [0usize; 1];
+    let mut delta = [0i64; 1];
+    let mut witnesses = [0usize; 1];
+    let observed = [Sample { before: i64::MIN, after: i64::MAX }];
+    let clipped = learn(&edges, &observed, 1, &mut model, &mut delta, &mut witnesses);
+    !clipped
+}
+example extremes() admits true;
+
+pub fn verifies(
+    t: &[Pair],
+    cols: usize,
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    start: usize,
+    path: &[usize],
+    o: Orbit,
+    b: &[i128],
+) -> bool {
+    if !layout(d.len(), w, m.len()) || !equal(&d, &delta) {
+        return false;
+    }
+    if !orbits::verifies(&t, cols, &m, start, &path, o) || !valid(b.len(), w, o) {
+        return false;
+    }
+    verify_cache(&path, &d, w, &b, (o.size + 1) * w)
+}
+
+// Exercise internal workspace guards independently of the checked public shape.
+example infer([], 1, [], [0] => [0]) admits false;
+example infer([], 1, [0], [0] => [0]) admits false;
+example replay([], [Sample { before: 0, after: 0 }], 1, [0]) admits false;
+example fill([], [], 1, [9, 9] => [0, 9], 2) admits false;
+example fill([0], [], 1, [9, 9] => [0, 9], 2) admits false;
+example verify_cache([], [], 1, [0, 0], 2) admits false;
+example verify_cache([1], [2], 1, [0, 2], 2) admits false;
+
+fn value_at(delta: &[i64], w: usize, row: usize, c: usize, rows: usize) -> i64
+    requires c < w && row < rows && delta.len() == (rows as int) * (w as int)
+    ensures result == increment(delta, w as int, row as int, c as int)
+{
+    proof {
+        bounds(row as int, w as int, rows as int);
+    }
+    delta[row * w + c]
+}

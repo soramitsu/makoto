@@ -1,0 +1,231 @@
+const PAIRS: usize = 16;
+
+fn c(j: usize, a: i128) -> many::Op {
+    many::Op { tag: 0, dest: j, coefficient: a }
+}
+
+fn f(i: usize) -> many::Op {
+    many::Op { tag: i, dest: 0, coefficient: 0 }
+}
+
+// A ring of nonlinear laws. The final row reads the first two channels.
+fn setup(initial: &mut [i128], obs: &mut [i128], code: &mut [many::Op]) -> bool {
+    let mut p: usize = 0;
+    let mut q: usize = 0;
+    let mut j: usize = 0;
+    while j < initial.len()
+        invariant j <= initial.len() && p <= code.len() && q <= obs.len()
+        decreases initial.len() - j
+    {
+        if j >= 8 || code.len() - p < 12 || obs.len() - q < 5 { return false; }
+        let a = j as i128;
+        let lo = if j + 1 == initial.len() { 0usize } else { j };
+        let x = f(lo + 2);
+        let y = f(lo + 3);
+        code[p] = c(j, 1);
+        code[p+1] = y;
+        code[p+2] = y;
+        code[p+3] = c(j, -2);
+        code[p+4] = x;
+        code[p+5] = y;
+        code[p+6] = c(j, 1);
+        code[p+7] = x;
+        code[p+8] = x;
+        code[p+9] = c(j, a);
+        code[p+10] = f(1);
+        code[p+11] = c(j, 2*a);
+        initial[j] = a;
+        obs[q] = a;
+        obs[q+1] = 1 + 2*a;
+        obs[q+2] = 4 + 3*a;
+        obs[q+3] = 9 + 4*a;
+        obs[q+4] = 16 + 5*a;
+        p = p + 12;
+        q = q + 5;
+        j = j + 1;
+    }
+    p == code.len() && q == obs.len()
+}
+
+fn teacher(code: &[many::Op], initial: &[i128], count: usize, state: &mut [i128]) -> bool {
+    if initial.len() != state.len() || state.len() > 8 { return false; }
+    let size = state.len();
+    let mut next = [0i128; 8];
+    let mut j: usize = 0;
+    while j < size
+        invariant j <= size
+        decreases size - j
+    {
+        state[j] = initial[j];
+        j = j + 1;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && state.len() == size && size <= 8
+        decreases count - i
+    {
+        let ok = many::advance(&code, &state, i, &mut next[0..size]);
+        if !ok { return false; }
+        let mut k: usize = 0;
+        while k < size
+            invariant k <= size
+            decreases size - k
+        {
+            state[k] = next[k];
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn oracle(state: &[i128], n: usize) -> bool {
+    if n > 1000000000 || state.len() > 8 { return false; }
+    let t = n as i128;
+    let mut j: usize = 0;
+    while j < state.len()
+        invariant j <= state.len()
+        decreases state.len() - j
+    {
+        // The guards bound this independent oracle by 1000000007000000007.
+        if state[j] != t *% t +% (j as i128) *% (t +% 1) { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+fn preflight(initial: &[i128], code: &[many::Op], obs: &mut [i128], coeff: &mut [i128]) -> bool {
+    let size = initial.len();
+    if size > 8 || obs.len() == 0 { return false; }
+    let mut state = [0i128; 8];
+    let mut row = [0i128; 3];
+    let mut work = [0i128; 3];
+    let last = obs.len() - 1;
+    let saved = obs[last];
+    obs[last] = saved +% 1;
+    let bad = many::discover(&initial, &code, &obs, 2, &mut coeff, &mut state[0..size], &mut row, &mut work);
+    if bad { return false; }
+    obs[last] = saved;
+    let ok = many::discover(&initial, &code, &obs, 2, &mut coeff, &mut state[0..size], &mut row, &mut work);
+    if !ok { return false; }
+    let mut n: usize = 0;
+    while n < 16
+        invariant n <= 16
+        decreases 16 - n
+    {
+        let a = teacher(&code, &initial, n, &mut state[0..size]);
+        if !a || !oracle(&state[0..size], n) { return false; }
+        let b = many::forecast(&coeff, n, &mut state[0..size], &mut row, &mut work);
+        if !b || !oracle(&state[0..size], n) { return false; }
+        n = n + 1;
+    }
+    let far = many::forecast(&coeff, 1000000000, &mut state[0..size], &mut row, &mut work);
+    far && oracle(&state[0..size], 1000000000)
+}
+
+fn batch(initial: &[i128], code: &[many::Op], obs: &[i128], coeff: &[i128],
+         calls: usize, refit: bool, quick: bool, seed: u32, digest: &mut u64) -> i64
+    uses time
+{
+    let size = initial.len();
+    let width = coeff.len();
+    if size > 8 || width > 24 { return -1; }
+    let mut state = [0i128; 8];
+    let mut fresh = [0i128; 24];
+    let mut row = [0i128; 3];
+    let mut work = [0i128; 3];
+    let mut random = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        random = random *% 1664525u32 +% 1013904223u32;
+        let n = 8usize + (((random / 65536u32) % 8u32) as usize);
+        let ok = if quick {
+            let v = many::forecast(&coeff, n, &mut state[0..size], &mut row, &mut work);
+            v
+        } else if refit {
+            let a = many::discover(&initial, &code, &obs, 2, &mut fresh[0..width], &mut state[0..size], &mut row, &mut work);
+            if !a { return -1; }
+            let v = many::forecast(&fresh[0..width], n, &mut state[0..size], &mut row, &mut work);
+            v
+        } else {
+            let v = teacher(&code, &initial, n, &mut state[0..size]);
+            v
+        };
+        if !ok { return -1; }
+        let mut j: usize = 0;
+        while j < size
+            invariant j <= size
+            decreases size - j
+        {
+            sum = sum *% 37u64 +% (state[j] as% u64);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn scenario(size: usize, calls: usize, refit: bool) -> bool
+    uses io, time
+{
+    if size < 2 || size > 8 { return false; }
+    let mut initial = [0i128; 8];
+    let mut code = [many::Op { tag: 0, dest: 0, coefficient: 0 }; 96];
+    let mut obs = [0i128; 40];
+    let mut coeff = [0i128; 24];
+    let ops = size * 12;
+    let len = size * 5;
+    let width = size * 3;
+    let made = setup(&mut initial[0..size], &mut obs[0..len], &mut code[0..ops]);
+    if !made { return false; }
+    let checked = preflight(&initial[0..size], &code[0..ops], &mut obs[0..len], &mut coeff[0..width]);
+    if !checked { return false; }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&initial[0..size], &code[0..ops], &obs[0..len], &coeff[0..width], calls, refit, first, seed, &mut sa);
+        let b = batch(&initial[0..size], &code[0..ops], &obs[0..len], &coeff[0..width], calls, refit, !first, seed, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if refit { print_str("refit "); } else { print_str("teacher "); }
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" forecast "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("baseline channels calls pair first baseline_ms forecast_ms checksum");
+    println();
+    if !scenario(3, 65536, false) { return 1; }
+    if !scenario(8, 32768, false) { return 2; }
+    if !scenario(3, 65536, true) { return 3; }
+    if !scenario(8, 32768, true) { return 4; }
+    0
+}

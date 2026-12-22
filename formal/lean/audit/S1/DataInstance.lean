@@ -16,7 +16,7 @@ def slot (name : String) : LocalDecl :=
   ⟨.Source name 0,.Box .Bool,false,false,⟨0,0,0⟩⟩
 
 def fn : Func :=
-  ⟨⟨"main","dispose"⟩,true,false,false,[],[⟨0,.Value⟩,⟨1,.Value⟩],.Unit,
+  ⟨⟨"main","dispose"⟩,true,false,false,false,[],[⟨0,.Value⟩,⟨1,.Value⟩],.Unit,
     [slot "x",slot "y"],[],[],none,[],[],some code,none,false,⟨0,0,0⟩⟩
 
 def program : Program := ⟨"pair",[],[],[],[],[],[fn],[],none⟩

@@ -1,0 +1,597 @@
+fn bucket(q: usize, v: u8, n: usize) -> usize
+    ensures result == home(q as int, v as int, n as int)
+    ensures n > 0 ==> result < n
+    ensures n == 0 ==> result == 0
+{
+    if n == 0 {
+        return 0;
+    }
+    (((q as u128) * 257u128 + (v as u128)) % (n as u128)) as usize
+}
+
+fn advance(p: usize, n: usize) -> usize
+    requires p < n
+    ensures result == next(p as int, n as int) && result < n
+{
+    if p + 1 == n { 0 } else { p + 1 }
+}
+
+fn matches(log: &[Sample], i: usize, q: usize, v: u8) -> bool
+    requires i < log.len()
+    ensures result == hit(log, i as int, q as int, v as int)
+{
+    log[i].state == q && log[i].read == v
+}
+
+pub fn locate(log: &[Sample], d: &[usize], q: usize, v: u8) -> usize {
+    let n = if d.len() == 0 { log.len() } else { d.len() };
+    let mut p = bucket(q, v, d.len());
+    let mut f = n;
+    while f > 0
+        invariant f <= n && (f == 0 || p < n)
+        invariant n == count(log, d)
+        invariant probe(log, d, q as int, v as int, p as int, f as int)
+            == lookup(log, d, q as int, v as int)
+        decreases f
+    {
+        let i = if d.len() == 0 { p } else { d[p] };
+        proof {
+            step(log, d, q as int, v as int, p as int, f as int, i as int);
+        }
+        if i >= log.len() {
+            return log.len();
+        }
+        if matches(&log, i, q, v) {
+            return i;
+        }
+        p = advance(p, n);
+        f = f - 1;
+    }
+    log.len()
+}
+
+fn reset(n: usize, d: &mut [usize]) {
+    let mut i = 0usize;
+    while i < d.len()
+        invariant i <= d.len()
+        decreases d.len() - i
+    {
+        d[i] = n;
+        i = i + 1;
+    }
+}
+
+fn put(log: &[Sample], d: &mut [usize], i: usize) -> bool
+    requires i < log.len() && d.len() > 0
+{
+    let s = log[i];
+    let mut p = bucket(s.state, s.read, d.len());
+    let mut f = d.len();
+    while f > 0
+        invariant p < d.len()
+        decreases f
+    {
+        let j = d[p];
+        if j >= log.len() || matches(&log, j, s.state, s.read) {
+            d[p] = i;
+            return true;
+        }
+        p = advance(p, d.len());
+        f = f - 1;
+    }
+    false
+}
+
+fn equal(a: Rule, b: Rule) -> bool
+    ensures result == tape::same(a, b)
+{
+    a.next == b.next && a.write == b.write && a.direction == b.direction && a.emit == b.emit
+}
+
+fn accepted(log: &[Sample], d: &[usize], k: usize) -> bool
+    ensures result ==> forall |i in 0..log.len()| fits(log, d, k as int, i)
+{
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| fits(log, d, k as int, j)
+        decreases log.len() - i
+    {
+        let s = log[i];
+        if s.state == usize::MAX
+            || (s.read as usize) >= k
+            || (s.rule.write as usize) >= k
+            || s.rule.direction > 2 {
+            return false;
+        }
+        let j = locate(&log, &d, s.state, s.read);
+        if j >= log.len() || !equal(s.rule, log[j].rule) {
+            return false;
+        }
+        proof {
+            assert fits(log, d, k as int, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(log: &[Sample], k: usize, d: &mut [usize]) -> bool {
+    if k == 0 || k > 256 {
+        return false;
+    }
+    if d.len() > 0 {
+        reset(log.len(), &mut d);
+        let mut i = 0usize;
+        while i < log.len()
+            invariant i <= log.len() && d.len() > 0
+            decreases log.len() - i
+        {
+            let ok = put(&log, &mut d, i);
+            if !ok {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    accepted(&log, &d, k)
+}
+fn destination(pos: usize, n: usize, direction: u8) -> usize
+    requires pos < n && direction <= 2
+    ensures result < n ==> result == tape::advance(pos as int, direction as int)
+    ensures result >= n ==> (direction == 1 && pos == 0) || (direction == 2 && pos + 1 == n)
+{
+    if direction == 1 {
+        if pos == 0 {
+            return n;
+        }
+        return pos - 1;
+    }
+    if direction == 2 {
+        return pos + 1;
+    }
+    pos
+}
+
+fn write(work: &mut [u8], pos: usize, v: u8)
+    requires pos < work.len()
+    ensures work[pos] == v
+    ensures forall |j in 0..work.len()| j != pos ==> work[j] == old(work)[j]
+{
+    work[pos] = v;
+}
+
+fn emit(out: &mut [u8], n: usize, v: u8)
+    ensures n < out.len() ==> out[n] == v
+    ensures forall |j in 0..out.len()| j != n ==> out[j] == old(out)[j]
+{
+    if n < out.len() {
+        out[n] = v;
+    }
+}
+
+pub fn run(
+    log: &[Sample],
+    d: &[usize],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report {
+    let mut z = Cursor { control: start, pos: origin, last: 0, steps: 0 };
+    proof {
+        initial(log, d, k as int, work, start as int, origin as int, z);
+    }
+    if k == 0 || k > 256 || origin >= work.len() {
+        return Report { cursor: z, code: 4 };
+    }
+    while z.steps < limit
+        invariant z.steps <= limit && z.pos < work.len()
+        invariant tape::tracks(
+            trace(log, d, k as int, old(work), start as int, origin as int, z.steps as int),
+            start as int,
+            origin as int,
+            z,
+        )
+        invariant tape::inside(
+            trace(log, d, k as int, old(work), start as int, origin as int, z.steps as int),
+            origin as int,
+            work.len(),
+        )
+        invariant forall |j in 0..work.len()|
+            tape::live(
+                old(work),
+                origin as int,
+                trace(log, d, k as int, old(work), start as int, origin as int, z.steps as int),
+                work,
+                j,
+            )
+        invariant forall |j in 0..z.steps|
+            published(log, d, k as int, old(work), start as int, origin as int, out, j)
+        invariant forall |j in 0..out.len()| j >= z.steps ==> out[j] == old(out)[j]
+        decreases limit - z.steps
+    {
+        if z.control == usize::MAX {
+            return Report { cursor: z, code: 1 };
+        }
+        let v = work[z.pos];
+        let i = locate(&log, &d, z.control, v);
+        if (v as usize) >= k {
+            return Report { cursor: z, code: 4 };
+        }
+        if i >= log.len() {
+            return Report { cursor: z, code: 5 };
+        }
+        let r = log[i].rule;
+        if (r.write as usize) >= k || r.direction > 2 {
+            return Report { cursor: z, code: 4 };
+        }
+        let dest = destination(z.pos, work.len(), r.direction);
+        if dest >= work.len() {
+            let code = if r.direction == 1 { 2u8 } else { 3u8 };
+            return Report { cursor: z, code: code };
+        }
+        let next = Cursor { control: r.next, pos: dest, last: r.emit, steps: z.steps + 1 };
+        ghost let prev = work@;
+        ghost let prior = out@;
+        write(&mut work, z.pos, r.write);
+        emit(&mut out, z.steps, r.emit);
+        proof {
+            transition(
+                log,
+                d,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                z,
+                r,
+                i as int,
+                prev,
+                work,
+                next,
+            );
+            emitted(
+                log,
+                d,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                prior,
+                out,
+                z.steps as int,
+                r.emit as int,
+            );
+        }
+        z = next;
+    }
+    Report { cursor: z, code: if z.control == usize::MAX { 1u8 } else { 0u8 } }
+}
+
+fn consistent(t: &[Rule], log: &[Sample], k: usize) -> bool
+    ensures result ==> forall |i in 0..log.len()| tape::observed(log, k as int, t, i)
+{
+    if !tape::verifies(&t, &t, k) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| tape::observed(log, k as int, t, j)
+        decreases log.len() - i
+    {
+        if !check_one(&t, &log, k, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn certified(
+    t: &[Rule],
+    log: &[Sample],
+    d: &[usize],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report {
+    if !accepted(&log, &d, k) || !consistent(&t, &log, k) {
+        return Report {
+            cursor: Cursor { control: start, pos: origin, last: 0, steps: 0 },
+            code: 6,
+        };
+    }
+    let r = run(&log, &d, k, start, origin, &mut work, limit, &mut out);
+    proof {
+        let n = r.cursor.steps as int;
+        exact(t, log, d, k as int, old(work), start as int, origin as int, n);
+        transfer(t, log, d, k as int, old(work), start as int, origin as int, out, n);
+        if r.code == 2 || r.code == 3 {
+            edge(t, log, d, k as int, work, r.cursor, r.code as int);
+            tape::exhaustion(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                r.cursor,
+                work,
+                r.code as int,
+            );
+        }
+        if r.code == 5 {
+            absent(log, d, k as int, work, r.cursor);
+        }
+    }
+    r
+}
+
+fn check_one(t: &[Rule], log: &[Sample], k: usize, i: usize) -> bool
+    requires i < log.len()
+    ensures result ==> tape::observed(log, k as int, t, i as int)
+{
+    let s = log[i];
+    let p = (s.state as u128) * (k as u128) + (s.read as u128);
+    (s.read as usize) < k && p < (t.len() as u128) && equal(s.rule, t[p as usize])
+}
+
+fn kept(log: &[Sample], more: &[Sample], b: &[usize], i: usize) -> bool
+    requires i < log.len()
+    ensures result ==> retained(log, more, b, i as int)
+{
+    let s = log[i];
+    let j = locate(&more, &b, s.state, s.read);
+    j < more.len() && equal(s.rule, more[j].rule)
+}
+
+pub fn retains(log: &[Sample], more: &[Sample], b: &[usize]) -> bool {
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| retained(log, more, b, j)
+        decreases log.len() - i
+    {
+        if !kept(&log, &more, &b, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Both teachers agree on the observed prefix. They disagree on
+// exactly the next action, so expose the question before committing it.
+fn fork() -> bool {
+    let a = Rule { next: 1, write: 1, direction: 2, emit: 7 };
+    let b = Rule { next: 1, write: 1, direction: 1, emit: 8 };
+    let p = Rule { next: usize::MAX, write: 0, direction: 0, emit: 9 };
+    let q = Rule { next: 0, write: 1, direction: 0, emit: 10 };
+    let t = [a, a, b, p];
+    let u = [a, a, b, q];
+    let x = Sample { state: 0, read: 0, rule: a };
+    let y = Sample { state: 1, read: 0, rule: b };
+    let log = [y, x, y];
+    let mut d = [0usize; 4];
+    let ok = learn(&log, 2, &mut d);
+    if !ok {
+        return false;
+    }
+    let mut work = [0u8; 2];
+    let mut other = [0u8; 2];
+    let mut out = [99u8; 4];
+    let mut tail = [99u8; 4];
+    let left = certified(&t, &log, &d, 2, 0, 0, &mut work, 12, &mut out);
+    let right = certified(&u, &log, &d, 2, 0, 0, &mut other, 12, &mut tail);
+    if left.code != 5
+        || right.code != 5
+        || left.cursor.steps != 2
+        || right.cursor.steps != 2
+        || left.cursor.pos != 0
+        || left.cursor.control != 1
+        || left.cursor.last != 8
+        || work[0] != 1
+        || work[1] != 1
+        || other[0] != 1
+        || other[1] != 1
+        || out[0] != 7
+        || out[1] != 8
+        || out[2] != 99
+        || tail[2] != 99 {
+        return false;
+    }
+    let action = Sample { state: left.cursor.control, read: work[0], rule: p };
+    let more = [action, x, y];
+    let mut index = [0usize; 5];
+    let added = learn(&more, 2, &mut index);
+    if !added || !retains(&log, &more, &index) || retains(&more, &log, &d) {
+        return false;
+    }
+    let rejected = certified(&u, &more, &index, 2, 1, 0, &mut work, 1, &mut out);
+    if rejected.code != 6 || work[0] != 1 || out[0] != 7 {
+        return false;
+    }
+    let resume = certified(
+        &t,
+        &more,
+        &index,
+        2,
+        left.cursor.control,
+        left.cursor.pos,
+        &mut work,
+        10,
+        &mut out[2..4],
+    );
+    let changed = tape::run(
+        &u,
+        2,
+        right.cursor.control,
+        right.cursor.pos,
+        &mut other,
+        1,
+        &mut tail[2..4],
+    );
+    resume.code == 1
+        && resume.cursor.steps == 1
+        && resume.cursor.control == usize::MAX
+        && out[2] == 9
+        && out[3] == 99
+        && work[0] == 0
+        && work[1] == 1
+        && changed.code == 0
+        && tail[2] == 10
+        && other[0] == 1
+}
+example fork() admits true;
+
+fn collision() -> bool {
+    let a = Rule { next: 0, write: 0, direction: 0, emit: 2 };
+    let x = Sample { state: 0, read: 2, rule: a };
+    let y = Sample { state: 1, read: 0, rule: a };
+    let z = Sample { state: 3, read: 2, rule: a };
+    let log = [x, y, z, x];
+    let mut d = [57usize; 3];
+    let mut small = [0usize; 2];
+    let mut scan = [0usize; 1];
+    let ok = learn(&log, 3, &mut d);
+    let rejected = learn(&log, 3, &mut small);
+    let checked = learn(&log, 3, &mut scan[0..0]);
+    ok
+        && !rejected
+        && checked
+        && d[2] == 3
+        && d[0] == 1
+        && d[1] == 2
+        && locate(&log, &d, 0, 2) == 3
+        && locate(&log, &d, 3, 2) == 2
+        && locate(&log, &d, 1, 0) == 1
+        && locate(&log, &d, 2, 2) == 4
+        && locate(&log, &scan[0..0], 2, 2) == 4
+        && retains(&log, &log, &scan[0..0])
+        && retains(&log, &log, &d)
+}
+example collision() admits true;
+
+fn huge() -> bool {
+    let q = usize::MAX - 1;
+    let a = Rule { next: q, write: 255, direction: 0, emit: 42 };
+    let b = Rule { next: usize::MAX, write: 1, direction: 0, emit: 200 };
+    let log = [Sample { state: q, read: 0, rule: a }, Sample { state: q, read: 255, rule: b }];
+    let mut d = [0usize; 3];
+    let ok = learn(&log, 256, &mut d);
+    let mut work = [0u8; 1];
+    let mut out = [99u8; 1];
+    let r = run(&log, &d, 256, q, 0, &mut work, usize::MAX, &mut out);
+    let z = run(&log, &d, 256, q, 0, &mut work, 1, &mut out);
+    ok
+        && r.code == 1
+        && r.cursor.steps == 2
+        && r.cursor.last == 200
+        && work[0] == 1
+        && out[0] == 42
+        && z.code == 5
+        && z.cursor.steps == 0
+}
+example huge() admits true;
+
+fn boundary() -> bool {
+    let a = Rule { next: 0, write: 1, direction: 1, emit: 1 };
+    let b = Rule { next: 0, write: 0, direction: 2, emit: 2 };
+    let t = [a, b];
+    let log = [Sample { state: 0, read: 0, rule: a }, Sample { state: 0, read: 1, rule: b }];
+    let mut d = [0usize; 3];
+    let ok = learn(&log, 2, &mut d);
+    let mut work = [0u8, 1];
+    let mut out = [99u8; 1];
+    let x = certified(&t, &log, &d, 2, 0, 0, &mut work, 1, &mut out);
+    let y = certified(&t, &log, &d, 2, 0, 1, &mut work, 1, &mut out);
+    let end = run(&log, &d, 2, usize::MAX, 0, &mut work, 5, &mut out);
+    let zero = run(&log, &d, 2, 0, 0, &mut work, 0, &mut out);
+    ok
+        && x.code == 2
+        && x.cursor.steps == 0
+        && y.code == 3
+        && y.cursor.steps == 0
+        && end.code == 1
+        && end.cursor.steps == 0
+        && zero.code == 0
+        && zero.cursor.steps == 0
+        && work[0] == 0
+        && work[1] == 1
+        && out[0] == 99
+}
+example boundary() admits true;
+
+fn reject() -> bool {
+    let a = Rule { next: 0, write: 0, direction: 0, emit: 12 };
+    let changed = Rule { next: 0, write: 0, direction: 0, emit: 13 };
+    let invalid = Rule { next: 0, write: 0, direction: 3, emit: 12 };
+    let s = Sample { state: 0, read: 0, rule: a };
+    let conflict = [s, Sample { state: 0, read: 0, rule: changed }];
+    let bad = [Sample { state: 0, read: 0, rule: invalid }];
+    let mut d = [0usize; 3];
+    let a1 = learn(&conflict, 2, &mut d);
+    let a2 = learn(&conflict, 2, &mut d[0..0]);
+    let a3 = learn(&bad, 2, &mut d);
+    let row4 = [Sample { state: usize::MAX, read: 0, rule: a }];
+    let a4 = learn(&row4, 2, &mut d);
+    let row5 = [Sample { state: 1, read: 2, rule: a }];
+    let a5 = learn(&row5, 2, &mut d);
+    let row6 = [
+        Sample { state: 1, read: 0, rule: Rule { next: 1, write: 2, direction: 1, emit: 0 } },
+    ];
+    let a6 = learn(&row6, 2, &mut d);
+    let mut out = [7u8];
+    let mut work = [0u8, 2];
+    let b1 = run(&bad, &d[0..0], 2, 0, 0, &mut work, 1, &mut out);
+    let b2 = run(&bad, &d, 2, 0, 1, &mut work, 1, &mut out);
+    let b3 = run(&bad, &d, 2, 0, 2, &mut work, 1, &mut out);
+    let b4 = run(&bad, &d, 0, 0, 0, &mut work, 1, &mut out);
+    let b5 = run(&bad, &d, 257, 0, 0, &mut work, 1, &mut out);
+    !a1
+        && !a2
+        && !a3
+        && !a4
+        && !a5
+        && !a6
+        && b1.code == 4
+        && b2.code == 4
+        && b3.code == 4
+        && b4.code == 4
+        && b5.code == 4
+        && work[0] == 0
+        && out[0] == 7
+}
+example reject() admits true;
+
+fn stale() -> bool {
+    let a = Rule { next: 0, write: 0, direction: 0, emit: 16 };
+    let other = Rule { next: 0, write: 0, direction: 0, emit: 15 };
+    let x = Sample { state: 0, read: 0, rule: a };
+    let y = Sample { state: 0, read: 1, rule: a };
+    let log = [x, y];
+    let mut d = [0usize; 3];
+    let ok = learn(&log, 2, &mut d);
+    let mut out = [99u8; 1];
+    let mut work = [0u8; 1];
+    let t = [a, a];
+    let mismatch = [a, other];
+    let denied = certified(&mismatch, &log, &d, 2, 0, 0, &mut work, 33, &mut out);
+    d[1] = usize::MAX;
+    let refused = certified(&t, &log, &d, 2, 0, 0, &mut work, 1, &mut out);
+    let independent = run(&log, &d[0..0], 2, 0, 0, &mut work, 33, &mut out[0..0]);
+    ok
+        && denied.code == 6
+        && refused.code == 6
+        && independent.code == 0
+        && independent.cursor.steps == 33
+        && independent.cursor.last == 16
+        && out[0] == 99
+}
+example stale() admits true;

@@ -1,0 +1,318 @@
+lemma adjacency(r: Seq<Row>, m: Seq<usize>, i: int)
+    requires 0 <= i && i < r.len()
+    requires forall |j in 0..r.len()| explains(m, r[j])
+    ensures explains(m, r[i])
+{}
+pub lemma unique(r: Seq<Row>, m: Seq<usize>, w: Seq<usize>, other: Seq<usize>, i: int)
+    requires fit(r, m) && backed(r, m, w) && fit(r, other)
+    requires 0 <= i && i < m.len() && other.len() == m.len()
+    ensures m[i] == other[i]
+{
+    assert w[i] < r.len() && r[w[i]].before == i && r[w[i]].after == m[i];
+    adjacency(r, other, w[i] as int);
+}
+lemma count(v: Seq<usize>, n: int)
+    requires 0 <= n && n <= v.len()
+    ensures 0 <= occupied(v, n) && occupied(v, n) <= n
+    decreases n
+{
+    if n > 0 {
+        count(v, n - 1);
+    }
+}
+lemma bump(v: Seq<usize>, n: int, i: int, k: usize)
+    requires 0 <= n && n <= v.len() && 0 <= i && i < v.len()
+    requires v[i] == 0 && k > 0
+    ensures occupied(v.update(i, k), n) == occupied(v, n) + (if i < n { 1 } else { 0 })
+    decreases n
+{
+    if n > 0 {
+        bump(v, n - 1, i, k);
+        split(v, n);
+        split(v.update(i, k), n);
+        if i == n - 1 {
+            assert v.update(i, k)[n - 1] == k;
+            assert occupied(v.update(i, k), n) == occupied(v, n) + 1;
+        } else {
+            assert v.update(i, k)[n - 1] == v[n - 1];
+            assert occupied(v.update(i, k), n) - occupied(v.update(i, k), n - 1)
+                == occupied(v, n) - occupied(v, n - 1);
+            if i < n {
+                assert occupied(v.update(i, k), n) == occupied(v, n) + 1;
+            } else {
+                assert occupied(v.update(i, k), n) == occupied(v, n);
+            }
+        }
+    }
+}
+lemma initial(p: int, t: int)
+    requires 0 <= t && (p == 0 || t < p)
+    ensures residue(p, t) == t
+    decreases t
+{
+    if t > 0 {
+        initial(p, t - 1);
+    }
+}
+lemma repeat(p: int, t: int)
+    requires p > 0 && t >= 0
+    ensures residue(p, t + p) == residue(p, t)
+    decreases t
+{
+    if t > 0 {
+        repeat(p, t - 1);
+        same_next(p, t - 1, t - 1 + p);
+    } else {
+        initial(p, p - 1);
+    }
+}
+lemma combine(m: Seq<usize>, a: int, t: int, u: int)
+    requires t >= 0 && u >= 0
+    ensures run(m, a, t + u) == run(m, run(m, a, t), u)
+    decreases u
+{
+    if u > 0 {
+        combine(m, a, t, u - 1);
+        assert run(m, a, t + u) == step(m, run(m, a, t + u - 1));
+        assert run(m, run(m, a, t), u) == step(m, run(m, run(m, a, t), u - 1));
+    }
+}
+lemma skip(m: Seq<usize>, a: int, k: int, n: int, t: int)
+    requires 0 < k && k < n && n <= t && run(m, a, k) == run(m, a, n)
+    ensures run(m, a, t) == run(m, a, t - n + k)
+{
+    combine(m, a, n, t - n);
+    combine(m, a, k, t - n);
+    assert run(m, run(m, a, k), t - n) == run(m, run(m, a, n), t - n);
+}
+lemma not_before(m: Seq<usize>, a: int, b: int, t: int, n: int)
+    requires 0 < t && t < n
+    requires forall |j in 1..n| run(m, a, j) != b
+    ensures run(m, a, t) != b
+{}
+lemma missed(m: Seq<usize>, a: int, b: int, k: int, n: int, t: int)
+    requires avoids(m, a, b, k, n) && t > 0
+    ensures run(m, a, t) != b
+    decreases t
+{
+    if t < n {
+        not_before(m, a, b, t, n);
+    } else {
+        skip(m, a, k, n, t);
+        missed(m, a, b, k, n, t - n + k);
+    }
+}
+lemma cycle(m: Seq<usize>, b: int, p: int, t: int)
+    requires earliest(m, b, b, p) && t >= 0
+    ensures (run(m, b, t) == b) == (residue(p, t) == 0)
+    decreases t
+{
+    if t < p {
+        initial(p, t);
+        if t > 0 {
+            not_before(m, b, b, t, p);
+        }
+    } else {
+        combine(m, b, p, t - p);
+        assert run(m, b, t) == run(m, b, t - p);
+        repeat(p, t - p);
+        cycle(m, b, p, t - p);
+    }
+}
+// Exact membership at every positive elapsed time, including times
+// much larger than the machine integer used to store the clock.
+pub lemma complete(m: Seq<usize>, a: int, b: int, c: Clock, t: int)
+    requires calibrated(m, a, b, c) && t > 0
+    ensures possible(c, t) == (run(m, a, t) == b)
+{
+    if c.first == 0 {
+        missed(m, a, b, c.prior as int, c.stop as int, t);
+    } else if t < c.first {
+        not_before(m, a, b, t, c.first as int);
+    } else {
+        combine(m, a, c.first as int, t - c.first);
+        assert run(m, a, t) == run(m, b, t - c.first);
+        if c.period == 0 {
+            initial(0, t - c.first);
+            if t > c.first {
+                missed(m, b, b, c.prior as int, c.stop as int, t - c.first);
+            }
+        } else {
+            cycle(m, b, c.period as int, t - c.first);
+        }
+    }
+}
+
+lemma split(v: Seq<usize>, n: int)
+    requires 0 < n && n <= v.len()
+    ensures v[n - 1] == 0 ==> occupied(v, n) == occupied(v, n - 1)
+    ensures v[n - 1] != 0 ==> occupied(v, n) == occupied(v, n - 1) + 1
+{}
+lemma same_next(p: int, a: int, b: int)
+    requires a >= 0 && b >= 0 && residue(p, a) == residue(p, b)
+    ensures residue(p, a + 1) == residue(p, b + 1)
+{
+    if residue(p, a) + 1 == p {
+        assert residue(p, a + 1) == 0;
+        assert residue(p, b + 1) == 0;
+    } else {
+        assert residue(p, a + 1) == residue(p, a) + 1;
+        assert residue(p, b + 1) == residue(p, b) + 1;
+    }
+}
+
+lemma empty(v: Seq<usize>, n: int)
+    requires 0 <= n && n <= v.len()
+    requires forall |i in 0..v.len()| v[i] == 0
+    ensures occupied(v, n) == 0
+    decreases n
+{
+    if n > 0 {
+        empty(v, n - 1);
+        split(v, n);
+        assert v[n - 1] == 0;
+    }
+}
+lemma mark(m: Seq<usize>, a: int, v: Seq<usize>, i: int, t: usize)
+    requires v.len() == m.len() && t > 0 && 0 <= i && i < v.len() && v[i] == 0
+    requires run(m, a, t as int) == i && occupied(v, v.len()) == t - 1
+    requires forall |j in 0..v.len()| stamped(m, a, j, v[j] as int, t - 1)
+    ensures occupied(v.update(i, t), v.len()) == t && t <= v.len()
+    ensures forall |j in 0..v.len()| stamped(m, a, j, v.update(i, t)[j] as int, t as int)
+{
+    bump(v, v.len(), i, t);
+    count(v.update(i, t), v.len());
+    assert forall |j in 0..v.len()| stamped(m, a, j, v.update(i, t)[j] as int, t as int) by {
+        if i == j {
+            assert v.update(i, t)[j] == t;
+        } else {
+            assert v.update(i, t)[j] == v[j];
+            assert stamped(m, a, j, v[j] as int, t - 1);
+        }
+    };
+}
+lemma target(m: Seq<usize>, i: int)
+    requires valid(m) && 0 <= i && i < m.len()
+    ensures m[i] < m.len()
+{}
+
+pub lemma progression(c: Clock, k: int)
+    requires c.first > 0 && k >= 0
+    ensures possible(c, c.first + k * c.period)
+    decreases k
+{
+    if k > 0 && c.period > 0 {
+        progression(c, k - 1);
+        distribute(k, c.period as int);
+        assert (k - 1) * c.period >= 0;
+        repeat(c.period as int, (k - 1) * c.period);
+    } else {
+        assert k * c.period == 0;
+    }
+}
+pub lemma unanimous(m: Seq<usize>, c: Clock, x: int, p: Forecast, t: int)
+    requires projected(m, c, x, p) && p.a == p.b && possible(c, t)
+    ensures run(m, x, t) == p.a
+    decreases t
+{
+    if t > c.first {
+        if c.period == 0 || t < c.first + c.period {
+            initial(c.period as int, t - c.first);
+            assert false;
+        } else {
+            repeat(c.period as int, t - c.first - c.period);
+            skip(m, x, c.first as int, c.first + c.period, t);
+            unanimous(m, c, x, p, t - c.period);
+        }
+    }
+}
+pub lemma ambiguous(m: Seq<usize>, c: Clock, x: int, p: Forecast)
+    requires projected(m, c, x, p) && p.a != p.b
+    ensures c.period > 0 && possible(c, c.first as int) && possible(c, c.first + c.period)
+    ensures run(m, x, c.first as int) != run(m, x, c.first + c.period)
+{
+    if c.period == 0 {
+        assert c.first + c.period == c.first;
+        assert run(m, x, c.first as int) == run(m, x, c.first + c.period);
+        assert false;
+    }
+    progression(c, 0);
+    progression(c, 1);
+}
+lemma distribute(k: int, p: int)
+    ensures (k - 1) * p == k * p - p
+{}
+
+lemma wide(x: int, y: int, z: int)
+    requires 0 <= x && x <= 18446744073709551615
+    requires 0 <= y && y <= 18446744073709551615
+    requires 0 <= z && z <= 18446744073709551615
+    ensures 0 <= x * y && x * y + z <= 340282366920938463463374607431768211455
+{}
+lemma lookup(a: Seq<usize>, b: Seq<usize>, m: Seq<usize>, v: Seq<Pair>, j: int)
+    requires joint(a, b, m, v) && 0 <= j && j < m.len()
+    ensures linked(a, b, m, v, j)
+    ensures v[j].left < a.len() && v[j].right < b.len() && m[j] < m.len()
+    ensures v[m[j]].left == step(a, v[j].left as int)
+    ensures v[m[j]].right == step(b, v[j].right as int)
+{}
+lemma project(a: Seq<usize>, b: Seq<usize>, m: Seq<usize>, v: Seq<Pair>, i: int, t: int)
+    requires joint(a, b, m, v) && 0 <= i && i < m.len() && t >= 0
+    ensures 0 <= run(m, i, t) && run(m, i, t) < m.len()
+    ensures v[run(m, i, t)].left == run(a, v[i].left as int, t)
+    ensures v[run(m, i, t)].right == run(b, v[i].right as int, t)
+    decreases t
+{
+    if t > 0 {
+        project(a, b, m, v, i, t - 1);
+        let j = run(m, i, t - 1);
+        lookup(a, b, m, v, j);
+        assert run(m, i, t) == m[j];
+        assert run(a, v[i].left as int, t) == step(a, v[j].left as int);
+        assert run(b, v[i].right as int, t) == step(b, v[j].right as int);
+        assert v[run(m, i, t)].left == v[m[j]].left;
+        assert v[run(m, i, t)].right == v[m[j]].right;
+    } else {
+        assert t == 0;
+        assert run(m, i, t) == i;
+    }
+}
+pub lemma simultaneous(
+    a: Seq<usize>,
+    b: Seq<usize>,
+    m: Seq<usize>,
+    v: Seq<Pair>,
+    i: int,
+    j: int,
+    c: Clock,
+    t: int,
+)
+    requires joint(a, b, m, v) && 0 <= i && i < m.len() && 0 <= j && j < m.len()
+    requires calibrated(m, i, j, c) && t > 0
+    ensures possible(c, t)
+        == (run(a, v[i].left as int, t) == v[j].left && run(b, v[i].right as int, t) == v[j].right)
+{
+    complete(m, i, j, c, t);
+    project(a, b, m, v, i, t);
+    let k = run(m, i, t);
+    lookup(a, b, m, v, k);
+    lookup(a, b, m, v, j);
+    if v[k].left == v[j].left && v[k].right == v[j].right {
+        assert v[k].left * b.len() == v[j].left * b.len();
+        assert k == j;
+    }
+}
+lemma witness(r: Seq<Row>, m: Seq<usize>, w: Seq<usize>, i: int)
+    requires backed(r, m, w) && 0 <= i && i < m.len()
+    ensures w[i] < r.len() && r[w[i]].before == i
+{
+    assert w[i] < r.len() && r[w[i]].before == i && r[w[i]].after == m[i];
+}
+lemma missing(r: Seq<Row>, m: Seq<usize>, w: Seq<usize>)
+    requires r.len() == 1 && r[0].before == 0 && m.len() == 2 && backed(r, m, w)
+    ensures false
+{
+    witness(r, m, w, 1);
+    assert w[1] == 0;
+    assert r[w[1]].before == r[0].before;
+}

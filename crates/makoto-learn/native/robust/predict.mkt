@@ -1,0 +1,106 @@
+// Regression on numerical input histograms. Answers are always whole
+// numbers. Coefficients are signed integers, unconstrained by the base.
+const DEPTH: usize = 41; // 3^41 exceeds the largest u64.
+
+#[derive(Copy)]
+struct Axis {
+    col: usize,
+    levels: usize,
+    repeat: bool,
+}
+
+#[derive(Copy)]
+struct Regression {
+    ready: bool,
+    base: usize,
+    width: usize,
+    axes: [Axis; KEEP],
+    size: usize,
+    weights: [i64; TERMS],
+}
+
+fn empty_model() -> Regression {
+    let a = Axis { col: 0, levels: 0, repeat: false };
+    Regression { ready: false, base: 0, width: 0, axes: [a; KEEP],
+                 size: 0, weights: [0; TERMS] }
+}
+
+#[derive(Copy)]
+struct Histogram {
+    used: usize,
+    keys: [usize; DEPTH],
+    mass: [u128; TERMS],
+    pivot: usize,
+}
+
+fn zero_histogram() -> Histogram {
+    Histogram { used: 0, keys: [0; DEPTH], mass: [0; TERMS], pivot: 0 }
+}
+
+// Accumulate all occurrences of a tuple before applying any weights.
+// The weight of its highest occurrence dominates all lower occurrences.
+fn histogram(h: &mut Histogram, model: &Regression, input: &[u64; KEEP]) -> bool {
+    let width = model.width;
+    let b = model.base as u64;
+    if width > KEEP || b < 3 || b > (TOP_BASE as u64) || model.size > TERMS { return false; }
+    let mut x = [0u64; KEEP]; for i in 0usize..width { x[i] = input[i]; }
+    let mut scale = 1u128;
+    for j in 0usize..DEPTH {
+        let mut key = 0usize;
+        let mut more = false;
+        for i in 0usize..width {
+            let a = model.axes[i];
+            if a.levels == 0 || a.levels > TOP_BASE { return false; }
+            let mut value = x[i];
+            if a.repeat == false {
+                value = x[i] % b;
+                x[i] = x[i] / b;
+                if x[i] != 0 { more = true; }
+            }
+            if value >= (a.levels as u64) { return false; }
+            key = key *% a.levels +% (value as% usize);
+            if key >= TERMS { return false; }
+        }
+        if key >= model.size || key >= TERMS { return false; }
+        if h.mass[key] == 0 {
+            let n = h.used;
+            if n >= DEPTH { return false; }
+            h.keys[n] = key;
+            h.used = n +% 1;
+        }
+        h.mass[key] = h.mass[key] +% scale;
+        h.pivot = key;
+        if !more { return true; }
+        scale = scale *% (b as u128);
+    }
+    false
+}
+
+fn estimate(model: &Regression, h: &Histogram) -> i128 {
+    let mut total = 0i128;
+    let n = h.used;
+    if n > DEPTH { return -1; }
+    for j in 0usize..n {
+        let k = h.keys[j];
+        if k >= TERMS { return -1; }
+        total = total +% (model.weights[k] as i128) *% (h.mass[k] as% i128);
+    }
+    total
+}
+
+fn predict(model: &Regression, row: &[u64; FIELDS]) -> Option<u32> {
+    let width = model.width;
+    if !model.ready || width > KEEP { return None; }
+    let mut input = [0u64; KEEP];
+    for i in 0usize..width {
+        let col = model.axes[i].col;
+        if col >= FIELDS { return None; }
+        input[i] = row[col];
+    }
+    let mut h = zero_histogram();
+    let ok = histogram(&mut h, &model, &input);
+    if !ok { return None; }
+    let y = estimate(&model, &h);
+    if y < 0 || y > 4294967295 { return None; }
+    Some(y as% u32)
+}

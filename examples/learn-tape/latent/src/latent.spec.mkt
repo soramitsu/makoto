@@ -1,0 +1,145 @@
+use tape::Rule;
+use tape::Report;
+
+// A candidate points to one dense program and one input window.
+#[derive(Copy)]
+pub struct Seed {
+    pub table: usize,
+    pub rows: usize,
+    pub offset: usize,
+    pub control: usize,
+    pub pos: usize,
+}
+
+#[derive(Copy)]
+pub struct Reading {
+    pub tick: usize,
+    pub value: u8,
+}
+
+// The first action emits at tick 1. An absent emission after halt
+// disagrees with every reported byte, including a repeated last byte.
+pub spec fn signal(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, t: int) -> int {
+    let h = tape::history(m, k, x, c.control as int, c.pos as int, t);
+    if t > 0 && h.len() == 4 * t { tape::output(h) } else { -1 }
+}
+pub spec fn loss(m: Seq<Rule>, k: int, x: Seq<u8>, c: Seed, log: Seq<Reading>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        let e = log[n - 1];
+        loss(m, k, x, c, log, n - 1)
+            + (if signal(m, k, x, c, e.tick as int) == e.value { 0 } else { 1 })
+    }
+}
+pub spec fn cost(
+    pool: Seq<Rule>,
+    k: int,
+    seeds: Seq<u8>,
+    width: int,
+    c: Seed,
+    log: Seq<Reading>,
+) -> int {
+    if width < 0 || c.table + c.rows > pool.len() || c.offset + width > seeds.len() {
+        -1
+    } else {
+        loss(
+            pool.subrange(c.table as int, c.table + c.rows),
+            k,
+            seeds.subrange(c.offset as int, c.offset + width),
+            c,
+            log,
+            log.len(),
+        )
+    }
+}
+
+#[derive(Copy)]
+struct Score {
+    ok: bool,
+    errors: usize,
+}
+
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub first: usize,
+    pub other: usize,
+    pub errors: usize,
+}
+
+/// Status 0 means invalid or inconclusive, 1 no fit in budget, 2 unique
+/// minimum, 3 tied minimum. Only statuses 2 and 3 have a first index.
+pub fn learn(
+    pool: &[Rule],
+    k: usize,
+    seeds: &[u8],
+    bank: &[Seed],
+    log: &[Reading],
+    budget: usize,
+    batch: usize,
+    work: &mut [u8],
+    out: &mut [u8],
+) -> Fit
+    ensures result.status <= 3
+    ensures result.status == 1
+        ==> forall |j in 0..bank.len()|
+            cost(pool, k as int, seeds, work.len(), bank[j], log) > budget
+    ensures result.status >= 2
+        ==> result.first < bank.len()
+            && result.errors <= budget
+            && cost(pool, k as int, seeds, work.len(), bank[result.first], log) == result.errors
+    ensures result.status >= 2
+        ==> forall |j in 0..bank.len()|
+            cost(pool, k as int, seeds, work.len(), bank[j], log) >= result.errors
+    ensures result.status == 2
+        ==> forall |j in 0..bank.len()|
+            j != result.first
+                ==> cost(pool, k as int, seeds, work.len(), bank[j], log) > result.errors
+    ensures result.status == 3
+        ==> result.first < result.other
+            && result.other < bank.len()
+            && cost(pool, k as int, seeds, work.len(), bank[result.other], log) == result.errors;
+
+example learn([], 1, [], [], [], 0, 1, [] => [], [] => []) admits Fit {
+    status: 0,
+    first: 0,
+    other: 0,
+    errors: 0,
+};
+example learn([], 1, [], [], [], 0, 1, [] => [], [] => []) forbids Fit {
+    status: 2,
+    first: 0,
+    other: 0,
+    errors: 0,
+};
+
+// Count observations on which two hypotheses predict different symbols.
+// Absent emissions use -1 and still cannot match any reported byte.
+pub spec fn separation(
+    m: Seq<Rule>,
+    x: Seq<u8>,
+    a: Seed,
+    t: Seq<Rule>,
+    y: Seq<u8>,
+    b: Seed,
+    k: int,
+    log: Seq<Reading>,
+    n: int,
+) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        let tick = log[n - 1].tick as int;
+        separation(m, x, a, t, y, b, k, log, n - 1)
+            + (if signal(m, k, x, a, tick) == signal(t, k, y, b, tick) { 0 } else { 1 })
+    }
+}

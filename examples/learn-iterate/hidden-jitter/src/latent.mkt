@@ -1,0 +1,487 @@
+fn arrive(a: &[usize], x: usize, s: usize, j: usize, h: Reading, fast: bool) -> usize
+    requires gap::decoded(a, x as int) && s < a.len() && j < a.len() && valid(h)
+    ensures (result <= h.hi) == possible(x as int, a.len(), s as int, j as int, h, h.hi as int)
+    ensures result <= h.hi
+        ==> h.lo <= result && gap::run(x as int, a.len(), s as int, result as int) == j as int
+{
+    let mut t = h.lo;
+    let mut v = gap::replay(&a, x, s, t);
+    let mut first = if v == j { t } else { h.hi + 1 };
+    while t < h.hi
+        invariant h.lo <= t && t <= h.hi && v < a.len()
+        invariant v == gap::run(x as int, a.len(), s as int, t as int)
+        invariant (first <= h.hi) == possible(x as int, a.len(), s as int, j as int, h, t as int)
+        invariant first <= h.hi
+            ==> h.lo <= first && gap::run(x as int, a.len(), s as int, first as int) == j as int
+        decreases h.hi - t
+    {
+        if fast && first <= h.hi {
+            proof {
+                reaches(x as int, a.len(), s as int, j as int, h, h.hi as int, first as int);
+            }
+            return first;
+        }
+        proof {
+            then(x as int, a.len(), s as int, t as int);
+            extend(x as int, a.len(), s as int, j as int, h, t as int);
+        }
+        let w = if fast { gap::replay(&a, x, v, 1) } else { gap::replay(&a, x, s, t + 1) };
+        assert w == gap::run(x as int, a.len(), s as int, t + 1);
+        if first > h.hi && w == j {
+            first = t + 1;
+        }
+        v = w;
+        t = t + 1;
+    }
+    first
+}
+
+fn relax(
+    log: &[Reading],
+    emit: &[i64],
+    x: usize,
+    a: &[usize],
+    n: usize,
+    j: usize,
+    k: usize,
+    p: usize,
+    c: Choice,
+    fast: bool,
+) -> Choice
+    requires 1 <= n && n <= log.len() && log.len() < usize::MAX && valid(log[n - 1])
+    requires gap::decoded(a, x as int) && a.len() == emit.len() && j < a.len() && k < a.len()
+    requires p == distance(log, emit, x as int, n - 1, k as int)
+    requires picked(log, emit, x as int, n as int, j as int, c)
+    ensures picked(log, emit, x as int, n as int, j as int, result)
+    ensures result.value
+        == smaller(
+            c.value as int,
+            via(
+                x as int,
+                emit.len(),
+                k as int,
+                j as int,
+                log[n - 1],
+                emit[j],
+                p as int,
+                log.len() + 1,
+            ),
+        )
+{
+    let h = log[n - 1];
+    if p > log.len() || (fast && p >= c.value) {
+        proof {
+            pause(
+                x as int,
+                emit.len(),
+                k as int,
+                j as int,
+                h,
+                emit[j],
+                p as int,
+                log.len() + 1,
+                c.value as int,
+            );
+        }
+        return c;
+    }
+    let t = arrive(&a, x, k, j, h, fast);
+    if t > h.hi {
+        return c;
+    }
+    let v = if h.value == emit[j] { p } else { p + 1 };
+    assert v == p + miss(h, emit[j]);
+    assert v == via(x as int, emit.len(), k as int, j as int, h, emit[j], p as int, log.len() + 1);
+    if v < c.value { Choice { value: v, source: k, delay: t } } else { c }
+}
+
+fn choose(
+    log: &[Reading],
+    emit: &[i64],
+    x: usize,
+    a: &[usize],
+    n: usize,
+    j: usize,
+    fast: bool,
+    grid: &[usize],
+) -> Choice
+    requires 1 <= n && n <= log.len() && log.len() < usize::MAX && valid(log[n - 1])
+    requires gap::decoded(a, x as int) && a.len() == emit.len() && j < a.len() && emit.len() <= 8
+    requires prefix(log, emit, x as int, grid, n as int)
+    ensures picked(log, emit, x as int, n as int, j as int, result)
+    ensures result.value == distance(log, emit, x as int, n as int, j as int)
+{
+    let d = emit.len();
+    let mut k = 0usize;
+    let mut c = Choice { value: log.len() + 1, source: 0, delay: 0 };
+    while k < d
+        invariant k <= d && picked(log, emit, x as int, n as int, j as int, c)
+        invariant c.value == best(log, emit, x as int, n as int, j as int, k as int)
+        decreases d - k
+    {
+        proof {
+            read_cell(log@, emit@, x as int, grid@, n as int, k as int);
+            recurrence(log@, emit@, x as int, n as int, j as int, k as int);
+        }
+        let p = grid[(n - 1) * 8 + k];
+        c = relax(&log, &emit, x, &a, n, j, k, p, c, fast);
+        k = k + 1;
+    }
+    c
+}
+
+fn check(log: &[Reading], emit: &[i64], d: usize, m: usize) -> bool
+    ensures result == ready(log, emit, d as int, m as int)
+{
+    if d == 0 || d > 8 || d != emit.len() || log.len() >= m / 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| valid(log[j])
+        decreases log.len() - i
+    {
+        let h = log[i];
+        if h.lo > h.hi || h.hi == usize::MAX {
+            assert !valid(log[i]);
+            return false;
+        }
+        proof {
+            next_log(log@, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn fill(log: &[Reading], emit: &[i64], x: usize, fast: bool, a: &mut [usize], grid: &mut [usize])
+    requires ready(log, emit, a.len(), grid.len())
+    ensures prefix(log, emit, x as int, grid, log.len() + 1)
+    ensures gap::decoded(a, x as int)
+{
+    gap::decode(x, &mut a);
+    let stop = 8 * (log.len() + 1);
+    let mut i = 0usize;
+    while i < stop
+        invariant i <= stop && stop <= grid.len()
+        invariant forall |k in 0..i| set(log, emit, x as int, k as int, grid[k] as int)
+        decreases stop - i
+    {
+        let n = i / 8;
+        let j = i % 8;
+        let mut value = 0usize;
+        if n > 0 && j < emit.len() {
+            assert prefix(log, emit, x as int, grid, n as int);
+            proof {
+                select(log@, n - 1);
+            }
+            let c = choose(&log, &emit, x, &a, n, j, fast, &grid);
+            value = c.value;
+        }
+        assert set(log, emit, x as int, i as int, value as int);
+        proof {
+            store(log@, emit@, x as int, grid@, i as int, value);
+        }
+        grid[i] = value;
+        i = i + 1;
+    }
+}
+fn count(d: usize) -> usize
+    requires 1 <= d && d <= 8
+    ensures result == gap::power(d as int, d as int) && result <= 16777216 && result > 0
+{
+    proof {
+        width(d as int);
+    }
+    if d == 1 {
+        1
+    } else if d == 2 {
+        4
+    } else if d == 3 {
+        27
+    } else if d == 4 {
+        256
+    } else if d == 5 {
+        3125
+    } else if d == 6 {
+        46656
+    } else if d == 7 {
+        823543
+    } else {
+        16777216
+    }
+}
+
+fn predict(emit: &[i64], x: usize, a: &[usize], j: usize, qry: Query) -> i64
+    requires 1 <= emit.len() && emit.len() <= 8 && a.len() == emit.len() && j < a.len()
+    requires gap::decoded(a, x as int)
+    ensures result == output(emit, x as int, j as int, qry)
+{
+    let y = gap::replay(&a, x, j, qry.tick);
+    if qry.hidden { y as i64 } else { emit[y] }
+}
+
+pub fn learn(
+    log: &[Reading],
+    emit: &[i64],
+    budget: usize,
+    qry: Query,
+    fast: bool,
+    a: &mut [usize],
+    grid: &mut [usize],
+) -> Fit {
+    let empty = Witness { model: 0, state: 0, prediction: 0 };
+    if !check(&log, &emit, a.len(), grid.len()) {
+        return Fit { status: 0, first: empty, second: empty };
+    }
+    let stop = 8 * count(emit.len());
+    let mut x = 0usize;
+    let mut i = 0usize;
+    let mut found = false;
+    let mut first = empty;
+    fill(&log, &emit, x, fast, &mut a, &mut grid);
+    while i < stop
+        invariant i <= stop && (i < stop ==> x == i / 8)
+        invariant ready(log, emit, a.len(), grid.len())
+        invariant prefix(log, emit, x as int, grid, log.len() + 1) && gap::decoded(a, x as int)
+        invariant found ==> witness(log, emit, budget as int, qry, first)
+        invariant forall |p in 0..i|
+            consistent(log, emit, budget as int, qry, p as int, found, first.prediction as int)
+        decreases stop - i
+    {
+        let j = i % 8;
+        let was = found;
+        let old_value = first.prediction;
+        if j < emit.len() {
+            proof {
+                read_cell(log@, emit@, x as int, grid@, log.len() + 1, j as int);
+            }
+            let v = grid[8 * log.len() + j];
+            if v <= log.len() && v <= budget {
+                let y = predict(&emit, x, &a, j, qry);
+                let w = Witness { model: x, state: j, prediction: y };
+                assert witness(log, emit, budget as int, qry, w);
+                if found && first.prediction != y {
+                    return Fit { status: 3, first: first, second: w };
+                }
+                if !found {
+                    first = w;
+                    found = true;
+                }
+            }
+        }
+        assert consistent(log, emit, budget as int, qry, i as int, found, first.prediction as int);
+        proof {
+            agree(
+                log@,
+                emit@,
+                budget as int,
+                qry,
+                i as int,
+                was,
+                old_value as int,
+                found,
+                first.prediction as int,
+            );
+        }
+        i = i + 1;
+        if i < stop && i % 8 == 0 {
+            x = i / 8;
+            fill(&log, &emit, x, fast, &mut a, &mut grid);
+        }
+    }
+    Fit { status: if found { 2 } else { 1 }, first: first, second: empty }
+}
+
+fn recover(
+    log: &[Reading],
+    emit: &[i64],
+    x: usize,
+    end: usize,
+    fast: bool,
+    a: &[usize],
+    grid: &[usize],
+    path: &mut [Hop],
+)
+    requires ready(log, emit, a.len(), grid.len()) && gap::decoded(a, x as int)
+    requires end < emit.len()
+        && path.len() == log.len()
+        && prefix(log, emit, x as int, grid, log.len() + 1)
+    requires distance(log, emit, x as int, log.len(), end as int) <= log.len()
+    ensures aligned(log, emit, x as int, end as int, path)
+{
+    let mut i = log.len();
+    let mut s = end;
+    while i > 0
+        invariant i <= log.len() && path.len() == log.len() && s < emit.len()
+        invariant s == at(path, end as int, i as int)
+        invariant distance(log, emit, x as int, i as int, s as int) <= log.len()
+        invariant forall |j in i..log.len()|
+            optimal(log, emit, x as int, j as int, path[j], at(path, end as int, j + 1))
+        decreases i
+    {
+        assert prefix(log, emit, x as int, grid, i as int);
+        proof {
+            select(log@, i - 1);
+        }
+        let c = choose(&log, &emit, x, &a, i, s, fast, &grid);
+        let p = Hop { source: c.source, delay: c.delay };
+        proof {
+            rewind(log@, emit@, x as int, i as int, s as int, c);
+            back(log@, emit@, x as int, end as int, path@, i - 1, p);
+        }
+        path[i - 1] = p;
+        s = c.source;
+        i = i - 1;
+    }
+}
+
+pub fn trace(
+    log: &[Reading],
+    emit: &[i64],
+    budget: usize,
+    qry: Query,
+    w: Witness,
+    fast: bool,
+    a: &mut [usize],
+    grid: &mut [usize],
+    path: &mut [Hop],
+) -> bool {
+    if !check(&log, &emit, a.len(), grid.len()) || path.len() != log.len() {
+        return false;
+    }
+    if w.model >= count(a.len()) || w.state >= a.len() {
+        return false;
+    }
+    fill(&log, &emit, w.model, fast, &mut a, &mut grid);
+    proof {
+        read_cell(log@, emit@, w.model as int, grid@, log.len() + 1, w.state as int);
+    }
+    let v = grid[8 * log.len() + w.state];
+    if v > log.len() || v > budget || predict(&emit, w.model, &a, w.state, qry) != w.prediction {
+        return false;
+    }
+    recover(&log, &emit, w.model, w.state, fast, &a, &grid, &mut path);
+    true
+}
+
+fn row(lo: usize, hi: usize, v: i64) -> Reading {
+    Reading { lo: lo, hi: hi, value: v }
+}
+
+fn shared(fast: bool) -> bool {
+    let log = [row(2, 4, -7)];
+    let labels = [-7i64, -7];
+    let mut a = [usize::MAX; 2];
+    let mut grid = [usize::MAX; 16];
+    let mut path = [Hop { source: 9, delay: 9 }; 1];
+    let obs = Query { tick: 1, hidden: false };
+    let f = learn(&log, &labels, 0, obs, fast, &mut a, &mut grid);
+    let hidden = Query { tick: 1, hidden: true };
+    let g = learn(&log, &labels, 0, hidden, fast, &mut a, &mut grid);
+    let left = trace(&log, &labels, 0, hidden, g.first, fast, &mut a, &mut grid, &mut path);
+    let right = trace(&log, &labels, 0, hidden, g.second, fast, &mut a, &mut grid, &mut path);
+    f.status == 2
+        && f.first.prediction == -7
+        && g.status == 3
+        && g.first.prediction != g.second.prediction
+        && left
+        && right
+        && path[0].delay == 2
+}
+example shared(true) admits true;
+example shared(false) admits true;
+
+fn switches(fast: bool) -> bool {
+    let log = [row(0, 2, -4), row(2, 3, 9), row(3, 4, -4)];
+    let labels = [-4i64, 9];
+    let mut a = [0usize; 2];
+    let mut grid = [0usize; 32];
+    let mut path = [Hop { source: 9, delay: 9 }; 3];
+    let q = Query { tick: 5, hidden: false };
+    let f = learn(&log, &labels, 0, q, fast, &mut a, &mut grid);
+    let ok = trace(&log, &labels, 0, q, f.first, fast, &mut a, &mut grid, &mut path);
+    ok
+        && f.status == 2
+        && f.first.prediction == 9
+        && f.first.model == 1
+        && a[0] == 1
+        && a[1] == 0
+        && path[1].source == 0
+        && path[1].delay == 3
+        && path[2].source == 1
+        && path[2].delay == 3
+        && f.first.state == 0
+}
+example switches(true) admits true;
+example switches(false) admits true;
+
+fn noise() -> bool {
+    let labels = [2i64];
+    let log = [row(0, 0, 9), row(2, 3, 2)];
+    let mut a = [0usize; 1];
+    let mut grid = [0usize; 24];
+    let q = Query { tick: 0, hidden: false };
+    let f = learn(&log, &labels, 0, q, true, &mut a, &mut grid);
+    let g = learn(&log, &labels, 1, q, true, &mut a, &mut grid);
+    let mut path = [Hop { source: 0, delay: 0 }; 2];
+    let ok = trace(&log, &labels, 1, q, g.first, true, &mut a, &mut grid, &mut path);
+    let wrong = trace(&log, &labels, 0, q, g.first, true, &mut a, &mut grid, &mut path);
+    f.status == 1 && g.status == 2 && ok && !wrong && grid[16] == 1
+}
+example noise() admits true;
+
+fn invalid() -> bool {
+    let log = [row(3, 2, 9)];
+    let huge = [row(2, usize::MAX, 9)];
+    let good = [row(2, 2, 9)];
+    let labels = [9i64];
+    let mut a = [0usize; 1];
+    let mut grid = [0usize; 16];
+    let mut short = [0usize; 15];
+    let mut path = [Hop { source: 0, delay: 0 }];
+    let q = Query { tick: 0, hidden: false };
+    let f = learn(&log, &labels, 1, q, true, &mut a, &mut grid);
+    let g = learn(&huge, &labels, 1, q, true, &mut a, &mut grid);
+    let h = learn(&good, &labels, 0, q, true, &mut a, &mut short);
+    let w = Witness { model: 1, state: 0, prediction: 9 };
+    let wrong = trace(&good, &labels, 0, q, w, true, &mut a, &mut grid, &mut path);
+    let bad = trace(&log, &labels, 0, q, w, true, &mut a, &mut grid, &mut path);
+    f.status == 0 && g.status == 0 && h.status == 0 && !bad && !wrong
+}
+example invalid() admits true;
+
+// The first model alone admits every initial state on an empty log.
+// This exercises the larger radices without enumerating all answers.
+fn domains() -> bool {
+    let emit = [0i64; 8];
+    let log: [Reading; 0] = [];
+    let mut a = [0usize; 8];
+    let mut grid = [0usize; 8];
+    let mut d = 3usize;
+    while d <= 8
+        invariant 3 <= d && d <= 9
+        decreases 9 - d
+    {
+        let f = learn(
+            &log,
+            &emit[0..d],
+            0,
+            Query { tick: 0, hidden: true },
+            true,
+            &mut a[0..d],
+            &mut grid,
+        );
+        if f.status != 3
+            || f.first.model != 0
+            || f.second.model != 0
+            || f.first.prediction != 0
+            || f.second.prediction != 1 {
+            return false;
+        }
+        d = d + 1;
+    }
+    true
+}
+example domains() admits true;

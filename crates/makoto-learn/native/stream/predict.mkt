@@ -1,0 +1,77 @@
+// Every internal node has at least two nonempty children.
+// A tree on n observations therefore needs at most 2*n-1 nodes.
+const NODES: usize = 2 * TRAIN_ROWS - 1;
+
+#[derive(Copy)]
+struct Node {
+    field: usize,
+    a: u64,
+    b: u64,
+    key: u64,
+    start: usize,
+    end: usize,
+    answer: u32,
+}
+
+fn terminal(key: u64) -> Node {
+    Node { field: 0, a: 0, b: 0, key: key, start: 0, end: 0, answer: 0 }
+}
+
+#[derive(Copy)]
+struct Tree {
+    size: usize,
+    nodes: [Node; NODES],
+}
+
+struct Stream {
+    ready: bool,
+    used: usize,
+    trees: [Tree; 32],
+}
+
+fn empty_model() -> Stream {
+    let blank = Tree { size: 0, nodes: [terminal(0); NODES] };
+    Stream { ready: false, used: 0, trees: [blank; 32] }
+}
+
+// Zero primary scale selects the entire u64. Otherwise route by a
+// single storage position or the observed pair at two positions.
+fn category(x: u64, a: u64, b: u64) -> u64 {
+    if a == 0 { return x; }
+    let lo = x / a % 2;
+    if b == 0 { return lo; }
+    lo +% 2 *% (x / b % 2)
+}
+
+fn response(tree: &Tree, row: &[u64; FIELDS]) -> u32 {
+    let n = tree.size;
+    if n == 0 || n > NODES { return 2; }
+    let mut at = 0usize;
+    for step in 0usize..n {
+        if at >= n || at >= NODES { return 2; }
+        let node = tree.nodes[at];
+        if node.end == 0 { return node.answer; }
+        let j = node.field;
+        let end = node.end;
+        if j >= FIELDS || node.start <= at || node.start >= end || end > n || end > NODES { return 2; }
+        let key = category(row[j], node.a, node.b);
+        let mut next = end;
+        for k in node.start..end {
+            if tree.nodes[k].key == key { next = k; break; }
+        }
+        if next == end { return node.answer; }
+        at = next;
+    }
+    2
+}
+
+fn predict(model: &Stream, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut word = 0u32;
+    for j in 0usize..32 {
+        let y = response(&model.trees[j], &row);
+        if y > 1 { return None; }
+        word = word +% word +% y;
+    }
+    Some(word)
+}

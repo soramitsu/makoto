@@ -1,0 +1,373 @@
+// Enumerate all d^d total updates by their d base-d digits.
+spec fn q(x: int, d: int) -> int {
+    if d == 1 {
+        x
+    } else if d == 2 {
+        x / 2
+    } else if d == 3 {
+        x / 3
+    } else if d == 4 {
+        x / 4
+    } else if d == 5 {
+        x / 5
+    } else if d == 6 {
+        x / 6
+    } else if d == 7 {
+        x / 7
+    } else {
+        x / 8
+    }
+}
+spec fn r(x: int, d: int) -> int {
+    if d == 1 {
+        0
+    } else if d == 2 {
+        x % 2
+    } else if d == 3 {
+        x % 3
+    } else if d == 4 {
+        x % 4
+    } else if d == 5 {
+        x % 5
+    } else if d == 6 {
+        x % 6
+    } else if d == 7 {
+        x % 7
+    } else {
+        x % 8
+    }
+}
+
+pub spec fn digit(x: int, d: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { r(x, d) } else { digit(q(x, d), d, i - 1) }
+}
+
+pub spec fn power(d: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { 1 } else { d * power(d, i - 1) }
+}
+
+pub spec fn pack(a: Seq<usize>, k: int) -> int
+    decreases k
+{
+    if k <= 0 { 0 } else if k > a.len() { 0 } else { a.len() * pack(a, k - 1) + a[a.len() - k] }
+}
+
+#[derive(Copy)]
+pub struct Report {
+    pub source: usize,
+    pub lo: usize,
+    pub hi: usize,
+    pub value: usize,
+}
+
+spec fn cell(x: int, d: int, j: int, v: int) -> bool {
+    0 <= v && v < d && v == digit(x, d, j)
+}
+
+pub spec fn decoded(a: Seq<usize>, x: int) -> bool {
+    forall |j in 0..a.len()| cell(x, a.len(), j as int, a[j] as int)
+}
+
+pub spec fn run(x: int, d: int, s: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { s } else { digit(x, d, run(x, d, s, t - 1)) }
+}
+
+pub fn decode(x: usize, a: &mut [usize])
+    requires 1 <= a.len() && a.len() <= 8
+    ensures decoded(a, x as int);
+
+example decode(5, [0, 0, 0] => [2, 1, 0]);
+example decode(0, [1, 1] => [0, 1]) forbids ();
+
+pub fn replay(a: &[usize], x: usize, s: usize, t: usize) -> usize
+    requires s < a.len() && decoded(a, x as int)
+    ensures result == run(x as int, a.len(), s as int, t as int) && result < a.len();
+
+example replay([1, 0], 1, 0, 3) admits 1;
+example replay([1, 0], 1, 0, 0) forbids 1;
+
+pub spec fn valid(h: Report, d: int) -> bool {
+    h.source < d && h.value < d && h.lo <= h.hi && h.hi < usize::MAX
+}
+
+spec fn hit(x: int, d: int, h: Report, t: int) -> bool {
+    run(x, d, h.source as int, t) == h.value
+}
+
+// The first tick beyond the closed interval denotes an empty match set.
+pub spec fn earliest(x: int, d: int, h: Report, t: int) -> int
+    decreases t
+{
+    if t < 0 {
+        h.hi + 1
+    } else if t < h.lo {
+        h.hi + 1
+    } else if t == 0 {
+        if hit(x, d, h, t) { t } else { h.hi + 1 }
+    } else {
+        let prev = earliest(x, d, h, t - 1);
+        if prev > h.hi && hit(x, d, h, t) { t } else { prev }
+    }
+}
+
+pub spec fn latest(x: int, d: int, h: Report, t: int) -> int
+    decreases t
+{
+    if t < 0 {
+        h.hi + 1
+    } else if t < h.lo {
+        h.hi + 1
+    } else if hit(x, d, h, t) {
+        t
+    } else if t == 0 {
+        h.hi + 1
+    } else {
+        latest(x, d, h, t - 1)
+    }
+}
+
+#[derive(Copy)]
+pub struct Band {
+    pub first: usize,
+    pub last: usize,
+}
+
+pub fn align(a: &[usize], x: usize, h: Report, fast: bool) -> Band
+    requires valid(h, a.len()) && decoded(a, x as int)
+    ensures result.first == earliest(x as int, a.len(), h, h.hi as int)
+    ensures result.last == latest(x as int, a.len(), h, h.hi as int);
+
+example align([1, 0], 1, Report { source: 0, lo: 2, hi: 5, value: 1 }, true) admits Band {
+    first: 3,
+    last: 5,
+};
+example align([1, 0], 1, Report { source: 0, lo: 0, hi: 0, value: 1 }, false) forbids Band {
+    first: 0,
+    last: 0,
+};
+
+pub spec fn misses(x: int, d: int, h: Report) -> bool {
+    earliest(x, d, h, h.hi as int) > h.hi
+}
+
+pub spec fn loss(log: Seq<Report>, d: int, x: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        loss(log, d, x, n - 1) + (if misses(x, d, log[n - 1]) { 1 } else { 0 })
+    }
+}
+
+// For a forecast, index is a state and tick is a known query horizon.
+// For timing, index selects one input report and tick is ignored.
+#[derive(Copy)]
+pub struct Query {
+    pub timing: bool,
+    pub index: usize,
+    pub tick: usize,
+}
+
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub model: usize,
+    pub value: usize,
+    pub alternative: usize,
+    pub other: usize,
+}
+
+#[derive(Copy)]
+struct Trial {
+    ok: bool,
+    first: usize,
+    last: usize,
+}
+
+pub spec fn usable(log: Seq<Report>, d: int, qry: Query) -> bool {
+    1 <= d
+        && d <= 8
+        && (if qry.timing { qry.index < log.len() } else { qry.index < d })
+        && (forall |j in 0..log.len()| valid(log[j], d))
+}
+
+spec fn feasible(log: Seq<Report>, d: int, b: int, x: int) -> bool {
+    loss(log, d, x, log.len()) <= b
+}
+
+spec fn unrestricted(log: Seq<Report>, d: int, b: int, x: int, h: Report) -> bool {
+    loss(log, d, x, log.len()) < b || misses(x, d, h)
+}
+
+// Extreme feasible answers for one update table. The interior of a
+// timing interval can contain holes.
+pub spec fn endpoint(log: Seq<Report>, d: int, b: int, qry: Query, x: int, right: bool) -> int {
+    if !qry.timing {
+        run(x, d, qry.index as int, qry.tick as int)
+    } else if qry.index >= log.len() {
+        0
+    } else {
+        let h = log[qry.index];
+        if unrestricted(log, d, b, x, h) {
+            if right { h.hi as int } else { h.lo as int }
+        } else if right {
+            latest(x, d, h, h.hi as int)
+        } else {
+            earliest(x, d, h, h.hi as int)
+        }
+    }
+}
+
+pub spec fn witness(log: Seq<Report>, d: int, b: int, qry: Query, x: int, v: int) -> bool {
+    0 <= x
+        && x < power(d, d)
+        && feasible(log, d, b, x)
+        && (endpoint(log, d, b, qry, x, false) == v || endpoint(log, d, b, qry, x, true) == v)
+}
+
+spec fn unanimous(
+    log: Seq<Report>,
+    d: int,
+    b: int,
+    qry: Query,
+    x: int,
+    found: bool,
+    v: int,
+) -> bool {
+    feasible(log, d, b, x)
+        ==> found
+            && endpoint(log, d, b, qry, x, false) == v
+            && endpoint(log, d, b, qry, x, true) == v
+}
+
+pub spec fn covered(log: Seq<Report>, d: int, b: int, qry: Query, f: Fit) -> bool {
+    forall |j in 0..power(d, d)| unanimous(log, d, b, qry, j as int, f.status == 2, f.value as int)
+}
+
+pub spec fn certified(log: Seq<Report>, d: int, b: int, qry: Query, f: Fit) -> bool {
+    1 <= f.status
+        && f.status <= 3
+        && (f.status >= 2 ==> witness(log, d, b, qry, f.model as int, f.value as int))
+        && (f.status == 3
+            ==> f.value != f.other && witness(log, d, b, qry, f.alternative as int, f.other as int))
+        && (f.status != 3 ==> covered(log, d, b, qry, f))
+}
+
+pub fn learn(log: &[Report], budget: usize, qry: Query, fast: bool, table: &mut [usize]) -> Fit
+    ensures (result.status != 0) == usable(log, table.len(), qry)
+    ensures result.status != 0 ==> certified(log, table.len(), budget as int, qry, result);
+
+example learn(
+    [Report { source: 0, lo: 2, hi: 3, value: 0 }],
+    0,
+    Query { timing: true, index: 0, tick: 0 },
+    true,
+    [9] => [0],
+) admits Fit { status: 3, model: 0, value: 2, alternative: 0, other: 3 };
+example learn([], 0, Query { timing: false, index: 0, tick: 1 }, true, [] => []) forbids Fit {
+    status: 2,
+    model: 0,
+    value: 0,
+    alternative: 0,
+    other: 0,
+};
+
+pub spec fn within(h: Report, t: int) -> bool {
+    h.lo <= t && t <= h.hi
+}
+
+pub spec fn legal(log: Seq<Report>, ts: Seq<usize>) -> bool {
+    ts.len() == log.len() && (forall |j in 0..log.len()| within(log[j], ts[j] as int))
+}
+
+pub spec fn scheduled(log: Seq<Report>, d: int, x: int, ts: Seq<usize>, k: int) -> int
+    decreases k
+{
+    if k <= 0 {
+        0
+    } else if k > log.len() || k > ts.len() {
+        0
+    } else {
+        scheduled(log, d, x, ts, k - 1)
+            + (if hit(x, d, log[k - 1], ts[k - 1] as int) { 0 } else { 1 })
+    }
+}
+
+spec fn pinned(qry: Query, i: int) -> bool {
+    qry.timing && qry.index == i
+}
+
+spec fn chosen(x: int, d: int, h: Report, pin: bool, v: int, t: int) -> bool {
+    within(h, t) && (if pin { t == v } else { misses(x, d, h) || hit(x, d, h, t) })
+}
+
+pub spec fn aligned(log: Seq<Report>, d: int, x: int, qry: Query, v: int, ts: Seq<usize>) -> bool {
+    ts.len() == log.len()
+        && (forall |j in 0..log.len()| chosen(x, d, log[j], pinned(qry, j as int), v, ts[j] as int))
+}
+
+// Reconstruct delays for the selected model. A timing query pins one
+// report to the selected answer. Other misses receive their lower bound.
+pub fn timeline(
+    log: &[Report],
+    x: usize,
+    qry: Query,
+    v: usize,
+    fast: bool,
+    a: &mut [usize],
+    ts: &mut [usize],
+) -> bool
+    ensures result
+        == (usable(log, a.len(), qry)
+            && ts.len() == log.len()
+            && (!qry.timing || (qry.index < log.len() && within(log[qry.index], v as int))))
+    ensures result ==> decoded(a, x as int) && aligned(log, a.len(), x as int, qry, v as int, ts);
+
+example timeline(
+    [Report { source: 0, lo: 2, hi: 4, value: 1 }],
+    1,
+    Query { timing: true, index: 0, tick: 0 },
+    3,
+    true,
+    [0, 0] => [1, 0],
+    [9] => [3],
+) admits true;
+example timeline(
+    [],
+    0,
+    Query { timing: true, index: 0, tick: 0 },
+    0,
+    true,
+    [] => [],
+    [] => [],
+) forbids true;
+
+spec fn surcharge(log: Seq<Report>, d: int, x: int, qry: Query, ts: Seq<usize>, k: int) -> int {
+    let j = qry.index;
+    if !qry.timing || j >= k || j >= log.len() || j >= ts.len() {
+        0
+    } else if misses(x, d, log[j]) || hit(x, d, log[j], ts[j] as int) {
+        0
+    } else {
+        1
+    }
+}
+
+pub spec fn actual(x: int, d: int, qry: Query, ts: Seq<usize>) -> int {
+    if !qry.timing {
+        run(x, d, qry.index as int, qry.tick as int)
+    } else if qry.index >= ts.len() {
+        0
+    } else {
+        ts[qry.index] as int
+    }
+}

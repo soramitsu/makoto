@@ -1,0 +1,66 @@
+// Each position has its own tree. Frozen modules supply TREE_NODES from export.
+#[derive(Copy)]
+struct Node {
+    col: usize,
+    scale: u64,
+    value: u64,
+    child: usize,
+}
+
+#[derive(Copy)]
+struct Tree {
+    used: usize,
+    nodes: [Node; TREE_NODES],
+}
+
+struct Growth {
+    ready: bool,
+    base: u64,
+    places: usize,
+    used: usize,
+    trees: [Tree; 32],
+}
+
+// Zero child marks a leaf. Its value is the predicted digit.
+// An internal node uses value as the threshold for its input digit.
+fn leaf(value: u64) -> Node {
+    Node { col: 0, scale: 1, value: value, child: 0 }
+}
+
+fn empty_model() -> Growth {
+    let tree = Tree { used: 0, nodes: [leaf(0); TREE_NODES] };
+    Growth { ready: false, base: 0, places: 0, used: 0, trees: [tree; 32] }
+}
+
+fn node_at(tree: &Tree, k: usize) -> Node {
+    if k < TREE_NODES { tree.nodes[k] } else { leaf(256) }
+}
+
+fn predict(model: &Growth, row: &[u64; FIELDS]) -> Option<u32> {
+    let b = model.base;
+    let places = model.places;
+    if !model.ready || b < 2 || b > 255 || places == 0 || places > 32 ||
+       model.used == 0 || model.used > 32usize *% TREE_NODES { return None; }
+    let mut word = 0u64;
+    for i in 0usize..places {
+        let pos = places -% 1 -% i;
+        if pos >= 32 { return None; }
+        let used = model.trees[pos].used;
+        if used == 0 || used > TREE_NODES { return None; }
+        let mut k = 0usize;
+        let mut digit = b;
+        for step in 0usize..used {
+            if k >= used || k >= TREE_NODES { return None; }
+            let node = node_at(&model.trees[pos], k);
+            if node.child == 0 { digit = node.value; break; }
+            if node.child <= k || node.child >= used -% 1 || node.col >= FIELDS ||
+               node.scale == 0 || node.value == 0 || node.value >= b { return None; }
+            let x = (row[node.col] / node.scale) % b;
+            k = if x < node.value { node.child } else { node.child +% 1 };
+        }
+        if digit >= b { return None; }
+        word = word *% b +% digit;
+        if word > 4294967295 { return None; }
+    }
+    Some(word as% u32)
+}

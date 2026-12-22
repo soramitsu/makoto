@@ -1,0 +1,372 @@
+use orbits::Edge;
+use orbits::Orbit;
+
+const ROWS: usize = 128;
+const PAIRS: usize = 16;
+const DIRECT: u8 = 0;
+const CHECK: u8 = 1;
+const HOT: u8 = 2;
+
+// Every joint state stores the group, a shifted counter, and W-2
+// signed control signals. The controls jump at a threshold.
+fn control(x: usize, c: usize) -> i64
+    requires x < 16 && c < 32
+    ensures -7 <= result && result <= 7
+{
+    if x < 8 { ((x * x + c * x + c) % 8) as i64 } else { 0 - (((x + c) * c + 3) % 8) as i64 }
+}
+
+fn phase(x: usize, w: usize) -> usize
+    requires x < 16 && 3 <= w && w <= 32
+    ensures result < 8
+{
+    let mut s = 0usize;
+    let mut c = 2usize;
+    while c < w
+        invariant c <= w && s < 8
+        decreases w - c
+    {
+        s = (s + ((control(x, c) + 8) as usize)) % 8;
+        c = c + 1;
+    }
+    s
+}
+
+// Generate observations independently by unranking the shifted counter.
+fn point(rank: usize, w: usize) -> usize
+    requires rank < ROWS && 3 <= w && w <= 32
+    ensures result < ROWS
+{
+    let x = rank / 8;
+    x * 8 + (rank % 8 + phase(x, w)) % 8
+}
+
+fn value(id: usize, c: usize) -> i64
+    requires id < ROWS && c < 32
+{
+    if c == 0 { (id / 8) as i64 } else if c == 1 { (id % 8) as i64 } else { control(id / 8, c) }
+}
+
+// The teacher only sees the old vector and the return rank.
+// Old signed controls jointly decide whether to advance the group.
+fn update(row: &[i64], wrap: usize) -> usize
+    requires 3 <= row.len() && row.len() <= 32 && wrap < ROWS
+    ensures result < ROWS
+{
+    let x = row[0];
+    let y = row[1];
+    if x < 0 || x >= 16 || y < 0 || y >= 8 {
+        return 0;
+    }
+    let mut c = 2usize;
+    let mut s = 0usize;
+    while c < row.len()
+        invariant c <= row.len() && s < 8
+        decreases row.len() - c
+    {
+        let z = row[c];
+        if z < -7 || z > 7 {
+            return 0;
+        }
+        s = (s + ((z + 8) as usize)) % 8;
+        c = c + 1;
+    }
+    let group = x as usize;
+    let next = ((y as usize) + 1) % 8;
+    if next != s {
+        return group * 8 + next;
+    }
+    if group == 15 {
+        return wrap / 8 * 8 + (wrap % 8 + phase(wrap / 8, row.len())) % 8;
+    }
+    (group + 1) * 8 + phase(group + 1, row.len())
+}
+
+fn generate(d: &mut [i64], y: &mut [i64], data: &mut [i64], w: usize, wrap: usize)
+    requires 3 <= w && w <= 32 && wrap < ROWS
+    requires d.len() == 128 * w && y.len() == 128 * w && data.len() == 129 * w
+{
+    let mut i = 0usize;
+    while i < 129
+        invariant i <= 129 && d.len() == 128 * w && data.len() == 129 * w
+        decreases 129 - i
+    {
+        let rank = if i < ROWS { i } else { wrap };
+        let id = point(rank, w);
+        let mut c = 0usize;
+        while c < w
+            invariant c <= w && i < 129 && d.len() == 128 * w && data.len() == 129 * w
+            decreases w - c
+        {
+            data[i * w + c] = value(id, c);
+            if i < ROWS {
+                d[i * w + c] = value(i, c);
+            }
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    let mut r = 0usize;
+    while r < ROWS
+        invariant r <= ROWS && d.len() == 128 * w && y.len() == 128 * w
+        decreases ROWS - r
+    {
+        let id = update(&d[r * w..r * w + w], wrap);
+        let mut c = 0usize;
+        while c < w
+            invariant c <= w && r < ROWS && y.len() == 128 * w
+            decreases w - c
+        {
+            y[r * w + c] = value(id, c);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+}
+
+fn validate(d: &[i64], w: usize, model: &[usize], path: &[usize], o: Orbit, wrap: usize) -> bool
+    requires 3 <= w && w <= 32 && wrap < ROWS
+{
+    if o.entry != wrap || o.size != ROWS {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 264
+        invariant i <= 264
+        decreases 264 - i
+    {
+        let n = if i < 256 { i } else { usize::MAX - (i - 256) };
+        let rank = if n < ROWS { n } else { wrap + (n - wrap) % (ROWS - wrap) };
+        if rank >= ROWS {
+            return false;
+        }
+        let want = point(rank, w);
+        if n < 256 && channels::run(&model, point(0, w), n) != want {
+            return false;
+        }
+        if orbits::forecast(&path, o, n) != want {
+            return false;
+        }
+        let mut c = 0usize;
+        while c < w
+            invariant c <= w
+            decreases w - c
+        {
+            match channels::forecast(&d, w, &path, o, n, c) {
+                Some(v) => {
+                    if v != value(want, c) {
+                        return false;
+                    }
+                },
+                None => {
+                    return false;
+                },
+            }
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(
+    d: &[i64],
+    y: &[i64],
+    w: usize,
+    m: &[usize],
+    path: &[usize],
+    o: Orbit,
+    mode: u8,
+    low: usize,
+    calls: usize,
+    seed: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires 3 <= w && w <= 32 && low <= usize::MAX - 7 && d.len() == 128 * w
+{
+    let mut scratch = [0usize; ROWS];
+    let mut route = [0usize; ROWS];
+    let first = point(0, w);
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    let a = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let k = (i +% seed) % 8;
+        let c = (k +% (seed *% 7)) % w;
+        let n = low + k;
+        let result_value = if mode == DIRECT {
+            let id = channels::run(&m, first, n);
+            if id >= ROWS {
+                return -1;
+            }
+            Some(read(&d, id, w, c))
+        } else if mode == HOT {
+            channels::forecast(&d, w, &path, o, n, c)
+        } else {
+            channels::certified(&d, &y, w, &m, first, &mut route, &mut scratch, n, c)
+        };
+        match result_value {
+            None => {
+                return -1;
+            },
+            Some(v) => {
+                if v < -7 || v > 15 {
+                    return -1;
+                }
+                sum = sum +% (((k as u64) + 3) *% ((v + 8) as u64));
+            },
+        }
+        i = i + 1;
+    }
+    let b = os_steady_ms();
+    digest = sum;
+    if a < 0 || b <= a {
+        return -1;
+    }
+    b - a
+}
+
+fn compare(
+    d: &[i64],
+    y: &[i64],
+    w: usize,
+    m: &[usize],
+    path: &[usize],
+    o: Orbit,
+    mode: u8,
+    low: usize,
+    calls: usize,
+) -> bool
+    uses io, time
+    requires 3 <= w && w <= 32 && low <= usize::MAX - 7 && d.len() == 128 * w
+{
+    let repeats = 4194304usize;
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let left = if swap { HOT } else { mode };
+        let right = if swap { mode } else { HOT };
+        let ca = if swap { repeats } else { calls };
+        let cb = if swap { calls } else { repeats };
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&d, &y, w, &m, &path, o, left, low, ca, i, &mut sa);
+        let b = batch(&d, &y, w, &m, &path, o, right, low, cb, i, &mut sb);
+        if a < 1 || b < 1 || sa *% (cb as u64) != sb *% (ca as u64) {
+            return false;
+        }
+        if mode == DIRECT {
+            print_str("run ");
+        } else {
+            print_str("certified ");
+        }
+        print_uint(w as u64);
+        print_str(" ");
+        print_uint(o.entry as u64);
+        print_str(" ");
+        print_uint(low as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(repeats as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        if swap {
+            print_str("forecast ");
+        } else {
+            print_str("baseline ");
+        }
+        print_int(if swap { b } else { a });
+        print_str(" ");
+        print_int(if swap { a } else { b });
+        print_str(" ");
+        print_uint(if swap { sa } else { sb });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn execute(d: &[i64], y: &[i64], data: &[i64], w: usize, wrap: usize) -> bool
+    uses io, time
+    requires 3 <= w && w <= 32 && wrap < ROWS && d.len() == 128 * w
+{
+    let mut keys = [0usize; 129];
+    let mut log = [Edge { before: 0, after: 0 }; ROWS];
+    let mut m = [0usize; ROWS];
+    let mut path = [0usize; ROWS];
+    let mut scratch = [0usize; ROWS];
+    let encoded = channels::encode(&d, w, ROWS, &data, &mut keys);
+    if !encoded {
+        return false;
+    }
+    let linked = orbits::transitions(&keys, &mut log);
+    if !linked {
+        return false;
+    }
+    let ok = channels::learn(&d, w, &log, &mut m, &mut scratch);
+    if !ok {
+        return false;
+    }
+    let start = point(0, w);
+    let o = channels::prepare(&d, &y, w, &m, start, &mut path, &mut scratch);
+    if o.size == 0 || !validate(&d, w, &m, &path, o, wrap) {
+        return false;
+    }
+    if w == 3 {
+        if !compare(&d, &y, w, &m, &path, o, DIRECT, 0, 4194304) {
+            return false;
+        }
+        if !compare(&d, &y, w, &m, &path, o, DIRECT, 124, 131072) {
+            return false;
+        }
+    }
+    if !compare(&d, &y, w, &m, &path, o, DIRECT, 65536, 256) {
+        return false;
+    }
+    compare(&d, &y, w, &m, &path, o, CHECK, usize::MAX - 7, 2048)
+}
+
+fn workload(w: usize, wrap: usize) -> bool
+    uses io, time
+    requires 3 <= w && w <= 32 && wrap < ROWS
+{
+    let mut d = [0i64; 4096];
+    let mut y = [0i64; 4096];
+    let mut data = [0i64; 4128];
+    generate(&mut d[0..128 * w], &mut y[0..128 * w], &mut data[0..129 * w], w, wrap);
+    execute(&d[0..128 * w], &y[0..128 * w], &data[0..129 * w], w, wrap)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str(
+        "baseline width entry low baseline_calls forecast_calls pair first baseline_ms forecast_ms checksum",
+    );
+    println();
+    if !workload(3, 0) {
+        return 1;
+    }
+    if !workload(8, 65) {
+        return 2;
+    }
+    if !workload(32, 127) {
+        return 3;
+    }
+    0
+}
+
+fn read(d: &[i64], id: usize, w: usize, c: usize) -> i64
+    requires id < ROWS && 3 <= w && w <= 32 && d.len() == 128 * w && c < w
+{
+    d[id * w + c]
+}

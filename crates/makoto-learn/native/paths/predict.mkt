@@ -1,0 +1,43 @@
+// The plan supplies the read addresses. Each output position has its
+// own projection and its own column in the packed table of answers.
+#[derive(Copy)]
+struct Selection {
+    values: [u64; READ_COUNT],
+}
+
+struct Model {
+    masks: [Selection; 32],
+    table: [u32; TRAIN_ROWS],
+}
+
+fn select_inputs(row: &[u64; FIELDS]) -> Selection {
+    let fields = READS;
+    let mut selected = Selection { values: [0; READ_COUNT] };
+    for j in 0usize..READ_COUNT {
+        let f = fields[j];
+        if f < FIELDS { selected.values[j] = row[f]; }
+    }
+    selected
+}
+
+fn table_index(sampled: &Selection, mask: &Selection) -> usize {
+    let mut index = 0usize;
+    for j in 0usize..READ_COUNT {
+        index = index *% 2;
+        if sampled.values[j] & mask.values[j] != 0 {
+            index = index +% 1;
+        }
+    }
+    index
+}
+
+fn predict(model: &Model, row: &[u64; FIELDS]) -> u32 {
+    let selected = select_inputs(&row);
+    let mut answer = 0u32;
+    for b in 0usize..32 {
+        let key = table_index(&selected, &model.masks[b]);
+        if key >= TRAIN_ROWS { return 0; }
+        answer = answer | (model.table[key] & (1u32 <<% (b as% u32)));
+    }
+    answer
+}

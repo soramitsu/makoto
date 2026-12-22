@@ -1,0 +1,68 @@
+/// Sender contribution for one directed edge. Missing nodes carry zero.
+pub spec fn contribution(x: Seq<u8>, send: Seq<u32>, i: int) -> int {
+    if i < 0 || i >= send.len() { 0 } else if send[i] >= x.len() { 0 }
+    else { x[send[i] as int] as int }
+}
+
+pub spec fn clip(n: int) -> int {
+    if n > 255 { 255 } else { n }
+}
+
+/// Sum incoming messages pooled over all destinations.
+pub spec fn pooled(x: Seq<u8>, send: Seq<u32>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else {
+        clip(pooled(x, send, n - 1) + contribution(x, send, n - 1))
+    }
+}
+
+pub fn full(x: &[u8], send: &[u32]) -> u8
+    ensures result == pooled(x@, send@, send.len() as int);
+
+example full([20,30], [0,1,0]) admits 70;
+example full([20,30], [0,1,0]) forbids 71;
+
+pub fn fast(x: &[u8], send: &[u32]) -> u8
+    ensures result == pooled(x@, send@, send.len() as int);
+
+pub fn equal_pool(x: &[u8], send: &[u32]) -> bool
+    ensures result;
+
+example fast([200,90], [1,0,1]) admits 255;
+example fast([7], [2,1,0]) admits 7;
+example fast([], [0]) forbids 1;
+example equal_pool([0,255], [1,0,1]) admits true;
+example equal_pool([254,1], [0,1,0]) forbids false;
+
+/// Validate the whole topology, including edges after saturation.
+pub spec fn prefix(nodes: int, send: Seq<u32>, recv: Seq<u32>, n: int) -> bool
+    decreases n
+{
+    if n <= 0 { true } else if n > send.len() || n > recv.len() { false } else {
+        prefix(nodes, send, recv, n - 1) && send[n - 1] < nodes && recv[n - 1] < nodes
+    }
+}
+
+pub spec fn valid(nodes: int, send: Seq<u32>, recv: Seq<u32>) -> bool {
+    0 < nodes && nodes <= 4096 && send.len() <= 4096 && send.len() == recv.len()
+    && prefix(nodes, send, recv, send.len())
+}
+
+pub fn valid_edges(nodes: usize, send: &[u32], recv: &[u32]) -> bool
+    ensures result == valid(nodes as int, send@, recv@);
+
+example valid_edges(1, [0,0], [0,1]) admits false;
+example valid_edges(4096, [4095], [0]) admits true;
+example valid_edges(0, [], []) forbids true;
+example valid_edges(4097, [], []) forbids true;
+example valid_edges(3, [0,1], [0]) forbids true;
+
+/// A value above 255 marks a malformed graph.
+pub fn validated_fast(x: &[u8], send: &[u32], recv: &[u32]) -> u16
+    ensures !valid(x.len(), send@, recv@) ==> result == 256
+    ensures valid(x.len(), send@, recv@) ==> result <= 255 && result == pooled(x@, send@, send.len() as int);
+
+example validated_fast([255, 0], [0, 1], [1, 0]) admits 255;
+example validated_fast([255], [0, 0], [0, 1]) admits 256;
+example validated_fast([255], [0, 1], [0, 0]) forbids 255;

@@ -1,0 +1,418 @@
+/// The teacher has one row per old pair. Both output channels are read
+/// together at that row before either carry is advanced.
+#[derive(Copy)]
+pub struct Pair {
+    pub x: usize,
+    pub y: usize,
+}
+
+#[derive(Copy)]
+pub struct Edge {
+    pub before: usize,
+    pub after: usize,
+}
+
+#[derive(Copy)]
+pub struct Orbit {
+    pub size: usize,
+    pub entry: usize,
+}
+
+pub spec fn key(v: Pair, cols: int) -> int {
+    (v.x as int) * cols + (v.y as int)
+}
+pub spec fn shape(slots: int, cols: int) -> bool {
+    slots > 0 && cols > 0 && slots % cols == 0
+}
+pub spec fn step(t: Seq<Pair>, cols: int, i: int) -> int {
+    if i < 0 || i >= t.len() { -1 } else { if t[i].y >= cols { -1 } else { key(t[i], cols) } }
+}
+pub spec fn teacher(t: Seq<Pair>, cols: int, start: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { start } else { step(t, cols, teacher(t, cols, start, n - 1)) }
+}
+
+pub spec fn usable(path: Seq<usize>, o: Orbit) -> bool {
+    o.entry < o.size && o.size <= path.len()
+}
+pub spec fn position(o: Orbit, n: int) -> int {
+    if n < o.size {
+        n
+    } else if o.entry >= o.size {
+        0
+    } else {
+        (o.entry as int) + (n - o.entry) % (o.size - o.entry)
+    }
+}
+pub spec fn at(path: Seq<usize>, o: Orbit, n: int) -> int {
+    let i = position(o, n);
+    if i < 0 || i >= path.len() { -1 } else { path[i] as int }
+}
+
+pub spec fn mapped(t: Seq<Pair>, cols: int, m: Seq<usize>, j: int) -> bool {
+    if j < 0 || j >= m.len() || j >= t.len() {
+        false
+    } else {
+        m[j] < m.len() && step(t, cols, j) == m[j]
+    }
+}
+pub spec fn hop(m: Seq<usize>, path: Seq<usize>, i: int, j: int) -> bool {
+    if i < 0 || i >= path.len() || j < 0 || j >= path.len() {
+        false
+    } else if path[i] >= m.len() {
+        false
+    } else {
+        m[path[i]] == path[j]
+    }
+}
+pub spec fn closed(m: Seq<usize>, start: int, path: Seq<usize>, o: Orbit) -> bool {
+    if !usable(path, o) || start < 0 || start >= m.len() {
+        false
+    } else {
+        path[0] == start && hop(m, path, o.size - 1, o.entry as int)
+    }
+}
+
+/// A bare forecast only uses the compiled orbit. Reuse a checked orbit
+/// unchanged, or call certified to check the teacher and orbit each time.
+pub fn forecast(path: &[usize], o: Orbit, n: usize) -> usize
+    ensures usable(path, o) ==> result == at(path, o, n as int)
+    ensures !usable(path, o) ==> result == usize::MAX;
+example forecast([4, 1, 3, 2], Orbit { size: 4, entry: 1 }, 0) admits 4;
+example forecast([4, 1, 3, 2], Orbit { size: 4, entry: 1 }, 4) admits 1;
+example forecast([4, 1, 3, 2], Orbit { size: 4, entry: 1 }, 7) forbids 4;
+example forecast([], Orbit { size: 0, entry: 0 }, 1) admits usize::MAX;
+
+/// Build an orbit from a learned map. A zero size signals failure.
+/// Both scratch slices can contain arbitrary data on entry.
+pub fn compile(
+    m: &[usize],
+    cols: usize,
+    start: usize,
+    path: &mut [usize],
+    seen: &mut [usize],
+) -> Orbit
+    ensures result.size > 0 ==> shape(m.len(), cols as int)
+    ensures result.size > 0 ==> forall |i in 0..m.len()| m[i] < m.len()
+    ensures result.size > 0 ==> closed(m, start as int, path, result)
+    ensures result.size > 0 ==> forall |j in 1..result.size| hop(m, path, j - 1, j);
+example compile(
+    [1, 2, 3, 1],
+    2,
+    0,
+    [0, 0, 0, 0] => [0, 1, 2, 3],
+    [0, 0, 0, 0] => [0, 1, 2, 3],
+) admits Orbit { size: 4, entry: 1 };
+example compile([], 1, 0, [] => [], [] => []) forbids Orbit { size: 1, entry: 0 };
+
+/// Check the whole map including rows outside the selected orbit.
+pub fn verifies(
+    t: &[Pair],
+    cols: usize,
+    m: &[usize],
+    start: usize,
+    path: &[usize],
+    o: Orbit,
+) -> bool
+    ensures result ==> shape(t.len(), cols as int) && t.len() == m.len()
+    ensures result ==> closed(m, start as int, path, o)
+    ensures result ==> forall |k in 0..m.len()| mapped(t, cols as int, m, k)
+    ensures result ==> forall |j in 1..o.size| hop(m, path, j - 1, j);
+example verifies([Pair { x: 0, y: 0 }], 1, [0], 0, [0], Orbit { size: 1, entry: 0 }) admits true;
+example verifies([Pair { x: 0, y: 0 }], 1, [1], 0, [0], Orbit { size: 1, entry: 0 }) forbids true;
+
+/// Return usize::MAX for a rejected certificate.
+pub fn certified(
+    t: &[Pair],
+    cols: usize,
+    m: &[usize],
+    start: usize,
+    path: &[usize],
+    o: Orbit,
+    n: usize,
+) -> usize
+    ensures result != usize::MAX ==> shape(t.len(), cols as int) && t.len() == m.len()
+    ensures result != usize::MAX
+        ==> closed(m, start as int, path, o) && result == at(path, o, n as int)
+    ensures result != usize::MAX ==> forall |k in 0..m.len()| mapped(t, cols as int, m, k)
+    ensures result != usize::MAX ==> forall |j in 1..o.size| hop(m, path, j - 1, j)
+    ensures result != usize::MAX ==> result == teacher(t, cols as int, start as int, n as int);
+example certified([Pair { x: 0, y: 0 }], 1, [0], 0, [0], Orbit { size: 1, entry: 0 }, 1) admits 0;
+example certified([], 1, [0], 0, [0], Orbit { size: 1, entry: 0 }, 0) forbids 0;
+
+/// Independently execute the teacher one transition at a time.
+pub fn run(t: &[Pair], cols: usize, start: usize, n: usize) -> usize
+    ensures result != usize::MAX
+        ==> shape(t.len(), cols as int) && start < t.len() && result < t.len()
+    ensures result != usize::MAX ==> result == teacher(t, cols as int, start as int, n as int);
+example run([Pair { x: 0, y: 1 }, Pair { x: 0, y: 0 }], 2, 0, 7) admits 1;
+example run([Pair { x: 0, y: 2 }], 1, 0, 1) forbids 0;
+
+pub spec fn source(log: Seq<Edge>, w: Seq<usize>, j: int) -> bool {
+    if j < 0 || j >= w.len() {
+        false
+    } else if w[j] >= log.len() {
+        false
+    } else {
+        log[w[j]].before == j && log[w[j]].after < w.len()
+    }
+}
+pub spec fn observed(log: Seq<Edge>, m: Seq<usize>, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else if log[i].before >= m.len() {
+        false
+    } else {
+        m[log[i].before] == log[i].after
+    }
+}
+pub spec fn supported(log: Seq<Edge>, w: Seq<usize>, m: Seq<usize>, j: int) -> bool {
+    if !source(log, w, j) || j >= m.len() {
+        false
+    } else {
+        m[j] < m.len() && m[j] == log[w[j]].after
+    }
+}
+
+/// Each transition can come from any trace. Accept exactly matching
+/// duplicates. Missing or conflicting evidence leaves the model unchanged.
+pub fn learn(log: &[Edge], cols: usize, m: &mut [usize], witness: &mut [usize]) -> bool
+    ensures result ==> shape(m.len(), cols as int) && m.len() == witness.len()
+    ensures result ==> forall |j in 0..m.len()| supported(log, witness, m, j)
+    ensures result ==> forall |i in 0..log.len()| observed(log, m, i)
+    ensures !result ==> forall |j in 0..m.len()| m[j] == old(m)[j];
+example learn(
+    [Edge { before: 1, after: 0 }, Edge { before: 0, after: 1 }],
+    2,
+    [9, 9] => [1, 0],
+    [3, 4] => [1, 0],
+) admits true;
+example learn([], 1, [7] => [7], [0] => [0]) forbids true;
+
+spec fn agrees(log: Seq<Edge>, w: Seq<usize>, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else if log[i].before >= w.len() {
+        false
+    } else if w[log[i].before] >= log.len() {
+        false
+    } else {
+        log[w[log[i].before]].after == log[i].after
+    }
+}
+
+pub spec fn simulated(m: Seq<usize>, start: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        start
+    } else {
+        let i = simulated(m, start, n - 1);
+        if i < 0 || i >= m.len() { -1 } else { m[i] as int }
+    }
+}
+
+/// For a valid key return its two exact coordinates.
+pub fn decode(id: usize, cols: usize, slots: usize) -> Pair
+    ensures shape(slots as int, cols as int) && id < slots
+        ==> result.x == (id as int) / (cols as int)
+            && result.y == (id as int) % (cols as int)
+            && key(result, cols as int) == id
+            && result.y < cols
+    ensures !shape(slots as int, cols as int) || id >= slots
+        ==> result.x == usize::MAX && result.y == usize::MAX;
+example decode(10, 4, 12) admits Pair { x: 2, y: 2 };
+example decode(10, 4, 11) forbids Pair { x: 2, y: 2 };
+
+pub fn slot(v: Pair, cols: usize, slots: usize) -> usize
+    ensures result != usize::MAX
+        ==> shape(slots as int, cols as int)
+            && result < slots
+            && v.y < cols
+            && key(v, cols as int) == result;
+example slot(Pair { x: 2, y: 2 }, 4, 12) admits 10;
+example slot(Pair { x: 2, y: 4 }, 4, 12) forbids 8;
+
+pub spec fn linked(states: Seq<usize>, edges: Seq<Edge>, i: int) -> bool {
+    if i < 0 || i >= edges.len() || i + 1 >= states.len() {
+        false
+    } else {
+        states[i] == edges[i].before && states[i + 1] == edges[i].after
+    }
+}
+
+/// Convert one contiguous trace to old/new observations. Separate traces
+/// can instead be collected directly in a shared Edge log.
+pub fn transitions(states: &[usize], edges: &mut [Edge]) -> bool
+    ensures result ==> edges.len() > 0 && states.len() == edges.len() + 1
+    ensures result ==> forall |i in 0..edges.len()| linked(states, edges, i);
+example transitions(
+    [0, 1, 0],
+    [Edge { before: 9, after: 9 }, Edge { before: 9, after: 9 }] => [
+        Edge { before: 0, after: 1 },
+        Edge { before: 1, after: 0 },
+    ],
+) admits true;
+example transitions([0], [] => []) forbids true;
+
+// Complete, consistent duplicates are harmless.
+example learn(
+    [Edge { before: 1, after: 1 }, Edge { before: 0, after: 1 }, Edge { before: 1, after: 1 }],
+    1,
+    [5, 6] => [1, 1],
+    [8, 8] => [1, 2],
+) admits true;
+
+// A stale witness must never fill an unobserved row.
+example learn(
+    [Edge { before: 0, after: 0 }, Edge { before: 0, after: 0 }],
+    2,
+    [7, 8] => [7, 8],
+    [1, 1] => [1, 1],
+) forbids true;
+example learn(
+    [Edge { before: 0, after: 1 }, Edge { before: 1, after: 0 }, Edge { before: 0, after: 0 }],
+    2,
+    [7, 8] => [7, 8],
+    [1, 1] => [2, 1],
+) admits false;
+example learn(
+    [Edge { before: 2, after: 1 }, Edge { before: 1, after: 0 }],
+    2,
+    [7, 8] => [7, 8],
+    [0, 0] => [0, 0],
+) admits false;
+example learn(
+    [Edge { before: 0, after: 2 }, Edge { before: 1, after: 0 }],
+    2,
+    [7, 8] => [7, 8],
+    [0, 0] => [0, 0],
+) admits false;
+example learn([], 0, [3] => [3], [7] => [7]) admits false;
+example learn([], 1, [3] => [3], [] => []) admits false;
+example learn([], 1, [] => [], [] => []) admits false;
+
+// Early closure, arbitrary scratch, invalid rows, roots and workspaces.
+example compile([2, 0, 0], 1, 0, [5, 6, 7] => [0, 2, 7], [2, 2, 1] => [0, 2, 1]) admits Orbit {
+    size: 2,
+    entry: 0,
+};
+example compile([1, 2], 2, 0, [1, 1] => [1, 1], [1, 1] => [1, 1]) admits Orbit {
+    size: 0,
+    entry: 0,
+};
+example compile([0], 1, 1, [7] => [7], [8] => [8]) admits Orbit { size: 0, entry: 0 };
+example compile([0], 1, 0, [] => [], [8] => [8]) admits Orbit { size: 0, entry: 0 };
+example compile([0], 1, 0, [7] => [7], [] => []) admits Orbit { size: 0, entry: 0 };
+example compile([0], 2, 0, [7] => [7], [8] => [8]) admits Orbit { size: 0, entry: 0 };
+
+// A path can be locally correct while an unrelated map row is false.
+example verifies(
+    [Pair { x: 0, y: 0 }, Pair { x: 0, y: 1 }],
+    2,
+    [0, 0],
+    0,
+    [0],
+    Orbit { size: 1, entry: 0 },
+) forbids true;
+example verifies(
+    [Pair { x: 0, y: 1 }, Pair { x: 0, y: 0 }],
+    2,
+    [1, 0],
+    0,
+    [0, 1],
+    Orbit { size: 2, entry: 1 },
+) forbids true;
+example verifies(
+    [Pair { x: 0, y: 1 }, Pair { x: 0, y: 0 }],
+    2,
+    [1, 0],
+    0,
+    [0, 0],
+    Orbit { size: 2, entry: 0 },
+) admits false;
+example verifies(
+    [Pair { x: 0, y: 1 }, Pair { x: 0, y: 0 }],
+    2,
+    [1, 0],
+    1,
+    [0, 1],
+    Orbit { size: 2, entry: 0 },
+) admits false;
+example verifies(
+    [Pair { x: 0, y: 1 }, Pair { x: 0, y: 0 }],
+    2,
+    [1, 0],
+    0,
+    [0, 1],
+    Orbit { size: 2, entry: 0 },
+) admits true;
+example verifies([Pair { x: 0, y: 0 }], 1, [0], 0, [2], Orbit { size: 1, entry: 0 }) admits false;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [0],
+    0,
+    [0, 2, 0],
+    Orbit { size: 3, entry: 0 },
+) admits false;
+example verifies([Pair { x: 0, y: 0 }], 1, [0], 0, [0], Orbit { size: 2, entry: 0 }) admits false;
+example verifies([Pair { x: 0, y: 0 }], 1, [0], 0, [0], Orbit { size: 1, entry: 1 }) admits false;
+example run([], 1, 0, 0) admits usize::MAX;
+example run([Pair { x: usize::MAX, y: 0 }], 1, 0, 1) admits usize::MAX;
+example run([Pair { x: 0, y: 0 }], 1, 0, 0) admits 0;
+example run([Pair { x: 0, y: 0 }], 1, 1, 0) admits usize::MAX;
+example slot(Pair { x: 0, y: 2 }, 2, 4) admits usize::MAX;
+example slot(Pair { x: usize::MAX, y: 0 }, 2, 4) admits usize::MAX;
+example slot(Pair { x: 0, y: 0 }, 0, 4) admits usize::MAX;
+example decode(4, 2, 4) admits Pair { x: usize::MAX, y: usize::MAX };
+example decode(1, 0, 4) admits Pair { x: usize::MAX, y: usize::MAX };
+example forecast([4, 1, 3, 2], Orbit { size: 4, entry: 1 }, usize::MAX) admits 2;
+example forecast([0, 1, 2], Orbit { size: 3, entry: 2 }, usize::MAX) admits 2;
+example forecast([0], Orbit { size: 2, entry: 0 }, 0) admits usize::MAX;
+example transitions([1, 2], [] => []) admits false;
+
+// The teacher lives on a 2 × 2 domain and maps 0 → 1 → 3 → 2 → 1.
+example certified(
+    [Pair { x: 0, y: 1 }, Pair { x: 1, y: 1 }, Pair { x: 0, y: 1 }, Pair { x: 1, y: 0 }],
+    2,
+    [1, 3, 1, 2],
+    0,
+    [0, 1, 3, 2],
+    Orbit { size: 4, entry: 1 },
+    3,
+) admits 2;
+example certified(
+    [Pair { x: 0, y: 1 }, Pair { x: 1, y: 1 }, Pair { x: 0, y: 1 }, Pair { x: 1, y: 0 }],
+    2,
+    [1, 3, 1, 2],
+    0,
+    [0, 1, 3, 2],
+    Orbit { size: 4, entry: 0 },
+    2,
+) forbids 3;
+example verifies(
+    [Pair { x: 0, y: 0 }, Pair { x: 0, y: 1 }],
+    2,
+    [0, 1],
+    0,
+    [0, 1, 0],
+    Orbit { size: 3, entry: 0 },
+) admits false;
+example verifies(
+    [Pair { x: 0, y: 0 }],
+    1,
+    [0],
+    0,
+    [0, 0, 0],
+    Orbit { size: 3, entry: 0 },
+) admits true;
+example compile([1, 0, 9], 1, 0, [7, 7, 7] => [7, 7, 7], [8, 8, 8] => [8, 8, 8]) forbids Orbit {
+    size: 2,
+    entry: 0,
+};
+
+spec fn in_range(log: Seq<Edge>, i: int, slots: int) -> bool {
+    if i < 0 || i >= log.len() { false } else { log[i].before < slots && log[i].after < slots }
+}

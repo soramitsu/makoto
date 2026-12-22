@@ -1,0 +1,117 @@
+pub fn route(s: State) -> u8 {
+    // CCMP runs the second unsigned compare only when low <= pointer.
+    // Its alternate NZCV=0000 makes LS true and takes the first exit.
+    let passed = if s.low <= s.pointer { s.high > s.pointer } else { false };
+    if !passed {
+        return 10;
+    }
+    let d = 16384u64 - (s.pointer % 16384u64);
+    let product = d * (s.factor as u64);
+    if product % 4294967296u64 >= s.factor as u64 {
+        return 18;
+    }
+    if s.meta % 1024 != 3 {
+        return 27;
+    }
+    if s.thread != s.owner {
+        return 30;
+    }
+    33
+}
+
+pub fn witness(s: State, w: Slot) -> bool {
+    let base = s.pointer - (s.pointer % 16384);
+    if s.low > base || s.high < base || s.high - base < 16384 || w.width == 0 || w.rank == 0 {
+        return false;
+    }
+    if (w.rank as u64) * (w.width as u64) != 16384u64 - (s.pointer % 16384u64) {
+        return false;
+    }
+    if (w.width as u64) * (s.factor as u64) != 4294967296u64 + (w.excess as u64) {
+        return false;
+    }
+    if w.excess >= w.width as u32 {
+        return false;
+    }
+    if s.meta as u32 != 1024u32 * (w.flags as u32) + 3 || s.owner != s.thread {
+        return false;
+    }
+    proof {
+        ordinary(s, w);
+    }
+    true
+}
+
+pub fn metadata_offset(pointer: u64) -> u64 {
+    let shifted = pointer / 1024;
+    let low = shifted % 68719476736u64;
+    (low / 16) * 16
+}
+
+#[test]
+fn boundaries() {
+    let mut s = State {
+        low: 16384,
+        high: 32768,
+        pointer: 16384,
+        factor: 33554432,
+        meta: 64515,
+        thread: 9,
+        owner: 9,
+    };
+    let w = Slot { width: 128, rank: 128, excess: 0, flags: 63 };
+    let valid = witness(s, w);
+    let allowed = route(s);
+    assert valid && allowed == 33;
+    s.low = 16385;
+    let low = route(s);
+    assert low == 10;
+    s.low = 16384;
+    s.pointer = 32768;
+    let high = route(s);
+    assert high == 10;
+    s.pointer = 32767;
+    let one = route(s);
+    assert one == 18;
+    s.factor = 0;
+    let zero = route(s);
+    assert zero == 18;
+}
+
+#[test]
+fn class_and_ownership() {
+    let mut s = State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    };
+    s.meta = 2050;
+    let bad = route(s);
+    assert bad == 27;
+    s.owner = 8;
+    let earlier = route(s);
+    assert earlier == 27;
+    s.meta = 2051;
+    let mismatch = route(s);
+    assert mismatch == 30;
+}
+
+#[test]
+fn partial_page() {
+    let s = State {
+        low: 16096,
+        high: 16097,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    };
+    let good = route(s);
+    let enough = witness(s, Slot { width: 96, rank: 3, excess: 32, flags: 2 });
+    assert good == 33 && !enough;
+}

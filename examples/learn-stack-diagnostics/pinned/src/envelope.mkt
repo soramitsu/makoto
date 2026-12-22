@@ -1,0 +1,234 @@
+fn address(i: usize) -> usize
+    requires i < 610
+    ensures result == position(i as int)
+{
+    if i < 13 {
+        9667512 + 4 * (i - 0)
+    } else if i < 50 {
+        4119628 + 4 * (i - 13)
+    } else if i < 140 {
+        13268572 + 4 * (i - 50)
+    } else if i < 154 {
+        13269280 + 4 * (i - 140)
+    } else if i < 183 {
+        4074572 + 4 * (i - 154)
+    } else if i < 195 {
+        13266008 + 4 * (i - 183)
+    } else if i < 210 {
+        13228216 + 4 * (i - 195)
+    } else if i < 498 {
+        3519480 + 4 * (i - 210)
+    } else if i < 500 {
+        3193612 + 4 * (i - 498)
+    } else if i < 504 {
+        3520632 + 4 * (i - 500)
+    } else if i < 550 {
+        5199400 + 4 * (i - 504)
+    } else if i < 571 {
+        13188132 + 4 * (i - 550)
+    } else if i < 584 {
+        9667564 + 4 * (i - 571)
+    } else if i < 597 {
+        9667760 + 4 * (i - 584)
+    } else {
+        9667812 + 4 * (i - 597)
+    }
+}
+fn fetch(data: &[u8], k: usize) -> usize
+    requires k <= data.len() && data.len() - k >= 4
+    ensures result == raw(data, k as int)
+{
+    (data[k] as usize)
+        + 256 * (data[k + 1] as usize)
+        + 65536 * (data[k + 2] as usize)
+        + 16777216 * (data[k + 3] as usize)
+}
+
+fn amount(w: usize) -> i32
+    ensures result == displacement(w as int)
+{
+    if w == 0xa9bf7bfd {
+        return 16;
+    }
+    if w == 0xa9be4ff4 {
+        return 32;
+    }
+    if w == 0xa8c17bfd {
+        return -16;
+    }
+    if w == 0xa8c24ff4 {
+        return -32;
+    }
+    if w % 1024 == 1023 {
+        let n = ((w / 1024) % 4096) as i32;
+        if w / 16777216 == 209 {
+            return n;
+        }
+        if w / 16777216 == 145 {
+            return 0 - n;
+        }
+    }
+    0
+}
+fn reach(w: usize) -> usize
+    ensures result == width(w as int)
+{
+    if w == 0xa9bf7bfd || w == 0xa8c17bfd {
+        return 16;
+    }
+    if w == 0xa9be4ff4 || w == 0xa8c24ff4 {
+        return 32;
+    }
+    body::end_byte(w)
+}
+fn movement(w: usize, x: Row) -> bool
+    ensures result ==> displacement(w as int) == spine::delta(x)
+{
+    let d = amount(w);
+    if x.kind == 4 {
+        return d >= 0 && x.arg == d as usize;
+    }
+    if x.kind == 5 {
+        return d <= 0 && (x.arg as i128) + (d as i128) == 0;
+    }
+    d == 0
+}
+pub fn matches(w: usize, x: Row) -> bool {
+    if w > 4294967295 || x.depth > 736 || x.base > 736 || !movement(w, x) {
+        return false;
+    }
+    if x.kind == 4 && x.arg > 736 {
+        return false;
+    }
+    let depth = if x.kind == 4 { x.depth + x.arg } else { x.depth };
+    depth + x.base <= 736 && reach(w) <= depth
+}
+
+fn scan(data: &[u8], p: &[Row]) -> bool
+    ensures result ==> forall |i in 0..610| aligned(data, p, i as int)
+{
+    let mut i = 0usize;
+    while i < 610
+        invariant i <= 610
+        invariant forall |j in 0..i| aligned(data, p, j as int)
+        decreases 610 - i
+    {
+        let k = address(i);
+        let j = if i < 571 { i } else { (i - 571) % 13 };
+        if k > data.len() || data.len() - k < 4 || j >= p.len() {
+            return false;
+        }
+        let w = fetch(&data, k);
+        if !matches(w, p[j]) {
+            return false;
+        }
+        assert aligned(data, p, i as int);
+        i = i + 1;
+    }
+    true
+}
+pub fn verify(data: &[u8], p: &mut [Row], a: &mut [Mark]) -> bool {
+    if data.len() != 17105392
+        || p.len() != 571
+        || a.len() != 571
+        || fetch(&data, 3520156) != 37 * 67108864 + 386 {
+        return false;
+    }
+    let ok = wire::graph(&data, 0, &mut p, false);
+    if !ok || p[379].kind != 8 || p[379].arg != 3521700 {
+        return false;
+    }
+    let marked = nest::identity(&p, &mut a);
+    if !marked {
+        return false;
+    }
+    scan(&data, &p) && body::certify(&data)
+}
+fn answer(q: Layout) -> bool
+    ensures result == sufficient(q)
+{
+    nest::fits(q.seed, q.limit, q.external, q.live, q.capacity)
+}
+
+fn decide(requests: &[Layout], out: &mut [u8])
+    requires requests.len() == out.len()
+    ensures out.len() == requests.len()
+    ensures forall |i in 0..requests.len()| out[i] == (if sufficient(requests[i]) { 1 } else { 0 })
+{
+    let mut j = 0usize;
+    while j < requests.len()
+        invariant j <= requests.len() && requests.len() == out.len()
+        invariant forall |i in 0..j| out[i] == (if sufficient(requests[i]) { 1 } else { 0 })
+        decreases requests.len() - j
+    {
+        let pass = answer(requests[j]);
+        assert pass == sufficient(requests[j]);
+        out[j] = if pass { 1u8 } else { 0u8 };
+        assert forall |i in 0..j + 1| out[i] == (if sufficient(requests[i]) { 1 } else { 0 }) by {
+            if i < j {
+                assert out[i] == (if sufficient(requests[i]) { 1 } else { 0 });
+            } else {
+                assert i == j;
+            }
+        };
+        j = j + 1;
+    }
+}
+
+pub fn batch(
+    data: &[u8],
+    p: &mut [Row],
+    a: &mut [Mark],
+    requests: &[Layout],
+    out: &mut [u8],
+) -> bool {
+    if requests.len() == 0 || requests.len() != out.len() {
+        return false;
+    }
+    let checked = verify(&data, &mut p, &mut a);
+    if !checked {
+        return false;
+    }
+    decide(&requests, &mut out);
+    true
+}
+
+fn examples() -> bool {
+    let q = [
+        Layout { seed: 0, limit: 4, live: 32, capacity: 2448, external: 64 },
+        Layout { seed: 0, limit: 4, live: 32, capacity: 2447, external: 64 },
+        Layout { seed: u32::MAX, limit: 4, live: 32, capacity: 2944, external: 64 },
+        Layout { seed: 0, limit: 4, live: 0, capacity: usize::MAX, external: 0 },
+        Layout { seed: 0, limit: 4, live: usize::MAX, capacity: usize::MAX, external: 64 },
+    ];
+    let mut out = [0u8; 5];
+    decide(&q, &mut out);
+    out[0] == 1 && out[1] == 0 && out[2] == 1 && out[3] == 0 && out[4] == 0
+}
+example examples() admits true;
+fn mapping() -> bool {
+    let mut j = 0usize;
+    while j < 610
+        invariant j <= 610
+        decreases 610 - j
+    {
+        let at = address(j);
+        if at % 4 != 0 || at > 17105388 {
+            return false;
+        }
+        j = j + 1;
+    }
+    let data = [1u8, 2, 3, 4];
+    let rows = [Row { kind: 6, arg: 0, depth: 0, base: 0 }];
+    fetch(&data, 0) == 67305985
+        && !scan(&data, &rows)
+        && address(379) == 3520156
+        && address(570) == 13188212
+        && address(571) == 9667564
+        && address(609) == 9667860
+}
+example mapping() admits true;
+example matches(0xa9be4ff4, Row { kind: 4, arg: 32, depth: 0, base: 0 }) admits true;
+example matches(0xa8c17bfd, Row { kind: 5, arg: 16, depth: 16, base: 0 }) admits true;
+example matches(0xd10203ff, Row { kind: 4, arg: 128, depth: 0, base: 48 }) admits true;
+example matches(0x910203ff, Row { kind: 5, arg: 128, depth: 128, base: 48 }) admits true;

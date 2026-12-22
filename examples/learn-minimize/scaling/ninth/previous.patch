@@ -1,0 +1,211 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -265,8 +265,7 @@
+     let fixed = active.is_empty();
+     // For a block search, reuse the active list as the shuffle buffer.
+     // Small boxes retain the original list for their line search.
+-    let mut blocks =
+-        block::Blocks::new(&mut active, uniform.is_some_and(|m| m <= u64::MAX as u128));
++    let mut blocks = block::Blocks::new(&mut active);
+     let mut local = active
+         .iter()
+         .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -30,8 +30,6 @@
+ }
+ 
+ pub(super) struct Blocks {
+-    // The caller has already checked all spans when forming the corners.
+-    uniform_word: bool,
+     resume: Option<Resume>,
+     local_best: Option<usize>,
+     slow_decay: Option<bool>,
+@@ -83,20 +81,12 @@
+         && ORDERS
+             .try_with(|slot| {
+                 let mut orders = slot.borrow_mut();
+-                // Keep the six most recently used small permutations.
+-                // Check lengths directly so any set of six sizes can share
+-                // the cache, regardless of their spacing.
+-                let saved = if axes.len() <= LIMIT / 2 {
+-                    let small = &mut orders[..6];
+-                    let index = small
+-                        .iter()
+-                        .position(|v| v.len() == axes.len())
+-                        .unwrap_or(small.len() - 1);
+-                    small[..=index].rotate_right(1);
+-                    &mut small[0]
++                let index = if axes.len() <= LIMIT / 2 {
++                    axes.len() % 6
+                 } else {
+-                    &mut orders[6]
++                    6
+                 };
++                let saved = &mut orders[index];
+                 if saved.len() == axes.len() {
+                     for (axis, &j) in axes.iter_mut().zip(saved.iter()) {
+                         *axis = usize::from(j);
+@@ -116,11 +106,10 @@
+ }
+ 
+ impl Blocks {
+-    pub(super) fn new(axes: &mut Vec<usize>, uniform_word: bool) -> Option<Self> {
++    pub(super) fn new(axes: &mut Vec<usize>) -> Option<Self> {
+         let count = axes.len();
+         (count >= BLOCK).then(|| Self {
+             axes: std::mem::take(axes),
+-            uniform_word,
+             resume: None,
+             local_best: None,
+             slow_decay: None,
+@@ -336,8 +325,7 @@
+             && matches!(self.strategy, Strategy::Local | Strategy::Coordinate)
+         {
+             self.projection =
+-                Projection::consider(&model.observations, self.axes.len(), self.uniform_word)
+-                    .map(Box::new);
++                Projection::consider(&model.observations, self.axes.len()).map(Box::new);
+         }
+         if let Some(projection) = self.projection.as_mut().filter(|p| p.start <= count) {
+             return projection.next(model, best, &self.axes, rng, seen);
+@@ -804,7 +792,7 @@
+     }
+ 
+     #[inline(never)]
+-    fn consider(log: &[Observation], dimension: usize, uniform_word: bool) -> Option<Self> {
++    fn consider(log: &[Observation], dimension: usize) -> Option<Self> {
+         let initial = log[..3].iter().map(|p| p.value).min()?;
+         let spread = log[..3].iter().map(|p| p.value).max()? - initial;
+         let peak = log[3..3 + BLOCK]
+@@ -823,19 +811,6 @@
+             && dimension <= Self::DELAYED
+             && !strong_fit
+             && Self::sparse_progress(log, initial, peak);
+-        // A corner can be the better anchor. Require a downhill probe
+-        // as large as any setback on the other axes. If it beat both
+-        // joint trials and held through the first window, wait for a
+-        // new low before spending any balanced probes.
+-        let resumed = wide && log.len() == Self::RECHECK && initial < log[0].value && {
+-            let probe = log[3..3 + BLOCK].iter().map(|p| p.value).min()?;
+-            let (early, recent) = window.split_at(Self::WINDOW - (3 + BLOCK + 2));
+-            probe < initial.min(joint)
+-                && initial - probe == peak
+-                && early.iter().all(|p| p.value >= probe)
+-                && early.iter().any(|p| p.value > log[0].value)
+-                && recent.iter().any(|p| p.value < probe)
+-        };
+         // A weak joint fit followed by a useful but incomplete sweep
+         // can stall before the 256-call review. Look for a slowdown
+         // across the third window, while the full range still exceeds 4P.
+@@ -857,8 +832,6 @@
+         let mut extend_fit = false;
+         let mut follow_winner = if sparse {
+             true
+-        } else if resumed {
+-            false
+         } else if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
+             // An inconclusive first window may hide a rough surface. Require
+             // setbacks in both windows despite a useful first joint step.
+@@ -948,8 +921,10 @@
+         }
+         let start = if extend_fit {
+             Self::EXTENDED
+-        } else if follow_winner || resumed || slowing {
++        } else if follow_winner {
+             log.len()
++        } else if slowing {
++            Self::THIRD_WINDOW
+         } else if log.len() == Self::RECOVERY {
+             // The first window may have been too short to reveal the
+             // variation. Require sustained progress as well, so isolated
+@@ -987,22 +962,17 @@
+             // the midpoint. Earlier switches have sampled fewer axes.
+             center: if follow_winner {
+                 Center::Measured(log.iter().enumerate().min_by_key(|(_, p)| p.value)?.0)
+-            } else if resumed
+-                || slowing
+-                || (log.len() == Self::RECOVERY && dimension <= Self::DELAYED)
+-            {
++            } else if slowing || (log.len() == Self::RECOVERY && dimension <= Self::DELAYED) {
+                 let incumbent = log.iter().min_by_key(|p| p.value)?;
+                 Self::between(incumbent, &log[0])
+             } else {
+                 Center::Measured(0)
+             },
+-            uniform_word,
++            uniform_word: false,
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+-            directions: if resumed {
+-                Self::LONG_CYCLE
+-            } else if sparse {
++            directions: if sparse {
+                 Directions::Balanced {
+                     radius: 0.05,
+                     stride: 0.12,
+@@ -1047,6 +1017,13 @@
+         let mut base = 0u128;
+         let mut contributions = [[0u128; 2]; Self::PROBES];
+         let first = spans[axes[0]];
++        // Spans are fixed for the duration of the fit. Fixed axes have
++        // zero spans, so the uniform path also implies all axes move.
++        if self.batch == 0 {
++            // Compare all words in parallel without a branch for every axis.
++            self.uniform_word = first <= u64::MAX as u128
++                && spans.iter().fold(0, |bits, &span| bits | (span ^ first)) == 0;
++        }
+         let common_step = (magnitude(first) * radius).round() as u128;
+         let columns = self.columns.as_mut_slice();
+         let width = Self::PROBES - 1;
+@@ -2304,7 +2281,7 @@
+         for &j in &axes {
+             columns[j] = 2 + word(&mut direct) as usize % (2 * (Projection::PROBES - 1));
+         }
+-        let mut fit = Projection::consider(&model.observations, d, true).unwrap();
++        let mut fit = Projection::consider(&model.observations, d).unwrap();
+         for row in 0..Projection::PROBES {
+             let (x, key) = fit.next(&model, 0, &axes, &mut rng, &seen).unwrap();
+             assert_eq!(rng, direct);
+@@ -2320,11 +2297,9 @@
+ 
+ #[test]
+ fn first_shuffle_matches_direct_draws_and_preserves_stream() {
+-    // Revisit strided sizes, fill and evict the six small slots and
+-    // cross both cache boundaries.
++    // Warm the same size, change dimension, and cross the cache boundary.
+     for n in [
+-        BLOCK, 323, 324, 323, 329, 335, 341, 323, 347, 353, 329, BLOCK, 1024, 1025, 2048, 2049,
+-        1025, 1024,
++        BLOCK, 323, 324, 323, 329, 323, 1024, 1025, 2048, 2049, 1025, 1024,
+     ] {
+         for (fixed, advanced) in [
+             (false, false),
+@@ -2343,7 +2318,7 @@
+             for i in (1..n).rev() {
+                 expected.swap(i, word(&mut direct) as usize % (i + 1));
+             }
+-            let mut blocks = Blocks::new(&mut axes, false).unwrap();
++            let mut blocks = Blocks::new(&mut axes).unwrap();
+             blocks.begin(0, 3, &mut rng, n + usize::from(fixed));
+             assert_eq!(blocks.axes, expected);
+             assert_eq!(rng, direct);
+@@ -2368,7 +2343,7 @@
+         })
+         .unwrap()
+         .model;
+-        let mut fit = Projection::consider(&model.observations, d, true).unwrap();
++        let mut fit = Projection::consider(&model.observations, d).unwrap();
+         // Force clipping at the upper endpoint so its top bit matters
+         // even when the span just exceeds the packed range.
+         fit.center = Center::Measured(2);
+@@ -2441,7 +2416,7 @@
+         })
+         .unwrap()
+         .model;
+-        let mut fit = Projection::consider(&model.observations, d, true).unwrap();
++        let mut fit = Projection::consider(&model.observations, d).unwrap();
+         let seen = Visited::new(Projection::WINDOW);
+         let mut rng = super::SEED;
+         for batch in 0..=1 {

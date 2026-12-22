@@ -1,0 +1,147 @@
+use span::Limit;
+use chain::Hop;
+use frontier::Port;
+use suffix::Job;
+
+// MAX rank is a finite summary. A finite rank is a rejection,
+// explained by exactly one link or one missing payment.
+#[derive(Copy)]
+pub struct Label {
+    pub rank: usize,
+    pub hop: usize,
+    pub port: usize,
+    pub peak: usize,
+}
+
+pub spec fn eligible(x: Port, key: int, job: Job) -> bool {
+    key < usize::MAX
+        && x.kind != 9
+        && (x.kind == 3 || x.depth == 0)
+        && job.start == key
+        && job.parent <= x.depth
+}
+
+pub spec fn reason(
+    w: Seq<Label>,
+    b: Limit,
+    e: Seq<Hop>,
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    i: int,
+) -> bool
+    requires 0 <= i && i < w.len()
+{
+    let l = w[i];
+    let h = l.hop as int;
+    let k = l.port as int;
+    if l.rank == usize::MAX {
+        l.peak < usize::MAX && b.peak <= l.peak && h == usize::MAX && k == usize::MAX
+    } else {
+        l.peak == usize::MAX
+            && (if h == usize::MAX {
+                0 <= k && k < p.len() && k < pick.len() && p[k].owner == i && pick[k] == usize::MAX
+            } else {
+                k == usize::MAX
+                    && 0 <= h
+                    && h < e.len()
+                    && e[h].src == i
+                    && 0 <= e[h].dst
+                    && e[h].dst < w.len()
+                    && w[e[h].dst].rank < l.rank
+            })
+    }
+}
+
+pub spec fn carries(a: Label, d: int, b: Label) -> bool {
+    a.rank < usize::MAX || (b.rank == usize::MAX && d + b.peak <= a.peak)
+}
+pub spec fn edge(w: Seq<Label>, h: Hop) -> bool {
+    h.src < w.len() && h.dst < w.len() && carries(w[h.src], h.keep as int, w[h.dst])
+}
+
+// Every matching provider is strictly earlier than the rejection
+// it explains. Other unpaid ports require only a finite rejection.
+pub spec fn prior(x: Port, key: int, b: Job, l: Label, bound: int) -> bool {
+    !eligible(x, key, b) || l.rank < bound
+}
+pub spec fn denied(jobs: Seq<Job>, w: Seq<Label>, x: Port, key: int, bound: int) -> bool
+    requires jobs.len() == w.len()
+{
+    forall |j in 0..jobs.len()| prior(x, key, jobs[j], w[j], bound)
+}
+pub spec fn receipt(jobs: Seq<Job>, w: Seq<Label>, x: Port, key: int, j: int, k: int) -> bool
+    requires jobs.len() == w.len()
+{
+    x.owner < w.len()
+        && (if j == usize::MAX {
+            w[x.owner].rank < usize::MAX
+                && denied(
+                    jobs,
+                    w,
+                    x,
+                    key,
+                    if w[x.owner].port == k { w[x.owner].rank as int } else { usize::MAX as int },
+                )
+        } else {
+            0 <= j
+                && j < jobs.len()
+                && eligible(x, key, jobs[j])
+                && w[j].rank == usize::MAX
+                && carries(w[x.owner], x.depth as int, w[j])
+        })
+}
+
+pub fn check(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    w: &[Label],
+) -> bool
+    ensures result ==> jobs.len() > 0 && local.len() == jobs.len() && w.len() == jobs.len()
+    ensures result ==> keys.len() == p.len() && pick.len() == p.len()
+    ensures result ==> forall |i in 0..w.len()| reason(w, local[i], e, p, pick, i as int)
+    ensures result ==> forall |i in 0..e.len()| edge(w, e[i])
+    ensures result
+        ==> forall |i in 0..p.len()|
+            receipt(jobs, w, p[i], keys[i] as int, pick[i] as int, i as int);
+example check([], [], [], [], [], [], []) admits false;
+example check([], [], [], [], [], [], []) forbids true;
+
+pub fn solve(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    pick: &mut [usize],
+    w: &mut [Label],
+    idx: &mut [usize],
+    fast: bool,
+) -> bool
+    ensures pick.len() == old(pick).len() && w.len() == old(w).len() && idx.len() == old(idx).len()
+    ensures result ==> jobs.len() > 0 && local.len() == jobs.len() && w.len() == jobs.len()
+    ensures result ==> keys.len() == p.len() && pick.len() == p.len()
+    ensures result ==> forall |i in 0..w.len()| reason(w, local[i], e, p, pick, i as int)
+    ensures result ==> forall |i in 0..e.len()| edge(w, e[i])
+    ensures result
+        ==> forall |i in 0..p.len()|
+            receipt(jobs, w, p[i], keys[i] as int, pick[i] as int, i as int);
+example solve([], [], [], [], [], [] => [], [] => [], [] => [], true) admits false;
+example solve([], [], [], [], [], [] => [], [] => [], [] => [], false) forbids true;
+// An alternative summary may choose ANY subset of bodies and ANY
+// providers, even mutually supporting ones, with no peak restriction.
+pub spec fn linked(active: Seq<bool>, h: Hop) -> bool {
+    h.src < active.len() && h.dst < active.len() && (active[h.src] ==> active[h.dst])
+}
+pub spec fn supplied(jobs: Seq<Job>, active: Seq<bool>, x: Port, key: int, j: int) -> bool {
+    x.owner < active.len()
+        && (active[x.owner]
+            ==> (0 <= j
+                && j < jobs.len()
+                && j < active.len()
+                && eligible(x, key, jobs[j])
+                && active[j]))
+}

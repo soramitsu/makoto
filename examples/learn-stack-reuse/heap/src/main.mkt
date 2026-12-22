@@ -1,0 +1,298 @@
+use pool::Tree;
+
+
+// Only provision and shutdown use the platform heap. A failed allocation
+// returns the length already created, for iterative shutdown by the caller.
+fn provision(p: &mut Option<Box<Tree>>, size: usize) -> usize
+    uses alloc
+    requires !pool::has(p)
+    ensures result <= size && pool::free(p, result as int)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, i as int)
+        decreases size - i
+    {
+        let mut n = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+            Some(v) => v,
+            None => { return i; },
+        };
+        (*n).left = mem_replace(&mut p, None);
+        proof { pool::cons(n,i as int); }
+        p = Some(n);
+        i = i + 1;
+    }
+    i
+}
+
+// Detach every link before returning the backing boxes to the OS.
+fn shutdown(p: &mut Option<Box<Tree>>, size: usize) -> bool
+    requires pool::free(p, size as int)
+    ensures result && !pool::has(p)
+{
+    let mut i = size;
+    while i > 0
+        invariant pool::free(p,i as int)
+        decreases i
+    {
+        let head = mem_replace(&mut p, None);
+        let mut n = match head {
+            Some(v) => v,
+            None => { return false; },
+        };
+        proof { pool::pop(n,i as int); }
+        p = mem_replace(&mut (*n).left, None);
+        proof { assert !pool::has(n.left) && !pool::has(n.right); }
+        i = i - 1;
+    }
+    proof { pool::empty(p); }
+    true
+}
+
+fn orient(t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>, right: bool, ghost d: int)
+    requires pool::work(t,d) == d && d >= 0 && !pool::has(r)
+    ensures pool::work(t,d) >= 0 && pool::work(r,d) >= 0
+    ensures pool::work(t,d) + pool::work(r,d) == d
+{
+    if right {
+        let child = mem_replace(&mut t,None);
+        let other = mem_replace(&mut r,child);
+        t = other;
+    }
+}
+
+// The two child slots are caller-owned. Keep both empty at the
+// boundary, including after an out-of-space probe on the live tree.
+fn turn(p: &mut Option<Box<Tree>>, t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+        size: usize, kind: u8, y: u8, fast: bool) -> [u8; 2]
+    requires pool::free(p,size as int) && !pool::has(t) && !pool::has(r) && size > 0
+    ensures pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, size-i) && !pool::has(r)
+        invariant pool::work(t,i as int) == i
+        decreases size-i
+    {
+        let a = if kind >= 3 && i+1 == size { 255u8 } else if i == 0 { 7u8 } else { 0u8 };
+        let b = if kind == 4 && i+1 == size { 255u8 } else if i == 0 { y } else { 0u8 };
+        orient(&mut t,&mut r,kind == 1 || (kind >= 2 && i % 2 == 1),i as int);
+        let ok = pool::join(&mut p, &mut t, &mut r, a, b, size-i, i as int);
+        if !ok { return [0u8, 0u8]; }
+        proof { assert pool::work(t,i+1) == 1+i; }
+        i = i+1;
+    }
+    let extra = pool::join(&mut p, &mut t, &mut r, 99, 99, 0, size as int);
+    if extra { return [0u8, 0u8]; }
+    let root = mem_replace(&mut t, None);
+    let tree = match root {
+        Some(n) => n,
+        None => { return [0u8, 0u8]; },
+    };
+    pool::consume(tree,&mut p,fast,size as int,0)
+}
+
+// Index features by query across group boundaries. Every query checks
+// both bytes of a known answer as well as contributing to the checksum.
+fn turns(p: &mut Option<Box<Tree>>, t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+         size: usize, start: usize, stop: usize, kind: u8, fast: bool,
+         seed: u32, initial: u64) -> [u64; 2]
+    requires size > 0 && start <= stop
+    requires pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+{
+    let mut i = start;
+    let mut sum = initial;
+    while i < stop
+        invariant i <= stop && pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+        decreases stop - i
+    {
+        let state = (seed +% (i as% u32)) *% 1664525u32 +% 1013904223u32;
+        let y = ((state / 65536) % 127) as u8;
+        let value = turn(&mut p,&mut t,&mut r,size,kind,y,fast);
+        let a = if kind >= 3 { 255u8 } else { 7u8 };
+        let b = if kind == 4 { 255u8 } else { y };
+        if value[0] != a || value[1] != b { return [0u64,0u64]; }
+        sum = sum *% 257u64 +% (value[0] as u64) +% ((value[1] as u64) * 256);
+        i = i + 1;
+    }
+    [1u64, sum]
+}
+
+// One group owns its pool from the first system allocation through the
+// final drop. Clean up a partial allocation or a failed check as well.
+fn group(size: usize, start: usize, stop: usize, kind: u8, fast: bool,
+         seed: u32, initial: u64) -> [u64; 2]
+    uses alloc
+    requires size > 0 && start <= stop
+{
+    let mut p: Option<Box<Tree>> = None;
+    let actual = provision(&mut p,size);
+    if actual != size {
+        let cleared = shutdown(&mut p,actual);
+        return [0u64, 0u64];
+    }
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let out = turns(&mut p,&mut t,&mut r,size,start,stop,kind,fast,seed,initial);
+    let cleared = shutdown(&mut p,size);
+    if !cleared { return [0u64,0u64]; }
+    out
+}
+
+fn schedule(size: usize, calls: usize, kind: u8, fast: bool, reuse: bool,
+            seed: u32) -> [u64; 2]
+    uses alloc
+    requires size > 0 && calls > 0
+{
+    if reuse { return group(size,0,calls,kind,fast,seed,0); }
+    let mut i = 0usize;
+    let mut sum = 0u64;
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let got = group(size,i,i+1,kind,fast,seed,sum);
+        if got[0] != 1 { return [0u64,0u64]; }
+        sum = got[1];
+        i = i + 1;
+    }
+    [1u64, sum]
+}
+
+// Compare both allocation schedules in both traversal modes.
+fn check(size: usize, calls: usize, kind: u8) -> bool
+    uses alloc
+    requires size > 0 && calls > 0
+{
+    let a = schedule(size,calls,kind,false,false,71);
+    let b = schedule(size,calls,kind,false,true,71);
+    let c = schedule(size,calls,kind,true,false,71);
+    let d = schedule(size,calls,kind,true,true,71);
+    a[0] == 1 && b[0] == 1 && c[0] == 1 && d[0] == 1
+        && a[1] == b[1] && a[1] == c[1] && a[1] == d[1]
+}
+
+// The platform may fail to allocate. Once one box exists, prove a
+// complete turn including refusal to allocate a second root.
+fn singleton(p: &mut Option<Box<Tree>>, a: u8, b: u8, fast: bool)
+    requires pool::free(p,1)
+    ensures pool::free(p,1)
+{
+    let mut t: Option<Box<Tree>> = None;
+    let mut other: Option<Box<Tree>> = None;
+    let ok = pool::join(&mut p,&mut t,&mut other,a,b,1,0);
+    assert ok;
+    let refused = pool::join(&mut p,&mut t,&mut other,99,99,0,1);
+    assert !refused;
+    let root = match t {
+        Some(n) => n,
+        None => { return; },
+    };
+    let value = pool::consume(root,&mut p,fast,1,0);
+    assert value[0] == a && value[1] == b;
+}
+
+#[test]
+fn zero_slots()
+    uses alloc
+{
+    let mut p: Option<Box<Tree>> = None;
+    let actual = provision(&mut p,0);
+    assert actual == 0;
+    let cleared = shutdown(&mut p,actual);
+    assert cleared;
+}
+
+#[test]
+fn reuse_one_slot()
+    uses alloc
+{
+    let mut p: Option<Box<Tree>> = None;
+    let actual = provision(&mut p,1);
+    if actual == 1 {
+        singleton(&mut p,255,7,false);
+        singleton(&mut p,255,7,true);
+        singleton(&mut p,11,255,true);
+    }
+    let cleared = shutdown(&mut p,actual);
+    assert cleared;
+}
+
+#[test]
+fn recover_after_saturation()
+    uses alloc
+{
+    let mut p: Option<Box<Tree>> = None;
+    let actual = provision(&mut p,3);
+    if actual == 3 {
+        let mut t: Option<Box<Tree>> = None;
+        let mut r: Option<Box<Tree>> = None;
+        let first = turn(&mut p,&mut t,&mut r,3,4,12,true);
+        let second = turn(&mut p,&mut t,&mut r,3,2,17,false);
+    }
+    let cleared = shutdown(&mut p,actual);
+    assert cleared;
+}
+
+fn measure(size: usize, calls: usize, kind: u8, fast: bool) -> bool
+    uses alloc, time, io
+    requires size > 0 && calls > 0
+{
+    let mut pair = 0usize;
+    while pair < 12
+        invariant pair <= 12
+        decreases 12 - pair
+    {
+        let first = pair % 2 == 1;
+        let seed = 53u32 + (pair as u32);
+        let before = os_steady_ms();
+        let a = schedule(size,calls,kind,fast,first,seed);
+        let middle = os_steady_ms();
+        let b = schedule(size,calls,kind,fast,!first,seed);
+        let end = os_steady_ms();
+        if before < 0 || middle <= before || end <= middle || a[0] != 1 || b[0] != 1 || a[1] != b[1] {
+            return false;
+        }
+        let left = middle - before;
+        let right = end - middle;
+        print_str("heap ");
+        print_uint(kind as u64);
+        if fast { print_str(" pruned "); } else { print_str(" full "); }
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first { print_str(" reuse "); } else { print_str(" fresh "); }
+        print_int(if first { right } else { left });
+        print_str(" ");
+        print_int(if first { left } else { right });
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        pair = pair + 1;
+    }
+    true
+}
+
+fn run(size: usize, calls: usize, kind: u8) -> bool
+    uses alloc, time, io
+    requires size > 0 && calls > 0
+{
+    if !check(size,2,kind) { return false; }
+    if !measure(size,calls,kind,false) { return false; }
+    measure(size,calls,kind,true)
+}
+
+fn main() -> u8
+    uses alloc, time, io
+{
+    if !check(7,3,0) || !check(7,3,1) || !check(7,3,3) { return 1; }
+    print_str("pattern kind mode nodes calls pair first fresh_ms reuse_ms checksum");
+    println();
+    if !run(31,65536,2) { return 2; }
+    if !run(131072,16,2) { return 3; }
+    if !run(131072,16,4) { return 4; }
+    0
+}

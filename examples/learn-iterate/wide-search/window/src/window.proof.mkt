@@ -1,0 +1,156 @@
+// The native integer profile supplies the Euclidean division identity
+// for nonnegative dividends and positive divisors.
+lemma divide(x: int, p: int)
+    requires x >= 0 && p > 0
+    ensures x / p >= 0 && 0 <= x % p && x % p < p
+    ensures (x / p) * p + x % p == x
+{}
+
+lemma order(i: int, j: int, p: int)
+    requires 0 <= i && i < j && p > 0
+    ensures i * p >= 0 && i * p + p <= j * p
+{}
+
+lemma unique(i: int, x: int, j: int, y: int, p: int)
+    requires 0 <= i && 0 <= j && 0 <= x && x < p && 0 <= y && y < p
+    requires i * p + x == j * p + y
+    ensures i == j && x == y
+{
+    if i < j {
+        order(i, j, p);
+    }
+    if j < i {
+        order(j, i, p);
+    }
+}
+lemma unpack(i: int, r: int, p: int, x: int)
+    requires 0 <= i && 0 <= r && r < p && x == i * p + r
+    ensures x % p == r
+{
+    order(i, i + 1, p);
+    divide(x, p);
+    unique(i, r, x / p, x % p, p);
+}
+
+lemma shift(x: int, p: int, k: int)
+    requires x >= 0 && p > 0 && k >= 0
+    ensures (x + k * p) % p == x % p
+{
+    divide(x, p);
+    let i = x / p;
+    assert (i + k) * p == i * p + k * p;
+    unpack(i + k, x % p, p, x + k * p);
+}
+
+lemma trim(x: int, y: int, p: int)
+    requires 0 <= x && 0 <= y && 0 < p
+    ensures (x + y % p) % p == (x + y) % p
+    ensures 0 <= y % p && y % p < p && y % p <= y
+{
+    divide(y, p);
+    order(y / p, y / p + 1, p);
+    shift(x + y % p, p, y / p);
+    assert x + y % p + (y / p) * p == x + y;
+}
+
+lemma phase(n: int, a: int, s: int, t: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 0 <= t && a <= s + t
+    ensures wander::target(n, a, s, t) == a + (s + t - a) % (n - a)
+{
+    if s + t < n {
+        unpack(0, s + t - a, n - a, s + t - a);
+        assert wander::target(n, a, s, t) == s + t;
+    } else {
+        shift(t - (n - s), n - a, 1);
+        assert (t - (n - s)) + 1 * (n - a) == (s + t - a);
+        assert (t - (n - s)) % (n - a) == (s + t - a) % (n - a);
+        assert wander::target(n, a, s, t) == a + (t - (n - s)) % (n - a);
+    }
+}
+
+pub lemma truncate(n: int, a: int, s: int, first: int, t: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 1 <= first && first <= t
+    ensures first <= representative(n, a, s, first, t) && representative(n, a, s, first, t) <= t
+    ensures representative(n, a, s, first, t) - first < n
+    ensures representative(n, a, s, first, t) < first + n
+    ensures wander::target(n, a, s, representative(n, a, s, first, t)) == wander::target(n, a, s, t)
+{
+    let b = start(a, s, first);
+    if b <= t {
+        let u = representative(n, a, s, first, t);
+        trim(s + b - a, t - b, n - a);
+        phase(n, a, s, t);
+        phase(n, a, s, u);
+        assert s + u - a == (s + b - a) + (t - b) % (n - a);
+    }
+}
+pub lemma endpoint(n: int, a: int, s: int, first: int, last: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 1 <= first && first <= last
+    ensures first <= stop(n, a, s, first, last) && stop(n, a, s, first, last) <= last
+    ensures stop(n, a, s, first, last) - first < n
+{}
+
+pub lemma complete(n: int, a: int, s: int, first: int, last: int, t: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 1 <= first && first <= t && t <= last
+    ensures first <= representative(n, a, s, first, t) && representative(n, a, s, first, t) <= t
+    ensures representative(n, a, s, first, t) <= stop(n, a, s, first, last)
+    ensures representative(n, a, s, first, t) - first < n
+    ensures wander::target(n, a, s, representative(n, a, s, first, t)) == wander::target(n, a, s, t)
+{
+    truncate(n, a, s, first, t);
+    let b = start(a, s, first);
+    if b <= t {
+        divide(t - b, n - a);
+    }
+}
+
+// Distinct residues on any half-open interval of width p.
+lemma different(x: int, y: int, p: int)
+    requires 0 <= x && x < y && y < x + p
+    ensures x % p != y % p
+{
+    divide(x, p);
+    divide(y, p);
+    let i = x / p;
+    let j = y / p;
+    if i < j {
+        order(i, j, p);
+    }
+    if j < i {
+        order(j, i, p);
+    }
+    if i == j {
+        assert i * p == j * p;
+    }
+}
+
+pub lemma separate(n: int, a: int, s: int, first: int, last: int, i: int, j: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 1 <= first && first <= last
+    requires first <= i && i < j && j <= stop(n, a, s, first, last)
+    ensures wander::target(n, a, s, i) != wander::target(n, a, s, j)
+{
+    if s + j < a {
+        assert wander::target(n, a, s, i) == s + i && wander::target(n, a, s, j) == s + j;
+    } else {
+        phase(n, a, s, j);
+        if s + i < a {
+            divide(s + j - a, n - a);
+            assert wander::target(n, a, s, i) == s + i;
+        } else {
+            phase(n, a, s, i);
+            different(s + i - a, s + j - a, n - a);
+        }
+    }
+}
+
+pub lemma minimal(n: int, a: int, s: int, first: int, t: int, j: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 1 <= first && first <= t && first <= j
+    requires wander::target(n, a, s, j) == wander::target(n, a, s, t)
+    ensures representative(n, a, s, first, t) <= j
+{
+    complete(n, a, s, first, t, t);
+    let u = representative(n, a, s, first, t);
+    if j < u {
+        separate(n, a, s, first, t, j, u);
+    }
+}

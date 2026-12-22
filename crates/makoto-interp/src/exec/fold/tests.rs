@@ -363,3 +363,147 @@ fn tag_only_match_does_not_materialize_unobserved_children() {
         }
     });
 }
+
+#[test]
+fn streamed_postorder_rows_preserve_growing_vectors_budgets_and_failure() {
+    let p = checked(
+        br#"
+        struct Node { x: u8, left: Option<Box<Node>>, right: Option<Box<Node>> }
+
+        fn write(n: &Node, fuel: u64, out: &mut Vec<[u8; 2]>) -> u64
+            uses alloc
+            decreases fuel
+        {
+            if fuel == 0 { return u64::MAX; }
+            let row = [n.x, 255u8 - n.x];
+            let left = match n.left {
+                Some(child) => write(&(*child), fuel - 1, &mut out),
+                None => 0u64,
+            };
+            if left == u64::MAX {return u64::MAX;}
+            let right = match n.right {
+                Some(child) => write(&(*child), fuel - 1, &mut out),
+                None => 0u64,
+            };
+            if right == u64::MAX {return u64::MAX;}
+            let reserved = vec_try_reserve(&mut out, 1);
+            if !reserved {return u64::MAX;}
+            vec_push(&mut out, row);
+            n.x as u64
+        }
+        fn gather(n: &Node) -> Vec<[u8; 2]>
+            uses alloc
+        {
+            let mut out: Vec<[u8; 2]> = vec_new();
+            let status = write(&n, u64::MAX, &mut out);
+            if status == u64::MAX {vec_new()} else {out}
+        }
+        "#,
+        b"",
+    );
+    let (id, ty) = function(&p, "gather");
+    let row = |v| Value::Array(vec![byte(v), byte(255 - v)]);
+    let input = node(
+        ty,
+        11,
+        Some(node(ty, 23, None, None)),
+        Some(node(ty, 39, None, None)),
+    );
+    let interpreter = Interpreter::new(&p).unwrap();
+    let result = interpreter
+        .run_function(id, slice::from_ref(&input), &[], &mut std::io::sink())
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Returned(Value::Vec(vec![row(23), row(39), row(11)], 4))
+    );
+    assert!(result.contracts_ok() && result.unknown.is_empty());
+    let limited = Interpreter::new(&p)
+        .unwrap()
+        .with_limits(Limits {
+            max_call_depth: 2,
+            ..Limits::default()
+        })
+        .run_function(id, slice::from_ref(&input), &[], &mut std::io::sink())
+        .unwrap();
+    assert_eq!(
+        limited.outcome,
+        Outcome::ResourceLimit(ResourceLimit::CallDepth(2))
+    );
+    for fail in 0..3 {
+        let failed = Interpreter::new(&p)
+            .unwrap()
+            .with_alloc_failure(crate::AllocFailure::At(fail))
+            .run_function(id, slice::from_ref(&input), &[], &mut std::io::sink())
+            .unwrap();
+        assert_eq!(failed.outcome, Outcome::Returned(Value::Vec(vec![], 0)));
+        assert_eq!(failed.allocations, fail + 1);
+        assert!(failed.contracts_ok());
+    }
+    worker(|| {
+        let tree = chain(ty, 8193, 193);
+        let checked = run(&p, id, &tree, true);
+        let unchecked = run(&p, id, &tree, false);
+        assert_eq!(checked.outcome, unchecked.outcome);
+        assert!(checked.contracts_ok() && checked.unknown.is_empty());
+        let Outcome::Returned(Value::Vec(rows, _)) = checked.outcome else {
+            panic!("missing rows")
+        };
+        assert_eq!(rows.len(), 8193);
+        assert_eq!(rows[0], row(193));
+        assert!(rows[1..].iter().all(|r| r == &row(0)));
+    });
+}
+
+#[test]
+fn stream_loan_is_written_back_and_old_values_use_the_ordinary_call_path() {
+    let body = r#"
+        struct Node { x: u8, left: Option<Box<Node>>, right: Option<Box<Node>> }
+        fn append(n: &Node, fuel: u64, out: &mut Vec<u8>) -> bool
+            uses alloc
+            decreases fuel
+        {
+            if fuel == 0 {return false;}
+            let ok = match n.left {
+                Some(l) => append(&(*l), fuel - 1, &mut out),
+                None => true,
+            };
+            if !ok {return false;}
+            let reserved = vec_try_reserve(&mut out, 1);
+            if !reserved {return false;}
+            vec_push(&mut out, n.x);
+            true
+        }
+    "#;
+    let mut reference = None;
+    for old in [false, true] {
+        let source = if old {
+            body.replace(
+                "decreases fuel",
+                "ensures out.len() >= old(out).len()\n decreases fuel",
+            )
+        } else {
+            body.to_owned()
+        };
+        let p = checked(source.as_bytes(), b"");
+        let (id, ty) = function(&p, "append");
+        assert_eq!(super::eligible(&p, id, p.func(id)), !old);
+        let args = [
+            node(ty, 9, Some(node(ty, 7, None, None)), None),
+            Value::Int(2, IntTy::U64),
+            Value::Vec(vec![byte(1)], 1),
+        ];
+        let result = Interpreter::new(&p)
+            .unwrap()
+            .run_function(id, &args, &[], &mut std::io::sink())
+            .unwrap();
+        assert!(result.contracts_ok() && result.unknown.is_empty());
+        assert_eq!(result.outcome, Outcome::Returned(Value::Bool(true)));
+        assert_eq!(
+            result.referents[2],
+            Some(Value::Vec(vec![byte(1), byte(7), byte(9)], 4))
+        );
+        let measured = (result.steps, result.allocations);
+        assert_eq!(*reference.get_or_insert(measured), measured);
+    }
+}

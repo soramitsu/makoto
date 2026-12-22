@@ -1,0 +1,176 @@
+// Search calls one comparator. Cover both named callback implementations
+// and reject any residual ordinary call, tail transfer or terminal site.
+fn bound(s: [usize; 12]) -> bool
+    ensures result ==> s[0] == 3 && s[5] == 1 && s[7] == 1
+    ensures result ==> s[8] == 0 && s[9] == 0 && s[10] == 0
+{
+    s[0] == 3
+        && s[1] > 0
+        && s[2] > 0
+        && s[3] == 1
+        && s[4] == 2
+        && s[5] == 1
+        && s[6] == 0
+        && s[7] == 1
+        && s[8] == 0
+        && s[9] == 0
+        && s[10] == 0
+}
+
+#[test]
+fn missing_callback() {
+    let open = bound([0usize; 12]);
+    assert !open;
+}
+
+#[test]
+fn incomplete_graph() {
+    let dangling = bound([3usize, 75, 64, 1, 2, 1, 0, 1, 0, 1, 0, 1]);
+    assert !dangling;
+}
+
+fn inspect(text: &[u8], sparse: bool) -> [usize; 12] {
+    walker::audit(
+        &text,
+        b"_bsearch @comparator\n@comparator _xmlStrcmp _xmlStrcasecmp\n_xmlStrcmp\n_xmlStrcasecmp\n",
+        0,
+        true,
+        sparse,
+    )
+}
+
+fn matches(a: [usize; 12], b: [usize; 12]) -> bool {
+    let mut i = 0usize;
+    while i < 11
+        invariant i <= 11
+        decreases 11 - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn run(text: &[u8]) -> u8
+    uses io, time
+{
+    let first = inspect(&text, true);
+    if !bound(first) {
+        return 1;
+    }
+    let unknown = walker::audit(&text, b"_bsearch ?\n", 0, true, true);
+    if unknown[0] != 0 {
+        return 2;
+    }
+    print_str("conditional bodies rows bytes callbacks choices ");
+    print_uint(first[0] as u64);
+    print_str(" ");
+    print_uint(first[1] as u64);
+    print_str(" ");
+    print_uint(first[2] as u64);
+    print_str(" ");
+    print_uint(first[5] as u64);
+    print_str(" ");
+    print_uint(first[7] as u64);
+    println();
+    print_str("pair first dense_ms sparse_ms");
+    println();
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let sparse = i % 2 == 1;
+        let a = os_steady_ms();
+        let left = inspect(&text, sparse);
+        let b = os_steady_ms();
+        let right = inspect(&text, !sparse);
+        let c = os_steady_ms();
+        if a < 0 || b <= a || c <= b || !matches(left, first) || !matches(right, first) {
+            return 3;
+        }
+        print_uint(i as u64);
+        if sparse {
+            print_str(" sparse ");
+        } else {
+            print_str(" dense ");
+        }
+        print_int(if sparse { c - b } else { b - a });
+        print_str(" ");
+        print_int(if sparse { b - a } else { c - b });
+        println();
+        i = i + 1;
+    }
+    0
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io, time
+{
+    let mut file = [0u8; 4096];
+    let n = os_arg(1, &mut file);
+    if n <= 0 || n > 4096 {
+        return 4;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 16777217);
+    if !reserved {
+        return 5;
+    }
+    let mut k = 0usize;
+    while k < 16777217
+        invariant k <= 16777217 && capacity(buf) >= 16777217
+        decreases 16777217 - k
+    {
+        if buf.len() >= 16777217 {
+            return 5;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 16777217 {
+        return 5;
+    }
+    let used = read_file(&mut buf[0..16777217], &file[0..n as usize]);
+    if used == 0 || used > 16777216 || buf.len() != 16777217 {
+        return 6;
+    }
+    run(&buf[0..used])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 16777217 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}

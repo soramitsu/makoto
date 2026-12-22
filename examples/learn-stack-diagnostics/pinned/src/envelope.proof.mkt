@@ -1,0 +1,139 @@
+// The exact marked direct call, in fixed-size instruction units.
+pub lemma linked(data: Seq<u8>)
+    requires attached(data)
+    ensures position(379) == 3520156
+    ensures raw(data, 3520156) / 67108864 == 37
+    ensures position(379) + 4 * (raw(data, 3520156) % 67108864) == 3521700
+{}
+
+lemma lookup(data: Seq<u8>, p: Seq<Row>, i: int, k: int, j: int)
+    requires 0 <= i && i < 610 && k == position(i) && j == index(i)
+    requires forall |t in 0..610| aligned(data, p, t as int)
+    ensures 0 <= k && k + 4 <= data.len() && 0 <= j && j < p.len() && fits(raw(data, k), p[j])
+{
+    assert aligned(data, p, i);
+}
+
+lemma row_shape(p: Seq<Row>, j: int)
+    requires 0 <= j && j < p.len()
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    ensures spine::sites(p, j)
+{}
+
+lemma endpoints(x: Row, w: int)
+    requires fits(w, x) && 0 <= x.depth + spine::delta(x)
+    ensures x.depth <= larger(x) && x.depth + displacement(w) <= larger(x)
+    ensures width(w) <= larger(x) && x.base + larger(x) <= 736
+    ensures 0 <= x.depth + displacement(w)
+{
+    if x.kind == 4 {} else if x.kind == 5 {} else {}
+}
+
+// A writeback save touches its new frame. A restore touches the old
+// one. Both endpoints and the whole direct footprint must fit.
+pub lemma frame(
+    data: Seq<u8>,
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    i: int,
+    k: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| nest::memory(p, a, h, link, d, limit, i as int)
+    requires forall |t in 0..610| aligned(data, p, t as int)
+    requires 0 <= i && i < 610 && k == position(i) && index(i) == h[n - 1]
+    ensures 0 <= k && k + 4 <= data.len()
+    ensures 0 <= spine::used(p, h, n - 1) + displacement(raw(data, k))
+    ensures spine::used(p, h, n - 1) + displacement(raw(data, k))
+        <= 736 + 496 * nest::bound(d[0] as int, limit)
+    ensures spine::used(p, h, link[n - 1] as int) + width(raw(data, k))
+        <= 736 + 496 * nest::bound(d[0] as int, limit)
+{
+    let j = h[n - 1] as int;
+    lookup(data, p, i, k, j);
+    row_shape(p, j);
+    endpoints(p[j], raw(data, k));
+    spine::matched(p, h, link, n);
+    nest::finite(p, a, h, link, d, limit, n);
+}
+
+// The nonlocal cost is an explicit premise only at a real call.
+// The active helper's 128-byte reserve is derived from its bytes.
+pub lemma admission(
+    data: Seq<u8>,
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    g: Seq<usize>,
+    sp: Seq<int>,
+    m: int,
+    held: int,
+    external: int,
+    live: int,
+    room: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| nest::memory(p, a, h, link, d, limit, i as int)
+    requires p.len() == 571 && a.len() == 571
+    requires attached(data)
+        && h[n - 1] == 379
+        && p[379].kind == 8
+        && p[379].arg == 3521700
+        && a[379].event == 2
+    requires forall |t in 0..146| body::compatible(body::instruction(data, t as int), t as int)
+    requires 1 <= m && m <= g.len() && g[0] == 0
+    requires forall |i in 0..m| g[i] < 146
+    requires forall |i in 1..m|
+        body::step(
+            body::instruction(data, g[i - 1] as int),
+            d[n - 1] as int,
+            limit,
+            g[i - 1] as int,
+            g[i] as int,
+        )
+    requires sp.len() > m && sp[0] == 0
+    requires forall |i in 0..m|
+        sp[i + 1] == sp[i] + body::change(body::instruction(data, g[i] as int))
+    requires 0 <= live
+        && 0 <= held
+        && held <= external
+        && live + 864 + 496 * nest::bound(d[0] as int, limit) + external <= room
+    requires held == 0 || body::instruction(data, g[m - 1] as int) / 67108864 == 37
+    ensures live <= live + spine::used(p, h, n - 1) + sp[m - 1] + held
+    ensures live + spine::used(p, h, n - 1) + sp[m - 1] + held <= room
+    ensures body::extent(body::instruction(data, g[m - 1] as int)) <= sp[m - 1]
+    ensures body::instruction(data, g[m - 1] as int) == 0xd65f0fff
+        ==> sp[m] == 0 && nest::passes(d[n - 1] as int, limit)
+{
+    linked(data);
+    body::lift(data, d[n - 1] as int, limit, g, m);
+    body::stack(data, d[n - 1] as int, limit, g, sp, m);
+    ledger::nested(p, a, h, link, d, limit, n, d[0] as int, 128 + external, live, room, held, g, m);
+}

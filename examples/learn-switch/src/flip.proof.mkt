@@ -1,0 +1,65 @@
+// Every pair preserves the starting sign class and adds the sum
+// of the gaps to the magnitude. Zero takes the nonpositive branch.
+lemma pairs(t: Teacher, m: Model, x: int, h: int)
+    requires valid(t, m) && h >= 0
+    ensures teacher(t, x, 2*h) == value(m, x, h, false)
+    ensures teacher(t, x, 2*h + 1) == value(m, x, h, true)
+    decreases h
+{
+    let y = next(t, x);
+    if h == 0 {
+        assert drift(m, 0) == 0;
+        assert teacher(t, x, 1) == y;
+    } else {
+        let z = next(t, y);
+        if x > 0 {
+            assert y < 0;
+            assert z == x + m.a + m.b;
+            assert z > 0;
+        } else {
+            assert y > 0;
+            assert z == x - m.b - m.a;
+            assert z < 0;
+        }
+        pairs(t, m, z, h - 1);
+        spread(m.a as int, m.b as int, h);
+        assert drift(m, h) == drift(m, h - 1) + m.a + m.b;
+        assert teacher(t, x, 2*h) == teacher(t, y, 2*h - 1);
+        assert teacher(t, y, 2*h - 1) == teacher(t, z, 2*h - 2);
+        assert teacher(t, x, 2*h + 1) == teacher(t, y, 2*h);
+        assert teacher(t, y, 2*h) == teacher(t, z, 2*h - 1);
+        assert value(m, z, h - 1, false) == value(m, x, h, false);
+        assert value(m, z, h - 1, true) == value(m, x, h, true);
+    }
+}
+
+pub lemma induction(t: Teacher, m: Model, x: int, n: int)
+    requires valid(t, m) && n >= 0
+    ensures teacher(t, x, n) == predicted(m, x, n)
+{
+    let h = n / 2;
+    pairs(t, m, x, h);
+    if n % 2 == 0 { assert 2*h == n; }
+    else { assert 2*h + 1 == n; }
+}
+
+lemma lost(t: Teacher, x: int, n: int)
+    requires t.positive < 0 && t.other > 0 && outside(x) && n >= 0
+    ensures outside(teacher(t, x, n))
+    decreases n
+{
+    if n > 0 {
+        if x > i128::MAX { assert next(t, x) < i128::MIN; }
+        else {
+            assert x < i128::MIN;
+            assert x < 0;
+            assert next(t, x) == (t.other as int) - x;
+            assert next(t, x) > i128::MAX;
+        }
+        lost(t, next(t, x), n - 1);
+    }
+}
+
+lemma spread(a: int, b: int, h: int)
+    ensures (a+b)*h == (a+b)*(h-1) + a + b
+{}

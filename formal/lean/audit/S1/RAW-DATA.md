@@ -1,4 +1,4 @@
-# Data execution and partial destruction in Core
+# Data execution and field destruction in Core
 
 [DataBridge.sound](DataBridge.lean) starts with arbitrary bytes, a
 function index, actual values, a resource budget and execution fuel.

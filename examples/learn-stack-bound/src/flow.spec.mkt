@@ -1,0 +1,85 @@
+use frames::Op;
+
+// In a closed graph a call's argument is its target PC. Each function
+// has its own budget. A local edge preserves the budget and the depth.
+// A tail branch (kind 7) first releases the caller's frame.
+pub spec fn local(p: Seq<Op>, b: Seq<usize>, i: int) -> bool
+    requires 0 <= i && i < p.len() && p.len() == b.len()
+{
+    let x = p[i];
+    x.kind <= 7 && x.depth <= b[i] && 0 <= frames::after(x) && frames::after(x) <= b[i]
+        && ((x.kind != 6 && x.kind != 7) || x.depth == 0)
+        && (x.kind == 1 || x.kind >= 6 ||
+            (i + 1 < p.len() && p[i+1].depth == frames::after(x) && b[i+1] == b[i]))
+}
+
+pub spec fn jump(p: Seq<Op>, b: Seq<usize>, i: int) -> bool
+    requires 0 <= i && i < p.len() && p.len() == b.len()
+{
+    ((p[i].kind != 1 && p[i].kind != 2)
+        || (p[i].arg < p.len() && p[p[i].arg].depth == p[i].depth && b[p[i].arg] == b[i]))
+    && ((p[i].kind != 3 && p[i].kind != 7)
+        || (p[i].arg < p.len() && p[p[i].arg].depth == 0 && b[p[i].arg] + p[i].depth <= b[i]
+            && (p[i].kind == 7 || b[p[i].arg] < b[i])))
+}
+
+// For ordinary instructions the argument is the exclusive end of a
+// stack access above SP. Zero denotes no recorded stack access.
+pub spec fn fits(p: Seq<Op>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    p[i].kind != 0 || p[i].arg <= p[i].depth
+}
+
+/// Verify the whole program, including every callee. No per-call
+/// assumption about the allocator's stack use is an input.
+pub fn certify(p: &[Op], b: &[usize]) -> bool
+    ensures result ==> p.len() > 0 && p.len() == b.len() && p[0].depth == 0
+    ensures result ==> (forall |i in 0..p.len()| local(p,b,i as int))
+    ensures result ==> (forall |i in 0..p.len()| jump(p,b,i as int))
+    ensures result ==> (forall |i in 0..p.len()| fits(p,i as int));
+
+example certify([], []) admits false;
+example certify([Op {kind: 6, arg: 0, depth: 0}], [0]) admits true;
+example certify([Op {kind: 3, arg: 0, depth: 0}, Op {kind: 6, arg: 0, depth: 0}], [16,16]) forbids true;
+example certify([Op {kind: 7, arg: 1, depth: 0}, Op {kind: 6, arg: 0, depth: 0}], [0,0]) admits true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 3, arg: 4, depth: 16},
+                 Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0},
+                 Op {kind: 4, arg: 32, depth: 0}, Op {kind: 5, arg: 32, depth: 32},
+                 Op {kind: 6, arg: 0, depth: 0}], [48,48,48,48,32,32,32]) admits true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 3, arg: 4, depth: 16},
+                 Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0},
+                 Op {kind: 4, arg: 32, depth: 0}, Op {kind: 5, arg: 32, depth: 32},
+                 Op {kind: 6, arg: 0, depth: 0}], [47,47,47,47,32,32,32]) forbids true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 7, arg: 2, depth: 16},
+                 Op {kind: 6, arg: 0, depth: 0}], [16,16,0]) forbids true;
+
+// A trace records actual instructions, including callee instructions.
+// link[k] is zero at the root or the one-based trace position of the
+// caller. A return resumes just after that call and restores its link.
+pub spec fn follows(p: Seq<Op>, h: Seq<usize>, link: Seq<usize>, k: int) -> bool
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+{
+    if h[k-1] >= p.len() || h[k] >= p.len() { false }
+    else {
+        let save = link[k-1] as int;
+        if p[h[k-1]].kind == 3 { h[k] == p[h[k-1]].arg && link[k] == k }
+        else if p[h[k-1]].kind == 6 {
+            1 <= save && save < k && h[save-1] < p.len() && p[h[save-1]].kind == 3
+                && h[k] == h[save-1] + 1 && link[k] == link[save-1]
+        } else {
+            link[k] == save &&
+                (((p[h[k-1]].kind == 1 || p[h[k-1]].kind == 2 || p[h[k-1]].kind == 7) && h[k] == p[h[k-1]].arg)
+                  || (p[h[k-1]].kind != 1 && p[h[k-1]].kind != 7 && h[k] == h[k-1] + 1))
+        }
+    }
+}
+
+// For ordinary instructions a nonzero argument is a stack extent.
+// The final byte of a 16-byte frame is valid. The next byte is not.
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 0, arg: 16, depth: 16},
+                 Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}],
+                [16,16,16,16]) admits true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 0, arg: 17, depth: 16},
+                 Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}],
+                [16,16,16,16]) forbids true;

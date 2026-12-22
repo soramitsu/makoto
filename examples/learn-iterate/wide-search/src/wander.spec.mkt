@@ -1,0 +1,111 @@
+#[derive(Copy)]
+pub struct Band {
+    pub lo: i64,
+    pub hi: i64,
+}
+#[derive(Copy)]
+pub struct Sample {
+    pub first: usize,
+    pub last: usize,
+    pub value: Band,
+}
+#[derive(Copy)]
+pub struct Visit {
+    pub state: usize,
+    pub delay: usize,
+    // Saved for search rollback only. The checker ignores it.
+    pub saved: Band,
+}
+#[derive(Copy)]
+pub struct Model {
+    pub status: u8,
+    pub states: usize,
+    pub entry: usize,
+    pub tried: usize,
+}
+
+// Advance without forming the sum of the elapsed times.
+pub spec fn target(n: int, a: int, s: int, t: int) -> int {
+    if n <= a || s < 0 || s >= n || a < 0 || t < 0 {
+        -1
+    } else if t < n - s {
+        s + t
+    } else {
+        a + (t - (n - s)) % (n - a)
+    }
+}
+pub fn advance(n: usize, a: usize, s: usize, t: usize) -> usize
+    requires a < n && s < n
+    ensures result < n && result == target(n as int, a as int, s as int, t as int);
+example advance(5, 1, 0, 5) == 1;
+example advance(3, 1, 1, usize::MAX) != 1;
+
+pub spec fn inside(x: Band, y: Band) -> bool {
+    x.lo <= y.lo && y.lo <= y.hi && y.hi <= x.hi
+}
+pub spec fn row(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int) -> bool {
+    if i < 0 || i >= log.len() || i >= path.len() {
+        false
+    } else {
+        let x = log[i];
+        let v = path[i];
+        v.state < m.states
+            && v.state < sensor.len()
+            && inside(x.value, sensor[v.state])
+            && x.first <= v.delay
+            && v.delay <= x.last
+            && (if i == 0 {
+                v.state == 0 && x.first == 0 && x.last == 0
+            } else {
+                0 < x.first
+                    && v.state
+                        == target(
+                            m.states as int,
+                            m.entry as int,
+                            path[i - 1].state as int,
+                            v.delay as int,
+                        )
+            })
+    }
+}
+pub spec fn ordered(sensor: Seq<Band>, j: int) -> bool {
+    0 <= j && j < sensor.len() && sensor[j].lo <= sensor[j].hi
+}
+pub spec fn explains(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model) -> bool {
+    m.status == 2
+        && m.entry < m.states
+        && m.states <= sensor.len()
+        && log.len() > 0
+        && log.len() == path.len()
+        && (forall |j in 0..m.states| ordered(sensor, j as int))
+        && (forall |i in 0..log.len()| row(log, path, sensor, m, i as int))
+}
+pub fn check(log: &[Sample], path: &[Visit], sensor: &[Band], m: Model) -> bool
+    ensures result ==> explains(log, path, sensor, m);
+example check([], [], [], Model { status: 2, states: 1, entry: 0, tried: 0 }) admits false;
+example check([], [], [], Model { status: 2, states: 1, entry: 0, tried: 0 }) forbids true;
+
+// 0 malformed, 1 exhausted the search, 2 verified fit, 3 budget
+// reached. Only a verified fit exposes the model and its scratch.
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    fuel: usize,
+    fast: bool,
+) -> Model
+    ensures path.len() == old(path).len() && sensor.len() == old(sensor).len()
+    ensures result.status <= 3 && result.tried <= fuel
+    ensures result.status == 2 ==> explains(log, path, sensor, result);
+example learn([], [] => [], [] => [], 0, true) admits Model {
+    status: 0,
+    states: 0,
+    entry: 0,
+    tried: 0,
+};
+example learn([], [] => [], [] => [], 0, false) forbids Model {
+    status: 2,
+    states: 0,
+    entry: 0,
+    tried: 0,
+};

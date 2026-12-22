@@ -1,0 +1,378 @@
+// One plane for every bit of every field, including constant positions.
+// The bit at row i is stored in block i/64. No example subsampling.
+const BLOCKS: usize = (TRAIN_ROWS + 63) / 64;
+
+#[derive(Copy)]
+struct Plane { data: [u64; BLOCKS] }
+
+#[derive(Copy)]
+struct Column { bits: [Plane; 64] }
+
+struct Report { fields: usize, scans: usize, errors: usize }
+
+fn blank_plane() -> Plane {
+    Plane { data: [0; BLOCKS] }
+}
+
+fn mark_row(plane: &mut Plane, block: usize, flag: u64) {
+    if block < BLOCKS { plane.data[block] = plane.data[block] | flag; }
+}
+
+fn collect(cols: &mut [Column; FIELDS], n: usize, layout: u8) {
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        let flag = 1u64 <<% ((i % 64) as% u32);
+        for j in 0usize..FIELDS {
+            let mut x = row[j];
+            for k in 0usize..64 {
+                if x == 0 { break; }
+                if x % 2 == 1 { mark_row(&mut cols[j].bits[k], i / 64, flag); }
+                x = x / 2;
+            }
+        }
+    }
+}
+
+// Population count, as in the streaming partition learner.
+fn population(x: u64) -> u64 {
+    let a = x -% ((x >> 1) & 0x5555555555555555u64);
+    let b = (a & 0x3333333333333333u64) +% ((a >> 2) & 0x3333333333333333u64);
+    let c = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0fu64;
+    (c *% 0x0101010101010101u64) >> 56
+}
+
+#[derive(Copy)]
+struct Cases {
+    yes: Plane,
+    no: Plane,
+    p: u64,
+    q: u64,
+}
+
+fn cases(labels: &[u32; TRAIN_ROWS], n: usize, mask: u32) -> Cases {
+    let mut s = Cases { yes: blank_plane(), no: blank_plane(), p: 0, q: 0 };
+    if n > TRAIN_ROWS { return s; }
+    for i in 0usize..n {
+        let flag = 1u64 <<% ((i % 64) as% u32);
+        if (labels[i] & mask) != 0 {
+            mark_row(&mut s.yes, i / 64, flag);
+            s.p = s.p +% 1;
+        } else {
+            mark_row(&mut s.no, i / 64, flag);
+            s.q = s.q +% 1;
+        }
+    }
+    s
+}
+
+// Learn which of the four joint states belong in the test. Each state's
+// signed contribution is additive, so including exactly the positive
+// ones maximizes the hit rate difference over all subsets of states.
+struct Choice { test: Literal, gain: u64 }
+
+fn joint(best: &mut Choice, field: usize, low: usize, high: usize,
+         a: &Plane, b: &Plane, s: &Cases, blocks: usize,
+         pa: u64, qa: u64, pb: u64, qb: u64) {
+    if blocks > BLOCKS { return; }
+    let mut p = 0u64;
+    let mut q = 0u64;
+    for i in 0usize..blocks {
+        let both = a.data[i] & b.data[i];
+        p = p +% population(both & s.yes.data[i]);
+        q = q +% population(both & s.no.data[i]);
+    }
+    let yes = [s.p -% pa -% pb +% p, pa -% p, pb -% p, p];
+    let no = [s.q -% qa -% qb +% q, qa -% q, qb -% q, q];
+    let mut gain = 0u64;
+    let mut accept = 0u32;
+    for i in 0usize..4 {
+        let left = yes[i] *% s.q;
+        let right = no[i] *% s.p;
+        if left > right {
+            gain = gain +% (left -% right);
+            accept = accept | (1u32 <<% (i as% u32));
+        }
+    }
+    // Six extra address bits and three extra subset bits.
+    let charge = 9 *% (s.p +% s.q) / 4;
+    if gain > best.gain +% charge {
+        best.gain = gain -% charge;
+        best.test = Literal { field: field, low: low as% u32, high: high as% u32, accept: accept, emit: 0 };
+    }
+}
+
+// Each scan scores all 64 positions of every field. A joint test with
+// a constant position can only duplicate a simpler single-position
+// test on the current rows. All other pairs compete, even when both
+// positions have zero individual gain.
+fn choose(cols: &[Column; FIELDS], s: &Cases, blocks: usize, pairs: bool) -> Literal {
+    let blank = Literal { field: FIELDS, low: 0, high: 0, accept: 0, emit: 0 };
+    let mut best = Choice { test: blank, gain: 0 };
+    if blocks > BLOCKS { return blank; }
+    let mut positions = [0usize; 64];
+    let mut pos = [0u64; 64];
+    let mut neg = [0u64; 64];
+    for j in 0usize..FIELDS {
+        let mut size = 0usize;
+        for k in 0usize..64 {
+            let mut p = 0u64;
+            let mut q = 0u64;
+            for b in 0usize..blocks {
+                let x = cols[j].bits[k].data[b];
+                if x != 0 {
+                    p = p +% population(x & s.yes.data[b]);
+                    q = q +% population(x & s.no.data[b]);
+                }
+            }
+            let left = p *% s.q;
+            let right = q *% s.p;
+            let gain = if left > right { left -% right } else { right -% left };
+            if gain > best.gain || (gain == best.gain && best.test.low != best.test.high) {
+                best.gain = gain;
+                let accept = if left > right { 8u32 } else { 1u32 };
+                best.test = Literal { field: j, low: k as% u32, high: k as% u32, accept: accept, emit: 0 };
+            }
+            if pairs && p +% q > 0 && p +% q < s.p +% s.q {
+                if size >= 64 { return blank; }
+                for i in 0usize..size {
+                    let t = positions[i];
+                    if t >= 64 { return blank; }
+                    joint(&mut best, j, t, k, &cols[j].bits[t], &cols[j].bits[k],
+                          &s, blocks, pos[i], neg[i], p, q);
+                }
+                positions[size] = k;
+                pos[size] = p;
+                neg[size] = q;
+                size = size +% 1;
+            }
+        }
+    }
+    best.test
+}
+
+fn passing(x: u64, y: u64, accept: u32) -> u64 {
+    let mut keep = 0u64;
+    if (accept & 1) != 0 { keep = keep | (!(x | y)); }
+    if (accept & 2) != 0 { keep = keep | (x & (!y)); }
+    if (accept & 4) != 0 { keep = keep | ((!x) & y); }
+    if (accept & 8) != 0 { keep = keep | (x & y); }
+    keep
+}
+
+fn restrict_to(s: &mut Cases, low: &Plane, high: &Plane, accept: u32) {
+    s.p = 0;
+    s.q = 0;
+    for b in 0usize..BLOCKS {
+        let x = low.data[b];
+        let y = high.data[b];
+        let keep = passing(x, y, accept);
+        s.yes.data[b] = s.yes.data[b] & keep;
+        s.no.data[b] = s.no.data[b] & keep;
+        s.p = s.p +% population(s.yes.data[b]);
+        s.q = s.q +% population(s.no.data[b]);
+    }
+}
+
+// A single test names one of FIELDS * 64 * 2 possibilities. Charge one
+// unit per bit of its address. Four units credit one new true positive.
+// Even the shortest address costs seven units.
+fn address_cost() -> u64 {
+    let mut rest = (FIELDS as u64) -% 1;
+    let mut cost = 7u64;
+    for i in 0usize..64 {
+        if rest == 0 { break; }
+        cost = cost +% 1;
+        rest = rest / 2;
+    }
+    cost
+}
+
+// Follow a sequence of strictly improving conditional hit rates.
+// Save the prefix maximizing 4p - 8q - total address cost.
+// A longer prefix cannot match more positives than its parent.
+fn grow(model: &mut Covers, cols: &[Column; FIELDS], remaining: &mut Cases,
+        mask: u32, mistakes: &mut Plane, blocks: usize, pairs: bool, log: &mut Report) -> bool {
+    let mut focus = remaining;
+    let mut winner = remaining;
+    let mut length = 0usize;
+    let mut score = 0u64;
+    let cost = address_cost();
+    let mut price = 0u64;
+    let start = model.used;
+    for depth in 0usize..TRAIN_ROWS {
+        let width = depth +% 1;
+        price = price +% cost;
+        if focus.q == 0 || 4 *% focus.p <= score +% price { break; }
+        let t = choose(&cols, &focus, blocks, pairs);
+        log.scans = log.scans +% 1;
+        if t.field == FIELDS { break; }
+        let a = t.low as usize;
+        let b = t.high as usize;
+        if a != b { price = price +% 9; }
+        let slot = start +% depth;
+        if t.field >= FIELDS || a >= 64 || b >= 64 || slot >= STORAGE { return false; }
+        model.tests[slot] = t;
+        restrict_to(&mut focus, &cols[t.field].bits[a], &cols[t.field].bits[b], t.accept);
+        let charge = price +% 8 *% focus.q;
+        if 4 *% focus.p > charge +% score {
+            score = 4 *% focus.p -% charge;
+            length = width;
+            winner = focus;
+        }
+    }
+    if length == 0 { return true; }
+    let end = start +% length;
+    let last = end -% 1;
+    if last >= STORAGE { return false; }
+    model.tests[last].emit = mask;
+    model.used = end;
+    model.rules = model.rules +% 1;
+    for b in 0usize..BLOCKS {
+        mistakes.data[b] = mistakes.data[b] | winner.no.data[b];
+        remaining.yes.data[b] = remaining.yes.data[b] & (!winner.yes.data[b]);
+        remaining.no.data[b] = remaining.no.data[b] & (!winner.no.data[b]);
+    }
+    remaining.p = remaining.p -% winner.p;
+    remaining.q = remaining.q -% winner.q;
+    true
+}
+
+fn intersect(pending: &mut Plane, col: &Column, low: usize, high: usize, accept: u32) {
+    if low >= 64 || high >= 64 { return; }
+    let a = col.bits[low];
+    let b = col.bits[high];
+    for k in 0usize..BLOCKS {
+        let keep = passing(a.data[k], b.data[k], accept);
+        pending.data[k] = pending.data[k] & keep;
+    }
+}
+
+// Evaluate the entire learned word on all fitting rows. Dropping one
+// test from a conjunction can only add outputs. Ignore padded rows.
+fn mismatch(model: &Covers, cols: &[Column; FIELDS], labels: &[u32; TRAIN_ROWS],
+            n: usize, omit: usize) -> Plane {
+    let mut wrong = blank_plane();
+    let mut words = [model.fixed; TRAIN_ROWS];
+    let mut pending = Plane { data: [0xffffffffffffffff; BLOCKS] };
+    let end = model.used;
+    if n > TRAIN_ROWS || end > STORAGE { return wrong; }
+    for i in 0usize..end {
+        let t = model.tests[i];
+        let a = t.low as usize;
+        let b = t.high as usize;
+        if t.field >= FIELDS || a >= 64 || b >= 64 { return wrong; }
+        if i != omit {
+            intersect(&mut pending, &cols[t.field], a, b, t.accept);
+        }
+        if t.emit != 0 {
+            for j in 0usize..n {
+                let block = j / 64;
+                if block >= BLOCKS { return wrong; }
+                if (pending.data[block] & (1u64 <<% ((j % 64) as% u32))) != 0 {
+                    words[j] = words[j] | t.emit;
+                }
+            }
+            pending.data = [0xffffffffffffffff; BLOCKS];
+        }
+    }
+    for j in 0usize..n {
+        if words[j] != labels[j] {
+            mark_row(&mut wrong, j / 64, 1u64 <<% ((j % 64) as% u32));
+        }
+    }
+    wrong
+}
+
+fn improves(before: &Plane, after: &Plane) -> bool {
+    let mut changed = false;
+    for i in 0usize..BLOCKS {
+        if (after.data[i] & (!before.data[i])) != 0 { return false; }
+        if after.data[i] != before.data[i] { changed = true; }
+    }
+    changed
+}
+
+// Work backwards to preserve earlier indices while compacting. Keep
+// at least one test in each term. A successful deletion strictly
+// shrinks the set of mistaken words, bounding the number of passes.
+fn prune(model: &mut Covers, cols: &[Column; FIELDS], labels: &[u32; TRAIN_ROWS],
+         n: usize, mistakes: &mut Plane) {
+    for pass in 0usize..n {
+        let size = model.used;
+        if size > STORAGE { return; }
+        for back in 0usize..size {
+            let i = size -% 1 -% back;
+            if i >= STORAGE { return; }
+            let emit = model.tests[i].emit;
+            let prev = i -% 1;
+            if emit != 0 && (prev >= STORAGE || model.tests[prev].emit != 0) { continue; }
+            let proposed = mismatch(&model, &cols, &labels, n, i);
+            if improves(&mistakes, &proposed) {
+                if emit != 0 && prev < STORAGE { model.tests[prev].emit = emit; }
+                let stop = model.used;
+                if stop > STORAGE || stop <= i { return; }
+                for j in i..stop {
+                    let next = j +% 1;
+                    if next < stop && next < STORAGE { model.tests[j] = model.tests[next]; }
+                }
+                model.used = stop -% 1;
+                mistakes.data = proposed.data;
+            }
+        }
+        if model.used == size { break; }
+    }
+}
+
+fn fit_search(model: &mut Covers, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8, pairs: bool, review: bool) -> Report {
+    model.ready = false;
+    model.used = 0;
+    model.rules = 0;
+    model.fixed = 0;
+    let mut log = Report { fields: 0, scans: 0, errors: count };
+    if count == 0 || count > TRAIN_ROWS || count > 0xffffffffusize || FIELDS == 0 { return log; }
+    let blocks = (count +% 63) / 64;
+    if blocks > BLOCKS { return log; }
+    let mut cols = [Column { bits: [blank_plane(); 64] }; FIELDS];
+    collect(&mut cols, count, layout);
+    log.fields = FIELDS;
+    let mut mistakes = blank_plane();
+    for k in 0usize..32 {
+        let mask = 1u32 <<% (k as% u32);
+        let mut left = cases(&labels, count, mask);
+        if left.q == 0 {
+            model.fixed = model.fixed | mask;
+        } else {
+            // Every accepted term removes at least one positive.
+            for r in 0usize..count {
+                if left.p == 0 { break; }
+                let before = left.p;
+                let ok = grow(&mut model, &cols, &mut left, mask, &mut mistakes, blocks, pairs, &mut log);
+                if !ok { return log; }
+                if left.p == before { break; }
+            }
+            for b in 0usize..BLOCKS {
+                mistakes.data[b] = mistakes.data[b] | left.yes.data[b];
+            }
+        }
+    }
+    let mut any = false;
+    for b in 0usize..BLOCKS {
+        if mistakes.data[b] != 0 { any = true; }
+    }
+    if review && any { prune(&mut model, &cols, &labels, count, &mut mistakes); }
+    log.errors = 0;
+    for b in 0usize..BLOCKS {
+        log.errors = log.errors +% (population(mistakes.data[b]) as% usize);
+    }
+    model.ready = true;
+    log
+}
+
+fn fit_report(model: &mut Covers, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    fit_search(&mut model, &labels, count, layout, true, true)
+}
+
+fn fit(model: &mut Covers, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

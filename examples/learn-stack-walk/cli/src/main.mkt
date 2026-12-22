@@ -1,0 +1,100 @@
+// Read the system listing and a bounded, newline-terminated binding plan.
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mut file = [0u8;4096];
+    let mut policy = [0u8;4096];
+    let mut flag = [0u8;16];
+    let len = os_arg(1,&mut file);
+    let m = os_arg(2,&mut policy);
+    let a = os_arg(3,&mut flag);
+    if len <= 0 || len > 4096 || m <= 0 || m > 4096 { return 2; }
+    let visible = a == 9 && flag[0] == 45 && flag[1] == 45 && flag[2] == 118 && flag[3] == 105
+                  && flag[4] == 115 && flag[5] == 105 && flag[6] == 98 && flag[7] == 108 && flag[8] == 101;
+    if a > 0 && !visible { return 2; }
+    let mut plan = [0u8;16385];
+    let count = read_file(&mut plan,&policy[0..m as usize]);
+    if count == 0 || count > 16384 { return 3; }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 8388609);
+    if !reserved { return 4; }
+    let mut k = 0usize;
+    while k < 8388609
+        invariant k <= 8388609 && capacity(buf) >= 8388609
+        decreases 8388609 - k
+    {
+        if buf.len() >= 8388609 { return 4; }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 8388609 { return 4; }
+    let mut generated = 0usize;
+    let mut listing_file = [0u8;4096];
+    let mut entry = [0u8;128];
+    let f = os_arg(4,&mut listing_file);
+    let e = os_arg(5,&mut entry);
+    if f > 0 || e > 0 {
+        if f <= 0 || f > 4096 || e <= 0 || e > 128 { return 2; }
+        if count < 6 || plan[0] != 95 || plan[1] != 102 || plan[2] != 114 ||
+            plan[3] != 101 || plan[4] != 101 || plan[5] != 10 { return 2; }
+        let n = read_file(&mut buf[0..8388609],&listing_file[0..f as usize]);
+        if buf.len() != 8388609 || n == 0 || n > 8388608 { return 3; }
+        generated = listing::owned(&buf[0..n],&entry[0..e as usize]);
+        if generated < 32 { return 1; }
+    }
+    if buf.len() != 8388609 { return 3; }
+    let i = read_file(&mut buf[0..8388609],&file[0..len as usize]);
+    if buf.len() != 8388609 || i == 0 || i > 8388608 { return 3; }
+    let stats = walker::audit(&buf[0..i],&plan[0..count],0,!visible,true);
+    if stats[0] == 0 { return 1; }
+    print_str("mode bodies rows bytes calls tails callbacks tail_callbacks choices open_calls open_tails terminals passes");
+    println();
+    if visible { print_str("visible"); } else { print_str("closed"); }
+    let mut j = 0usize;
+    while j < 12
+        invariant j <= 12
+        decreases 12-j
+    {
+        print_str(" ");
+        print_uint(stats[j] as u64);
+        j = j+1;
+    }
+    println();
+    if generated >= 32 {
+        // The 32-byte empty drop returns before the separate free call.
+        let live = generated-32;
+        if stats[2] > usize::MAX-live { return 1; }
+        let peak = if stats[2] > 32 { live+stats[2] } else { generated };
+        if visible { print_str("visitor_visible "); } else { print_str("visitor_closed "); }
+        print_uint(peak as u64);
+        println();
+    }
+    0
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 { return 0; }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 8388609 { break; }
+        let count = m as usize;
+        if count > n - i { break; }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 { return 0; }
+    i
+}

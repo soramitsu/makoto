@@ -1,0 +1,67 @@
+// A raw channel reads a scalar at the specified scale. A channel with
+// col == FIELDS reads a prior output at the zero-based index in scale.
+// In each table 0..3 are symbols and 4 denotes an undecided answer.
+#[derive(Copy)]
+struct Channel {
+    col: usize,
+    scale: u64,
+    levels: usize,
+}
+
+#[derive(Copy)]
+struct Block {
+    axes: [Channel; 3],
+    width: usize,
+    answers: [u8; CELLS],
+}
+
+struct History {
+    ready: bool,
+    blocks: [Block; 16],
+}
+
+fn blank_channel() -> Channel {
+    Channel { col: 0, scale: 1, levels: 1 }
+}
+
+fn blank_block() -> Block {
+    Block { axes: [blank_channel(); 3], width: 0, answers: [4; CELLS] }
+}
+
+fn empty_model() -> History {
+    History { ready: false, blocks: [blank_block(); 16] }
+}
+
+fn predict(model: &History, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut prior = [0usize; 16];
+    let mut word = 0u32;
+    let mut place = 1u32;
+    for i in 0usize..16 {
+        let block = model.blocks[i];
+        let width = block.width;
+        if width > 3 { return None; }
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let a = block.axes[j];
+            if a.levels < 2 || a.levels > 4 { return None; }
+            let mut code = 0usize;
+            if a.col == FIELDS {
+                if a.scale >= (i as u64) { return None; }
+                let index = a.scale as% usize;
+                if index >= 16 { return None; }
+                code = prior[index];
+            } else {
+                if a.col >= FIELDS || a.scale == 0 { return None; }
+                code = ((row[a.col] / a.scale) % 4) as% usize;
+            }
+            if code >= a.levels { return None; }
+            key = key *% a.levels +% code;
+        }
+        if key >= CELLS || block.answers[key] >= 4 { return None; }
+        prior[i] = block.answers[key] as usize;
+        word = word +% place *% (block.answers[key] as u32);
+        place = place *% 4;
+    }
+    Some(word)
+}

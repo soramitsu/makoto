@@ -5,6 +5,8 @@ use crate::Reporter;
 use serde_json::Value;
 
 mod numeric;
+mod probes;
+mod published;
 mod structured;
 
 fn example(name: &str, module: &str) -> (String, String) {
@@ -57,7 +59,7 @@ modules = ["{module}"]
     }
     flags.extend(["--out", dest.to_str().unwrap()]);
     let options = Options::parse(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
-    assert!(!options.native);
+    assert_eq!(options.native, Some(false));
     let reporter = Reporter::silent();
     let ctx = Ctx::new(root.clone(), &reporter);
     // A rejection is meaningful only for a valid starting package.

@@ -1,0 +1,479 @@
+fn valid_span(bytes: &[u8], s: Span) -> bool
+    ensures result == valid(bytes, s)
+{
+    s.at <= bytes.len() && s.len <= bytes.len() - s.at
+}
+
+pub fn same(bytes: &[u8], a: Span, b: Span) -> bool {
+    if !valid_span(&bytes, a) || !valid_span(&bytes, b) || a.len != b.len {
+        return false;
+    }
+    if a.at == b.at {
+        return true;
+    }
+    let mut k = 0usize;
+    while k < a.len
+        invariant k <= a.len
+        invariant forall |i in 0..k| bytes[a.at + i] == bytes[b.at + i]
+        decreases a.len - k
+    {
+        if bytes[a.at + k] != bytes[b.at + k] {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn locate(bytes: &[u8], pool: &[Span], q: Span) -> usize {
+    let mut i = 0usize;
+    while i < pool.len()
+        invariant i <= pool.len()
+        invariant forall |j in 0..i| !equal(bytes, pool[j], q)
+        decreases pool.len() - i
+    {
+        if same(&bytes, pool[i], q) {
+            return i;
+        }
+        assert !equal(bytes, pool[i], q);
+        i = i + 1;
+    }
+    i
+}
+
+fn fresh(bytes: &[u8], pool: &[Span], j: usize) -> bool
+    requires j < pool.len()
+    ensures result ==> unique(bytes, pool, j as int)
+{
+    let q = pool[j];
+    if !valid_span(&bytes, q) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < j
+        invariant i <= j
+        invariant forall |k in 0..i| !equal(bytes, pool[k], q)
+        decreases j - i
+    {
+        if same(&bytes, pool[i], q) {
+            return false;
+        }
+        assert !equal(bytes, pool[i], q);
+        i = i + 1;
+    }
+    true
+}
+
+pub fn distinct(bytes: &[u8], pool: &[Span]) -> bool {
+    let mut j = 0usize;
+    while j < pool.len()
+        invariant j <= pool.len()
+        invariant forall |i in 0..j| unique(bytes, pool, i)
+        decreases pool.len() - j
+    {
+        if !fresh(&bytes, &pool, j) {
+            return false;
+        }
+        assert unique(bytes, pool, j as int);
+        j = j + 1;
+    }
+    true
+}
+pub fn intern(bytes: &[u8], pool: &mut [Span], used: usize, q: Span) -> usize {
+    if used > pool.len() || !valid_span(&bytes, q) {
+        return pool.len();
+    }
+    let mut i = 0usize;
+    while i < used
+        invariant i <= used
+        decreases used - i
+    {
+        if same(&bytes, pool[i], q) {
+            return i;
+        }
+        i = i + 1;
+    }
+    if used < pool.len() {
+        pool[used] = q;
+        if !same(&bytes, pool[used], q) {
+            return pool.len();
+        }
+        return used;
+    }
+    used
+}
+
+pub fn audit(rows: &[Edge], next: &[usize]) -> bool {
+    let mut j = 0usize;
+    while j < next.len()
+        invariant j <= next.len()
+        invariant forall |x in 0..j| backed(rows, next, x)
+        decreases next.len() - j
+    {
+        let k = next[j];
+        if k > rows.len() {
+            return false;
+        }
+        if k < rows.len() && (rows[k].source != j || rows[k].target >= next.len()) {
+            return false;
+        }
+        assert backed(rows, next, j as int);
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        invariant forall |r in 0..i| marked(rows, next, rows[r])
+        decreases rows.len() - i
+    {
+        let e = rows[i];
+        if e.source >= next.len() || e.target >= next.len() {
+            return false;
+        }
+        let k = next[e.source];
+        if k >= rows.len() || rows[k].target != e.target {
+            return false;
+        }
+        assert marked(rows, next, e);
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(bytes: &[u8], pool: &[Span], rows: &[Edge], next: &mut [usize]) -> Fit {
+    let no = Fit { status: 0, a: 0, b: 0 };
+    let n = next.len();
+    if pool.len() != n || !distinct(&bytes, &pool) {
+        return no;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && n == next.len()
+        invariant forall |j in 0..i| next[j] == rows.len()
+        decreases n - i
+    {
+        next[i] = rows.len();
+        i = i + 1;
+    }
+    let mut k = 0usize;
+    while k < rows.len()
+        invariant k <= rows.len() && n == next.len()
+        decreases rows.len() - k
+    {
+        let e = rows[k];
+        if e.source >= n || e.target >= n {
+            return no;
+        }
+        let prior = next[e.source];
+        if prior < k && rows[prior].source == e.source && rows[prior].target != e.target {
+            return Fit { status: 1, a: prior, b: k };
+        }
+        next[e.source] = k;
+        k = k + 1;
+    }
+    if !audit(&rows, &next) {
+        return no;
+    }
+    Fit { status: 2, a: 0, b: 0 }
+}
+fn advance(rows: &[Edge], next: &[usize], x: usize, fast: bool) -> usize
+    requires indexed(rows, next) && x < next.len()
+    ensures result <= next.len() && result == apply(rows, next, x as int, next.len())
+{
+    assert backed(rows, next, x as int);
+    let witness = next[x];
+    if fast {
+        if witness >= rows.len() {
+            return next.len();
+        }
+        return rows[witness].target;
+    }
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        invariant i <= witness
+        decreases rows.len() - i
+    {
+        if rows[i].source == x {
+            assert marked(rows, next, rows[i]);
+            return rows[i].target;
+        }
+        assert i != witness;
+        i = i + 1;
+    }
+    assert witness == rows.len();
+    next.len()
+}
+
+// Double a known period until another doubling would pass the horizon.
+fn largest(rows: &[Edge], next: &[usize], s: usize, i: u64, p: u64, h: u64) -> u64
+    requires 0 < p && i + p <= h
+    requires answer(rows, next, s as int, i as int) == answer(rows, next, s as int, i + p)
+    ensures i < result && result <= h
+    ensures answer(rows, next, s as int, result as int) == answer(rows, next, s as int, i as int)
+{
+    let mut d = p;
+    while d <= h - i - d
+        invariant 0 < d && i + d <= h
+        invariant answer(rows, next, s as int, i as int) == answer(rows, next, s as int, i + d)
+        decreases h - d
+    {
+        proof {
+            shifted(rows@, next@, s as int, i as int, i + d, d as int);
+        }
+        d = d + d;
+    }
+    i + d
+}
+
+fn jump(rows: &[Edge], next: &[usize], s: usize, a: u64, i: u64, h: u64) -> u64
+    requires a < i && i <= h
+    requires answer(rows, next, s as int, a as int) == answer(rows, next, s as int, i as int)
+    ensures i <= result && result <= h && h - result < i - a
+    ensures answer(rows, next, s as int, result as int) == answer(rows, next, s as int, i as int)
+{
+    let p = i - a;
+    let mut j = i;
+    while p <= h - j
+        invariant i <= j && j <= h
+        invariant answer(rows, next, s as int, j as int) == answer(rows, next, s as int, i as int)
+        decreases h - j
+    {
+        proof {
+            shifted(rows@, next@, s as int, a as int, i as int, j - a);
+        }
+        assert answer(rows, next, s as int, j as int) == answer(rows, next, s as int, j + p);
+        j = largest(&rows, &next, s, j, p, h);
+    }
+    j
+}
+
+pub fn predict(rows: &[Edge], next: &[usize], start: usize, h: u64, fast: bool) -> usize {
+    let mut x = start;
+    let mut i = 0u64;
+    let mut anchor = start;
+    let mut a = 0u64;
+    while i < h
+        invariant a <= i && i <= h && x <= next.len()
+        invariant x == answer(rows, next, start as int, i as int)
+        invariant anchor == answer(rows, next, start as int, a as int)
+        decreases h - i
+    {
+        if x == next.len() {
+            proof {
+                missing(rows@, next@, start as int, i as int, h as int);
+            }
+            return x;
+        }
+        let mut j = i;
+        if fast && i > a && x == anchor {
+            j = jump(&rows, &next, start, a, i, h);
+            if j == h {
+                return x;
+            }
+        }
+        let y = advance(&rows, &next, x, fast);
+        assert x == answer(rows, next, start as int, j as int);
+        proof {
+            succ(rows@, next@, start as int, j as int, x as int, y as int);
+        }
+        x = y;
+        i = j + 1;
+        if i - a > a && x != anchor {
+            a = i;
+            anchor = x;
+        }
+    }
+    x
+}
+fn exact(bytes: &[u8], pool: &[Span], n: usize, o: Observation, e: Edge) -> bool
+    requires n <= pool.len()
+    ensures result ==> represents(bytes, pool, n as int, o, e)
+{
+    if e.source >= n || e.target >= n {
+        return false;
+    }
+    same(&bytes, pool[e.source], o.before) && same(&bytes, pool[e.target], o.after)
+}
+
+fn faithful(bytes: &[u8], samples: &[Observation], pool: &[Span], rows: &[Edge], n: usize) -> bool
+    requires n <= pool.len() && samples.len() == rows.len()
+    ensures result
+        ==> (forall |i in 0..samples.len()| represents(bytes, pool, n as int, samples[i], rows[i]))
+{
+    let mut i = 0usize;
+    while i < samples.len()
+        invariant i <= samples.len()
+        invariant forall |j in 0..i| represents(bytes, pool, n as int, samples[j], rows[j])
+        decreases samples.len() - i
+    {
+        if !exact(&bytes, &pool, n, samples[i], rows[i]) {
+            return false;
+        }
+        assert represents(bytes, pool, n as int, samples[i], rows[i]);
+        i = i + 1;
+    }
+    true
+}
+
+pub fn encode(
+    bytes: &[u8],
+    samples: &[Observation],
+    pool: &mut [Span],
+    rows: &mut [Edge],
+) -> usize {
+    if samples.len() != rows.len() {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < samples.len()
+        invariant i <= samples.len() && n <= pool.len() && samples.len() == rows.len()
+        decreases samples.len() - i
+    {
+        let s = samples[i];
+        let a = intern(&bytes, &mut pool, n, s.before);
+        if a >= pool.len() {
+            return 0;
+        }
+        if a == n {
+            n = n + 1;
+        }
+        let b = intern(&bytes, &mut pool, n, s.after);
+        if b >= pool.len() {
+            return 0;
+        }
+        if b == n {
+            n = n + 1;
+        }
+        rows[i] = Edge { source: a, target: b };
+        i = i + 1;
+    }
+    if !faithful(&bytes, &samples, &pool, &rows, n) {
+        return 0;
+    }
+    n
+}
+// Empty -> [0] -> [0,255] -> [7,4,9] -> [0].
+// Several observations use distinct offsets for the same bytes.
+fn example_cycle(fast: bool) -> bool {
+    let bytes = [0u8, 255, 7, 4, 9, 0, 0, 255];
+    let empty = Span { at: 8, len: 0 };
+    let zero = Span { at: 0, len: 1 };
+    let pair = Span { at: 0, len: 2 };
+    let triple = Span { at: 2, len: 3 };
+    let obs = [
+        Observation { before: empty, after: zero },
+        Observation { before: Span { at: 5, len: 1 }, after: pair },
+        Observation { before: Span { at: 6, len: 2 }, after: triple },
+        Observation { before: triple, after: zero },
+        Observation { before: zero, after: pair },
+    ];
+    let mut pool = [empty; 4];
+    let mut rows = [Edge { source: 0, target: 0 }; 5];
+    let n = encode(&bytes, &obs, &mut pool, &mut rows);
+    if n != 4 || locate(&bytes, &pool, Span { at: 5, len: 1 }) != 1 {
+        return false;
+    }
+    let mut ix = [0usize; 4];
+    let fit = learn(&bytes, &pool, &rows, &mut ix);
+    if fit.status != 2 {
+        return false;
+    }
+    let tick = if fast { u64::MAX } else { 21u64 };
+    let z = predict(&rows, &ix, 0, tick, fast);
+    z == 3
+        && predict(&rows, &ix, 0, 0, fast) == 0
+        && predict(&rows, &ix, 0, 11, fast) == 2
+        && ix[1] == 4
+}
+
+fn frontier(fast: bool) -> bool {
+    let bytes = [0u8, 1, 2];
+    let pool = [Span { at: 0, len: 1 }, Span { at: 1, len: 1 }, Span { at: 2, len: 1 }];
+    let rows = [Edge { source: 1, target: 2 }, Edge { source: 0, target: 1 }];
+    let mut ix = [0usize; 3];
+    let fit = learn(&bytes, &pool, &rows, &mut ix);
+    if fit.status != 2 {
+        return false;
+    }
+    predict(&rows, &ix, 0, 2, fast) == 2
+        && predict(&rows, &ix, 0, 3, fast) == 3
+        && predict(&rows, &ix, 2, 42, fast) == 3
+}
+
+fn empty_log() -> bool {
+    let bytes: [u8; 0] = [];
+    let pool = [Span { at: 0, len: 0 }];
+    let rows: [Edge; 0] = [];
+    let mut ix = [9usize; 1];
+    let fit = learn(&bytes, &pool, &rows, &mut ix);
+    if fit.status != 2 {
+        return false;
+    }
+    predict(&rows, &ix, 0, 0, true) == 0 && predict(&rows, &ix, 0, 1, false) == 1
+}
+
+fn conflicts() -> bool {
+    let bytes = [0u8, 1, 0];
+    let pool = [Span { at: 0, len: 1 }, Span { at: 1, len: 1 }];
+    let alias = [Span { at: 0, len: 1 }, Span { at: 2, len: 1 }];
+    let rows = [Edge { source: 1, target: 0 }, Edge { source: 1, target: 1 }];
+    let dangling = [Edge { source: 0, target: 2 }];
+    let mut ix = [0usize; 2];
+    let f = learn(&bytes, &pool, &rows, &mut ix);
+    let g = learn(&bytes, &alias, &rows, &mut ix);
+    let h = learn(&bytes, &pool, &dangling, &mut ix);
+    f.status == 1 && f.a == 0 && f.b == 1 && g.status == 0 && h.status == 0 && !audit(&rows, &ix)
+}
+
+fn corrupt() -> bool {
+    let rows = [Edge { source: 0, target: 1 }, Edge { source: 1, target: 0 }];
+    let forged = [1usize, 0];
+    let missing = [2usize, 1];
+    let absent = [3usize, 1];
+    let wrong = [Edge { source: 0, target: 2 }];
+    let index = [0usize, 1];
+    !audit(&rows, &forged)
+        && !audit(&rows, &missing)
+        && !audit(&rows, &absent)
+        && !audit(&wrong, &index)
+}
+
+fn short() -> bool {
+    let bytes = [1u8];
+    let empty = Span { at: 1, len: 0 };
+    let a = Span { at: 0, len: 1 };
+    let bad = Span { at: usize::MAX, len: 1 };
+    let samples = [Observation { before: a, after: empty }];
+    let malformed = [Observation { before: bad, after: empty }];
+    let mut pool = [empty; 1];
+    let mut rows = [Edge { source: 0, target: 0 }; 1];
+    let mut short: [Edge; 0] = [];
+    let x = encode(&bytes, &samples, &mut pool, &mut rows);
+    let y = encode(&bytes, &malformed, &mut pool, &mut rows);
+    let z = encode(&bytes, &samples, &mut pool, &mut short);
+    x == 0 && y == 0 && z == 0 && locate(&bytes, &pool, bad) == 1
+}
+
+example example_cycle(true) admits true;
+example example_cycle(false) admits true;
+example frontier(true) admits true;
+example frontier(false) admits true;
+example empty_log() admits true;
+example conflicts() admits true;
+example corrupt() admits true;
+example short() admits true;
+
+#[test]
+fn invalid_storage() {
+    let bytes = [1u8];
+    let pool = [Span { at: 0, len: 1 }];
+    let rows = [Edge { source: 0, target: 0 }];
+    let mut ix: [usize; 0] = [];
+    let fit = learn(&bytes, &pool, &rows, &mut ix);
+    assert fit.status == 0;
+    let a = same(&bytes, Span { at: 1, len: 0 }, Span { at: 0, len: 0 });
+    let b = same(&bytes, Span { at: 0, len: 1 }, Span { at: 1, len: 1 });
+    assert a && !b;
+}

@@ -2,7 +2,7 @@
 //! Clip only after evaluating each signed row. Large incoming sums
 //! of opposite signs can still cancel.
 use super::graph_emit::isolated_probe;
-use makoto_learn::hidden_graph::{Layer, Network};
+use makoto_learn::hidden_graph::{Layer, MultiNetwork, Network};
 use std::fmt::Write;
 
 pub(super) fn emit(
@@ -71,7 +71,10 @@ fn render(
         writeln!(code, "if {src}.len() == 0 {{ return {y}u8; }}").unwrap();
     }
     let graph = Columns {
-        model,
+        layers: &model.layers,
+        node_weights: &model.node_weights,
+        edge_weights: &model.edge_weights,
+        output: Output::Scalar(&model.readout, model.bias),
         nodes,
         features,
         src,
@@ -116,6 +119,10 @@ fn render(
 // line can forget every input over several rounds even if no individual
 // layer has an all-zero self matrix.
 fn isolated_output(model: &Network) -> Option<i32> {
+    isolated_head(&model.layers, &model.readout, model.bias)
+}
+
+fn isolated_head(layers: &[Layer], readout: &[i32], bias: i32) -> Option<i32> {
     fn bounds(row: &[i32], state: &[(i32, i32)], bias: i32) -> (i32, i32) {
         let (mut lo, mut hi) = (bias, bias);
         for (&w, &(a, b)) in row.iter().zip(state) {
@@ -124,8 +131,8 @@ fn isolated_output(model: &Network) -> Option<i32> {
         }
         (lo.clamp(0, 255), hi.clamp(0, 255))
     }
-    let mut state = vec![(0, 255); model.readout.len()];
-    for layer in &model.layers {
+    let mut state = vec![(0, 255); readout.len()];
+    for layer in layers {
         state = layer
             .own
             .iter()
@@ -133,7 +140,7 @@ fn isolated_output(model: &Network) -> Option<i32> {
             .map(|(row, &b)| bounds(row, &state, b))
             .collect();
     }
-    let (lo, hi) = bounds(&model.readout, &state, model.bias);
+    let (lo, hi) = bounds(readout, &state, bias);
     (lo == hi).then_some(lo)
 }
 
@@ -164,7 +171,10 @@ impl Sums {
 }
 
 struct Columns<'a> {
-    model: &'a Network,
+    layers: &'a [Layer],
+    node_weights: &'a [Vec<i32>],
+    edge_weights: &'a [Vec<i32>],
+    output: Output<'a>,
     nodes: &'a [&'a str],
     features: &'a [&'a str],
     src: &'a str,
@@ -182,7 +192,7 @@ fn indexed(columns: &[&str], index: &str) -> Vec<String> {
 // Up to four incoming sums of 4096 bytes each, four prior bytes and a
 // bias all fit in i32, including each signed intermediate. Elide zero
 // products and direct byte copies, common in sparse projections.
-fn clipped(
+pub(super) fn clipped(
     code: &mut String,
     name: &str,
     groups: &[(&[i32], &[String])],
@@ -230,7 +240,7 @@ fn clipped(
 
 impl Columns<'_> {
     fn width(&self) -> usize {
-        self.model.readout.len()
+        self.node_weights.len()
     }
 
     fn state(&self, code: &mut String, k: usize, at: &str, name: &str) -> Vec<String> {
@@ -240,8 +250,7 @@ impl Columns<'_> {
                 .collect();
         }
         let cols = indexed(self.nodes, at);
-        self.model
-            .node_weights
+        self.node_weights
             .iter()
             .enumerate()
             .map(|(c, w)| clipped(code, &format!("{name}node{c}"), &[(w, &cols)], 0, true))
@@ -250,8 +259,7 @@ impl Columns<'_> {
 
     fn messages(&self, code: &mut String, prior: &[String], i: &str) -> Vec<String> {
         let cols = indexed(self.features, i);
-        self.model
-            .edge_weights
+        self.edge_weights
             .iter()
             .enumerate()
             .map(|(c, w)| {
@@ -268,7 +276,7 @@ impl Columns<'_> {
 
     fn update(&self, code: &mut String, k: usize, at: &str, name: &str) -> Vec<String> {
         let p = self.p;
-        let layer = &self.model.layers[k];
+        let layer = &self.layers[k];
         let prior = if layer.own.iter().flatten().any(|&x| x != 0) {
             self.state(code, k, at, name)
         } else {
@@ -319,7 +327,7 @@ impl Columns<'_> {
 
     fn pass(&self, code: &mut String, capacity: usize) {
         let (p, ty) = (self.p, self.sums.ty);
-        let layers = &self.model.layers;
+        let layers = self.layers;
         let n = layers.len();
         for c in 0..self.width() {
             if n > 1 {
@@ -452,7 +460,7 @@ impl Columns<'_> {
             writeln!(code, "invariant {total} <= 255 * {i}").unwrap();
         }
         writeln!(code, "decreases {src}.len() - {i} {{").unwrap();
-        if self.model.layers.len() == 1 || direct {
+        if self.layers.len() == 1 || direct {
             writeln!(
                 code,
                 "if ({src}[{i}] as usize) >= {base}.len() ||
@@ -474,7 +482,7 @@ impl Columns<'_> {
         }
         writeln!(code, "}} {i} = {i} + 1; }}").unwrap();
 
-        let last = &self.model.layers[k];
+        let last = &self.layers[k];
         let own = if last.own.iter().flatten().any(|&w| w != 0) {
             prior(code, at, &format!("{p}root"))
         } else {
@@ -486,17 +494,45 @@ impl Columns<'_> {
     fn readout(&self, code: &mut String, direct: bool) {
         let p = self.p;
         let root = format!("{} as usize", self.root);
-        let result = self.gather(code, self.model.layers.len() - 1, &root, p, direct);
-        let y = clipped(
-            code,
-            &format!("{p}answer"),
-            &[(&self.model.readout, &result)],
-            self.model.bias,
-            true,
-        );
+        let result = self.gather(code, self.layers.len() - 1, &root, p, direct);
+        let values = self.outputs(code, &result);
+        let y = match self.output {
+            Output::Scalar(..) => values[0].clone(),
+            Output::Vector(_, record) => outputs::construct(record, &values, true),
+        };
         code.push_str(&y);
     }
+
+    fn outputs(&self, code: &mut String, state: &[String]) -> Vec<String> {
+        let head = |code: &mut String, i: usize, w: &[i32], b: i32| {
+            clipped(
+                code,
+                &format!("{}answer{i}", self.p),
+                &[(w, state)],
+                b,
+                true,
+            )
+        };
+        match &self.output {
+            Output::Scalar(w, b) => vec![head(code, 0, w, *b)],
+            Output::Vector(net, _) => net
+                .readout
+                .iter()
+                .zip(&net.bias)
+                .enumerate()
+                .map(|(i, (w, &b))| head(code, i, w, b))
+                .collect(),
+        }
+    }
 }
+type Record<'a> = (&'a str, Vec<&'a str>);
+enum Output<'a> {
+    Scalar(&'a [i32], i32),
+    Vector(&'a MultiNetwork, Option<&'a Record<'a>>),
+}
+
+mod outputs;
+pub(super) use outputs::{emit_multi, emit_rows, VectorOutput};
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,341 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -48,7 +48,7 @@
+     start: Option<usize>,
+     slope: f64,
+     ray: Vec<f64>,
+-    projection: Option<Box<Projection>>,
++    projection: Option<Projection>,
+ }
+ 
+ impl Blocks {
+@@ -247,13 +247,11 @@
+         seen: &Visited,
+     ) -> Option<(Vec<u128>, u128)> {
+         let count = model.observations.len();
+-        if matches!(count, Projection::WINDOW | Projection::RECOVERY)
+-            && self.projection.is_none()
++        if count == Projection::WINDOW
+             && self.axes.len() / 3 >= MAX_PERIOD
+             && matches!(self.strategy, Strategy::Local | Strategy::Coordinate)
+         {
+-            self.projection =
+-                Projection::consider(&model.observations, self.axes.len()).map(Box::new);
++            self.projection = Projection::consider(&model.observations, self.axes.len());
+         }
+         if let Some(projection) = self.projection.as_mut().filter(|p| p.start <= count) {
+             return projection.next(model, &self.axes, rng);
+@@ -574,48 +572,25 @@
+         x[j] = shifted(x[j], spans[j], step * spans[j] as f64);
+     }
+     Some(())
+-}
+-
+-// Measured centers already live in the observation log. Only keep a
+-// separate point when starting or sampling from an unmeasured center.
+-enum Center {
+-    Measured(usize),
+-    Proposed(Vec<u128>),
+-}
+-
+-impl Center {
+-    fn input<'a>(&'a self, model: &'a Surrogate) -> &'a [u128] {
+-        match self {
+-            Self::Measured(i) => &model.observations[*i].input,
+-            Self::Proposed(x) => x,
+-        }
+-    }
+ }
+ 
+-// Randomly project the box onto balanced directions. The early search
+-// and the recovery search use the same cost contrasts and distinct rows.
++// Randomly project the whole box onto a small set of balanced directions.
++// Each column mixes many axes. Redrawing the mapping for every batch
++// changes which effects alias, without estimating a full gradient.
+ struct Projection {
+     start: usize,
+     columns: Vec<u8>,
+     choices: Vec<[u128; 2]>,
+-    cycle_seed: u64,
+-    batch: usize,
+-    rows: usize,
+-    probes: [usize; Self::PROBES],
+-    center: Center,
+-    preview: bool,
+ }
+ 
+ impl Projection {
+     const WINDOW: usize = 64;
+-    const RECOVERY: usize = 4 * Self::WINDOW;
+     const PROBES: usize = 16;
+-    // Reserve the end of the first window for a provisional move.
+-    // Three batches cost 3 * 17 calls, with one center left unmeasured.
+-    const PREVIEW_BATCH: usize = 3;
+-    const PREVIEW_ROWS: usize = Self::WINDOW - Self::PREVIEW_BATCH * (Self::PROBES + 1);
+ 
+     fn consider(log: &[Observation], dimension: usize) -> Option<Self> {
++        // The first probes must be large relative to corner variation,
++        // followed by substantially greater variation at broader scales.
++        // Keep a strong initial joint fit on its original path.
+         let initial = log[..3].iter().map(|p| p.value).min()?;
+         let spread = log[..3].iter().map(|p| p.value).max()? - initial;
+         let peak = log[3..3 + BLOCK]
+@@ -635,32 +610,10 @@
+         if range <= peak.saturating_mul(4) {
+             return None;
+         }
+-        let start = if log.len() == Self::RECOVERY {
+-            // The first window may have been too short to reveal the
+-            // variation. Require sustained progress as well, so isolated
+-            // outliers in a longer window cannot trigger a switch.
+-            let mut best = log[..3 + BLOCK + 2].iter().map(|p| p.value).min()?;
+-            let mut wins = 0;
+-            for p in window {
+-                if p.value < best {
+-                    best = p.value;
+-                    wins += 1;
+-                }
+-            }
+-            if wins * 25 < window.len() {
+-                return None;
+-            }
+-            Self::RECOVERY
+-        } else if log[0].value.saturating_sub(high) > range / 3 {
+-            // Allow a productive coordinate search four intervals. If that
+-            // cannot cover all axes, shorten the wait unless the initial
+-            // fit gained more than twice the largest probe response.
+-            if dimension > 4 * MAX_PERIOD && initial.saturating_sub(joint) <= peak.saturating_mul(2)
+-            {
+-                Self::RECOVERY
+-            } else {
+-                4 * MAX_PERIOD
+-            }
++        // If even the worst recent trial beats the midpoint by more
++        // than a third of this range, allow four intervals for refinement.
++        let start = if log[0].value.saturating_sub(high) > range / 3 {
++            4 * MAX_PERIOD
+         } else {
+             Self::WINDOW
+         };
+@@ -668,74 +621,9 @@
+             start,
+             columns: Vec::new(),
+             choices: Vec::new(),
+-            cycle_seed: 0,
+-            batch: 0,
+-            rows: 0,
+-            probes: [0; Self::PROBES],
+-            // After most of a sweep, retain half the displacement from
+-            // the midpoint. Earlier switches have sampled fewer axes.
+-            center: if log.len() == Self::RECOVERY && dimension <= 4 * MAX_PERIOD {
+-                let incumbent = log.iter().min_by_key(|p| p.value)?;
+-                Center::Proposed(
+-                    incumbent
+-                        .input
+-                        .iter()
+-                        .zip(&log[0].input)
+-                        .map(|(&a, &b)| a.midpoint(b))
+-                        .collect(),
+-                )
+-            } else {
+-                Center::Measured(0)
+-            },
+-            preview: false,
+         })
+     }
+ 
+-    fn prepare(&mut self, axes: &[usize], model: &Surrogate, rng: &mut u64, radius: f64) {
+-        let spans = &model.spans;
+-        let origin = self.center.input(model);
+-        let recovery = self.start == Self::RECOVERY;
+-        // For a recovery start, spread the shuffled axes evenly over the
+-        // nonconstant columns. Across 16 batches, a second Walsh pattern
+-        // flips signs within a column so the same axes need not move together.
+-        let phase = self.batch % Self::PROBES;
+-        if recovery && phase == 0 {
+-            self.cycle_seed = word(rng) as u64;
+-        }
+-        let mut seed = self.cycle_seed;
+-        self.columns.resize(spans.len(), 0);
+-        self.choices.resize(spans.len(), [0; 2]);
+-        for (rank, &j) in axes.iter().enumerate() {
+-            let width = Self::PROBES - 1;
+-            let column = if recovery {
+-                let sign =
+-                    (phase & (rank / width)).count_ones() as usize ^ word(&mut seed) as usize;
+-                2 * (1 + rank % width) + (sign & 1)
+-            } else {
+-                2 + word(rng) as usize % (2 * width)
+-            };
+-            self.columns[j] = column as u8;
+-            let step = (spans[j] as f64 * radius).round() as u128;
+-            self.choices[j] = [
+-                origin[j].saturating_add(step).min(spans[j]),
+-                origin[j].saturating_sub(step),
+-            ];
+-        }
+-    }
+-
+-    fn scales(&self, dimension: usize) -> (f64, f64) {
+-        let t = (self.batch * (Self::PROBES + 1)) as f64 / dimension as f64;
+-        if self.start == Self::RECOVERY {
+-            // Take longer steps at first, then shrink twice as fast
+-            // after roughly one measurement per axis.
+-            let decay = 1. + 4. * t + 4. * (t - 1.).max(0.);
+-            (0.045 / decay, 0.14 / decay)
+-        } else {
+-            let decay = 1. + 2. * t;
+-            (0.035 / decay, 0.09 / decay)
+-        }
+-    }
+-
+     fn next(
+         &mut self,
+         model: &Surrogate,
+@@ -743,69 +631,47 @@
+         rng: &mut u64,
+     ) -> Option<(Vec<u128>, u128)> {
+         let log = &model.observations;
+-        loop {
+-            let (radius, stride) = self.scales(axes.len());
+-            if self.rows == 0 {
+-                self.prepare(axes, model, rng, radius);
+-            }
+-            if self.rows == Self::PROBES {
+-                let step = self.step(axes, model, stride)?;
+-                self.batch += 1;
+-                self.rows = 0;
+-                // When a probe improves the midpoint but the incumbent
+-                // is better still, keep sampling from the fitted center
+-                // and spend its check on a better informed direction.
+-                // Only measurements can update the winner or stop search.
+-                if self.batch == 1 && self.start == Self::WINDOW {
+-                    let winner = log[..self.start].iter().map(|p| p.value).min()?;
+-                    let best_probe = self.probes.iter().map(|&i| log[i].value).min()?;
+-                    if winner < best_probe && best_probe < log[0].value {
+-                        self.center = Center::Proposed(step);
+-                        self.preview = true;
+-                        continue;
+-                    }
++        let row = (log.len() - self.start) % (Self::PROBES + 1);
++        let first = log.len() - row;
++        // Move the sampling center even when it loses. The global best
++        // is tracked separately by search(), including every probe.
++        let center = if first == self.start { 0 } else { first - 1 };
++        let origin = &log[center].input;
++        let decay = 1. + 2. * (first - self.start) as f64 / axes.len() as f64;
++        if row < Self::PROBES {
++            if row == 0 {
++                // The two rounded offsets for an axis are shared by all
++                // rows. Cache them in input order, leaving pinned axes zero.
++                let radius = 0.035 / decay;
++                self.columns.resize(origin.len(), 0);
++                self.choices.resize(origin.len(), [0; 2]);
++                for &j in axes {
++                    let column = (2 + word(rng) as usize % (2 * (Self::PROBES - 1))) as u8;
++                    self.columns[j] = column;
++                    let span = model.spans[j];
++                    let step = (span as f64 * radius).round() as u128;
++                    self.choices[j] = [
++                        origin[j].saturating_add(step).min(span),
++                        origin[j].saturating_sub(step),
++                    ];
+                 }
+-                self.center = Center::Measured(log.len());
+-                return Some(Visited::point(step));
+             }
+-            if self.preview && self.batch == Self::PREVIEW_BATCH && self.rows == Self::PREVIEW_ROWS
+-            {
+-                self.preview = false;
+-                if let Some(x) = self.step(axes, model, stride) {
+-                    return Some(Visited::point(x));
+-                }
+-            }
+-            let mask = (2 * self.rows + 1) as u8;
+-            // Only record probes. A provisional step must never become
+-            // an extra row of the transform.
+-            self.probes[self.rows] = log.len();
+-            self.rows += 1;
++            // The low bit of each signed Walsh column flips its sign.
++            let mask = (2 * row + 1) as u8;
+             let x = self
+                 .choices
+                 .iter()
+                 .zip(&self.columns)
+-                .map(|(pair, &column)| pair[((mask & column).count_ones() & 1) as usize])
++                .map(|(pair, &column)| {
++                    let side = (mask & column).count_ones() & 1;
++                    pair[side as usize]
++                })
+                 .collect();
+             return Some(Visited::point(x));
+         }
+-    }
+-
+-    fn step(&self, axes: &[usize], model: &Surrogate, stride: f64) -> Option<Vec<u128>> {
++        let mut x = origin.clone();
+         let mut values = [0.; Self::PROBES];
+-        let cost = |index: usize| model.observations[index].value;
+-        let base = cost(self.probes[0]);
+-        for (v, &i) in values.iter_mut().zip(&self.probes[..self.rows]) {
+-            *v = delta(cost(i), base);
+-        }
+-        if self.rows < Self::PROBES {
+-            // Mean-center the observed rows. Unseen rows contribute zero
+-            // to this provisional contrast, including for a constant cost.
+-            let mean = values.iter().sum::<f64>() / self.rows as f64;
+-            for v in &mut values[..self.rows] {
+-                *v -= mean;
+-            }
+-        }
+-        transform(&mut values);
++        walsh(&mut values, &log[first..]);
+         let downhill = |&axis: &usize| {
+             let column = self.columns[axis];
+             let contrast = values[(column >> 1) as usize];
+@@ -815,37 +681,34 @@
+                 contrast
+             }
+         };
++        // Limit the displacement norm, so its RMS per axis falls
++        // with the square root of the number of active coordinates.
+         let norm =
+             (axes.iter().map(downhill).map(|v| v * v).sum::<f64>() / Self::PROBES as f64).sqrt();
+         if norm == 0. {
+             return None;
+         }
+-        let mut x = self.center.input(model).to_vec();
+         for &j in axes {
+             let direction = downhill(&j);
+             let span = model.spans[j];
+-            x[j] = shifted(x[j], span, span as f64 * stride * direction / norm);
++            x[j] = shifted(x[j], span, span as f64 * (0.09 / decay) * direction / norm);
+         }
+-        Some(x)
++        Some(Visited::point(x))
+     }
+ }
+ 
+ fn walsh(values: &mut [f64], probes: &[Observation]) {
+-    debug_assert_eq!(probes.len(), values.len());
++    let rows = values.len();
++    debug_assert_eq!(probes.len(), rows);
++    debug_assert!(rows.is_power_of_two());
+     // Transform measured differences in O(rows log rows) using fixed
+     // scratch space. Subtract before converting large offsets to f64.
+     for (v, p) in values.iter_mut().zip(probes) {
+         *v = delta(p.value, probes[0].value);
+     }
+-    transform(values);
+-}
+-
+-fn transform(values: &mut [f64]) {
+-    let rows = values.len();
+-    debug_assert!(rows.is_power_of_two());
+     let mut half = 1;
+     while half < rows {
+-        for chunk in values.chunks_exact_mut(2 * half) {
++        for chunk in values[..rows].chunks_exact_mut(2 * half) {
+             let (left, right) = chunk.split_at_mut(half);
+             for (a, b) in left.iter_mut().zip(right) {
+                 (*a, *b) = (*a + *b, *a - *b);

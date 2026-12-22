@@ -1,0 +1,387 @@
+// Store every varying or potentially varying categorical input. The
+// only position information retained is for reading a new record.
+#[derive(Copy)]
+struct Channel {
+    column: usize,
+    scale: u64,
+    values: [u8; TRAIN_ROWS],
+}
+
+struct Bank {
+    used: usize,
+    items: [Channel; CANDIDATES],
+}
+
+fn store_value(channel: &mut Channel, i: usize, x: u8) {
+    if i < TRAIN_ROWS { channel.values[i] = x; }
+}
+
+fn value_at(channel: &Channel, i: usize) -> usize {
+    if i < TRAIN_ROWS { channel.values[i] as usize } else { 4 }
+}
+
+fn collect(bank: &mut Bank, count: usize, layout: u8) -> bool {
+    let mut slots = [[0usize; 32]; FIELDS];
+    if count > TRAIN_ROWS { return false; }
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for col in 0usize..FIELDS {
+            let mut x = row[col];
+            let mut scale = 1u64;
+            for j in 0usize..32 {
+                if x == 0 { break; }
+                let mut next = slots[col][j];
+                if next == 0 {
+                    let k = bank.used;
+                    if k >= CANDIDATES { return false; }
+                    bank.items[k].column = col;
+                    bank.items[k].scale = scale;
+                    next = k +% 1;
+                    slots[col][j] = next;
+                    bank.used = next;
+                }
+                let k = next -% 1;
+                if k >= CANDIDATES { return false; }
+                store_value(&mut bank.items[k], i, (x % 4) as% u8);
+                x = x / 4;
+                scale = scale *% 4;
+            }
+        }
+    }
+    true
+}
+
+struct Classes {
+    count: usize,
+    y: [usize; TRAIN_ROWS],
+}
+
+struct Shortlist {
+    used: usize,
+    index: [usize; SCREEN],
+    score: [u64; SCREEN],
+}
+
+// Each group contributes sum_k n_k^2 / n. The maximum is attained
+// only by groups with one observed class. Keep fractional precision.
+fn purity(bins: &[u64; 4]) -> u64 {
+    let mut n = 0u64;
+    let mut squares = 0u64;
+    for k in 0usize..4 {
+        let x = bins[k];
+        squares = squares +% x *% x;
+        n = n +% x;
+    }
+    if n == 0 { 0 } else { (squares *% 65536) / n }
+}
+
+fn marginal(channel: &Channel, labels: &Classes) -> u64 {
+    let mut bins = [[0u64; 4]; 4];
+    let n = labels.count;
+    if n > TRAIN_ROWS { return 0; }
+    for i in 0usize..n {
+        let x = channel.values[i] as usize;
+        let y = labels.y[i];
+        if x >= 4 || y >= 4 { return 0; }
+        let mut bin = bins[x];
+        bin[y] = bin[y] +% 1;
+        bins[x] = bin;
+    }
+    let mut total = 0u64;
+    for i in 0usize..4 { total = total +% purity(&bins[i]); }
+    total
+}
+
+fn screen(bank: &Bank, labels: &Classes, list: &mut Shortlist) {
+    let n = bank.used;
+    if n > CANDIDATES { return; }
+    for i in 0usize..n {
+        let score = marginal(&bank.items[i], &labels);
+        let mut pos = list.used;
+        if pos > SCREEN { return; }
+        for j in 0usize..SCREEN {
+            if pos == 0 { break; }
+            let prev = pos -% 1;
+            if prev >= SCREEN || list.score[prev] >= score { break; }
+            if pos < SCREEN {
+                list.index[pos] = list.index[prev];
+                list.score[pos] = list.score[prev];
+            }
+            pos = prev;
+        }
+        if pos < SCREEN {
+            list.index[pos] = i;
+            list.score[pos] = score;
+            if list.used < SCREEN { list.used = list.used +% 1; }
+        }
+    }
+}
+
+// Blocks exist only during feature selection. A block number denotes
+// records which agree on every channel chosen so far.
+struct Blocks {
+    size: usize,
+    group: [usize; TRAIN_ROWS],
+}
+
+const SLOTS: usize = TRAIN_ROWS * 4;
+
+fn refined_score(blocks: &Blocks, channel: &Channel, labels: &Classes) -> u64 {
+    let n = labels.count;
+    let limit = blocks.size *% 4;
+    if n > TRAIN_ROWS || limit > SLOTS { return 0; }
+    let mut bins = [[0u64; 4]; SLOTS];
+    for i in 0usize..n {
+        let x = blocks.group[i] *% 4 +% (channel.values[i] as usize);
+        let y = labels.y[i];
+        if x >= SLOTS || y >= 4 { return 0; }
+        let mut bin = bins[x];
+        bin[y] = bin[y] +% 1;
+        bins[x] = bin;
+    }
+    let mut score = 0u64;
+    for i in 0usize..limit { score = score +% purity(&bins[i]); }
+    score
+}
+
+#[derive(Copy)]
+struct Choice {
+    index: usize,
+    levels: [usize; 4],
+}
+
+struct Selection {
+    used: usize,
+    items: [Choice; TERMS],
+}
+
+fn split_blocks(blocks: &mut Blocks, channel: &Channel, choice: Choice, n: usize) -> bool {
+    let mut slots = [0usize; SLOTS];
+    let mut used = 0usize;
+    if n > TRAIN_ROWS { return false; }
+    for i in 0usize..n {
+        let x = channel.values[i] as usize;
+        if x >= 4 { return false; }
+        let slot = blocks.group[i] *% 4 +% choice.levels[x];
+        if slot >= SLOTS { return false; }
+        if slots[slot] == 0 {
+            used = used +% 1;
+            slots[slot] = used;
+        }
+        blocks.group[i] = slots[slot] -% 1;
+    }
+    blocks.size = used;
+    true
+}
+
+fn choose(bank: &Bank, labels: &Classes, selected: &mut Selection) -> bool {
+    let n = labels.count;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut counts = [0u64; 4];
+    for i in 0usize..n {
+        let y = labels.y[i];
+        if y >= 4 { return false; }
+        counts[y] = counts[y] +% 1;
+    }
+    let mut score = purity(&counts);
+    let goal = (n as u64) *% 65536;
+    if score == goal { return true; }
+    let mut list = Shortlist { used: 0, index: [0; SCREEN], score: [0; SCREEN] };
+    screen(&bank, &labels, &mut list);
+    let mut blocks = Blocks { size: 1, group: [0; TRAIN_ROWS] };
+    let length = list.used;
+    if length > SCREEN { return false; }
+    for step in 0usize..TERMS {
+        let mut best = CANDIDATES;
+        for j in 0usize..length {
+            let k = list.index[j];
+            if k >= CANDIDATES { return false; }
+            let candidate = if step == 0 { list.score[j] }
+                else { refined_score(&blocks, &bank.items[k], &labels) };
+            if candidate > score {
+                score = candidate;
+                best = k;
+                if score == goal { break; }
+            }
+        }
+        if best >= CANDIDATES { return false; }
+        let choice = Choice { index: best, levels: [0, 1, 2, 3] };
+        selected.items[step] = choice;
+        selected.used = step +% 1;
+        let ok = split_blocks(&mut blocks, &bank.items[best], choice, n);
+        if !ok { return false; }
+        if score == goal { return true; }
+    }
+    false
+}
+
+// Pool categories when their union still leaves one observed answer
+// per block. Recompute after each merge so the test covers all earlier
+// merges, including those made for other channels.
+fn consistent(bank: &Bank, labels: &Classes, selected: &Selection) -> bool {
+    let n = labels.count;
+    let width = selected.used;
+    if n > TRAIN_ROWS || width > TERMS { return false; }
+    let mut blocks = Blocks { size: 1, group: [0; TRAIN_ROWS] };
+    for t in 0usize..width {
+        let choice = selected.items[t];
+        if choice.index >= CANDIDATES { return false; }
+        let ok = split_blocks(&mut blocks, &bank.items[choice.index], choice, n);
+        if !ok { return false; }
+    }
+    let mut seen = [4usize; TRAIN_ROWS];
+    for i in 0usize..n {
+        let g = blocks.group[i];
+        if g >= TRAIN_ROWS { return false; }
+        if seen[g] != 4 && seen[g] != labels.y[i] { return false; }
+        seen[g] = labels.y[i];
+    }
+    true
+}
+
+fn pool(bank: &Bank, labels: &Classes, selected: &mut Selection) {
+    let width = selected.used;
+    if width > TERMS { return; }
+    for t in 0usize..width {
+        let mut c = selected.items[t];
+        for x in 1usize..4 {
+            for other in 0usize..x {
+                if c.levels[other] == other {
+                    c.levels[x] = other;
+                    selected.items[t] = c;
+                    if consistent(&bank, &labels, &selected) { break; }
+                    c.levels[x] = x;
+                    selected.items[t] = c;
+                }
+            }
+        }
+    }
+}
+
+// Multiclass perceptron. Raise the observed class and lower its
+// highest-scoring rival on a mistake or tie. Accept a head only
+// after an entire pass with strict winners and no weight changes.
+fn train_head(model: &mut Votes, h: usize, bank: &Bank,
+              labels: &Classes, selected: &Selection) -> bool {
+    let start = model.used;
+    let width = selected.used;
+    let n = labels.count;
+    if h >= 16 || start > TERMS || width > TERMS || n > TRAIN_ROWS { return false; }
+    if width > TERMS -% start { return false; }
+    let mut bias = [0i64; 4];
+    for t in 0usize..width {
+        let k = selected.items[t].index;
+        let slot = start +% t;
+        if k >= CANDIDATES || slot >= TERMS { return false; }
+        model.terms[slot] = Vote {
+            column: bank.items[k].column, scale: bank.items[k].scale, weights: [0; 16],
+        };
+    }
+    for pass in 0usize..EPOCHS {
+        let mut changed = false;
+        for i in 0usize..n {
+            let y = labels.y[i];
+            if y >= 4 { return false; }
+            let mut scores = bias;
+            let mut values = [0usize; TERMS];
+            for t in 0usize..width {
+                let choice = selected.items[t];
+                let k = choice.index;
+                let slot = start +% t;
+                if k >= CANDIDATES || slot >= TERMS { return false; }
+                let x = value_at(&bank.items[k], i);
+                if x >= 4 { return false; }
+                values[t] = choice.levels[x];
+                let term = model.terms[slot];
+                for c in 0usize..4 {
+                    let index = 4 *% x +% c;
+                    if index >= 16 { return false; }
+                    scores[c] = scores[c] +% term.weights[index];
+                }
+            }
+            let mut rival = (y +% 1) % 4;
+            for c in 0usize..4 {
+                if rival >= 4 { return false; }
+                if c != y && scores[c] > scores[rival] { rival = c; }
+            }
+            if rival >= 4 { return false; }
+            if scores[y] <= scores[rival] {
+                bias[y] = bias[y] +% 1;
+                bias[rival] = bias[rival] -% 1;
+                changed = true;
+                for t in 0usize..width {
+                    let slot = start +% t;
+                    if slot >= TERMS { return false; }
+                    let mut term = model.terms[slot];
+                    let choice = selected.items[t];
+                    for x in 0usize..4 {
+                        if choice.levels[x] == values[t] {
+                            let up = 4 *% x +% y;
+                            let down = 4 *% x +% rival;
+                            if up >= 16 || down >= 16 { return false; }
+                            term.weights[up] = term.weights[up] +% 1;
+                            term.weights[down] = term.weights[down] -% 1;
+                        }
+                    }
+                    model.terms[slot] = term;
+                }
+            }
+        }
+        if !changed {
+            let end = start +% width;
+            model.heads[h] = Head { start: start, end: end, bias: bias };
+            model.used = end;
+            return true;
+        }
+    }
+    false
+}
+
+struct FitReport {
+    candidates: usize,
+    learned: usize,
+    status: u8,
+}
+
+// 0 success, 1 input or storage limit, 2 selection stopped,
+// 3 no strict separation within the training budget.
+fn fit_report(model: &mut Votes, words: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> FitReport {
+    model.ready = false;
+    model.used = 0;
+    let mut report = FitReport { candidates: 0, learned: 0, status: 1 };
+    if count == 0 || count > TRAIN_ROWS { return report; }
+    let empty = Channel { column: 0, scale: 0, values: [0; TRAIN_ROWS] };
+    let mut bank = Bank { used: 0, items: [empty; CANDIDATES] };
+    let ok = collect(&mut bank, count, layout);
+    report.candidates = bank.used;
+    if !ok { return report; }
+    let mut unit = 1u64;
+    for h in 0usize..16 {
+        let mut labels = Classes { count: count, y: [0; TRAIN_ROWS] };
+        for i in 0usize..count { labels.y[i] = response(words[i], unit); }
+        let blank = Choice { index: 0, levels: [0; 4] };
+        let mut selected = Selection { used: 0, items: [blank; TERMS] };
+        let found = choose(&bank, &labels, &mut selected);
+        if !found {
+            report.status = 2;
+            return report;
+        }
+        if model.used > TERMS || selected.used > TERMS -% model.used { return report; }
+        pool(&bank, &labels, &mut selected);
+        let learned = train_head(&mut model, h, &bank, &labels, &selected);
+        if !learned {
+            report.status = 3;
+            return report;
+        }
+        report.learned = h +% 1;
+        unit = unit *% 2;
+    }
+    model.ready = true;
+    report.status = 0;
+    report
+}
+
+fn fit(model: &mut Votes, words: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let report = fit_report(&mut model, &words, count, layout);
+    report.status == 0
+}

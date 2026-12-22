@@ -1,0 +1,227 @@
+// y can remain negative, so the most negative multiplier is representable.
+// Orient the addend once, then double it as the multiplier is halved.
+fn multiply(a: i128, b: i128) -> Option<i128>
+    ensures match result { Some(z) => z == a * b, None => true, }
+{
+    if a == 0 { proof { assert a * b == 0; } return Some(0); }
+    if a == 1 { proof { assert a * b == b; } return Some(b); }
+    if a == -1 {
+        if b == i128::MIN { return None; }
+        proof { assert a * b == -b; }
+        return Some(0i128 - b);
+    }
+    let mut x = a;
+    if b < 0 {
+        if a == i128::MIN { return None; }
+        x = 0i128 - a;
+    }
+    proof { orient(a as int, x as int, b as int); }
+    let mut y = b;
+    let mut sum = 0i128;
+    while y != 0
+        invariant sum + x * magnitude(y as int) == a * b
+        decreases magnitude(y as int)
+    {
+        if y % 2 == 0 {
+            let h = y / 2;
+            let twice = match basis::add(x, x) { Some(d) => d, None => { return None; }, };
+            proof {
+                assert 2 * h == y;
+                assert magnitude(y as int) == 2 * magnitude(h as int);
+                doubled(x as int, twice as int, magnitude(y as int), magnitude(h as int));
+            }
+            x = twice;
+            y = h;
+        } else {
+            let next = if y > 0 { y - 1 } else { y + 1 };
+            let total = match basis::add(sum, x) { Some(d) => d, None => { return None; }, };
+            proof {
+                assert magnitude(y as int) == magnitude(next as int) + 1;
+                single(x as int, magnitude(y as int), magnitude(next as int));
+            }
+            sum = total;
+            y = next;
+        }
+    }
+    proof {
+        assert magnitude(y as int) == 0;
+        nothing(x as int, magnitude(y as int));
+        assert sum == a * b;
+    }
+    Some(sum)
+}
+
+pub fn bound(code: &[Op], width: usize) -> Option<usize> {
+    if code.len() == 0 || width == 0 || code[0].tag != 0 { return None; }
+    let mut i: usize = 0;
+    let mut b = width;
+    let mut length: usize = 1;
+    while i < code.len()
+        invariant i <= code.len() && width <= b
+        invariant b == limit(code, width as int, i as int)
+        invariant length == span(code, width as int, i as int)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        if op.tag > 3 || (op.tag != 0 && op.coefficient != 0) { return None; }
+        let cost = if op.tag == 0 { 0usize } else if op.tag == 3 { 1usize } else { width - 1 };
+        proof {
+            assert cost == weight(code[i].tag as int, width as int);
+        }
+        if op.tag == 0 { length = 1; }
+        else {
+            if cost > usize::MAX - length { return None; }
+            length = length + cost;
+        }
+        proof {
+            assert length == span(code, width as int, i + 1);
+            assert limit(code, width as int, i + 1) == (if b >= length { b as int } else { length as int });
+        }
+        if b < length { b = length; }
+        i = i + 1;
+    }
+    Some(b)
+}
+
+fn expression(code: &[Op], x: i128, y: i128, n: usize) -> Option<i128>
+    ensures match result {
+        Some(v) => v == apply(code, x as int, y as int, n as int),
+        None => true,
+    }
+{
+    let mut sum = 0i128;
+    let mut term = 0i128;
+    let mut i: usize = 0;
+    while i < code.len()
+        invariant i <= code.len()
+        invariant term == part(code, i as int, x as int, y as int, n as int, true)
+        invariant sum == part(code, i as int, x as int, y as int, n as int, false)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        if op.tag == 0 {
+            sum = match basis::add(sum, term) { Some(v) => v, None => { return None; }, };
+            term = op.coefficient;
+        } else {
+            let f = if op.tag == 1 { x } else if op.tag == 2 { y } else { n as i128 };
+            proof {
+                assert f == factor(op.tag as int, x as int, y as int, n as int);
+                assert part(code, i + 1, x as int, y as int, n as int, true) == term * f;
+            }
+            term = match multiply(term, f) { Some(v) => v, None => { return None; }, };
+        }
+        i = i + 1;
+    }
+    match basis::add(sum, term) { Some(v) => Some(v), None => None, }
+}
+
+// Both polynomials consume exactly the same previous state.
+pub fn run(initial: system::State, left: &[Op], right: &[Op], count: usize) -> Option<system::State> {
+    if let None = bound(&left, 1) { return None; }
+    if let None = bound(&right, 1) { return None; }
+    let mut x = initial.x;
+    let mut y = initial.y;
+    let mut n: usize = 0;
+    while n < count
+        invariant n <= count
+        invariant x == teacher(initial, left, right, n as int, true)
+        invariant y == teacher(initial, left, right, n as int, false)
+        decreases count - n
+    {
+        let a = match expression(&left, x, y, n) { Some(v) => v, None => { return None; }, };
+        let b = match expression(&right, x, y, n) { Some(v) => v, None => { return None; }, };
+        proof {
+            assert teacher(initial, left, right, n + 1, true) == apply(left, x as int, y as int, n as int);
+            assert teacher(initial, left, right, n + 1, false) == apply(right, x as int, y as int, n as int);
+        }
+        x = a;
+        y = b;
+        n = n + 1;
+    }
+    Some(system::State { x: x, y: y })
+}
+
+// Advance both difference rows together. This costs one pass per
+// transition and needs no allocation proportional to the degree bound.
+fn scan(code: &[Op], first: bool, x: &[i128], y: &[i128],
+        wx: &mut [i128], wy: &mut [i128]) -> bool
+    requires x.len() == y.len() && x.len() > 0 && x.len() == wx.len() && y.len() == wy.len()
+    ensures result ==> forall |j in 0..limit(code, x.len() as int, code.len() as int)|
+        residual(code, x, y, first, 0, j) == 0
+{
+    let checks = match bound(&code, x.len()) { Some(v) => v, None => { return false; }, };
+    let a = basis::predict(&x, 0, &mut wx);
+    if let None = a { return false; }
+    let b = basis::predict(&y, 0, &mut wy);
+    if let None = b { return false; }
+    let mut n: usize = 0;
+    while n < checks
+        invariant n <= checks && 0 < x.len() && x.len() == y.len()
+        invariant wx.len() == x.len() && wy.len() == y.len()
+        invariant forall |j in 0..wx.len()| wx[j] == basis::value(x, j, n as int)
+        invariant forall |j in 0..wy.len()| wy[j] == basis::value(y, j, n as int)
+        invariant forall |j in 0..n| residual(code, x, y, first, 0, j) == 0
+        decreases checks - n
+    {
+        proof {
+            assert wx[0] == basis::value(x, 0, n as int);
+            assert wy[0] == basis::value(y, 0, n as int);
+        }
+        let z = match expression(&code, wx[0], wy[0], n) {
+            Some(v) => v, None => { return false; },
+        };
+        proof { assert z == apply(code, basis::value(x, 0, n as int), basis::value(y, 0, n as int), n as int); }
+        let ax = basis::advance(&x, n, &mut wx);
+        if !ax { return false; }
+        let ay = basis::advance(&y, n, &mut wy);
+        if !ay { return false; }
+        let next = if first { wx[0] } else { wy[0] };
+        if next != z { return false; }
+        proof {
+            assert wx[0] == basis::value(x, 0, n + 1);
+            assert wy[0] == basis::value(y, 0, n + 1);
+            evaluate(code@, x@, y@, first, n as int);
+            assert residual(code, x, y, first, 0, n as int) == 0;
+            extend(code@, x@, y@, first, n as int);
+        }
+        n = n + 1;
+    }
+    true
+}
+
+pub fn proves(initial: system::State, left: &[Op], right: &[Op],
+              x: &[i128], y: &[i128], wx: &mut [i128], wy: &mut [i128]) -> bool {
+    if x.len() == 0 || x.len() != y.len() || x.len() != wx.len() || y.len() != wy.len() { return false; }
+    if x[0] != initial.x || y[0] != initial.y { return false; }
+    let ok = scan(&left, true, &x, &y, &mut wx, &mut wy);
+    if !ok { return false; }
+    let good = scan(&right, false, &x, &y, &mut wx, &mut wy);
+    good
+}
+
+pub fn discover(initial: system::State, left: &[Op], right: &[Op],
+                xs: &[i128], ys: &[i128], holdout: usize, x: &mut [i128], y: &mut [i128],
+                wx: &mut [i128], wy: &mut [i128]) -> bool {
+    let fitted = system::discover(&xs, &ys, holdout, &mut x, &mut y, &mut wx);
+    if !fitted { return false; }
+    let ok = proves(initial, &left, &right, &x, &y, &mut wx, &mut wy);
+    ok
+}
+
+pub fn forecast(initial: system::State, left: &[Op], right: &[Op],
+                x: &[i128], y: &[i128], count: usize, work: &mut [i128]) -> Option<system::State> {
+    proof { induction(initial, left@, right@, x@, y@, count as int); }
+    let out = system::forecast(&x, &y, count, &mut work);
+    match out { Some(v) => Some(v), None => None, }
+}
+
+#[test]
+fn rejects_wrong_initial_state() {
+    let code = [Op { tag: 0, coefficient: 1 }];
+    let c = [1i128];
+    let mut wx = [0i128];
+    let mut wy = [0i128];
+    let initial = system::State { x: 1, y: 2 };
+    let ok = proves(initial, &code, &code, &c, &c, &mut wx, &mut wy);
+    assert !ok;
+}

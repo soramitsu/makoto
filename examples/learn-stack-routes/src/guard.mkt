@@ -1,0 +1,205 @@
+pub fn credential(
+    lo: usize,
+    ptr: usize,
+    hi: usize,
+    residue: u32,
+    reciprocal: u32,
+    tag: u16,
+    matches: bool,
+) -> bool {
+    lo <= ptr && ptr < hi && residue < reciprocal && tag == 3 && matches
+}
+pub fn advice(length: usize, kind: u32) -> usize {
+    if length == 0 {
+        return 1;
+    }
+    if kind > 11 {
+        return 2;
+    }
+    0
+}
+pub fn descriptors(level: u32, pending: bool, masked: bool, still_pending: bool) -> usize {
+    if level == 4294967295 {
+        return 0;
+    }
+    if level != 0 || !pending {
+        return 3;
+    }
+    if masked || !still_pending {
+        return 4;
+    }
+    0
+}
+pub fn tracing(
+    enabled: bool,
+    class_byte: u8,
+    active: bool,
+    enabled_again: bool,
+    hook: bool,
+) -> usize {
+    if !enabled || class_byte == 7 {
+        return 5;
+    }
+    if (!active || !enabled_again) && !hook {
+        return 6;
+    }
+    0
+}
+pub fn self_id(thread: usize, output: usize) -> usize {
+    if thread != 0 && output != 0 {
+        return 7;
+    }
+    0
+}
+pub fn page(address: usize, shift: u32, map_shift: u8) -> bool {
+    shift == 4294967295 || (shift == 14 && map_shift == 14 && address >= 18446744073709535232)
+}
+pub fn prepost(flags: u32, valid_owner: bool, rejected: bool) -> usize {
+    if valid_owner && rejected && (flags / 16) % 4 == 1 {
+        return 8;
+    }
+    0
+}
+pub fn wait(
+    op: u32,
+    address: usize,
+    rejected: bool,
+    expected: usize,
+    observed: u32,
+    copy_ok: bool,
+) -> usize {
+    if op == 262146 {
+        if copy_ok && (observed as usize) != expected {
+            return 11;
+        }
+        return 0;
+    }
+    if op > 255 {
+        return 0;
+    }
+    if address == 0 || address % 4 != 0 || (op != 1 && op != 2 && op != 3 && op != 5 && op != 6) {
+        return 9;
+    }
+    if (op == 3 || op == 6) && rejected {
+        return 10;
+    }
+    0
+}
+pub fn wake(op: u32, address: usize, rejected: bool) -> usize {
+    if address == 0 {
+        return 12;
+    }
+    if (op == 3 || op == 6) && rejected {
+        return 13;
+    }
+    0
+}
+pub fn envelope(initial: usize, pad: usize, available: usize) -> bool {
+    pad <= 48 && available >= 624 && initial <= available - 624
+}
+
+pub fn copy_window(
+    out: usize,
+    low: usize,
+    high: usize,
+    zone_low: usize,
+    zone_high: usize,
+    present: bool,
+    unchanged: bool,
+) -> bool {
+    present
+        && unchanged
+        && low <= out
+        && out <= high
+        && 4 <= high - out
+        && (out < zone_low || out >= zone_high)
+}
+
+fn verified_owner(s: Ownership) -> bool
+    ensures result ==> valid(s)
+{
+    s.thread != 0
+        && credential(s.low, s.pointer, s.high, s.residue, s.reciprocal, s.tag, s.owner == s.thread)
+}
+fn verified_copy(a: usize, w: Window) -> bool
+    ensures result ==> valid_copy(a as int, w)
+{
+    a != 0
+        && a % 4 == 0
+        && a < 36028797018963968
+        && w.zone_low <= w.zone_high
+        && copy_window(w.output, w.low, w.high, w.zone_low, w.zone_high, w.present, w.unchanged)
+}
+pub fn select(e: Evidence) -> usize {
+    match e {
+        Evidence::Advice(n, op) => {
+            return advice(n, op);
+        },
+        Evidence::Descriptor(n, a, b, c) => {
+            return descriptors(n, a, b, c);
+        },
+        Evidence::Trace(x, op, a, b, c) => {
+            return tracing(x, op, a, b, c);
+        },
+        Evidence::Thread(t, out) => {
+            return self_id(t, out);
+        },
+        Evidence::Prepost(flags, s, a, shift, map) => {
+            return prepost(flags, verified_owner(s), page(a, shift, map));
+        },
+        Evidence::Wait(op, a, shift, map) => {
+            if op > 255 {
+                return 0;
+            }
+            let mode = wait(op, a, page(a, shift, map), 0, 0, false);
+            if mode == 9 {
+                return 9;
+            }
+            if mode == 10 {
+                return 10;
+            }
+            return 0;
+        },
+        Evidence::Mismatch(a, x, y, w) => {
+            if verified_copy(a, w) && x != (y as usize) {
+                return 11;
+            }
+            return 0;
+        },
+        Evidence::Wake(op, a, shift, map) => {
+            return wake(op, a, page(a, shift, map));
+        },
+        Evidence::Owner(s) => if verified_owner(s) { 14usize } else { 0usize },
+    }
+}
+fn observations() -> bool {
+    let mut s = Ownership {
+        low: 16,
+        pointer: 64,
+        high: 80,
+        residue: 2,
+        reciprocal: 3,
+        tag: 3,
+        owner: 8,
+        thread: 8,
+    };
+    let w = Window {
+        output: 32,
+        low: 16,
+        high: 36,
+        zone_low: 48,
+        zone_high: 80,
+        present: true,
+        unchanged: true,
+    };
+    let success = select(Evidence::Owner(s)) == 14
+        && select(Evidence::Prepost(16, s, 4096, 4294967295, 14)) == 8
+        && select(Evidence::Mismatch(4096, 3, 4, w)) == 11;
+    s.owner = 9;
+    success
+        && select(Evidence::Owner(s)) == 0
+        && select(Evidence::Prepost(16, s, 4096, 4294967295, 14)) == 0
+        && select(Evidence::Mismatch(4096, 3, 3, w)) == 0
+        && select(Evidence::Mismatch(4097, 3, 4, w)) == 0
+}
+example observations() admits true;

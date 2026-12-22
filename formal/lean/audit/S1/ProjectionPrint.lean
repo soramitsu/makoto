@@ -10,6 +10,7 @@ private def label (right : Bool) := if right then "f_right" else "f_left"
 
 def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.num n => "(" ++ toString n ++ " : Int)"
+  | _,.negSucc n => "(" ++ toString (Int.negSucc n) ++ " : Int)"
   | _,.iv n | _,.pv n | _,.bv n | _,.fv n | _,.ov n => (bs[n]?.map Prod.fst).getD "?"
   | _,.present a => wrap atom ("some " ++ a.render bs true)
   | _,.isSome a => wrap atom ("Option.isSome " ++ a.render bs true)
@@ -18,6 +19,12 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.flag b => toString b
   | _,.flagLt a b => wrap atom ("decide (" ++ a.render bs true ++ " < " ++ b.render bs true ++ ")")
   | _,.flagGt a b => wrap atom ("decide (" ++ a.render bs true ++ " > " ++ b.render bs true ++ ")")
+  | _,.flagLe a b => wrap atom ("decide (" ++ a.render bs true ++ " ≤ " ++ b.render bs true ++ ")")
+  | _,.flagGe a b => wrap atom ("decide (" ++ a.render bs true ++ " ≥ " ++ b.render bs true ++ ")")
+  | _,.flagIntEq a b => wrap atom ("decide (" ++ a.render bs true ++ " = " ++ b.render bs true ++ ")")
+  | _,.flagIntNe a b => wrap atom ("decide (" ++ a.render bs true ++ " ≠ " ++ b.render bs true ++ ")")
+  | _,.bnot a => wrap atom ("!" ++ a.render bs true)
+  | _,.mul a b => wrap atom (a.render bs true ++ " * " ++ b.render bs true)
   | _,.bound => "w0"
   | _,.field a r => a.render bs true ++ "." ++ label r
   | _,.put a r v => "({ " ++ a.render bs true ++ " with " ++ label r ++ " := " ++ v.render bs false ++ " })"
@@ -58,29 +65,29 @@ def Row.lines (r : Row) : List String :=
     "  (h" ++ toString (j+1) ++ " : " ++ t.render r.vars false ++ ") →\n"
   ("∀" ++ String.join args ++ ",\n") :: hs ++ ["  " ++ r.claim.render r.vars false]
 
-def Row.checked (r : Row) :=
+def Row.checked (r : Row) (signed : Bool := false) : Bool :=
   let ns := r.vars.map Prod.fst
   decide ns.Nodup && !ns.contains "w0" && !ns.contains "b0_b" &&
-  r.hyps.all (fun t => t.scoped r.vars false) && r.claim.scoped r.vars false
+  r.hyps.all (fun t => t.scoped r.vars false signed) && r.claim.scoped r.vars false signed
 
 structure Inventory where
   rules : Nat
   rows : List Row
   statements : List (List String)
 
-def Inventory.checked (v : Inventory) : Bool :=
-  v.rules == 2 && decide (v.rows.map Row.id).Nodup && v.rows.all Row.checked &&
+def Inventory.checked (v : Inventory) (signed : Bool := false) : Bool :=
+  v.rules == 2 && decide (v.rows.map Row.id).Nodup && v.rows.all (fun r => r.checked signed) &&
   v.statements == v.rows.map Row.lines
 
-theorem Inventory.printed {v : Inventory} (ok : v.checked = true) :
+theorem Inventory.printed {v : Inventory} {signed : Bool} (ok : v.checked signed = true) :
     v.statements = v.rows.map Row.lines := by
   simp only [checked,Bool.and_eq_true,beq_iff_eq] at ok
   exact ok.2
 
 theorem bad_binders :
-    E.scoped [("a",.pair)] false (.iv 0) = false ∧
-    E.scoped [("a",.bytes)] false (.bv 1) = false ∧
-    E.scoped [] false .bound = false ∧
-    E.scoped [] false (.every (.every (.lt .bound (.num 1)))) = false := by decide
+    E.scoped [("a",.pair)] false false (.iv 0) = false ∧
+    E.scoped [("a",.bytes)] false false (.bv 1) = false ∧
+    E.scoped [] false false .bound = false ∧
+    E.scoped [] false false (.every (.every (.lt .bound (.num 1)))) = false := by decide
 
 end Makoto.S1.Projection

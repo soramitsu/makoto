@@ -30,6 +30,8 @@ POSITIONS = {
     "os_read": "h out start n", "os_read_at": "h out start n pos",
     "os_recv": "h out start n deadline_ms", "os_random": "out n",
     "os_write": "h bytes start n", "os_send": "h bytes start n deadline_ms",
+    "os_tls_server": "h ca_pem cert_pem key_pem alpn deadline_ms",
+    "os_tls_server_no_client_auth": "h cert_pem key_pem alpn deadline_ms",
     "os_x25519_public": "sk out", "os_x25519_shared": "sk pk out",
     "os_mlkem768_public": "seed out", "os_mlkem768_decap": "seed ct out",
     "os_argon2id": "password n salt memory time_cost lanes out",
@@ -37,7 +39,6 @@ POSITIONS = {
     "os_chacha_seal": "key nonce aad an data n out",
     "os_chacha_open": "key nonce aad an data n out",
     "os_harden_process": "", "os_file_stat": "h out",
-    "os_tls_server_no_client_auth": "h cert_pem key_pem alpn deadline_ms",
     "os_tcp_nodelay": "h on", "os_unix_connect": "path n timeout_ms",
     "os_path_stat": "path n out", "os_signal_wait": "timeout_ms",
 }

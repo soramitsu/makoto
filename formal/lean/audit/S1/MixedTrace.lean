@@ -104,7 +104,7 @@ private def localDecl (n : String) (t : Schema.Ty) (ghost : Bool := false) :
 private def byteTy := Schema.Ty.Int .U8
 
 private def target : Schema.Func :=
-  ⟨⟨"main","receive"⟩,false,false,false,[],
+  ⟨⟨"main","receive"⟩,false,false,false,false,[],
     [⟨0,.Ref⟩,⟨1,.Value⟩,⟨2,.RefMut⟩,⟨3,.Ghost⟩,⟨4,.Value⟩,⟨5,.RefMut⟩],.Unit,
     [localDecl "a" byteTy,localDecl "b" (.Box byteTy),localDecl "c" byteTy,
      localDecl "g" .MathInt true,localDecl "d" byteTy,localDecl "e" (.Slice byteTy)],

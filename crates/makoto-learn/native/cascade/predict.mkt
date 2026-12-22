@@ -1,0 +1,60 @@
+// A rule maps a categorical observation to zero, one, continue (2)
+// or unknown (3). Each list terminates with an unconditional rule.
+#[derive(Copy)]
+struct Rule {
+    col: usize,
+    scale: u64,
+    action: [u8; 16],
+}
+
+fn fallback(value: u8) -> Rule {
+    Rule { col: 0, scale: 0, action: [value; 16] }
+}
+
+#[derive(Copy)]
+struct Cascade {
+    ready: bool,
+    used: usize,
+    ends: [usize; 32],
+    rules: [Rule; RULES],
+}
+
+fn empty_model() -> Cascade {
+    Cascade { ready: false, used: 0, ends: [0; 32], rules: [fallback(3); RULES] }
+}
+
+fn restore_rule(col: usize, scale: u64, code: u64) -> Rule {
+    let mut actions = [0u8; 16];
+    let mut remaining = code;
+    for j in 0usize..16 {
+        actions[j] = (remaining % 10) as% u8;
+        remaining = remaining / 10;
+    }
+    Rule { col: col, scale: scale, action: actions }
+}
+
+fn predict(model: &Cascade, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready || model.used > RULES { return None; }
+    let mut word = 0u32;
+    let mut start = 0usize;
+    for pos in 0usize..32 {
+        let end = model.ends[pos];
+        if end <= start || end > model.used || end > RULES { return None; }
+        let mut answer = 2u8;
+        for k in start..end {
+            let rule = model.rules[k];
+            let mut key = 0usize;
+            if rule.scale != 0 {
+                if rule.col >= FIELDS { return None; }
+                key = (row[rule.col] / rule.scale % 16) as% usize;
+            }
+            if key >= 16 { return None; }
+            answer = rule.action[key];
+            if answer != 2 { break; }
+        }
+        if answer > 1 { return None; }
+        word = word +% word +% (answer as u32);
+        start = end;
+    }
+    Some(word)
+}

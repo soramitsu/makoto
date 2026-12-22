@@ -1,0 +1,212 @@
+// All branch targets outside the comparison block have been retained.
+// No instruction other than the fallthrough predecessor can enter the
+// middle of the comparison and ordinary-return suffix.
+
+lemma side(i: int, k: int)
+    requires redirected(i, k)
+    ensures 2 <= i && i != 111 && 2 <= k && k != 112
+{}
+lemma adjacent(i: int, k: int)
+    requires 0 <= i && i < 145 && i != 112 && k == i + 1
+    ensures depth(k) == depth(i) + change(i)
+{
+    if i == 1 {} else if i == 111 {} else {}
+}
+
+lemma predecessor(d: int, limit: int, i: int, k: int)
+    requires edge(d, limit, i, k)
+    ensures k > i
+    ensures 94 <= k && k <= 112 ==> i == k - 1
+    ensures depth(k) == depth(i) + change(i)
+{
+    if k == i + 1 {
+        adjacent(i, k);
+    } else {
+        assert redirected(i, k);
+        side(i, k);
+        assert depth(k) == 128 && change(i) == 0 && depth(i) == 128;
+    }
+}
+
+lemma transfer(d: int, limit: int, i: int, k: int)
+    requires facts(d, limit, i) && edge(d, limit, i, k)
+    ensures facts(d, limit, k)
+{
+    predecessor(d, limit, i, k);
+    if k >= 97 && k <= 112 {
+        assert i == k - 1;
+        assert allowed(d, limit, i, k);
+        if i == 96 {} else if i == 99 {} else if i == 100 {} else {}
+    }
+}
+
+// Index n denotes the prefix ending at word h[n-1], before executing it.
+pub lemma prefix(d: int, limit: int, h: Seq<usize>, n: int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 146
+    requires forall |i in 1..n| edge(d, limit, h[i - 1] as int, h[i] as int)
+    ensures facts(d, limit, h[n - 1] as int)
+    ensures charged(h, n - 1) == depth(h[n - 1] as int)
+    ensures 0 <= charged(h, n - 1) && charged(h, n - 1) <= 128
+    ensures n <= h[n - 1] + 1 && n <= 146
+    decreases n
+{
+    if n > 1 {
+        prefix(d, limit, h, n - 1);
+        pair(d, limit, h, n, n - 1);
+        predecessor(d, limit, h[n - 2] as int, h[n - 1] as int);
+        transfer(d, limit, h[n - 2] as int, h[n - 1] as int);
+    }
+}
+
+// Locate each word of the contiguous suffix, including both fresh
+// reads. A path skipping one of those reads cannot justify a return.
+pub lemma suffix(d: int, limit: int, h: Seq<usize>, n: int, word_index: int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 146
+    requires forall |i in 1..n| edge(d, limit, h[i - 1] as int, h[i] as int)
+    requires 93 <= word_index && word_index <= h[n - 1] && h[n - 1] <= 112
+    ensures 0 <= n - 1 - h[n - 1] + word_index && n - 1 - h[n - 1] + word_index < n
+    ensures h[n - 1 - h[n - 1] + word_index] == word_index
+    decreases n
+{
+    if h[n - 1] != word_index {
+        assert n > 1;
+        pair(d, limit, h, n, n - 1);
+        predecessor(d, limit, h[n - 2] as int, h[n - 1] as int);
+        suffix(d, limit, h, n - 1, word_index);
+    }
+}
+
+pub lemma ordinary(d: int, limit: int, h: Seq<usize>, n: int)
+    requires 0 <= d && d <= 4294967295 && 0 <= limit && limit <= 4294967295
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h[n - 1] == 112
+    requires forall |i in 0..n| h[i] < 146
+    requires forall |i in 1..n| edge(d, limit, h[i - 1] as int, h[i] as int)
+    ensures nest::comparison(d, limit) && d < limit && limit < 4294967295
+    ensures n >= 20
+        && h[n - 20] == 93
+        && h[n - 19] == 94
+        && h[n - 17] == 96
+        && h[n - 14] == 99
+        && h[n - 13] == 100
+    ensures charged(h, n - 1) == 0 && charged(h, n) == 0
+{
+    prefix(d, limit, h, n);
+    suffix(d, limit, h, n, 93);
+    suffix(d, limit, h, n, 94);
+    suffix(d, limit, h, n, 96);
+    suffix(d, limit, h, n, 99);
+    suffix(d, limit, h, n, 100);
+    nest::below(d, limit);
+}
+
+pub lemma stack(
+    d: int,
+    limit: int,
+    h: Seq<usize>,
+    n: int,
+    live: int,
+    cap: int,
+    external: int,
+    active: int,
+)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 146
+    requires forall |i in 1..n| edge(d, limit, h[i - 1] as int, h[i] as int)
+    requires 0 <= live && 0 <= active && active <= external && live + 128 + external <= cap
+    requires active == 0 || opaque(h[n - 1] as int)
+    ensures live <= live + charged(h, n - 1) + active && live + charged(h, n - 1) + active <= cap
+    ensures h[n - 1] == 112 ==> live + charged(h, n - 1) + active == live
+    ensures active > 0 ==> charged(h, n - 1) == 128
+{
+    prefix(d, limit, h, n);
+    if active > 0 {
+        open_frame(h[n - 1] as int);
+    }
+}
+
+lemma pair(d: int, limit: int, h: Seq<usize>, n: int, j: int)
+    requires 1 <= j && j < n && n <= h.len()
+    requires forall |i in 1..n| edge(d, limit, h[i - 1] as int, h[i] as int)
+    ensures edge(d, limit, h[j - 1] as int, h[j] as int)
+{}
+
+lemma open_frame(i: int)
+    requires opaque(i)
+    ensures depth(i) == 128
+{
+    if i < 2 {} else if i == 112 {} else {}
+}
+
+lemma alternatives(i: int, k: int)
+    requires 0 <= i && i < 146 && 0 <= k && k < 146
+    ensures (alternate(i) == k) == redirected(i, k)
+{
+    if i < 79 {} else if i < 96 {} else if i <= 106 {} else {}
+}
+
+lemma grow(d: int, limit: int, h: Seq<usize>, j: int)
+    requires 1 <= j && j < h.len()
+    requires forall |i in 1..j| edge(d, limit, h[i - 1] as int, h[i] as int)
+    requires edge(d, limit, h[j - 1] as int, h[j] as int)
+    ensures forall |i in 1..j + 1| edge(d, limit, h[i - 1] as int, h[i] as int)
+{
+    assert forall |i in 1..j + 1| edge(d, limit, h[i - 1] as int, h[i] as int) by {
+        if i < j {
+            assert edge(d, limit, h[i - 1] as int, h[i] as int);
+        } else {
+            assert i == j;
+        }
+    };
+}
+
+lemma same_route(i: int, k: int, d: int, limit: int)
+    requires edge(0, 1, i, k) && nest::comparison(d, limit)
+    ensures edge(d, limit, i, k)
+{
+    if i == 96 {} else if i == 99 {} else if i == 100 {}
+}
+
+// A proof in both directions. Failure of a comparison rules out
+// reaching 112 along this path by ordinary, including at wraparound.
+pub lemma reuse(h: Seq<usize>, d: int, limit: int)
+    requires template(h)
+    requires 0 <= d && d <= 4294967295 && 0 <= limit && limit <= 4294967295
+    ensures (forall |i in 1..h.len()| edge(d, limit, h[i - 1] as int, h[i] as int))
+        == nest::comparison(d, limit)
+{
+    if nest::comparison(d, limit) {
+        assert forall |i in 1..h.len()| edge(d, limit, h[i - 1] as int, h[i] as int) by {
+            assert edge(0, 1, h[i - 1] as int, h[i] as int);
+            same_route(h[i - 1] as int, h[i] as int, d, limit);
+        };
+    } else if forall |i in 1..h.len()| edge(d, limit, h[i - 1] as int, h[i] as int) {
+        ordinary(d, limit, h, h.len());
+        assert false;
+    }
+}
+
+// As in prefix, with the origin of the current call at lo in a
+// concatenated record. No facts about preceding calls are required.
+pub lemma interval(d: int, limit: int, v: Seq<usize>, lo: int, hi: int)
+    requires 0 <= lo && lo < hi && hi <= v.len() && v[lo] == 0
+    requires forall |i in lo + 1..hi| edge(d, limit, v[i - 1] as int, v[i] as int)
+    ensures facts(d, limit, v[hi - 1] as int)
+    ensures charged(v, hi - 1) - charged(v, lo) == depth(v[hi - 1] as int)
+    decreases hi - lo
+{
+    if lo + 1 < hi {
+        interval(d, limit, v, lo, hi - 1);
+        pair_at(d, limit, v, lo, hi, hi - 1);
+        predecessor(d, limit, v[hi - 2] as int, v[hi - 1] as int);
+        transfer(d, limit, v[hi - 2] as int, v[hi - 1] as int);
+        assert charged(v, hi - 1) == charged(v, hi - 2) + change(v[hi - 2] as int);
+    }
+}
+
+lemma pair_at(d: int, limit: int, v: Seq<usize>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo < j && j < hi && hi <= v.len()
+    requires forall |i in lo + 1..hi| edge(d, limit, v[i - 1] as int, v[i] as int)
+    ensures edge(d, limit, v[j - 1] as int, v[j] as int)
+{}

@@ -1,0 +1,136 @@
+/// At n = 0 the entries are the coefficients in the Newton basis C(n,k).
+/// Each step simultaneously adds the next difference into each entry.
+/// The zero extension beyond the table makes the highest difference constant.
+pub spec fn value(c: Seq<i128>, k: int, n: int) -> int
+    decreases n
+{
+    if k < 0 || k >= c.len() { 0 }
+    else if n <= 0 { c[k] as int }
+    else { value(c, k, n - 1) + value(c, k + 1, n - 1) }
+}
+
+pub fn add(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x + y,
+        None => x + y < i128::MIN || x + y > i128::MAX,
+    };
+
+pub fn advance(coeff: &[i128], n: usize, work: &mut [i128]) -> bool
+    requires work.len() == coeff.len()
+    requires forall |k in 0..work.len()| work[k] == value(coeff, k, n as int)
+    ensures result ==> forall |k in 0..work.len()| work[k] == value(coeff, k, n + 1);
+
+pub fn predict(coeff: &[i128], count: usize, work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => v == value(coeff, 0, count as int)
+            && work.len() == coeff.len()
+            && (forall |k in 0..work.len()| work[k] == value(coeff, k, count as int)),
+        None => true,
+    };
+
+pub fn proves(base: i128, delta: &[i128], coeff: &[i128]) -> bool
+    ensures result ==> coeff.len() == delta.len() + 1
+    ensures result ==> coeff[0] == base
+    ensures result ==> forall |j in 0..delta.len()| coeff[j + 1] == delta[j];
+
+/// The teacher starts at base and adds the increment polynomial at each step.
+pub spec fn accumulated(base: int, delta: Seq<i128>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { base }
+    else { accumulated(base, delta, n - 1) + value(delta, 0, n - 1) }
+}
+
+/// All observations in the first n positions match, in order.
+pub spec fn explains(c: Seq<i128>, samples: Seq<i128>, n: int) -> bool
+    decreases n
+{
+    if n <= 0 { true } else if n > samples.len() { false } else {
+        explains(c, samples, n - 1) && samples[n - 1] == value(c, 0, n - 1)
+    }
+}
+
+/// Fit from counts 0..samples.len(), then independently check the update
+/// and replay all sample states. Only consume coeff after a true result.
+pub fn discover(base: i128, delta: &[i128], samples: &[i128],
+                coeff: &mut [i128], work: &mut [i128]) -> bool
+    ensures result ==> coeff.len() == delta.len() + 1
+    ensures result ==> work.len() == coeff.len() && samples.len() >= coeff.len()
+    ensures result ==> coeff[0] == base
+    ensures result ==> forall |j in 0..delta.len()| coeff[j + 1] == delta[j]
+    ensures result ==> explains(coeff, samples, samples.len() as int);
+
+/// Evaluate only the scalar. The workspace can be shorter than the table
+/// if it holds every relevant nonzero coefficient and all earlier columns.
+pub fn scalar(coeff: &[i128], count: usize, work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => v == value(coeff, 0, count as int),
+        None => true,
+    };
+
+example add(-4, 9) admits Some(5);
+example add(170141183460469231731687303715884105727, 1) admits None;
+example add(-170141183460469231731687303715884105728, -1) admits None;
+example add(0, -170141183460469231731687303715884105728) forbids None;
+
+example advance([5, -2, 1], 0, [5, -2, 1] => [3, -1, 1]) admits true;
+example advance([5, -2, 1], 0, [5, -2, 1] => [3, 0, 1]) forbids true;
+example advance([170141183460469231731687303715884105727, 1], 0,
+                [170141183460469231731687303715884105727, 1] => [170141183460469231731687303715884105727, 1]) admits false;
+
+example predict([5, -2, 1], 3, [0, 0, 0] => [2, 1, 1]) admits Some(2);
+example predict([5, -2, 1], 3, [0, 0, 0] => [2, 1, 1]) forbids Some(3);
+example predict([1, 1], 2, [7] => [7]) admits None;
+example predict([], 0, [] => []) admits None;
+example predict([170141183460469231731687303715884105727, 1], 1,
+                [0, 0] => [170141183460469231731687303715884105727, 1]) admits None;
+
+example proves(5, [-2, 1], [5, -2, 1]) admits true;
+example proves(5, [-2, 1], [5, 1, -2]) forbids true;
+example proves(5, [], []) forbids true;
+
+example discover(5, [-2, 1], [5, 3, 2, 2], [0, 0, 0] => [5, -2, 1],
+                 [0, 0, 0] => [2, 0, 1]) admits true;
+example discover(5, [-2, 1], [5, 3, 2, 2], [0, 0, 0] => [5, -2, 2],
+                 [0, 0, 0] => [2, 0, 1]) forbids true;
+example discover(9, [], [9, 9], [0] => [9], [0] => [9]) admits true;
+example discover(5, [-2, 1], [5, 3], [0, 0, 0] => [0, 0, 0], [7, 7, 7] => [7, 7, 7]) admits false;
+example discover(5, [-2, 1], [5, 3, 2, 1], [0, 0, 0] => [5, -2, 1], [0, 0, 0] => [2, 0, 1]) admits false;
+example discover(5, [-2, 2], [5, 3, 2, 2], [0, 0, 0] => [5, -2, 1], [0, 0, 0] => [0, 0, 0]) admits false;
+example discover(-170141183460469231731687303715884105728, [0],
+                 [-170141183460469231731687303715884105728, 0],
+                 [0, 0] => [-170141183460469231731687303715884105728, 0], [0, 0] => [0, 0]) admits false;
+
+example scalar([5, -2, 1], 3, [0, 0, 0] => [2, 0, 1]) admits Some(2);
+example scalar([5, -2, 1], 3, [0, 0, 0] => [2, 0, 1]) forbids Some(3);
+example scalar([2, 1, 0, 0], 2, [0, 0] => [4, 1]) admits Some(4);
+example scalar([2, 1, 7], 1, [0, 0] => [3, 1]) admits Some(3);
+example scalar([7, 0, 0], 1, [] => []) admits Some(7);
+example scalar([1, 2], 1, [0] => [0]) admits None;
+
+/// Each returned value agrees with the teacher at the requested count.
+pub fn certified(base: i128, delta: &[i128], coeff: &[i128],
+                 count: usize, work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => v == accumulated(base as int, delta, count as int),
+        None => true,
+    };
+
+example certified(5, [-2, 1], [5, -2, 1], 3, [0, 0, 0] => [2, 0, 1]) admits Some(2);
+example certified(5, [-2, 1], [5, -2, 1], 3, [0, 0, 0] => [2, 0, 1]) forbids Some(3);
+example certified(5, [-2, 1], [5, -2, 0], 3, [0, 0, 0] => [0, 0, 0]) admits None;
+
+// Learn n^5 on counts 0 through 5 and predict a later value.
+example discover(0, [1, 30, 150, 240, 120], [0, 1, 32, 243, 1024, 3125],
+                 [0, 0, 0, 0, 0, 0] => [0, 1, 30, 150, 240, 120],
+                 [0, 0, 0, 0, 0, 0] => [3125, 2101, 1320, 750, 360, 120]) admits true;
+example certified(0, [1, 30, 150, 240, 120], [0, 1, 30, 150, 240, 120], 6,
+                  [0, 0, 0, 0, 0, 0] => [7776, 4651, 2550, 1230, 480, 120]) admits Some(7776);
+
+// The second updated difference overflows, but the first result does not use it.
+example predict([0, 1, 170141183460469231731687303715884105727], 1,
+                [0, 0, 0] => [1, 1, 170141183460469231731687303715884105727]) admits None;
+example scalar([0, 1, 170141183460469231731687303715884105727], 1,
+               [0, 0] => [1, 1]) admits Some(1);
+example scalar([170141183460469231731687303715884105727, 1], 1,
+               [0, 0] => [170141183460469231731687303715884105727, 1]) admits None;

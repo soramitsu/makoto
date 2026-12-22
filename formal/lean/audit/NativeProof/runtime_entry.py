@@ -8,18 +8,25 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 from runtime_arithmetic import block
 from runtime_frames import check_frames, compact, exact as frame_method
+from runtime_rvalues import RVALUE_SIGNATURE
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 
-# Shared with the token-based check of the complete machine initializer.
+# Shared with the token-based checks of the complete initializers.
+INTERPRETER_INIT = """Interpreter { program, limits: Limits::default(), explicit_call_depth: false,
+    check_contracts: true, constants: OnceLock::new(), coverage: None, options: RunOptions::default(), }"""
+MACHINE_FROM_API = """let mut machine = exec::Machine::with_options(
+    self.program, self.limits, self.check_contracts, self.coverage(), &self.options);
+    machine.explicit_call_depth = self.explicit_call_depth;
+    machine"""
 MACHINE_INIT = """
         let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
         Machine{p,limits,explicit_call_depth:true,check,reduction:None,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
             steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
             memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
-            alloc_failure:options.alloc_failure,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
+            alloc_failure:options.alloc_failure,failure_positions:None,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
             allocations:0,layouts:crate::layout::Layouts::default(),
             world:options.world.clone(),world_pos:crate::world::Cursor::default(),
             sched:Sched::new(options.sched_seed),cur:TaskMeta::main(),}
@@ -53,9 +60,9 @@ def lift(machine, api, value, kernel):
         if prm.mode==ParamMode::Ghost{slots.push(Slot::Ghost(g.next().cloned().unwrap_or(SpecValue::Unit)));}
         else{let v=a.next().unwrap_or(&Value::Unit);
         if !fits(p,v,ty){return Err(Error::BadArguments(format!("argument {k} of {} does not fit its type",func.name)));}
-        slots.push(if prm.mode == ParamMode::Ref && matches!(v,Value::Struct(..)) {
-             Slot::Borrowed(v)
-        } else { Slot::Val(v.clone()) });}} Ok(slots)
+        slots.push(if prm.mode==ParamMode::Ref && matches!(v,Value::Struct(..)){
+            Slot::Borrowed(v)
+        }else{Slot::Val(v.clone())});}} Ok(slots)
         """,
     )
     exact(
@@ -70,8 +77,7 @@ def lift(machine, api, value, kernel):
     exact(
         api,
         "fn machine(&self) -> exec::Machine<'_> {",
-        """let mut machine=exec::Machine::with_options(self.program,self.limits,self.check_contracts,self.coverage(),&self.options);
-        machine.explicit_call_depth=self.explicit_call_depth;machine""",
+        MACHINE_FROM_API,
     )
     exact(
         api,
@@ -106,10 +112,7 @@ def lift(machine, api, value, kernel):
         makoto_validate::validate_partial(program).map_err(Error::IllFormed)?;
         Ok(Self::unvalidated(program))
     """)
-    frame_method(api, "fn unvalidated(program:", """
-        Interpreter{program,limits:Limits::default(),explicit_call_depth:false,check_contracts:true,constants:OnceLock::new(),
-        coverage:None,options:RunOptions::default(),}
-    """)
+    frame_method(api, "fn unvalidated(program:", INTERPRETER_INIT)
     frame_method(api, "fn coverage(&self)", "self.coverage.as_ref()")
     frame_method(machine, "fn with_options(", MACHINE_INIT)
     # Entry starts at depth zero. The single-task fragment cannot switch.
@@ -141,7 +144,7 @@ def lift(machine, api, value, kernel):
             "",
         ),
         (
-            "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {",
+            RVALUE_SIGNATURE,
             "",
             "match rv {",
             ".map(Slot::Val)",
@@ -150,8 +153,9 @@ def lift(machine, api, value, kernel):
         contents = block(machine, signature)[len(signature) : -1]
         if compact(contents) != compact(prefix + block(contents, dispatch) + suffix):
             raise ValueError("changed execution before or after the Core opcode")
-    # CoreDecode.type admits only scalar, word array and word slice locals.
-    # No such argument can enter the indirect child queue or yield a struct.
+    # The kernel gets two arrays and a scalar. No input can enter the
+    # borrowed-struct branch or append an indirect child to the work list.
+    # Check the driver and the arms together, including each scalar element.
     exact(value, "pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {", """
         let mut pending = Vec::new();
         if !shape(p, v, t, &mut pending) { return false; }
@@ -160,46 +164,46 @@ def lift(machine, api, value, kernel):
         }
         true
     """)
-    exact(value, "fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {", """
-        match (strip(p,t),v) {
-            (Ty::Unit,Value::Unit)|(Ty::Bool,Value::Bool(_)) => true,
-            (Ty::Int(it),Value::Int(x,vt)) => it==vt && it.contains(*x),
-            (Ty::Int(it),Value::Big(x,vt)) => it==vt && it.contains_big(x) && x.to_i128().is_none(),
-            (Ty::Enum(id),Value::Enum(id2,i)) => {
-                id==id2 && matches!(p.types.get(id.index()),Some(TypeDef::Enum(e))
-                    if (*i as usize)<e.variants.len() && e.payload(*i).is_empty())
-            }
-            (Ty::Enum(id),Value::Variant(id2,i,xs)) => {
-                id==id2 && !xs.is_empty() && matches!(p.types.get(id.index()),Some(TypeDef::Enum(e))
-                    if (*i as usize)<e.variants.len() && e.payload(*i).len()==xs.len()
-                    && e.payload(*i).iter().zip(xs).all(|(t,x)| shape(p,x,t,pending)))
-            }
-            (Ty::Array(e,n),Value::Array(xs)) => xs.len()==*n as usize && xs.iter().all(|x|shape(p,x,e,pending)),
-            (Ty::Slice(e),Value::Array(xs)) => xs.iter().all(|x|shape(p,x,e,pending)),
-            (Ty::Vec(e),Value::Vec(xs,cap)) => { pending.push((xs,e)); xs.len() as u64 <= *cap }
-            (Ty::Box(e),Value::Box(x)) => { pending.push((std::slice::from_ref(x.as_ref()),e)); true }
-            (Ty::Shared(e),Value::Shared(x)) => { pending.push((std::slice::from_ref(x.as_ref()),e)); true }
-            (Ty::Mutex(_),Value::Mutex(_))|(Ty::Atomic(_),Value::Atomic(_))|(Ty::Task(_),Value::Task(_)) => true,
-            (Ty::Option(e),Value::Option(o)) => o.as_ref().is_none_or(|x|shape(p,x,e,pending)),
-            (Ty::Struct(id),Value::Struct(id2,xs)) => {
-                id==id2 && matches!(p.types.get(id.index()),Some(TypeDef::Struct(s))
-                    if s.fields.len()==xs.len() && s.fields.iter().zip(xs).all(|(f,x)|shape(p,x,&f.ty,pending)))
-            }
-            _ => false,
-        }
-    """)
     exact(value, "pub(crate) fn strip<'t>(p: &'t Program, t: &'t Ty) -> &'t Ty {", """
-        let mut cur=t;
-        for _ in 0..=p.types.len(){
-            match cur{
-                Ty::Refined(id)=>match p.types.get(id.index()){
-                    Some(TypeDef::Refine(r))=>cur=&r.base,
-                    _=>return cur,
+        let mut cur = t;
+        for _ in 0..=p.types.len() {
+            match cur {
+                Ty::Refined(id) => match p.types.get(id.index()) {
+                    Some(TypeDef::Refine(r)) => cur = &r.base,
+                    _ => return cur,
                 },
-                _=>return cur,
+                _ => return cur,
             }
         }
         cur
+    """)
+    exact(value, "fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {", """
+        match (strip(p, t), v) {
+            (Ty::Unit, Value::Unit) | (Ty::Bool, Value::Bool(_)) => true,
+            (Ty::Int(it), Value::Int(x, vt)) => it == vt && it.contains(*x),
+            (Ty::Int(it), Value::Big(x, vt)) => it == vt && it.contains_big(x) && x.to_i128().is_none(),
+            (Ty::Enum(id), Value::Enum(id2, i)) => {
+                id == id2 && matches!(p.types.get(id.index()), Some(TypeDef::Enum(e))
+                    if (*i as usize) < e.variants.len() && e.payload(*i).is_empty())
+            }
+            (Ty::Enum(id), Value::Variant(id2, i, xs)) => {
+                id == id2 && !xs.is_empty() && matches!(p.types.get(id.index()), Some(TypeDef::Enum(e))
+                    if (*i as usize) < e.variants.len() && e.payload(*i).len() == xs.len()
+                        && e.payload(*i).iter().zip(xs).all(|(t, x)| shape(p, x, t, pending)))
+            }
+            (Ty::Array(e, n), Value::Array(xs)) => xs.len() == *n as usize && xs.iter().all(|x| shape(p, x, e, pending)),
+            (Ty::Slice(e), Value::Array(xs)) => xs.iter().all(|x| shape(p, x, e, pending)),
+            (Ty::Vec(e), Value::Vec(xs, cap)) => { pending.push((xs, e)); xs.len() as u64 <= *cap }
+            (Ty::Box(e), Value::Box(x)) => { pending.push((std::slice::from_ref(x.as_ref()), e)); true }
+            (Ty::Shared(e), Value::Shared(x)) => { pending.push((std::slice::from_ref(x.as_ref()), e)); true }
+            (Ty::Mutex(_), Value::Mutex(_)) | (Ty::Atomic(_), Value::Atomic(_)) | (Ty::Task(_), Value::Task(_)) => true,
+            (Ty::Option(e), Value::Option(o)) => o.as_ref().is_none_or(|x| shape(p, x, e, pending)),
+            (Ty::Struct(id), Value::Struct(id2, xs)) => {
+                id == id2 && matches!(p.types.get(id.index()), Some(TypeDef::Struct(s))
+                    if s.fields.len() == xs.len() && s.fields.iter().zip(xs).all(|(f, x)| shape(p, x, &f.ty, pending)))
+            }
+            _ => false,
+        }
     """)
     # The host sees one distinguished successful variant. Pin the complete
     # conversion from its returned outcome; every other variant is an error.
@@ -217,11 +221,14 @@ def lift(machine, api, value, kernel):
         r"self.steps\+=1;ifself.steps(>=|>)self.limits.max_steps\{returnErr\(Abort::Limit\(ResourceLimit::Steps\(self.limits.max_steps\)\)\);\}Ok\(\(\)\)",
         body(machine, "fn tick(&mut self) -> X<()> {"),
     )
-    depth = re.findall(
+    # check_frames verifies depth = frames.len() + folds.depth() and the
+    # fold dispatch. Ordinary calls always apply the depth gate, even with
+    # the default limit, independently of the specialized fold policy.
+    depth = re.fullmatch(
         r"ifdepth(>=|>)self\.limits\.max_call_depthasusize\{returnErr\(Abort::Limit\(ResourceLimit::CallDepth\(self\.limits\.max_call_depth\)\)\);\}frames\.push\(\*callee\);",
-        compact(machine),
+        body(machine, "Step::Call(callee) => {"),
     )
-    if not tick or len(depth) != 1:
+    if not tick or not depth:
         raise ValueError("unsupported step or call-depth check")
     defaults = [
         re.findall(rf"{field}:\s*([\d_]+),", api)
@@ -229,7 +236,7 @@ def lift(machine, api, value, kernel):
     ]
     if any(len(vals) != 1 for vals in defaults):
         raise ValueError("unsupported default limits")
-    return (tuple(int(vals[0]) for vals in defaults), tick[1], depth[0])
+    return (tuple(int(vals[0]) for vals in defaults), tick[1], depth[1])
 
 
 def main():
@@ -261,6 +268,14 @@ def main():
                                    "xs.len() == *n as usize"), kernel),
         (machine.replace("reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),"), api, value, kernel),
         (machine.replace("layouts: crate::layout::Layouts::default(),", ""), api, value, kernel),
+        (machine.replace("failure_positions: None,", ""), api, value, kernel),
+        (machine.replace("matches!(v, Value::Struct(..))", "matches!(v, Value::Array(..))"), api, value, kernel),
+        (machine, api.replace("machine.explicit_call_depth = self.explicit_call_depth;", ""), value, kernel),
+        (machine.replace("if depth >= self.limits.max_call_depth as usize",
+                         "if self.explicit_call_depth && depth >= self.limits.max_call_depth as usize"),
+         api, value, kernel),
+        (machine, api, value.replace("(Ty::Slice(e), Value::Array(xs)) => xs.iter().all(|x| shape(p, x, e, pending))",
+                                     "(Ty::Slice(e), Value::Array(xs)) => true"), kernel),
         (
             machine.replace(
                 "Outcome::Fault(fault), Vec::new()",

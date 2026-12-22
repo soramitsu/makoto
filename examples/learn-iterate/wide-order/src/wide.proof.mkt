@@ -1,0 +1,284 @@
+lemma get(log: Seq<u64>, p: int, t: int, k: int)
+    requires 1 <= p && p + t <= log.len() && 0 <= k && k < t
+    requires common(log, p, t)
+    ensures equal(log, p, k)
+    decreases t - k
+{
+    if k + 1 < t {
+        get(log, p, t - 1, k);
+    }
+}
+
+lemma reuse(log: Seq<u64>, a: int, b: int, u: int, v: int, t: int)
+    requires 1 <= a && 1 <= b && 0 <= t && t <= v && b + t <= u
+    requires a + u <= log.len() && b + v <= log.len()
+    requires common(log, a, u) && common(log, b, v)
+    ensures common(log, a + b, t)
+    decreases t
+{
+    if t > 0 {
+        reuse(log, a, b, u, v, t - 1);
+        get(log, a, u, b + t - 1);
+        get(log, b, v, t - 1);
+        assert equal(log, a + b, t - 1);
+    }
+}
+// A collision forces equal emissions until the log ends.
+lemma collision(
+    log: Seq<u64>,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+    i: int,
+    j: int,
+)
+    requires explains(log, path, next, emit, h)
+    requires 0 <= i && i < j && j < path.len() && path[i] == path[j]
+    ensures common(log, j - i, log.len() - j)
+    decreases log.len() - j
+{
+    assert recorded(log, path, next, emit, h, i);
+    assert recorded(log, path, next, emit, h, j);
+    if j + 1 < log.len() {
+        assert recorded(log, path, next, emit, h, i + 1);
+        assert recorded(log, path, next, emit, h, j + 1);
+        assert path[i + 1] == path[j + 1];
+        collision(log, path, next, emit, h, i + 1, j + 1);
+    }
+    assert log[i] == log[j];
+    assert equal(log, j - i, log.len() - j - 1);
+}
+
+lemma fetch(log: Seq<u64>, z: Seq<usize>, limit: int, p: int)
+    requires ranked(log, z, limit) && 1 <= p && p < log.len()
+    ensures longest(log, p, z[p] as int) && z[p] <= limit
+{
+    assert longest(log, p, z[p] as int) && z[p] <= limit;
+}
+
+pub lemma apart(
+    log: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+    i: int,
+    j: int,
+)
+    requires ranked(log, z, log.len() - d) && d <= log.len()
+    requires explains(log, path, next, emit, h) && 0 <= i && i < j && j < d
+    ensures path[i] != path[j]
+{
+    if path[i] == path[j] {
+        collision(log, path, next, emit, h, i, j);
+        let p = j - i;
+        fetch(log, z, log.len() - d, p);
+        get(log, p, log.len() - j, z[p] as int);
+    }
+}
+lemma unchanged(path: Seq<usize>, i: int, b: int)
+    requires 0 < i && i <= path.len() && path[i - 1] != b
+    requires count(path, i - 1, b + 1) == count(path, i - 1, b)
+    ensures count(path, i, b + 1) == count(path, i, b)
+{
+    if path[i - 1] < b {
+        assert path[i - 1] < b + 1;
+    } else {
+        assert path[i - 1] >= b + 1;
+    }
+}
+
+lemma alone(
+    log: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+    j: int,
+    b: int,
+    i: int,
+)
+    requires ranked(log, z, log.len() - d) && 0 < d && d <= log.len()
+    requires explains(log, path, next, emit, h)
+    requires 0 <= i && i <= j && j < d && path[j] == b
+    ensures count(path, i, b + 1) == count(path, i, b)
+    decreases i
+{
+    if i > 0 {
+        alone(log, z, d, path, next, emit, h, j, b, i - 1);
+        apart(log, z, d, path, next, emit, h, i - 1, j);
+        unchanged(path, i, b);
+    }
+}
+
+lemma room(
+    log: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+    a: int,
+    b: int,
+)
+    requires ranked(log, z, log.len() - d) && 0 < d && d <= log.len()
+    requires explains(log, path, next, emit, h)
+    requires 0 <= a && a <= d
+    ensures count(path, a, b + 1) <= count(path, a, b) + 1
+    decreases a
+{
+    if a > 0 {
+        if path[a - 1] == b {
+            alone(log, z, d, path, next, emit, h, a - 1, b, a - 1);
+            plus(path, a, b);
+        } else {
+            room(log, z, d, path, next, emit, h, a - 1, b);
+            no_more(path, a, b);
+        }
+    }
+}
+
+lemma bound(
+    log: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+    b: int,
+)
+    requires ranked(log, z, log.len() - d) && 0 < d && d <= log.len()
+    requires explains(log, path, next, emit, h)
+    requires b >= 0
+    ensures count(path, d, b) <= count(path, d, 0) + b
+    decreases b
+{
+    if b > 0 {
+        bound(log, z, d, path, next, emit, h, b - 1);
+        room(log, z, d, path, next, emit, h, d, b - 1);
+    }
+}
+
+lemma total(log: Seq<u64>, path: Seq<usize>, next: Seq<usize>, emit: Seq<u64>, h: int, a: int)
+    requires explains(log, path, next, emit, h) && 0 <= a && a <= path.len()
+    ensures count(path, a, emit.len()) == a && count(path, a, 0) == 0
+    decreases a
+{
+    if a > 0 {
+        total(log, path, next, emit, h, a - 1);
+        assert recorded(log, path, next, emit, h, a - 1);
+    }
+}
+
+// The first d sampled states must all differ. Count at most one
+// occurrence of each rival state among these positions.
+pub lemma minimum(
+    log: Seq<u64>,
+    z: Seq<usize>,
+    f: Orbit,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+)
+    requires learned(log, z, f) && explains(log, path, next, emit, h)
+    ensures f.states <= emit.len()
+{
+    let d = f.states as int;
+    bound(log, z, d, path, next, emit, h, emit.len());
+    total(log, path, next, emit, h, d);
+}
+lemma merge(log: Seq<u64>, z: Seq<usize>, p: int)
+    requires 1 <= p && p < z.len()
+    requires forall |k in 1..p| longest(log, k, z[k] as int)
+    requires longest(log, p, z[p] as int)
+    ensures forall |k in 1..p + 1| longest(log, k, z[k] as int)
+{
+    assert forall |k in 1..p + 1| longest(log, k, z[k] as int) by {
+        if k < p {
+            assert longest(log, k, z[k] as int);
+        } else {
+            assert k == p;
+        }
+    };
+}
+
+lemma plus(path: Seq<usize>, a: int, b: int)
+    requires 0 < a && a <= path.len() && path[a - 1] == b
+    requires count(path, a - 1, b + 1) == count(path, a - 1, b)
+    ensures count(path, a, b + 1) <= count(path, a, b) + 1
+{
+    assert slot(path, a - 1) == b;
+}
+lemma no_more(path: Seq<usize>, a: int, b: int)
+    requires 0 < a && a <= path.len() && path[a - 1] != b
+    requires count(path, a - 1, b + 1) <= count(path, a - 1, b) + 1
+    ensures count(path, a, b + 1) <= count(path, a, b) + 1
+{
+    assert slot(path, a - 1) != b;
+    if slot(path, a - 1) > b {
+        assert slot(path, a - 1) >= b + 1;
+    }
+}
+lemma equivalence(log: Seq<u64>, z: Seq<usize>, d: int, p: int)
+    requires ranked(log, z, log.len() - d) && 0 < d && d <= log.len()
+    requires 1 <= p && p <= d && p < log.len()
+    ensures (z[p] == log.len() - d) == fits(log, d, d - p)
+{
+    fetch(log, z, log.len() - d, p);
+    if z[p] < log.len() - d && common(log, p, log.len() - d) {
+        get(log, p, log.len() - d, z[p] as int);
+    }
+}
+lemma straight(d: int, a: int, i: int)
+    requires 0 <= a && a < d && 0 <= i && i < d
+    ensures run_at(d, a, i) == i
+    decreases i
+{
+    if i > 0 {
+        straight(d, a, i - 1);
+    }
+}
+lemma cycle(d: int, a: int, i: int)
+    requires 0 <= a && a < d && d <= i
+    ensures run_at(d, a, i) == run_at(d, a, i - d + a)
+    decreases i - d
+{
+    if i == d {
+        straight(d, a, d - 1);
+        straight(d, a, a);
+    } else {
+        cycle(d, a, i - 1);
+    }
+}
+pub lemma replay(log: Seq<u64>, d: int, a: int, i: int)
+    requires fits(log, d, a) && 0 <= i && i < log.len()
+    ensures 0 <= run_at(d, a, i) && run_at(d, a, i) < d
+    ensures log[run_at(d, a, i)] == log[i]
+    decreases i
+{
+    if i >= d {
+        cycle(d, a, i);
+        replay(log, d, a, i - d + a);
+        get(log, d - a, log.len() - d, log.len() - 1 - i);
+        assert log[i - d + a] == log[i];
+    } else {
+        straight(d, a, i);
+    }
+}
+
+pub lemma future(log: Seq<u64>, d: int, a: int)
+    requires fits(log, d, a)
+    ensures 0 <= run_at(d, a, log.len()) && run_at(d, a, log.len()) < d
+    ensures log[run_at(d, a, log.len())] == log[log.len() - d + a]
+{
+    cycle(d, a, log.len());
+    replay(log, d, a, log.len() - d + a);
+}

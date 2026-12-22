@@ -1,0 +1,184 @@
+use system::State;
+use law::Op;
+use orbits::Orbit;
+
+const PAIRS: usize = 16;
+
+// Independent residue formulas for the two recurrences.
+fn truth(signed: bool, n: usize) -> State {
+    if signed {
+        let r = n % 4;
+        let x = if r == 0 || r == 3 { 1i128 } else { -1i128 };
+        let y = if r < 2 { -1i128 } else { 1i128 };
+        return State { x: x, y: y };
+    }
+    if n == 0 { return State { x: 0, y: 0 }; }
+    if n % 3 == 1 { return State { x: 0, y: 1 }; }
+    if n % 3 == 2 { return State { x: 1, y: 1 }; }
+    State { x: 1, y: 0 }
+}
+
+fn agrees(observed: Option<State>, expected: State) -> bool {
+    match observed { Some(z) => z.x == expected.x && z.y == expected.y, None => false, }
+}
+
+fn validate(signed: bool, states: &[State], left: &[Op], right: &[Op], orbit: Orbit) -> bool
+    requires states.len() == 4
+{
+    let entry = if signed { 0usize } else { 1usize };
+    if orbit.size != 4 || orbit.entry != entry { return false; }
+    // Both short prefixes omit a necessary state and cannot close the orbit.
+    let broken = periodic::discover(&states[0..3], &left, &right);
+    if broken.size != 0 { return false; }
+    if let Some(v) = periodic::forecast(&states, broken, 1) { return false; }
+    if let Some(v) = periodic::forecast(&states[0..3], orbit, 1) { return false; }
+    if let Some(v) = periodic::forecast(&states, Orbit { size: 4, entry: 4 }, 3) { return false; }
+
+    let mut n: usize = 0;
+    while n < 72
+        invariant n <= 72
+        decreases 72 - n
+    {
+        let point = truth(signed, n);
+        if n < 4 {
+            if states[n].x != point.x || states[n].y != point.y { return false; }
+        }
+        if !agrees(law::run(states[0], &left, &right, n), point) { return false; }
+        if !agrees(periodic::forecast(&states, orbit, n), point) { return false; }
+        n = n + 1;
+    }
+    let mut j: usize = 0;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        let far = 1000000000usize + j;
+        if !agrees(periodic::forecast(&states, orbit, far), truth(signed, far)) { return false; }
+        if !agrees(periodic::certified(&states, &left, &right, far), truth(signed, far)) { return false; }
+        j = j + 1;
+    }
+    if !agrees(periodic::certified(&states, &left, &right, usize::MAX), truth(signed, usize::MAX)) { return false; }
+    agrees(periodic::forecast(&states, orbit, usize::MAX), truth(signed, usize::MAX))
+}
+
+// Each eight-call block uses the same seeded permutation of offsets 0..7.
+// The low three bits of this generator have period eight. Hash both
+// signed coordinates in order. Sum the block hashes so that timing extra
+// copies of a very short forecast remains exactly checkable modulo 2^64.
+fn batch(states: &[State], left: &[Op], right: &[Op], orbit: Orbit,
+         lo: usize, calls: usize, seed: u32, refit: bool, cached: bool, digest: &mut u64) -> i64
+    uses time
+    requires states.len() == 4 && lo <= 1000000000
+{
+    let mut sum = 0u64;
+    let mut block = 0u64;
+    let mut state = seed;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let n = lo + ((state % 8u32) as usize);
+        let answer = if cached {
+            periodic::forecast(&states, orbit, n)
+        } else if refit {
+            let learned = periodic::discover(&states, &left, &right);
+            if learned.size != orbit.size || learned.entry != orbit.entry { return -1; }
+            periodic::forecast(&states, learned, n)
+        } else {
+            law::run(states[0], &left, &right, n)
+        };
+        let v = match answer { Some(z) => z, None => { return -1; }, };
+        block = ((block *% 31u64 +% (n as u64)) *% 37u64 +% (v.x as% u64)) *% 41u64 +% (v.y as% u64);
+        i = i + 1;
+        if i % 8 == 0 {
+            sum = sum +% block;
+            block = 0;
+        }
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(signed: bool, states: &[State], left: &[Op], right: &[Op], orbit: Orbit,
+           lo: usize, calls: usize, repeats: usize, refit: bool) -> bool
+    uses io, time
+    requires states.len() == 4 && lo <= 1000000000
+    requires 0 < calls <= 262144 && 0 < repeats <= 512
+{
+    if calls % 8 != 0 { return false; }
+    let volume = calls * repeats;
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&states, &left, &right, orbit, lo, if first { volume } else { calls },
+                      seed, refit, first, &mut sa);
+        let b = batch(&states, &left, &right, orbit, lo, if first { calls } else { volume },
+                      seed, refit, !first, &mut sb);
+        let original = if first { sb } else { sa };
+        let accelerated = if first { sa } else { sb };
+        if a <= 1 || b <= 1 || accelerated != original *% (repeats as u64) { return false; }
+        if signed { print_str("signed "); } else { print_str("transient "); }
+        if refit { print_str("discover "); } else { print_str("teacher "); }
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(volume as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" cached "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(original);
+        print_str(" ");
+        print_uint(accelerated);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn scenario(signed: bool, states: &[State], left: &[Op], right: &[Op]) -> bool
+    uses io, time
+    requires states.len() == 4
+{
+    let orbit = periodic::discover(&states, &left, &right);
+    if !validate(signed, &states, &left, &right, orbit) { return false; }
+    if !measure(signed, &states, &left, &right, orbit, 0, 131072, 16, false) { return false; }
+    if !measure(signed, &states, &left, &right, orbit, 64, 8192, 256, false) { return false; }
+    measure(signed, &states, &left, &right, orbit, 1000000000, 131072, 16, true)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let one = Op { tag: 0, coefficient: 1 };
+    let negative = Op { tag: 0, coefficient: -1 };
+    let x = Op { tag: 1, coefficient: 0 };
+    let y = Op { tag: 2, coefficient: 0 };
+    let left = [one, y];
+    let transient = [State { x: 0, y: 0 }, State { x: 0, y: 1 },
+                     State { x: 1, y: 1 }, State { x: 1, y: 0 }];
+    let minus_xy = [one, negative, x, y];
+    let signed = [State { x: 1, y: -1 }, State { x: -1, y: -1 },
+                  State { x: -1, y: 1 }, State { x: 1, y: 1 }];
+    let minus_xyy = [negative, x, y, y];
+    print_str("shape baseline start baseline_calls cached_calls pair first baseline_ms cached_ms baseline_hash cached_hash");
+    println();
+    if !scenario(false, &transient, &left, &minus_xy) { return 1; }
+    if !scenario(true, &signed, &left, &minus_xyy) { return 2; }
+    0
+}

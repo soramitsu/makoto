@@ -1,0 +1,180 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -428,16 +428,7 @@
+                     &mut self.slow_decay,
+                 )
+             } else {
+-                let step = if self.uniform_word {
+-                    let max = max as u64;
+-                    (if self.plateau {
+-                        max / 8
+-                    } else if self.allow_wide && self.pass <= 2 && start - self.anchor > 2 {
+-                        max / 3
+-                    } else {
+-                        max / 20
+-                    }) as u128
+-                } else if self.plateau {
++                let step = if self.plateau {
+                     max / 8
+                 } else if self.allow_wide && self.pass <= 2 && start - self.anchor > 2 {
+                     max / 3
+@@ -768,11 +759,6 @@
+         stride: 0.125,
+         period: Self::WINDOW / 2,
+     };
+-    const WIDE_HALF_CYCLE: Directions = Directions::Balanced {
+-        radius: 0.04,
+-        stride: 0.14,
+-        period: Self::WINDOW / 2,
+-    };
+     const LONG_CYCLE: Directions = Directions::Balanced {
+         radius: 0.035,
+         stride: 0.14,
+@@ -883,30 +869,7 @@
+             }
+         }
+         let mut extend_fit = false;
+-        // A narrow first window can hide a rough surface. Recheck a
+-        // productive joint move if at most one subsequent measurement
+-        // beats the first window's low and a full probe setback appears.
+-        let reversal = log.len() == Self::RECHECK
+-            && dimension <= Self::DELAYED
+-            && gain > peak.saturating_mul(2)
+-            && !strong_fit
+-            && {
+-                let best = log[..Self::WINDOW].iter().map(|p| p.value).min()?;
+-                let recent = &log[Self::WINDOW..];
+-                recent
+-                    .iter()
+-                    .any(|p| p.value.saturating_sub(initial) > peak)
+-                    && recent.iter().filter(|p| p.value < best).nth(1).is_none()
+-                    && {
+-                        // Do not retry an earlier projection that exhausted
+-                        // its probes on a coarse integer grid.
+-                        let early = &window[..Self::WINDOW - (3 + BLOCK + 2)];
+-                        let low = early.iter().map(|p| p.value).min()?;
+-                        let high = early.iter().map(|p| p.value).max()?;
+-                        high - low <= peak.saturating_mul(4)
+-                    }
+-            };
+-        let mut follow_winner = if sparse || reversal {
++        let mut follow_winner = if sparse {
+             true
+         } else if resumed {
+             false
+@@ -997,7 +960,6 @@
+             }
+             follow_winner = true;
+         }
+-        let mut stalled = false;
+         let start = if extend_fit {
+             Self::EXTENDED
+         } else if follow_winner || resumed || slowing {
+@@ -1008,19 +970,7 @@
+             // outliers in a longer window cannot trigger a switch.
+             let best = log[..3 + BLOCK + 2].iter().map(|p| p.value).min()?;
+             if Self::records(best, window) * 25 < window.len() {
+-                // A wide search can run out of records after a weak joint
+-                // fit. Require a deep improvement and a larger setback
+-                // from the midpoint, then a full window without a win.
+-                if !wide
+-                    || initial != log[0].value
+-                    || gain > peak / 2
+-                    || initial.saturating_sub(low) <= peak.saturating_mul(2)
+-                    || high.saturating_sub(initial) <= peak.saturating_mul(4)
+-                    || log[..Self::THIRD_WINDOW].iter().all(|p| p.value > low)
+-                {
+-                    return None;
+-                }
+-                stalled = true;
++                return None;
+             }
+             Self::RECOVERY
+         } else if log[0].value.saturating_sub(high) > range / 3 {
+@@ -1052,7 +1002,6 @@
+             center: if follow_winner {
+                 Center::Measured(log.iter().enumerate().min_by_key(|(_, p)| p.value)?.0)
+             } else if resumed
+-                || stalled
+                 || slowing
+                 || (log.len() == Self::RECOVERY && dimension <= Self::DELAYED)
+             {
+@@ -1073,7 +1022,7 @@
+                     stride: 0.12,
+                     period: Self::PROBES,
+                 }
+-            } else if isolated || extend_fit || slowing || reversal {
++            } else if isolated || extend_fit || slowing {
+                 Self::REGROUP
+             } else if follow_winner {
+                 let (radius, stride) = if wide { (0.05, 0.14) } else { (0.015, 0.09) };
+@@ -1082,8 +1031,6 @@
+                     stride,
+                     period: Self::PROBES,
+                 }
+-            } else if stalled {
+-                Self::WIDE_HALF_CYCLE
+             } else if start == Self::RECOVERY || strong_fit {
+                 Self::RECOVERY_DIRECTIONS
+             } else {
+@@ -1741,7 +1688,11 @@
+             // Two pairs of windows gained less together than the second
+             // window alone. Frequent small records favor retaining more of
+             // the winner but refreshing the signs after half a cycle.
+-            Self::WIDE_HALF_CYCLE
++            Directions::Balanced {
++                radius: 0.04,
++                stride: 0.14,
++                period: Self::WINDOW / 2,
++            }
+         } else if slowed && gains[3] < gains[2] && isolated {
+             // Only isolated records in both final windows. Retain most
+             // of the incumbent displacement and regroup immediately.
+@@ -1792,19 +1743,6 @@
+             // Repeated records with little overall progress.
+             LOCAL
+         } else {
+-            // Keep the midpoint start. After a flat third window and
+-            // several small late records, refresh the signs sooner.
+-            // Frequent records throughout instead support a wider probe
+-            // and the full cycle. Neither case moves the center.
+-            if wins[2] == 0 && middle <= peak / 2 && recent < strong && wins[4] + wins[5] >= few {
+-                self.directions = Self::WIDE_HALF_CYCLE;
+-            } else if wins[1..].iter().all(|&n| n >= few) {
+-                self.directions = Directions::Balanced {
+-                    radius: 0.05,
+-                    stride: 0.125,
+-                    period: Self::WINDOW,
+-                };
+-            }
+             return;
+         };
+         self.center = Self::between(&log[0], &log[best]);
+@@ -2241,9 +2179,7 @@
+                 };
+                 let (groups, tail) = self.narrow.as_chunks::<8>();
+                 let mut x = Vec::with_capacity(self.narrow.len());
+-                for g in groups {
+-                    x.extend_from_slice(&g.map(pick));
+-                }
++                x.extend(groups.iter().flat_map(|g| g.map(pick)));
+                 x.extend(tail.iter().copied().map(pick));
+                 x
+             } else if self.uniform_word {
+@@ -2424,10 +2360,12 @@
+ 
+ fn shifted(x: u128, max: u128, step: f64) -> u128 {
+     let step = step.round();
+-    // Saturating the rounded step to i64 keeps the same clipped
+-    // endpoint whenever the entire span fits in a positive i64.
+-    if max <= i64::MAX as u128 {
+-        return (x as i64).saturating_add(step as i64).clamp(0, max as i64) as u128;
++    // Casting after rounding keeps half steps away from zero. A strict
++    // bound excludes 2^63, the f64 rounding of i64::MAX.
++    if max <= u64::MAX as u128 && step.abs() < i64::MAX as f64 {
++        return (x as u64)
++            .saturating_add_signed(step as i64)
++            .min(max as u64) as u128;
+     }
+     let rounded = step.abs();
+     // u64::MAX rounds to 2^64. The strict comparison keeps that

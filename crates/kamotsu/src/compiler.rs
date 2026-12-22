@@ -68,6 +68,7 @@ pub(crate) fn admit<'a>(
     pkg: &'a Package,
     g: &Generated,
     outcomes: &[Option<Outcome>],
+    mut hints: crate::report::GoalHints,
 ) -> Result<VerifiedPackage<'a>, OpenGoals> {
     if let Err(diagnostics) = check_ledger(g) {
         return Err(OpenGoals {
@@ -91,7 +92,7 @@ pub(crate) fn admit<'a>(
         if prove::status(obligation, outcome.as_ref()) != Status::Proved {
             count += 1;
             inconclusive += usize::from(prove::inconclusive(outcome.as_ref()));
-            diagnostics.push(prove::open_diagnostic(pkg, obligation, outcome.as_ref()));
+            diagnostics.push(hints.diagnostic(pkg, obligation, outcome.as_ref()));
         } else if let Some(Outcome::Accepted { axioms, .. }) = outcome {
             let extra: Vec<_> = axioms
                 .iter()
@@ -156,7 +157,7 @@ pub(crate) fn check_recorded<'a>(ctx: &Ctx, pkg: &'a Package, mut history: Optio
     let native = match attempt(ctx, pkg, &g, Profile::Linear, &options, &|_| true, history.as_deref_mut()) {
         Ok(attempted) => {
             outcomes = attempted;
-            match admit(pkg, &g, &outcomes) {
+            match admit(pkg, &g, &outcomes, ctx.reporter.goal_hints(Profile::Linear.name_for(&g))) {
                 Ok(verified) => {
                     report_accepted(ctx, &g, Profile::Linear.name_for(&g));
                     return check_specification(ctx, verified, &g, history);
@@ -197,7 +198,7 @@ pub(crate) fn check_recorded<'a>(ctx: &Ctx, pkg: &'a Package, mut history: Optio
                         *result = native;
                     }
                 }
-                admit(pkg, &g, &lean).map_err(CompileFailure::Goals)
+                admit(pkg, &g, &lean, ctx.reporter.goal_hints(Profile::Lean.name_for(&g))).map_err(CompileFailure::Goals)
             });
         match fallback {
             Ok(verified) => {

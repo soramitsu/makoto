@@ -1,0 +1,106 @@
+fn autonomous(code: &[Op]) -> bool
+    ensures result ==> forall |j in 0..code.len()| code[j].tag < 3
+{
+    let mut i = 0usize;
+    while i < code.len()
+        invariant i <= code.len()
+        invariant forall |j in 0..i| code[j].tag < 3
+        decreases code.len()-i
+    {
+        if code[i].tag >= 3 { return false; }
+        proof {
+            assert forall |k in 0..i+1| code[k].tag < 3 by {
+                if k < i { assert code[k].tag < 3; } else { assert k == i; }
+            };
+        }
+        i = i+1;
+    }
+    true
+}
+
+pub fn discover(states: &[State], left: &[Op], right: &[Op]) -> Orbit {
+    let invalid = Orbit {size:0,entry:0};
+    let n = states.len();
+    if n == 0 || !autonomous(&left) || !autonomous(&right) { return invalid; }
+    let mut i = 1usize;
+    while i < n
+        invariant 1 <= i && i <= n
+        invariant forall |j in 1..i| follows(states[j-1],states[j],left,right)
+        decreases n-i
+    {
+        let next = match law::run(states[i-1],&left,&right,1) {
+            Some(v) => v,
+            None => { return invalid; },
+        };
+        if next.x != states[i].x || next.y != states[i].y { return invalid; }
+        proof {
+            assert follows(states[i-1],states[i],left,right);
+            assert forall |k in 1..i+1| follows(states[k-1],states[k],left,right) by {
+                if k < i { assert follows(states[k-1],states[k],left,right); }
+                else { assert k == i; }
+            };
+        }
+        i = i+1;
+    }
+    let next = match law::run(states[n-1],&left,&right,1) {
+        Some(v) => v,
+        None => { return invalid; },
+    };
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n-j
+    {
+        if states[j].x == next.x && states[j].y == next.y {
+            proof { assert follows(states[n-1],states[j],left,right); }
+            return Orbit {size:n,entry:j};
+        }
+        j = j+1;
+    }
+    invalid
+}
+
+fn offset(n: usize, p: usize) -> usize
+    requires p > 0
+    ensures result < p && result == (n as int) % (p as int)
+{
+    n%p
+}
+
+pub fn forecast(states: &[State], o: Orbit, n: usize) -> Option<State> {
+    if o.entry >= o.size || o.size != states.len() { return None; }
+    if n < o.size { return Some(states[n]); }
+    let r = offset(n-o.entry,o.size-o.entry);
+    Some(states[o.entry+r])
+}
+
+pub fn certified(states: &[State], left: &[Op], right: &[Op], n: usize) -> Option<State> {
+    let o = discover(&states,&left,&right);
+    if o.size == 0 { return None; }
+    proof { exact(states,left,right,o,n as int); }
+    forecast(&states,o,n)
+}
+
+example nonempty_prefix() admits true;
+fn nonempty_prefix() -> bool {
+    let states = [State {x:0,y:0}, State {x:0,y:1}, State {x:1,y:1}, State {x:1,y:0}];
+    let left = [Op {tag:0,coefficient:1}, Op {tag:2,coefficient:0}];
+    let right = [Op {tag:0,coefficient:1}, Op {tag:0,coefficient:-1}, Op {tag:1,coefficient:0}, Op {tag:2,coefficient:0}];
+    let ok = match certified(&states,&left,&right,1000000000) {
+        Some(v) => v.x == 0 && v.y == 1,
+        None => false,
+    };
+    ok
+}
+
+example signed_cycle_maximum_count() admits true;
+fn signed_cycle_maximum_count() -> bool {
+    let states = [State {x:1,y:-1}, State {x:-1,y:-1}, State {x:-1,y:1}, State {x:1,y:1}];
+    let left = [Op {tag:0,coefficient:1}, Op {tag:2,coefficient:0}];
+    let right = [Op {tag:0,coefficient:-1}, Op {tag:1,coefficient:0}, Op {tag:2,coefficient:0}, Op {tag:2,coefficient:0}];
+    let ok = match certified(&states,&left,&right,18446744073709551615) {
+        Some(v) => v.x == 1 && v.y == 1,
+        None => false,
+    };
+    ok
+}

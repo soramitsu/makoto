@@ -1,0 +1,144 @@
+pub struct Tree {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: Option<Box<Tree>>,
+    pub right: Option<Box<Tree>>,
+}
+
+// The default keeps the projection total. It is never traversed.
+spec fn unwrap(t: Option<Box<Tree>>, default: Box<Tree>) -> Box<Tree> {
+    match t { Some(kid) => kid, None => default, }
+}
+
+spec fn has(t: Option<Box<Tree>>) -> bool {
+    match t { Some(kid) => true, None => false, }
+}
+
+spec fn add(a: int, b: int) -> int {
+    if a >= 255 { 255 } else if a + b > 255 { 255 } else { a + b }
+}
+
+/// Always include both subtrees. The supply and demand projections
+/// share the shape and the depth budget, but have independent sums.
+pub spec fn total(n: Box<Tree>, d: int, supply: bool) -> int
+    decreases d
+{
+    if d <= 0 { 0 } else {
+        let v = if supply { n.supply as int } else { n.demand as int };
+        let l = if has(n.left) { total(unwrap(n.left, n), d - 1, supply) } else { 0 };
+        let r = if has(n.right) { total(unwrap(n.right, n), d - 1, supply) } else { 0 };
+        add(add(v, l), r)
+    }
+}
+
+spec fn part(t: Option<Box<Tree>>, d: int, supply: bool) -> int {
+    match t { Some(kid) => total(kid, d, supply), None => 0, }
+}
+
+pub fn full(n: &Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false)
+    decreases depth;
+
+pub fn fast(n: &Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false)
+    decreases depth;
+
+pub fn right_first(n: &Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false)
+    decreases depth;
+
+pub fn adaptive(n: &Box<Tree>, depth: u64) -> [u8; 2]
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false);
+
+pub fn equivalent(n: &Box<Tree>, depth: u64) -> bool
+    ensures result;
+
+example full(Tree { supply: 1, demand: 2, left: None, right: None }, 3) admits [1, 2];
+example full(Tree { supply: 1, demand: 2, left: None, right: None }, 3) forbids [2, 1];
+example fast(Tree { supply: 1, demand: 2, left: None, right: None }, 3) admits [1, 2];
+example fast(Tree { supply: 1, demand: 2, left: None, right: None }, 3) forbids [2, 1];
+example equivalent(Tree { supply: 1, demand: 2, left: None, right: None }, 3) admits true;
+example equivalent(Tree { supply: 1, demand: 2, left: None, right: None }, 0) forbids false;
+
+example full(Tree { supply: 255, demand: 255, left: None, right: None }, 0) admits [0, 0];
+example fast(Tree { supply: 255, demand: 255, left: None, right: None }, 0) admits [0, 0];
+
+// Saturating one channel never licenses dropping a child.
+example fast(Tree {
+    supply: 255, demand: 0,
+    left: Some(Tree { supply: 7, demand: 10, left: None, right: None }),
+    right: Some(Tree { supply: 11, demand: 8, left: None, right: None }),
+}, u64::MAX) admits [255, 18];
+example fast(Tree {
+    supply: 3, demand: 200,
+    left: Some(Tree { supply: 4, demand: 55, left: None, right: None }),
+    right: Some(Tree { supply: 5, demand: 6, left: None, right: None }),
+}, u64::MAX) admits [12, 255];
+example fast(Tree {
+    supply: 3, demand: 200,
+    left: Some(Tree { supply: 4, demand: 55, left: None, right: None }),
+    right: Some(Tree { supply: 5, demand: 6, left: None, right: None }),
+}, 2) forbids [7, 255];
+
+// Exact saturation after the left branch, then saturation at the root.
+example equivalent(Tree {
+    supply: 100, demand: 10,
+    left: Some(Tree { supply: 155, demand: 245, left: None, right: None }),
+    right: Some(Tree { supply: 18, demand: 57, left: None, right: None }),
+}, u64::MAX) admits true;
+example equivalent(Tree {
+    supply: 255, demand: 255, left: None,
+    right: Some(Tree { supply: 1, demand: 1, left: None, right: None }),
+}, 2) admits true;
+
+// A contribution beyond the former four-level observation window.
+example full(Tree {
+    supply: 1, demand: 2, left: None,
+    right: Some(Tree { supply: 2, demand: 1, right: None,
+        left: Some(Tree { supply: 1, demand: 2, right: None,
+            left: Some(Tree { supply: 2, demand: 1, left: None,
+                right: Some(Tree { supply: 50, demand: 42, left: None, right: None }),
+            }),
+        }),
+    }),
+}, 4) admits [6, 6];
+example fast(Tree {
+    supply: 1, demand: 2, left: None,
+    right: Some(Tree { supply: 2, demand: 1, right: None,
+        left: Some(Tree { supply: 1, demand: 2, right: None,
+            left: Some(Tree { supply: 2, demand: 1, left: None,
+                right: Some(Tree { supply: 50, demand: 42, left: None, right: None }),
+            }),
+        }),
+    }),
+}, u64::MAX) admits [56, 48];
+
+example right_first(Tree { supply: 1, demand: 2, left: None, right: None }, 3) admits [1, 2];
+example right_first(Tree {
+    supply: 210, demand: 3,
+    left: Some(Tree { supply: 12, demand: 4, left: None, right: None }),
+    right: Some(Tree { supply: 45, demand: 250, left: None, right: None }),
+}, 2) forbids [255, 253];
+example right_first(Tree {
+    supply: 210, demand: 3,
+    left: Some(Tree { supply: 12, demand: 4, left: None, right: None }),
+    right: Some(Tree { supply: 45, demand: 252, left: None, right: None }),
+}, u64::MAX) admits [255, 255];
+
+example adaptive(Tree {
+    supply: 254, demand: 251, left: None,
+    right: Some(Tree { supply: 1, demand: 4, left: None, right: None }),
+}, 1) admits [254, 251];
+example adaptive(Tree {
+    supply: 254, demand: 251, left: None,
+    right: Some(Tree { supply: 1, demand: 4, left: None, right: None }),
+}, 2) admits [255, 255];
+example adaptive(Tree {
+    supply: 0, demand: 255,
+    left: Some(Tree { supply: 2, demand: 0, left: None, right: None }),
+    right: Some(Tree { supply: 1, demand: 0, left: None, right: None }),
+}, u64::MAX) forbids [1, 255];

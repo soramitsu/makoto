@@ -61,7 +61,7 @@ failed closed. The 273 receipt occurrences use 245 distinct payloads.
 The 37 releases form the earlier qualification census. The theorem
 ranges over arbitrary inputs accepted by the four routes. The census
 does not measure coverage of all Makoto programs. Arbitrary Core can
-include other combinations of partial moves, nested loans, recursion,
+include other combinations of field moves, nested loans, recursion,
 destruction, intrinsics and control flow. Extending the semantics and
 connecting it to the production interpreter remain open S1 work.
 

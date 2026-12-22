@@ -1,0 +1,444 @@
+// Arithmetic packing of eight training observations per byte. A trace
+// describes one input predicate, never a response for a combination.
+const BLOCKS: usize = (TRAIN_ROWS + 7) / 8;
+const SPANS: usize = 2 * TRAIN_ROWS;
+// Each split partitions a nonempty set into two nonempty subsets.
+// At most n leaves and n-1 internal nodes are possible for n rows.
+const TREE_NODES: usize = 2 * TRAIN_ROWS - 1;
+const UNIT: u64 = 4294967296;
+const PRECISION: u64 = 65536;
+
+#[derive(Copy)]
+struct Trace {
+    test: Node,
+    bytes: [u8; BLOCKS],
+}
+
+struct Bank {
+    used: usize,
+    traces: [Trace; SIGNALS],
+}
+
+fn mark(t: &mut Trace, row: usize) {
+    let block = row / 8;
+    let weight = [1u8, 2, 4, 8, 16, 32, 64, 128];
+    if block < BLOCKS { t.bytes[block] = t.bytes[block] +% weight[row % 8]; }
+}
+
+fn passes(t: &Trace, row: usize) -> bool {
+    let block = row / 8;
+    if block >= BLOCKS { return false; }
+    let shift = [128u8, 64, 32, 16, 8, 4, 2, 1];
+    t.bytes[block] *% shift[row % 8] >= 128
+}
+
+// Every field, even a constant field, receives a low place. Higher
+// places above the observed maximum are identically zero. Fail the
+// entire search on insufficient scratch space, without truncating it.
+fn collect(bank: &mut Bank, n: usize, layout: u8, base: u64) -> bool {
+    if base < 2 || base > 255 || n > TRAIN_ROWS { return false; }
+    let mut maxima = [0u64; FIELDS];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            if row[j] > maxima[j] { maxima[j] = row[j]; }
+        }
+    }
+    let mut starts = [0usize; FIELDS];
+    let mut used = 0usize;
+    let width = (base -% 1) as% usize;
+    for col in 0usize..FIELDS {
+        starts[col] = used;
+        let mut top = maxima[col];
+        let mut scale = 1u64;
+        for pos in 0usize..64 {
+            // The highest place may only reach part of the alphabet.
+            let levels = if top > 0 && top < base { top as% usize } else { width };
+            for threshold in 0usize..levels {
+                if used >= SIGNALS { return false; }
+                let test = Node { col: col, scale: scale,
+                                  value: (threshold as u64) +% 1, child: 0 };
+                bank.traces[used] = Trace { test: test, bytes: [0; BLOCKS] };
+                used = used +% 1;
+            }
+            top = top / base;
+            if top == 0 { break; }
+            scale = scale *% base;
+        }
+    }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for col in 0usize..FIELDS {
+            let mut k = starts[col];
+            let mut x = row[col];
+            for pos in 0usize..64 {
+                if x == 0 { break; }
+                let digit = (x % base) as% usize;
+                for j in 0usize..digit {
+                    let slot = k +% j;
+                    if slot >= SIGNALS { return false; }
+                    mark(&mut bank.traces[slot], i);
+                }
+                k = k +% width;
+                x = x / base;
+            }
+        }
+    }
+    bank.used = used;
+    true
+}
+
+#[derive(Copy)]
+struct Span {
+    lo: usize,
+    hi: usize,
+    depth: usize,
+}
+
+struct Sample {
+    n: usize,
+    order: [usize; TRAIN_ROWS],
+    digits: [u64; TRAIN_ROWS],
+    wrong: [bool; TRAIN_ROWS],
+    errors: usize,
+    spans: [Span; SPANS],
+}
+
+// The high half of each sum is a count. The low half holds the sum
+// of the target digits. Each possible subset of eight rows has one
+// temporary sum for this node only. These are never used at inference.
+struct Totals {
+    blocks: usize,
+    sums: [[u64; 256]; BLOCKS],
+}
+
+fn prepare(totals: &mut Totals, sample: &Sample, span: Span) {
+    let mut weights = [0u64; TRAIN_ROWS];
+    if span.lo > span.hi || span.hi > TRAIN_ROWS { return; }
+    for j in span.lo..span.hi {
+        let i = sample.order[j];
+        if i < TRAIN_ROWS { weights[i] = UNIT +% sample.digits[i]; }
+    }
+    let blocks = (sample.n +% 7) / 8;
+    if blocks > BLOCKS { return; }
+    totals.blocks = blocks;
+    for block in 0usize..blocks {
+        let mut width = 1usize;
+        for j in 0usize..8 {
+            let i = block *% 8 +% j;
+            let w = if i < TRAIN_ROWS { weights[i] } else { 0u64 };
+            if width > 128 { return; }
+            for k in 0usize..width {
+                let at = k +% width;
+                if at >= 256 || k >= 256 { return; }
+                totals.sums[block][at] = totals.sums[block][k] +% w;
+            }
+            width = width *% 2;
+        }
+    }
+}
+
+fn subtotal(t: &Trace, totals: &Totals) -> u64 {
+    let blocks = totals.blocks;
+    if blocks > BLOCKS { return 0; }
+    let mut sum = 0u64;
+    for i in 0usize..blocks {
+        let k = t.bytes[i] as usize;
+        if k >= 256 { return 0; }
+        sum = sum +% totals.sums[i][k];
+    }
+    sum
+}
+
+// Direct counting costs less than preparing all subsets for a small bank.
+fn direct(t: &Trace, sample: &Sample, span: Span) -> u64 {
+    let mut sum = 0u64;
+    if span.lo > span.hi || span.hi > TRAIN_ROWS { return 0; }
+    for j in span.lo..span.hi {
+        let i = sample.order[j];
+        if i < TRAIN_ROWS && passes(&t, i) { sum = sum +% UNIT +% sample.digits[i]; }
+    }
+    sum
+}
+
+fn log_ceiling(n: usize) -> u64 {
+    let mut width = 1usize;
+    for j in 0usize..64 {
+        if width >= n { return j as u64; }
+        width = width *% 2;
+    }
+    64
+}
+
+fn score(count: u64, total: u64) -> u64 {
+    if count == 0 { return 0; }
+    total *% total *% PRECISION / count
+}
+
+// For two traces, find rows going right on both tests. This small
+// arithmetic index operates on eight rows, independently of the label.
+struct Overlap {
+    common: [[u8; 256]; 256],
+}
+
+fn build_overlap(index: &mut Overlap) {
+    for x in 0usize..256 {
+        for y in 0usize..256 {
+            let rest = index.common[x / 2][y / 2];
+            let low = ((x % 2) *% (y % 2)) as% u8;
+            index.common[x][y] = rest *% 2 +% low;
+        }
+    }
+}
+
+fn overlap_byte(index: &Overlap, x: usize, y: usize) -> usize {
+    if x >= 256 || y >= 256 { return 0; }
+    index.common[x][y] as usize
+}
+
+fn sum_at(totals: &Totals, block: usize, code: usize) -> u64 {
+    if block >= BLOCKS || code >= 256 { return 0; }
+    totals.sums[block][code]
+}
+
+fn intersection(a: &Trace, b: &Trace, totals: &Totals, index: &Overlap) -> u64 {
+    let blocks = totals.blocks;
+    if blocks > BLOCKS { return 0; }
+    let mut sum = 0u64;
+    for i in 0usize..blocks {
+        let x = a.bytes[i] as usize;
+        let y = b.bytes[i] as usize;
+        let k = overlap_byte(&index, x, y);
+        sum = sum +% sum_at(&totals, i, k);
+    }
+    sum
+}
+
+fn branch_score(pair: u64) -> u64 {
+    score(pair / UNIT, pair % UNIT)
+}
+
+// When no individual test qualifies, estimate the gain from splitting
+// on two different places in one scalar. Only the first split is
+// committed. All fields compete again in each of the two children.
+fn look_ahead(bank: &Bank, totals: &Totals, index: &Overlap,
+              parent: u64, penalty: u64) -> usize {
+    let tests = bank.used;
+    if tests > SIGNALS { return SIGNALS; }
+    let mut best = branch_score(parent) +% 3u64 *% penalty;
+    let mut chosen = SIGNALS;
+    let mut sums = [0u64; SIGNALS];
+    for i in 0usize..tests {
+        sums[i] = subtotal(&bank.traces[i], &totals);
+    }
+    for i in 0usize..tests {
+        let a = sums[i];
+        if a == 0 || a == parent { continue; }
+        let test = bank.traces[i].test;
+        for j in (i +% 1)..tests {
+            let other = bank.traces[j].test;
+            if test.col != other.col { break; }
+            let b = sums[j];
+            if test.scale == other.scale || b == 0 || b == parent { continue; }
+            let both = intersection(&bank.traces[i], &bank.traces[j], &totals, &index);
+            let only_a = a -% both;
+            let only_b = b -% both;
+            let neither = parent -% a -% only_b;
+            if both == 0 || only_a == 0 || only_b == 0 || neither == 0 { continue; }
+            let candidate = branch_score(both) +% branch_score(only_a)
+                            +% branch_score(only_b) +% branch_score(neither);
+            if candidate > best { best = candidate; chosen = i; }
+        }
+    }
+    chosen
+}
+
+// The decrease in squared error is the increase in sum^2 / count.
+// Require stronger evidence when many splits compete for few records.
+fn best_split(bank: &Bank, sample: &Sample, span: Span, totals: &mut Totals,
+              base: u64, total: u64, extend: bool, index: &Overlap, report: &mut Report) -> usize {
+    let tests = bank.used;
+    if tests > SIGNALS || span.hi <= span.lo { return SIGNALS; }
+    let n = span.hi -% span.lo;
+    let count = n as u64;
+    let parent = score(count, total);
+    let mut best = parent;
+    let cost = 2u64 *% log_ceiling(tests);
+    let support = log_ceiling(n);
+    let range = base -% 1;
+    if cost > support {
+        best = best +% (cost -% support) *% range *% range *% (PRECISION / 4);
+    }
+    let packed = tests > 256;
+    if packed { prepare(&mut totals, &sample, span); }
+    let mut selected = SIGNALS;
+    for k in 0usize..tests {
+        let pair = if packed { subtotal(&bank.traces[k], &totals) }
+                   else { direct(&bank.traces[k], &sample, span) };
+        let right = pair / UNIT;
+        if right == 0 || right >= count { continue; }
+        let sum = pair % UNIT;
+        let candidate = score(right, sum) +% score(count -% right, total -% sum);
+        if candidate > best { best = candidate; selected = k; }
+    }
+    if selected == SIGNALS && extend && n >= 4 {
+        let penalty = best -% parent;
+        if !packed { prepare(&mut totals, &sample, span); }
+        selected = look_ahead(&bank, &totals, &index, count *% UNIT +% total, penalty);
+        if selected < SIGNALS { report.extra = report.extra +% 1; }
+    }
+    selected
+}
+
+struct Report {
+    status: usize,
+    tests: usize,
+    extra: usize,
+    depth: usize,
+    errors: usize,
+}
+
+// Partition row indices in place, leaving false rows before true rows.
+fn partition(sample: &mut Sample, span: Span, test: &Trace) -> usize {
+    if span.lo >= span.hi || span.hi > TRAIN_ROWS { return span.lo; }
+    let mut mid = span.lo;
+    for j in span.lo..span.hi {
+        let i = sample.order[j];
+        if !passes(&test, i) {
+            if mid >= TRAIN_ROWS { return span.lo; }
+            sample.order[j] = sample.order[mid];
+            sample.order[mid] = i;
+            mid = mid +% 1;
+        }
+    }
+    mid
+}
+
+fn grow(model: &mut Growth, bank: &Bank, sample: &mut Sample,
+        report: &mut Report, place: usize, extend: bool, index: &Overlap) -> bool {
+    let n = sample.n;
+    if place >= 32 || n == 0 || n > TRAIN_ROWS || SPANS == 0 { return false; }
+    sample.spans[0] = Span { lo: 0, hi: n, depth: 0 };
+    let mut totals = Totals { blocks: 0, sums: [[0; 256]; BLOCKS] };
+    let mut size = 1usize;
+    for j in 0usize..SPANS {
+        if j >= size { break; }
+        if j >= TREE_NODES { return false; }
+        let span = sample.spans[j];
+        if span.hi > TRAIN_ROWS || span.lo >= span.hi { return false; }
+        if span.depth > report.depth { report.depth = span.depth; }
+        let mut total = 0u64;
+        let mut low = model.base;
+        let mut high = 0u64;
+        for p in span.lo..span.hi {
+            let i = sample.order[p];
+            if i >= TRAIN_ROWS { return false; }
+            let y = sample.digits[i];
+            total = total +% y;
+            if low > y { low = y; }
+            if high < y { high = y; }
+        }
+        let mut which = SIGNALS;
+        if low != high {
+            which = best_split(&bank, &sample, span, &mut totals, model.base, total, extend, &index, &mut report);
+        }
+        if which < SIGNALS {
+            let mid = partition(&mut sample, span, &bank.traces[which]);
+            let next = size +% 1;
+            if mid <= span.lo || mid >= span.hi || size >= SPANS || next >= SPANS { return false; }
+            let mut test = bank.traces[which].test;
+            test.child = size;
+            model.trees[place].nodes[j] = test;
+            let depth = span.depth +% 1;
+            sample.spans[size] = Span { lo: span.lo, hi: mid, depth: depth };
+            sample.spans[next] = Span { lo: mid, hi: span.hi, depth: depth };
+            size = size +% 2;
+        } else {
+            let count = (span.hi -% span.lo) as u64;
+            if count == 0 { return false; }
+            let answer = (total +% count / 2) / count;
+            model.trees[place].nodes[j] = leaf(answer);
+            for p in span.lo..span.hi {
+                let i = sample.order[p];
+                if i >= TRAIN_ROWS { return false; }
+                if sample.digits[i] != answer && !sample.wrong[i] {
+                    sample.wrong[i] = true;
+                    sample.errors = sample.errors +% 1;
+                }
+            }
+        }
+    }
+    model.trees[place].used = size;
+    model.used = model.used +% size;
+    true
+}
+
+fn attempt(model: &mut Growth, bank: &Bank, labels: &[u32; TRAIN_ROWS],
+           count: usize, base: u64, extend: bool, index: &Overlap) -> Report {
+    let mut report = Report { status: 2, extra: 0, tests: bank.used, depth: 0, errors: 0 };
+    if count == 0 || count > TRAIN_ROWS || base < 2 { return report; }
+    let mut sample = Sample { n: count, order: [0; TRAIN_ROWS], digits: [0; TRAIN_ROWS],
+                             wrong: [false; TRAIN_ROWS], errors: 0,
+                             spans: [Span { lo: 0, hi: 0, depth: 0 }; SPANS] };
+    model.used = 0;
+    model.base = base;
+    model.places = 0;
+    let mut scale = 1u64;
+    for place in 0usize..32 {
+        let mut more = false;
+        if scale == 0 { return report; }
+        for i in 0usize..count {
+            let x = (labels[i] as u64) / scale;
+            sample.digits[i] = x % base;
+            sample.order[i] = i;
+            if x >= base { more = true; }
+        }
+        let ok = grow(&mut model, &bank, &mut sample, &mut report, place, extend, &index);
+        if !ok { return report; }
+        model.places = place +% 1;
+        report.errors = sample.errors;
+        // A wrong digit already rules out whole-word agreement on a row.
+        if sample.errors > count / 4 { report.status = 1; return report; }
+        if !more { break; }
+        scale = scale *% base;
+    }
+    model.ready = true;
+    report.status = 0;
+    report
+}
+
+fn fit_options(model: &mut Growth, labels: &[u32; TRAIN_ROWS],
+               count: usize, layout: u8, lookahead: bool) -> Report {
+    model.ready = false;
+    let mut report = Report { status: 2, extra: 0, tests: 0, depth: 0, errors: 0 };
+    if count == 0 || count > TRAIN_ROWS || count > 65535 ||
+       MAX_BASE < 2 || MAX_BASE > 255 { return report; }
+    let empty = Trace { test: leaf(0), bytes: [0; BLOCKS] };
+    let mut bank = Bank { used: 0, traces: [empty; SIGNALS] };
+    let mut index = Overlap { common: [[0; 256]; 256] };
+    for pass in 0usize..2 {
+        let extend = pass > 0;
+        if extend {
+            if !lookahead { break; }
+            build_overlap(&mut index);
+        }
+        for i in 1usize..MAX_BASE {
+            let base = (i as u64) +% 1;
+            let ok = collect(&mut bank, count, layout, base);
+            if !ok { report.status = 2; return report; }
+            report = attempt(&mut model, &bank, &labels, count, base, extend, &index);
+            if report.status != 1 { return report; }
+        }
+    }
+    report
+}
+
+fn fit_report(model: &mut Growth, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Growth, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

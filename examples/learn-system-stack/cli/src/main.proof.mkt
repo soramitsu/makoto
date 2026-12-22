@@ -1,0 +1,36 @@
+// Stop the visitor trace on any call to _mk_heap_free. Its live frame
+// stays on the stack for the entire system trace. No bound on either
+// trace length (or on the number of earlier frees) is assumed.
+lemma deallocation(v: Seq<frames::Op>, t: Seq<usize>, k: int, generated: int, caller: int,
+                   p: Seq<route::Step>, h: Seq<usize>, n: int, peak: int, live: int,
+                   closed: bool, extra: int, nested: int, capacity: int)
+    requires v.len() > 0 && v[0].depth == 0
+    requires forall |j in 0..v.len()| frames::safe(v,j as int,generated)
+    requires forall |j in 0..v.len()| frames::linked(v,j as int)
+    requires 1 <= k && k <= t.len() && t[0] == 0
+    requires forall |j in 0..k| t[j] < v.len()
+    requires forall |j in 1..k| frames::edge(v,t[j-1] as int,t[j] as int)
+    requires t[k-1] < v.len() && v[t[k-1]].kind == 3 && v[t[k-1]].depth == caller
+    requires p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| route::local(p,j as int,peak)
+    requires forall |j in 0..p.len()| route::target(p,j as int)
+    requires forall |j in 0..p.len()| route::gate(p,j as int,live,closed)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |j in 0..n| h[j] < p.len()
+    requires forall |j in 1..n| route::edge(p,h[j-1] as int,h[j] as int)
+    requires h[n-1] < p.len()
+    requires generated <= capacity && caller+peak <= capacity
+    requires 0 <= nested
+    requires nested > 0 ==> (p[h[n-1]].kind == 3 || p[h[n-1]].kind >= 8)
+    requires nested > 0 ==> nested <= extra && caller+live+extra <= capacity
+    ensures frames::used(v,t,k) + route::used(p,h,n) + nested <= capacity
+    ensures p[h[n-1]].kind == 6 ==> frames::used(v,t,k) + route::used(p,h,n) + nested == caller
+{
+    frames::trace_bound(v,t,k,generated);
+    assert frames::used(v,t,k) == caller;
+    route::bound(p,h,n,peak,live,closed);
+    if nested > 0 {
+        assert !closed && route::used(p,h,n) <= live;
+    }
+    route::compose_step(generated,caller,peak,live,extra,capacity,route::used(p,h,n),nested,nested > 0);
+}

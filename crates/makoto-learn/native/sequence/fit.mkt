@@ -1,0 +1,379 @@
+// Search complete scalar records using multi-valued symbol frequencies.
+// A sparse index can store every observed transition without needing the
+// Cartesian product of source alphabets.
+const SLOTS: usize = 2 * EVENTS + 1;
+
+#[derive(Copy)]
+struct Counts {
+    hits: [u32; TOP_BASE],
+}
+
+fn add_symbol(c: &mut Counts, symbol: usize) {
+    if symbol < TOP_BASE { c.hits[symbol] = c.hits[symbol] +% 1; }
+}
+
+// Sample size times the sum of squared empirical class probabilities.
+fn concentration(c: &Counts) -> u64 {
+    let mut total = 0u64;
+    let mut squares = 0u64;
+    for i in 0usize..TOP_BASE {
+        let x = c.hits[i] as u64;
+        total = total +% x;
+        squares = squares +% x *% x;
+    }
+    if total == 0 { 0 } else { (squares *% 65536) / total }
+}
+
+fn mode(c: &Counts) -> u64 {
+    let mut winner = TOP_BASE as u64;
+    let mut most = 0u32;
+    for i in 0usize..TOP_BASE {
+        let h = c.hits[i];
+        if h > most { winner = i as u64; most = h; }
+        else if h == most { winner = TOP_BASE as u64; }
+    }
+    winner
+}
+
+#[derive(Copy)]
+struct Probe {
+    stream: [Counts; TOP_BASE],
+    held: [Counts; TOP_BASE],
+}
+
+struct Sample {
+    n: usize,
+    cut: usize,
+    used: usize,
+    cols: [usize; KEEP],
+    values: [[u64; KEEP]; TRAIN_ROWS],
+    labels: [u32; TRAIN_ROWS],
+}
+
+fn observe(p: &mut Probe, value: u64, b: u64, y: usize, next: usize) {
+    if b < 3 { return; }
+    let x = (value % b) as% usize;
+    let z = ((value / b) % b) as% usize;
+    if x >= TOP_BASE { return; }
+    add_symbol(&mut p.stream[x], y);
+    add_symbol(&mut p.held[x], y);
+    add_symbol(&mut p.held[x], next);
+    if z < TOP_BASE { add_symbol(&mut p.stream[z], next); }
+}
+
+// Rank all columns on the first two symbol pairs of the construction
+// prefix. Try both ways of reading the input even for narrow fields.
+fn prepare(data: &mut Sample, b: u64, layout: u8) -> bool {
+    let n = data.n;
+    let cut = data.cut;
+    if cut == 0 || cut >= n || n > TRAIN_ROWS || b < 3 || b > 8 { return false; }
+    let counts = Counts { hits: [0; TOP_BASE] };
+    let p = Probe { stream: [counts; TOP_BASE], held: [counts; TOP_BASE] };
+    let mut probes = [p; FIELDS];
+    for i in 0usize..cut {
+        let row = training_row(i, layout);
+        let label = data.labels[i] as u64;
+        let y = (label % b) as% usize;
+        let next = ((label / b) % b) as% usize;
+        for j in 0usize..FIELDS {
+            observe(&mut probes[j], row[j], b, y, next);
+        }
+    }
+    let mut scores = [0u64; KEEP];
+    data.used = 0;
+    for j in 0usize..FIELDS {
+        let mut stream = 0u64;
+        let mut held = 0u64;
+        for k in 0usize..TOP_BASE {
+            stream = stream +% concentration(&probes[j].stream[k]);
+            held = held +% concentration(&probes[j].held[k]);
+        }
+        let score = if stream > held { stream } else { held };
+        let mut pos = data.used;
+        for t in 0usize..KEEP {
+            if pos == 0 { break; }
+            let prev = pos -% 1;
+            if prev >= KEEP || scores[prev] >= score { break; }
+            if pos < KEEP {
+                scores[pos] = scores[prev];
+                data.cols[pos] = data.cols[prev];
+            }
+            pos = prev;
+        }
+        if pos < KEEP {
+            scores[pos] = score;
+            data.cols[pos] = j;
+            if data.used < KEEP { data.used = data.used +% 1; }
+        }
+    }
+    let m = data.used;
+    if m > KEEP { return false; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        let mut selected = [0u64; KEEP];
+        for k in 0usize..m {
+            let col = data.cols[k];
+            if col >= FIELDS { return false; }
+            selected[k] = row[col];
+        }
+        data.values[i] = selected;
+    }
+    true
+}
+
+#[derive(Copy)]
+struct Entry {
+    key: u64,
+    slot: usize,
+    votes: Counts,
+}
+
+struct Index {
+    used: usize,
+    map: [usize; SLOTS],
+    entries: [Entry; EVENTS],
+}
+
+fn clear(index: &mut Index) {
+    let m = index.used;
+    if m > EVENTS { return; }
+    for j in 0usize..m {
+        let k = index.entries[j].slot;
+        if k < SLOTS { index.map[k] = 0; }
+    }
+    index.used = 0;
+}
+
+fn locate(index: &Index, key: u64) -> usize {
+    let mut slot = (key as% usize) % SLOTS;
+    for j in 0usize..SLOTS {
+        if slot >= SLOTS { break; }
+        let item = index.map[slot];
+        if item == 0 { return slot; }
+        let id = item -% 1;
+        if id < EVENTS && index.entries[id].key == key { return slot; }
+        slot = (slot +% 1) % SLOTS;
+    }
+    SLOTS
+}
+
+fn record(index: &mut Index, key: u64, symbol: u64) -> bool {
+    let slot = locate(&index, key);
+    if slot >= SLOTS { return false; }
+    let mut item = index.map[slot];
+    if item == 0 {
+        let i = index.used;
+        if i >= EVENTS { return false; }
+        index.entries[i] = Entry { key: key, slot: slot, votes: Counts { hits: [0; TOP_BASE] } };
+        item = i +% 1;
+        index.map[slot] = item;
+        index.used = item;
+    }
+    let id = item -% 1;
+    if id >= EVENTS { return false; }
+    add_symbol(&mut index.entries[id].votes, symbol as% usize);
+    true
+}
+
+// While fitting, axis columns index the retained sample. During export
+// replace these local indices with their original column numbers.
+fn gather(s: &Plan, source: &[u64; KEEP]) -> [u64; KEEP] {
+    let mut x = [0u64; KEEP];
+    let width = s.width;
+    if width <= KEEP {
+        for j in 0usize..width {
+            let k = s.axes[j].col;
+            if k < KEEP { x[j] = source[k]; }
+        }
+    }
+    x
+}
+
+fn estimate(index: &mut Index, data: &Sample, s: &Plan, count: usize) -> bool {
+    clear(&mut index);
+    let b = s.base;
+    if count > TRAIN_ROWS || b < 3 || b > (TOP_BASE as u64) { return false; }
+    for i in 0usize..count {
+        let mut x = gather(&s, &data.values[i]);
+        let mut previous = b;
+        let mut y = data.labels[i] as u64;
+        for j in 0usize..s.steps {
+            let key = advance(&s, &mut x, previous);
+            let symbol = y % b;
+            let ok = record(&mut index, key, symbol);
+            if !ok { return false; }
+            previous = symbol;
+            y = y / b;
+        }
+    }
+    true
+}
+
+// Check a full word. On the first mismatch it can no longer be an
+// exact hit. Before then all previous emitted symbols are predictions.
+fn matches(index: &Index, data: &Sample, s: &Plan, i: usize) -> bool {
+    let b = s.base;
+    if i >= TRAIN_ROWS || b < 3 { return false; }
+    let mut x = gather(&s, &data.values[i]);
+    let mut previous = b;
+    let mut y = data.labels[i] as u64;
+    for j in 0usize..s.steps {
+        let key = advance(&s, &mut x, previous);
+        let slot = locate(&index, key);
+        if slot >= SLOTS { return false; }
+        let id = index.map[slot] -% 1;
+        if id >= EVENTS { return false; }
+        let symbol = mode(&index.entries[id].votes);
+        if symbol != y % b { return false; }
+        previous = symbol;
+        y = y / b;
+    }
+    y == 0
+}
+
+struct Report {
+    tried: usize,
+    correct: usize,
+    checked: usize,
+}
+
+struct Best {
+    plan: Plan,
+    transitions: usize,
+    cols: [usize; KEEP],
+}
+
+fn evaluate(index: &mut Index, data: &Sample, s: &Plan,
+            best: &mut Best, report: &mut Report) -> u64 {
+    let cut = data.cut;
+    let n = data.n;
+    if cut >= n || n > TRAIN_ROWS { return 0; }
+    let ok = estimate(&mut index, &data, &s, cut);
+    let m = index.used;
+    if !ok || m > EVENTS { return 0; }
+    report.tried = report.tried +% 1;
+    let mut quality = 0u64;
+    for j in 0usize..m {
+        quality = quality +% concentration(&index.entries[j].votes);
+    }
+    let mut correct = 0usize;
+    for i in cut..n {
+        if matches(&index, &data, &s, i) { correct = correct +% 1; }
+    }
+    if correct > report.correct || (correct == report.correct && m < best.transitions) {
+        report.correct = correct;
+        best.plan = Plan { base: s.base, steps: s.steps, width: s.width, memory: s.memory, axes: s.axes };
+        best.transitions = m;
+        best.cols = data.cols;
+    }
+    quality
+}
+
+// Grow a separate chain for each base and feedback setting. Rank the
+// next field by symbol concentration. All candidates along the search
+// also compete on held-aside word predictions, including shorter chains.
+fn search(index: &mut Index, data: &Sample, start: Plan,
+          best: &mut Best, report: &mut Report) {
+    let mut current = start;
+    let mut chosen = [false; KEEP];
+    let m = data.used;
+    if m > KEEP { return; }
+    let mut score = evaluate(&mut index, &data, &current, &mut best, &mut report);
+    for width in 0usize..m {
+        let mut picked = KEEP;
+        let mut winner = current;
+        for k in 0usize..m {
+            if chosen[k] { continue; }
+            for role in 0usize..2 {
+                let mut candidate = current;
+                candidate.width = width +% 1;
+                candidate.axes[width] = Axis { col: k, hold: role == 1 };
+                let q = evaluate(&mut index, &data, &candidate, &mut best, &mut report);
+                if q > score {
+                    score = q;
+                    picked = k;
+                    winner = candidate;
+                }
+            }
+        }
+        if picked >= KEEP { break; }
+        chosen[picked] = true;
+        current = winner;
+    }
+}
+
+fn fit_report(model: &mut Sequence, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.used = 0;
+    let mut report = Report { tried: 0, correct: 0, checked: 0 };
+    if count < 4 || count > TRAIN_ROWS || count > 4096 { return report; }
+    if TOP_BASE < 3 || TOP_BASE > 8 || KEEP == 0 || KEEP > 12 { return report; }
+    let cut = count -% count / 4;
+    report.checked = count / 4;
+    let mut data = Sample { n: count, cut: cut, used: 0, cols: [0; KEEP],
+                             values: [[0; KEEP]; TRAIN_ROWS], labels: [0; TRAIN_ROWS] };
+    let mut maximum = 0u64;
+    for i in 0usize..count {
+        data.labels[i] = labels[i];
+        if i < cut && (labels[i] as u64) > maximum { maximum = labels[i] as u64; }
+    }
+    let empty = Entry { key: 0, slot: 0, votes: Counts { hits: [0; TOP_BASE] } };
+    let mut index = Index { used: 0, map: [0; SLOTS], entries: [empty; EVENTS] };
+    let mut best = Best { plan: blank_plan(), transitions: EVENTS, cols: [0; KEEP] };
+    for k in 2usize..TOP_BASE {
+        let b = (k +% 1) as u64;
+        if b < 3 { return report; }
+        let ok = prepare(&mut data, b, layout);
+        if !ok { return report; }
+        let mut start = blank_plan();
+        start.base = b;
+        let mut value = maximum;
+        for place in 0usize..21 {
+            start.steps = place +% 1;
+            value = value / b;
+            if value == 0 { break; }
+        }
+        search(&mut index, &data, start, &mut best, &mut report);
+        start.memory = true;
+        search(&mut index, &data, start, &mut best, &mut report);
+    }
+    if report.correct <= report.checked / 2 { return report; }
+
+    // Recount the winning transitions on all supplied examples.
+    let width = best.plan.width;
+    if width > KEEP { return report; }
+    let mut local = best.plan;
+    for j in 0usize..width {
+        let id = best.plan.axes[j].col;
+        if id >= KEEP { return report; }
+        best.plan.axes[j].col = best.cols[id];
+        local.axes[j].col = j;
+    }
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        let mut selected = [0u64; KEEP];
+        for j in 0usize..width {
+            let col = best.plan.axes[j].col;
+            if col >= FIELDS { return report; }
+            selected[j] = row[col];
+        }
+        data.values[i] = selected;
+    }
+    let done = estimate(&mut index, &data, &local, count);
+    let m = index.used;
+    if !done || m > EVENTS { return report; }
+    for i in 0usize..m {
+        let e = index.entries[i];
+        model.links[i] = Link { key: e.key, symbol: mode(&e.votes) };
+    }
+    model.plan = best.plan;
+    model.used = m;
+    model.ready = true;
+    report
+}
+
+fn fit(model: &mut Sequence, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

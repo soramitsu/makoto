@@ -1,0 +1,630 @@
+fn entry(
+    jobs: &[Job],
+    local: &[Limit],
+    r: &[Limit],
+    x: Port,
+    key: usize,
+    j: usize,
+    t: &[Limit],
+) -> bool
+    ensures result ==> accounted(jobs, local, r, x, key as int, j as int, t)
+{
+    if x.owner >= local.len() || x.owner >= t.len() {
+        return false;
+    }
+    let a = local[x.owner];
+    if a.held == usize::MAX || x.depth > a.held || x.depth > a.peak {
+        return false;
+    }
+    if x.kind == 9 {
+        if x.slot != usize::MAX || x.depth != 0 {
+            return false;
+        }
+    } else if (x.kind != 3 && x.kind != 7 && x.kind != 8)
+        || x.slot == usize::MAX
+        || x.depth == usize::MAX {
+        return false;
+    }
+    assert seal::attached(local, x);
+    payment(&jobs, &r, x, key, j, t[x.owner])
+}
+fn payment(jobs: &[Job], r: &[Limit], x: Port, key: usize, j: usize, b: Limit) -> bool
+    ensures result ==> paid(jobs, r, x, key as int, j as int, b)
+{
+    if j == usize::MAX {
+        return b.held != usize::MAX && x.depth <= b.held;
+    }
+    if j >= jobs.len()
+        || j >= r.len()
+        || key == usize::MAX
+        || x.kind == 9
+        || (x.kind != 3 && x.depth != 0) {
+        return false;
+    }
+    jobs[j].start == key
+        && jobs[j].parent <= x.depth
+        && r[j].held == usize::MAX
+        && r[j].peak < usize::MAX
+        && x.depth <= b.peak
+        && r[j].peak <= b.peak - x.depth
+}
+fn link(t: &[Limit], h: Hop) -> bool
+    ensures result ==> chain::weighted(t, h)
+{
+    if h.src >= t.len() || h.dst >= t.len() {
+        return false;
+    }
+    let a = t[h.src];
+    let b = t[h.dst];
+    if a.peak == usize::MAX || h.keep > a.peak || b.peak > a.peak - h.keep {
+        return false;
+    }
+    b.held == usize::MAX || (a.held != usize::MAX && h.keep <= a.held && b.held <= a.held - h.keep)
+}
+// Check order and require each original held maximum to be
+// represented. Full correspondence still comes from gather.
+fn inventory(local: &[Limit], p: &[Port]) -> bool {
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < local.len()
+        invariant i <= local.len() && k <= p.len()
+        decreases local.len() - i
+    {
+        let mut high = usize::MAX;
+        let begin = k;
+        while k < p.len()
+            invariant k <= p.len() && begin <= k
+            decreases p.len() - k
+        {
+            let x = p[k];
+            if x.owner != i {
+                break;
+            }
+            if k > begin && (p[k - 1].slot >= x.slot || x.kind == 9) {
+                return false;
+            }
+            if high == usize::MAX || x.depth > high {
+                high = x.depth;
+            }
+            k = k + 1;
+        }
+        if local[i].held != high {
+            return false;
+        }
+        i = i + 1;
+    }
+    k == p.len()
+}
+pub fn check(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    pick: &[usize],
+    t: &[Limit],
+) -> bool {
+    if jobs.len() != local.len()
+        || t.len() != jobs.len()
+        || keys.len() != p.len()
+        || pick.len() != p.len()
+        || !inventory(&local, &p)
+        || !chain::certify(&local, &e, &r) {
+        return false;
+    }
+    bodies(&local, &t) && linked(&e, &t) && payments(&jobs, &local, &r, &p, &keys, &pick, &t)
+}
+
+fn complete(t: Limit, s: Limit) -> bool
+    ensures result ==> covers_body(t, s)
+{
+    t.peak < usize::MAX && t.peak >= s.peak
+}
+fn bodies(local: &[Limit], t: &[Limit]) -> bool
+    requires t.len() == local.len()
+    ensures result ==> forall |i in 0..local.len()| covers_body(t[i], local[i])
+{
+    let mut i = 0usize;
+    while i < local.len()
+        invariant i <= local.len()
+        invariant forall |j in 0..i| covers_body(t[j], local[j])
+        decreases local.len() - i
+    {
+        if !complete(t[i], local[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+
+    true
+}
+fn linked(e: &[Hop], t: &[Limit]) -> bool
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(t, e[i])
+{
+    let mut i = 0usize;
+
+    while i < e.len()
+        invariant i <= e.len()
+        invariant forall |j in 0..i| chain::weighted(t, e[j])
+        decreases e.len() - i
+    {
+        if !link(&t, e[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+
+    true
+}
+fn payments(
+    jobs: &[Job],
+    local: &[Limit],
+    r: &[Limit],
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    t: &[Limit],
+) -> bool
+    requires keys.len() == p.len() && pick.len() == p.len()
+    ensures result
+        ==> forall |i in 0..p.len()|
+            accounted(jobs, local, r, p[i], keys[i] as int, pick[i] as int, t)
+{
+    let mut i = 0usize;
+
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i|
+            accounted(jobs, local, r, p[j], keys[j] as int, pick[j] as int, t)
+        decreases p.len() - i
+    {
+        if !entry(&jobs, &local, &r, p[i], keys[i], pick[i], &t) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Retain the closed job requiring the least incoming credit.
+// Break ties by the first job in original order. Lookups compare
+// full keys even after a collision or a wrap at the end of the table.
+fn insert(jobs: &[Job], idx: &mut [usize], j: usize) -> bool
+    requires j < jobs.len() && jobs.len() == idx.len()
+    ensures idx.len() == old(idx).len()
+{
+    let n = idx.len();
+    let mut s = (jobs[j].start / 4) % n;
+    let mut k = 0usize;
+    while k < n
+        invariant k <= n && s < n && idx.len() == n
+        decreases n - k
+    {
+        let b = idx[s];
+        if b >= n {
+            idx[s] = j;
+            return true;
+        }
+        if jobs[b].start == jobs[j].start {
+            if jobs[j].parent < jobs[b].parent {
+                idx[s] = j;
+            }
+            return true;
+        }
+        s = if s + 1 == n { 0usize } else { s + 1 };
+        k = k + 1;
+    }
+    false
+}
+fn find(jobs: &[Job], r: &[Limit], idx: &[usize], key: usize, fast: bool) -> usize
+    requires jobs.len() > 0 && jobs.len() == idx.len() && jobs.len() == r.len()
+{
+    let n = jobs.len();
+    let mut s = (key / 4) % n;
+    let mut j = 0usize;
+    let mut best = usize::MAX;
+    while j < n
+        invariant j <= n && s < n
+        decreases n - j
+    {
+        if fast {
+            let b = idx[s];
+            if b >= n || jobs[b].start == key {
+                return b;
+            }
+            s = if s + 1 == n { 0usize } else { s + 1 };
+        } else if jobs[j].start == key
+            && r[j].held == usize::MAX
+            && (best >= n || jobs[j].parent < jobs[best].parent) {
+            best = j;
+        }
+        j = j + 1;
+    }
+    best
+}
+fn choose(jobs: &[Job], r: &[Limit], idx: &[usize], key: usize, x: Port, fast: bool) -> usize
+    requires jobs.len() > 0 && jobs.len() == idx.len() && jobs.len() == r.len()
+{
+    if key == usize::MAX || x.kind == 9 || (x.kind != 3 && x.depth != 0) {
+        return usize::MAX;
+    }
+    let j = find(&jobs, &r, &idx, key, fast);
+    if j >= jobs.len() || jobs[j].parent > x.depth {
+        return usize::MAX;
+    }
+    j
+}
+pub fn solve(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    pick: &mut [usize],
+    t: &mut [Limit],
+    work: &mut [Limit],
+    index: &mut [usize],
+    fast: bool,
+) -> bool {
+    let n = jobs.len();
+    if n == 0
+        || n != local.len()
+        || n != r.len()
+        || n != index.len()
+        || n != work.len()
+        || keys.len() != p.len()
+        || pick.len() != p.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && index.len() == n && work.len() == n
+        decreases n - i
+    {
+        work[i] = Limit { peak: local[i].peak, held: usize::MAX };
+        index[i] = usize::MAX;
+        i = i + 1;
+    }
+    if fast {
+        i = 0;
+        while i < n
+            invariant i <= n && index.len() == n
+            decreases n - i
+        {
+            if r[i].held == usize::MAX {
+                let inserted = insert(&jobs, &mut index, i);
+                if !inserted {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < p.len()
+        invariant i <= p.len() && pick.len() == p.len() && work.len() == n
+        decreases p.len() - i
+    {
+        let x = p[i];
+        if x.owner >= n {
+            return false;
+        }
+        let j = choose(&jobs, &r, &index, keys[i], x, fast);
+        pick[i] = j;
+        let a = work[x.owner];
+        if j == usize::MAX {
+            if a.held == usize::MAX || x.depth > a.held {
+                work[x.owner] = Limit { peak: a.peak, held: x.depth };
+            }
+        } else {
+            if j >= n || x.depth >= usize::MAX - r[j].peak {
+                return false;
+            }
+            let v = x.depth + r[j].peak;
+            if v > a.peak {
+                work[x.owner] = Limit { peak: v, held: a.held };
+            }
+        }
+        i = i + 1;
+    }
+    let ok = chain::solve(&work, &e, &mut t, true);
+    ok && check(&jobs, &local, &e, &p, &keys, &r, &pick, &t)
+}
+fn merge(a: Limit, b: Limit) -> Limit {
+    let m = if a.peak > b.peak { a.peak } else { b.peak };
+    let k = if a.held == usize::MAX || (b.held < usize::MAX && b.held > a.held) {
+        b.held
+    } else {
+        a.held
+    };
+    Limit { peak: m, held: k }
+}
+fn includes(a: Limit, b: Limit) -> bool
+    ensures result ==> chain::includes(a, 0, b)
+{
+    a.peak < usize::MAX
+        && b.peak <= a.peak
+        && (b.held == usize::MAX || (a.held < usize::MAX && b.held <= a.held))
+}
+fn next_ok(b: &[Limit], t: &[Limit], h: Hop) -> bool
+    ensures result ==> next(b, t, h)
+{
+    h.src >= b.len() || (h.dst < t.len() && includes(b[h.src], t[h.dst]))
+}
+fn end_ok(b: &[Limit], r: &[Limit], x: Port, j: usize) -> bool
+    ensures result ==> end(b, r, x, j as int)
+{
+    if x.owner >= b.len() {
+        return true;
+    }
+    if j == usize::MAX {
+        return b[x.owner].held < usize::MAX;
+    }
+    j < r.len() && r[j].held == usize::MAX && includes(b[x.owner], r[j])
+}
+pub fn below(
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    pick: &[usize],
+    t: &[Limit],
+    b: &mut [Limit],
+) -> bool {
+    let n = b.len();
+    if n == 0 || n > t.len() || r.len() != t.len() || pick.len() != p.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && b.len() == n
+        decreases n - i
+    {
+        b[i] = Limit { peak: 0, held: usize::MAX };
+        i = i + 1;
+    }
+    i = 0;
+    while i < e.len()
+        invariant i <= e.len() && b.len() == n
+        decreases e.len() - i
+    {
+        let h = e[i];
+        if h.dst >= t.len() {
+            return false;
+        }
+        if h.src < n {
+            let a = merge(b[h.src], t[h.dst]);
+            b[h.src] = a;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.len()
+        invariant i <= p.len() && b.len() == n
+        decreases p.len() - i
+    {
+        let j = pick[i];
+        let k = p[i].owner;
+        if k < n {
+            if j != usize::MAX && j >= r.len() {
+                return false;
+            }
+            let a = if j == usize::MAX { Limit { peak: 0, held: 0 } } else { r[j] };
+            let z = merge(b[k], a);
+            b[k] = z;
+        }
+        i = i + 1;
+    }
+    all_edges(&b, &t, &e) && all_ports(&b, &r, &p, &pick)
+}
+fn all_edges(b: &[Limit], t: &[Limit], e: &[Hop]) -> bool
+    ensures result ==> forall |j in 0..e.len()| next(b, t, e[j])
+{
+    let mut i = 0usize;
+    while i < e.len()
+        invariant i <= e.len()
+        invariant forall |j in 0..i| next(b, t, e[j])
+        decreases e.len() - i
+    {
+        if !next_ok(&b, &t, e[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+
+    true
+}
+fn all_ports(b: &[Limit], r: &[Limit], p: &[Port], pick: &[usize]) -> bool
+    requires pick.len() == p.len()
+    ensures result ==> forall |j in 0..p.len()| end(b, r, p[j], pick[j] as int)
+{
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| end(b, r, p[j], pick[j] as int)
+        decreases p.len() - i
+    {
+        if !end_ok(&b, &r, p[i], pick[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+// Keys 16 and 36 collide at the last slot. The second body at 16
+// requires less caller credit than the first. A provider with its own
+// checked child is charged for the complete subtree, not just its frame.
+fn reuse(fast: bool) -> bool {
+    let jobs = [
+        Job { start: 4, parent: 0, layer: 1 },
+        Job { start: 16, parent: 48, layer: 2 },
+        Job { start: 36, parent: 0, layer: 2 },
+        Job { start: 16, parent: 16, layer: 3 },
+        Job { start: 20, parent: 0, layer: 4 },
+    ];
+    let local = [
+        Limit { peak: 48, held: 32 },
+        Limit { peak: 16, held: usize::MAX },
+        Limit { peak: 64, held: usize::MAX },
+        Limit { peak: 16, held: usize::MAX },
+        Limit { peak: 24, held: 8 },
+    ];
+    let edges = [Hop { src: 3, dst: 2, keep: 16 }, Hop { src: 4, dst: 0, keep: 24 }];
+    let ports = [
+        Port { owner: 0, slot: 1, depth: 32, kind: 3 },
+        Port { owner: 0, slot: 3, depth: 0, kind: 7 },
+        Port { owner: 4, slot: 1, depth: 8, kind: 3 },
+    ];
+    let mut keys = [16usize, 36, 4];
+    let mut r = [Limit { peak: 0, held: 0 }; 5];
+    let mut t = [Limit { peak: 0, held: 0 }; 5];
+    let mut w = [Limit { peak: 0, held: 0 }; 5];
+    let mut b = [Limit { peak: 0, held: 0 }; 5];
+    let mut idx = [0usize; 5];
+    let mut sel = [0usize; 3];
+    let ok = chain::solve(&local, &edges, &mut r, true);
+    if !ok {
+        return false;
+    }
+    let found = solve(
+        &jobs,
+        &local,
+        &edges,
+        &ports,
+        &keys,
+        &r,
+        &mut sel,
+        &mut t,
+        &mut w,
+        &mut idx,
+        fast,
+    );
+    if !found
+        || sel[0] != 3
+        || sel[1] != 2
+        || sel[2] != usize::MAX
+        || t[0].peak != 112
+        || t[0].held != usize::MAX
+        || t[4].peak != 136
+        || t[4].held != 8 {
+        return false;
+    }
+    let bounds = below(&edges, &ports, &r, &sel, &t, &mut b);
+    if !bounds
+        || b[0].peak != 80
+        || b[0].held != usize::MAX
+        || b[4].peak != 112
+        || b[4].held != 0
+        || chain::cost(b[4], 0) != usize::MAX {
+        return false;
+    }
+    sel[0] = 1;
+    if check(&jobs, &local, &edges, &ports, &keys, &r, &sel, &t) {
+        return false;
+    }
+    sel[0] = 3;
+    sel[2] = 0;
+    if check(&jobs, &local, &edges, &ports, &keys, &r, &sel, &t) {
+        return false;
+    }
+    sel[2] = usize::MAX;
+    keys[0] = 36;
+    if check(&jobs, &local, &edges, &ports, &keys, &r, &sel, &t) {
+        return false;
+    }
+    keys[0] = 16;
+    t[0] = Limit { peak: 111, held: usize::MAX };
+    if check(&jobs, &local, &edges, &ports, &keys, &r, &sel, &t) {
+        return false;
+    }
+    t[0] = Limit { peak: 112, held: usize::MAX };
+    if check(&jobs, &local, &edges, &ports[0..2], &keys[0..2], &r, &sel[0..2], &t) {
+        return false;
+    }
+    keys[0] = usize::MAX;
+    let fallback = solve(
+        &jobs,
+        &local,
+        &edges,
+        &ports,
+        &keys,
+        &r,
+        &mut sel,
+        &mut t,
+        &mut w,
+        &mut idx,
+        fast,
+    );
+    fallback && sel[0] == usize::MAX && t[0].held == 32 && t[4].held == 56
+}
+example reuse(true) admits true;
+example reuse(false) admits true;
+
+fn unbound(fast: bool) -> bool {
+    let jobs = [Job { start: 0, parent: 0, layer: 1 }, Job { start: 8, parent: 0, layer: 1 }];
+    let edges = [Hop { src: 0, dst: 1, keep: 0 }];
+    let mut a = [Limit { peak: 32, held: 16 }, Limit { peak: 16, held: usize::MAX }];
+    let mut ports = [Port { owner: 0, slot: 4, depth: 16, kind: 8 }];
+    let keys = [8usize];
+    let mut sel = [0usize; 1];
+    let mut t = [Limit { peak: 0, held: 0 }; 2];
+    let mut w = [Limit { peak: 0, held: 0 }; 2];
+    let mut idx = [0usize; 2];
+    let ok = solve(&jobs, &a, &edges, &ports, &keys, &a, &mut sel, &mut t, &mut w, &mut idx, fast);
+    if !ok || t[0].held != 16 || sel[0] != usize::MAX {
+        return false;
+    }
+    a[0] = Limit { peak: 32, held: 0 };
+    ports[0] = Port { owner: 0, slot: usize::MAX, depth: 0, kind: 9 };
+    let opaque = solve(
+        &jobs,
+        &a,
+        &edges,
+        &ports,
+        &keys,
+        &a,
+        &mut sel,
+        &mut t,
+        &mut w,
+        &mut idx,
+        fast,
+    );
+    if !opaque || t[0].held != 0 || sel[0] != usize::MAX {
+        return false;
+    }
+    let missing = solve(
+        &jobs,
+        &a,
+        &edges,
+        &ports,
+        &keys,
+        &a,
+        &mut sel,
+        &mut t,
+        &mut w,
+        &mut idx[0..1],
+        fast,
+    );
+    if missing {
+        return false;
+    }
+    a[0] = Limit { peak: usize::MAX - 15, held: usize::MAX - 15 };
+    ports[0] = Port { owner: 0, slot: 4, depth: usize::MAX - 15, kind: 3 };
+    let large = solve(
+        &jobs,
+        &a,
+        &edges,
+        &ports,
+        &keys,
+        &a,
+        &mut sel,
+        &mut t,
+        &mut w,
+        &mut idx,
+        fast,
+    );
+    !large
+}
+example unbound(true) admits true;
+example unbound(false) admits true;

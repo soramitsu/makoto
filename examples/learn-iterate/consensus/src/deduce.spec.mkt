@@ -1,0 +1,245 @@
+#[derive(Copy)]
+pub struct Shot {
+    pub source: i64,
+    pub delay: usize,
+    pub value: i64,
+}
+
+#[derive(Copy)]
+pub struct Answer {
+    pub known: bool,
+    pub value: i64,
+}
+
+// Mathematical laws are universally quantified in proofs. Any total
+// i64 update admits a finite table. Absent entries are identity.
+#[derive(Copy)]
+pub struct Assignment {
+    pub source: i64,
+    pub next: i64,
+}
+
+spec fn read(law: Seq<Assignment>, x: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 {
+        x
+    } else if i > law.len() {
+        x
+    } else if law[i - 1].source == x {
+        law[i - 1].next as int
+    } else {
+        read(law, x, i - 1)
+    }
+}
+
+pub spec fn step(law: Seq<Assignment>, x: int) -> int {
+    read(law, x, law.len())
+}
+
+pub spec fn run(law: Seq<Assignment>, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { step(law, run(law, x, t - 1)) }
+}
+
+spec fn miss(law: Seq<Assignment>, r: Shot) -> int {
+    if run(law, r.source as int, r.delay as int) == r.value { 0 } else { 1 }
+}
+
+pub spec fn errors(log: Seq<Shot>, law: Seq<Assignment>, i: int) -> int
+    decreases i
+{
+    if i <= 0 {
+        0
+    } else if i > log.len() {
+        0
+    } else {
+        errors(log, law, i - 1) + miss(law, log[i - 1])
+    }
+}
+
+spec fn matches(r: Shot, x: i64, t: usize) -> bool {
+    r.source == x && r.delay == t
+}
+
+spec fn mark(r: Shot, x: i64, t: usize, v: i64) -> int {
+    if matches(r, x, t) && r.value == v { 1 } else { 0 }
+}
+
+pub spec fn support(log: Seq<Shot>, x: i64, t: usize, v: i64, i: int) -> int
+    decreases i
+{
+    if i <= 0 {
+        0
+    } else if i > log.len() {
+        0
+    } else {
+        support(log, x, t, v, i - 1) + mark(log[i - 1], x, t, v)
+    }
+}
+
+spec fn conflict(a: Shot, b: Shot, x: i64, t: usize) -> int {
+    if a.source == b.source && a.delay == b.delay && a.value != b.value && !matches(a, x, t) {
+        1
+    } else {
+        0
+    }
+}
+
+// Disjoint pairs at other keys supply a conservative lower bound on
+// errors that must be spent somewhere else, even if the hidden law varies.
+pub spec fn spent(log: Seq<Shot>, x: i64, t: usize, i: int) -> int
+    decreases i
+{
+    if i < 2 {
+        0
+    } else if i > log.len() {
+        0
+    } else {
+        spent(log, x, t, i - 2) + conflict(log[i - 2], log[i - 1], x, t)
+    }
+}
+
+spec fn size(log: Seq<Shot>, x: i64, t: usize, i: int) -> int
+    decreases i
+{
+    if i <= 0 {
+        0
+    } else if i > log.len() {
+        0
+    } else {
+        size(log, x, t, i - 1) + (if matches(log[i - 1], x, t) { 1 } else { 0 })
+    }
+}
+
+spec fn wins(log: Seq<Shot>, x: i64, t: usize, v: i64, spare: int) -> bool {
+    let a = support(log, x, t, v, log.len());
+    spare >= 0 && a > spare && size(log, x, t, log.len()) - a <= spare
+}
+
+spec fn balanced(log: Seq<Shot>, x: i64, t: usize, i: int, v: i64, w: i64, r: int) -> bool {
+    2 * support(log, x, t, v, i) <= size(log, x, t, i) + (if w == v { r } else { -r })
+}
+
+// A conditional answer. The theorem quantifies over every total update
+// consistent with the outlier budget, without assuming one can be fitted.
+pub spec fn forced(log: Seq<Shot>, budget: int, x: i64, t: usize, v: i64) -> bool {
+    if t == 0 { v == x } else { wins(log, x, t, v, budget - spent(log, x, t, log.len())) }
+}
+
+pub fn infer(log: &[Shot], budget: usize, x: i64, t: usize, fast: bool) -> Answer
+    ensures result.known ==> forced(log, budget as int, x, t, result.value)
+    ensures !result.known ==> t > 0
+    ensures !result.known
+        ==> forall |j in 0..log.len()|
+            matches(log[j], x, t) ==> !forced(log, budget as int, x, t, log[j].value);
+
+example infer([Shot { source: -9, delay: 4, value: 5 }], 0, -9, 4, true) admits Answer {
+    known: true,
+    value: 5,
+};
+example infer([], 0, 9, 0, false) forbids Answer { known: true, value: 0 };
+
+#[derive(Copy)]
+pub struct Trace {
+    pub complete: bool,
+    pub reached: usize,
+    pub value: i64,
+}
+
+// At index i, return the state after the first i schedule entries.
+spec fn at(x: i64, path: Seq<i64>, i: int) -> i64 {
+    if i <= 0 || i > path.len() { x } else { path[i - 1] }
+}
+
+pub spec fn elapsed(hops: Seq<usize>, i: int) -> int
+    decreases i
+{
+    if i <= 0 { 0 } else if i > hops.len() { 0 } else { elapsed(hops, i - 1) + hops[i - 1] }
+}
+
+pub spec fn proven(
+    log: Seq<Shot>,
+    budget: int,
+    x: i64,
+    hops: Seq<usize>,
+    path: Seq<i64>,
+    n: int,
+) -> bool {
+    0 <= n
+        && n <= path.len()
+        && n <= hops.len()
+        && (forall |j in 0..n| forced(log, budget, at(x, path, j as int), hops[j], path[j]))
+}
+
+pub fn predict(
+    log: &[Shot],
+    budget: usize,
+    x: i64,
+    hops: &[usize],
+    fast: bool,
+    path: &mut [i64],
+) -> Trace
+    ensures proven(log, budget as int, x, hops, path, result.reached as int)
+    ensures result.complete == (result.reached == hops.len())
+    ensures result.value == at(x, path, result.reached as int);
+
+example predict(
+    [Shot { source: 2, delay: 7, value: -10 }],
+    0,
+    2,
+    [7],
+    true,
+    [0] => [-10],
+) admits Trace { complete: true, reached: 1, value: -10 };
+example predict([], 0, 0, [3], false, [] => []) forbids Trace {
+    complete: true,
+    reached: 1,
+    value: 0,
+};
+
+pub fn replay(law: &[Assignment], x: i64, t: usize) -> i64
+    ensures result == run(law, x as int, t as int);
+
+example replay([Assignment { source: 4, next: -5 }], 4, 2) admits -5;
+example replay([], 0, 0) forbids 1;
+
+// If successful, the caller's initially blank buffer now describes one
+// total update consistent with the entire log. Failure is inconclusive.
+pub fn witness(log: &[Shot], budget: usize, fast: bool, law: &mut [Assignment]) -> bool
+    ensures result ==> errors(log, law, log.len()) <= budget;
+
+example witness(
+    [Shot { source: 7, delay: 1, value: -3 }],
+    0,
+    true,
+    [Assignment { source: 0, next: 0 }] => [Assignment { source: 7, next: -3 }],
+) admits true;
+example witness([Shot { source: 7, delay: 1, value: -3 }], 0, true, [] => []) forbids true;
+
+// Fail closed unless the evidence forces every hop and a concrete
+// completion fits the log. This is the default prediction interface.
+pub fn solve(
+    log: &[Shot],
+    budget: usize,
+    x: i64,
+    hops: &[usize],
+    fast: bool,
+    path: &mut [i64],
+    law: &mut [Assignment],
+) -> Answer
+    ensures result.known ==> errors(log, law, log.len()) <= budget
+    ensures result.known ==> proven(log, budget as int, x, hops, path, hops.len())
+    ensures result.known ==> result.value == at(x, path, hops.len());
+
+example solve(
+    [Shot { source: 7, delay: 1, value: -3 }],
+    0,
+    7,
+    [1],
+    true,
+    [0] => [-3],
+    [Assignment { source: 0, next: 0 }] => [Assignment { source: 7, next: -3 }],
+) admits Answer { known: true, value: -3 };
+example solve([], 0, 1, [1], false, [] => [], [] => []) forbids Answer { known: true, value: 0 };

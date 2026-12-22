@@ -87,7 +87,7 @@ inductive Decl where
   | scalar (body : Body)
 
 private def declaration (f : Schema.Func) : Option Decl := do
-  guard (!f.test && !f.inlineAlways && !f.mayDiverge && f.traitContract.isNone &&
+  guard (!f.test && !f.inlineAlways && !f.clearRegisters && !f.mayDiverge && f.traitContract.isNone &&
     f.contractCases.isEmpty && f.decreases.isEmpty)
   if let some op := f.intrinsic then
     guard (f.name.modName == "@builtin" && f.body.isNone &&

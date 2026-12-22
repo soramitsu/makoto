@@ -1,0 +1,235 @@
+// Screen full anonymous records, then look for a low-rank ordering.
+// No holdout examples, field names, grouping or scalar widths enter here.
+const PANEL: usize = CAP;
+
+struct Stats {
+    screen: usize,
+    crosses: usize,
+    profiles: usize,
+    errors: usize,
+}
+
+fn stats_zero() -> Stats {
+    Stats { screen: 0, crosses: 0, profiles: 0, errors: 0 }
+}
+
+struct Selection {
+    count: usize,
+    columns: [usize; LIMIT],
+    examples: [[u8; LIMIT]; CAP],
+}
+
+// Learn and audit make the same deterministic calls. The audit counts
+// every mismatch, including queries for discarded orderings.
+fn query(model: &Frozen, stats: &mut Stats, row: &[u8; TOKENS],
+         layout: u8, task: u8, replay: bool, phase: u8) -> u64 {
+    let observed = label(&row, layout, task);
+    if phase == 0 { stats.screen = stats.screen +% 1; }
+    if phase == 1 { stats.crosses = stats.crosses +% 1; }
+    if phase == 2 { stats.profiles = stats.profiles +% 1; }
+    if replay && predict(&model, &row) != observed {
+        stats.errors = stats.errors +% 1;
+    }
+    observed
+}
+
+fn discover(model: &Frozen, stats: &mut Stats, selected: &mut Selection,
+            layout: u8, task: u8, replay: bool) -> bool {
+    let mut seen = [false; TOKENS];
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let actual = query(&model, &mut stats, &row, layout, task, replay, 0);
+        let mut shadow = [0u8; TOKENS];
+        for j in 0usize..TOKENS {
+            if seen[j] { shadow[j] = row[j]; }
+        }
+        let base = query(&model, &mut stats, &shadow, layout, task, replay, 0);
+        if actual != base {
+            let mut lo = 0usize;
+            let mut hi = TOKENS;
+            for step in 0usize..TOKENS {
+                if hi <= lo +% 1 { break; }
+                let mid = (lo +% hi) / 2;
+                let mut trial = shadow;
+                for j in 0usize..TOKENS {
+                    if j < mid { trial[j] = row[j]; }
+                }
+                let answer = query(&model, &mut stats, &trial, layout, task, replay, 0);
+                if answer == base { lo = mid; } else { hi = mid; }
+            }
+            let col = lo;
+            let used = selected.count;
+            if col >= TOKENS || used >= LIMIT { return false; }
+            if seen[col] { return false; }
+            seen[col] = true;
+            selected.columns[used] = col;
+            selected.count = used +% 1;
+        }
+    }
+    for i in 0usize..PANEL {
+        let row = training_row(i, layout);
+        let mut sample_row = [0u8; LIMIT];
+        for j in 0usize..LIMIT {
+            let col = selected.columns[j];
+            if col < TOKENS { sample_row[j] = row[col]; }
+        }
+        selected.examples[i] = sample_row;
+    }
+    true
+}
+
+#[derive(Copy)]
+struct Cut {
+    prefix: [bool; LIMIT],
+    rows: [usize; CAP],
+    cols: [usize; CAP],
+    rank: usize,
+    last: usize,
+    bridge: Matrix,
+}
+
+fn first_cut() -> Cut {
+    let mut identity = zero_matrix();
+    identity.data[0][0] = 1;
+    Cut { prefix: [false; LIMIT], rows: [0; CAP], cols: [0; CAP],
+          rank: 1, last: 0, bridge: identity }
+}
+
+// Join an observed prefix with a separately observed suffix. All omitted
+// fields remain present in the object with their reference values.
+fn splice(data: &Selection, cut: &Cut, i: usize, j: usize) -> [u8; TOKENS] {
+    let mut row = [0u8; TOKENS];
+    if i < CAP && j < CAP {
+        let x = data.examples[i];
+        let y = data.examples[j];
+        for k in 0usize..LIMIT {
+            if k < data.count {
+                let col = data.columns[k];
+                if col < TOKENS { row[col] = if cut.prefix[k] { x[k] } else { y[k] }; }
+            }
+        }
+    }
+    row
+}
+
+// Each cut's rank determines the dimension needed to distinguish the
+// observed histories by their behavior on the remaining columns.
+fn choose_cut(model: &Frozen, data: &Selection, before: &Cut, after: &mut Cut,
+              stats: &mut Stats, stage: usize, layout: u8, task: u8, replay: bool) -> bool {
+    let mut best = CAP +% 1;
+    let mut winner = first_cut();
+    for c in 0usize..LIMIT {
+        if c < data.count && !before.prefix[c] {
+            let mut trial = first_cut();
+            trial.prefix = before.prefix;
+            trial.prefix[c] = true;
+            trial.last = c;
+            if stage +% 1 == data.count {
+                after = trial;
+                return true;
+            }
+            let mut cross = zero_matrix();
+            for i in 0usize..PANEL {
+                let mut answers = [0u64; CAP];
+                for j in 0usize..PANEL {
+                    let row = splice(&data, &trial, i, j);
+                    let observed = query(&model, &mut stats, &row, layout, task, replay, 1);
+                    answers[j] = observed;
+                }
+                cross.data[i] = answers;
+            }
+            let mut rows = [0usize; CAP];
+            let mut cols = [0usize; CAP];
+            let rank = independent(&cross, PANEL, &mut rows, &mut cols);
+            if rank > 0 && rank < best && rank < PANEL {
+                let mut minor = zero_matrix();
+                for i in 0usize..rank {
+                    let ri = rows[i];
+                    let mut values = [0u64; CAP];
+                    if ri >= CAP { return false; }
+                    let source = cross.data[ri];
+                    for j in 0usize..rank {
+                        let cj = cols[j];
+                        if cj >= CAP { return false; }
+                        values[j] = source[cj];
+                    }
+                    minor.data[i] = values;
+                }
+                let mut inv = zero_matrix();
+                let valid = inverse(&minor, rank, &mut inv);
+                if !valid { return false; }
+                trial.bridge = inv;
+                trial.rows = rows;
+                trial.cols = cols;
+                trial.rank = rank;
+                best = rank;
+                winner = trial;
+            }
+        }
+    }
+    if best > CAP { return false; }
+    after = winner;
+    true
+}
+
+fn measure(model: &mut Frozen, stats: &mut Stats, data: &Selection,
+           before: &Cut, after: &Cut, stage: usize, layout: u8, task: u8, replay: bool) -> bool {
+    let dim = after.last;
+    if dim >= LIMIT || stage >= LIMIT { return false; }
+    let column = data.columns[dim];
+    let alphabet = levels(layout);
+    if column >= TOKENS { return false; }
+    let count = alphabet[column];
+    let a = before.rank;
+    let b = after.rank;
+    if count > 256 || a > CAP || b > CAP { return false; }
+    if a *% b >= CELLS { return false; }
+    let mut observations = Profiles { data: [[0; CELLS]; 256] };
+    for category in 0usize..count {
+        let mut vector = [0u64; CELLS];
+        for i in 0usize..a {
+            for j in 0usize..b {
+                let mut row = splice(&data, &before, before.rows[i], after.cols[j]);
+                row[column] = category as% u8;
+                let answer = query(&model, &mut stats, &row, layout, task, replay, 2);
+                let cell = i *% b +% j;
+                if cell >= CELLS { return false; }
+                vector[cell] = answer;
+            }
+        }
+        observations.data[category] = vector;
+    }
+    if replay {
+        let layer = model.layers[stage];
+        return layer.column == column && layer.left == a && layer.right == b;
+    }
+    let shape = Layer { column: column, levels: count, left: a, right: b, rank: 0, offset: 0 };
+    let ok = compress(&mut model, stage, &observations, shape, &after.bridge);
+    ok
+}
+
+fn learn(model: &mut Frozen, stats: &mut Stats, layout: u8, task: u8, replay: bool) -> bool {
+    let mut data = Selection { count: 0, columns: [0; LIMIT], examples: [[0; LIMIT]; CAP] };
+    let found = discover(&model, &mut stats, &mut data, layout, task, replay);
+    if !found { return false; }
+    if replay {
+        if model.count != data.count { return false; }
+    } else {
+        model.count = data.count;
+    }
+    if data.count == 0 {
+        let zero = [0u8; TOKENS];
+        let value = query(&model, &mut stats, &zero, layout, task, replay, 2);
+        if !replay { model.params[0] = value; model.used = 1; }
+    }
+    let mut current = first_cut();
+    for stage in 0usize..data.count {
+        let mut next = first_cut();
+        let ok = choose_cut(&model, &data, &current, &mut next, &mut stats, stage, layout, task, replay);
+        if !ok { return false; }
+        let fitted = measure(&mut model, &mut stats, &data, &current, &next, stage, layout, task, replay);
+        if !fitted { return false; }
+        current = next;
+    }
+    true
+}

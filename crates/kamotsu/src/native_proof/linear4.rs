@@ -23,6 +23,7 @@ mod finite_collections;
 mod guarded_data;
 mod guarded_push;
 mod host_equality;
+mod joined_reads;
 mod list_writes;
 mod map_cancel;
 mod map_updates;
@@ -54,6 +55,10 @@ pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
 
 pub(super) fn prepare_contiguous(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, contiguous::normalize)
+}
+
+pub(super) fn prepare_joined_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, joined_reads::normalize)
 }
 
 pub(super) fn prepare_vector_slice(goal: &Goal) -> R<Goal> {

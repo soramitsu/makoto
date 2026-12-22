@@ -1,0 +1,757 @@
+// Parse a scoped set of Apple arm64e text symbols. The plan names
+// routines, then the target of each indirect transfer in listing order.
+// ? marks an unknown target. @name left right makes a two-way choice.
+// The root must be the first line. Reject unused declarations.
+const BAD: usize = usize::MAX;
+
+#[derive(Copy)]
+struct Name {
+    first: usize,
+    last: usize,
+    stop: usize,
+    pos: usize,
+    image: usize,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len() && a.len() == b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn prefix(s: &[u8], p: &[u8]) -> bool {
+    p.len() <= s.len() && same(&s[0..p.len()], &p)
+}
+
+fn find(s: &[u8], start: usize, ch: u8) -> usize
+    requires start <= s.len()
+    ensures start <= result && result <= s.len()
+{
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == ch { return i; }
+        i = i + 1;
+    }
+    i
+}
+
+
+fn hex(s: &[u8]) -> usize {
+    if s.len() == 0 || s.len() > 16 { return BAD; }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len() - i
+    {
+        let c = s[i];
+        let v = if c >= 48 && c <= 57 { c - 48 }
+                else if c >= 65 && c <= 70 { c - 55 }
+                else if c >= 97 && c <= 102 { c - 87 }
+                else { 255u8 };
+        if v > 15 || n > 1152921504606846975usize { return BAD; }
+        n = n * 16 + (v as usize);
+        i = i + 1;
+    }
+    n
+}
+
+fn target(args: &[u8], first: usize) -> usize {
+    let mut i = args.len();
+    while i > 0
+        invariant i <= args.len()
+        decreases i
+    {
+        if args[i - 1] == 32 || args[i - 1] == 9 { break; }
+        i = i - 1;
+    }
+    if args.len() - i < 3 || args[i] != 48 || args[i+1] != 120 { return BAD; }
+    let addr = hex(&args[i+2..args.len()]);
+    if addr == BAD || addr < first || (addr - first) % 4 != 0 { return BAD; }
+    (addr - first) / 4
+}
+
+
+fn skip(s: &[u8], i: usize) -> usize
+    requires i <= s.len()
+    ensures i <= result && result <= s.len()
+{
+    let mut k = i;
+    while k < s.len()
+        invariant i <= k && k <= s.len()
+        decreases s.len()-k
+    {
+        if s[k] != 32 { break; }
+        k = k+1;
+    }
+    k
+}
+
+
+fn id(plan: &[u8], names: &[Name], key: &[u8]) -> usize {
+    let mut k = 0usize;
+    while k < names.len()
+        invariant k <= names.len()
+        decreases names.len()-k
+    {
+        let x = names[k];
+        if x.first > x.last || x.last > plan.len() { return BAD; }
+        if x.last-x.first == key.len() && same(&plan[x.first..x.last],&key) { return k; }
+        k = k+1;
+    }
+    BAD
+}
+
+fn declarations(plan: &[u8], names: &mut [Name]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < plan.len()
+        invariant i <= plan.len() && n <= names.len()
+        decreases plan.len()-i
+    {
+        if n == names.len() || (plan[i] != 95 && plan[i] != 64) { return 0; }
+        let end = find(&plan,i,10);
+        if end == plan.len() { return 0; }
+        let last = i+find(&plan[i..end],0,32);
+        if last > end || last <= i+1 || id(&plan,&names[0..n],&plan[i..last]) != BAD { return 0; }
+        names[n] = Name {first:i,last:last,stop:end,pos:0,image:0};
+        n = n+1;
+        i = end+1;
+    }
+    n
+}
+
+// The first text section containing a symbol wins. Subsequent images
+// may have same-named stubs (e.g. libsystem_kernel's malloc shim).
+fn catalog(s: &[u8], plan: &[u8], names: &mut [Name]) -> bool {
+    let mut pos = 0usize;
+    let mut section = 0usize;
+    let mut active = false;
+    while pos < s.len()
+        invariant pos <= s.len()
+        decreases s.len()-pos
+    {
+        let end = find(&s,pos,10);
+        if end == s.len() { return false; }
+        if s[pos] == 40 {
+            active = same(&s[pos..end],b"(__TEXT,__text) section:");
+            if active {
+                if section == BAD { return false; }
+                section = section+1;
+            }
+        } else if active && s[pos] == 95 {
+            if end <= pos || s[end-1] != 58 { return false; }
+            let k = id(&plan,&names,&s[pos..end-1]);
+            if k < names.len() {
+                let x = names[k];
+                if x.image == section { return false; }
+                if x.image == 0 {
+                    names[k] = Name { first:x.first,last:x.last,stop:x.stop,pos:end+1,image:section };
+                }
+            }
+        }
+        pos = end+1;
+    }
+    section > 0
+}
+
+fn token(set: &[u8], m: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < set.len()
+        invariant i <= set.len()
+        decreases set.len()-i
+    {
+        let k = find(&set,i,32);
+        if same(&set[i..k],&m) { return true; }
+        if k == set.len() { break; }
+        i = k+1;
+    }
+    false
+}
+
+// None of these opcodes changes PC. Reject writes to sp/wsp and
+// memory writeback other than the observed constant forms.
+fn ordinary(m: &[u8]) -> bool {
+    token(b"mov add ldr cmp str ldp stp and sub adrp lsr lsl ubfx csel movk ldrb strb tst eor orr subs bic ldur cset pacibsp autibsp ands autda autia bfi bfxil bics cas casa cash casl ccmn ccmp cinc clz cmn csinc dc eor.16b fcmp fmov fmul gmi irg ldadd ldaddal ldapr ldclr ldclrh ldg ldrh ldrsb ldrsh ldseth ldurb madd mrs msub mul mvn neg nop pacdb paciza scvtf sdiv smsubl st2g stg stlr stlrh strh stur swpl sxtb sxtw ubfiz ucvtf udiv umaddl umull xpaci dup.2d cnt.8b autdb stnp orn addv.8b movi.2d rbit dmb csinv stlrb adds asr xpacd",&m)
+}
+
+fn ins(kind: u8, arg: usize) -> Op {
+    Op {kind:kind,arg:arg,depth:BAD}
+}
+
+fn plain(m: &[u8], a: &[u8]) -> Op {
+    if a.len() > 11 && prefix(&a,b"sp, sp, #0x") {
+        let amount = hex(&a[11..a.len()]);
+        if same(&m,b"sub") { return ins(4,amount); }
+        if same(&m,b"add") { return ins(5,amount); }
+    }
+    if prefix(&a,b"sp,") || prefix(&a,b"wsp,") { return ins(255,0); }
+    let j = find(&a,0,91);
+    if j < a.len() && a[a.len()-1] != 93 {
+        if (same(&m,b"stp") || same(&m,b"str")) && a.len()-j > 11
+            && prefix(&a[j..a.len()],b"[sp, #-0x") && same(&a[a.len()-2..a.len()],b"]!") {
+            return ins(4,hex(&a[j+9..a.len()-2]));
+        }
+        if (same(&m,b"ldp") || same(&m,b"ldr")) && a.len()-j > 9
+            && prefix(&a[j..a.len()],b"[sp], #0x") {
+            return ins(5,hex(&a[j+9..a.len()]));
+        }
+        if !prefix(&a[j..a.len()],b"[x") { return ins(255,0); }
+    }
+    if same(&m,b"msr") && (same(&a,b"TCO, #0x1") || same(&a,b"TCO, #0x0")) { return ins(0,0); }
+    if !ordinary(&m) { return ins(255,0); }
+    ins(0,0)
+}
+
+// Treat these known no-return calls as OPEN terminals. The numerical
+// result excludes all work beyond the transfer unless explicitly charged.
+fn fatal(a: &[u8]) -> bool {
+    token(b"_malloc_fatal_pointer_was_not_allocated __xzm_fatal_pointer_was_not_allocated _nanov2_guard_corruption_detected _xzm_chunk_mark_used.cold.1 _xzm_malloc_zone_size.cold.1 __xzm_xzone_malloc_from_freelist_chunk.cold.1 _os_unfair_recursive_lock_assert_owned_by_self.cold.1 __os_unfair_lock_unowned_abort __os_unfair_lock_corruption_abort __os_unfair_lock_recursive_abort",&a)
+}
+
+// Kinds 8-10 are open call, tail and terminal. 11/12 request an
+// indirect binding. The frame-pointer reset is checked in body.
+fn op(m: &[u8], a: &[u8], first: usize, plan: &[u8], names: &[Name]) -> Op {
+    if same(&m,b"ret") || same(&m,b"retab") { return ins(6,0); }
+    if same(&m,b"brk") {
+        if a.len() <= 3 || !prefix(&a,b"#0x") || hex(&a[3..a.len()]) > 65535 { return ins(255,0); }
+        return ins(10,5);
+    }
+    if same(&m,b"blraa") || same(&m,b"blraaz") || same(&m,b"blr") { return ins(11,0); }
+    if same(&m,b"braa") || same(&m,b"braaz") || same(&m,b"br") { return ins(12,0); }
+    if same(&m,b"svc") {
+        if !same(&a,b"#0x80") { return ins(255,0); }
+        return ins(8,4);
+    }
+    if same(&m,b"bl") || (same(&m,b"b") && prefix(&a,b"_")) {
+        let dest = id(&plan,&names,&a);
+        if same(&m,b"bl") {
+            if dest != BAD { return ins(3,dest); }
+            if fatal(&a) || same(&a,b"___stack_chk_fail") || same(&a,b"_abort") { return ins(10,0); }
+            if token(b"_xzm_reclaim_mark_free_locked.cold.3 __xzm_gzone_free_slot.cold.1 __xzm_xzone_free_to_chunk.cold.1 __xzm_segment_group_find_and_allocate_chunk.cold.1 _xzm_ptr_lookup_4test.cold.3",&a) {
+                return ins(15,0);
+            }
+            return ins(8,0);
+        }
+        if dest == BAD { return ins(9,0); }
+        return ins(7,dest);
+    }
+    if same(&m,b"b") { return ins(1,target(&a,first)); }
+    if token(b"cbz cbnz tbz tbnz b.eq b.ne b.hi b.lo b.hs b.ls b.ge b.gt b.le b.lt",&m) {
+        return ins(2,target(&a,first));
+    }
+    if same(&m,b"mov") && same(&a,b"x29, sp") { return ins(13,0); }
+    if same(&m,b"mov") && same(&a,b"sp, x29") { return ins(14,0); }
+    plain(&m,&a)
+}
+
+fn decode(s: &[u8], first: usize, plan: &[u8], names: &[Name]) -> Op {
+    let begin = skip(&s,0);
+    let cut = find(&s,begin,32);
+    let a = skip(&s,cut);
+    let mut end = find(&s,a,59);
+    while a < end
+        invariant end <= s.len() && a <= end
+        decreases end-a
+    {
+        if s[end-1] != 32 { break; }
+        end = end-1;
+    }
+    if begin == cut { return ins(255,0); }
+    op(&s[begin..cut],&s[a..end],first,&plan,&names)
+}
+
+// A name following a declaration is either a linked routine, a choice
+// node or an explicit "?". Never skip a misspelled binding.
+fn binding(plan: &[u8], names: &[Name], start: usize, end: usize) -> [usize;2] {
+    if end > plan.len() || start >= end || plan[start] != 32 { return [BAD,BAD]; }
+    let a = start+1;
+    let b = a+find(&plan[a..end],0,32);
+    if b > end || a == b { return [BAD,BAD]; }
+    if same(&plan[a..b],b"?") { return [BAD,b]; }
+    let dest = id(&plan,&names,&plan[a..b]);
+    if dest >= names.len() { return [BAD,BAD]; }
+    return [dest,b];
+}
+
+fn choice(plan: &[u8], names: &[Name], x: Name, rows: &mut [Op], start: usize) -> usize {
+    if start > rows.len() || rows.len()-start < 3 { return 0; }
+    let a = binding(&plan,&names,x.last,x.stop);
+    let b = binding(&plan,&names,a[1],x.stop);
+    if b[1] != x.stop || a[0] >= names.len() || b[0] >= names.len() || b[0] == a[0] { return 0; }
+    rows[start] = ins(2,start+2);
+    rows[start+1] = ins(7,a[0]);
+    rows[start+2] = ins(7,b[0]);
+    start+3
+}
+
+// Body-relative branch indices are relocated only inside their own
+// symbol. A mov sp,x29 reset in a syscall wrapper must be preceded
+// by mov x29,sp and a direct call preserving x29. Reject bypasses.
+fn relocate(rows: &mut [Op], marks: &mut [u8], begin: usize, end: usize) -> bool {
+    if end <= begin || end > rows.len() || marks.len() != rows.len() { return false; }
+    // Additional diagnostic calls need a nonreturn premise only when
+    // the symbol ends with the call. Always keep them open.
+    let last = rows[end-1].kind;
+    if last != 1 && last != 6 && last != 7 && last != 9 && last != 10 && last != 15 { return false; }
+    let mut i = begin;
+    while i < end
+        invariant begin <= i && i <= end && end <= rows.len()
+        decreases end-i
+    {
+        let x = rows[i];
+        if x.kind == 1 || x.kind == 2 {
+            if x.arg >= end-begin { return false; }
+            let j = begin+x.arg;
+            if rows[j].kind == 14 || (j+1 < end && rows[j+1].kind == 14) { return false; }
+            rows[i] = ins(x.kind,j);
+        } else if x.kind == 14 {
+            if i-begin < 2 || rows[i-2].kind != 13 || rows[i-1].kind != 3 { return false; }
+        }
+        i = i+1;
+    }
+    let mut j = begin;
+    while j < end
+        invariant j <= end && end <= rows.len() && rows.len() == marks.len()
+        decreases end-j
+    {
+        let x = rows[j];
+        if x.kind == 13 || x.kind == 14 {
+            rows[j] = ins(0,0);
+        } else if x.kind == 15 && j+1 == end {
+            marks[j] = 3;
+            rows[j] = ins(1,j);
+        } else if x.kind == 8 || x.kind == 15 {
+            marks[j] = if x.arg == 4 { 4u8 } else if x.arg == 6 { 6u8 } else { 1u8 };
+            rows[j] = ins(0,0);
+        } else if x.kind == 9 || x.kind == 10 {
+            marks[j] = if x.arg == 5 { 5u8 } else if x.arg == 7 { 7u8 } else { x.kind-7 };
+            rows[j] = ins(1,j);
+        } else if x.kind > 7 { return false; }
+        j = j+1;
+    }
+    true
+}
+
+fn body(text: &[u8], plan: &[u8], names: &[Name], sym: Name, start: usize,
+        rows: &mut [Op], marks: &mut [u8], stats: &mut [usize]) -> usize {
+    if sym.first >= plan.len() || start >= rows.len() || stats.len() < 12 { return 0; }
+    if plan[sym.first] == 64 {
+        if stats[7] == BAD { return 0; }
+        stats[7] = stats[7]+1;
+        let count = choice(&plan,&names,sym,&mut rows,start);
+        return count;
+    }
+    let mut pos = sym.pos;
+    if pos == 0 || pos >= text.len() { return 0; }
+    let mut first = 0usize;
+    let mut i = start;
+    let mut cursor = sym.last;
+    while pos < text.len()
+        invariant pos <= text.len() && start <= i && i <= rows.len()
+        decreases text.len()-pos
+    {
+        if text[pos] == 95 || text[pos] == 40 || text[pos] == 47 { break; }
+        let end = find(&text,pos,10);
+        if end == text.len() || end-pos < 14 || i == rows.len() { return 0; }
+        if !prefix(&text[pos..end],b"0x") || text[pos+11] != 32 { return 0; }
+        let addr = hex(&text[pos+2..pos+11]);
+        if addr == BAD || addr%4 != 0 { return 0; }
+        if i == start { first = addr; }
+        if addr < first || (addr-first)/4 != i-start { return 0; }
+        let x = decode(&text[pos+11..end],first,&plan,&names);
+        if x.kind > 15 { return 0; }
+        if (x.kind == 4 || x.kind == 5) && (x.arg == 0 || x.arg > 65536 || x.arg%16 != 0) { return 0; }
+        if x.kind == 11 || x.kind == 12 {
+            let link = binding(&plan,&names,cursor,sym.stop);
+            if link[1] == BAD { return 0; }
+            cursor = link[1];
+            if link[0] == BAD {
+                rows[i] = if x.kind == 11 { ins(8,6) } else { ins(9,7) };
+            } else {
+                let c = if x.kind == 11 { 5usize } else { 6usize };
+                if c >= stats.len() || stats[c] == BAD { return 0; }
+                stats[c] = stats[c]+1;
+                rows[i] = ins(if x.kind == 11 { 3u8 } else { 7u8 },link[0]);
+            }
+        } else { rows[i] = x; }
+        i = i+1;
+        pos = end+1;
+    }
+    if cursor != sym.stop || pos == text.len() { return 0; }
+    let ok = relocate(&mut rows,&mut marks,start,i);
+    if !ok { return 0; }
+    i
+}
+
+fn link(text: &[u8], plan: &[u8], names: &[Name], rows: &mut [Op], marks: &mut [u8],
+        owner: &mut [usize], stats: &mut [usize]) -> usize {
+    if names.len() > 96 || rows.len() != owner.len() { return 0; }
+    let mut offsets = [0usize;96];
+    let mut k = 0usize;
+    let mut n = 0usize;
+    while k < names.len()
+        invariant k <= names.len() && names.len() <= 96 && rows.len() == owner.len()
+        decreases names.len()-k
+    {
+        offsets[k] = n;
+        let end = body(&text,&plan,&names,names[k],n,&mut rows,&mut marks,&mut stats);
+        if end <= n || end > rows.len() { return 0; }
+        let mut j = n;
+        while j < end
+            invariant j <= end && end <= owner.len()
+            decreases end-j
+        {
+            owner[j] = k;
+            j = j+1;
+        }
+        n = end;
+        k = k+1;
+    }
+    if n > rows.len() { return 0; }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && n <= rows.len() && names.len() <= 96
+        decreases n-i
+    {
+        let x = rows[i];
+        if x.kind == 3 || x.kind == 7 {
+            if x.arg >= names.len() { return 0; }
+            rows[i] = ins(x.kind,offsets[x.arg]);
+        }
+        i = i+1;
+    }
+    n
+}
+
+fn enqueue(rows: &mut [Op], todo: &mut [usize], tail: &mut usize,
+           pc: usize, depth: usize) -> bool {
+    if pc >= rows.len() || depth == BAD { return false; }
+    let x = rows[pc];
+    if x.depth != BAD { return x.depth == depth; }
+    if tail >= todo.len() { return false; }
+    rows[pc] = Op { kind: x.kind, arg: x.arg, depth: depth };
+    todo[tail] = pc;
+    tail = tail + 1;
+    true
+}
+
+fn propagate(rows: &mut [Op]) -> bool {
+    let mut todo = [0usize; 8192];
+    let mut tail = 0usize;
+    let mut head = 0usize;
+    let ok = enqueue(&mut rows,&mut todo,&mut tail,0,0);
+    if !ok { return false; }
+    while head < tail
+        invariant head <= 8192
+        decreases 8192 - head
+    {
+        if head >= 8192 { return false; }
+        let i = todo[head];
+        if i >= rows.len() { return false; }
+        let x = rows[i];
+        let mut d = x.depth;
+        if x.kind == 4 {
+            if x.arg > BAD - d { return false; }
+            d = d + x.arg;
+        } else if x.kind == 5 {
+            if x.arg > d { return false; }
+            d = d - x.arg;
+        }
+        if x.kind == 1 || x.kind == 2 || x.kind == 3 || x.kind == 7 {
+            let level = if x.kind == 3 || x.kind == 7 { 0usize } else { d };
+            let reached = enqueue(&mut rows,&mut todo,&mut tail,x.arg,level);
+            if !reached { return false; }
+        }
+        if x.kind != 1 && x.kind < 6 {
+            let next = enqueue(&mut rows,&mut todo,&mut tail,i+1,d);
+            if !next { return false; }
+        }
+        head = head + 1;
+    }
+    head == rows.len()
+}
+
+
+// Relax max-plus call constraints until no budget grows. A usual call
+// also needs a strict drop in the budget, even in a frameless function.
+// Tail-only cycles may converge. A reentrant callback that accumulates
+// frames must fail. The separate certificate checker recomputes every edge.
+fn solve(rows: &[Op], owner: &[usize], marks: &[u8], extra: usize, hook: usize, sparse: bool,
+         limits: &mut [usize], stats: &mut [usize]) -> bool {
+    let n = rows.len();
+    if stats.len() != 12 || n > 8192 || n != owner.len() || n != marks.len() || n != limits.len() { return false; }
+    let mut cost = [0usize;96];
+    let mut edges = [0usize;8192];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && n <= 8192 && n == owner.len() && n == marks.len()
+        invariant count <= 8192
+        decreases n-i
+    {
+        let a = owner[i];
+        if a >= 96 { return false; }
+        let x = rows[i];
+        let mut d = x.depth;
+        if marks[i] != 0 {
+            if marks[i] > 7 { return false; }
+            let add = if marks[i] >= 6 { hook } else if marks[i] <= 3 { extra } else { 0usize };
+            if add > BAD-d { return false; }
+            let c = 7usize + (summary(marks[i]) as usize);
+            if c >= stats.len() || stats[c] == BAD { return false; }
+            stats[c] = stats[c]+1;
+            d = d+add;
+        }
+        if d > cost[a] { cost[a] = d; }
+        if x.kind == 3 || x.kind == 7 {
+            let col = if x.kind == 3 { 3usize } else { 4usize };
+            if col >= stats.len() || stats[col] == BAD { return false; }
+            stats[col] = stats[col]+1;
+            if count >= 8192 { return false; }
+            edges[count] = i;
+            count = count+1;
+        }
+        i = i+1;
+    }
+    let mut changed = true;
+    let mut round = 0usize;
+    let width = if sparse { count } else { n };
+    while changed && round < 97
+        invariant round <= 97 && width <= 8192 && n == owner.len() && n == rows.len()
+        decreases 97-round
+    {
+        changed = false;
+        let mut j = width;
+        while j > 0
+            invariant j <= 8192 && n == rows.len() && n == owner.len()
+            decreases j
+        {
+            j = j-1;
+            let pc = if sparse { edges[j] } else { j };
+            if pc >= n { return false; }
+            let x = rows[pc];
+            if x.kind == 3 || x.kind == 7 {
+                if x.arg >= n { return false; }
+                let from = owner[pc];
+                let to = owner[x.arg];
+                if from >= 96 || to >= 96 { return false; }
+                let d = if x.kind == 3 && x.depth == 0 { 1usize } else { x.depth };
+                if d > BAD-cost[to] { return false; }
+                let amount = d+cost[to];
+                if cost[from] < amount {
+                    cost[from] = amount;
+                    changed = true;
+                }
+            }
+        }
+        round = round+1;
+    }
+    if changed || stats.len() != 12 { return false; }
+    stats[11] = round;
+    let mut k = 0usize;
+    while k < n
+        invariant k <= n && n == owner.len() && n == limits.len()
+        decreases n-k
+    {
+        let a = owner[k];
+        if a >= 96 { return false; }
+        limits[k] = cost[a];
+        k = k+1;
+    }
+    true
+}
+
+// The original audit and sweep treat *all* host transitions as open,
+// including svc and brk. Only survey/grid use the split-stack model.
+fn summary(tag: u8) -> u8 {
+    if tag == 4 || tag == 6 { 1 }
+    else if tag == 5 { 3 }
+    else if tag == 7 { 2 }
+    else { tag }
+}
+
+fn collapse(marks: &mut [u8]) {
+    let mut i = 0usize;
+    while i < marks.len()
+        invariant i <= marks.len()
+        decreases marks.len()-i
+    {
+        marks[i] = summary(marks[i]);
+        i = i+1;
+    }
+}
+
+fn inspect(rows: &mut [Op], marks: &[u8], owner: &[usize], extra: usize,
+           strict: bool, sparse: bool, stats: &mut [usize]) -> bool {
+    if rows.len() > 8192 || rows.len() == 0 || stats.len() != 12 { return false; }
+    let ok = propagate(&mut rows);
+    if !ok { return false; }
+    let mut limits = [0usize;8192];
+    let n = rows.len();
+    let solved = solve(&rows,&owner,&marks,extra,extra,sparse,&mut limits[0..n],&mut stats);
+    if !solved || !budget::certify(&rows,&limits[0..n],&marks,extra,strict) { return false; }
+    stats[2] = limits[0];
+    true
+}
+
+fn assemble(text: &[u8], plan: &[u8], rows: &mut [Op], owner: &mut [usize],
+            marks: &mut [u8], stats: &mut [usize]) -> usize {
+    if text.len() == 0 || plan.len() == 0 || stats.len() != 12 { return 0; }
+    let mut names = [Name {first:0,last:0,stop:0,pos:0,image:0};96];
+    let count = declarations(&plan,&mut names);
+    if count == 0 || count > 96 { return 0; }
+    let indexed = catalog(&text,&plan,&mut names[0..count]);
+    if !indexed { return 0; }
+    let n = link(&text,&plan,&names[0..count],&mut rows,&mut marks,&mut owner,&mut stats);
+    if n == 0 || n > 8192 || stats.len() != 12 || stats[7] > count { return 0; }
+    stats[0] = count-stats[7];
+    stats[1] = n;
+    n
+}
+
+pub fn audit(text: &[u8], plan: &[u8], extra: usize, strict: bool, sparse: bool) -> [usize;12] {
+    let failed = [0usize;12];
+    if text.len() == 0 || plan.len() == 0 { return failed; }
+    let mut rows = [Op {kind:0,arg:0,depth:BAD};8192];
+    let mut owner = [0usize;8192];
+    let mut marks = [0u8;8192];
+    let mut stats = [0usize;12];
+    let n = assemble(&text,&plan,&mut rows,&mut owner,&mut marks,&mut stats);
+    if n == 0 || n > 8192 { return failed; }
+    collapse(&mut marks[0..n]);
+    let valid = inspect(&mut rows[0..n],&marks[0..n],&owner[0..n],extra,strict,sparse,&mut stats);
+    if !valid || stats[0] > 96 || stats[1] > 8192 { return failed; }
+    stats
+}
+
+// Reuse one decoded graph over a family of conditional allowances.
+pub fn sweep(text: &[u8], plan: &[u8], sparse: bool) -> [usize;256] {
+    let failed = [usize::MAX;256];
+    if text.len() == 0 || plan.len() == 0 { return failed; }
+    let mut rows = [Op {kind:0,arg:0,depth:BAD};8192];
+    let mut owner = [0usize;8192];
+    let mut marks = [0u8;8192];
+    let mut stats = [0usize;12];
+    let n = assemble(&text,&plan,&mut rows,&mut owner,&mut marks,&mut stats);
+    if n == 0 || n > 8192 { return failed; }
+    collapse(&mut marks[0..n]);
+    let mut limits = [0usize;8192];
+    let ready = propagate(&mut rows[0..n]);
+    if !ready { return failed; }
+    let mut costs = [0usize;256];
+    let mut i = 0usize;
+    while i < 256
+        invariant i <= 256 && n > 0 && n <= 8192
+        decreases 256-i
+    {
+        let mut info = [0usize;12];
+        let allowance = 16*i;
+        let solved = solve(&rows[0..n],&owner[0..n],&marks[0..n],allowance,allowance,sparse,&mut limits[0..n],&mut info);
+        if !solved || !budget::certify(&rows[0..n],&limits[0..n],&marks[0..n],allowance,false) { return failed; }
+        costs[i] = limits[0];
+        i = i+1;
+    }
+    costs
+}
+
+fn price(rows: &[Op], owner: &[usize], marks: &[u8], external: usize, hook: usize, closed: bool,
+         limits: &mut [usize]) -> usize {
+    let mut info = [0usize;12];
+    let ok = solve(&rows,&owner,&marks,external,hook,true,&mut limits,&mut info);
+    if !ok || limits.len() == 0 { return BAD; }
+    if !ports::certify(&rows,&limits,&marks,external,hook,closed) { return BAD; }
+    limits[0]
+}
+
+// Compile three certificates. The caller retains only the three root
+// limits. The graph and declaration set must stay fixed for reuse.
+fn endpoints(rows: &[Op], owner: &[usize], marks: &[u8], limit: usize, closed: bool,
+             limits: &mut [usize]) -> [usize;3] {
+    let a = price(&rows,&owner,&marks,0,0,closed,&mut limits);
+    if a == BAD { return [BAD;3]; }
+    let b = price(&rows,&owner,&marks,limit,0,closed,&mut limits);
+    let c = price(&rows,&owner,&marks,0,limit,closed,&mut limits);
+    if b == BAD || c == BAD { return [BAD;3]; }
+    return [a,b,c];
+}
+
+pub fn survey(text: &[u8], plan: &[u8], limit: usize, closed: bool) -> [usize;12] {
+    let failed = [0usize;12];
+    let mut rows = [Op {kind:0,arg:0,depth:BAD};8192];
+    let mut owner = [0usize;8192];
+    let mut marks = [0u8;8192];
+    let mut stats = [0usize;12];
+    let n = assemble(&text,&plan,&mut rows,&mut owner,&mut marks,&mut stats);
+    if n == 0 || n > 8192 { return failed; }
+    let ok = propagate(&mut rows[0..n]);
+    if !ok { return failed; }
+    let mut limits = [0usize;8192];
+    let caps = endpoints(&rows[0..n],&owner[0..n],&marks[0..n],limit,closed,&mut limits[0..n]);
+    if caps[0] == BAD || stats[0] > 96 { return failed; }
+    let mut report = [stats[0],n,caps[0],0,0,0,0,stats[5],stats[6],caps[1],caps[2],stats[7]];
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && n <= 8192
+        decreases n-i
+    {
+        let t = marks[i];
+        if t != 0 {
+            let j = if t <= 3 { 3usize } else if t >= 6 { 4usize } else if t == 4 { 5usize } else { 6usize };
+            if j >= 12 || report[j] >= 8192 { return failed; }
+            report[j] = report[j]+1;
+        }
+        i = i+1;
+    }
+    if closed && (report[3] != 0 || report[4] != 0) { return failed; }
+    if report[0] > 96 || report[1] > 8192 { return failed; }
+    report
+}
+
+pub fn grid(text: &[u8], plan: &[u8], fast: bool) -> [usize;256] {
+    let failed = [usize::MAX;256];
+    if text.len() == 0 || plan.len() == 0 { return failed; }
+    let mut rows = [Op {kind:0,arg:0,depth:BAD};8192];
+    let mut owner = [0usize;8192];
+    let mut marks = [0u8;8192];
+    let mut stats = [0usize;12];
+    let n = assemble(&text,&plan,&mut rows,&mut owner,&mut marks,&mut stats);
+    if n == 0 || n > 8192 { return failed; }
+    let ok = propagate(&mut rows[0..n]);
+    if !ok { return failed; }
+    let mut limits = [0usize;8192];
+    let mut caps = [0usize;3];
+    if fast {
+        caps = endpoints(&rows[0..n],&owner[0..n],&marks[0..n],4080,false,&mut limits[0..n]);
+        if caps[0] == BAD { return failed; }
+    }
+    let mut costs = [0usize;256];
+    let mut i = 0usize;
+    while i < 256
+        invariant i <= 256 && 0 < n && n <= 8192
+        decreases 256-i
+    {
+        let external = 272*(i/16);
+        let hook = 272*(i%16);
+        let mut cost = 0usize;
+        if fast {
+            cost = ports::peak(caps[0],caps[1],caps[2],4080,external,hook);
+        } else {
+            cost = price(&rows[0..n],&owner[0..n],&marks[0..n],external,hook,false,&mut limits[0..n]);
+        }
+        if cost == BAD { return failed; }
+        costs[i] = cost;
+        i = i+1;
+    }
+    costs
+}

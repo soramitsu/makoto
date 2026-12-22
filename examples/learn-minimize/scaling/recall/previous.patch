@@ -1,0 +1,417 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -238,7 +238,7 @@
+ ) -> Result<Minimum, String> {
+     let mut seen = Visited::new(budget);
+     let mut cursor = Vec::new();
+-    let mut rng = SEED;
++    let mut rng = 0x6d616b6f746f_u64;
+     // The sum of the first d odd weights is d². Reuse that factor
+     // for both corners and the midpoint on boxes with equal spans.
+     let uniform = maxes
+@@ -431,14 +431,12 @@
+     candidate
+ }
+ 
+-const SEED: u64 = 0x6d616b6f746f;
+-const STRIDE: u64 = 0x9e3779b97f4a7c15;
+-const fn word(state: &mut u64) -> u128 {
+-    *state = state.wrapping_add(STRIDE);
++fn word(state: &mut u64) -> u128 {
++    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+     let mut z = *state;
+     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+-    (z ^ (z >> 31)) as u128
++    u128::from(z ^ (z >> 31))
+ }
+ 
+ fn perturb(model: &Surrogate, best: usize, rng: &mut u64, subset: bool) -> Vec<u128> {
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -873,36 +873,9 @@
+                 self.columns[j] = column as u8;
+             }
+         } else {
+-            // Cache a prefix of the same random column stream at compile time.
+-            // The odd stride is invertible modulo 2^64, so the current state
+-            // identifies its position even after a saved stream is resumed.
+-            const N: usize = 16 * 1024;
+-            static RANDOM: [u8; N] = {
+-                let mut state = super::SEED;
+-                let mut columns = [0; N];
+-                let mut i = 0;
+-                while i < N {
+-                    columns[i] =
+-                        (2 + word(&mut state) as usize % (2 * (Projection::PROBES - 1))) as u8;
+-                    i += 1;
+-                }
+-                columns
+-            };
+-            const INVERSE: u64 = 0xf1de83e19937733d;
+-            const {
+-                assert!(super::STRIDE.wrapping_mul(INVERSE) == 1);
++            for &j in axes {
++                self.columns[j] = (2 + word(rng) as usize % (2 * width)) as u8;
+             }
+-            let start = rng.wrapping_sub(super::SEED).wrapping_mul(INVERSE);
+-            if start < N as u64 && axes.len() <= N - start as usize {
+-                for (&j, &column) in axes.iter().zip(&RANDOM[start as usize..]) {
+-                    self.columns[j] = column;
+-                }
+-                *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64));
+-            } else {
+-                for &j in axes {
+-                    self.columns[j] = (2 + word(rng) as usize % (2 * width)) as u8;
+-                }
+-            }
+         }
+ 
+         // The random stream must follow the shuffled axes. Once columns
+@@ -1120,11 +1093,8 @@
+     }
+ 
+     // Review a provisional first center only when the second and third
+-    // centers were measured. Later reviews also check recent fits.
+-    fn regroup_preview(&self, log: &[Observation], best: usize, half: usize) -> Option<Directions> {
+-        if self.batch != 2 * Self::PREVIEW_BATCH && self.batch != half && self.batch != half + 4 {
+-            return None;
+-        }
++    // centers were measured. The later review also checks recent fits.
++    fn regroup_preview(&self, log: &[Observation], best: usize) -> bool {
+         let best_cost = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+         let prior = best_cost(&log[..self.start]);
+         let midpoint = log[0].value;
+@@ -1132,7 +1102,7 @@
+         let first = &rows[..Self::PROBES];
+         let a = best_cost(first);
+         if a >= midpoint || a <= prior {
+-            return None;
++            return false;
+         }
+         rows = &rows[Self::PROBES..];
+         let second = &rows[..Self::PROBES];
+@@ -1147,14 +1117,17 @@
+         // that lost to all of them. Check that the local winner still
+         // stands after twice as many batches before changing direction.
+         if self.batch == 2 * Self::PREVIEW_BATCH {
+-            return (best < self.start && u < a.min(b).min(c) && v > a.max(b).max(c))
+-                .then_some(Self::REGROUP);
++            return best < self.start && u < a.min(b).min(c) && v > a.max(b).max(c);
+         }
+ 
++        // Despite improving centers, few probes initially beat the
++        // midpoint. Wait until half a probe per axis to reassess them.
++        if !(v < u && u < midpoint) {
++            return false;
++        }
+         let below = |batch: &[Observation]| batch.iter().filter(|p| p.value < midpoint).count();
+-        let wins = below(first);
+-        if u >= midpoint || v >= midpoint || wins >= Self::PROBES / 2 {
+-            return None;
++        if below(first) >= Self::PROBES / 4 {
++            return false;
+         }
+         let initial = best_cost(&log[..3]);
+         let peak = log[3..3 + BLOCK]
+@@ -1163,36 +1136,7 @@
+             .max()
+             .unwrap();
+         let joint = log[3 + BLOCK].value.min(log[4 + BLOCK].value);
+-        let strong = initial.saturating_sub(joint) > peak;
+-        if self.batch > half {
+-            // Give a sparse start four more full batches to establish a
+-            // record. Keep that measured center when changing the signs.
+-            if !strong || best + 1 != log.len() || below(third) < below(second) {
+-                return None;
+-            }
+-            // A single useful first probe led to a winning third fit.
+-            if wins == 1 && v < prior.min(u).min(b).min(c) {
+-                return Some(Directions::Balanced {
+-                    radius: 0.03,
+-                    stride: 0.12,
+-                    period: Self::PROBES,
+-                });
+-            }
+-            // The second fit gave back over half the best probe's gain.
+-            // Its successor lost to the first probe winner even as the
+-            // third batch retained at least as many useful directions.
+-            return (c > b && u > midpoint.midpoint(b) && v > a).then_some(Directions::Balanced {
+-                radius: 0.04,
+-                stride: 0.125,
+-                period: Self::WINDOW,
+-            });
+-        }
+-        // Despite improving centers, few probes initially beat the
+-        // midpoint. Wait until half a probe per axis to reassess them.
+-        if v >= u || wins >= Self::PROBES / 4 {
+-            return None;
+-        }
+-        if !strong {
++        if initial.saturating_sub(joint) <= peak {
+             // With a weak joint fit, wait for a sustained reversal. The
+             // last four centers come after the provisional batch, so each
+             // is measured and exactly one complete batch apart.
+@@ -1201,23 +1145,15 @@
+                 .rev()
+                 .step_by(Self::PROBES + 1)
+                 .take(Self::PREVIEW_BATCH + 1)
+-                .is_sorted_by(|newer, older| newer.value > older.value)
+-                .then_some(Self::REGROUP);
++                .is_sorted_by(|newer, older| newer.value > older.value);
+         }
+         // Watch for a weaker second batch with few good probes and
+         // no winning center, or a third-batch reversal after a majority
+         // of the second batch improved on the midpoint.
+-        ((b > a && below(third) < Self::PROBES / 2 && v > prior)
+-            || (c > b && below(second) > Self::PROBES / 2))
+-            .then_some(Self::REGROUP)
++        (b > a && below(third) < Self::PROBES / 2 && v > prior)
++            || (c > b && below(second) > Self::PROBES / 2)
+     }
+ 
+-    const DELAYED_REGROUP: Directions = Directions::Balanced {
+-        radius: 0.04,
+-        stride: 0.12,
+-        period: Self::WINDOW,
+-    };
+-
+     // Review a delayed start once, before the first joint probe. Record
+     // both the size and frequency of improvements in each 64-call window.
+     // Missing a record is distinct from setting several small ones.
+@@ -1270,10 +1206,6 @@
+                     Self::WINDOW
+                 },
+             }
+-        } else if slowed && gains[3] < gains[2] && wins[4] == 1 && wins[5] == 1 {
+-            // Only isolated records in both final windows. Retain most
+-            // of the incumbent displacement and regroup immediately.
+-            Self::DELAYED_REGROUP
+         } else if stalled {
+             // Progress came later in the sweep, then stopped for an
+             // entire window. Probe nearer the measured winner.
+@@ -1286,7 +1218,7 @@
+             return;
+         };
+         self.center = Self::between(&log[0], &log[best]);
+-        // Renewed or slowing sweeps retain three quarters of
++        // Renewed and late-stalling sweeps retain three quarters of
+         // the displacement, using two overflow-safe midpoints.
+         if !sustained && !fading {
+             if let Center::Proposed(x) = &mut self.center {
+@@ -1307,86 +1239,37 @@
+         const WINDOW: usize = 4;
+         const ROWS: usize = Projection::PROBES + 1;
+         // Four complete batches after a delayed start, the incumbent
+-        // can still be far ahead. Require the first three probe winners
+-        // to improve in sequence before acting on a reversal.
++        // can still be far ahead. Look for sparse early improvements
++        // over the midpoint. Require the first three probe winners to
++        // improve in sequence before they reverse against a better fit.
+         if self.batch == WINDOW && best < self.start {
+             let n = Self::PROBES;
++            let first = &log[self.start..self.start + n];
++            let wins = first.iter().filter(|p| p.value < log[0].value).count();
++            if !(1..n / 4).contains(&wins) {
++                return None;
++            }
+             let fourth = log.len() - 1;
+             let third = fourth - ROWS;
+             let second = third - ROWS;
+-            let first = second - ROWS;
+-            let probes = |end| &log[end - n..end];
+-            let low = |end| probes(end).iter().map(|p| p.value).min().unwrap();
++            let low = |end| log[end - n..end].iter().map(|p| p.value).min().unwrap();
+             let latest = low(fourth);
+             let peak = low(third);
++            if latest <= peak || log[fourth].value >= log[third].value {
++                return None;
++            }
+             let prior = low(second);
+-            if peak >= prior || prior >= low(first) {
++            if peak >= prior || prior >= low(second - ROWS) {
+                 return None;
+             }
+-            let wins = |end| {
+-                probes(end)
+-                    .iter()
+-                    .filter(|p| p.value < log[0].value)
+-                    .count()
+-            };
+-            let count = wins(first);
+-            let fit = log[fourth].value;
+-            let cycle = if matches!(self.directions, Directions::Random) && count >= n / 2 {
+-                // With broad and growing support, a reversal in either
+-                // the fits or the best probes breaks the improving trend.
+-                let next = wins(second);
+-                if count >= next
+-                    || next >= wins(third)
+-                    || (latest <= peak && fit <= log[third].value)
+-                {
+-                    return None;
+-                }
+-                Self::DELAYED_REGROUP
+-            } else {
+-                // With sparse early wins, require a worse probe winner
+-                // against an improving fit.
+-                if !(1..n / 4).contains(&count) || latest <= peak || fit >= log[third].value {
+-                    return None;
+-                }
+-                Directions::Balanced {
+-                    radius: 0.05,
+-                    stride: 0.14,
+-                    period: Self::WINDOW,
+-                }
+-            };
+-            if fit >= latest {
++            if log[fourth].value >= latest {
+                 self.center = Center::Measured(best);
+             }
+-            return Some(cycle);
+-        }
+-        // A fading sweep already uses balanced signs. If six improving
+-        // centers still trail the local winner, narrow the radius when
+-        // the latest fit overtakes its probes as their winner retreats.
+-        if self.batch == 2 * Self::PREVIEW_BATCH
+-            && best < self.start
+-            && matches!(self.directions, Directions::Balanced { period, .. } if period == Self::WINDOW / 2)
+-        {
+-            let mut batches = log[self.start..].rchunks_exact(ROWS);
+-            let latest = batches.next()?;
+-            let prior = batches.next()?;
+-            let low = |batch: &[Observation]| {
+-                batch[..Self::PROBES].iter().map(|p| p.value).min().unwrap()
+-            };
+-            let fit = latest[Self::PROBES].value;
+-            let winner = low(prior);
+-            if winner < prior[Self::PROBES].value
+-                && low(latest) > winner.max(fit)
+-                && log[self.start..]
+-                    .chunks_exact(ROWS)
+-                    .map(|b| b[Self::PROBES].value)
+-                    .is_sorted_by(|x, y| x > y)
+-            {
+-                return Some(Directions::Balanced {
+-                    radius: 0.035,
+-                    stride: 0.125,
+-                    period: Self::WINDOW / 2,
+-                });
+-            }
++            return Some(Directions::Balanced {
++                radius: 0.05,
++                stride: 0.14,
++                period: Self::WINDOW,
++            });
+         }
+         // Include a retraced third center, but leave longer cycles
+         // alone at the later review.
+@@ -1568,6 +1451,11 @@
+             {
+                 self.directions = self.review_fit(log);
+             }
++            let review = (self.batch == 2 * Self::PREVIEW_BATCH
++                || self.batch == axes.len().div_ceil(2 * Self::PROBES))
++                && matches!(self.directions, Directions::Random)
++                && self.blend_after.is_none()
++                && self.regroup_preview(log, best);
+             // Finish a pending provisional step and its batch before moving
+             // the center. An earlier strong fit gets until the 256-call review.
+             let regroup = match self.directions {
+@@ -1578,15 +1466,9 @@
+                 Directions::AfterReview => self.batch == Self::REVIEW_BATCH,
+                 _ => false,
+             };
+-            if regroup {
++            if regroup || review {
+                 self.directions = Self::REGROUP;
+                 self.cycle_seed = word(rng) as u64;
+-            } else if self.blend_after.is_none() && matches!(self.directions, Directions::Random) {
+-                let half = axes.len().div_ceil(2 * Self::PROBES);
+-                if let Some(directions) = self.regroup_preview(log, best, half) {
+-                    self.directions = directions;
+-                    self.cycle_seed = word(rng) as u64;
+-                }
+             }
+         }
+         if self.blend_after == Some(self.batch) {
+@@ -1643,24 +1525,16 @@
+             self.probes[self.rows] = log.len();
+             self.rows += 1;
+             let x = if self.uniform_word {
+-                // Select eight independent coordinates per group, then handle
+-                // any tail with the same word selection rule.
+-                let bit = 1 << row;
+-                let pick = |pair: [u64; 2], signs: u16| {
+-                    let mask = ((signs & bit != 0) as u64).wrapping_neg();
+-                    (pair[0] ^ (mask & pair[1])) as u128
+-                };
+-                let (chunks, rest) = self.narrow.as_chunks::<8>();
+-                let (bits, tail) = self.signs.as_chunks::<8>();
+-                let mut x = Vec::with_capacity(self.narrow.len());
+-                x.extend(
+-                    chunks
+-                        .iter()
+-                        .zip(bits)
+-                        .flat_map(|(a, b)| std::array::from_fn::<_, 8, _>(|i| pick(a[i], b[i]))),
+-                );
+-                x.extend(rest.iter().zip(tail).map(|(&a, &b)| pick(a, b)));
+-                x
++                self.narrow
++                    .iter()
++                    .zip(&self.signs)
++                    .map(|(pair, &signs)| {
++                        // Broadcast the row bit to select a whole word without
++                        // an indexed load. Zero selects high, all ones low.
++                        let mask = ((signs >> row) as u64 & 1).wrapping_neg();
++                        (pair[0] ^ (mask & pair[1])) as u128
++                    })
++                    .collect()
+             } else {
+                 self.choices
+                     .iter()
+@@ -1868,45 +1742,3 @@
+         assert_eq!(shifted(high, high, -step), high - rounded);
+     }
+ }
+-
+-#[test]
+-fn cached_columns_match_direct_draws_across_the_boundary() {
+-    let d = 323; // Three coordinates after the last full group.
+-    let axes: Vec<_> = (0..d).rev().collect();
+-    let mut call = 0;
+-    let model = super::minimize(&vec![1000; d], Projection::WINDOW, None, |_| {
+-        call += 1;
+-        Ok(match call {
+-            4 => 101,
+-            Projection::WINDOW => 110,
+-            _ => 100,
+-        })
+-    })
+-    .unwrap()
+-    .model;
+-    let seen = Visited::new(Projection::WINDOW);
+-    let end = 16 * 1024;
+-    // End exactly at the cache boundary, straddle it, or start outside.
+-    for offset in [0, end - d, end - d + 1, end] {
+-        let mut rng = super::SEED;
+-        for _ in 0..offset {
+-            word(&mut rng);
+-        }
+-        let mut direct = rng;
+-        let mut columns = vec![0; d];
+-        for &j in &axes {
+-            columns[j] = 2 + word(&mut direct) as usize % (2 * (Projection::PROBES - 1));
+-        }
+-        let mut fit = Projection::consider(&model.observations, d).unwrap();
+-        for row in 0..Projection::PROBES {
+-            let (x, key) = fit.next(&model, 0, &axes, &mut rng, &seen).unwrap();
+-            assert_eq!(rng, direct);
+-            assert_eq!(x.len(), d);
+-            for (j, &column) in columns.iter().enumerate() {
+-                let low = ((2 * row + 1) & column).count_ones() & 1 != 0;
+-                assert_eq!(x[j], if low { 465 } else { 535 });
+-            }
+-            assert_eq!(key, Visited::key(&x));
+-        }
+-    }
+-}

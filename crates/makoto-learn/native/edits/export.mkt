@@ -1,0 +1,62 @@
+// Emit only active parts and rules. The generated restore function
+// accepts an empty model and has no training or teacher dependencies.
+fn export_mask(mask: u128)
+    uses io
+{
+    // print_uint accepts one u64. Reassemble the two halves in u128.
+    print_str("((");
+    print_uint((mask >> 64) as% u64);
+    print_str("u128 <<% 64) | ");
+    print_uint(mask as% u64);
+    print_str("u128)");
+}
+
+fn export_model(model: &Frozen)
+    uses io
+{
+    let count = model.moves.count;
+    let used = model.used;
+    if count > LIMIT || used > RULES { return; }
+    print_str("fn restore(model: &mut Frozen) {\n    model.base = ");
+    print_uint(model.base as u64);
+    print_str("u32;\n    model.moves.count = ");
+    print_uint(count as u64);
+    print_str(";\n    model.used = ");
+    print_uint(used as u64);
+    print_str(";\n");
+    if count > 0 {
+        print_str("    let columns = [");
+        for i in 0usize..count {
+            if i != 0 { print_str(","); }
+            if i % 8 == 0 { print_str("\n        "); } else { print_str(" "); }
+            print_uint(model.moves.columns[i] as u64);
+            print_str("usize");
+        }
+        print_str("\n    ];\n    let parts = [");
+        for i in 0usize..count {
+            if i != 0 { print_str(","); }
+            if i % 8 == 0 { print_str("\n        "); } else { print_str(" "); }
+            print_uint(model.moves.parts[i]);
+            print_str("u64");
+        }
+        print_str("\n    ];\n    for i in 0usize..columns.len() {\n");
+        print_str("        model.moves.columns[i] = columns[i];\n");
+        print_str("        model.moves.parts[i] = parts[i];\n    }\n");
+    }
+    if used > 0 {
+        print_str("    let rules = [");
+        for i in 0usize..used {
+            if i != 0 { print_str(","); }
+            let rule = model.rules[i];
+            print_str("\n        Rule { yes: ");
+            export_mask(rule.yes);
+            print_str(", no: ");
+            export_mask(rule.no);
+            print_str(", change: ");
+            print_uint(rule.change as u64);
+            print_str("u32 }");
+        }
+        print_str("\n    ];\n    for i in 0usize..rules.len() { model.rules[i] = rules[i]; }\n");
+    }
+    print_str("}\n");
+}

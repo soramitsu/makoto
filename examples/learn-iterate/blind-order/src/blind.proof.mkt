@@ -1,0 +1,250 @@
+lemma capped(log: Seq<u64>, c: int, x: int, n: int)
+    requires c >= 0 && 0 <= n && n <= log.len()
+    ensures share(log, c, x, n) <= c && share(log, c, x, n) <= occurrences(log, x, n)
+    decreases n
+{
+    if n > 0 {
+        capped(log, c, x, n - 1);
+        if log[n - 1] == x {
+            assert occurrences(log, x, n) == occurrences(log, x, n - 1) + 1;
+            assert early(log, c, n - 1) == (occurrences(log, x, n) <= c);
+        }
+    }
+}
+
+lemma change(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, c: int, n: int)
+    requires n > 0 && m >= 0
+    ensures 0 <= charged(log, emit, state, m, c, n) - charged(log, emit, state, m, c, n - 1)
+    ensures charged(log, emit, state, m, c, n) - charged(log, emit, state, m, c, n - 1) <= 1
+    ensures (charged(log, emit, state, m, c, n) > charged(log, emit, state, m, c, n - 1))
+        == (agrees(log, emit, state, m, n - 1) && early(log, c, n - 1))
+{
+    if m == 0 {
+        assert !agrees(log, emit, state, m, n - 1);
+        assert charged(log, emit, state, m, c, n) == 0;
+        assert charged(log, emit, state, m, c, n - 1) == 0;
+    } else if early(log, c, n - 1) && agrees(log, emit, state, m, n - 1) {
+        assert charged(log, emit, state, m, c, n) == charged(log, emit, state, m, c, n - 1) + 1;
+    } else {
+        assert charged(log, emit, state, m, c, n) == charged(log, emit, state, m, c, n - 1);
+    }
+}
+
+lemma one_more(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, c: int, n: int)
+    requires 0 < m
+        && m <= emit.len()
+        && log.len() == state.len()
+        && c >= 0
+        && 0 <= n
+        && n <= log.len()
+    ensures charged(log, emit, state, m, c, n)
+        <= charged(log, emit, state, m - 1, c, n) + share(log, c, emit[m - 1] as int, n)
+    decreases n
+{
+    if n > 0 {
+        one_more(log, emit, state, m, c, n - 1);
+        let i = n - 1;
+        change(log, emit, state, m, c, n);
+        change(log, emit, state, m - 1, c, n);
+        let a = charged(log, emit, state, m, c, n) - charged(log, emit, state, m, c, i);
+        let b = charged(log, emit, state, m - 1, c, n) - charged(log, emit, state, m - 1, c, i);
+        let x = emit[m - 1] as int;
+        assert share(log, c, x, n) >= share(log, c, x, i);
+        if agrees(log, emit, state, m, i) && !agrees(log, emit, state, m - 1, i) {
+            assert state[i] == m - 1 && emit[m - 1] == log[i];
+        }
+        if a > b {
+            assert early(log, c, i) && log[i] == x;
+            assert share(log, c, x, n) == share(log, c, x, i) + 1;
+        }
+        assert a <= b + share(log, c, x, n) - share(log, c, x, i);
+    } else {
+        assert share(log, c, emit[m - 1] as int, n) == 0;
+        assert charged(log, emit, state, m, c, n) == 0;
+        assert charged(log, emit, state, m - 1, c, n) == 0;
+    }
+}
+
+lemma restricted(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, c: int, n: int)
+    requires 0 <= m
+        && m <= emit.len()
+        && log.len() == state.len()
+        && c >= 0
+        && 0 <= n
+        && n <= log.len()
+    ensures charged(log, emit, state, m, c, n) <= mass(c, m)
+    decreases m
+{
+    if m > 0 {
+        restricted(log, emit, state, m - 1, c, n);
+        one_more(log, emit, state, m, c, n);
+        capped(log, c, emit[m - 1] as int, n);
+        assert mass(c, m) == mass(c, m - 1) + c;
+        assert charged(log, emit, state, m, c, n) <= mass(c, m - 1) + c;
+    } else {
+        assert charged(log, emit, state, m, c, n) == 0;
+    }
+}
+
+lemma add_bound(a: int, b: int, u: int)
+    requires a <= 1 && b >= 0 && u >= 0
+    requires u == 0 && a > 0 ==> b > 0
+    ensures a <= b + u
+{}
+
+lemma partitioned(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, c: int, n: int)
+    requires m > 0 && 0 <= n && n <= log.len()
+    ensures hits(log, emit, state, m, n) <= charged(log, emit, state, m, c, n) + excess(log, c, n)
+    decreases n
+{
+    if n > 0 {
+        partitioned(log, emit, state, m, c, n - 1);
+        change(log, emit, state, m, c, n);
+        let a = hits(log, emit, state, m, n) - hits(log, emit, state, m, n - 1);
+        let b = charged(log, emit, state, m, c, n) - charged(log, emit, state, m, c, n - 1);
+        assert a == (if agrees(log, emit, state, m, n - 1) { 1 } else { 0 });
+        let u = excess(log, c, n) - excess(log, c, n - 1);
+        assert u == (if early(log, c, n - 1) { 0 } else { 1 });
+        if u == 0 {
+            assert early(log, c, n - 1);
+            if a > 0 {
+                assert agrees(log, emit, state, m, n - 1);
+                assert b == 1;
+            }
+        }
+        assert a <= 1;
+        assert u >= 0;
+        assert u == 0 && a > 0 ==> b > 0;
+        add_bound(a, b, u);
+    } else {
+        assert hits(log, emit, state, m, n) == 0;
+        assert charged(log, emit, state, m, c, n) == 0;
+        assert excess(log, c, n) == 0;
+    }
+}
+
+// A rival can choose any deterministic update and any positive delays.
+// Even arbitrary hidden assignments satisfy this relaxation.
+pub lemma ceiling(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, c: int)
+    requires realizes(log, emit, state, m) && c >= 0
+    ensures hits(log, emit, state, m, log.len()) <= mass(c, m) + excess(log, c, log.len())
+{
+    restricted(log, emit, state, m, c, log.len());
+    partitioned(log, emit, state, m, c, log.len());
+}
+lemma monotonic(c: int, a: int, b: int)
+    requires c >= 0 && 0 <= a && a <= b
+    ensures mass(c, a) <= mass(c, b)
+    decreases b - a
+{
+    if a < b {
+        monotonic(c, a, b - 1);
+    }
+}
+
+// No rival using at most this many states can agree on more readings.
+pub lemma best(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    state: Seq<usize>,
+    budget: int,
+    f: Fit,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    m: int,
+)
+    requires optimal(log, emit, state, budget, f) && realizes(log, other, z, m) && m <= f.states
+    ensures hits(log, other, z, m, log.len()) <= hits(log, emit, state, f.states as int, log.len())
+{
+    ceiling(log, other, z, m, f.cutoff as int);
+    monotonic(f.cutoff as int, m, f.states as int);
+}
+
+// A rival meeting the same substitution budget cannot use fewer states.
+pub lemma minimum(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    state: Seq<usize>,
+    budget: int,
+    f: Fit,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    m: int,
+)
+    requires optimal(log, emit, state, budget, f) && realizes(log, other, z, m)
+    requires hits(log, other, z, m, log.len()) + budget >= log.len()
+    ensures m >= f.states
+{
+    let c = f.cutoff as int;
+    let d = f.states as int;
+    if m < d {
+        ceiling(log, other, z, m, c);
+        monotonic(c, m, d - 1);
+        assert mass(c, d) == mass(c, d - 1) + c;
+        assert d > 1;
+        assert hits(log, other, z, m, log.len()) <= hits(log, emit, state, d, log.len()) - c;
+    }
+}
+lemma forward(d: int, s: int, t: int)
+    requires 0 <= s && 0 <= t && s + t < d
+    ensures walk(d, s, t) == s + t
+    decreases t
+{
+    if t > 0 {
+        forward(d, s, t - 1);
+        assert walk(d, s, t) == step(d, s + t - 1);
+    }
+}
+lemma wrap(d: int, s: int, y: int)
+    requires 0 <= s && s < d && 0 <= y && y < d
+    ensures walk(d, s, d - s + y) == y
+    decreases y
+{
+    if y == 0 {
+        forward(d, s, d - s - 1);
+        assert walk(d, s, d - s) == step(d, d - 1);
+    } else {
+        wrap(d, s, y - 1);
+        assert walk(d, s, d - s + y) == step(d, y - 1);
+    }
+}
+
+pub lemma deterministic(n: int, t: int)
+    requires n >= 0 && t >= 0
+    ensures chain(n, 0) == 0
+    ensures chain(n, t + 1) == (if chain(n, t) < n { chain(n, t) + 1 } else { n })
+{}
+
+pub lemma ordered(p: int, h: int, i: int, j: int)
+    requires 0 <= p && h >= 0 && 0 <= i && i < j
+    ensures at(p, h, i) < at(p, h, j)
+    ensures at(p, h, p + 1) == at(p, h, p) + h + 1
+{}
+
+// Every sample is unchanged, except possibly p itself when there is
+// budget for a substitution and the question concerns horizon zero.
+pub lemma preserved(log: Seq<u64>, budget: int, p: int, h: int, v: int, i: int)
+    requires 0 <= p && p < log.len() && 0 <= i && i < log.len()
+    requires h >= 0 && budget >= 0
+    ensures chain(log.len() + h, at(p, h, i)) == at(p, h, i)
+    ensures (i != p || h > 0 || budget == 0)
+        ==> signal(log, p, h, budget > 0, v, at(p, h, i)) == log[i]
+{
+    if i <= p {
+        assert at(p, h, i) == i;
+        if i != p || h > 0 || budget == 0 {
+            assert signal(log, p, h, budget > 0, v, i) == log[i];
+        }
+    } else {
+        assert at(p, h, i) == i + h;
+        assert signal(log, p, h, budget > 0, v, i + h) == log[i];
+    }
+}
+
+pub lemma arbitrary(log: Seq<u64>, budget: int, p: int, h: int, v: int)
+    requires 0 <= p && p < log.len() && h >= 0 && budget >= 0
+    requires h > 0 || budget > 0
+    ensures signal(log, p, h, budget > 0, v, chain(log.len() + h, p + h)) == v
+{
+    assert chain(log.len() + h, p + h) == p + h;
+}

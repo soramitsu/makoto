@@ -1,0 +1,310 @@
+// Raw input symbols, a constant at slot zero and room for the entire
+// decoded prefix. The budget counts fields, regardless of their width.
+const RAW: usize = 1 + 32 * SOURCES;
+const CHANNELS: usize = RAW + 16;
+
+#[derive(Copy)]
+struct Profile {
+    items: [u64; 96],
+    counts: [u8; 96],
+    used: usize,
+    peak: usize,
+}
+
+fn observe(p: &mut Profile, value: u64) {
+    let n = p.used;
+    if n >= 96 { return; }
+    for i in 0usize..n {
+        if p.items[i] == value {
+            p.counts[i] = p.counts[i] +% 1;
+            let count = p.counts[i] as usize;
+            if count > p.peak { p.peak = count; }
+            return;
+        }
+    }
+    p.items[n] = value;
+    p.counts[n] = 1;
+    p.used = n +% 1;
+    if p.peak == 0 { p.peak = 1; }
+}
+
+#[derive(Copy)]
+struct Codes {
+    values: [u8; TRAIN_ROWS],
+}
+
+fn read_code(codes: &Codes, i: usize) -> usize {
+    if i < TRAIN_ROWS { codes.values[i] as usize } else { 4 }
+}
+
+fn write_code(codes: &mut Codes, i: usize, value: u8) {
+    if i < TRAIN_ROWS { codes.values[i] = value; }
+}
+
+struct Bank {
+    rows: usize,
+    fields: usize,
+    used: usize,
+    axes: [Channel; CHANNELS],
+    codes: [Codes; CHANNELS],
+    order: [usize; CHANNELS],
+}
+
+// Group all fields by the frequency of their most common raw value in
+// the first 96 records. This allocation sees no answers and is invariant
+// to bijective renamings of the values within a field.
+fn collect(bank: &mut Bank, layout: u8) -> bool {
+    let n = bank.rows;
+    if n == 0 || n > TRAIN_ROWS || n > 65535 || SOURCES == 0 { return false; }
+    let empty = Profile { items: [0; 96], counts: [0; 96], used: 0, peak: 0 };
+    let mut profiles = [empty; FIELDS];
+    let sample = if n < 96 { n } else { 96usize };
+    for i in 0usize..sample {
+        let row = training_row(i, layout);
+        for col in 0usize..FIELDS {
+            observe(&mut profiles[col], row[col]);
+        }
+    }
+    let mut sizes = [0usize; 97];
+    for col in 0usize..FIELDS {
+        let peak = profiles[col].peak;
+        if peak == 0 || peak > 96 { return false; }
+        sizes[peak] = sizes[peak] +% 1;
+    }
+
+    // Take the smallest strata first, sampling uniformly spaced
+    // columns in the final stratum when only part of it fits.
+    let mut used = 1usize;
+    for step in 0usize..96 {
+        let mut group = 0usize;
+        for k in 1usize..97 {
+            if group > 96 { return false; }
+            if sizes[k] > 0 && (group == 0 || sizes[k] < sizes[group]) { group = k; }
+        }
+        if group == 0 || group > 96 || bank.fields >= SOURCES { break; }
+        let total = sizes[group];
+        sizes[group] = 0;
+        let free = SOURCES -% bank.fields;
+        let take = if total < free { total } else { free };
+        if take == 0 { break; }
+        let mut index = 0usize;
+        let mut chosen = 0usize;
+        for col in 0usize..FIELDS {
+            if profiles[col].peak == group {
+                if chosen < take && index == chosen *% total / take {
+                    let mut scale = 1u64;
+                    for j in 0usize..32 {
+                        if used >= RAW || used >= CHANNELS { return false; }
+                        bank.axes[used] = Channel { col: col, scale: scale, levels: 1 };
+                        used = used +% 1;
+                        scale = scale *% 4;
+                    }
+                    chosen = chosen +% 1;
+                }
+                index = index +% 1;
+            }
+        }
+        bank.fields = bank.fields +% chosen;
+    }
+    if used < 1 || used > RAW || used > CHANNELS { return false; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for k in 1usize..used {
+            let a = bank.axes[k];
+            if a.col >= FIELDS || a.scale == 0 { return false; }
+            let symbol = ((row[a.col] / a.scale) % 4) as% u8;
+            write_code(&mut bank.codes[k], i, symbol);
+            let levels = (symbol as usize) +% 1;
+            if levels > a.levels { bank.axes[k].levels = levels; }
+        }
+    }
+    true
+}
+
+// Build the candidate list again after each output. Increasing alphabet
+// sizes allow early termination of the nested tuple search.
+fn order_channels(bank: &mut Bank, position: usize, window: usize) {
+    let mut m = 0usize;
+    for levels in 2usize..5 {
+        for k in 1usize..CHANNELS {
+            if bank.axes[k].levels != levels { continue; }
+            if k >= RAW {
+                let earlier = k -% RAW;
+                if earlier >= position || position -% earlier > window { continue; }
+            }
+            if m >= CHANNELS { return; }
+            bank.order[m] = k;
+            m = m +% 1;
+        }
+    }
+    bank.used = m;
+}
+
+struct Search {
+    tried: usize,
+    best: usize,
+    selected: [usize; 3],
+}
+
+// Score a complete tuple. Each new observation increases the minimum
+// number of mistakes by one unless it raises its cell's largest count.
+// No score of a constituent column gates a pair or triple.
+fn consider(block: &mut Block, search: &mut Search, bank: &Bank, target: &Codes,
+            a: usize, b: usize, c: usize, width: usize) {
+    let n = bank.rows;
+    if a >= CHANNELS || b >= CHANNELS || c >= CHANNELS || n > TRAIN_ROWS { return; }
+    let q = bank.axes[b].levels;
+    let r = bank.axes[c].levels;
+    let cells = bank.axes[a].levels *% q *% r;
+    if cells > CELLS { return; }
+    search.tried = search.tried +% 1;
+    let mut votes = [[0u16; 4]; CELLS];
+    let mut top = [0u16; CELLS];
+    let mut errors = 0usize;
+    for i in 0usize..n {
+        let x = read_code(&bank.codes[a], i);
+        let y = read_code(&bank.codes[b], i);
+        let z = read_code(&bank.codes[c], i);
+        let k = (x *% q +% y) *% r +% z;
+        let value = target.values[i] as usize;
+        if k >= CELLS { return; }
+        let mut counts = votes[k];
+        if value >= 4 { return; }
+        let count = counts[value] +% 1;
+        counts[value] = count;
+        votes[k] = counts;
+        if count > top[k] { top[k] = count; }
+        else {
+            errors = errors +% 1;
+            if errors >= search.best || (i < 96 && errors > 12) { return; }
+        }
+    }
+    let mut answers = [4u8; CELLS];
+    for k in 0usize..cells {
+        if top[k] > 0 {
+            let mut winners = 0usize;
+            for j in 0usize..4 {
+                if votes[k][j] == top[k] {
+                    winners = winners +% 1;
+                    answers[k] = j as% u8;
+                }
+            }
+            if winners != 1 { answers[k] = 4; }
+        }
+    }
+    search.best = errors;
+    search.selected = [a, b, c];
+    block.axes = [bank.axes[a], bank.axes[b], bank.axes[c]];
+    block.width = width;
+    block.answers = answers;
+}
+
+fn choose(block: &mut Block, search: &mut Search, bank: &Bank, target: &Codes) {
+    let n = bank.used;
+    if n > CHANNELS { return; }
+    consider(&mut block, &mut search, &bank, &target, 0, 0, 0, 0);
+    for i in 0usize..n {
+        if search.best == 0 { return; }
+        consider(&mut block, &mut search, &bank, &target, bank.order[i], 0, 0, 1);
+    }
+    for i in 0usize..n {
+        let a = bank.order[i];
+        for j in (i +% 1)..n {
+            if search.best == 0 { return; }
+            consider(&mut block, &mut search, &bank, &target, a, bank.order[j], 0, 2);
+        }
+    }
+    for i in 0usize..n {
+        let a = bank.order[i];
+        if a >= CHANNELS || search.best == 0 { return; }
+        let x = bank.axes[a].levels;
+        if x *% x *% x > CELLS { break; }
+        for j in (i +% 1)..n {
+            let b = bank.order[j];
+            if b >= CHANNELS { return; }
+            let y = bank.axes[b].levels;
+            if x *% y *% y > CELLS { break; }
+            for k in (j +% 1)..n {
+                let c = bank.order[k];
+                if c >= CHANNELS || search.best == 0 { return; }
+                if x *% y *% bank.axes[c].levels > CELLS { break; }
+                consider(&mut block, &mut search, &bank, &target, a, b, c, 3);
+            }
+        }
+    }
+}
+
+// Decode with the selected table, including its mistakes. Later searches
+// see only values the fitted prefix can actually produce. A table with
+// an unresolved training cell supplies no history channel.
+fn remember(bank: &mut Bank, block: &Block, search: &Search, position: usize) {
+    let slot = RAW +% position;
+    let n = bank.rows;
+    if slot >= CHANNELS || n > TRAIN_ROWS || block.width > 3 { return; }
+    let mut levels = 1usize;
+    for i in 0usize..n {
+        let mut key = 0usize;
+        for j in 0usize..block.width {
+            let source = search.selected[j];
+            if source >= slot || source >= CHANNELS { return; }
+            let code = read_code(&bank.codes[source], i);
+            key = key *% block.axes[j].levels +% code;
+        }
+        if key >= CELLS || block.answers[key] >= 4 { return; }
+        let value = block.answers[key];
+        write_code(&mut bank.codes[slot], i, value);
+        let size = (value as usize) +% 1;
+        if size > levels { levels = size; }
+    }
+    bank.axes[slot] = Channel { col: FIELDS, scale: position as u64, levels: levels };
+}
+
+struct Report {
+    fields: usize,
+    channels: usize,
+    tried: usize,
+    solved: usize,
+    errors: usize,
+}
+
+fn fit_window(model: &mut History, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8, window: usize) -> Report {
+    model.ready = false;
+    let mut report = Report { fields: 0, channels: 0, tried: 0, solved: 0, errors: 0 };
+    let zero = Codes { values: [0; TRAIN_ROWS] };
+    let mut bank = Bank { rows: count, fields: 0, used: 0, axes: [blank_channel(); CHANNELS],
+                          codes: [zero; CHANNELS], order: [0; CHANNELS] };
+    let ok = collect(&mut bank, layout);
+    if !ok || count > TRAIN_ROWS || CELLS == 0 { return report; }
+    report.fields = bank.fields;
+    let mut scale = 1u32;
+    for j in 0usize..16 {
+        order_channels(&mut bank, j, window);
+        if j == 0 { report.channels = bank.used; }
+        let mut target = zero;
+        if scale == 0 { return report; }
+        for i in 0usize..count {
+            target.values[i] = ((labels[i] / scale) % 4) as% u8;
+        }
+        let mut search = Search { tried: 0, best: count / 8 +% 1, selected: [0; 3] };
+        choose(&mut model.blocks[j], &mut search, &bank, &target);
+        report.tried = report.tried +% search.tried;
+        if search.best > count / 8 { return report; }
+        report.solved = report.solved +% 1;
+        report.errors = report.errors +% search.best;
+        remember(&mut bank, &model.blocks[j], &search, j);
+        scale = scale *% 4;
+    }
+    model.ready = true;
+    report
+}
+
+fn fit_report(model: &mut History, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    fit_window(&mut model, &labels, count, layout, 16)
+}
+
+fn fit(model: &mut History, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

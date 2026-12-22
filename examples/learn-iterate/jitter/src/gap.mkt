@@ -1,0 +1,511 @@
+fn quotient(x: usize, d: usize) -> usize
+    requires 1 <= d && d <= 8
+    ensures result == q(x as int, d as int)
+{
+    if d == 1 {
+        x
+    } else if d == 2 {
+        x / 2
+    } else if d == 3 {
+        x / 3
+    } else if d == 4 {
+        x / 4
+    } else if d == 5 {
+        x / 5
+    } else if d == 6 {
+        x / 6
+    } else if d == 7 {
+        x / 7
+    } else {
+        x / 8
+    }
+}
+
+fn remainder(x: usize, d: usize) -> usize
+    requires 1 <= d && d <= 8
+    ensures result == r(x as int, d as int) && result < d
+{
+    if d == 1 {
+        0
+    } else if d == 2 {
+        x % 2
+    } else if d == 3 {
+        x % 3
+    } else if d == 4 {
+        x % 4
+    } else if d == 5 {
+        x % 5
+    } else if d == 6 {
+        x % 6
+    } else if d == 7 {
+        x % 7
+    } else {
+        x % 8
+    }
+}
+
+fn count(d: usize) -> usize
+    requires 1 <= d && d <= 8
+    ensures result == power(d as int, d as int)
+{
+    proof {
+        width(d as int);
+    }
+    if d == 1 {
+        1
+    } else if d == 2 {
+        4
+    } else if d == 3 {
+        27
+    } else if d == 4 {
+        256
+    } else if d == 5 {
+        3125
+    } else if d == 6 {
+        46656
+    } else if d == 7 {
+        823543
+    } else {
+        16777216
+    }
+}
+
+pub fn decode(x: usize, a: &mut [usize]) {
+    let d = a.len();
+    let mut y = x;
+    let mut i = 0usize;
+    while i < d
+        invariant i <= d && d == a.len()
+        invariant forall |j in 0..i| cell(x as int, d as int, j as int, a[j] as int)
+        invariant forall |j in i..d|
+            digit(x as int, d as int, j as int) == digit(y as int, d as int, j - i)
+        decreases d - i
+    {
+        proof {
+            shift(x as int, d as int, i as int, y as int);
+        }
+        let v = remainder(y, d);
+        assert cell(x as int, d as int, i as int, v as int);
+        proof {
+            install(a@, x as int, i as int, v);
+        }
+        a[i] = v;
+        y = quotient(y, d);
+        i = i + 1;
+    }
+}
+
+pub fn replay(a: &[usize], x: usize, s: usize, t: usize) -> usize {
+    let mut v = s;
+    let mut i = 0usize;
+    while i < t
+        invariant i <= t && v < a.len()
+        invariant v == run(x as int, a.len(), s as int, i as int)
+        decreases t - i
+    {
+        proof {
+            link(a@, x as int, v as int);
+        }
+        assert run(x as int, a.len(), s as int, i + 1) == digit(x as int, a.len(), v as int);
+        v = a[v];
+        i = i + 1;
+    }
+    v
+}
+
+pub fn align(a: &[usize], x: usize, h: Report, fast: bool) -> Band {
+    let mut t = h.lo;
+    let mut v = replay(&a, x, h.source, t);
+    let mut first = if v == h.value { t } else { h.hi + 1 };
+    let mut last = first;
+    proof {
+        base(x as int, a.len(), h);
+    }
+    while t < h.hi
+        invariant h.lo <= t && t <= h.hi
+        invariant v < a.len() && v == run(x as int, a.len(), h.source as int, t as int)
+        invariant first == earliest(x as int, a.len(), h, t as int)
+        invariant last == latest(x as int, a.len(), h, t as int)
+        decreases h.hi - t
+    {
+        let u = t + 1;
+        proof {
+            link(a@, x as int, v as int);
+        }
+        assert run(x as int, a.len(), h.source as int, u as int)
+            == digit(x as int, a.len(), v as int);
+        let w = if fast { a[v] } else { replay(&a, x, h.source, u) };
+        assert w == run(x as int, a.len(), h.source as int, u as int);
+        proof {
+            update(x as int, a.len(), h, t as int, first as int, last as int, w as int);
+        }
+        if w == h.value {
+            if first > h.hi {
+                first = u;
+            }
+            last = u;
+        }
+        t = u;
+        v = w;
+    }
+    Band { first: first, last: last }
+}
+
+// Scoring needs only existence. Stop on the first match, while align
+// computes both endpoints for the selected timing query.
+fn possible(a: &[usize], x: usize, h: Report) -> bool
+    requires valid(h, a.len()) && decoded(a, x as int)
+    ensures result == !misses(x as int, a.len(), h)
+{
+    let mut t = h.lo;
+    let mut v = replay(&a, x, h.source, t);
+    proof {
+        base(x as int, a.len(), h);
+    }
+    while t < h.hi && v != h.value
+        invariant h.lo <= t && t <= h.hi && v < a.len()
+        invariant v == run(x as int, a.len(), h.source as int, t as int)
+        invariant v != h.value ==> earliest(x as int, a.len(), h, t as int) > h.hi
+        decreases h.hi - t
+    {
+        proof {
+            link(a@, x as int, v as int);
+        }
+        let w = a[v];
+        assert run(x as int, a.len(), h.source as int, t + 1) == w;
+        proof {
+            advance_miss(x as int, a.len(), h, t as int, w as int);
+        }
+        v = w;
+        t = t + 1;
+    }
+    if v == h.value {
+        proof {
+            enclosed(x as int, a.len(), h, h.hi as int, t as int);
+        }
+        return true;
+    }
+    false
+}
+
+fn score(a: &[usize], x: usize, log: &[Report], budget: usize, fast: bool) -> usize
+    requires decoded(a, x as int)
+    requires forall |j in 0..log.len()| valid(log[j], a.len())
+    ensures result == loss(log, a.len(), x as int, log.len())
+        || (result > budget && loss(log, a.len(), x as int, log.len()) > budget)
+{
+    let mut i = 0usize;
+    let mut bad = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && bad <= i && bad == loss(log, a.len(), x as int, i as int)
+        decreases log.len() - i
+    {
+        if fast && bad > budget {
+            proof {
+                monotone(log@, a.len(), x as int, i as int, log.len());
+            }
+            return bad;
+        }
+        let h = log[i];
+        let ok = if fast { possible(&a, x, h) } else { align(&a, x, h, false).first <= h.hi };
+        let penalty = if ok { 0usize } else { 1usize };
+        assert (!ok) == misses(x as int, a.len(), h);
+        assert bad + penalty == loss(log, a.len(), x as int, i + 1);
+        bad = bad + penalty;
+        i = i + 1;
+    }
+    bad
+}
+
+fn check(log: &[Report], d: usize, qry: Query) -> bool
+    ensures result == usable(log, d as int, qry)
+{
+    if d == 0
+        || d > 8
+        || (qry.timing && qry.index >= log.len())
+        || (!qry.timing && qry.index >= d) {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        invariant forall |i in 0..j| valid(log[i], d as int)
+        decreases log.len() - j
+    {
+        let h = log[j];
+        if h.source >= d || h.value >= d || h.lo > h.hi || h.hi == usize::MAX {
+            assert !valid(log[j], d as int);
+            return false;
+        }
+        assert valid(log[j], d as int);
+        proof {
+            validated(log@, d as int, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn try_table(log: &[Report], b: usize, qry: Query, fast: bool, a: &[usize], x: usize) -> Trial
+    requires usable(log, a.len(), qry) && decoded(a, x as int)
+    ensures result.ok == feasible(log, a.len(), b as int, x as int)
+    ensures result.ok ==> result.first == endpoint(log, a.len(), b as int, qry, x as int, false)
+    ensures result.ok ==> result.last == endpoint(log, a.len(), b as int, qry, x as int, true)
+{
+    let bad = score(&a, x, &log, b, fast);
+    if bad > b {
+        return Trial { ok: false, first: 0, last: 0 };
+    }
+    assert bad == loss(log, a.len(), x as int, log.len());
+    if !qry.timing {
+        let v = replay(&a, x, qry.index, qry.tick);
+        return Trial { ok: true, first: v, last: v };
+    }
+    proof {
+        queried(log@, a.len(), qry.index as int);
+    }
+    let h = log[qry.index];
+    let band = align(&a, x, h, fast);
+    if bad < b || band.first > h.hi {
+        assert unrestricted(log, a.len(), b as int, x as int, h);
+        return Trial { ok: true, first: h.lo, last: h.hi };
+    }
+    assert !unrestricted(log, a.len(), b as int, x as int, h);
+    Trial { ok: true, first: band.first, last: band.last }
+}
+
+pub fn learn(log: &[Report], budget: usize, qry: Query, fast: bool, table: &mut [usize]) -> Fit {
+    let d = table.len();
+    if !check(&log, d, qry) {
+        return Fit { status: 0, model: 0, value: 0, alternative: 0, other: 0 };
+    }
+    let stop = count(d);
+    let mut id = 0usize;
+    let mut first = 0usize;
+    let mut value = 0usize;
+    let mut found = false;
+    while id < stop
+        invariant table.len() == d && id <= stop
+        invariant found
+            ==> first < id && witness(log, d as int, budget as int, qry, first as int, value as int)
+        invariant forall |j in 0..id|
+            unanimous(log, d as int, budget as int, qry, j as int, found, value as int)
+        decreases stop - id
+    {
+        decode(id, &mut table);
+        let c = try_table(&log, budget, qry, fast, &table, id);
+        let prev = found;
+        let oldv = value;
+        if c.ok {
+            assert witness(log, d as int, budget as int, qry, id as int, c.first as int);
+            if c.first != c.last {
+                assert witness(log, d as int, budget as int, qry, id as int, c.last as int);
+                return Fit { status: 3, model: id, value: c.first, alternative: id, other: c.last };
+            }
+            if found && value != c.first {
+                return Fit {
+                    status: 3,
+                    model: first,
+                    value: value,
+                    alternative: id,
+                    other: c.first,
+                };
+            }
+            if !found {
+                first = id;
+                value = c.first;
+                found = true;
+            }
+        }
+        assert unanimous(log, d as int, budget as int, qry, id as int, found, value as int);
+        proof {
+            extend(
+                log@,
+                d as int,
+                budget as int,
+                qry,
+                id as int,
+                prev,
+                oldv as int,
+                found,
+                value as int,
+            );
+        }
+        id = id + 1;
+    }
+    let code = if found { 2u8 } else { 1u8 };
+    Fit { status: code, model: first, value: value, alternative: 0, other: 0 }
+}
+
+fn choose(a: &[usize], x: usize, h: Report, fast: bool) -> usize
+    requires valid(h, a.len()) && decoded(a, x as int)
+    ensures within(h, result as int)
+        && (misses(x as int, a.len(), h) || hit(x as int, a.len(), h, result as int))
+{
+    let band = align(&a, x, h, fast);
+    proof {
+        limits(x as int, a.len(), h, h.hi as int);
+    }
+    if band.first > h.hi { h.lo } else { band.first }
+}
+
+pub fn timeline(
+    log: &[Report],
+    x: usize,
+    qry: Query,
+    v: usize,
+    fast: bool,
+    a: &mut [usize],
+    ts: &mut [usize],
+) -> bool {
+    let d = a.len();
+    if !check(&log, d, qry) || ts.len() != log.len() {
+        return false;
+    }
+    if qry.timing {
+        let h = log[qry.index];
+        if v < h.lo || v > h.hi {
+            return false;
+        }
+    }
+    decode(x, &mut a);
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && log.len() == ts.len()
+        invariant forall |j in 0..i|
+            chosen(x as int, d as int, log[j], pinned(qry, j as int), v as int, ts[j] as int)
+        decreases log.len() - i
+    {
+        proof {
+            queried(log@, d as int, i as int);
+        }
+        let h = log[i];
+        let t = if qry.timing && qry.index == i { v } else { choose(&a, x, h, fast) };
+        assert chosen(x as int, d as int, h, pinned(qry, i as int), v as int, t as int);
+        proof {
+            place(log@, d as int, x as int, qry, v as int, ts@, i as int, t);
+        }
+        ts[i] = t;
+        i = i + 1;
+    }
+    true
+}
+
+fn row(source: usize, lo: usize, hi: usize, v: usize) -> Report {
+    Report { source: source, lo: lo, hi: hi, value: v }
+}
+
+fn when(i: usize) -> Query {
+    Query { timing: true, index: i, tick: 0 }
+}
+fn future(s: usize, t: usize) -> Query {
+    Query { timing: false, index: s, tick: t }
+}
+
+// Redundant reports force the alternating law. Independently infer
+// the elapsed times 2, 3 and 5, despite a fourth corrupt report.
+fn alternating(fast: bool) -> bool {
+    let log = [row(0, 2, 3, 0), row(0, 2, 3, 1), row(0, 4, 5, 1), row(0, 2, 2, 1), row(0, 6, 7, 0)];
+    let mut a = [usize::MAX; 2];
+    let mut ts = [0usize; 5];
+    let q = when(1);
+    let f = learn(&log, 1, q, fast, &mut a);
+    if f.status != 2 || f.model != 1 || f.value != 3 {
+        return false;
+    }
+    let ok = timeline(&log, f.model, q, f.value, fast, &mut a, &mut ts);
+    if !ok
+        || ts[0] != 2
+        || ts[1] != 3
+        || ts[2] != 5
+        || ts[3] != 2
+        || ts[4] != 6
+        || a[0] != 1
+        || a[1] != 0 {
+        return false;
+    }
+    let p = learn(&log, 1, future(1, 9), fast, &mut a);
+    p.status == 2 && p.value == 0
+}
+example alternating(true) admits true;
+example alternating(false) admits true;
+
+// A unique output need not identify the entire table. A different
+// query on exactly the same evidence has two concrete witnesses.
+fn ambiguous() -> bool {
+    let log = [row(0, 1, 1, 0)];
+    let mut a = [0usize; 2];
+    let f = learn(&log, 0, future(0, 4), true, &mut a);
+    let g = learn(&log, 0, future(1, 1), true, &mut a);
+    f.status == 2 && f.value == 0 && g.status == 3 && g.model != g.alternative && g.value != g.other
+}
+example ambiguous() admits true;
+
+// Allowing an extra error makes a previously excluded time possible.
+fn spare() -> bool {
+    let log = [row(0, 2, 3, 0), row(0, 2, 3, 1), row(0, 4, 5, 1), row(0, 6, 7, 0)];
+    let mut a = [0usize; 2];
+    let exact = learn(&log, 0, when(0), true, &mut a);
+    let loose = learn(&log, 1, when(0), true, &mut a);
+    let mut ts = [9usize; 4];
+    let ok = timeline(&log, loose.alternative, when(0), loose.other, true, &mut a, &mut ts);
+    exact.status == 2
+        && exact.value == 2
+        && loose.status == 3
+        && loose.model == 1
+        && loose.alternative == 1
+        && loose.value != loose.other
+        && ok
+        && ts[0] == loose.other
+}
+example spare() admits true;
+
+fn no_fit() -> bool {
+    let log = [row(1, 0, 0, 0)];
+    let mut a = [0usize; 2];
+    let f = learn(&log, 0, future(0, 1), true, &mut a);
+    f.status == 1
+}
+example no_fit() admits true;
+
+fn bad_inputs() -> bool {
+    let log = [row(0, 2, 3, 0)];
+    let reverse = [row(0, 3, 2, 0)];
+    let bad = [row(0, 2, usize::MAX, 0)];
+    let mut a = [0usize; 2];
+    let mut b = [0usize; 9];
+    let mut ts = [0usize; 1];
+    let mut empty: [usize; 0] = [];
+    let q = when(0);
+    let c = learn(&reverse, 0, q, true, &mut a);
+    let d = learn(&log, 0, q, true, &mut b);
+    let e = learn(&bad, 0, q, true, &mut a);
+    let f = learn(&log, 0, when(1), true, &mut a);
+    let g = learn(&log, 0, future(2, 1), true, &mut a);
+    let h = timeline(&log, 0, q, 1, true, &mut a, &mut ts);
+    let i = timeline(&log, 0, q, 2, true, &mut a, &mut empty);
+    c.status == 0 && d.status == 0 && e.status == 0 && f.status == 0 && g.status == 0 && !h && !i
+}
+example bad_inputs() admits true;
+
+fn radix(a: &mut [usize]) -> bool {
+    let empty: [Report; 0] = [];
+    let f = learn(&empty, 0, future(0, 1), true, &mut a);
+    f.status == 3 && f.model == 0 && f.value == 0 && f.alternative == 1 && f.other == 1
+}
+fn domains() -> bool {
+    let mut a = [0usize; 3];
+    let mut b = [0usize; 4];
+    let mut c = [0usize; 5];
+    let mut d = [0usize; 6];
+    let mut e = [0usize; 7];
+    let mut f = [0usize; 8];
+    let v = radix(&mut a);
+    let w = radix(&mut b);
+    let x = radix(&mut c);
+    let y = radix(&mut d);
+    let z = radix(&mut e);
+    let u = radix(&mut f);
+    v && w && x && y && z && u
+}
+example domains() admits true;

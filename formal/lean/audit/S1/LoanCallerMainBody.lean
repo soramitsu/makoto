@@ -13,12 +13,12 @@ set_option maxHeartbeats 40000000
 def tail (s : Schema.Span) : Schema.Stmt := ⟨.Return none,0,s⟩
 
 def definition (whole last : Schema.Span) : Schema.Func :=
-  ⟨⟨"main","main"⟩,false,false,false,[],[],.Unit,[],[],[],none,[],[],some [tail last],none,false,whole⟩
+  ⟨⟨"main","main"⟩,false,false,false,false,[],[],.Unit,[],[],[],none,[],[],some [tail last],none,false,whole⟩
 
 /-- Preserve the source locations. Everything else is fixed by the
 private, non-test, effect-free, argument-free unit entry convention. -/
 def recognize : Schema.Func → Option (Schema.Span × Schema.Span)
-  | ⟨name,false,false,false,[],[],.Unit,[],[],[],none,[],[],some [⟨.Return none,0,s⟩],
+  | ⟨name,false,false,false,false,[],[],.Unit,[],[],[],none,[],[],some [⟨.Return none,0,s⟩],
        none,false,t⟩ =>
     if name = ⟨"main","main"⟩ then some (t,s) else none
   | _ => none

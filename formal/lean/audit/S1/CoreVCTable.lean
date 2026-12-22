@@ -91,7 +91,8 @@ theorem procedure_sound (done : procedure f n = some gs) (valid : Valid gs) :
 Standard print declarations can only occur in the first five positions.
 They are never callable in this fragment. -/
 def ordinary (f : Schema.Func) : Bool :=
-  !f.isPublic && !f.test && !f.inlineAlways && f.intrinsic.isNone && !f.mayDiverge &&
+  !f.isPublic && !f.test && !f.inlineAlways && !f.clearRegisters && f.intrinsic.isNone &&
+  !f.mayDiverge &&
   f.contractCases.isEmpty && f.traitContract.isNone && f.decreases.isEmpty &&
   f.effects.isEmpty && !f.name.modName.isEmpty && !f.name.name.isEmpty &&
   f.name.modName != "@builtin" && f.locals.all (fun d => !d.ghost && (scalar d.ty).isSome) &&

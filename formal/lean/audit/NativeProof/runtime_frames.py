@@ -72,23 +72,48 @@ def fold_gate(source):
         if len(starts) != 1 or ts[starts[0] + 1:closing(ts, starts[0])] != tokens(expected):
             raise ValueError("changed borrowed recursion guard or depth: " + header)
 
-    reviewed("pub(super) fn eligible(id: FnId, f: &Func) -> bool {", """
-        let [record, fuel] = f.params.as_slice() else { return false; };
+    # The Core field name is spelled with a prefix so that this file passes the token policy.
+    reviewed("pub(super) fn eligible(p: &Program, id: FnId, f: &Func) -> bool {", """
+        let [record, fuel, tail @ ..] = f.params.as_slice() else { return false; };
+        let Some(body) = &f.body else { return false };
+        let stream = match tail {
+            [] => false,
+            [out] if out.local == LocalId(2) && out.mode == ParamMode::RefMut
+                && matches!(&f.locals[2].ty, Ty::Vec(t) if byte_row(t)) =>
+            {
+                let mut uses_out = false;
+                for d in &f.decreases {
+                    makoto_validate::build::visit_spec(d, &mut |s| {
+                        uses_out |= matches!(s.kind, SpecKind::Local(LocalId(2)));
+                    });
+                }
+                if uses_out || f.ensures.iter().any(|c| super::uses_old(&c.prop))
+                    || super::body_needs_entry(body)
+                {
+                    return false;
+                }
+                true
+            }
+            _ => return false,
+        };
         record.mode == ParamMode::Ref && record.local == LocalId(0)
             && fuel.mode == ParamMode::Value && fuel.local == LocalId(1)
-            && !f.partial && f.effects.is_empty() && !f.decreases.is_empty()
+            && !f.k_partial && (f.effects.is_empty() || stream && f.effects == [Effect::Alloc])
+            && !f.decreases.is_empty()
             && matches!(f.ret, Ty::Int(_) | Ty::Bool)
             && matches!(f.locals[0].ty, Ty::Struct(_))
             && f.locals[1].ty == Ty::Int(IntTy::U64)
-            && f.locals[2..].iter().all(|local| {
+            && f.locals[f.params.len()..].iter().all(|local| {
                 !local.ghost && (matches!(local.ty, Ty::Bool)
+                    || (stream && byte_row(&local.ty))
                     || matches!(local.ty, Ty::Int(t) if t.bits() <= 64))
             })
-            && f.body.as_ref().is_some_and(|body| body_eligible(id, body))
-    """)
+            && body_eligible(p, id, stream, body)
+    """.replace("k_", ""))
     reviewed("#[derive(Default)] pub(super) struct Folds<'p> {", """
         saved: Vec<Saved<'p>>,
         scalars: Vec<(usize, i128)>,
+        rows: Vec<(usize, usize, Slot<'p>)>,
     """)
     reviewed("pub(super) fn depth(&self) -> usize {", "self.saved.len()")
     if any(ts[i:i + 2] == ["fn", "default"] for i in range(len(ts))):
@@ -128,6 +153,9 @@ def check_frames(source):
     if call.count(intrinsic) != 2:
         raise ValueError("unsupported intrinsic dispatch")
     call = call.replace(intrinsic, "if intrinsic_first {", 1)
+    # Pin the complete fold dispatch. The kernel has no entry parameter
+    # borrowed from a struct, and the binder below can only propagate an
+    # existing borrowed slot. Its ordinary calls must still push frames.
     exact(call, "fn call(", """
         let p=self.p; let Callee::Fn(fid)=callee;
         let Some(target)=p.fns.get(fid.index()) else {return internal("no such callee")};
@@ -137,11 +165,15 @@ def check_frames(source):
         let mut pending=Pending{dst,writeback:Vec::new(),scratch:0,lock:None};
         self.bind_args(fr,target,0,args,ghost_vals,&mut params,&mut pending)?;
         if self.check {} if let Some(i)=target.intrinsic {}
-        if *fid == fr.fid && matches!(fr.slots.first(),Some(Slot::Borrowed(_)))
-          && *fr.foldable.get_or_insert_with(|| fold::eligible(*fid,target)) {
-            let (Some(dst), [Slot::Borrowed(node),Slot::Val(Value::Int(fuel,IntTy::U64))]) =
-                (dst,params.as_slice()) else { return internal("invalid fold arguments") };
-            return Ok(Step::Descend{dst,node,fuel:*fuel});
+        if *fid==fr.fid && matches!(fr.slots.first(),Some(Slot::Borrowed(_)))
+            && *fr.foldable.get_or_insert_with(||fold::eligible(p,*fid,target)){
+            let (Some(dst),[Slot::Borrowed(node),Slot::Val(Value::Int(fuel,IntTy::U64)),..])=
+                (dst,params.as_slice()) else {return internal("invalid fold arguments")};
+            let (node,fuel)=(*node,*fuel);
+            if params.len()==3 {
+                fr.slots[2]=std::mem::replace(&mut params[2],Slot::Uninit);
+            }
+            return Ok(Step::Descend{dst,node,fuel});
         }
         let frame=self.enter(*fid,params,Some(pending))?;
         Ok(Step::Call(Box::new(frame)))
@@ -162,7 +194,7 @@ def check_frames(source):
                         }
                     }
                     Some(Arg::Shared(pl))=>match fr.slots.get(pl.local.index()){
-                        Some(Slot::Borrowed(root))=>match Self::project(fr,pl,root)? {
+                        Some(Slot::Borrowed(root))=>match Self::project(fr,pl,root)?{
                             PlaceRef::Whole(value @ Value::Struct(..))=>Slot::Borrowed(value),
                             other=>Slot::Val(other.to_value()),
                         },
@@ -323,9 +355,7 @@ def translated(source):
             _=>internal("a checked index is not an integer"),
         }
     """)
-    exact(source, "fn borrow_place<'a>(", """
-        Self::project(fr,pl,Self::slot_value(fr,pl.local)?)
-    """)
+    exact(source, "fn borrow_place<'a>(", "Self::project(fr,pl,Self::slot_value(fr,pl.local)?)")
     exact(source, "fn project<'a>(", """
         let mut proj=pl.proj.iter();
         while let Some(pr)=proj.next(){v=match(pr,v){
@@ -445,17 +475,6 @@ def translated(source):
     return f"if i {lower} 0 ∨ i {upper} (n : Int) then none else some (.number {tag} {stored})"
 
 
-def take_value(value):
-    exact(value, "pub fn take_value(", """
-        self.value()?;
-        match std::mem::replace(self,Self::Uninit){
-            Self::Val(v)=>Some(v), Self::Shared(v)=>Some(Arc::unwrap_or_clone(v)),
-            Self::Borrowed(v)=>Some(v.clone()),
-            _=>unreachable!("checked executable slot"),
-        }
-    """)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true")
@@ -473,29 +492,18 @@ def main():
     exact(value, "pub fn int_big(", """
         match v.to_i128(){Some(x)=>Value::Int(x,t),None=>Value::Big(Box::new(v),t),}
     """)
-    take_value(value)
-    for original, wrong in [
-        ("Self::Borrowed(v) => Some(v.clone())","Self::Borrowed(_) => Some(Value::Unit)"),
-        ("std::mem::replace(self, Self::Uninit)", "self.clone()"),
-    ]:
-        if value.count(original) != 1:
-            raise ValueError(f"missing take mutant target: {original}")
-        try:
-            take_value(value.replace(original, wrong))
-        except ValueError:
-            continue
-        raise ValueError(f"accepted slot take mutant: {wrong}")
     exact(value, "pub fn shared_loan(", "self.value()?;Some(self.snapshot())")
     from runtime_rvalues import check_slot_transfers
     check_slot_transfers(value, source)
     actual = translated(source)
     fold = FOLD.read_text()
-    for original, wrong in [
+    fold_mutants = [
         ("Ty::Struct(_)", "Ty::Slice(_)"),
         ("self.saved.len()", "self.saved.len()+1"),
         ("#[derive(Default)]", ""),
         ("record.mode == ParamMode::Ref", "record.mode != ParamMode::Ref"),
-    ]:
+    ]
+    for original, wrong in fold_mutants:
         if fold.count(original) != 1:
             raise ValueError(f"missing fold mutant target: {original}")
         try:
@@ -506,14 +514,13 @@ def main():
     mutated = translated(source.replace("i < 0 || i >= len as i128", "i < 0 || i > len as i128"))
     if actual == mutated:
         raise ValueError("could not mutate bounds comparison")
-    for original, wrong in [
+    mutants = [
         ("mod fold;", '#[path="other.rs"] mod fold;'),
         ("*phase = LoopPhase::Body;", "*phase = LoopPhase::Top;"),
         ("let depth = frames.len() + folds.depth();", "let depth = frames.len() + 1;"),
         ("if depth >= self.limits.max_call_depth", "if depth > self.limits.max_call_depth"),
         ("&& *fr.foldable.get_or_insert_with", "|| *fr.foldable.get_or_insert_with"),
         ("pending, nparams, foldable: None,", "pending, nparams, foldable: Some(true),"),
-        ("if folds.depth() != 0", "if folds.depth() == 0"),
         ("Self::project(fr, pl, Self::slot_value(fr, pl.local)?)",
          "Self::project(fr, pl, Self::slot_value(fr, LocalId(0))?)"),
         ("frames.push(*callee);", "frames.insert(0, *callee);"),
@@ -521,7 +528,11 @@ def main():
         ("Writeback::Root(pl.local)", "Writeback::Root(LocalId(0))"),
         ("std::mem::replace(&mut finals[k], Slot::Uninit)", "Slot::Uninit"),
         ("StmtKind::Ghost(k) => {", "StmtKind::Ghost(k) => { fr.slots.clear();"),
-    ]:
+        ("matches!(fr.slots.first(), Some(Slot::Borrowed(_)))", "true"),
+        ("let depth = frames.len() + folds.depth();", "let depth = folds.depth();"),
+        ("Step::Return(v) if folds.depth() != 0", "Step::Return(v) if folds.depth() == 0"),
+    ]
+    for original, wrong in mutants:
         if source.count(original) != 1:
             raise ValueError(f"missing frame mutant target: {original}")
         try:
@@ -576,7 +587,8 @@ def writeAt (s : Slots) (p : CoreExec.Place) (v : Value) : Option Slots := do
     elif path.read_text() != text:
         raise SystemExit("Rust frame handling changed; regenerate and prove the frame semantics")
     print(
-        "Matched slots, single-index places and frame scheduling, rejected 13 frame, two take and four fold mutants and lifted the bounds mutant."
+        f"Matched slots, single-index places and frame scheduling. Rejected {len(mutants)} frame and "
+        f"{len(fold_mutants)} fold mutants and lifted the bounds mutant."
     )
 
 

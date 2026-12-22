@@ -1,0 +1,306 @@
+use pool::Tree;
+
+const N: usize = 131072;
+const REPS: usize = 32;
+
+// Only provision and shutdown use the platform heap. A failed allocation
+// returns the length already created, for iterative shutdown by the caller.
+fn provision(p: &mut Option<Box<Tree>>, size: usize) -> usize
+    uses alloc
+    requires !pool::has(p)
+    ensures result <= size && pool::free(p, result as int)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, i as int)
+        decreases size - i
+    {
+        let mut n = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+            Some(v) => v,
+            None => { return i; },
+        };
+        (*n).left = mem_replace(&mut p, None);
+        proof { pool::cons(n,i as int); }
+        p = Some(n);
+        i = i + 1;
+    }
+    i
+}
+
+// Detach every link before returning the backing boxes to the OS.
+fn shutdown(p: &mut Option<Box<Tree>>, size: usize) -> bool
+    requires pool::free(p, size as int)
+    ensures result && !pool::has(p)
+{
+    let mut i = size;
+    while i > 0
+        invariant pool::free(p,i as int)
+        decreases i
+    {
+        let head = mem_replace(&mut p, None);
+        let mut n = match head {
+            Some(v) => v,
+            None => { return false; },
+        };
+        proof { pool::pop(n,i as int); }
+        p = mem_replace(&mut (*n).left, None);
+        proof { assert !pool::has(n.left) && !pool::has(n.right); }
+        i = i - 1;
+    }
+    proof { pool::empty(p); }
+    true
+}
+
+fn orient(t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>, right: bool, ghost d: int)
+    requires pool::work(t,d) == d && d >= 0 && !pool::has(r)
+    ensures pool::work(t,d) >= 0 && pool::work(r,d) >= 0
+    ensures pool::work(t,d) + pool::work(r,d) == d
+{
+    if right {
+        let child = mem_replace(&mut t,None);
+        let other = mem_replace(&mut r,child);
+        t = other;
+    }
+}
+
+// The two child slots are caller-owned. Keep both empty at the
+// boundary, including after an out-of-space probe on the live tree.
+fn turn(p: &mut Option<Box<Tree>>, t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+        size: usize, kind: u8, y: u8, fast: bool) -> [u8; 2]
+    requires pool::free(p,size as int) && !pool::has(t) && !pool::has(r) && size > 0
+    ensures pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, size-i) && !pool::has(r)
+        invariant pool::work(t,i as int) == i
+        decreases size-i
+    {
+        let a = if kind >= 3 && i+1 == size { 255u8 } else if i == 0 { 7u8 } else { 0u8 };
+        let b = if kind == 4 && i+1 == size { 255u8 } else if i == 0 { y } else { 0u8 };
+        orient(&mut t,&mut r,kind == 1 || (kind >= 2 && i % 2 == 1),i as int);
+        let ok = pool::join(&mut p, &mut t, &mut r, a, b, size-i, i as int);
+        if !ok { return [0u8, 0u8]; }
+        proof { assert pool::work(t,i+1) == 1+i; }
+        i = i+1;
+    }
+    let extra = pool::join(&mut p, &mut t, &mut r, 99, 99, 0, size as int);
+    if extra { return [0u8, 0u8]; }
+    let root = mem_replace(&mut t, None);
+    let tree = match root {
+        Some(n) => n,
+        None => { return [0u8, 0u8]; },
+    };
+    pool::consume(tree,&mut p,fast,size as int,0)
+}
+
+// Keep both clock reads and all platform allocation outside this call.
+fn batch(p: &mut Option<Box<Tree>>, t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+         size: usize, reps: usize, kind: u8, fast: bool, seed: u32) -> [u64; 2]
+    requires size > 0 && pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+{
+    let mut i = 0usize;
+    let mut state = seed;
+    let mut sum = 0u64;
+    while i < reps
+        invariant i <= reps && pool::free(p, size as int) && !pool::has(t) && !pool::has(r)
+        decreases reps-i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let y = ((state / 65536) % 127) as u8;
+        let value = turn(&mut p, &mut t, &mut r, size, kind, y, fast);
+        let a = if kind >= 3 { 255u8 } else { 7u8 };
+        let b = if kind == 4 { 255u8 } else { y };
+        if value[0] != a || value[1] != b { return [0u64,0u64]; }
+        sum = sum *% 257u64 +% (value[0] as u64) +% ((value[1] as u64)*256);
+        i = i+1;
+    }
+    [1u64,sum]
+}
+
+fn run(size: usize, reps: usize, kind: u8) -> bool
+    uses alloc, time, io
+    requires size > 0
+{
+    let mut p: Option<Box<Tree>> = None;
+    let actual = provision(&mut p,size);
+    if actual < size {
+        let cleared = shutdown(&mut p,actual);
+        return false;
+    }
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let mut ok = true;
+    let mut pair = 0usize;
+    while pair < 16
+        invariant pair <= 16 && pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+        decreases 16-pair
+    {
+        let first = pair%2 == 1;
+        let seed = 53u32 + (pair as u32);
+        let before = os_steady_ms();
+        let a = batch(&mut p,&mut t,&mut r,size,reps,kind,first,seed);
+        let middle = os_steady_ms();
+        let b = batch(&mut p,&mut t,&mut r,size,reps,kind,!first,seed);
+        let end = os_steady_ms();
+        if before < 0 || middle <= before || end <= middle || a[0] == 0 || b[0] == 0 || a[1] != b[1] {
+            ok = false;
+            break;
+        }
+        let left = middle-before;
+        let right = end-middle;
+        print_uint(kind as u64);
+        print_str(" ");
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(reps as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first { print_str(" fast "); } else { print_str(" full "); }
+        print_int(if first { right } else { left });
+        print_str(" ");
+        print_int(if first { left } else { right });
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        pair = pair+1;
+    }
+    let cleared = shutdown(&mut p,size);
+    ok && cleared
+}
+
+
+fn reclaim(p: &mut Option<Box<Tree>>, x: &mut Option<Box<Tree>>, fast: bool,
+           ghost d: int, ghost k: int) -> [u8; 3]
+    requires pool::free(p,k) && k >= 0 && d >= 0 && pool::work(x,d) > 0
+    ensures !pool::has(x) && result[0] == 1
+    ensures pool::free(p,k + pool::work(old(x),d))
+    ensures result[1] == pool::part(old(x),d,true) && result[2] == pool::part(old(x),d,false)
+{
+    let root = mem_replace(&mut x,None);
+    let tree = match root {
+        Some(n) => n,
+        None => { return [0u8,0u8,0u8]; },
+    };
+    let got = pool::consume(tree,&mut p,fast,d,k);
+    [1u8,got[0],got[1]]
+}
+
+// This entry accepts two independent subtrees of any finite shapes.
+// Neither the loop used to build the benchmark trees nor the clock is
+// inside its machine frame.
+fn branch(p: &mut Option<Box<Tree>>, x: &mut Option<Box<Tree>>, y: &mut Option<Box<Tree>>,
+          tag: u8, fast: bool, ghost d: int, ghost k: int) -> [u8; 3]
+    requires pool::free(p,k) && k >= 0 && d >= 0
+    requires pool::work(x,d) >= 0 && pool::work(y,d) >= 0
+    ensures result[0] == (if k == 0 { 0 } else { 1 })
+    ensures k == 0 ==> x == old(x) && y == old(y) && p == old(p)
+    ensures k > 0 ==> !pool::has(x) && !pool::has(y)
+    ensures k > 0 ==> pool::free(p,k + pool::work(old(x),d) + pool::work(old(y),d))
+{
+    let ok = pool::join(&mut p,&mut x,&mut y,1,tag,k,d);
+    if !ok { return [0u8,0u8,0u8]; }
+    proof { assert pool::work(x,d+1) == 1 + pool::work(old(x),d) + pool::work(old(y),d); }
+    reclaim(&mut p,&mut x,fast,d+1,k-1)
+}
+
+const ARM: usize = 1048576;
+const SLOTS: usize = 2097153;
+
+// Opposite directions exercise both child links. Give only the
+// deepest leaf a payload so an omitted arm is observable.
+fn arm(p: &mut Option<Box<Tree>>, x: &mut Option<Box<Tree>>, right: bool, ghost k: int)
+    requires !pool::has(x) && pool::free(p,k) && k >= ARM
+    ensures pool::work(x,ARM as int) == ARM && pool::free(p,k-ARM)
+{
+    let mut i = 0usize;
+    let mut r: Option<Box<Tree>> = None;
+    while i < ARM
+        invariant i <= ARM && pool::free(p,k-i) && !pool::has(r)
+        invariant pool::work(x,i as int) == i
+        decreases ARM-i
+    {
+        orient(&mut x,&mut r,right,i as int);
+        let a = if i == 0 && !right { 11u8 } else { 0u8 };
+        let b = if i == 0 && right { 13u8 } else { 0u8 };
+        let ok = pool::join(&mut p,&mut x,&mut r,a,b,k-i,i as int);
+        assert ok;
+        proof { assert pool::work(x,i+1) == i+1; }
+        i = i+1;
+    }
+}
+
+fn prepare(p: &mut Option<Box<Tree>>, x: &mut Option<Box<Tree>>, y: &mut Option<Box<Tree>>)
+    requires !pool::has(x) && !pool::has(y) && pool::free(p,SLOTS as int)
+    ensures pool::work(x,ARM as int) == ARM && pool::work(y,ARM as int) == ARM
+    ensures pool::free(p,1)
+{
+    arm(&mut p,&mut x,false,SLOTS as int);
+    arm(&mut p,&mut y,true,SLOTS-ARM);
+    let mut empty: Option<Box<Tree>> = None;
+    let denied = branch(&mut empty,&mut x,&mut y,0,false,ARM as int,0);
+    assert denied[0] == 0;
+}
+
+fn forks() -> bool
+    uses alloc, time, io
+{
+    let mut p: Option<Box<Tree>> = None;
+    let mut x: Option<Box<Tree>> = None;
+    let mut y: Option<Box<Tree>> = None;
+    let actual = provision(&mut p,SLOTS);
+    if actual < SLOTS {
+        let cleaned = shutdown(&mut p,actual);
+        return false;
+    }
+    let mut pair = 0usize;
+    let mut ok = true;
+    while pair < 16
+        invariant pair <= 16 && pool::free(p,SLOTS as int) && !pool::has(x) && !pool::has(y)
+        decreases 16-pair
+    {
+        let first = pair%2 == 1;
+        let tag = pair as u8;
+        prepare(&mut p,&mut x,&mut y);
+        let a = os_steady_ms();
+        let l = branch(&mut p,&mut x,&mut y,tag,first,ARM as int,1);
+        let b = os_steady_ms();
+        prepare(&mut p,&mut x,&mut y);
+        let c = os_steady_ms();
+        let r = branch(&mut p,&mut x,&mut y,tag,!first,ARM as int,1);
+        let d = os_steady_ms();
+        if a < 0 || b <= a || c < 0 || d <= c || l[0] != 1 || r[0] != 1 ||
+            l[1] != 12 || l[2] != 13+tag || r[1] != 12 || r[2] != 13+tag {
+            ok = false;
+            break;
+        }
+        print_str("5 2097153 1 ");
+        print_uint(pair as u64);
+        if first { print_str(" fast "); } else { print_str(" full "); }
+        print_int(if first { d-c } else { b-a });
+        print_str(" ");
+        print_int(if first { b-a } else { d-c });
+        print_str(" ");
+        print_uint((l[1] as u64) + (l[2] as u64)*256);
+        println();
+        pair = pair+1;
+    }
+    let cleared = shutdown(&mut p,SLOTS);
+    ok && cleared
+}
+
+fn main() -> u8
+    uses alloc, time, io
+{
+    print_str("kind nodes calls pair first full_ms fast_ms checksum");
+    println();
+    if !run(N, REPS, 0) { return 1; }
+    if !run(N, REPS, 1) { return 2; }
+    if !run(N, REPS, 2) { return 3; }
+    if !run(N, REPS, 3) { return 4; }
+    if !run(N, REPS, 4) { return 5; }
+    if !run(31, 131072, 2) { return 6; }
+    if !forks() { return 7; }
+    0
+}

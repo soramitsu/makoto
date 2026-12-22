@@ -1,0 +1,199 @@
+// Reference. Test one reading against the intercept ceiling of every
+// other reading. A conflict forces the slower branch at this tick.
+fn conflict(rows: &[Reading], a: i128) -> bool
+    requires a <= 10000000000000000000
+    ensures result == (a > upper(rows, rows.len()))
+{
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        invariant a <= upper(rows, i as int)
+        decreases rows.len() - i
+    {
+        let r = rows[i];
+        if a > (r.high as i128) - 2 * (r.tick as i128) {
+            proof {
+                read_high(rows@, rows.len(), i as int);
+            }
+            return true;
+        }
+        assert upper(rows, i + 1) == smaller(upper(rows, i as int), limit(r));
+        i = i + 1;
+    }
+    false
+}
+
+pub fn learn(rows: &[Reading], fast: bool) -> Band {
+    let mut cap = 10000000000000000000i128;
+    let mut high = 10000000000000000000i128;
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        invariant cap == upper(rows, i as int) && high == top(rows, i as int)
+        invariant -50000000000000000000 <= cap && cap <= 10000000000000000000
+        invariant -50000000000000000000 <= high && high <= 10000000000000000000
+        decreases rows.len() - i
+    {
+        let r = rows[i];
+        let h = (r.high as i128) - (r.tick as i128);
+        let a = h - (r.tick as i128);
+        if a < cap {
+            cap = a;
+        }
+        if h < high {
+            high = h;
+        }
+        assert upper(rows, i + 1) == smaller(upper(rows, i as int), limit(r));
+        assert top(rows, i + 1) == smaller(top(rows, i as int), r.high - r.tick);
+        i = i + 1;
+    }
+    let mut low = -50000000000000000000i128;
+    let mut j = 0usize;
+    while j < rows.len()
+        invariant j <= rows.len()
+        invariant low == bottom(rows, j as int, cap as int)
+        invariant -50000000000000000000 <= low && low <= 10000000000000000000
+        decreases rows.len() - j
+    {
+        let r = rows[j];
+        let h = (r.low as i128) - (r.tick as i128);
+        let a = h - (r.tick as i128);
+        let blocked = if fast { a > cap } else { conflict(&rows, a) };
+        assert blocked == (a > cap);
+        let m = if blocked { h } else { a };
+        assert m == need(r, cap as int);
+        if m > low {
+            low = m;
+        }
+        assert bottom(rows, j + 1, cap as int)
+            == bigger(bottom(rows, j as int, cap as int), m as int);
+        j = j + 1;
+    }
+    Band { low: low, high: high, cap: cap }
+}
+
+pub fn delays(rows: &[Reading], x: i128) -> Window {
+    let band = learn(&rows, true);
+    refine(&rows, band, x)
+}
+
+pub fn refine(rows: &[Reading], band: Band, x: i128) -> Window {
+    if x < band.low || x > band.high {
+        return Window { first: 1, last: 0 };
+    }
+    let first = if x > band.cap { x - band.cap } else { 0i128 };
+    let mut a = -50000000000000000000i128;
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len() && a == required(rows, i as int, x as int)
+        invariant -50000000000000000000 <= a && a <= x
+        decreases rows.len() - i
+    {
+        let r = rows[i];
+        let h = (r.low as i128) - (r.tick as i128);
+        let y = h - (r.tick as i128);
+        proof {
+            selected(rows@, rows.len(), band.cap as int, i as int);
+        }
+        assert y <= band.low;
+        if x < h {
+            assert active(r, x as int) == y;
+            if y > a {
+                a = y;
+            }
+        } else {
+            assert active(r, x as int) == -50000000000000000000;
+        }
+        assert a == bigger(required(rows, i as int, x as int), active(r, x as int));
+        assert required(rows, i + 1, x as int)
+            == bigger(required(rows, i as int, x as int), active(r, x as int));
+        i = i + 1;
+    }
+    let last = if a == -50000000000000000000i128 { -1i128 } else { x - a };
+    Window { first: first, last: last }
+}
+
+pub fn forecast(seed: i128, onset: i128, tick: u64) -> i128 {
+    let t = tick as i128;
+    proof {
+        explicit(seed as int, seed + onset, tick as int);
+    }
+    if t <= onset { seed + t } else { seed + t + (t - onset) }
+}
+
+// The order is deliberately reversed and no tick zero reading is given.
+fn identify() -> bool {
+    let rows = [Reading { tick: 9, low: 16, high: 16 }, Reading { tick: 2, low: 5, high: 5 }];
+    let a = learn(&rows, false);
+    let b = learn(&rows, true);
+    let w = refine(&rows, b, 3);
+    a.low == 3
+        && a.high == 3
+        && b.low == a.low
+        && b.high == a.high
+        && a.cap == b.cap
+        && w.first == 5
+        && w.last == 5
+        && forecast(3, 5, 0) == 3
+        && forecast(3, 5, 5) == 8
+        && forecast(3, 5, 13) == 24
+}
+
+fn ambiguity() -> bool {
+    let rows = [Reading { tick: 5, low: 10, high: 12 }, Reading { tick: 12, low: 22, high: 24 }];
+    let b = learn(&rows, true);
+    let a = refine(&rows, b, 5);
+    let d = delays(&rows, 4);
+    b.low == 0
+        && b.high == 7
+        && a.first == 5
+        && a.last == 7
+        && d.first == 4
+        && d.last == 4
+        && forecast(5, 5, 15) == 30
+        && forecast(5, 7, 15) == 28
+}
+
+fn impossible() -> bool {
+    let rows = [Reading { tick: 2, low: 5, high: 5 }, Reading { tick: 9, low: 21, high: 21 }];
+    let bad = [Reading { tick: 3, low: -4, high: -5 }];
+    let repeated = [Reading { tick: 3, low: 1, high: 1 }, Reading { tick: 3, low: -2, high: 0 }];
+    let a = learn(&rows, false);
+    let b = learn(&bad, true);
+    let c = learn(&repeated, true);
+    let w = refine(&rows, a, 3);
+    a.low > a.high && b.low > b.high && c.low > c.high && w.first == 1 && w.last == 0
+}
+
+fn limits() -> bool {
+    let rows = [Reading { tick: u64::MAX, low: i64::MIN, high: i64::MIN }];
+    let b = learn(&rows, true);
+    let a = refine(&rows, b, b.low);
+    let z = refine(&rows, b, b.high);
+    let out = refine(&rows, b, i128::MAX);
+    b.low == -46116860184273879038
+        && b.high == -27670116110564327423
+        && a.first == 0
+        && a.last == 0
+        && z.first == 18446744073709551615
+        && z.last == -1
+        && out.first == 1
+        && out.last == 0
+}
+
+fn signed() -> bool {
+    let rows = [
+        Reading { tick: 0, low: -10, high: -10 },
+        Reading { tick: 10, low: 7, high: 7 },
+        Reading { tick: 0, low: -12, high: -8 },
+    ];
+    let b = learn(&rows, true);
+    let d = refine(&rows, b, -10);
+    b.low == -10 && b.high == -10 && d.first == 3 && d.last == 3 && forecast(-10, 3, 8) == 3
+}
+
+example identify() admits true;
+example ambiguity() admits true;
+example impossible() admits true;
+example limits() admits true;
+example signed() admits true;

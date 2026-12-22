@@ -1,0 +1,184 @@
+use switching::Reading;
+
+// Endpoint readings pin x=3 and the threshold. Interior intervals
+// admit any of three possible switch ticks (5, 6 and 7).
+fn fit_batch(rows: &mut [Reading], count: usize, fast: bool, far: bool) -> u64 {
+    let n = rows.len();
+    if n < 2 || n > 128 {
+        return 0;
+    }
+    let step = if far { 1000000000000u64 } else { 7u64 };
+    rows[0] = Reading { tick: 2, low: 5, high: 5 };
+    let mut j = 1usize;
+    let mut t = 2u64;
+    while j < n
+        invariant j <= n && n == rows.len()
+        invariant t <= 1000000000000 * j
+        decreases n - j
+    {
+        t = t + step;
+        let z = 2 * (t as i64);
+        rows[j] = Reading { tick: t, low: z - 4, high: z - 2 };
+        j = j + 1;
+    }
+    let mut sum = 1u64;
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count && rows.len() == n
+        decreases count - i
+    {
+        let d = 5 + ((i % 3) as i64);
+        let last = 3 + 2 * (t as i64) - d;
+        rows[n - 1] = Reading { tick: t, low: last, high: last };
+        let b = switching::learn(&rows, fast);
+        if b.low != 3 || b.high != 3 || b.cap != 3 - (d as i128) {
+            return 0;
+        }
+        let w = switching::refine(&rows, b, b.low);
+        if w.first != d as i128 || w.last != d as i128 {
+            return 0;
+        }
+        let v = switching::forecast(b.low, w.first, t + 17);
+        if v != (last as i128) + 34 {
+            return 0;
+        }
+        sum = sum *% 37u64 +% (v as% u64);
+        i = i + 1;
+    }
+    sum
+}
+
+// One immutable dataset, 32 possible starts queried per group.
+// At every observed time the reading equals 2*t. A compatible
+// nonnegative seed x (below the first tick) must switch at tick x.
+fn query_batch(rows: &[Reading], count: usize, fast: bool) -> u64 {
+    if rows.len() == 0 {
+        return 0;
+    }
+    let mut sum = 1u64;
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let b = switching::learn(&rows, true);
+        if b.low != 0 || b.high != 32 || b.cap != 0 {
+            return 0;
+        }
+        let mut j = 0i128;
+        while j < 32
+            invariant 0 <= j && j <= 32
+            decreases 32 - j
+        {
+            let w = if fast { switching::refine(&rows, b, j) } else { switching::delays(&rows, j) };
+            if w.first != j || w.last != j {
+                return 0;
+            }
+            sum = sum *% 37u64 +% (w.first as% u64);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    sum
+}
+
+fn small() -> bool {
+    let mut a = [Reading { tick: 0, low: 0, high: 0 }; 3];
+    let first = fit_batch(&mut a, 3, false, false);
+    let second = fit_batch(&mut a, 3, true, false);
+    first != 0 && first == second
+}
+
+example small() admits true;
+example fit_batch([] => [], 1, true, false) admits 0;
+example query_batch([], 1, false) admits 0;
+example query_batch([Reading { tick: 1, low: 3, high: 3 }], 1, true) admits 0;
+
+fn timed(size: usize, count: usize, mode: usize, fast: bool, out: &mut u64) -> i64
+    uses time
+    requires 1 <= size && size <= 128
+{
+    let mut rows = [Reading { tick: 32, low: 64, high: 64 }; 128];
+    let mut j = 0usize;
+    while j < size
+        invariant j <= size
+        decreases size - j
+    {
+        let t = 32 + 7 * (j as u64);
+        rows[j] = Reading { tick: t, low: 2 * (t as i64), high: 2 * (t as i64) };
+        j = j + 1;
+    }
+    let start = os_steady_ms();
+    let value = if mode == 2 {
+        query_batch(&rows[0..size], count, fast)
+    } else {
+        let checksum = fit_batch(&mut rows[0..size], count, fast, mode == 1);
+        checksum
+    };
+    let end = os_steady_ms();
+    out = value;
+    if start < 0 || end <= start || value == 0 {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(size: usize, count: usize, mode: usize) -> bool
+    uses io, time
+    requires 1 <= size && size <= 128
+{
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let first = i % 2 == 1;
+        let mut x = 0u64;
+        let mut y = 0u64;
+        let a = timed(size, count, mode, first, &mut x);
+        let b = timed(size, count, mode, !first, &mut y);
+        if x != y || a < 0 || b < 0 {
+            return false;
+        }
+        print_uint(mode as u64);
+        print_str(" ");
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(x);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !small() {
+        return 1;
+    }
+    if !compare(4, 131072, 0) {
+        return 2;
+    }
+    if !compare(32, 16384, 0) {
+        return 3;
+    }
+    if !compare(128, 4096, 0) {
+        return 4;
+    }
+    if !compare(128, 4096, 1) {
+        return 5;
+    }
+    if !compare(32, 1024, 2) {
+        return 6;
+    }
+    0
+}

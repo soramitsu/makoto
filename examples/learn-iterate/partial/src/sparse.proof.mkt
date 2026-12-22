@@ -1,0 +1,192 @@
+lemma window(pool: Seq<usize>, row: Seq<usize>, start: int)
+    requires start >= 0 && start + row.len() <= pool.len()
+    requires forall |j in 0..row.len()| row[j] == pool[start + j]
+    ensures row == pool.subrange(start, start + row.len())
+{
+    let x = pool.subrange(start, start + row.len());
+    assert x.len() == row.len();
+    assert forall |j in 0..row.len()| row[j] == x[j] by {
+        at(pool, start, start + row.len(), j);
+        assert x[j] == pool[start + j];
+        assert row[j] == pool[start + j];
+    };
+}
+lemma at(pool: Seq<usize>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+lemma seed_window(pool: Seq<i128>, row: Seq<i128>, start: int)
+    requires start >= 0 && start + row.len() <= pool.len()
+    requires forall |j in 0..row.len()| row[j] == pool[start + j]
+    ensures row == pool.subrange(start, start + row.len())
+{
+    let x = pool.subrange(start, start + row.len());
+    assert x.len() == row.len();
+    assert forall |j in 0..row.len()| row[j] == x[j] by {
+        seed_at(pool, start, start + row.len(), j);
+        assert x[j] == pool[start + j];
+        assert row[j] == pool[start + j];
+    };
+}
+lemma seed_at(pool: Seq<i128>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+
+lemma cell(code: Seq<Op>, roots: Seq<usize>, seeds: Seq<i128>, e: Observation, row: Seq<i128>)
+    requires roots.len() == row.len()
+        && e.channel < row.len()
+        && e.seed + roots.len() <= seeds.len()
+    requires forall |j in 0..row.len()|
+        row[j]
+            == dag::state_at(
+                code,
+                roots,
+                seeds.subrange(e.seed as int, e.seed + roots.len()),
+                e.tick as int,
+                j,
+            )
+    ensures recorded(code, roots, seeds, e) == (row[e.channel] == e.value)
+{
+    entry(
+        code,
+        roots,
+        seeds.subrange(e.seed as int, e.seed + roots.len()),
+        e.tick as int,
+        row,
+        e.channel as int,
+    );
+    assert row[e.channel]
+        == dag::state_at(
+            code,
+            roots,
+            seeds.subrange(e.seed as int, e.seed + roots.len()),
+            e.tick as int,
+            e.channel as int,
+        );
+}
+
+lemma miss(code: Seq<Op>, roots: Seq<usize>, seeds: Seq<i128>, log: Seq<Observation>, i: int)
+    requires 0 <= i < log.len()
+    requires !recorded(code, roots, seeds, log[i])
+    ensures !explains(code, roots, seeds, log)
+{
+    if explains(code, roots, seeds, log) {
+        assert recorded(code, roots, seeds, log[i]);
+    }
+}
+
+lemma entry(code: Seq<Op>, roots: Seq<usize>, seed: Seq<i128>, n: int, state: Seq<i128>, i: int)
+    requires 0 <= i < state.len()
+    requires forall |j in 0..state.len()| state[j] == dag::state_at(code, roots, seed, n, j)
+    ensures state[i] == dag::state_at(code, roots, seed, n, i)
+{}
+
+lemma excluded(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    width: int,
+    n: int,
+    first: int,
+    i: int,
+)
+    requires 0 <= i < n && i != first
+    requires forall |k in 0..n| k != first ==> !fits(code, pool, starts, seeds, log, width, k)
+    ensures !fits(code, pool, starts, seeds, log, width, i)
+{}
+
+lemma agreed(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    w: int,
+    q: Observation,
+    n: int,
+    first: int,
+    value: int,
+    k: int,
+)
+    requires 0 <= k < n
+    requires forall |j in 0..n| supports(code, pool, starts, seeds, log, w, q, first, value, j)
+    ensures supports(code, pool, starts, seeds, log, w, q, first, value, k)
+{}
+
+lemma reset(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    w: int,
+    q: Observation,
+    n: int,
+    old_value: int,
+    value: int,
+)
+    requires forall |j in 0..n|
+        supports(code, pool, starts, seeds, log, w, q, starts.len(), old_value, j)
+    ensures forall |j in 0..n| supports(code, pool, starts, seeds, log, w, q, n, value, j)
+{
+    assert forall |k in 0..n| supports(code, pool, starts, seeds, log, w, q, n, value, k) by {
+        agreed(code, pool, starts, seeds, log, w, q, n, starts.len(), old_value, k);
+        assert !fits(code, pool, starts, seeds, log, w, k);
+    };
+}
+
+lemma same_cell(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    w: int,
+    q: Observation,
+    k: int,
+    first: int,
+    value: int,
+)
+    requires first < starts.len() && projected(code, pool, starts, seeds, w, k, q) == value
+    ensures supports(code, pool, starts, seeds, log, w, q, first, value, k)
+{}
+
+lemma different_log(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Observation>,
+    w: int,
+    q: Observation,
+    k: int,
+    first: int,
+    value: int,
+)
+    requires !fits(code, pool, starts, seeds, log, w, k)
+    ensures supports(code, pool, starts, seeds, log, w, q, first, value, k)
+{}
+
+lemma extend_log(code: Seq<Op>, roots: Seq<usize>, seeds: Seq<i128>, log: Seq<Observation>, i: int)
+    requires 0 <= i && i < log.len()
+    requires forall |k in 0..i| recorded(code, roots, seeds, log[k])
+    requires recorded(code, roots, seeds, log[i])
+    ensures forall |k in 0..i + 1| recorded(code, roots, seeds, log[k])
+{
+    assert forall |k in 0..i + 1| recorded(code, roots, seeds, log[k]) by {
+        if k < i {
+            assert recorded(code, roots, seeds, log[k]);
+        } else {
+            assert k == i;
+        }
+    };
+}

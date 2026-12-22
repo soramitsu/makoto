@@ -1,0 +1,66 @@
+// Lift a forward difference through a Horner step F(i) = A(i) * i + b.
+lemma lift(i: int, a: int, b: int, delta: int)
+    ensures (a + delta) * (i + 1) + b == a * i + b + (a + delta * (i + 1))
+{}
+
+lemma regroup(i: int, a: int, b: int, c: int, d: int)
+    ensures a * i + b + (c * i + d) * (i + 1) == (a + (c * i + d) + c) * i + (b + d)
+{}
+
+lemma scale(i: int, a: int, b: int)
+    ensures 12 * (a * i + b) == (12 * a) * i + 12 * b
+{}
+
+/// For a cubic change with coefficients (a,b,c,d), advance a scaled state
+/// polynomial with coefficients (u,v,w,y,z). Each g is the forward difference
+/// of the next Horner step. The last one must equal twelve times the change.
+pub lemma advance(i: int, carry: int, change: int, a: int, b: int, c: int, d: int,
+                  u: int, v: int, w: int, y: int, z: int)
+    requires u == 3 * a && v == 4 * b - 6 * a
+    requires w == 3 * a - 6 * b + 6 * c && y == 2 * b - 6 * c + 12 * d
+    requires 12 * carry == (((u * i + v) * i + w) * i + y) * i + z
+    requires change == ((a * i + b) * i + c) * i + d
+    ensures 12 * (carry + change) == (((u * (i + 1) + v) * (i + 1) + w) * (i + 1) + y) * (i + 1) + z
+{
+    assert 12 * (carry + change) == 12 * carry + 12 * change;
+    let f1 = u * i + v;
+    let f2 = f1 * i + w;
+    let f3 = f2 * i + y;
+    let g1 = 2 * u * i + (u + v);
+    let g2 = (3 * u * i + (3 * u + 2 * v)) * i + (u + v + w);
+    let g3 = ((4 * u * i + (6 * u + 3 * v)) * i + (4 * u + 3 * v + 2 * w)) * i + (u + v + w + y);
+    assert u * (i + 1) + v == f1 + u;
+    lift(i, f1, w, u);
+    assert f1 + u * (i + 1) == g1;
+    assert (u * (i + 1) + v) * (i + 1) + w == f2 + g1;
+
+    lift(i, f2, y, g1);
+    regroup(i, f1, w, 2 * u, u + v);
+    assert f1 + g1 + 2 * u == 3 * u * i + (3 * u + 2 * v);
+    assert f2 + g1 * (i + 1) == g2;
+    assert ((u * (i + 1) + v) * (i + 1) + w) * (i + 1) + y == f3 + g2;
+
+    lift(i, f3, z, g2);
+    regroup(i, f2, y, 3 * u * i + (3 * u + 2 * v), u + v + w);
+    assert f2 + g2 + (3 * u * i + (3 * u + 2 * v)) ==
+        (4 * u * i + (6 * u + 3 * v)) * i + (4 * u + 3 * v + 2 * w);
+    assert f3 + g2 * (i + 1) == g3;
+    scale(i, a, b);
+    scale(i, a * i + b, c);
+    scale(i, (a * i + b) * i + c, d);
+    assert 4 * u == 12 * a;
+    assert 6 * u + 3 * v == 12 * b;
+    assert 4 * u + 3 * v + 2 * w == 12 * c;
+    assert u + v + w + y == 12 * d;
+    assert g3 == 12 * change;
+}
+
+pub lemma exact(q: int)
+    ensures trunc12(12 * q) == q
+{
+    if q >= 0 {
+        assert 12 * q / 12 == q;
+    } else {
+        assert -(-(12 * q) / 12) == q;
+    }
+}

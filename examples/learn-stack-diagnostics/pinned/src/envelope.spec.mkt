@@ -1,0 +1,162 @@
+use spine::Row;
+use nest::Mark;
+
+// One source word for every normalized row, then the other three
+// concrete entry bodies that share the first 13 rows.
+pub spec fn position(i: int) -> int {
+    if i < 13 {
+        9667512 + 4 * (i - 0)
+    } else if i < 50 {
+        4119628 + 4 * (i - 13)
+    } else if i < 140 {
+        13268572 + 4 * (i - 50)
+    } else if i < 154 {
+        13269280 + 4 * (i - 140)
+    } else if i < 183 {
+        4074572 + 4 * (i - 154)
+    } else if i < 195 {
+        13266008 + 4 * (i - 183)
+    } else if i < 210 {
+        13228216 + 4 * (i - 195)
+    } else if i < 498 {
+        3519480 + 4 * (i - 210)
+    } else if i < 500 {
+        3193612 + 4 * (i - 498)
+    } else if i < 504 {
+        3520632 + 4 * (i - 500)
+    } else if i < 550 {
+        5199400 + 4 * (i - 504)
+    } else if i < 571 {
+        13188132 + 4 * (i - 550)
+    } else if i < 584 {
+        9667564 + 4 * (i - 571)
+    } else if i < 597 {
+        9667760 + 4 * (i - 584)
+    } else {
+        9667812 + 4 * (i - 597)
+    }
+}
+pub spec fn index(i: int) -> int {
+    if i < 571 { i } else { (i - 571) % 13 }
+}
+pub spec fn raw(data: Seq<u8>, k: int) -> int
+    requires 0 <= k && k + 4 <= data.len()
+{
+    data[k] + 256 * data[k + 1] + 65536 * data[k + 2] + 16777216 * data[k + 3]
+}
+
+pub spec fn displacement(w: int) -> int {
+    if w == 0xa9bf7bfd {
+        16
+    } else if w == 0xa9be4ff4 {
+        32
+    } else if w == 0xa8c17bfd {
+        -16
+    } else if w == 0xa8c24ff4 {
+        -32
+    } else if w % 1024 == 1023 && w / 16777216 == 209 {
+        (w / 1024) % 4096
+    } else if w % 1024 == 1023 && w / 16777216 == 145 {
+        0 - ((w / 1024) % 4096)
+    } else {
+        0
+    }
+}
+
+// Pre-index saves use the new frame. Post-index restores read the old
+// one. Arithmetic adjustments do not touch any bytes themselves.
+pub spec fn width(w: int) -> int {
+    if w == 0xa9bf7bfd || w == 0xa8c17bfd {
+        16
+    } else if w == 0xa9be4ff4 || w == 0xa8c24ff4 {
+        32
+    } else {
+        body::extent(w)
+    }
+}
+
+pub spec fn larger(x: Row) -> int {
+    if x.kind == 4 { x.depth + x.arg } else { x.depth as int }
+}
+
+pub spec fn fits(w: int, x: Row) -> bool {
+    displacement(w) == spine::delta(x) && width(w) <= larger(x) && x.base + larger(x) <= 736
+}
+
+pub spec fn aligned(data: Seq<u8>, p: Seq<Row>, i: int) -> bool {
+    let k = position(i);
+    let j = index(i);
+    0 <= k && k + 4 <= data.len() && 0 <= j && j < p.len() && fits(raw(data, k), p[j])
+}
+
+pub fn matches(w: usize, x: Row) -> bool
+    ensures result ==> fits(w as int, x);
+
+example matches(0xa9bf7bfd, Row { kind: 4, arg: 16, depth: 0, base: 0 }) admits true;
+example matches(0xa9bf7bfd, Row { kind: 4, arg: 32, depth: 0, base: 0 }) forbids true;
+example matches(0xa8c24ff4, Row { kind: 5, arg: 32, depth: 32, base: 0 }) admits true;
+example matches(0xa8c24ff4, Row { kind: 5, arg: 32, depth: 31, base: 0 }) forbids true;
+example matches(0xf9403fe0, Row { kind: 0, arg: 128, depth: 128, base: 608 }) admits true;
+example matches(0xf9403fe0, Row { kind: 0, arg: 128, depth: 128, base: 609 }) forbids true;
+
+// Exact call encoding at the marked dispatcher site.
+pub spec fn attached(data: Seq<u8>) -> bool {
+    data.len() == 17105392 && raw(data, 3520156) == 37 * 67108864 + 386
+}
+
+pub fn verify(data: &[u8], p: &mut [Row], a: &mut [Mark]) -> bool
+    ensures result ==> data.len() == 17105392 && p.len() == 571 && a.len() == 571 && attached(data)
+    ensures result ==> p[0].depth == 0 && p[0].base == 0 && a[0].phase == 0
+    ensures result
+        ==> p[379].kind == 8 && p[379].arg == 3521700 && a[379].event == 2 && a[278].event == 1
+    ensures result ==> forall |i in 0..p.len()| spine::sites(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::linear(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::cross(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    ensures result ==> forall |i in 0..610| aligned(data, p, i as int)
+    ensures result
+        ==> forall |i in 0..146| body::compatible(body::instruction(data, i as int), i as int);
+
+example verify([], [] => [], [] => []) admits false;
+example verify([1], [] => [], [] => []) forbids true;
+#[derive(Copy)]
+pub struct Layout {
+    pub seed: u32,
+    pub limit: u32,
+    pub live: usize,
+    pub capacity: usize,
+    pub external: usize,
+}
+
+pub spec fn sufficient(q: Layout) -> bool {
+    q.external > 0
+        && q.live + 864 + 496 * nest::bound(q.seed as int, q.limit as int) + q.external
+            <= q.capacity
+}
+
+// Verify once under an immutable borrow. A positive result means the
+// graph and every output were checked, not that every layout fits.
+pub fn batch(
+    data: &[u8],
+    p: &mut [Row],
+    a: &mut [Mark],
+    requests: &[Layout],
+    out: &mut [u8],
+) -> bool
+    ensures result ==> data.len() == 17105392 && p.len() == 571 && a.len() == 571 && attached(data)
+    ensures result ==> p[0].depth == 0 && p[0].base == 0 && a[0].phase == 0
+    ensures result
+        ==> p[379].kind == 8 && p[379].arg == 3521700 && a[379].event == 2 && a[278].event == 1
+    ensures result ==> forall |i in 0..p.len()| spine::sites(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::linear(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::cross(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| nest::shape(p, a, i as int)
+    ensures result ==> forall |i in 0..610| aligned(data, p, i as int)
+    ensures result
+        ==> forall |i in 0..146| body::compatible(body::instruction(data, i as int), i as int)
+    ensures result ==> requests.len() > 0 && out.len() == requests.len()
+    ensures result
+        ==> forall |i in 0..requests.len()| out[i] == (if sufficient(requests[i]) { 1 } else { 0 });
+
+example batch([], [] => [], [] => [], [], [] => []) admits false;
+example batch([0], [] => [], [] => [], [], [] => []) forbids true;

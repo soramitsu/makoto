@@ -1,0 +1,67 @@
+lemma at(p: Seq<Step>, d: Seq<usize>, a: Seq<Effect>, b: Seq<usize>, t: Limit, j: int)
+    requires 0 <= j && j < p.len() && d.len() == p.len() && a.len() == p.len() && b.len() == p.len()
+    requires forall |i in 0..p.len()| span::consistent(p, d, t, i as int)
+    requires forall |i in 0..p.len()| valid(p, d, a, b, i as int)
+    ensures span::consistent(p, d, t, j) && valid(p, d, a, b, j)
+{}
+lemma step(p: Seq<Step>, a: Seq<Effect>, h: Seq<usize>, g: Seq<int>, n: int, j: int)
+    requires 1 <= j && j < n && n <= h.len() && n <= g.len() && a.len() == p.len()
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| span::edge(p[h[i - 1]], h[i - 1] as int, h[i] as int)
+    requires forall |i in 1..n| transition(p[h[i - 1]], a[h[i - 1]], g[i - 1], g[i])
+    ensures span::edge(p[h[j - 1]], h[j - 1] as int, h[j] as int)
+    ensures transition(p[h[j - 1]], a[h[j - 1]], g[j - 1], g[j])
+{}
+lemma next_value(x: Step, a: Effect, u: int, v: int, g: int, next: int)
+    requires compatible(x, a, u) && (u == usize::MAX || u == g)
+    requires carries(x, a, u, v) && transition(x, a, g, next)
+    ensures v == usize::MAX || v == next
+{}
+lemma same(x: Step, a: Effect, b: int, g: int)
+    requires compatible(x, a, b) && (b == usize::MAX || b == g)
+    ensures change(x, a, g) == span::delta(x)
+{}
+pub lemma faithful(
+    p: Seq<Step>,
+    d: Seq<usize>,
+    a: Seq<Effect>,
+    b: Seq<usize>,
+    t: Limit,
+    h: Seq<usize>,
+    g: Seq<int>,
+    n: int,
+)
+    requires p.len() > 0 && d.len() == p.len() && a.len() == p.len() && b.len() == p.len()
+    requires t.peak < usize::MAX && d[0] == 0 && b[0] == usize::MAX
+    requires forall |i in 0..p.len()| span::consistent(p, d, t, i as int)
+    requires forall |i in 0..p.len()| valid(p, d, a, b, i as int)
+    requires 1 <= n && n <= h.len() && n <= g.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| span::edge(p[h[i - 1]], h[i - 1] as int, h[i] as int)
+    requires forall |i in 1..n| transition(p[h[i - 1]], a[h[i - 1]], g[i - 1], g[i])
+    ensures d[h[n - 1]] < usize::MAX
+    ensures b[h[n - 1]] == usize::MAX || b[h[n - 1]] == g[n - 1]
+    ensures change(p[h[n - 1]], a[h[n - 1]], g[n - 1]) == span::delta(p[h[n - 1]])
+    decreases n
+{
+    let j = h[n - 1] as int;
+    assert j < p.len();
+    if n > 1 {
+        faithful(p, d, a, b, t, h, g, n - 1);
+        let k = h[n - 2] as int;
+        assert k < p.len();
+        at(p, d, a, b, t, k);
+        step(p, a, h, g, n, n - 1);
+        if p[k].kind == 1 || p[k].kind == 2 {
+            assert span::delta(p[k]) == 0;
+        }
+        assert d[j] == d[k] + span::delta(p[k]);
+        assert carries(p[k], a[k], b[k] as int, b[j] as int);
+        next_value(p[k], a[k], b[k] as int, b[j] as int, g[n - 2], g[n - 1]);
+    }
+    assert d[j] < usize::MAX;
+    at(p, d, a, b, t, j);
+    assert compatible(p[j], a[j], b[j] as int);
+    assert b[j] == usize::MAX || b[j] == g[n - 1];
+    same(p[j], a[j], b[j] as int, g[n - 1]);
+}

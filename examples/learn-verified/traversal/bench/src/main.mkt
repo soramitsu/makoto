@@ -1,0 +1,127 @@
+// Measure the recursive and iterative predictions in compressed form.
+// Each batch times the same changing inputs on both sides.
+use model::Run;
+
+fn digest(hash: u64, r: Run) -> u64 {
+    let values = (r.a as u64) + (r.b as u64) * 256u64;
+    (hash *% 16777619u64) +% values +% ((r.rows as u64) *% 65536u64)
+}
+
+// Use an even split for the balanced shape. A zero left size at
+// every node describes a tree consisting entirely of right children.
+fn balanced(left: &mut [usize], lo: usize, hi: usize)
+    requires lo <= hi && hi <= left.len()
+    decreases hi - lo
+{
+    if lo == hi { return; }
+    let next = lo + 1;
+    let n = (hi - next) / 2;
+    if n > hi - next { return; }
+    let mid = next + n;
+    left[lo] = n;
+    balanced(&mut left, next, mid);
+    balanced(&mut left, mid, hi);
+}
+
+fn batch(branching: bool, dense: bool, fast: bool, rounds: usize, seed: u8) -> [u64; 2]
+    uses time
+{
+    let mut x = [0u8; 1023];
+    let mut y = [0u8; 1023];
+    let mut left = [0usize; 1023];
+    if branching { balanced(&mut left, 0, 1023); }
+    let mut i: usize = 0;
+    while i < 1023
+        invariant i <= 1023
+        decreases 1023 - i
+    {
+        if dense || i % 128 == 0 {
+            x[i] = 3u8;
+            y[i] = 2u8;
+        }
+        i = i + 1;
+    }
+    // Sparse sums have seven further pairs of [3,2] beyond the root.
+    let known = traversal::fast(&x, &y, &left, 2048);
+    if dense {
+        if known.a != 255 || known.b != 255 || known.rows != 1538 { return [0u64, 0u64]; }
+    } else if known.a != 24 || known.b != 16 || known.rows != 367 {
+        return [0u64, 0u64];
+    }
+    let reference = traversal::full(&x, &y, &left, 2048);
+    if known.a != reference.a || known.b != reference.b || known.rows != reference.rows {
+        return [0u64, 0u64];
+    }
+    let mut t = seed;
+    let mut hash = 0u64;
+    let mut k: usize = 0;
+    let start = os_steady_ms();
+    while k < rounds
+        invariant k <= rounds
+        decreases rounds - k
+    {
+        t = t +% 73u8;
+        let steps = (t as usize) * 7usize;
+        x[0] = t % 127u8;
+        y[0] = t % 89u8;
+        let r = if fast {
+            traversal::fast(&x, &y, &left, steps)
+        } else {
+            traversal::full(&x, &y, &left, steps)
+        };
+        hash = digest(hash, r);
+        k = k + 1;
+    }
+    let stop = os_steady_ms();
+    let elapsed = if start >= 0 && stop > start { (stop - start) as u64 } else { 0u64 };
+    [elapsed, hash]
+}
+
+fn measure(branching: bool, dense: bool, rounds: usize) -> bool
+    uses io, time
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let seed = (i * 13usize) as u8;
+        let fast_first = i % 2 == 1;
+        let first = batch(branching, dense, fast_first, rounds, seed);
+        let last = batch(branching, dense, !fast_first, rounds, seed);
+        if first[1] != last[1] {
+            print_str("Prediction checksum mismatch");
+            println();
+            return false;
+        }
+        if first[0] == 0 || last[0] == 0 {
+            print_str("Incorrect run, clock failure or too few rounds");
+            println();
+            return false;
+        }
+        if branching { print_str("balanced,"); } else { print_str("right_chain,"); }
+        if dense { print_str("dense,"); } else { print_str("sparse,"); }
+        print_uint(i as u64);
+        if fast_first { print_str(",fast,"); } else { print_str(",full,"); }
+        print_uint(rounds as u64);
+        print_str(",");
+        print_uint(if fast_first { last[0] } else { first[0] });
+        print_str(",");
+        print_uint(if fast_first { first[0] } else { last[0] });
+        print_str(",");
+        print_uint(first[1]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8 uses io, time {
+    print_str("shape,pattern,pair,first,calls,full_ms,fast_ms,checksum");
+    println();
+    if !measure(true, false, 8192) { return 1; }
+    if !measure(true, true, 32768) { return 1; }
+    if !measure(false, false, 8192) { return 1; }
+    if !measure(false, true, 32768) { return 1; }
+    0
+}

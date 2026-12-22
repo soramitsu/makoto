@@ -1,0 +1,623 @@
+fn initialize(c: &[i128], s: &[usize], p: &[usize], work: &mut [i128])
+    requires work.len() == c.len()
+    ensures forall |q in 0..c.len()| work[q] == layer(c, s, p, 0, q)
+{
+    let mut k: usize = 0;
+    while k < c.len()
+        invariant k <= c.len() && c.len() == work.len()
+        invariant forall |q in 0..k| work[q] == layer(c, s, p, 0, q)
+        decreases c.len() - k
+    {
+        proof { raw(c@, s@, p@, k as int); }
+        work[k] = c[k];
+        k = k + 1;
+    }
+}
+
+// A row update can omit all entries j with j + t + 1 > n, because no
+// dependency path from the requested scalar reaches them.
+fn step(c: &[i128], s: &[usize], p: &[usize], a: usize, q: usize,
+        pos: usize, w: usize, t: usize, before: usize, after: usize, work: &mut [i128]) -> bool
+    requires a < s.len() && w == s[a] && w > 0
+    requires pos + w <= work.len() && 0 < after <= before <= w && (after < before || before == w)
+    requires forall |j in pos..pos + before| work[j] == value(c, s, p, a as int, q as int, j - pos, t as int)
+    ensures result ==> forall |j in pos..pos + after| work[j] == value(c, s, p, a as int, q as int, j - pos, t + 1)
+    ensures forall |k in 0..pos| work[k] == old(work)[k]
+    ensures forall |k in pos + w..work.len()| work[k] == old(work)[k]
+{
+    let mut j = pos;
+    while j < pos + after
+        invariant pos <= j <= pos + after && after <= before && before <= w && pos + w <= work.len()
+        invariant forall |k in 0..pos| work[k] == old(work)[k]
+        invariant forall |k in pos + w..work.len()| work[k] == old(work)[k]
+        invariant forall |u in pos..j| work[u] == value(c, s, p, a as int, q as int, u - pos, t + 1)
+        invariant forall |u in j..pos + before| work[u] == value(c, s, p, a as int, q as int, u - pos, t as int)
+        decreases pos + after - j
+    {
+        proof {
+            if j + 1 < pos + w {
+                fetch(c@, s@, p@, a as int, q as int, t as int, pos as int, j as int, pos + before, work@, j + 1);
+            }
+        }
+        let right = successor(&c, &s, &p, a, q, pos, w, j - pos, t, &work);
+        proof {
+            assert right == value(c, s, p, a as int, q as int, j - pos + 1, t as int);
+            assert work[j] == value(c, s, p, a as int, q as int, j - pos, t as int);
+            advance(c@, s@, p@, a as int, q as int, j - pos, t as int);
+        }
+        let v = match basis::add(work[j], right) {
+            Some(x) => x,
+            None => { return false; },
+        };
+        proof { assert v == value(c, s, p, a as int, q as int, j - pos, t + 1); }
+        work[j] = v;
+        j = j + 1;
+    }
+    true
+}
+
+fn successor(c: &[i128], s: &[usize], p: &[usize], a: usize, q: usize,
+             pos: usize, w: usize, j: usize, t: usize, work: &[i128]) -> i128
+    requires a < s.len() && w == s[a] && j < w && pos + w <= work.len()
+    requires j + 1 < w ==> work[pos + j + 1] == value(c, s, p, a as int, q as int, j + 1, t as int)
+    ensures result == value(c, s, p, a as int, q as int, j + 1, t as int)
+{
+    if j + 1 < w { return work[pos + j + 1]; }
+    proof { outside(c@, s@, p@, a as int, q as int, j + 1, t as int); }
+    0
+}
+
+fn row(c: &[i128], s: &[usize], p: &[usize], a: usize, q: usize,
+       pos: usize, w: usize, n: usize, accelerated: bool, work: &mut [i128]) -> Option<i128>
+    requires a < s.len() && w == s[a] && w > 0 && a < p.len() && n == p[a]
+    requires pos + w <= work.len() && pos == start(w as int, q as int)
+    requires forall |k in pos..pos + w| work[k] == layer(c, s, p, a as int, k)
+    ensures match result { Some(v) => v == layer(c, s, p, a + 1, q as int), None => true, }
+    ensures forall |k in 0..pos| work[k] == old(work)[k]
+    ensures forall |k in pos + w..work.len()| work[k] == old(work)[k]
+{
+    proof {
+        seed(c@, s@, p@, a as int, q as int, pos as int, w as int, work@);
+        assert coordinate(p, a as int) == n;
+        assert layer(c, s, p, a + 1, q as int) == value(c, s, p, a as int, q as int, 0, n as int);
+    }
+    if w == 1 {
+        proof { singleton(c@, s@, p@, a as int, q as int, n as int); }
+        proof {
+            fetch(c@, s@, p@, a as int, q as int, 0, pos as int, pos as int, pos + w, work@, pos as int);
+            assert work[pos] == value(c, s, p, a as int, q as int, 0, 0);
+            assert work[pos] == layer(c, s, p, a + 1, q as int);
+        }
+        return Some(work[pos]);
+    }
+    if accelerated && w == 2 {
+        proof {
+            fetch(c@, s@, p@, a as int, q as int, 0, pos as int, pos as int, pos + w, work@, pos as int);
+            fetch(c@, s@, p@, a as int, q as int, 0, pos as int, pos as int, pos + w, work@, pos + 1);
+            affine(c@, s@, p@, a as int, q as int, n as int);
+            assert work[pos] == value(c, s, p, a as int, q as int, 0, 0);
+            assert work[pos + 1] == value(c, s, p, a as int, q as int, 1, 0);
+        }
+        let y = match jump(work[pos], work[pos + 1], n) {
+            Some(v) => v,
+            None => { return None; },
+        };
+        proof { assert y == layer(c, s, p, a + 1, q as int); }
+        return Some(y);
+    }
+    if accelerated && w == 3 && n >= 4 {
+        let base = work[pos];
+        let slope = work[pos+1];
+        let delta = work[pos+2];
+        proof {
+            fetch(c@,s@,p@,a as int,q as int,0,pos as int,pos as int,pos+w,work@,pos as int);
+            fetch(c@,s@,p@,a as int,q as int,0,pos as int,pos as int,pos+w,work@,pos+1);
+            fetch(c@,s@,p@,a as int,q as int,0,pos as int,pos as int,pos+w,work@,pos+2);
+            quadratic(c@,s@,p@,a as int,q as int,n as int,base as int,slope as int,delta as int);
+        }
+        let y = match progression(base,slope,delta,n) {
+            Some(v) => v,
+            None => { return None; },
+        };
+        proof { assert y == layer(c, s, p, a + 1, q as int); }
+        return Some(y);
+    }
+    let mut t: usize = 0;
+    let mut before = active(w, n);
+    while t < n
+        invariant t <= n && pos + w <= work.len()
+        invariant forall |k in 0..pos| work[k] == old(work)[k]
+        invariant forall |k in pos + w..work.len()| work[k] == old(work)[k]
+        invariant 0 < before <= w && before <= n - t + 1 && (before == w || before == n - t + 1)
+        invariant forall |j in pos..pos + before| work[j] == value(c, s, p, a as int, q as int, j - pos, t as int)
+        decreases n - t
+    {
+        let after = active(w, n - t - 1);
+        let ok = step(&c, &s, &p, a, q, pos, w, t, before, after, &mut work);
+        if !ok { return None; }
+        before = after;
+        t = t + 1;
+    }
+    proof {
+        assert t == n;
+        fetch(c@, s@, p@, a as int, q as int, t as int, pos as int, pos as int, pos + before, work@, pos as int);
+        assert work[pos] == value(c, s, p, a as int, q as int, 0, t as int);
+        assert work[pos] == layer(c, s, p, a + 1, q as int);
+    }
+    Some(work[pos])
+}
+
+fn active(width: usize, remaining: usize) -> usize
+    requires width > 0
+    ensures 0 < result <= width && result <= remaining + 1 && (result == width || result == remaining + 1)
+{
+    if remaining < width { remaining + 1 } else { width }
+}
+
+// Contract contiguous rows left to right. The completed scalar prefix
+// never overwrites the unprocessed suffix.
+fn axis(c: &[i128], s: &[usize], p: &[usize], a: usize, size: usize,
+        accelerated: bool, work: &mut [i128]) -> Option<usize>
+    requires a < s.len() && a < p.len() && 0 < size <= work.len()
+    requires forall |k in 0..size| work[k] == layer(c, s, p, a as int, k)
+    ensures match result {
+        Some(r) => 0 < r <= work.len() && size == start(s[a] as int, r as int)
+             && (forall |k in 0..r| work[k] == layer(c, s, p, a + 1, k)),
+        None => true,
+    }
+{
+    let w = s[a];
+    if w == 0 { return None; }
+    let n = p[a];
+    let mut pos: usize = 0;
+    let mut q: usize = 0;
+    while pos < size
+        invariant q <= pos <= size && size <= work.len() && w > 0
+        invariant q == 0 ==> pos == 0
+        invariant pos == start(w as int, q as int)
+        invariant forall |k in 0..q| work[k] == layer(c, s, p, a + 1, k)
+        invariant forall |k in pos..size| work[k] == layer(c, s, p, a as int, k)
+        decreases size - pos
+    {
+        if w > size - pos { return None; }
+        ghost let prior = work@;
+        let out = row(&c, &s, &p, a, q, pos, w, n, accelerated, &mut work);
+        let v = match out {
+            Some(y) => y,
+            None => { return None; },
+        };
+        proof {
+            preserve(c@, s@, p@, a + 1, prior, work@, 0, q as int);
+            preserve(c@, s@, p@, a as int, prior, work@, pos + w, size as int);
+            assert v == layer(c, s, p, a + 1, q as int);
+            assert start(w as int, q + 1) == start(w as int, q as int) + w;
+        }
+        ghost let after = work@;
+        work[q] = v;
+        proof {
+            assert forall |k in pos + w..size| work[k] == layer(c, s, p, a as int, k) by {
+                item(c@, s@, p@, a as int, after, pos + w, size as int, k);
+                assert work[k] == after[k];
+            };
+        }
+        pos = pos + w;
+        q = q + 1;
+    }
+    Some(q)
+}
+
+fn evaluate(shape: &[usize], coeff: &[i128], point: &[usize],
+            accelerated: bool, work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => shape.len() > 0 && point.len() == shape.len()
+            && v == layer(coeff, shape, point, shape.len() as int, 0),
+        None => true,
+    }
+{
+    if shape.len() == 0 || point.len() != shape.len() ||
+       coeff.len() == 0 || work.len() != coeff.len() { return None; }
+    initialize(&coeff, &shape, &point, &mut work);
+    let mut size = coeff.len();
+    let mut i: usize = 0;
+    while i < shape.len()
+        invariant i <= shape.len() && shape.len() == point.len() && 0 < size <= work.len()
+        invariant forall |k in 0..size| work[k] == layer(coeff, shape, point, i as int, k)
+        decreases shape.len() - i
+    {
+        let next = axis(&coeff, &shape, &point, i, size, accelerated, &mut work);
+        size = match next {
+            Some(v) => v,
+            None => { return None; },
+        };
+        i = i + 1;
+    }
+    if size != 1 { return None; }
+    proof { item(coeff@, shape@, point@, i as int, work@, 0, size as int, 0); }
+    Some(work[0])
+}
+
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(v) => v == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if (y > 0 && x < i128::MIN + y) || (y < 0 && x > i128::MAX + y) { return None; }
+    Some(x - y)
+}
+
+// Compute width * stride without an unchecked product. The limit is the
+// actual tensor length, so maliciously large dimensions fail early.
+fn block(width: usize, stride: usize, limit: usize) -> Option<usize>
+    requires 0 < stride <= limit && width > 0
+    ensures match result {
+        Some(size) => stride <= size <= limit && size == start(stride as int, width as int),
+        None => true,
+    }
+{
+    let mut size: usize = 0;
+    let mut i: usize = 0;
+    while i < width
+        invariant i <= width && size <= limit
+        invariant i > 0 ==> size >= stride
+        invariant size == start(stride as int, i as int)
+        decreases width - i
+    {
+        if stride > limit - size { return None; }
+        proof { assert start(stride as int, i + 1) == start(stride as int, i as int) + stride; }
+        size = size + stride;
+        i = i + 1;
+    }
+    Some(size)
+}
+
+// One difference pass, backwards so both inputs still have their old
+// values. Adjacent columns of this axis are stride cells apart.
+fn differences(c: &mut [i128], lo: usize, hi: usize, stride: usize) -> Option<bool>
+    requires 0 < stride <= lo && lo <= hi && hi <= c.len()
+    ensures c[0] == old(c)[0]
+    ensures match result {
+        Some(any) => forall |j in lo..hi| c[j] == old(c)[j] - old(c)[j - stride],
+        None => true,
+    }
+{
+    let mut j = hi;
+    let mut any = false;
+    while j > lo
+        invariant 0 < stride <= lo && lo <= j <= hi && hi <= c.len()
+        invariant forall |k in 0..j| c[k] == old(c)[k]
+        invariant forall |k in j..hi| c[k] == old(c)[k] - old(c)[k - stride]
+        decreases j - lo
+    {
+        j = j - 1;
+        let sub = subtract(c[j], c[j - stride]);
+        let d = match sub {
+            Some(v) => v,
+            None => { return None; },
+        };
+        proof {
+            assert c[j] == old(c)[j];
+            assert c[j - stride] == old(c)[j - stride];
+            assert d == old(c)[j] - old(c)[j - stride];
+        }
+        if d != 0 { any = true; }
+        c[j] = d;
+    }
+    Some(any)
+}
+
+fn transform(c: &mut [i128], stride: usize, size: usize) -> bool
+    requires 0 < stride <= size && size <= c.len()
+    ensures c[0] == old(c)[0]
+{
+    let mut pos: usize = 0;
+    while pos < c.len()
+        invariant pos <= c.len() && 0 < stride <= size && size <= c.len()
+        invariant c[0] == old(c)[0]
+        decreases c.len() - pos
+    {
+        if size > c.len() - pos { return false; }
+        let end = pos + size;
+        let mut lo = pos + stride;
+        while lo < end
+            invariant stride <= lo <= end && end <= c.len() && stride > 0
+            invariant c[0] == old(c)[0]
+            decreases end - lo
+        {
+            let diff = differences(&mut c, lo, end, stride);
+            let more = match diff {
+                Some(any) => any,
+                None => { return false; },
+            };
+            if !more { break; }
+            if stride > end - lo { return false; }
+            lo = lo + stride;
+        }
+        pos = end;
+    }
+    true
+}
+
+pub fn fit(shape: &[usize], train: &[i128], coeff: &mut [i128]) -> bool {
+    if shape.len() == 0 || train.len() == 0 || train.len() != coeff.len() { return false; }
+    let mut i: usize = 0;
+    while i < train.len()
+        invariant i <= train.len() && train.len() == coeff.len()
+        invariant forall |k in 0..i| coeff[k] == train[k]
+        decreases train.len() - i
+    {
+        coeff[i] = train[i];
+        i = i + 1;
+    }
+    let mut stride: usize = 1;
+    let mut a: usize = 0;
+    while a < shape.len()
+        invariant a <= shape.len() && 1 <= stride <= coeff.len() && coeff.len() == train.len()
+        invariant forall |k in 0..a| shape[k] > 0
+        invariant coeff[0] == train[0]
+        decreases shape.len() - a
+    {
+        let w = shape[a];
+        if w == 0 { return false; }
+        let size = match block(w, stride, coeff.len()) {
+            Some(b) => b,
+            None => { return false; },
+        };
+        if w > 1 {
+            let ok = transform(&mut coeff, stride, size);
+            if !ok { return false; }
+        }
+        stride = size;
+        a = a + 1;
+    }
+    stride == coeff.len()
+}
+
+pub fn agrees(rule: &[i128], coeff: &[i128]) -> bool {
+    if rule.len() == 0 || rule.len() != coeff.len() { return false; }
+    let mut k: usize = 0;
+    while k < rule.len()
+        invariant k <= rule.len() && rule.len() == coeff.len()
+        invariant forall |j in 0..k| rule[j] == coeff[j]
+        decreases rule.len() - k
+    {
+        if rule[k] != coeff[k] { return false; }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn certified(shape: &[usize], rule: &[i128], coeff: &[i128],
+                 point: &[usize], work: &mut [i128]) -> Option<i128> {
+    if shape.len() == 0 || shape.len() != point.len() { return None; }
+    let a = shape.len() - 1;
+    if shape[a] == 0 || !agrees(&rule, &coeff) { return None; }
+    proof {
+        integral(rule@, coeff@, shape@, point@, a as int, point[a] as int);
+        assert coordinate(point, a as int) == point[a];
+        assert layer(coeff, shape, point, shape.len() as int, 0) ==
+            value(coeff, shape, point, a as int, 0, 0, point[a] as int);
+    }
+    let out = predict(&shape, &coeff, &point, &mut work);
+    match out { Some(v) => Some(v), None => None, }
+}
+
+pub fn check(shape: &[usize], coeff: &[i128], point: &[usize],
+             expected: i128, work: &mut [i128]) -> bool {
+    if shape.len() != point.len() { return false; }
+    let mut a: usize = 0;
+    while a < shape.len()
+        invariant a <= shape.len() && shape.len() == point.len()
+        decreases shape.len() - a
+    {
+        if point[a] >= shape[a] {
+            let out = predict(&shape, &coeff, &point, &mut work);
+            let v = match out {
+                Some(y) => y,
+                None => { return false; },
+            };
+            return v == expected;
+        }
+        a = a + 1;
+    }
+    false
+}
+
+// Mixed-radix counter, axis zero changes first. The final carry must
+// coincide with the end of the training grid.
+fn next_point(shape: &[usize], cursor: &mut [usize]) -> bool
+    requires shape.len() == cursor.len()
+{
+    let mut a: usize = 0;
+    while a < shape.len()
+        invariant a <= shape.len() && shape.len() == cursor.len()
+        decreases shape.len() - a
+    {
+        if cursor[a] >= shape[a] { return false; }
+        let x = cursor[a] + 1;
+        if x < shape[a] {
+            cursor[a] = x;
+            return true;
+        }
+        cursor[a] = 0;
+        a = a + 1;
+    }
+    false
+}
+
+fn replay(shape: &[usize], train: &[i128], coeff: &[i128],
+          work: &mut [i128], cursor: &mut [usize]) -> bool
+    requires cursor.len() == shape.len()
+{
+    let mut a: usize = 0;
+    while a < cursor.len()
+        invariant a <= cursor.len()
+        decreases cursor.len() - a
+    {
+        cursor[a] = 0;
+        a = a + 1;
+    }
+    let mut k: usize = 0;
+    while k < train.len()
+        invariant k <= train.len() && cursor.len() == shape.len()
+        decreases train.len() - k
+    {
+        let got = predict(&shape, &coeff, &cursor, &mut work);
+        if got != Some(train[k]) { return false; }
+        k = k + 1;
+        let more = next_point(&shape, &mut cursor);
+        if more != (k < train.len()) { return false; }
+    }
+    true
+}
+
+pub fn infer(shape: &[usize], train: &[i128], point: &[usize], expected: i128,
+             coeff: &mut [i128], work: &mut [i128], cursor: &mut [usize]) -> bool {
+    if cursor.len() != shape.len() || work.len() != coeff.len() { return false; }
+    let fitted = fit(&shape, &train, &mut coeff);
+    if !fitted { return false; }
+    let replayed = replay(&shape, &train, &coeff, &mut work, &mut cursor);
+    if !replayed { return false; }
+    let valid = check(&shape, &coeff, &point, expected, &mut work);
+    valid
+}
+
+// Logarithmic affine evaluation. A double can overflow even though two
+// consecutive additions to a signed accumulator would fit. Fall through
+// to individual checked additions when that happens.
+fn jump(base: i128, slope: i128, n: usize) -> Option<i128>
+    ensures match result {
+        Some(y) => y == base + repeat(slope as int, n as int),
+        None => true,
+    }
+{
+    let mut total = base;
+    let mut d = slope;
+    let mut left = n;
+    while left > 0
+        invariant total + repeat(d as int, left as int) == base + repeat(slope as int, n as int)
+        decreases left
+    {
+        if left % 2 == 0 {
+            if let Some(pair) = basis::add(d, d) {
+                let h = left / 2;
+                proof {
+                    assert 2 * h == left;
+                    twice(d as int, h as int);
+                    assert repeat(d as int, left as int) == repeat(pair as int, h as int);
+                }
+                d = pair;
+                left = h;
+                continue;
+            }
+        }
+        proof { assert repeat(d as int, left as int) == d + repeat(d as int, left - 1); }
+        total = match basis::add(total, d) {
+            Some(y) => y,
+            None => { return None; },
+        };
+        left = left - 1;
+    }
+    Some(total)
+}
+
+pub fn predict(shape: &[usize], coeff: &[i128], point: &[usize],
+               work: &mut [i128]) -> Option<i128> {
+    let out = evaluate(&shape, &coeff, &point, true, &mut work);
+    match out { Some(v) => Some(v), None => None, }
+}
+
+pub fn iterative(shape: &[usize], coeff: &[i128], point: &[usize],
+                 work: &mut [i128]) -> Option<i128> {
+    let out = evaluate(&shape, &coeff, &point, false, &mut work);
+    match out { Some(v) => Some(v), None => None, }
+}
+
+#[test]
+fn difference_limits() {
+    let small = subtract(i128::MIN, 1);
+    let large = subtract(0, i128::MIN);
+    let exact = subtract(i128::MIN, i128::MIN);
+    assert small == None;
+    assert large == None;
+    assert exact == Some(0);
+}
+
+// Pair opposite increments. For 2h+1 steps their mean is the middle
+// slope. For 2h use h copies of each of the two middle slopes. Neither
+// path has to form a possibly overflowing binomial coefficient.
+fn progression(base: i128, slope: i128, delta: i128, n: usize) -> Option<i128>
+    requires n >= 4
+    ensures match result {
+        Some(y) => 2*y == 2*base + n*(2*slope + (n-1)*delta),
+        None => true,
+    }
+{
+    let h = n / 2;
+    proof {
+        assert n == 2*h || n == 2*h + 1;
+        product(delta as int,h as int);
+    }
+    let right = match jump(slope,delta,h) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    if n % 2 == 1 {
+        proof {
+            assert n == 2*h + 1;
+            centered_odd(n as int,h as int,slope as int,delta as int);
+            product(right as int,n as int);
+            assert n*right == n*(slope + h*delta);
+        }
+        let y = match jump(base,right,n) {
+            Some(v) => v,
+            None => { return None; },
+        };
+        proof {
+            assert y == base + n*(slope+h*delta);
+            assert 2*y == 2*base + n*(2*slope + (n-1)*delta);
+        }
+        return Some(y);
+    }
+    proof {
+        assert n == 2*h;
+        centered_even(n as int,h as int,slope as int,delta as int);
+        product(delta as int,h-1);
+    }
+    let left = match jump(slope,delta,h-1) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    proof {
+        product(left as int,h as int);
+        product(right as int,h as int);
+        assert h*left == h*(slope + (h-1)*delta);
+        assert h*right == h*(slope + h*delta);
+    }
+    let mid = match jump(base,left,h) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let y = match jump(mid,right,h) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    proof {
+        assert y == base + h*(slope+(h-1)*delta) + h*(slope+h*delta);
+        assert 2*y == 2*base + n*(2*slope + (n-1)*delta);
+    }
+    Some(y)
+}
+
+fn distant_quadratic() -> bool {
+    let shape = [3usize];
+    let mut work = [0i128; 3];
+    let point = [1000000000usize];
+    let coeff = [0i128, 1, 2];
+    let square = predict(&shape,&coeff,&point,&mut work);
+    if square != Some(1000000000000000000) { return false; }
+    let last = [usize::MAX];
+    let choose = [0i128, 0, 1];
+    let edge = predict(&shape,&choose,&last,&mut work);
+    edge == Some(170141183460469231704017187605319778305)
+}

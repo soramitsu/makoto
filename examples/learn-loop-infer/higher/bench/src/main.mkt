@@ -1,0 +1,100 @@
+// Before timing, compare every measured count and the two endpoints to
+// independent sums of powers of the indices 0 through n - 1.
+const PAIRS: u32 = 16;
+
+fn check(n: u16) -> bool {
+    let x = n as i128;
+    // Scale all three sums by twelve before dividing the final numerators.
+    let pair = x * (x - 1);
+    let linear = 6 * pair;
+    let squares = 2 * pair * (2 * x - 1);
+    let cubes = 3 * pair * pair;
+    let a = (48 + 2 * squares - 3 * linear + 60 * x) / 12;
+    let b = (-84 - cubes + squares + 4 * linear - 96 * x) / 12;
+    cubic::growth(n) == a && direct::growth(n) == a
+        && quartic::balance(n) == b && direct::balance(n) == b
+}
+
+fn batch(limit: u16, calls: u32, seed: u32, fourth: bool, optimized: bool,
+         checksum: &mut u64) -> i64
+    uses time
+    requires limit >= 7
+{
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let count = limit - (((state >> 16) % 8u32) as u16);
+        let value = if fourth {
+            if optimized { direct::balance(count) } else { quartic::balance(count) }
+        } else {
+            if optimized { direct::growth(count) } else { cubic::growth(count) }
+        };
+        sum = sum *% 31u64 +% (value as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(limit: u16, calls: u32, fourth: bool) -> bool
+    uses io, time
+    requires limit >= 7
+{
+    let mut j = 0u16;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        if !check(limit - j) { return false; }
+        j = j + 1;
+    }
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let seed = i *% 1013904223u32 +% 7u32;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(limit, calls, seed, fourth, first, &mut sa);
+        let b = batch(limit, calls, seed, fourth, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if fourth { print_str("higher quartic "); } else { print_str("higher cubic "); }
+        print_uint(limit as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" optimized "); } else { print_str(" generated "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !check(0) || !check(1) || !check(65535) { return 1; }
+    print_str("pattern model length calls pair first generated_ms optimized_ms checksum");
+    println();
+    if !measure(32, 2097152, false) { return 2; }
+    if !measure(256, 2097152, false) { return 3; }
+    if !measure(32, 2097152, true) { return 4; }
+    if !measure(256, 2097152, true) { return 5; }
+    0
+}

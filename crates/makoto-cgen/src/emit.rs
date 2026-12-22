@@ -1,6 +1,12 @@
 //! Statement-oriented translation of the executable portion of Core.
 #[path = "boolean.rs"]
 mod boolean;
+#[path = "checked_add.rs"]
+mod checked_add;
+#[path = "checked_scale.rs"]
+mod checked_scale;
+#[path = "bit_width.rs"]
+mod bit_width;
 #[path = "integer_count.rs"]
 mod integer_count;
 pub(crate) use integer_count::is_grouped_count;
@@ -392,6 +398,23 @@ pub(super) fn translation_unit_inner(
             .body
             .as_ref()
             .ok_or_else(|| bad_core(func.span, "missing function body"))?;
+        if library.is_some() && mode == Mode::Release && route.is_none() && count == 0 && !projected {
+            if let Some(ty) = checked_add::recognize(func, body) {
+                checked_add::emit_c(&mut code, ty);
+                code.end();
+                continue;
+            }
+            if let Some(scale) = checked_scale::recognize(func, body) {
+                scale.emit_c(&mut code);
+                code.end();
+                continue;
+            }
+            if bit_width::recognize(func, body) {
+                bit_width::emit_c(&mut code);
+                code.end();
+                continue;
+            }
+        }
         // Hosted libraries have C11 memcmp. The standalone recipes have their
         // own fixed import sets, and checked builds keep the original sites.
         if library.is_some() && mode == Mode::Release && !profile_02
@@ -467,7 +490,7 @@ pub(super) fn translation_unit_inner(
             }
         }
         let fold = if profile_02 && route.is_none() && count == 0 && !projected {
-            fold_stack::Plan::analyze(id, func, body)
+            fold_stack::Plan::analyze(program, id, func, body)
         } else {
             None
         };
@@ -874,7 +897,8 @@ fn package_component(package: &str) -> String {
     encoded
 }
 
-fn public_symbol(package: &str, name: &QName) -> String {
+/// Link name of a function exported from a generated C library.
+pub fn public_symbol(package: &str, name: &QName) -> String {
     format!("makoto_{}_{}{}_{}", package_component(package), name.module.len(), name.module, name.name)
 }
 
@@ -939,6 +963,24 @@ fn public_signature(layout: &mut Layout<'_>, func: &Func, name: &str) -> GenResu
     Ok(format!("{result} {name}({})", params.join(", ")))
 }
 
+/// Give generated C declarations and fixtures the type names used by the
+/// package's public header. The generator reserves the leading `mk_` prefix
+/// for type names in these fragments. Nested names keep their inner prefixes.
+pub fn qualify_library_types(package: &str, source: &str) -> String {
+    let prefix = format!("makoto_{}_", package_component(package));
+    source.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|token| token.strip_prefix("mk_").map_or_else(|| token.to_owned(), |ty| format!("{prefix}{ty}")))
+        .collect()
+}
+
+#[test]
+fn qualifies_only_the_outer_type_prefix_for_a_dashed_package() {
+    assert_eq!(
+        crate::qualify_library_types("a-b", "mk_opt_mk_a2_mk_s0 get_mk_s0(const mk_s0 *s);\n"),
+        "makoto_x3_612d62_opt_mk_a2_mk_s0 get_mk_s0(const makoto_x3_612d62_s0 *s);\n"
+    );
+}
+
 pub(crate) fn library_header(program: &Program, modules: &BTreeSet<String>) -> GenResult<String> {
     let mut layout = Layout::new(program);
     let mut declarations = String::new();
@@ -949,15 +991,10 @@ pub(crate) fn library_header(program: &Program, modules: &BTreeSet<String>) -> G
     }
     // Each library has a separate type table. Qualify its type names so headers from
     // different packages can be consumed together even when both contain e.g. mk_s0.
-    let prefix = format!("makoto_{}_", package_component(&program.package));
-    let qualify = |line: &str| {
-        line.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map(|token| token.strip_prefix("mk_").map_or_else(|| token.to_owned(), |ty| format!("{prefix}{ty}")))
-            .collect::<String>()
-    };
     let guard = format!("MAKOTO_HEADER_{}", package_component(&program.package));
     Ok(format!("#ifndef {guard}\n#define {guard}\n{HEADER}{}{}#endif\n",
-        qualify(&layout.definitions), qualify(&declarations)))
+        qualify_library_types(&program.package, &layout.definitions),
+        qualify_library_types(&program.package, &declarations)))
 }
 
 fn parameters(layout: &mut Layout<'_>, func: &Func, public: bool) -> GenResult<Vec<String>> {

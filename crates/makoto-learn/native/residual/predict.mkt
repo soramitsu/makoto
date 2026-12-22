@@ -1,0 +1,63 @@
+// A whole-word starting value and a sum of signed, conditional changes.
+// Each term uses the slice of predicates ending at its own end index.
+#[derive(Copy)]
+struct Predicate {
+    column: usize,
+    scale: u64,
+    value: bool,
+}
+
+#[derive(Copy)]
+struct Change {
+    end: usize,
+    amount: i64,
+}
+
+struct Residual {
+    ready: bool,
+    left: usize,
+    right: usize,
+    count: usize,
+    used: usize,
+    terms: [Change; TERMS],
+    tests: [Predicate; TESTS],
+}
+
+fn empty_model() -> Residual {
+    let p = Predicate { column: 0, scale: 1, value: false };
+    let t = Change { end: 0, amount: 0 };
+    Residual { ready: false, left: FIELDS, right: FIELDS,
+               count: 0, used: 0, terms: [t; TERMS], tests: [p; TESTS] }
+}
+
+fn start_value(model: &Residual, row: &[u64; FIELDS]) -> u32 {
+    let mut y = 0u32;
+    let a = model.left;
+    let b = model.right;
+    if a < FIELDS { y = row[a] as% u32; }
+    if b < FIELDS { y = y +% (row[b] as% u32); }
+    y
+}
+
+fn predict(model: &Residual, row: &[u64; FIELDS]) -> Option<u32> {
+    let n = model.count;
+    if !model.ready || n > TERMS || model.used > TESTS { return None; }
+    if model.left > FIELDS || model.right > FIELDS { return None; }
+    let mut total = start_value(&model, &row) as i128;
+    let mut start = 0usize;
+    for i in 0usize..n {
+        let t = model.terms[i];
+        let end = t.end;
+        if end < start || end > model.used || end > TESTS { return None; }
+        let mut active = true;
+        for j in start..end {
+            let p = model.tests[j];
+            if p.column >= FIELDS || p.scale == 0 { return None; }
+            if ((row[p.column] / p.scale) % 2 == 1) != p.value { active = false; break; }
+        }
+        if active { total = total +% (t.amount as i128); }
+        start = end;
+    }
+    if start != model.used || total < 0 || total > 4294967295 { return None; }
+    Some(total as% u32)
+}

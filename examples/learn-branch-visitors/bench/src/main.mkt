@@ -1,0 +1,125 @@
+use branch::Tree;
+
+// Each child is fully allocated before timing. Alternating the feature
+// channels exercises two distinct boxed inputs on every pair of calls.
+fn subtree(depth: u8, a: u8, b: u8) -> Option<Box<Tree>>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 {
+        return box_try_new(Tree { supply: a, demand: b, left: None, right: None });
+    }
+    let left = match subtree(depth - 1, a, b) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let right = match subtree(depth - 1, a, b) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    box_try_new(Tree { supply: a, demand: b, left: Some(left), right: Some(right) })
+}
+
+fn valid(n: &Tree, a: u8, b: u8) -> bool {
+    let slow = branch::full(&n);
+    let fast = branch::fast(&n);
+    slow.supply == a && slow.demand == b &&
+        fast.supply == a && fast.demand == b && branch::agree(&n)
+}
+
+fn packed(n: &Tree, fast: bool) -> u64 {
+    let state = if fast { branch::fast(&n) } else { branch::full(&n) };
+    (state.supply as u64) + (state.demand as u64) * 256u64
+}
+
+fn batch(x: &Tree, y: &Tree, fast: bool, calls: usize, code: &mut u64) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let mut sum = 0u64;
+    let begin = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let value = if i % 2 == 0 { packed(&x, fast) } else { packed(&y, fast) };
+        sum = (sum *% 31u64) +% value;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    code = sum;
+    if begin < 0 || end <= begin { return 0; }
+    end - begin
+}
+
+fn expected(root: u8, children: u8) -> u8 {
+    let total = (root as u16) + (children as u16);
+    if total > 255 { 255u8 } else { total as u8 }
+}
+
+fn measure(a: u8, b: u8, calls: usize) -> bool
+    uses alloc, io, time
+{
+    let x_left = match subtree(2, 1, 2) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let x_right = match subtree(2, 1, 2) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let y_left = match subtree(2, 2, 1) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let y_right = match subtree(2, 2, 1) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let x = Tree { supply: a, demand: b, left: Some(x_left), right: Some(x_right) };
+    let y = Tree { supply: a, demand: b, left: Some(y_left), right: Some(y_right) };
+    if !valid(&x, expected(a, 14), expected(b, 28)) ||
+       !valid(&y, expected(a, 28), expected(b, 14)) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let mut first = 0u64;
+        let mut second = 0u64;
+        let fast_first = i % 2 == 1;
+        let t1 = batch(&x, &y, fast_first, calls, &mut first);
+        let t2 = batch(&x, &y, !fast_first, calls, &mut second);
+        if t1 <= 0 || t2 <= 0 || first != second { return false; }
+        print_uint(a as u64);
+        print_str(",");
+        print_uint(b as u64);
+        print_str(",");
+        print_uint(i as u64);
+        if fast_first { print_str(",fast,"); } else { print_str(",full,"); }
+        print_uint(calls as u64);
+        print_str(",");
+        print_int(if fast_first { t2 } else { t1 });
+        print_str(",");
+        print_int(if fast_first { t1 } else { t2 });
+        print_str(",");
+        print_uint(first);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    print_str("supply,demand,pair,first,calls,full_ms,fast_ms,checksum");
+    println();
+    if !measure(0, 0, 4194304) { return 1; }
+    if !measure(255, 0, 4194304) { return 2; }
+    if !measure(248, 248, 4194304) { return 3; }
+    if !measure(255, 255, 8388608) { return 4; }
+    0
+}

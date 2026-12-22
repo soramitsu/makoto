@@ -1,0 +1,474 @@
+fn parent(z: &[Cell], k: usize, b: usize) -> bool
+    requires k < z.len()
+    ensures result ==> above(z, k as int, b as int)
+{
+    let mut j = k;
+    while j > b
+        invariant j < z.len() && j <= k
+        invariant above(z, j as int, b as int) ==> above(z, k as int, b as int)
+        decreases j
+    {
+        let x = z[j];
+        if x.row == 0 || x.prev >= j || z[x.prev].row != x.row - 1 {
+            return false;
+        }
+        proof {
+            climb(z, j as int, b as int);
+        }
+        j = x.prev;
+    }
+    if j != b {
+        return false;
+    }
+    proof {
+        same(z, j as int);
+    }
+    true
+}
+fn conflict(log: &[Sample], z: &[Cell], k: usize, b: usize) -> bool
+    requires k < z.len()
+    ensures result ==> stopped(log, z, k as int, b as int)
+{
+    if b >= k || z[b].row >= log.len() || z[k].row >= log.len() || z[b].state != z[k].state {
+        return false;
+    }
+    let x = log[z[b].row].value;
+    let y = log[z[k].row].value;
+    (x.hi < y.lo || y.hi < x.lo) && parent(&z, k, b)
+}
+fn is_cell(x: Cell, n: usize, a: usize, i: usize, p: usize, d: usize) -> bool
+    ensures result ==> shape(x, n as int, a as int, i as int, p as int, d as int)
+{
+    x.n == n && x.entry == a && x.row == i && x.prev == p && x.delay == d
+}
+fn vertical(log: &[Sample], z: &[Cell], end: usize, k: usize) -> bool
+    requires k < end && end <= z.len()
+    ensures result ==> down(log, z, end as int, k as int)
+{
+    let x = z[k];
+    if x.clash < usize::MAX {
+        return conflict(&log, &z, k, x.clash);
+    }
+    if x.row >= log.len() || x.row + 1 >= log.len() || k + 1 >= end {
+        return false;
+    }
+    is_cell(z[k + 1], x.n, x.entry, x.row + 1, k, log[x.row + 1].first)
+}
+fn next(x: Cell, y: Cell) -> bool
+    ensures result ==> sibling(x, y)
+{
+    if x.row > 0 {
+        return x.delay < usize::MAX && is_cell(y, x.n, x.entry, x.row, x.prev, x.delay + 1);
+    }
+    if x.entry >= x.n {
+        return false;
+    }
+    if x.entry + 1 < x.n {
+        return is_cell(y, x.n, x.entry + 1, 0, 0, 0);
+    }
+    x.n < usize::MAX && is_cell(y, x.n + 1, 0, 0, 0, 0)
+}
+fn has(x: Cell, s: Sample, cap: usize) -> bool
+    requires x.entry < x.n && s.first <= x.delay
+    ensures result == more(x, s, cap as int)
+{
+    if x.row == 0 {
+        return x.n < cap || x.entry + 1 < x.n;
+    }
+    x.delay < s.last && x.delay - s.first < x.n - 1
+}
+fn horizontal(log: &[Sample], z: &[Cell], end: usize, cap: usize, k: usize) -> bool
+    requires k < end && end <= z.len()
+    ensures result ==> across(log, z, end as int, cap as int, k as int)
+{
+    let x = z[k];
+    if x.row >= log.len() || x.entry >= x.n || log[x.row].first > x.delay {
+        return false;
+    }
+    if !has(x, log[x.row], cap) {
+        return true;
+    }
+    k < x.right && x.right < end && next(x, z[x.right])
+}
+fn arrival(z: &[Cell], k: usize) -> bool
+    requires k < z.len()
+    ensures result ==> arrived(z, k as int)
+{
+    let x = z[k];
+    if x.entry >= x.n || x.state >= x.n {
+        return false;
+    }
+    if x.prev >= z.len() {
+        return false;
+    }
+    let y = z[x.prev];
+    if y.state >= x.n || wander::advance(x.n, x.entry, y.state, x.delay) != x.state {
+        return false;
+    }
+    if x.row == 0 {
+        return x.state == 0 && x.delay == 0;
+    }
+    x.prev < k && y.row < x.row && y.row + 1 == x.row
+}
+pub fn replay(log: &[Sample], z: &[Cell], end: usize, low: usize, cap: usize) -> bool {
+    if low == 0 || end > z.len() {
+        return false;
+    }
+    if low <= cap && (end == 0 || !is_cell(z[0], low, 0, 0, 0, 0)) {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < end
+        invariant k <= end
+        invariant forall |j in 0..k| arrived(z, j)
+        invariant forall |j in 0..k| down(log, z, end as int, j)
+        invariant forall |j in 0..k| across(log, z, end as int, cap as int, j)
+        decreases end - k
+    {
+        if !arrival(&z, k) || !vertical(&log, &z, end, k) || !horizontal(&log, &z, end, cap, k) {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+fn reject(code: u8) -> Model
+    ensures result.status == code
+{
+    Model { status: code, states: 0, entry: 0, tried: 0 }
+}
+fn valid(log: &[Sample]) -> bool {
+    if log.len() == 0 || log[0].first != 0 || log[0].last != 0 {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        decreases log.len() - j
+    {
+        let x = log[j];
+        if x.first > x.last || (j > 0 && x.first == 0) || x.value.lo > x.value.hi {
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+fn materialize(
+    log: &[Sample],
+    z: &[Cell],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    last: usize,
+) -> bool
+    requires path.len() == log.len() && last < z.len()
+    ensures path.len() == old(path).len() && sensor.len() == old(sensor).len()
+{
+    let n = sensor.len();
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && sensor.len() == n
+        decreases n - i
+    {
+        sensor[i] = Band { lo: i64::MIN, hi: i64::MAX };
+        i = i + 1;
+    }
+    let mut k = last;
+    i = log.len();
+    while i > 0
+        invariant i <= log.len() && path.len() == log.len() && sensor.len() == n
+        decreases i
+    {
+        i = i - 1;
+        if k >= z.len() || z[k].row != i {
+            return false;
+        }
+        let x = z[k];
+        let s = x.state;
+        if s >= n {
+            return false;
+        }
+        let a = sensor[s];
+        let b = log[i].value;
+        path[i] = Visit { state: s, delay: x.delay, saved: a };
+        sensor[s] = Band {
+            lo: if a.lo > b.lo { a.lo } else { b.lo },
+            hi: if a.hi < b.hi { a.hi } else { b.hi },
+        };
+        k = x.prev;
+    }
+    true
+}
+fn clash(log: &[Sample], z: &[Cell], i: usize, p: usize, s: usize) -> usize
+    requires i < log.len()
+{
+    let mut k = p;
+    let mut depth = i;
+    let x = log[i].value;
+    while depth > 0
+        invariant depth <= i
+        decreases depth
+    {
+        depth = depth - 1;
+        if k >= z.len() || z[k].row != depth {
+            return usize::MAX;
+        }
+        let y = log[depth].value;
+        if z[k].state == s && (x.lo > y.hi || x.hi < y.lo) {
+            return k;
+        }
+        k = z[k].prev;
+    }
+    usize::MAX
+}
+fn point(z: &mut [Cell], k: usize, r: usize)
+    requires k < z.len()
+    ensures z.len() == old(z).len()
+{
+    let x = z[k];
+    z[k] = Cell {
+        n: x.n,
+        entry: x.entry,
+        row: x.row,
+        prev: x.prev,
+        state: x.state,
+        delay: x.delay,
+        right: r,
+        clash: x.clash,
+    };
+}
+fn produce(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    z: &mut [Cell],
+    low: usize,
+) -> Model
+    requires log.len() > 0 && path.len() == log.len() && low >= 1
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && z.len() == old(z).len()
+{
+    let cap = sensor.len();
+    if low > cap {
+        return Model { status: 1, states: low, entry: 0, tried: 0 };
+    }
+    let mut n = low;
+    let mut a = 0usize;
+    let mut i = 0usize;
+    let mut d = 0usize;
+    let mut prev = 0usize;
+    let mut k = 0usize;
+    let mut start = 0usize;
+    let room = z.len();
+    while k < room
+        invariant k <= room
+            && z.len() == room
+            && i < log.len()
+            && path.len() == log.len()
+            && sensor.len() == cap
+        invariant a < n && n <= cap
+        decreases room - k
+    {
+        let mut s = 0usize;
+        if i > 0 {
+            if prev >= k || z[prev].state >= n {
+                return reject(0);
+            }
+            s = wander::advance(n, a, z[prev].state, d);
+        }
+        let b = clash(&log, &z, i, prev, s);
+        z[k] = Cell {
+            n: n,
+            entry: a,
+            row: i,
+            prev: prev,
+            state: s,
+            delay: d,
+            right: usize::MAX,
+            clash: b,
+        };
+        if b == usize::MAX {
+            if i + 1 == log.len() {
+                let ok = materialize(&log, &z, &mut path, &mut sensor, k);
+                if !ok {
+                    return reject(0);
+                }
+                return Model { status: 2, states: n, entry: a, tried: start };
+            }
+            prev = k;
+            i = i + 1;
+            d = log[i].first;
+        } else {
+            let mut r = k;
+            while r > 0
+                invariant r <= k && z.len() == room
+                decreases r
+            {
+                let x = z[r];
+                if x.row >= log.len() || x.entry >= x.n || x.delay < log[x.row].first {
+                    return reject(0);
+                }
+                if x.row == 0 || has(x, log[x.row], cap) {
+                    break;
+                }
+                if x.prev >= r {
+                    return reject(0);
+                }
+                r = x.prev;
+            }
+            let x = z[r];
+            point(&mut z, r, k + 1);
+            if x.row == 0 {
+                if a + 1 < n {
+                    a = a + 1;
+                } else if n < cap {
+                    n = n + 1;
+                    a = 0;
+                    start = k + 1;
+                } else {
+                    return Model { status: 1, states: low, entry: 0, tried: k + 1 };
+                }
+                i = 0;
+                prev = 0;
+                d = 0;
+            } else {
+                if x.row >= log.len() || x.delay == usize::MAX {
+                    return reject(0);
+                }
+                i = x.row;
+                prev = x.prev;
+                d = x.delay + 1;
+            }
+        }
+        k = k + 1;
+    }
+    reject(3)
+}
+fn audit(log: &[Sample], scratch: &[usize], z: &[Cell], cap: usize, m: Model, low: usize) -> bool
+    requires low > 0 && (low == 1 || packing::packed(log, scratch, low as int))
+    requires m.status == 1 || m.status == 2
+    ensures result ==> ruled(log, scratch, z, cap as int, m)
+{
+    if m.status == 2 && m.states == 0 {
+        return false;
+    }
+    let high = if m.status == 1 { cap } else { m.states - 1 };
+    if m.tried == 0 {
+        return high == 0 || (low == m.states && low > high);
+    }
+    if z.len() == 0 || z[0].n != low {
+        return false;
+    }
+    replay(&log, &z, m.tried, low, high)
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    scratch: &mut [usize],
+    z: &mut [Cell],
+    fast: bool,
+) -> Model {
+    if log.len() == 0 || log.len() != path.len() || scratch.len() != log.len() || !valid(&log) {
+        return reject(0);
+    }
+    let mut low = 1usize;
+    if fast {
+        let q = packing::bound(&log, &mut scratch, true);
+        if q > 1 {
+            low = q;
+        }
+    }
+    let m = produce(&log, &mut path, &mut sensor, &mut z, low);
+    if m.status == 3 {
+        return reject(3);
+    }
+    if m.status != 1 && m.status != 2 {
+        return reject(0);
+    }
+    if !audit(&log, &scratch, &z, sensor.len(), m, low) {
+        return reject(0);
+    }
+    if m.status == 2 && !wander::check(&log, &path, &sensor, m) {
+        return reject(0);
+    }
+    m
+}
+fn blank() -> Cell {
+    Cell { n: 0, entry: 0, row: 0, prev: 0, state: 0, delay: 0, right: 0, clash: 0 }
+}
+fn exercise(fast: bool) -> bool {
+    let a = Band { lo: -1, hi: 0 };
+    let b = Band { lo: 1, hi: 2 };
+    let log = [
+        Sample { first: 0, last: 0, value: a },
+        Sample { first: 1, last: 1, value: a },
+        Sample { first: 1, last: 1, value: b },
+    ];
+    let mut sensor = [a; 3];
+    let mut path = [Visit { state: 0, delay: 0, saved: a }; 3];
+    let mut s = [0usize; 3];
+    let mut z = [blank(); 12];
+    let m = learn(&log, &mut path, &mut sensor, &mut s, &mut z, fast);
+    if m.status != 2
+        || m.states != 3
+        || m.entry != 0
+        || m.tried != (if fast { 6usize } else { 9usize }) {
+        return false;
+    }
+    let low = if fast { 2usize } else { 1usize };
+    if !replay(&log, &z, m.tried, low, 2) || replay(&log, &z, m.tried - 1, low, 2) {
+        return false;
+    }
+    let small = learn(&log, &mut path, &mut sensor[0..2], &mut s, &mut z, fast);
+    if small.status != 1 || small.tried != m.tried {
+        return false;
+    }
+    let cut = learn(&log, &mut path, &mut sensor, &mut s, &mut z[0..3], fast);
+    cut.status == 3
+}
+example exercise(true) admits true;
+example exercise(false) admits true;
+fn forged() -> bool {
+    let a = Band { lo: 0, hi: 0 };
+    let b = Band { lo: 1, hi: 1 };
+    let log = [
+        Sample { first: 0, last: 0, value: a },
+        Sample { first: 1, last: usize::MAX, value: b },
+    ];
+    let mut p = [Visit { state: 0, delay: 0, saved: a }; 2];
+    let mut sensor = [a; 1];
+    let mut s = [0usize; 2];
+    let mut z = [blank(); 2];
+    let m = learn(&log, &mut p, &mut sensor, &mut s, &mut z, false);
+    if m.status != 1 || m.tried != 2 || !replay(&log, &z, 2, 1, 1) {
+        return false;
+    }
+    let valid = z[1];
+    z[1] = Cell {
+        n: 1,
+        entry: 0,
+        row: 1,
+        prev: 0,
+        state: 0,
+        delay: 1,
+        right: usize::MAX,
+        clash: 1,
+    };
+    if replay(&log, &z, 2, 1, 1) {
+        return false;
+    }
+    z[1] = valid;
+    let changed = [log[0], Sample { first: 1, last: usize::MAX, value: a }];
+    if replay(&changed, &z, 2, 1, 1) {
+        return false;
+    }
+    let r = learn(&changed, &mut p, &mut sensor, &mut s, &mut z, true);
+    if r.status != 2 || r.states != 1 {
+        return false;
+    }
+    let bad = learn(&log, &mut p, &mut sensor, &mut s[0..1], &mut z, true);
+    bad.status == 0
+}
+example forged() admits true;

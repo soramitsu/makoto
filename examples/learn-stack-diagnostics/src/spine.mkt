@@ -1,0 +1,203 @@
+fn links(p: &[Row], i: usize) -> bool
+    requires i < p.len()
+    ensures result ==> cross(p, i as int)
+{
+    let x = p[i];
+    if x.depth > 736 || x.base > 736 {
+        return false;
+    }
+    if x.kind == 1 || x.kind == 2 || x.kind == 3 || x.kind == 7 || x.kind == 9 {
+        if x.arg >= p.len() {
+            return false;
+        }
+        let y = p[x.arg];
+        if y.depth > 736 || y.base > 736 {
+            return false;
+        }
+        if x.kind <= 2 {
+            if y.depth != x.depth {
+                return false;
+            }
+        } else if y.depth != 0 {
+            return false;
+        }
+        let extra = if x.kind == 9 { 496usize } else { 0usize };
+        if x.depth + x.base > y.depth + y.base + extra {
+            return false;
+        }
+    }
+    true
+}
+fn consistent(p: &[Row], i: usize) -> bool
+    requires i < p.len()
+    ensures result ==> sites(p, i as int)
+    ensures result ==> linear(p, i as int)
+{
+    let x = p[i];
+    if x.depth > 736 || x.base > 736 || x.kind > 9 || x.depth + x.base > 736 {
+        return false;
+    }
+    if x.kind == 0 && x.arg > x.depth {
+        return false;
+    }
+    if x.kind == 6 && x.depth != 0 {
+        return false;
+    }
+    if x.kind == 5 && x.arg > x.depth {
+        return false;
+    }
+    assert sites(p, i as int);
+    if x.kind == 1 || x.kind == 6 || x.kind == 7 || x.kind == 9 {
+        return true;
+    }
+    if i + 1 >= p.len() {
+        return false;
+    }
+    let mut next = x.depth;
+    if x.kind == 4 {
+        if x.arg > 736 {
+            return false;
+        }
+        next = next + x.arg;
+    }
+    if x.kind == 5 {
+        if x.arg > next {
+            return false;
+        }
+        next = next - x.arg;
+    }
+    assert next == x.depth + delta(x);
+    if p[i + 1].base != x.base || p[i + 1].depth != next {
+        return false;
+    }
+    assert linear(p, i as int);
+    true
+}
+
+pub fn certify(p: &[Row], strict: bool) -> bool {
+    if p.len() == 0 || p[0].base != 0 || p[0].depth != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |k in 0..i| sites(p, k as int)
+        invariant forall |k in 0..i| linear(p, k as int)
+        invariant forall |k in 0..i| cross(p, k as int)
+        invariant forall |k in 0..i| strictly(p, k as int, strict)
+        decreases p.len() - i
+    {
+        if !links(&p, i) || !consistent(&p, i) || (strict && p[i].kind >= 8) {
+            return false;
+        }
+        assert strictly(p, i as int, strict);
+        i = i + 1;
+    }
+    true
+}
+
+pub fn fits(live: usize, capacity_bytes: usize, limit: usize, external: usize) -> bool {
+    if live > capacity_bytes || capacity_bytes - live < 736 {
+        return false;
+    }
+    let spare = capacity_bytes - live - 736;
+    if external > spare {
+        return false;
+    }
+    limit <= (spare - external) / 496
+}
+
+fn follows(p: &[Row], here: usize, there: usize) -> bool
+    ensures result ==> edge(p, here as int, there as int)
+{
+    if there >= p.len() || here >= p.len() {
+        return false;
+    }
+    let x = p[here];
+    let straight = x.kind != 1 && x.kind != 6 && x.kind != 7 && x.kind != 9;
+    let branch = x.kind == 1 || x.kind == 2 || x.kind == 3 || x.kind == 7 || x.kind == 9;
+    (straight && there == here + 1) || (branch && there == x.arg)
+}
+
+fn accumulate(x: Row, total: usize) -> usize
+    ensures result != usize::MAX ==> result == total + delta(x)
+{
+    if x.kind == 4 {
+        if x.arg > usize::MAX - total {
+            return usize::MAX;
+        }
+        return total + x.arg;
+    }
+    if x.kind == 5 {
+        if x.arg > total {
+            return usize::MAX;
+        }
+        return total - x.arg;
+    }
+    total
+}
+pub fn trace(p: &[Row], h: &[usize], first: usize, last: usize, gain: usize) -> bool {
+    if h.len() < 2 || h[0] != first || h[h.len() - 1] != last || first >= p.len() {
+        return false;
+    }
+    let mut i = 1usize;
+    let mut total = 0usize;
+    while i < h.len()
+        invariant 1 <= i && i <= h.len()
+        invariant forall |j in 0..i| h[j] < p.len()
+        invariant forall |j in 1..i| follows_at(p, h, j as int)
+        invariant used(p, h, i - 1) == total
+        decreases h.len() - i
+    {
+        let here = h[i - 1];
+        let there = h[i];
+        if there >= p.len() || here >= p.len() {
+            return false;
+        }
+        if !follows(&p, here, there) {
+            return false;
+        }
+        assert follows_at(p, h, i as int);
+        let next = accumulate(p[here], total);
+        if next == usize::MAX {
+            return false;
+        }
+        assert used(p, h, i as int) == next;
+        total = next;
+        i = i + 1;
+    }
+    total == gain
+}
+
+#[test]
+fn overflow_controls() {
+    let exact = fits(usize::MAX - 736, usize::MAX, 0, 0);
+    let short = fits(usize::MAX - 735, usize::MAX, 0, 0);
+    let huge = fits(0, usize::MAX, usize::MAX, 1);
+    let beyond = fits(1, usize::MAX, 0, usize::MAX);
+    assert exact && !short && !huge && !beyond;
+}
+
+#[test]
+fn malformed_trace() {
+    let p = [Row { kind: 1, arg: 0, depth: 0, base: 0 }];
+    let h = [0usize, 0];
+    let wrong = trace(&p, &h, 0, 1, 0);
+    let truncated = trace(&p, &h[0..1], 0, 0, 0);
+    assert !wrong && !truncated;
+}
+
+#[test]
+fn recursive_site() {
+    let p = [
+        Row { kind: 4, arg: 496, depth: 0, base: 0 },
+        Row { kind: 9, arg: 0, depth: 496, base: 0 },
+    ];
+    let closed = certify(&p, true);
+    if closed {
+        proof {
+            recursive(p@, true, 1);
+        }
+    }
+    assert !closed;
+}

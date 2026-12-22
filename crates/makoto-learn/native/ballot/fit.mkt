@@ -1,0 +1,408 @@
+// Rows are packed eight to a byte. The common trace caches co-occurrence
+// with the next lower place of the same scalar for conditional ranking.
+const BLOCKS: usize = (TRAIN_ROWS + 7) / 8;
+const UNIT: u64 = 65536;
+
+#[derive(Copy)]
+struct Trace {
+    axis: Axis,
+    bytes: [u8; BLOCKS],
+    common: [u8; BLOCKS],
+}
+
+struct Bank {
+    used: usize,
+    traces: [Trace; SIGNALS],
+}
+
+fn mark(t: &mut Trace, block: usize, w: u8, prior: bool) {
+    if block >= BLOCKS { return; }
+    t.bytes[block] = t.bytes[block] +% w;
+    if prior { t.common[block] = t.common[block] +% w; }
+}
+
+fn observed(t: &Trace, row: usize) -> bool {
+    let block = row / 8;
+    if block >= BLOCKS { return false; }
+    let shift = [128u8, 64, 32, 16, 8, 4, 2, 1];
+    t.bytes[block] *% shift[row % 8] >= 128
+}
+
+fn collect(bank: &mut Bank, n: usize, layout: u8) -> bool {
+    if n > TRAIN_ROWS { return false; }
+    let mut maxima = [0u64; FIELDS];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            if row[j] > maxima[j] { maxima[j] = row[j]; }
+        }
+    }
+    let mut starts = [0usize; FIELDS];
+    let mut used = 0usize;
+    for col in 0usize..FIELDS {
+        starts[col] = used;
+        let mut top = maxima[col];
+        let mut scale = 1u64;
+        for pos in 0usize..64 {
+            if top == 0 { break; }
+            if used >= SIGNALS { return false; }
+            bank.traces[used].axis = Axis { col: col, scale: scale };
+            used = used +% 1;
+            top = top / 2;
+            scale = scale +% scale;
+        }
+    }
+    let weights = [1u8, 2, 4, 8, 16, 32, 64, 128];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        let block = i / 8;
+        if block >= BLOCKS { return false; }
+        let w = weights[i % 8];
+        for col in 0usize..FIELDS {
+            let mut x = row[col];
+            let mut prior = false;
+            for pos in 0usize..64 {
+                if x == 0 { break; }
+                let active = x % 2 == 1;
+                if active {
+                    let k = starts[col] +% pos;
+                    if k >= SIGNALS { return false; }
+                    mark(&mut bank.traces[k], block, w, prior);
+                }
+                prior = active;
+                x = x / 2;
+            }
+        }
+    }
+    bank.used = used;
+    true
+}
+
+struct Sample {
+    n: usize,
+    cut: usize,
+    y: [u8; TRAIN_ROWS],
+}
+
+// A packed sum gives both the size of a subset and its positive count.
+// All validation rows have weight zero during ranking.
+struct Totals {
+    sums: [[u32; 256]; BLOCKS],
+}
+
+fn prepare(totals: &mut Totals, sample: &Sample) {
+    let blocks = (sample.cut +% 7) / 8;
+    if blocks > BLOCKS { return; }
+    for block in 0usize..blocks {
+        let mut width = 1usize;
+        for j in 0usize..8 {
+            let i = block *% 8 +% j;
+            let mut w = 0u32;
+            if i < sample.cut && i < TRAIN_ROWS { w = 65536u32 +% (sample.y[i] as u32); }
+            if width > 128 { return; }
+            for k in 0usize..width {
+                let at = k +% width;
+                if at >= 256 || k >= 256 { return; }
+                totals.sums[block][at] = totals.sums[block][k] +% w;
+            }
+            width = width *% 2;
+        }
+    }
+}
+
+// Population size times absolute covariance, in fixed point.
+fn association(group: u64, subset: u64) -> u64 {
+    let n = group / UNIT;
+    if n == 0 { return 0; }
+    let a = (subset % UNIT) *% n;
+    let b = (subset / UNIT) *% (group % UNIT);
+    let distance = if a >= b { a -% b } else { b -% a };
+    distance *% UNIT / n
+}
+
+fn conditioned(all: u64, x: u64, context: u64, both: u64) -> u64 {
+    association(context, both) +% association(all -% context, x -% both)
+}
+
+struct Ranking {
+    scores: [u64; SIGNALS],
+    order: [usize; SIGNALS],
+    hits: [usize; SIGNALS],
+    empty: usize,
+    best: usize,
+    width: usize,
+}
+
+fn rank(r: &mut Ranking, bank: &Bank, sample: &Sample) -> bool {
+    let mut totals = Totals { sums: [[0; 256]; BLOCKS] };
+    prepare(&mut totals, &sample);
+    let blocks = (sample.cut +% 7) / 8;
+    let used = bank.used;
+    let cut = sample.cut;
+    if blocks > BLOCKS || used > SIGNALS || cut > TRAIN_ROWS { return false; }
+    let mut all = 0u64;
+    for i in 0usize..cut { all = all +% UNIT +% (sample.y[i] as u64); }
+    let mut previous = 0u64;
+    for k in 0usize..used {
+        let mut sum = 0u32;
+        let mut pair = 0u32;
+        for b in 0usize..blocks {
+            let a = bank.traces[k].bytes[b] as usize;
+            let c = bank.traces[k].common[b] as usize;
+            if a >= 256 || c >= 256 { return false; }
+            sum = sum +% totals.sums[b][a];
+            pair = pair +% totals.sums[b][c];
+        }
+        let x = sum as u64;
+        let joint = pair as u64;
+        let mut evidence = association(all, x);
+        if k > 0 && bank.traces[k].axis.scale > 1 {
+            let prior = k -% 1;
+            if prior >= SIGNALS { return false; }
+            let given = conditioned(all, x, previous, joint);
+            if given > evidence { evidence = given; }
+            let reverse = conditioned(all, previous, x, joint) +% 1;
+            if r.scores[prior] > 0 && reverse > r.scores[prior] { r.scores[prior] = reverse; }
+        }
+        previous = x;
+        // Reserve zero for absent or consumed candidates. Even a signal
+        // with no marginal or conditional association stays in the search.
+        r.scores[k] = 0;
+        if x / UNIT > 0 && x / UNIT < all / UNIT { r.scores[k] = evidence +% 1; }
+    }
+    true
+}
+
+const LINKS: usize = 2 * TRAIN_ROWS;
+struct Groups {
+    ids: [usize; TRAIN_ROWS],
+}
+
+struct Counts {
+    yes: [usize; TRAIN_ROWS],
+    no: [usize; TRAIN_ROWS],
+}
+
+fn majority(counts: &Counts, id: usize) -> u8 {
+    if id >= TRAIN_ROWS || counts.yes[id] == counts.no[id] { return 2; }
+    if counts.yes[id] > counts.no[id] { return 1; }
+    0
+}
+
+fn tally(counts: &mut Counts, id: usize, value: u8) {
+    if id >= TRAIN_ROWS { return; }
+    if value == 1 { counts.yes[id] = counts.yes[id] +% 1; }
+    else { counts.no[id] = counts.no[id] +% 1; }
+}
+
+// Refine the partition of rows by equality of the entire tuple.
+// Group identifiers are dense. Tuple length is independent of word size.
+fn refine(groups: &mut Groups, t: &Trace, n: usize) -> bool {
+    if n > TRAIN_ROWS { return false; }
+    let mut links = [0usize; LINKS];
+    let mut used = 0usize;
+    for i in 0usize..n {
+        let mut edge = groups.ids[i] *% 2;
+        if observed(&t, i) { edge = edge +% 1; }
+        if edge >= LINKS { return false; }
+        if links[edge] == 0 {
+            used = used +% 1;
+            links[edge] = used;
+        }
+        groups.ids[i] = links[edge] -% 1;
+    }
+    true
+}
+
+fn select_widths(r: &mut Ranking, bank: &Bank, sample: &Sample) -> bool {
+    let n = sample.n;
+    let cut = sample.cut;
+    let used = bank.used;
+    if cut >= n || n > TRAIN_ROWS || used > SIGNALS { return false; }
+    let mut groups = Groups { ids: [0; TRAIN_ROWS] };
+    for depth in 0usize..(used +% 1) {
+        let mut counts = Counts { yes: [0; TRAIN_ROWS], no: [0; TRAIN_ROWS] };
+        for i in 0usize..cut { tally(&mut counts, groups.ids[i], sample.y[i]); }
+        let mut hits = 0usize;
+        let mut covered = 0usize;
+        for i in cut..n {
+            let id = groups.ids[i];
+            if id >= TRAIN_ROWS { return false; }
+            if counts.yes[id] > 0 || counts.no[id] > 0 { covered = covered +% 1; }
+            if majority(&counts, id) == sample.y[i] { hits = hits +% 1; }
+        }
+        if depth == 0 { r.empty = hits; }
+        else {
+            let k = depth -% 1;
+            if k >= SIGNALS { return false; }
+            r.hits[k] = hits;
+        }
+        if hits >= r.best { r.best = hits; r.width = depth; }
+        // Refinement cannot recover a validation row whose entire tuple
+        // is missing. A tie is still a possible winner, so keep searching.
+        if covered < r.best || depth == used { break; }
+        let mut choice = 0usize;
+        let mut high = 0u64;
+        for k in 0usize..used {
+            if r.scores[k] > high { choice = k; high = r.scores[k]; }
+        }
+        if high == 0 { break; }
+        if choice >= SIGNALS || depth >= SIGNALS { return false; }
+        r.order[depth] = choice;
+        r.scores[choice] = 0;
+        let ok = refine(&mut groups, &bank.traces[choice], n);
+        if !ok { return false; }
+    }
+    true
+}
+
+// Fit statistics for the winning maps.
+struct Report {
+    signals: usize,
+    max_width: usize,
+    winners: usize,
+}
+
+// Refit every winning width on the full sample. Each layer stores one
+// node per observed tuple. Nonwinning layers route queries without voting.
+fn store_view(model: &mut Ballot, report: &mut Report, j: usize,
+              bank: &Bank, sample: &Sample, r: &Ranking) -> bool {
+    let n = sample.n;
+    let root = model.used;
+    let start = model.axes_used;
+    let width = r.width;
+    if n > TRAIN_ROWS || root >= NODES || j >= 32 || width > SIGNALS { return false; }
+    if width > report.max_width { report.max_width = width; }
+    model.nodes[root] = silent();
+    model.used = root +% 1;
+    let mut rows = [root; TRAIN_ROWS];
+    let mut first = root;
+    let mut winner = r.empty == r.best;
+    for depth in 0usize..(width +% 1) {
+        let end = model.used;
+        if first > end || end > NODES { return false; }
+        if winner {
+            report.winners = report.winners +% 1;
+            let mut counts = Counts { yes: [0; TRAIN_ROWS], no: [0; TRAIN_ROWS] };
+            for i in 0usize..n { tally(&mut counts, rows[i] -% first, sample.y[i]); }
+            for at in first..end { model.nodes[at].answer = majority(&counts, at -% first); }
+        }
+        if depth == width { break; }
+        let a = model.axes_used;
+        if a >= AXES || depth >= SIGNALS { return false; }
+        let k = r.order[depth];
+        if k >= SIGNALS { return false; }
+        model.axes[a] = bank.traces[k].axis;
+        model.axes_used = a +% 1;
+        winner = r.hits[depth] == r.best;
+        first = end;
+        for i in 0usize..n {
+            let parent = rows[i];
+            if parent >= NODES { return false; }
+            let high = observed(&bank.traces[k], i);
+            let mut link = model.nodes[parent].low;
+            if high { link = model.nodes[parent].high; }
+            if link == 0 {
+                let next = model.used;
+                if next >= NODES || next >= 65535 { return false; }
+                model.nodes[next] = silent();
+                model.used = next +% 1;
+                link = (next +% 1) as% u16;
+                if high { model.nodes[parent].high = link; }
+                else { model.nodes[parent].low = link; }
+            }
+            rows[i] = (link as usize) -% 1;
+        }
+    }
+    model.views[j] = View { start: start, stop: model.axes_used, root: root };
+    true
+}
+
+// Optional comparison with the initial ordering held fixed.
+fn fit_options(model: &mut Ballot, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8, revisit: bool) -> Report {
+    model.ready = false;
+    model.used = 0;
+    model.axes_used = 0;
+    let mut report = Report { signals: 0, max_width: 0, winners: 0 };
+    if count < 4 || count > TRAIN_ROWS || count > 65535 { return report; }
+    let empty = Trace { axis: Axis { col: 0, scale: 1 }, bytes: [0; BLOCKS], common: [0; BLOCKS] };
+    let mut bank = Bank { used: 0, traces: [empty; SIGNALS] };
+    let collected = collect(&mut bank, count, layout);
+    if !collected { return report; }
+    report.signals = bank.used;
+    let mut sample = Sample { n: count, cut: count -% count / 4, y: [0; TRAIN_ROWS] };
+    let mut r = Ranking { scores: [0; SIGNALS], order: [0; SIGNALS], hits: [0; SIGNALS],
+                          empty: 0, best: 0, width: 0 };
+    let mut scale = 2147483648u32;
+    for j in 0usize..32 {
+        let mut positives = 0usize;
+        if scale == 0 { return report; }
+        for i in 0usize..count {
+            sample.y[i] = (labels[i] / scale % 2) as% u8;
+            if i < sample.cut { positives = positives +% (sample.y[i] as usize); }
+        }
+        scale = scale / 2;
+        r.best = 0;
+        r.empty = 0;
+        r.width = 0;
+        if positives > 0 && positives < sample.cut {
+            let ranked = rank(&mut r, &bank, &sample);
+            if !ranked { return report; }
+            if revisit {
+                let updated = rerank(&mut r, &bank, &sample);
+                if !updated { return report; }
+            }
+            let selected = select_widths(&mut r, &bank, &sample);
+            if !selected { return report; }
+        }
+        let saved = store_view(&mut model, &mut report, j, &bank, &sample, &r);
+        if !saved { return report; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit(model: &mut Ballot, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}
+
+// Keep the first axis. If its majority predictions differ, rank the
+// remaining axes by their association with its mistakes. Only the
+// construction part of the sample contributes to either ranking.
+fn rerank(r: &mut Ranking, bank: &Bank, sample: &Sample) -> bool {
+    let used = bank.used;
+    let cut = sample.cut;
+    if used > SIGNALS || cut > TRAIN_ROWS { return false; }
+    let mut best = 0u64;
+    let mut first = 0usize;
+    for k in 0usize..used {
+        if r.scores[k] > best { first = k; best = r.scores[k]; }
+    }
+    if best == 0 { return true; }
+    if first >= SIGNALS { return false; }
+    let mut counts = Counts { yes: [0; TRAIN_ROWS], no: [0; TRAIN_ROWS] };
+    for i in 0usize..cut {
+        let id = if observed(&bank.traces[first], i) { 1usize } else { 0usize };
+        tally(&mut counts, id, sample.y[i]);
+    }
+    let low = majority(&counts, 0);
+    let high = majority(&counts, 1);
+    if low == high || low > 1 || high > 1 { return true; }
+    let mut errors = Sample { n: sample.n, cut: cut, y: [0; TRAIN_ROWS] };
+    for i in 0usize..cut {
+        let guess = if observed(&bank.traces[first], i) { high } else { low };
+        if guess != sample.y[i] { errors.y[i] = 1; }
+    }
+    let ranked = rank(&mut r, &bank, &errors);
+    if !ranked { return false; }
+    // Larger than the sum of all possible scaled covariances.
+    r.scores[first] = (cut as u64) *% UNIT +% 2;
+    true
+}
+
+fn fit_report(model: &mut Ballot, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}

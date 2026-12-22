@@ -1,0 +1,163 @@
+use law::Transition;
+
+fn teacher(x: i32, sixth: bool) -> i64 {
+    if x < -256 || x > 256 {
+        return 0;
+    }
+    let t = x as i64;
+    let square = t * t;
+    proof {
+        small(t as int);
+        lim(t as int, square as int);
+    }
+    if sixth {
+        let cube = square * t;
+        proof {
+            lim2(cube as int);
+        }
+        cube * cube - cube
+    } else {
+        square - 2
+    }
+}
+fn prepare(r: &mut [Transition], sixth: bool) {
+    let mut i = 0usize;
+    while i < r.len()
+        invariant i <= r.len()
+        decreases r.len() - i
+    {
+        if i > 262 {
+            return;
+        }
+        let x = i as i32 - 128;
+        r[i] = Transition { x: x, y: teacher(x, sixth) };
+        i = i + 1;
+    }
+}
+// Include the full coefficient buffer in the checksum, including zeroes.
+fn solve(r: &[Transition], x: i32, sixth: bool, fast: bool) -> u64 {
+    let mut c = [-1i64; 256];
+    if r.len() > 256 {
+        return 0;
+    }
+    let m = law::learn(&r, fast, &mut c);
+    if m.status != 2 || m.width != (if sixth { 7usize } else { 3usize }) {
+        return 0;
+    }
+    let y = match law::rollout(&r, &c, m.width, x, 1) {
+        Some(v) => v,
+        None => {
+            return 0;
+        },
+    };
+    if y != teacher(x, sixth) {
+        return 0;
+    }
+    let mut sum = y as% u64;
+    let mut j = 0usize;
+    while j < r.len()
+        invariant j <= r.len()
+        decreases r.len() - j
+    {
+        sum = sum *% 97u64 +% (c[j] as% u64);
+        j = j + 1;
+    }
+    sum
+}
+fn smoke(n: usize, sixth: bool) -> bool {
+    let mut r = [Transition { x: 0, y: 0 }; 71];
+    if n > 64 {
+        return false;
+    }
+    prepare(&mut r, sixth);
+    let a = solve(&r[1..1 + n], 159, sixth, true);
+    let b = solve(&r[1..1 + n], 159, sixth, false);
+    a != 0 && a == b
+}
+example smoke(4, false) admits true;
+example smoke(8, true) admits true;
+example smoke(64, true) admits true;
+example smoke(3, false) admits false;
+example smoke(7, true) admits false;
+
+fn batch(r: &[Transition], n: usize, calls: usize, sixth: bool, fast: bool, digest: &mut u64) -> i64
+    uses time
+{
+    if n > 256 || r.len() < 263 {
+        return -1;
+    }
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let s = i % 8;
+        let h = solve(&r[s..s + n], 143 + (s as i32), sixth, fast);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn times(n: usize, sixth: bool, calls: usize) -> bool
+    uses io, time
+{
+    let mut r = [Transition { x: 0, y: 0 }; 263];
+    prepare(&mut r, sixth);
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&r, n, calls, sixth, fast, &mut a);
+        let y = batch(&r, n, calls, sixth, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(if sixth { 6u64 } else { 2u64 });
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    print_str("rows degree calls pair reference_ms optimized_ms checksum");
+    println();
+    if !times(4, false, 262144) {
+        return 1;
+    }
+    if !times(64, true, 16384) {
+        return 2;
+    }
+    if !times(256, false, 4096) {
+        return 3;
+    }
+    0
+}

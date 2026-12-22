@@ -1,0 +1,255 @@
+use tape::Rule;
+use tape::Sample;
+
+#[derive(Copy)]
+struct Match {
+    code: u8,
+    row: usize,
+}
+
+pub spec fn only(m: Seq<Rule>, lo: int, hi: int, v: int, i: int) -> bool {
+    if lo < 0 || hi > m.len() || i < lo || i >= hi {
+        false
+    } else {
+        m[i].emit == v && (forall |j in lo..hi| j != i ==> m[j].emit != v)
+    }
+}
+
+pub spec fn selected(m: Seq<Rule>, k: int, bytes: Seq<u8>, trace: Seq<Sample>, i: int) -> bool {
+    if i < 0 || i >= bytes.len() || i >= trace.len() || k <= 0 {
+        false
+    } else {
+        let s = trace[i];
+        let j = (s.state as int) * k + (s.read as int);
+        let lo = if i == 0 { 0 } else { (trace[i - 1].rule.next as int) * k };
+        let hi = if i == 0 { m.len() } else { lo + k };
+        if j < 0 || j >= m.len() {
+            false
+        } else {
+            (i == 0 || trace[i - 1].rule.next == s.state)
+                && s.state == j / k
+                && s.read == j % k
+                && s.read < k
+                && tape::same(m[j], s.rule)
+                && s.rule.emit == bytes[i]
+                && only(m, lo, hi, bytes[i] as int, j)
+        }
+    }
+}
+
+/// Decode the observations left to right. A local collision returns 2.
+/// Code 1 means invalid input or no compatible action. Discard the
+/// partially written trace on any nonzero status.
+pub fn decode(m: &[Rule], k: usize, bytes: &[u8], scoped: bool, trace: &mut [Sample]) -> u8
+    ensures result <= 2
+    ensures result == 0
+        ==> bytes.len() == trace.len() && bytes.len() > 0 && tape::shape(m.len(), k as int)
+    ensures result == 0 ==> forall |j in 0..trace.len()| selected(m, k as int, bytes, trace, j);
+
+example decode([], 1, [], true, [] => []) admits 1;
+example decode([], 1, [], false, [] => []) forbids 0;
+
+// An unread cell has no constraint. 256 lies outside every byte alphabet.
+#[derive(Copy)]
+pub struct Slot {
+    pub initial: u16,
+    pub last: u16,
+}
+#[derive(Copy)]
+pub struct Family {
+    pub code: u8,
+    pub control: usize,
+    pub low: usize,
+    pub high: usize,
+}
+
+pub spec fn at(h: Seq<Sample>, c: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        c
+    } else if n > h.len() {
+        c
+    } else {
+        tape::advance(at(h, c, n - 1), h[n - 1].rule.direction as int)
+    }
+}
+
+pub spec fn within(h: Seq<Sample>, c: int, p: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        0 <= p && p <= c
+    } else {
+        let d = p + at(h, c, n) - c;
+        0 <= d && d <= c && within(h, c, p, n - 1)
+    }
+}
+
+pub spec fn latest(h: Seq<Sample>, c: int, j: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        256
+    } else if n > h.len() {
+        256
+    } else if at(h, c, n - 1) == j {
+        h[n - 1].rule.write as int
+    } else {
+        latest(h, c, j, n - 1)
+    }
+}
+
+pub spec fn first(h: Seq<Sample>, c: int, j: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        256
+    } else if n > h.len() {
+        256
+    } else if at(h, c, n - 1) == j && latest(h, c, j, n - 1) == 256 {
+        h[n - 1].read as int
+    } else {
+        first(h, c, j, n - 1)
+    }
+}
+
+pub spec fn mapped(h: Seq<Sample>, c: int, slots: Seq<Slot>, j: int, n: int) -> bool {
+    if j < 0 || j >= slots.len() {
+        false
+    } else {
+        slots[j].initial == first(h, c, j, n) && slots[j].last == latest(h, c, j, n)
+    }
+}
+pub spec fn access(h: Seq<Sample>, c: int, size: int, i: int) -> bool {
+    if i < 0 || i >= h.len() {
+        false
+    } else {
+        let j = at(h, c, i);
+        let v = latest(h, c, j, i);
+        0 <= j && j < size && (v == 256 || h[i].read == v)
+    }
+}
+pub spec fn interval(h: Seq<Sample>, c: int, a: int, b: int, n: int) -> bool {
+    forall |p in 0..c + 1| within(h, c, p, n) == (a <= p && p <= b)
+}
+pub spec fn recovered(h: Seq<Sample>, width: int, slots: Seq<Slot>, r: Family) -> bool {
+    if h.len() == 0 || width <= 0 {
+        false
+    } else {
+        let c = width - 1;
+        r.control == h[0].state
+            && r.low <= r.high
+            && r.high <= c
+            && interval(h, c, r.low as int, r.high as int, h.len())
+            && (forall |j in 0..slots.len()| mapped(h, c, slots, j, h.len()))
+            && (forall |i in 0..h.len()| access(h, c, slots.len(), i))
+    }
+}
+
+/// Recover from the actions of a known run. Validate the control and
+/// symbol constraints against a transition table separately, or use learn.
+pub fn reconstruct(h: &[Sample], width: usize, slots: &mut [Slot]) -> Family
+    ensures result.code == 0 ==> recovered(h, width as int, slots, result)
+    ensures result.code == 0 || result.code == 1 || result.code == 3;
+
+/// The success result describes all possible starts for this emission
+/// trace and workspace width. Use only slots from a successful call.
+pub fn learn(
+    m: &[Rule],
+    k: usize,
+    bytes: &[u8],
+    width: usize,
+    scoped: bool,
+    trace: &mut [Sample],
+    slots: &mut [Slot],
+) -> Family
+    ensures result.code <= 3
+    ensures result.code == 0 ==> recovered(trace, width as int, slots, result)
+    ensures result.code == 0
+        ==> bytes.len() == trace.len() && bytes.len() > 0 && tape::shape(m.len(), k as int)
+    ensures result.code == 0
+        ==> forall |j in 0..trace.len()| selected(m, k as int, bytes, trace, j);
+
+example reconstruct([], 1, [] => []) admits Family { code: 1, control: 0, low: 0, high: 0 };
+example learn([], 1, [], 1, true, [] => [], [] => []) forbids Family {
+    code: 0,
+    control: 0,
+    low: 0,
+    high: 0,
+};
+example reconstruct([], 1, [] => []) forbids Family { code: 0, control: 0, low: 0, high: 0 };
+example learn([], 1, [], 1, true, [] => [], [] => []) admits Family {
+    code: 1,
+    control: 0,
+    low: 0,
+    high: 0,
+};
+
+// Before reading a cell, the tape contains either its initial value
+// or the most recent write by a previous action at that address.
+pub spec fn reads(h: Seq<Sample>, x: Seq<u8>, p: int, i: int) -> bool {
+    if i < 0 || i >= h.len() {
+        false
+    } else {
+        let j = at(h, p, i);
+        let v = latest(h, p, j, i);
+        h[i].read == (if v == 256 { tape::blank(x, j) } else { v })
+    }
+}
+
+pub spec fn stays(h: Seq<Sample>, p: int, w: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        0 <= p && p < w
+    } else {
+        0 <= at(h, p, n) && at(h, p, n) < w && stays(h, p, w, n - 1)
+    }
+}
+
+// A decoded trace fixes all subsequent controls and moves. These
+// constraints refer directly to the concrete start and tape.
+pub spec fn compatible(h: Seq<Sample>, x: Seq<u8>, q: int, p: int) -> bool {
+    if h.len() == 0 {
+        false
+    } else {
+        q == h[0].state
+            && stays(h, p, x.len(), h.len())
+            && (forall |i in 0..h.len()| reads(h, x, p, i))
+    }
+}
+pub spec fn agrees(x: Seq<u8>, p: int, slots: Seq<Slot>, j: int) -> bool {
+    if j < 0 || j >= slots.len() {
+        false
+    } else {
+        slots[j].initial == 256 || slots[j].initial == tape::blank(x, p + j - (x.len() - 1))
+    }
+}
+pub spec fn accepts(r: Family, slots: Seq<Slot>, x: Seq<u8>, q: int, p: int) -> bool {
+    r.control == q
+        && r.low <= p
+        && p <= r.high
+        && (forall |j in 0..slots.len()| agrees(x, p, slots, j))
+}
+
+/// Project one absolute cell over every possible starting position.
+/// 256 means unresolved, 257 indicates invalid arguments.
+pub fn query(width: usize, r: Family, slots: &[Slot], cell: usize) -> u16
+    ensures result < 256 ==> r.code == 0 && cell < width && r.low <= r.high && r.high < width
+    ensures result < 256
+        ==> forall |p in r.low..r.high + 1|
+            width - 1 + cell - p < slots.len() && slots[width - 1 + cell - p].initial == result;
+
+example query(
+    1,
+    Family { code: 0, control: 0, low: 0, high: 0 },
+    [Slot { initial: 7, last: 0 }],
+    0,
+) admits 7;
+example query(
+    1,
+    Family { code: 0, control: 0, low: 0, high: 0 },
+    [Slot { initial: 256, last: 7 }],
+    0,
+) forbids 7;

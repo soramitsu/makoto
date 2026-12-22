@@ -1,0 +1,43 @@
+use power::Rule;
+
+pub struct Model {
+    pub rule: Rule,
+    pub prefix: [i128; 8],
+}
+
+spec fn score(p: Rule, n: int) -> int {
+    power::trunc12((((p.quartic * n + p.cubic) * n + p.square) * n + p.linear) * n + p.constant)
+}
+
+pub spec fn ready(m: Model) -> bool {
+    forall |j in 0..8| m.prefix[j] == score(m.rule, j)
+}
+
+/// Compile the first eight counts once, without allocating.
+pub fn prepare(p: Rule) -> Model
+    ensures result.rule == p
+    ensures ready(result);
+
+/// A prefix read and a polynomial evaluation obey the same postcondition.
+pub fn predict(m: &Model, count: u16) -> i128
+    requires ready(m)
+    ensures result == score(m.rule, count as int);
+
+pub fn equivalent(p: Rule, count: u16) -> bool
+    ensures result;
+
+example prepare(Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 })
+    admits Model { rule: Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 },
+                   prefix: [0, 1, 8, 27, 64, 125, 216, 343] };
+example prepare(Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 })
+    forbids Model { rule: Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 },
+                    prefix: [0, 1, 8, 27, 64, 125, 216, 344] };
+
+example predict(Model { rule: Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 },
+                        prefix: [-7,-15,-19,-23,-37,-77,-165,-329] }, 7) admits -329;
+example predict(Model { rule: Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 },
+                        prefix: [0,1,8,27,64,125,216,343] }, 8) admits 512;
+example predict(Model { rule: Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 },
+                        prefix: [0,1,8,27,64,125,216,343] }, 8) forbids 343;
+example equivalent(Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }, 0) admits true;
+example equivalent(Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }, 65535) forbids false;

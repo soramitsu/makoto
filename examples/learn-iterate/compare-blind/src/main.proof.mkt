@@ -1,0 +1,79 @@
+lemma one(log: Seq<Reading>, emit: Seq<i64>, end: int, path: Seq<Hop>, n: int, j: int)
+    requires 1 <= n && n <= log.len() && j == latent::at(path, end, n)
+    ensures latent::errors(log, emit, end, path, n) >= latent::errors(log, emit, end, path, n - 1)
+    ensures j < 0 || j >= emit.len() || (0 <= j && j < emit.len() && emit[j] != log[n - 1].value)
+        ==> latent::errors(log, emit, end, path, n)
+            == latent::errors(log, emit, end, path, n - 1) + 1
+{
+    let i = n - 1;
+    let v = latent::errors(log, emit, end, path, i);
+    if j < 0 || j >= emit.len() {
+        assert latent::errors(log, emit, end, path, n) == v + 1;
+    } else if emit[j] == log[i].value {
+        assert latent::errors(log, emit, end, path, n) == v;
+    } else {
+        assert latent::errors(log, emit, end, path, n) == v + 1;
+    }
+}
+// A sensor that never emits v must spend an error at every v.
+lemma missing(log: Seq<Reading>, emit: Seq<i64>, end: int, path: Seq<Hop>, v: i64, n: int)
+    requires 0 <= n && n <= log.len()
+    requires forall |i in 0..emit.len()| emit[i] != v
+    ensures hits(log, v, n) <= latent::errors(log, emit, end, path, n)
+    decreases n
+{
+    if n > 0 {
+        missing(log, emit, end, path, v, n - 1);
+        let j = latent::at(path, end, n);
+        one(log, emit, end, path, n, j);
+        if 0 <= j && j < emit.len() {
+            assert emit[j] != v;
+        }
+        assert hits(log, v, n) == hits(log, v, n - 1) + (if log[n - 1].value == v { 1 } else { 0 });
+        assert latent::errors(log, emit, end, path, n)
+            >= latent::errors(log, emit, end, path, n - 1);
+        if log[n - 1].value == v {
+            assert latent::errors(log, emit, end, path, n)
+                == latent::errors(log, emit, end, path, n - 1) + 1;
+        }
+    }
+}
+
+pub lemma forced(log: Seq<Reading>, emit: Seq<i64>, end: int, path: Seq<Hop>, v: i64, budget: int)
+    requires latent::errors(log, emit, end, path, log.len()) <= budget
+    requires hits(log, v, log.len()) > budget
+    ensures !(forall |i in 0..emit.len()| emit[i] != v)
+{
+    if forall |i in 0..emit.len()| emit[i] != v {
+        missing(log, emit, end, path, v, log.len());
+    }
+}
+lemma either(log: Seq<Reading>, emit: Seq<i64>, end: int, path: Seq<Hop>, v: i64, budget: int)
+    requires emit.len() == 2 && latent::errors(log, emit, end, path, log.len()) <= budget
+    requires hits(log, v, log.len()) > budget
+    ensures emit[0] == v || emit[1] == v
+{
+    if emit[0] != v && emit[1] != v {
+        assert forall |j in 0..emit.len()| emit[j] != v;
+        missing(log, emit, end, path, v, log.len());
+    }
+}
+// No alphabet assumption in this theorem. It applies even when the
+// readings and the unknown map use arbitrary signed 64-bit values.
+pub lemma alphabet(
+    log: Seq<Reading>,
+    emit: Seq<i64>,
+    end: int,
+    path: Seq<Hop>,
+    a: i64,
+    b: i64,
+    budget: int,
+)
+    requires emit.len() == 2 && a != b
+    requires latent::errors(log, emit, end, path, log.len()) <= budget
+    requires hits(log, a, log.len()) > budget && hits(log, b, log.len()) > budget
+    ensures (emit[0] == a && emit[1] == b) || (emit[0] == b && emit[1] == a)
+{
+    either(log, emit, end, path, a, budget);
+    either(log, emit, end, path, b, budget);
+}

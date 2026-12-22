@@ -39,25 +39,28 @@ ITEMS = {
     'ukehi/src/symex.rs': ['modified_set', 'while_', 'alloc_at', 'alloc'],
     'ukehi/src/names.rs': ['version'],
     'ukehi/src/enumerate.rs': ['enumerate', 'enumerate_with', 'admit'],
-    'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'program', 'args', 'block', 'stmt'],
+    'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'program', 'args', 'place', 'block', 'stmt'],
     'makoto-core/src/exec.rs': ['StmtKind', 'SwitchArm', 'Pattern', 'Rvalue', 'Operand', 'Place', 'Arg',
-                                'GhostKind', 'GhostArm', 'StmtKind::is_02', 'Rvalue::is_02', 'Intrinsic::is_02'],
+                                'GhostKind', 'GhostArm', 'StmtKind::is_02', 'Rvalue::is_02', 'Intrinsic::is_02',
+                                'Proj', 'Proj::is_02'],
     'makoto-core/src/host.rs': ['needs_external_runtime', 'is_02'],
     'makoto-validate/src/validate.rs': ['validate_partial', 'run', 'V::is_copy', 'is_copy_in',
                                         'operand', 'mismatch', 'stmt', 'loop_round'],
     # The interpreter now runs blocks on a stack of continuations. Include
     # both operand paths, scratch and shared loans and the commit of writes.
     'makoto-interp/src/exec.rs': ['switch_matches', 'enter', 'run_frames', 'loop_step', 'operand',
-                                  'operand_slot', 'slot_value', 'project', 'borrow_place', 'read_place', 'write_place',
+                                  'operand_slot', 'slot_value', 'bind_arguments', 'borrow_place', 'project',
+                                  'read_place', 'write_place',
                                   'rvalue', 'stmt', 'bind_args', 'complete_call', 'call', 'intrinsic',
                                   'ghost', 'ghost_steps', 'assert_forall'],
     'makoto-interp/src/builtins.rs': ['is_console_01'],
     'makoto-interp/src/value.rs': ['Slot', 'Slot::value', 'Slot::take_value', 'Slot::value_mut', 'Slot::snapshot', 'Slot::shared_loan'],
 }
 # The complete modules also cover pointwise mask intersection, propagation
-# of jumps out of nested loops and the ban on loops in compressed folds.
+# of jumps out of nested loops and the ban on loops in compressed folds. A
+# fold descends only through a Variant/Deref projection excluded by rules 1.
 MODULES = ['ukehi/src/symex/initialization.rs', 'makoto-interp/src/exec/fold.rs']
-SHAPE = '6324d66f9927edddce16f4bbd653bc8d0b12b8bbeadb70c54cd11f06d037b30b'
+SHAPE = '0aeff1542194cc1491b3dae8325faeb9e4156cbb03be4899ea56dc6c9fb96332'
 
 # The WithLock arm repeats the loan walk. Mutate just the ordinary call
 # arm so its flags keep their original meaning for the rules-1 theorem.
@@ -205,7 +208,7 @@ SHAPE_CONTROLS = [
     ('if let Operand::Move(l) = o {\n        init.kill(*l);',
      'if let Operand::Move(l) = o {\n        init.generate(*l);'),
     ('Self::Borrowed(v) => Some(v.clone()),', 'Self::Borrowed(_) => None,'),
-    ('&& f.effects.is_empty()', '&& true'),
+    ('(f.effects.is_empty() || stream && f.effects == [Effect::Alloc])', 'true'),
 
     # A projection exception for assignments, a skipped modified local, a new rvalue
     # carrying an operand and an interpreter write must be reviewed even though no
@@ -220,6 +223,9 @@ SHAPE_CONTROLS = [
     # A whole-slot copy must preserve the old value, and a completed call
     # must write back to its loaned root.
     ('        Some(self.snapshot())', '        self.take_value().map(Self::Val)'),
+    ('*self = Self::Val((*v).clone());', '*self = Self::Val(Value::Unit);'),
+    ('Proj::Field(_), Proj::Variant(1), Proj::Field(0), Proj::Deref',
+     'Proj::Field(_), Proj::Field(0)'),
     ('fr.slots[l.index()] = std::mem::replace(&mut finals[k], Slot::Uninit);',
      'fr.slots[0] = std::mem::replace(&mut finals[k], Slot::Uninit);'),
     # A write to an unrelated slot in the interpreter's `Load`.

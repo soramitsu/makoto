@@ -70,6 +70,122 @@ impl Sum {
         }
         Some(())
     }
+    fn radial(
+        cut: &crate::radial::Cut,
+        features: &[String],
+        inputs: &[Bounds],
+        prefix: &str,
+        statements: &mut String,
+    ) -> Option<Self> {
+        if !cut.valid() || inputs.len() != 2 {
+            return None;
+        }
+        let mut powers = Vec::new();
+        let mut upper = 0i64;
+        let mut cost = 1;
+        for (i, name) in ["x", "y"].iter().enumerate() {
+            let c = cut.center[i];
+            let max = inputs[i]
+                .min
+                .checked_sub(c)?
+                .checked_abs()?
+                .max(inputs[i].max.checked_sub(c)?.checked_abs()?);
+            upper = upper.checked_add(max.checked_pow(cut.degree)?)?;
+            let d = format!("{prefix}{name}");
+            let sq = format!("{d}2");
+            writeln!(statements, "let {d} = ({}) - ({c}i64);", features[i]).ok()?;
+            writeln!(statements, "let {sq} = {d} * {d};").ok()?;
+            powers.push(match cut.degree {
+                2 => sq,
+                4 => format!("({sq} * {sq})"),
+                6 => format!("({sq} * {sq} * {sq})"),
+                _ => return None,
+            });
+            cost += 1 + cut.degree as usize / 2;
+        }
+        writeln!(statements, "let {prefix}q = {} + {};", powers[0], powers[1]).ok()?;
+        let mut text = format!("{}i64", cut.values.last()?);
+        for (threshold, y) in cut.thresholds.iter().zip(&cut.values).rev() {
+            text = format!("if {prefix}q <= {threshold}i64 {{ {y}i64 }} else {{ {text} }}");
+            cost += 3;
+        }
+        Some(Self {
+            text,
+            range: Bounds {
+                min: *cut.values.iter().min()?,
+                max: *cut.values.iter().max()?,
+            },
+            cost,
+        })
+    }
+
+    fn conic(
+        cut: &crate::conic::Cut,
+        features: &[String],
+        inputs: &[Bounds],
+        prefix: &str,
+        statements: &mut String,
+    ) -> Option<Self> {
+        if inputs.len() != 2 {
+            return None;
+        }
+        let names = [format!("{prefix}x"), format!("{prefix}y")];
+        let mut bounds = [Bounds::point(0); 2];
+        for i in 0..2 {
+            let offset = cut.center[i];
+            bounds[i] = Bounds {
+                min: inputs[i].min.checked_sub(offset)?,
+                max: inputs[i].max.checked_sub(offset)?,
+            };
+            writeln!(
+                statements,
+                "let {} = ({}) - ({offset}i64);",
+                names[i], features[i]
+            )
+            .ok()?;
+        }
+        let mut sum = Self {
+            text: String::new(),
+            range: Bounds::point(0),
+            cost: 2,
+        };
+        for ((i, j), w) in [(0, 0), (0, 1), (1, 1)].into_iter().zip(cut.weights) {
+            if w == 0 {
+                continue;
+            }
+            let mut min = i64::MAX;
+            let mut max = i64::MIN;
+            for x in [bounds[i].min, bounds[i].max] {
+                for y in [bounds[j].min, bounds[j].max] {
+                    let v = x.checked_mul(y)?;
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+            }
+            sum.product(
+                &format!("({} * {})", names[i], names[j]),
+                Bounds { min, max },
+                w,
+            )?;
+            sum.cost += 1;
+        }
+        if sum.text.is_empty() {
+            return None;
+        }
+        writeln!(statements, "let {prefix}q = {};", sum.text).ok()?;
+        Some(Self {
+            text: format!(
+                "if {prefix}q <= {}i64 {{ {}i64 }} else {{ {}i64 }}",
+                cut.threshold, cut.below, cut.above
+            ),
+            range: Bounds {
+                min: cut.below.min(cut.above),
+                max: cut.below.max(cut.above),
+            },
+            cost: sum.cost + 3,
+        })
+    }
+
     fn linear(linear: &Linear, features: &[String], inputs: &[Bounds]) -> Option<Self> {
         if linear.weights.len() != inputs.len() {
             return None;
@@ -318,6 +434,34 @@ impl Model {
                 cost: 0,
             },
             Self::Tree(t) => Sum::tree(t, features)?,
+            Self::Conic(cut) => Sum::conic(cut, features, inputs, prefix, &mut statements)?,
+            Self::Radial(cut) => Sum::radial(cut, features, inputs, prefix, &mut statements)?,
+            Self::Geometry { coordinates, tree } => {
+                let mut names = Vec::with_capacity(coordinates.len());
+                let mut cost = 0;
+                for (i, coordinate) in coordinates.iter().enumerate() {
+                    let a = Sum::linear(&coordinate.first, features, inputs)?;
+                    let name = format!("{prefix}p{i}");
+                    cost += a.cost;
+                    if let Some(second) = &coordinate.second {
+                        let b = Sum::linear(second, features, inputs)?;
+                        cost += b.cost + 3;
+                        writeln!(statements, "let {name}a = {};", a.text).unwrap();
+                        writeln!(statements, "let {name}b = {};", b.text).unwrap();
+                        writeln!(
+                            statements,
+                            "let {name} = if {name}a >= {name}b {{ {name}a }} else {{ {name}b }};"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(statements, "let {name} = {};", a.text).unwrap();
+                    }
+                    names.push(name);
+                }
+                let mut value = Sum::tree(tree, &names)?;
+                value.cost += cost;
+                value
+            }
             Self::Deep {
                 readout: linear,
                 divisor,

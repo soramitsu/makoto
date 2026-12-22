@@ -1,0 +1,137 @@
+use latentgap::Choice;
+use latentgap::State;
+use latentgap::Tick;
+use latent::Query;
+use latent::Hop;
+
+// The clean machine is 0 -> 2 -> 1 -> 2 -> ... with labels 0,0,1.
+// First hide even the emission map and allow any positive intervals.
+fn order_only(fast: bool) -> bool {
+    let symbols = [0u64, 1, 0, 1, 0, 1];
+    let mut labels = [0u64; 6];
+    let mut first = [0usize; 6];
+    let mut ids = [0usize; 6];
+    let d = veiled::learn(&symbols, &mut labels, &mut first, &mut ids, fast);
+    if d != 2 {
+        return false;
+    }
+    let split = veiled::separation(&symbols, &labels, &first, &ids, d, 0, 2);
+    // Both next-tick emissions have compatible extensions.
+    split == 3
+        && veiled::witness(&symbols, 5, 1, 0, 6) == 0
+        && veiled::witness(&symbols, 5, 1, 1, 6) == 1
+}
+
+// Known emissions, no update examples. Independent delays and one
+// bad symbol. Ask about one *physical tick* after the last reading.
+fn uncertain(fast: bool, hidden: bool) -> bool {
+    let labels = [0i64, 0, 1];
+    let z = latent::Reading { lo: 3, hi: 5, value: 0 };
+    let o = latent::Reading { lo: 3, hi: 5, value: 1 };
+    let log = [
+        latent::Reading { lo: 0, hi: 0, value: 0 },
+        o,
+        z,
+        latent::Reading { lo: 3, hi: 5, value: 9 },
+        z,
+        o,
+    ];
+    let mut table = [0usize; 3];
+    let mut grid = [0usize; 56];
+    let mut path = [Hop { source: 0, delay: 0 }; 6];
+    let q = Query { tick: 1, hidden: hidden };
+    let fit = latent::learn(&log, &labels, 1, q, fast, &mut table, &mut grid);
+    if fit.status < 2 {
+        return false;
+    }
+    let a = latent::trace(&log, &labels, 1, q, fit.first, fast, &mut table, &mut grid, &mut path);
+    if !a || path[0].delay != 0 || fit.first.state != 2 {
+        return false;
+    }
+    if !hidden {
+        return fit.status == 2 && fit.first.prediction == 0;
+    }
+    if fit.status != 3 || fit.first.prediction == fit.second.prediction {
+        return false;
+    }
+    let b = latent::trace(&log, &labels, 1, q, fit.second, fast, &mut table, &mut grid, &mut path);
+    b
+        && fit.second.state == 2
+        && ((fit.first.prediction == 0 && fit.second.prediction == 1)
+            || (fit.first.prediction == 1 && fit.second.prediction == 0))
+}
+
+// With single-step calibration, ask for the next *sample* after
+// another interval of the same unknown positive duration.
+fn shared(fast: bool) -> bool {
+    let rows = [
+        Tick { source: 2, target: 1, symbol: 1 },
+        Tick { source: 0, target: 2, symbol: 0 },
+        Tick { source: 1, target: 2, symbol: 0 },
+    ];
+    let mut m = [State { next: 0, symbol: 0, row: 0 }; 3];
+    let ok = latentgap::train(&rows, &mut m);
+    if !ok {
+        return false;
+    }
+    let z = latentgap::Reading { lo: 0, hi: 0 };
+    let o = latentgap::Reading { lo: 1, hi: 1 };
+    let masked = latentgap::Reading { lo: 0, hi: 1 };
+    let log = [z, o, z, masked, z, o];
+    let mut p = [0usize; 3];
+    let mut v = [Choice { gap: 0, next: 0, alternate: 0, different: 0 }; 3];
+    latentgap::infer(&m, &log, fast, &mut p, &mut v);
+    let answer = latentgap::summarize(&v);
+    answer.starts == 2
+        && answer.conflict == 3
+        && v[0].gap > 0
+        && v[1].gap > 0
+        && v[0].next == 0
+        && v[1].next == 0
+}
+// Replay two explicit updates on the clean suffix in the interpreter.
+// The native main also searches all 27 updates on the full noisy log.
+fn replay(fast: bool) -> bool {
+    let log = [
+        latent::Reading { lo: 0, hi: 0, value: 1 },
+        latent::Reading { lo: 2, hi: 3, value: 0 },
+        latent::Reading { lo: 2, hi: 3, value: 1 },
+    ];
+    let labels = [0i64, 0, 1];
+    let mut table = [0usize; 3];
+    let mut grid = [0usize; 32];
+    let mut path = [Hop { source: 0, delay: 0 }; 3];
+    let q = Query { tick: 1, hidden: true };
+    let left = latent::Witness { model: 8, state: 2, prediction: 0 };
+    let right = latent::Witness { model: 17, state: 2, prediction: 1 };
+    let a = latent::trace(&log, &labels, 0, q, left, fast, &mut table, &mut grid, &mut path);
+    if !a || table[2] != 0 || path[1].delay != 3 || path[2].delay != 3 {
+        return false;
+    }
+    let b = latent::trace(&log, &labels, 0, q, right, fast, &mut table, &mut grid, &mut path);
+    b && table[2] == 1 && path[1].delay == 3 && path[2].delay == 3
+}
+fn main() -> u8 {
+    if !replay(false) || !replay(true) {
+        return 5;
+    }
+    if !order_only(false) || !order_only(true) {
+        return 1;
+    }
+    if !uncertain(false, false) || !uncertain(true, false) {
+        return 2;
+    }
+    if !uncertain(false, true) || !uncertain(true, true) {
+        return 3;
+    }
+    if !shared(false) || !shared(true) {
+        return 4;
+    }
+    0
+}
+example order_only(false) admits true;
+example order_only(true) admits true;
+example replay(true) admits true;
+example replay(false) admits true;
+example shared(false) admits true;
+example shared(true) admits true;
