@@ -602,12 +602,13 @@ mod tests {
         let name = QName::new("m", "f");
         let d = Declared::read(
             "pub fn f(x: BigInt) -> BigInt requires x > 0 ensures result == 2 * x ensures x < result;\nexample f(1) admits 2;\nexample g(1) admits 3;",
+            "",
             &name,
         )
         .unwrap();
         assert_eq!(d.requires, ["x > 0"]);
         assert_eq!(d.ensures, ["result == 2 * x", "x < result"]);
         assert_eq!(d.examples, ["(1) admits 2;"]);
-        assert!(Declared::read("pub fn g(x: BigInt) -> BigInt;", &name).is_err());
+        assert!(Declared::read("pub fn g(x: BigInt) -> BigInt;", "", &name).is_err());
     }
 }
