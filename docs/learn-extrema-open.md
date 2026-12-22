@@ -5,6 +5,8 @@ arbitrary records and a scalar measurement to optimize. The
 [example](../crates/makoto-learn/examples/extrema_open.rs) and
 [benchmark](../crates/makoto-learn/benches/extrema_open.rs) use three
 small, pinned extracts. Both run offline from the repository root.
+For a comparison across 16 additional stars, 17 earthquake stations and
+20 EEG participants, see the [transfer benchmark](learn-extrema-transfer.md).
 
 ```sh
 cargo run --release --locked --offline -p makoto-learn --example extrema_open
@@ -61,7 +63,8 @@ fn main() -> Result<(), String> {
 `search_by` borrows the winning record. To query a file or device, use
 `plan.search(len, |index| Ok((record, value)))`. The record can also be
 a timestamp, an owned identifier or `()`. A read error aborts immediately.
-Scores may be any primitive integer, finite `f32` or finite `f64`.
+Scores may be primitive integers, finite `f32` or `f64`, or
+[big-endian byte arrays](learn-extrema.md#maximizing-a-packed-reading).
 Implement `series::Value` to supply an ordered key for another scale.
 Search compares native keys and keeps the first observation on ties.
 NaN and infinities fail on read or before sampling if used as thresholds.
@@ -72,9 +75,9 @@ separated by hours or days.
 The [binary sensor API](learn-extrema.md) still validates counts in
 `0..=256`. Its uniform and refined searches share the series engine.
 Only that specialized path uses physical endpoint stops, count histograms,
-bounded certificates and count-based event scans. These recordings provide
-no guaranteed per-tick change limit or aligned set of training recordings
-for the count-specific bounded, learned region or learned lag policies.
+bounded certificates and count-based event scans. These three examples
+provide no guaranteed per-tick change limit. The separate transfer benchmark
+uses relative ranks to apply the count learners across recordings.
 
 ## Comparing search strategies
 

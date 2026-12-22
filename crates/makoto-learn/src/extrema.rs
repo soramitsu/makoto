@@ -38,7 +38,7 @@ pub use calibration::{calibrate, histogram, Calibration, CalibrationRow, Histogr
 pub use combined::CombinedModel;
 pub use excursion::{excursions, Excursion};
 pub use lag::LagModel;
-pub use region::{RegionFeature, RegionModel};
+pub use region::{RegionFeature, RegionModel, RegionPlan};
 pub use uniform::rank_budget;
 pub use window::{windows, WindowExtrema};
 

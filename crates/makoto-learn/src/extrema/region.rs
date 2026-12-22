@@ -3,6 +3,9 @@ use super::{checked_read, uniform, Claim, Direction, Observation, Report, StopRe
 use crate::minimize::word;
 use std::hash::{BuildHasher, RandomState};
 
+mod budget;
+pub use budget::RegionPlan;
+
 /// Time coordinates available before any measurements on the new recording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionFeature {
@@ -57,6 +60,18 @@ pub struct RegionModel {
     feature: RegionFeature,
     preferred: Vec<bool>,
     validation_gain: f64,
+    preferred_eighths: usize,
+}
+
+struct Candidate {
+    model: RegionModel,
+    // Each mask is fitted without the corresponding training recording.
+    omitted: Vec<Vec<bool>>,
+}
+
+fn allocation(cap: usize, size: usize, other: usize, eighths: usize) -> usize {
+    let planned = (cap as u128 * eighths as u128).div_ceil(8) as usize;
+    planned.min(size).max(cap.saturating_sub(other))
 }
 
 // Record the mass above a recording's own 99th percentile (including ties).
@@ -111,6 +126,51 @@ impl RegionModel {
     /// with the highest mean excess tail mass on omitted rows, then refit.
     /// Requires two or more nonempty recordings aligned to the same origin.
     pub fn fit(direction: Direction, training: &[&[u16]]) -> Result<Self, String> {
+        let mut models = Self::candidates(direction, training)?
+            .into_iter()
+            .map(|c| c.model);
+        let first = models.next().expect("nonempty feature family");
+        Ok(models.fold(first, |best, m| {
+            if m.validation_gain > best.validation_gain {
+                m
+            } else {
+                best
+            }
+        }))
+    }
+
+    /// Fit the preferred bins for a fixed time coordinate, bypassing feature
+    /// selection. Supports 16 or 64 positions and periods 16, 64, 256 or 1024.
+    pub fn fit_feature(
+        direction: Direction,
+        training: &[&[u16]],
+        feature: RegionFeature,
+    ) -> Result<Self, String> {
+        if !FEATURES.contains(&feature) {
+            return Err("unsupported region feature".into());
+        }
+        Ok(Self::candidates(direction, training)?
+            .into_iter()
+            .find(|c| c.model.feature == feature)
+            .expect("supported feature")
+            .model)
+    }
+
+    // For nested validation, the mask at position i uses every row except
+    // row i. This also handles the two-row case without duplicating a row.
+    pub(super) fn omitted_masks(
+        direction: Direction,
+        training: &[&[u16]],
+        feature: RegionFeature,
+    ) -> Result<Vec<Vec<bool>>, String> {
+        Self::candidates(direction, training)?
+            .into_iter()
+            .find(|c| c.model.feature == feature)
+            .map(|c| c.omitted)
+            .ok_or_else(|| "unsupported region feature".into())
+    }
+
+    fn candidates(direction: Direction, training: &[&[u16]]) -> Result<Vec<Candidate>, String> {
         if training.len() < 2 {
             return Err("region fitting needs at least two training recordings".into());
         }
@@ -119,7 +179,7 @@ impl RegionModel {
             .map(|row| Profile::fit(direction, row))
             .collect::<Result<Vec<_>, _>>()?;
         let mut offset = 0;
-        let mut best = None;
+        let mut candidates = Vec::with_capacity(FEATURES.len());
         for feature in FEATURES {
             let n = feature.bins();
             let mut pooled = vec![0.0; n];
@@ -137,30 +197,46 @@ impl RegionModel {
                 excess.push(values);
             }
             offset += n;
+            // Prefix and suffix sums exclude the validation recording even
+            // when a rounding error could otherwise break a tie between bins.
+            let mut suffix = vec![vec![0.0; n]; profiles.len()];
+            for j in (1..profiles.len()).rev() {
+                for i in 0..n {
+                    suffix[j - 1][i] = suffix[j][i] + excess[j][i];
+                }
+            }
+            let mut prefix = vec![0.0; n];
             let mut gain = 0.0;
-            for held in &excess {
-                let train: Vec<_> = pooled.iter().zip(held).map(|(all, x)| all - x).collect();
+            let mut omitted = Vec::with_capacity(profiles.len());
+            for (index, held) in excess.iter().enumerate() {
+                let train: Vec<_> = prefix
+                    .iter()
+                    .zip(&suffix[index])
+                    .map(|(a, b)| a + b)
+                    .collect();
                 let mask = top_quarter(&train);
                 gain += held
                     .iter()
-                    .zip(mask)
-                    .filter_map(|(&value, take)| take.then_some(value))
+                    .zip(&mask)
+                    .filter_map(|(&value, &take)| take.then_some(value))
                     .sum::<f64>();
+                omitted.push(mask);
+                for (sum, x) in prefix.iter_mut().zip(held) {
+                    *sum += x;
+                }
             }
-            let validation_gain = gain / profiles.len() as f64;
-            if best
-                .as_ref()
-                .is_none_or(|m: &Self| validation_gain > m.validation_gain)
-            {
-                best = Some(Self {
+            candidates.push(Candidate {
+                model: Self {
                     direction,
                     feature,
                     preferred: top_quarter(&pooled),
-                    validation_gain,
-                });
-            }
+                    validation_gain: gain / profiles.len() as f64,
+                    preferred_eighths: 4,
+                },
+                omitted,
+            });
         }
-        Ok(best.expect("nonempty feature family"))
+        Ok(candidates)
     }
 
     pub fn feature(&self) -> RegionFeature {
@@ -188,13 +264,11 @@ impl RegionModel {
             .map(|(i, _)| self.feature.range(i, len).2)
             .sum();
         let cap = budget.min(len);
-        cap.div_ceil(2)
-            .min(size)
-            .max(cap.saturating_sub(len - size))
+        allocation(cap, size, len - size, self.preferred_eighths)
     }
 
-    /// Spend half the calls on the preferred quarter of bins and half on
-    /// the rest, reallocating if either group is exhausted. Both groups are
+    /// Spend the fitted share (half by default) on the preferred quarter of
+    /// bins, reallocating if either group is exhausted. Both groups are
     /// sampled without replacement. No draw is uniform over the whole row.
     pub fn search(
         &self,

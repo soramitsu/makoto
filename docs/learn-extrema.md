@@ -5,7 +5,290 @@ for integers, floating-point measurements or custom scales. Select a
 channel or compute a value from a structured record. The result keeps the
 original row, its index and the value in the chosen units. The
 [open data guide](learn-extrema-open.md) compares search strategies on
-Kepler photometry, earthquake accelerograms and EEG recordings.
+Kepler photometry, earthquake accelerograms and EEG recordings. The
+[transfer benchmark](learn-extrema-transfer.md) trains regional and lag
+models and compares them with adaptive refinement on unseen recordings.
+For regularly sampled measurements with peaks at different times, the
+[earthquake benchmark](learn-extrema-earthquakes.md) learns how far to
+probe around promising observations. The [multiscale comparison on stars
+and EEG](learn-extrema-multiscale.md) fits strides in retained rows for
+irregular light curves and in milliseconds for regularly sampled EEG.
+The [cross-domain comparison](learn-extrema-cross-domain.md) tests how
+well those search schedules transfer to a field absent from training.
+The [stride benchmark](learn-extrema-strides.md) compares learned
+schedules with fixed starting strides from 16 to 2,048 samples.
+The [pilot benchmark](learn-extrema-pilot.md) uses the initial uniform
+readings to predict a starting stride for each search.
+The [confidence and correlation benchmark](learn-extrema-confidence.md)
+adds a check on the predicted gain and estimates local correlation length.
+The [paired sampling experiment](learn-extrema-paired.md) spends part
+of the same pilot budget on neighbors at several distances.
+The [online refinement experiment](learn-extrema-online.md) estimates
+correlation length again as more observations arrive and adjusts the
+remaining strides.
+
+## Maximizing a packed reading
+
+If the 256 sensors encode one unsigned number, pass the 32 bytes to
+`series::Plan` in **most significant byte first** order. One active high
+bit can outweigh all 255 lower bits together. The comparison keeps all
+256 bits, including the last bit when every earlier bit ties.
+
+```rust
+use makoto_learn::extrema::{Direction, series::{Goal, Plan}};
+
+fn maximum(
+    len: usize,
+    budget: usize,
+    mut read: impl FnMut(usize) -> Result<[u8; 32], String>,
+) -> Result<(usize, [u8; 32]), String> {
+    let plan = Plan::new(Direction::Max, budget, Goal::Best);
+    let result = plan.search(len, |t| Ok(((), read(t)?)))?;
+    Ok((result.best.index, result.best.value))
+}
+```
+
+Each call reads one time. The default plan samples distinct times uniformly
+and keeps the first measured winner. For an exact scan, use
+`Strategy::Sequential` with `budget = len`. For little-endian input, reverse
+the bytes before scoring. If sensors instead have calibrated weights, sum
+the weights of active sensors in the callback and return that scalar as
+the score. The count API below gives every sensor equal weight.
+
+### Learning where to query a packed reading
+
+Use [`series::packed::Model`](../crates/makoto-learn/src/extrema/series/packed.rs)
+when you have at least two complete past recordings with a common time
+origin. Keep the recording you plan to search out of training.
+
+```rust
+use makoto_learn::extrema::{Direction, series::packed::{Model, Reading, Strategy}};
+
+fn learned_max(
+    training: &[&[Reading]],
+    len: usize,
+    budget: usize,
+    read: impl FnMut(usize) -> Result<Reading, String>,
+) -> Result<(usize, Reading), String> {
+    let model = Model::fit(Direction::Max, training)?;
+    let result = model.search(Strategy::Weighted, len, budget, Some(42), read)?;
+    Ok((result.best.index, result.best.value))
+}
+```
+
+Each successful search makes exactly `min(len, budget)` distinct reads.
+All strategies retain the first measured winner by comparing the full
+32 bytes. Pass the reported seed again to replay the search. With
+`Direction::Min` the model reverses the feature scale and returns the
+lowest original reading. A partial search makes an empirical claim.
+
+| Strategy | Initial measurements | Remaining measurements |
+|---|---|---|
+| `Region` | All queries split between learned regions and the rest | None |
+| `Lag` | 75% uniform | Follow learned offsets |
+| `Combined` | 75% regional | Follow learned offsets |
+| `Tiebreak` | 75% uniform | Prefer a regional target on tied lag proposals |
+| `Weighted` | 50% uniform | Increase positive lag scores by 25% for observations in learned sections |
+| `HalfLag` | 50% uniform | Follow learned offsets with the original lag ranking |
+
+The initial share rounds up after capping the budget at the recording
+length. For example, at 1,024 calls `Weighted` first samples 512 distinct
+times uniformly, then spends 512 calls following offsets. Every new
+measurement can propose further offsets.
+
+`Weighted` divides each recording into 16 equal fractions of its duration.
+It learns which four sections have the most excess mass in the high tail
+of the training features. Inspect this selection with
+`model.sections().prefers(time, len)`. The bonus depends on the section
+of the **observed source** of an offset. It applies even if the proposed
+target crosses a section boundary. Zero and negative scores keep their
+original priority. Compare against `HalfLag` with the same seed to isolate
+the effect of the section weights. The three original regional strategies
+still use the independently selected time coordinate in `model.region()`.
+
+These strategies reuse the [lag and region models](#combining-regions-and-offsets)
+from count search. A compact feature directs the probes. For maxima it
+counts leading ones, then uses the four bits following the first zero to
+distinguish values in that range. This gives finer bins near full scale.
+Codes saturate at 255, so even an all-ones prefix cannot stop the search.
+The feature can lose predictive information on other distributions.
+Compare with uniform `series::Plan` on held-out recordings at the same
+budget before relying on a learned preference.
+
+### Learning the split and regional bonus by budget
+
+Use [`Model::fit_for_budget`](../crates/makoto-learn/src/extrema/series/packed/tune.rs)
+when the query cap is known. Each returned `TunedPlan` stores its own cap
+and the refitted models. The example returns the measured winner along
+with the planned uniform count and the bonus as a fraction.
+
+```rust
+use makoto_learn::extrema::{Direction, series::packed::{Model, Reading}};
+
+fn tuned_max(
+    training: &[&[Reading]],
+    len: usize,
+    budget: usize,
+    read: impl FnMut(usize) -> Result<Reading, String>,
+) -> Result<(usize, Reading, usize, f64), String> {
+    let plan = Model::fit_for_budget(Direction::Max, training, budget)?;
+    let pilot = plan.pilot_calls(len);
+    let bonus = f64::from(plan.bonus_eighths()) / 8.0;
+    let result = plan.search(len, Some(42), read)?;
+    Ok((result.best.index, result.best.value, pilot, bonus))
+}
+```
+
+For several budgets use `Model::fit_for_budgets(direction, training, &budgets)`.
+This shares feature extraction and fitting across budgets and returns one
+plan per entry, in order. Training requires at least two nonempty historical
+recordings and a nonempty list of positive budgets. Keep the recording to
+be searched out of the entire selection process.
+
+The learner tries uniform shares of 37.5%, 43.75% and 50%, each with a
+12.5%, 25% or 37.5% bonus on positive lag scores from preferred sections.
+Each validation fold omits one training recording when fitting the lag
+ranks and preferred sections. The omitted recording supplies the values
+of the targets proposed by those ranks. As the budget grows, the score
+concentrates more on proposals that reach the very best readings.
+
+The score estimates how much extra weight those proposals reach compared
+with the fixed 50% pilot and 25% bonus. It approximates competition between
+proposals and can overstate the benefit of repeated targets. A change must
+clear a margin of twice the budget divided by the length of the shortest
+training recording on every validation fold. This accounts for limited
+data on either side of the split. Otherwise the plan uses the fixed policy.
+`plan.score()` reports the mean improvement in this training score, with
+zero for the fixed policy. Evaluate actual winners on independent recordings
+to measure changes in aggregate value. At query time the same callback,
+distinct-read budget, 256-bit comparison and replay rules apply.
+
+### Starting the lag search at recurring phases
+
+Use [`TunedPlan::search_phased`](../crates/makoto-learn/src/extrema/series/packed/phase.rs)
+for recordings with a shared sampling interval and time origin. It uses
+the same fitted plan, query cap, lag ranks and regional bonus as
+`TunedPlan::search`. It changes where the pilot looks. In the example
+above, replace the pilot and search lines with the following.
+
+```rust
+let pilot = plan.phased_uniform_calls(len);
+let result = plan.search_phased(len, Some(42), read)?;
+```
+
+A phase is a time index modulo 1,024. During fitting, each training
+recording gives a phase its share of extreme readings minus its share of
+all readings. For maxima the most significant byte of an extreme reading
+is `0xff`. For minima it is `0x00`. Adding the scores gives each recording
+the same weight. The plan retains the eight highest scoring phases, with
+earlier phases winning ties. It falls back to the original pilot if a
+training row has no extremes or consists entirely of extremes, or if
+fewer than eight phases have positive scores.
+
+For a pilot of size `p = plan.pilot_calls(len)`, the first `ceil(p / 2)`
+calls follow the same uniform sequence as the original search. The rest
+sample unused times in the preferred phases without replacement. A
+random permutation of the whole recording supplies any missing starts
+when those times run out. Only the uniform prefix contributes to
+`result.uniform_calls`. The lag search can follow up on any paid reading.
+A 1,024-call plan with a 384-call pilot, for example, spends 192 calls
+uniformly, 192 on phase starts and 640 on follow-ups.
+
+The phase period, tail cutoff and number of preferred phases are fixed
+design choices. The preferred phases are learned from the supplied
+recordings. A shifted origin or a change in sampling rate can erase the
+advantage. Compare against `plan.search` on separate recordings before
+relying on phase alignment.
+
+### Learning the period, count and pilot split by budget
+
+[`TunedPlan::search_learned_phases`](../crates/makoto-learn/src/extrema/series/packed/phase/learn.rs)
+chooses how much of the pilot to spend on recurring phases. For a
+given cap, the total pilot size, lag ranking and regional bonus stay
+the same as in `search_phased`. Fit one plan per budget on complete
+historical recordings, excluding the one to be searched.
+
+```rust
+use makoto_learn::extrema::{Direction, series::packed::{Model, Reading}};
+
+fn learned_max(
+    training: &[&[Reading]],
+    len: usize,
+    budget: usize,
+    read: impl FnMut(usize) -> Result<Reading, String>,
+) -> Result<(usize, Reading), String> {
+    let plan = Model::fit_for_budget(Direction::Max, training, budget)?;
+    let result = plan.search_learned_phases(len, Some(42), read)?;
+    Ok((result.best.index, result.best.value))
+}
+```
+
+`plan.phase_settings()` returns the period, preferred count and training
+score. The globally uniform prefix has `plan.learned_uniform_calls(len)`
+calls. Subtract it from `plan.pilot_calls(len)` to get the number of
+phase starts. A zero period means the entire pilot is uniform.
+The original `search` and `search_phased` methods remain available on
+the same plan.
+
+The grid includes periods of 128, 256, 512, 1,024, 2,048 and 4,096 steps,
+preferred counts of 4, 8, 16 and 32, and phase shares from 1/16 to 14/16.
+For each training recording in turn, learn positions from the other
+recordings and measure how often those positions contain extreme readings
+in the omitted recording. Each extreme gets weight `1 + exp(-B * d)`,
+where `B` is the budget and `d` is the unsigned distance to the desired
+endpoint divided by 2²⁵⁶. The first unit gives the learner more examples
+when very few values are close enough to win.
+
+The score rewards higher weighted density than uniform. It penalizes
+changes to the reference period and count, and pulls the split toward
+half when there are few examples. A uniform pilot wins if no score
+is positive or a training row has no variation in the extreme-byte
+indicator. Preferred positions are then refitted on all training
+recordings. Search rounds the number of phase starts down and fills
+any shortage from unused times. The score estimates the value of
+starting positions and omits interactions with lag follow-ups. Measure
+actual winners on separate recordings to assess transfer.
+
+### Learning individual weights within the preferred phases
+
+Use [`TunedPlan::search_weighted_phases`](../crates/makoto-learn/src/extrema/series/packed/phase/weights.rs)
+to favor times in positions that repeatedly produce near-endpoint
+readings in the training recordings. It keeps the period, preferred
+positions, total pilot size, uniform prefix, lag ranking and source
+bonus of `search_learned_phases`. Both methods run on the same fitted
+plan. For example, replace the search call in the preceding function
+with the following.
+
+```rust
+let result = plan.search_weighted_phases(len, Some(42), read)?;
+```
+
+`plan.phase_weights()` returns a slice of `(phase, weight)` pairs ordered
+by phase. The weights are positive and sum to one when a phase pilot
+is available. An empty slice indicates a wholly uniform pilot. For
+several budgets use `Model::fit_for_budgets` and inspect each plan
+separately.
+
+The existing selection step identifies positions using eight favorable
+leading bits. The new weights use readings whose first eleven bits are
+all ones for maxima or all zeros for minima. Within each training
+recording, count each such event with weight `1 + exp(-B * d)`, where
+`B` is the query cap and `d` is the normalized gap from the endpoint.
+For each position measure the event weight above its expected share
+of the recording. Scale by the estimated noise, with a floor of one
+average event. Subtract twice the across-recording standard deviation
+from the mean scaled excess. Clamp to [−4, 4] and normalize the
+exponentials across the preferred positions. If any training recording
+has no such events, use the original equal-weight sampler.
+
+For each phase draw the probability of selecting a position is
+proportional to its weight times the number of remaining times in
+that position. Draw uniformly within it without replacement. Thus a
+phase that starts with twice the per-time weight of another can run
+out sooner. When the preferred pool is exhausted, fill the pilot from
+unused times. All calls share the original cap and the winner is still
+decided by all 256 bits. Only the first global uniform draws count in
+`result.uniform_calls`.
 
 ## Binary sensor counts
 
@@ -165,6 +448,49 @@ Selection can make `validation_gain()` look positive by chance. Compare
 the mean best measured count with uniform sampling on separate recordings
 at the same budget before adopting this policy. Ordinary `Policy::search`
 remains uniform by default.
+
+### Choosing regions for a query budget
+
+Use [`RegionModel::fit_for_budget`](../crates/makoto-learn/src/extrema/region/budget.rs)
+when the objective is the best sensor count after a known number of calls.
+The returned `RegionPlan` stores that budget. Refit for each new direction
+or budget and reuse the fitted plan across searches.
+
+```rust
+use makoto_learn::extrema::{Direction, RegionModel, Report};
+
+fn search_by_budget(
+    past: &[&[u16]],
+    direction: Direction,
+    len: usize,
+    budget: usize,
+    read: impl FnMut(usize) -> Result<u16, String>,
+) -> Result<Report, String> {
+    let plan = RegionModel::fit_for_budget(direction, past, budget)?;
+    plan.search(len, Some(42), read)
+}
+```
+
+For each of the same six time coordinates, fit the preferred bins while
+leaving one training recording out in turn. On the omitted recording,
+calculate the expected best count when spending 3/8 or 1/2 of the budget
+in those bins, rounded up. The calculation uses the probability of missing
+each count threshold in both groups when drawing without replacement.
+This takes additional passes over the training data. The new recording
+only supplies its length and the requested measurements.
+
+The learner chooses the feature and allocation with the largest minimum
+improvement over uniform across the omitted recordings. If every choice
+fails to improve at least one recording, `plan.model()` is `None` and
+the search uses ordinary uniform sampling. Otherwise it refits the selected
+feature on all training recordings. `plan.validation_gain()` measures
+improvement in sensor counts, with positive values favorable for both
+directions. A gain during validation can disappear on another recording.
+
+To choose the coordinate yourself, call
+`RegionModel::fit_feature(direction, past, RegionFeature::Phase(16))`.
+This learns which remainders modulo 16 to prefer and spends half the calls
+there. Use the usual `model.search(len, budget, seed, read)` interface.
 
 ### Combining regions and offsets
 

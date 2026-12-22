@@ -19,9 +19,13 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
+pub mod multiscale;
+pub mod packed;
+
 /// A measurement with a totally ordered key. Equal keys tie. Implement
 /// this for custom scales, returning `None` for an invalid measurement.
-/// All primitive integers and finite `f32` and `f64` are supported.
+/// Supports primitive integers, finite `f32` and `f64`, and fixed-width
+/// unsigned integers represented as big-endian byte arrays.
 pub trait Value: Copy {
     type Key: Copy + Ord;
     fn key(self) -> Option<Self::Key>;
@@ -37,6 +41,29 @@ macro_rules! integers {
 }
 
 integers!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+
+/// Lexicographic byte order compares every bit of an unsigned big-endian
+/// value, including readings wider than `u128`.
+///
+/// ```
+/// use makoto_learn::extrema::{Direction, series::{Goal, Plan}};
+///
+/// let mut high_bit = [0u8; 32];
+/// high_bit[0] = 0x80;
+/// let readings = [[0x7f; 32], high_bit];
+/// let plan = Plan::new(Direction::Max, readings.len(), Goal::Best);
+/// let report = plan.search(readings.len(), |t| Ok(((), readings[t])))?;
+/// assert_eq!(report.best.index, 1);
+/// assert_eq!(report.best.value, high_bit);
+/// # Ok::<(), String>(())
+/// ```
+impl<const N: usize> Value for [u8; N] {
+    type Key = Self;
+
+    fn key(self) -> Option<Self> {
+        Some(self)
+    }
+}
 
 macro_rules! float {
     ($t:ty, $key:ty) => {
@@ -188,6 +215,47 @@ impl<V: Value> Plan<V> {
         self,
         len: usize,
         limit: Option<V::Key>,
+        read: impl FnMut(usize) -> Result<(R, V), String>,
+    ) -> Result<Report<Sample<R, V>>, String> {
+        self.run_steps(len, limit, 1, read)
+    }
+
+    fn run_steps<R>(
+        self,
+        len: usize,
+        limit: Option<V::Key>,
+        stride: usize,
+        read: impl FnMut(usize) -> Result<(R, V), String>,
+    ) -> Result<Report<Sample<R, V>>, String> {
+        self.run_with_pilot(
+            len,
+            limit,
+            |n, seed| (n, uniform::times(len, seed).take(n)),
+            |_, _, _| Ok(stride),
+            read,
+        )
+    }
+
+    // The prefix generator returns its uniform anchor count and all paid
+    // indices, including any partners. Only the final draw sets the stride.
+    fn run_with_pilot<R, I: Iterator<Item = usize>>(
+        self,
+        len: usize,
+        limit: Option<V::Key>,
+        prefix: impl FnOnce(usize, u64) -> (usize, I),
+        observe: impl FnMut(usize, V, bool) -> Result<usize, String>,
+        read: impl FnMut(usize) -> Result<(R, V), String>,
+    ) -> Result<Report<Sample<R, V>>, String> {
+        self.run_refined(len, limit, prefix, observe, &mut (), read)
+    }
+
+    fn run_refined<R, I: Iterator<Item = usize>>(
+        self,
+        len: usize,
+        limit: Option<V::Key>,
+        prefix: impl FnOnce(usize, u64) -> (usize, I),
+        mut observe: impl FnMut(usize, V, bool) -> Result<usize, String>,
+        refinement: &mut impl Refinement<V>,
         mut read: impl FnMut(usize) -> Result<(R, V), String>,
     ) -> Result<Report<Sample<R, V>>, String> {
         let mut cap = self.budget.min(len);
@@ -235,7 +303,11 @@ impl<V: Value> Plan<V> {
         let seed = (self.strategy != Strategy::Sequential)
             .then(|| self.seed.unwrap_or_else(|| RandomState::new().hash_one(())));
         let mut state = seed.unwrap_or_default();
-        let mut draws = uniform::times(len, state).take(uniform_cap);
+        let (anchors, mut draws) = prefix(uniform_cap, state);
+        // Sampling claims are only valid for genuinely uniform draws.
+        if anchors != uniform_cap && matches!(self.goal, Goal::Rank { .. }) {
+            return Err("rank targets require a uniform prefix".into());
+        }
         let mut neighbors = (uniform_cap != 0 && uniform_cap < cap).then(Neighbors::new);
         let mut best = None;
         let mut calls = 0;
@@ -247,9 +319,12 @@ impl<V: Value> Plan<V> {
                     let start = edge(i);
                     start + uniform::below(edge(i + 1) - start, &mut state)
                 }
-                _ => draws
-                    .next()
-                    .unwrap_or_else(|| neighbors.as_mut().expect("refined").next(len)),
+                _ => draws.next().unwrap_or_else(|| {
+                    neighbors
+                        .as_mut()
+                        .expect("refined")
+                        .next(len, cap - i, refinement)
+                }),
             };
             let (record, value) = read(index)?;
             let key = value
@@ -278,6 +353,14 @@ impl<V: Value> Plan<V> {
                 stop = StopReason::ThresholdReached;
             } else {
                 if let Some(neighbors) = &mut neighbors {
+                    if calls <= uniform_cap {
+                        let stride = observe(index, value, calls == uniform_cap)?;
+                        if calls == uniform_cap {
+                            neighbors.start_stage(stride, cap - calls);
+                        }
+                    }
+                    let winner = best.as_ref().expect("at least one reading").1.index;
+                    refinement.record(index, value, winner)?;
                     neighbors.record(index, score);
                 }
                 continue;
@@ -292,7 +375,7 @@ impl<V: Value> Plan<V> {
         Ok(Report {
             best,
             calls,
-            uniform_calls: calls.min(uniform_cap),
+            uniform_calls: calls.min(anchors),
             stop,
             threshold_hit: threshold.map(|t| best_score >= t),
             claim,
@@ -309,6 +392,24 @@ enum Priority<K> {
     High(K),
 }
 
+// Optional feedback between stages. The ordinary search keeps the initial
+// policy and retains no additional values.
+trait Refinement<V> {
+    fn record(&mut self, _index: usize, _value: V, _winner: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn advance(&mut self, _current: usize, nominal: usize) -> usize {
+        nominal
+    }
+
+    fn explore(&mut self, _stride: usize) -> Option<usize> {
+        None
+    }
+}
+
+impl<V> Refinement<V> for () {}
+
 // A measured time remains a candidate until both its neighbors have been
 // read. Break score ties by measurement order, then look left before right.
 // With at least one measured and one unread time there is always an edge
@@ -316,6 +417,9 @@ enum Priority<K> {
 struct Neighbors<K> {
     pending: BinaryHeap<(K, Reverse<usize>, usize)>,
     seen: HashSet<usize>,
+    deferred: Vec<(K, Reverse<usize>, usize)>,
+    stride: usize,
+    boundary: usize,
 }
 
 impl<K: Ord> Neighbors<K> {
@@ -323,7 +427,26 @@ impl<K: Ord> Neighbors<K> {
         Self {
             pending: BinaryHeap::new(),
             seen: HashSet::new(),
+            deferred: Vec::new(),
+            stride: 1,
+            boundary: 0,
         }
+    }
+
+    fn start_stage(&mut self, stride: usize, remaining: usize) {
+        self.stride = stride;
+        self.boundary = Self::boundary(stride, remaining);
+    }
+
+    // Divide the remaining calls evenly over successively finer strides.
+    // A short budget skips coarse stages and always ends at stride one.
+    fn boundary(mut stride: usize, remaining: usize) -> usize {
+        let mut stages = 1;
+        while stride > 1 {
+            stride /= 4;
+            stages += 1;
+        }
+        remaining - remaining / stages
     }
 
     fn record(&mut self, time: usize, score: K) {
@@ -331,16 +454,31 @@ impl<K: Ord> Neighbors<K> {
         self.pending.push((score, Reverse(self.seen.len()), time));
     }
 
-    fn next(&mut self, len: usize) -> usize {
+    fn next<V>(&mut self, len: usize, remaining: usize, policy: &mut impl Refinement<V>) -> usize {
         loop {
+            // A coarse stride may exhaust a residue class while other
+            // classes still contain unread rows. Carry unused calls forward.
+            if self.stride > 1 && (remaining <= self.boundary || self.pending.is_empty()) {
+                let next = policy.advance(self.stride, (self.stride / 4).max(1));
+                debug_assert!(next > 0 && next < self.stride);
+                self.start_stage(next, remaining);
+                self.pending.extend(self.deferred.drain(..));
+                continue;
+            }
+            if let Some(row) = policy.explore(self.stride) {
+                return row;
+            }
             let &(_, _, time) = self.pending.peek().expect("unread neighbor");
-            if time > 0 && !self.seen.contains(&(time - 1)) {
-                return time - 1;
+            if time >= self.stride && !self.seen.contains(&(time - self.stride)) {
+                return time - self.stride;
             }
-            if time + 1 < len && !self.seen.contains(&(time + 1)) {
-                return time + 1;
+            if self.stride < len - time && !self.seen.contains(&(time + self.stride)) {
+                return time + self.stride;
             }
-            self.pending.pop();
+            let entry = self.pending.pop().expect("peeked neighbor");
+            if self.stride > 1 {
+                self.deferred.push(entry);
+            }
         }
     }
 }

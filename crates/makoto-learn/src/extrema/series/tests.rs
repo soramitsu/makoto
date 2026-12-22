@@ -2,6 +2,36 @@ use super::{Claim, Direction::*, Goal, Plan, StopReason, Strategy::*, Value};
 use std::collections::HashSet;
 
 #[test]
+fn big_endian_values_compare_every_bit_and_keep_the_first_measured_tie() {
+    let mut many = [0xff; 32];
+    many[0] = 0x7f;
+    let mut high = [0; 32];
+    high[0] = 0x80;
+    let mut higher = high;
+    higher[31] = 1;
+    let readings = [many, high, higher, higher];
+
+    let mut plan = Plan::new(Max, readings.len(), Goal::Best);
+    plan.strategy = Sequential;
+    let report = plan
+        .search(readings.len(), |i| Ok((i, readings[i])))
+        .unwrap();
+    assert_eq!(report.best.index, 2);
+    assert_eq!(report.best.record, 2);
+    assert_eq!(report.best.value, higher);
+    assert_eq!(report.claim, Claim::Deterministic { gap: 0 });
+
+    plan.goal = Goal::Threshold(higher);
+    let hit = plan.search_by(&readings, |&v| v).unwrap();
+    assert_eq!((hit.calls, hit.stop), (3, StopReason::ThresholdReached));
+    assert_eq!(super::fit_threshold(Max, &readings, 1, 0.5), Ok(higher));
+
+    plan.goal = Goal::Best;
+    plan.direction = Min;
+    assert_eq!(plan.search_by(&readings, |&v| v).unwrap().best.value, many);
+}
+
+#[test]
 fn adjacent_large_integers_remain_distinguishable() {
     let mut low = Plan::new(Min, 3, Goal::Threshold(i128::MIN));
     low.strategy = Sequential;

@@ -1,99 +1,18 @@
 //! Grouped generalization benchmark. See docs/learn-extrema-transfer.md.
 //! Output is one CSV row per recording, fit, direction, cap and method.
 use makoto_learn::extrema::Direction;
-use std::{collections::HashSet, path::Path, time::Instant};
+
+#[path = "extrema_transfer/cohort.rs"]
+mod cohort;
+use cohort::{load, Recording};
 
 #[path = "extrema_transfer/search.rs"]
 mod search;
-use search::{Method, Search, METHODS};
+use search::{Search, METHODS};
 
-const SEEDS: usize = if cfg!(debug_assertions) { 3 } else { 101 };
-
-struct Recording {
-    id: String,
-    values: Vec<f64>,
-}
-
-fn load(field: &str, expected: usize) -> Vec<Recording> {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/extrema/data")
-        .join(field)
-        .join("cohort/series.csv");
-    let csv = std::fs::read_to_string(file).unwrap();
-    let mut ids = HashSet::new();
-    let recordings: Vec<_> = csv
-        .lines()
-        .map(|line| {
-            let (id, data) = line.split_once(',').unwrap();
-            assert!(!id.is_empty() && ids.insert(id));
-            let values: Vec<f64> = data.split(',').map(|s| s.parse().unwrap()).collect();
-            assert!(values.len() > 512 && values.iter().all(|v| v.is_finite()));
-            Recording {
-                id: id.to_owned(),
-                values,
-            }
-        })
-        .collect();
-    assert_eq!(recordings.len(), expected);
-    recordings
-}
-
-struct Scores {
-    gap: f64,
-    exact: usize,
-    tail: usize,
-    ns: u128,
-}
-
-fn evaluate(
-    model: &Search,
-    method: Method,
-    values: &[f64],
-    direction: Direction,
-    budget: usize,
-    optimum: f64,
-    cutoff: f64,
-) -> Scores {
-    let mut elapsed = Vec::with_capacity(SEEDS);
-    let mut gaps = 0.0;
-    let mut exact = 0;
-    let mut tail = 0;
-    // The observer is outside the learner. Only the length and individual
-    // requested values cross into probe(). Check reads for every seed.
-    let mut seen = vec![None; values.len()];
-    for seed in 0..SEEDS {
-        let mut best = None;
-        let mut calls = 0;
-        let start = Instant::now();
-        model.probe(method, values.len(), budget, seed as u64, |i| {
-            assert_ne!(seen[i].replace(seed), Some(seed), "repeated probe");
-            calls += 1;
-            let v = values[i];
-            let winner = best.get_or_insert(v);
-            *winner = match direction {
-                Direction::Max => winner.max(v),
-                Direction::Min => winner.min(v),
-            };
-            v
-        });
-        elapsed.push(start.elapsed());
-        assert_eq!(calls, budget);
-        let value = best.unwrap();
-        gaps += (optimum - value).abs();
-        exact += usize::from(value == optimum);
-        tail += usize::from(match direction {
-            Direction::Max => value >= cutoff,
-            Direction::Min => value <= cutoff,
-        });
-    }
-    elapsed.sort_unstable();
-    Scores {
-        gap: gaps / SEEDS as f64,
-        exact,
-        tail,
-        ns: elapsed[SEEDS / 2].as_nanos(),
-    }
-}
+#[path = "extrema_transfer/score.rs"]
+mod score;
+use score::{Reference, SEEDS};
 
 fn fold(domain: &str, rows: &[Recording], name: &str, held: impl Fn(usize, &str) -> bool) {
     let training: Vec<_> = rows
@@ -118,35 +37,16 @@ fn fold(domain: &str, rows: &[Recording], name: &str, held: impl Fn(usize, &str)
             let len = row.values.len();
 
             // This reference is for scoring alone, never for scaling probes.
-            let mut sorted = row.values.clone();
-            sorted.sort_unstable_by(f64::total_cmp);
-            let span = sorted[len - 1] - sorted[0];
-            let k = len.div_ceil(100);
-            let (optimum, cutoff) = match direction {
-                Direction::Min => (sorted[0], sorted[k - 1]),
-                Direction::Max => (sorted[len - 1], sorted[len - k]),
-            };
+            let reference = Reference::new(&row.values, direction);
             for budget in [64, 256, 512] {
                 for method in METHODS {
-                    let scores = evaluate(
-                        &model,
-                        method,
-                        &row.values,
-                        direction,
-                        budget,
-                        optimum,
-                        cutoff,
-                    );
+                    let scores = reference.evaluate(budget, |seed, read| {
+                        model.probe(method, len, budget, seed, read);
+                    });
                     let method = format!("{method:?}").to_lowercase();
-                    let relative = if span > 0.0 {
-                        scores.gap * 100.0 / span
-                    } else {
-                        0.0
-                    };
-                    let pct = |n: usize| 100.0 * n as f64 / SEEDS as f64;
                     println!(
-                        "{domain},{name},{split},{id},{ids},{len},{direction:?},{budget},{method},{SEEDS},{budget},{:.12},{relative:.12},{:.9},{:.9},{},{feature:?}",
-                        scores.gap, pct(scores.exact), pct(scores.tail), scores.ns
+                        "{domain},{name},{split},{id},{ids},{len},{direction:?},{budget},{method},{SEEDS},{budget},{:.12},{:.12},{:.9},{:.9},{},{feature:?}",
+                        scores.gap, scores.gap_pct, scores.exact, scores.tail, scores.ns
                     );
                 }
             }
