@@ -62,7 +62,8 @@ fn words(text: &str, rust_string: bool, file: &str, scan: &mut Scan) {
     }
 }
 
-/// The string literals of Rust source outside `#[cfg(test)]` items, comments skipped.
+/// The string literals of Rust source outside `#[cfg(test)]` and `#[test]` items, comments
+/// skipped. The compiler drops both kinds of item from a build that can emit C.
 fn rust_strings(source: &str) -> Vec<String> {
     #[derive(PartialEq)]
     enum Tok {
@@ -159,22 +160,26 @@ fn rust_strings(source: &str) -> Vec<String> {
             i += 1;
         }
     }
-    // Drop `#[cfg(test)]` items: their attributes, then up to `;` or the matching `}`.
-    let cfg_test = |t: &[Tok]| {
-        t.len() >= 7
-            && t[0] == Tok::Punct('#')
-            && t[1] == Tok::Punct('[')
-            && t[2] == Tok::Word("cfg".into())
-            && t[3] == Tok::Punct('(')
-            && t[4] == Tok::Word("test".into())
-            && t[5] == Tok::Punct(')')
-            && t[6] == Tok::Punct(']')
-    };
+    // Drop test-only items: their attributes, then up to `;` or the matching `}`. Match the
+    // two attributes exactly, so `#[cfg(not(test))]` and other conditions are still scanned.
+    let word = |s: &str| Tok::Word(s.to_owned());
+    let test_only = [
+        vec![Tok::Punct('#'), Tok::Punct('['), word("test"), Tok::Punct(']')],
+        vec![
+            Tok::Punct('#'),
+            Tok::Punct('['),
+            word("cfg"),
+            Tok::Punct('('),
+            word("test"),
+            Tok::Punct(')'),
+            Tok::Punct(']'),
+        ],
+    ];
     let mut out = Vec::new();
     let mut k = 0;
     while k < toks.len() {
-        if cfg_test(&toks[k..]) {
-            k += 7;
+        if let Some(attribute) = test_only.iter().find(|a| toks[k..].starts_with(a)) {
+            k += attribute.len();
             while k + 1 < toks.len() && toks[k] == Tok::Punct('#') && toks[k + 1] == Tok::Punct('[') {
                 let mut depth = 0;
                 loop {
@@ -342,4 +347,20 @@ fn the_old_prelude_name_is_found() {
     assert!(found[1].starts_with("mk_vec_uint8_t (rt.h) is a mk_vec_{type} name"), "{found:?}");
     assert!(scan.templates.contains_key("mk_s"));
     assert!(!scan.fixed.contains_key("mk_s7") && !scan.fixed.contains_key("mk_e4"));
+}
+
+/// A `#[test]` function beside emitting code needs no `#[cfg(test)]` module around it.
+/// Only that item is skipped, and only for an attribute that means test builds alone.
+#[test]
+fn a_bare_test_function_hides_only_its_own_strings() {
+    let strings = rust_strings(
+        "const A: &str = \"mk_s1\";\n\
+         #[test]\n#[should_panic(expected = \"mk_s2\")]\nfn t() { if x { f(\"mk_s3\"); } g(\"mk_s4\"); }\n\
+         const B: &str = \"mk_s5\";\n\
+         #[ignore]\n#[test]\nfn u() { h(\"mk_s6\"); }\n\
+         #[cfg(not(test))]\nconst C: &str = \"mk_s7\";\n\
+         #[cfg(any(test, unix))]\nconst D: &str = \"mk_s8\";\n\
+         #[inline]\nfn test() -> &'static str { \"mk_s9\" }\n",
+    );
+    assert_eq!(strings, ["mk_s1", "mk_s5", "mk_s7", "mk_s8", "mk_s9"]);
 }
