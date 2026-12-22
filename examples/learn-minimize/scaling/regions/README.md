@@ -265,9 +265,21 @@ optimizers.
 Below eight axes the old line search rescanned its log on every call, and
 the new one returns far sooner. From eight axes on, the new search makes
 fewer calls and spends more on each. With objectives this cheap it can
-return later. Dividing the extra time by the calls saved gives the
-objective cost at which it breaks even. That is about 0.3 µs per call or
-less at 8–16 axes and 3 to 4 µs above that on the fresh and unseen sets.
+return later.
+
+[A second run](searches-repeat.csv.gz) through `reproduce.sh` shows which
+differences hold on this busy host. Entries give the first / second run.
+
+| Axes | Cases | Total time, current over previous | Median ratio per case |
+| --- | ---: | ---: | ---: |
+| 2–7 | 1,319 | 0.01 / 0.01 | 0.35 / 0.34 |
+| 8–16 | 943 | 1.17 / 1.03 | 1.40 / 1.43 |
+| 17–128 | 1,175 | 1.11 / 0.89 | 1.02 / 1.07 |
+
+At 8–16 axes a typical search takes about 40% longer on these cheap
+formulas. The runs disagree on the total above 16 axes, so treat
+that row as no clear change. On the fresh set at 8–16 axes the
+saved calls repay the extra time once an objective takes about 0.4 µs.
 
 **Optimizer CPU time per call** without the objective, in nanoseconds.
 Each entry is the median of three problems with 21 repeats, previous /
