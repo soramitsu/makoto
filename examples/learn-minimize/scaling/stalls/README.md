@@ -263,6 +263,7 @@ old="$work/previous"
 mkdir -p "$src/minimize" "$runner"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
+patch -d "$src" -F0 -p1 < regions/previous.patch
 patch -d "$src" -p1 < ridge6/previous.patch
 patch -d "$src" -p1 < bend8/previous.patch
 patch -d "$src" -p1 < trough7/previous.patch

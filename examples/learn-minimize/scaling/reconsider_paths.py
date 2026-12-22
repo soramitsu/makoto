@@ -32,7 +32,7 @@ def verify(y, row):
 
 def replay(root, previous, dest, cache=None, reference=cases, ends=(2700, 20200)):
     for v, source in (("previous", previous), ("current", benchmark.SOURCE.parent)):
-        for name in ("minimize.rs", "minimize/block.rs"):
+        for name in benchmark.sources(source):
             data = (source / name).read_bytes()
             print(v, name, hashlib.sha256(data).hexdigest(), flush=True)
             target = root / v / name

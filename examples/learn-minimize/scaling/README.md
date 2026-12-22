@@ -3,9 +3,21 @@
 To vary **integer width** at fixed dimension, see the
 [8 to 128-bit benchmark](ranges/README.md). It runs six objectives
 on paired shifts, including a ridge, terraces, competing wells and a
-hidden point. With 256 calls Learn closed 90% of the gap on 1,668 of
-2,496 cases and uniform random search on 753. Run `python3 -S ranges.py`
-here to check the archive. The dimensional studies below use a 48-bit grid.
+hidden point. With 256 calls Learn now closes 90% of the gap on 2,042 of
+2,496 cases, up from 1,668. Uniform random search does so on 753. The
+dimensional studies below use a 48-bit grid.
+
+**[Learn now leaves local minima on boxes of 2 to 287 axes](regions/README.md)**
+
+On eight new landscapes, run once after the last change, it closed 90%
+of the gap on 1,046 of 1,296 cases by 1,024 calls. The previous solver
+hit 970 and random search 346. [Some searches got worse](regions/README.md#what-got-worse),
+including early calls on smooth costs with 9–16 axes. The search for 288
+or more movable axes is unchanged, so the 320D and 640D results below
+still hold. Their rows at 20–160D describe the previous solver.
+Run `python3 -S landscapes.py` and `python3 -S regions.py` to check the archives.
+
+## Previous study of six recoveries across 8,600 cases
 
 **[Six 640D Weierstrass misses now hit in 536–877 calls](ridge6/README.md)**
 
@@ -729,6 +741,7 @@ mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
+patch -d "$src" -F0 -p1 < regions/previous.patch
 patch -d "$src" -p1 < ridge6/previous.patch
 patch -d "$src" -p1 < bend8/previous.patch
 patch -d "$src" -p1 < trough7/previous.patch
@@ -803,6 +816,7 @@ old="$work/retraced"
 mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
+patch -d "$old" -F0 -p1 < regions/previous.patch
 patch -d "$old" -p1 < retraced/previous.patch
 python diagnose.py --retraced "$old"
 cp -R "$old" "$work/blended"
@@ -867,6 +881,7 @@ The screen reports the first changed proposal and replays changes through
 mkdir -p "$work/pilot/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$work/pilot/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$work/pilot/minimize/"
+patch -d "$work/pilot" -F0 -p1 < regions/previous.patch
 patch -d "$work/pilot" -p1 < screening-pilot.patch
 python screen.py --previous "$old" --candidate "$work/pilot" --out "$work/screening-pilot.csv"
 ```

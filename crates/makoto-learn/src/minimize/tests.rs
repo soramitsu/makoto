@@ -265,7 +265,7 @@ fn stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries() {
                 _ => 200,
             })
         };
-        let bounds = [120; 16];
+        let bounds = [120; 20];
         let run = minimize(&bounds, 14, Some(1), cost).unwrap();
         assert_eq!((run.stop, run.value), (Stop::Target, 1));
         assert_eq!(cost(&run.input), Ok(1));
@@ -277,8 +277,8 @@ fn stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries() {
 
 #[test]
 fn large_local_changes_keep_probes_near_the_incumbent_after_failed_steps() {
-    let run = minimize(&[120; 16], 14, None, |x| {
-        Ok(if x == [60; 16] { 1 } else { 101 })
+    let run = minimize(&[120; 20], 14, None, |x| {
+        Ok(if x == [60; 20] { 1 } else { 101 })
     })
     .unwrap();
     let last = &run.model.observations().last().unwrap().input;
@@ -402,8 +402,8 @@ fn rough_search_keeps_each_measured_coordinate_improvement() {
 #[test]
 fn joint_steps_follow_small_cost_differences_near_the_type_maximum() {
     let target = u128::MAX - 2_000;
-    let center: Vec<u128> = [20, 80].repeat(8);
-    let run = minimize(&[100; 16], 24, Some(target), |x| {
+    let center: Vec<u128> = [20, 80].repeat(10);
+    let run = minimize(&[100; 20], 30, Some(target), |x| {
         let error = x
             .iter()
             .zip(&center)
@@ -505,7 +505,7 @@ fn offset_sweep_reuses_the_corner_only_while_measuring_contrasts() {
 }
 
 #[test]
-fn resuming_the_local_fit_preserves_the_greedy_winner_and_prefix() {
+fn leaving_a_stalled_sweep_preserves_the_greedy_winner_and_prefix() {
     let span = 1u128 << 40;
     let center = span / 2;
     let cost = |x: &[u128]| {
@@ -524,15 +524,10 @@ fn resuming_the_local_fit_preserves_the_greedy_winner_and_prefix() {
     assert_eq!(short.model.observations(), &rows[..256]);
     assert_eq!(long.input, short.input);
     assert_eq!(long.value, 9);
-    // The resumed fit can leave the winning boundary point.
-    assert_eq!(
-        rows[256]
-            .input
-            .iter()
-            .map(|v| v.abs_diff(center))
-            .sum::<u128>(),
-        span / 20
-    );
+    // Once the sweep stops paying, descend from a point elsewhere.
+    let moved = |x: &[u128]| x.iter().filter(|&&v| v != center).count();
+    assert!(rows[3..200].iter().all(|p| moved(&p.input) <= 8));
+    assert_eq!(moved(&rows[256].input), 40);
     assert_eq!(
         rows.iter().map(|p| &p.input).collect::<BTreeSet<_>>().len(),
         300
@@ -587,14 +582,23 @@ fn repeated_fine_probe_abandons_the_incomplete_direction() {
         Ok(u128::MAX - 1000 + penalty as u128)
     })
     .unwrap();
-    // Both radii round to one. A repeated downhill probe must trigger
-    // exploration followed by a fresh local group, with pinned axes intact.
-    let probes = &run.model.observations()[13..];
-    let fresh = probes.iter().position(|p| changed(&p.input) > 1).unwrap();
-    assert!(fresh < 17);
-    let next = &probes[fresh + 1].input;
-    assert_eq!(changed(next), 1);
-    assert!(next.contains(&11));
+    // Both radii round to one, so later groups repeat earlier probes. A
+    // joint step may only follow a complete set of fresh single-axis probes.
+    let axes = |x: &[u128]| -> BTreeSet<_> { (0..80).filter(|&j| x[j] != center[j]).collect() };
+    let rows: Vec<_> = run.model.observations()[3..]
+        .iter()
+        .map(|p| axes(&p.input))
+        .collect();
+    let mut joint = 0;
+    for (i, moved) in rows.iter().enumerate() {
+        if moved.len() > 1 && rows[i - 1].len() == 1 {
+            let probed: BTreeSet<_> = rows[i - 8..i].iter().flatten().copied().collect();
+            assert_eq!((moved.len(), moved), (8, &probed));
+            joint += 1;
+        }
+    }
+    assert!(joint >= 2);
+    assert!(rows.iter().flatten().all(|j| j % 2 == 0));
 }
 
 #[test]
@@ -3473,6 +3477,178 @@ fn uniform_fits_match_full_width_steps_across_the_signed_limit() {
         for (a, b) in rows.iter().zip(full.model.observations()) {
             assert_eq!(a.input, b.input[..320], "span {span}");
             assert_eq!(b.input[320], 0);
+        }
+    }
+}
+
+// A cost with several basins on every axis, wide enough that a local fit
+// started at the midpoint cannot see them.
+fn basins(x: &[u128], span: u128) -> u128 {
+    x.iter()
+        .zip(1..)
+        .map(|(&v, i)| {
+            let near = v.abs_diff(span / 3 + i) + span / 8;
+            near.min(v.abs_diff(span / 11 * 10 - i)) / 64
+        })
+        .sum()
+}
+
+#[test]
+fn axis_searches_find_a_basin_beyond_the_local_probes() {
+    for bits in [16, 64, 120] {
+        let span = 1u128 << bits;
+        let first = basins(&[span / 2; 8], span);
+        let run = minimize(&[span; 8], 256, Some(first / 10), |x| Ok(basins(x, span))).unwrap();
+        assert_eq!(run.stop, Stop::Target, "{bits} bits");
+    }
+}
+
+#[test]
+fn a_small_box_measures_its_axes_before_any_joint_step() {
+    // The midpoint beats both corners.
+    let span = 1u128 << 100;
+    for d in [5, 16] {
+        let calls = 3 + 2 * (d + 1);
+        let run = minimize(&vec![span; d], calls, None, |x| {
+            Ok(x.iter().map(|v| v.abs_diff(span / 20 * 9)).sum())
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let mut tried = BTreeSet::new();
+        for i in 3..calls {
+            let best = rows[..i].iter().min_by_key(|p| p.value).unwrap();
+            let moved: Vec<_> = (0..d)
+                .filter(|&j| rows[i].input[j] != best.input[j])
+                .collect();
+            assert_eq!(moved.len(), 1);
+            tried.extend(moved);
+        }
+        assert_eq!(tried.len(), d);
+    }
+}
+
+#[test]
+fn a_rotated_valley_is_followed_along_its_floor() {
+    // The sum is steep and the differences are shallow, so every axis step
+    // climbs a wall.
+    let span = 1u128 << 48;
+    let cost = |x: &[u128]| {
+        let gaps = x.iter().zip(1..).map(|(&v, i)| {
+            let center = span / 5 * ((i - 1) % 4 + 1);
+            ((v >> 24) as i128) - (center >> 24) as i128
+        });
+        let wall = gaps.clone().sum::<i128>().unsigned_abs();
+        64 * wall * wall + gaps.map(|v| (v * v) as u128).sum::<u128>()
+    };
+    let first = cost(&[span / 2; 6]);
+    let run = minimize(&[span; 6], 512, Some(first / 100), |x| Ok(cost(x))).unwrap();
+    assert_eq!(run.stop, Stop::Target);
+}
+
+#[test]
+fn a_dead_end_gives_way_to_another_region_and_keeps_the_winner() {
+    // The midpoint is the best input nearby and the cost is flat around it.
+    let span = 1u128 << 32;
+    let cost = |x: &[u128]| {
+        let far = x.iter().map(|v| v.abs_diff(span / 2)).sum::<u128>();
+        Ok(if far < span / 2 {
+            100 + far / span
+        } else {
+            200
+        })
+    };
+    let run = minimize(&[span; 5], 400, None, cost).unwrap();
+    assert_eq!(
+        (run.value, &run.input),
+        (100, &run.model.observations()[0].input)
+    );
+    let away = |x: &[u128]| x.iter().all(|v| v.abs_diff(span / 2) > span / 1000);
+    assert!(run.model.observations()[3..].iter().any(|p| away(&p.input)));
+}
+
+// Cheap deterministic noise, so neither search can predict anything.
+fn noise(x: &[u128]) -> u128 {
+    x.iter().fold(7, |h: u128, &v| {
+        (h ^ v ^ (v >> 64)).wrapping_mul(0x2545_f491_4f6c_dd1d_9e37_79b9) ^ (h >> 61)
+    }) >> 1
+}
+
+#[test]
+fn every_region_search_is_distinct_in_bounds_and_independent_of_the_budget() {
+    let boxes: [&[u128]; 7] = [
+        &[u128::MAX, 1],
+        &[u128::MAX, 0, 255, u64::MAX as u128],
+        &[19, 0, 3, 7, 0, 65_535],
+        &[u128::MAX; 7],
+        &[
+            1000,
+            0,
+            u128::MAX,
+            1 << 90,
+            77,
+            0,
+            3,
+            12_345_678,
+            9,
+            1 << 40,
+        ],
+        &[(1 << 64) + 12_345; 40],
+        &[u128::MAX; 287],
+    ];
+    type Cost = fn(&[u128]) -> u128;
+    let costs: [Cost; 4] = [
+        |_| 5,
+        noise,
+        |x| x.iter().fold(1, |s, &v| s.saturating_add(v / 1024)),
+        |x| 1 + x.iter().map(|&v| u128::from(v % 7 != 3)).sum::<u128>(),
+    ];
+    for bounds in boxes {
+        for cost in costs {
+            let run = |n| minimize(bounds, n, None, |x| Ok(cost(x))).unwrap();
+            let long = run(700);
+            let rows = long.model.observations();
+            let seen: BTreeSet<_> = rows.iter().map(|p| &p.input).collect();
+            assert_eq!((seen.len(), long.evaluations), (rows.len(), rows.len()));
+            assert!(rows.iter().all(|p| {
+                p.input.iter().zip(bounds).all(|(v, m)| v <= m) && p.value == cost(&p.input)
+            }));
+            for n in [1, 3, 4, 17, 60, 131, 333, 699] {
+                let short = run(n);
+                assert_eq!(short.model.observations(), &rows[..n]);
+                let best = rows[..n].iter().min_by_key(|p| p.value).unwrap();
+                assert_eq!((&short.input, short.value), (&best.input, best.value));
+            }
+            // An inclusive ceiling stops on its first measurement.
+            let hit = rows.iter().position(|p| p.value <= long.value).unwrap();
+            let stopped = minimize(bounds, 700, Some(long.value), |x| Ok(cost(x))).unwrap();
+            assert_eq!(stopped.model.observations(), &rows[..=hit]);
+        }
+    }
+}
+
+#[test]
+fn region_searches_exhaust_small_boxes_and_stop_on_any_failed_call() {
+    for bounds in [
+        &[6u128, 5][..],
+        &[2, 0, 3, 4],
+        &[1; 6],
+        &[1, 2, 0, 1, 2, 1, 1],
+    ] {
+        let size = bounds.iter().map(|m| m + 1).product::<u128>() as usize;
+        let run = minimize(bounds, size + 9, None, |x| Ok(1 + noise(x))).unwrap();
+        assert_eq!((run.stop, run.evaluations), (Stop::Exhausted, size));
+        for n in 1..=size {
+            let mut calls = 0;
+            let error = minimize(bounds, size, None, |x| {
+                calls += 1;
+                if calls == n {
+                    Err("stop".into())
+                } else {
+                    Ok(1 + noise(x))
+                }
+            });
+            assert!(error.is_err());
+            assert_eq!(calls, n);
         }
     }
 }

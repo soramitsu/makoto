@@ -1,11 +1,14 @@
 //! Run with `cargo run --release --locked -p makoto-learn --example minimize`.
 //! Both policies see the same hidden shifts. Times include search and the
 //! cheap Rust objective, excluding compilation and the checks after each run.
-//! Append `-- --ranges` for deterministic first-hit trials across widths.
+//! Append `-- --ranges` for deterministic first-hit trials across widths,
+//! or `-- --landscapes` for difficult objectives in up to 128 dimensions.
 use makoto_learn::minimize::minimize;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+#[path = "minimize/landscapes.rs"]
+mod landscapes;
 #[path = "minimize/ranges.rs"]
 mod ranges;
 
@@ -132,13 +135,16 @@ fn wells(x: u128, center: u128, max: u128) -> u128 {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    if let Some(arg) = args.next() {
-        if arg == "--ranges" && args.next().is_none() {
-            return ranges::run();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["--ranges"] => return ranges::run(),
+        ["--landscapes"] => return landscapes::run(),
+        ["--landscapes", "--times"] => return landscapes::times(),
+        _ => {
+            eprintln!("usage: minimize [--ranges | --landscapes [--times]]");
+            std::process::exit(2);
         }
-        eprintln!("usage: minimize [--ranges]");
-        std::process::exit(2);
     }
     println!("family,policy,at_most,cases,hits_8,hits_16,hits_32,hits_64,mean_calls,median_ns");
     compare("distance128", [u128::MAX], 1 << 108, |x, c| {

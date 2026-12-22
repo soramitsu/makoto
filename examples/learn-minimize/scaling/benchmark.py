@@ -174,6 +174,12 @@ def solve(solver, trial, d, seed):
         raise ValueError(solver)
 
 
+def sources(folder):
+    """List a version's solver modules, relative to its source directory."""
+    modules = sorted(p for p in (folder / "minimize").glob("*.rs") if p.name != "tests.rs")
+    return ["minimize.rs", *(str(p.relative_to(folder)) for p in modules)]
+
+
 def run_case(d, f, instance, scaled=False, budget=1024, trace=None):
     problem = suite.get_problem_by_function_dimension_instance(f, d, instance)
     seed = d * 100000 + f * 100 + instance
@@ -222,7 +228,7 @@ def main():
     args = parser.parse_args()
     cases = sorted(set(itertools.product(args.dimensions, args.functions, args.instances)),
                    reverse=True)
-    for file in (SOURCE, SOURCE.with_suffix("") / "block.rs", HERE / "bridge.rs"):
+    for file in (*(SOURCE.parent / name for name in sources(SOURCE.parent)), HERE / "bridge.rs"):
         print(file.name, "SHA-256", hashlib.sha256(file.read_bytes()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / "learn.so")
