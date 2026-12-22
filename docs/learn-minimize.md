@@ -62,9 +62,10 @@ noisy or expensive experiments to a compiler tool.
   [Tang, Kudva and Paulson, AISTATS 2026](https://proceedings.mlr.press/v300/tang26c.html)
   learn curvature in low-dimensional subspaces. Together these results
   argue for testing simple local models before fitting all interactions.
-  Learn uses one-dimensional models for small boxes and joint steps in
-  shuffled groups of coordinates for larger boxes. A rotated cost surface
-  tests whether these groups capture enough of the interactions.
+  Learn combines joint steps in shuffled groups of coordinates with
+  one-dimensional models of each coordinate. It switches between them by
+  their measured gain per call. A rotated cost surface tests whether
+  these simple models capture enough of the interactions.
 * [Malherbe and Vayatis, ICML 2017](https://proceedings.mlr.press/v70/malherbe17a.html)
   analyze sequential optimization under a Lipschitz condition, a bound on
   how quickly the objective changes with distance. [Almasi, Anahideh and
@@ -96,7 +97,7 @@ test the particular heuristic implemented in Makoto.
    midpoint and the all-low and all-high corners. It never forms the product
    of the widths. Each call adds one input and its measured score to the
    model. The best input changes only on a strict improvement.
-3. For fewer than eight movable coordinates, search along a line through
+3. For one movable coordinate, search along a line through
    the best input. Use the last 64 observations and the incumbent, keeping
    only points whose other coordinates match. Test missing endpoints. For a gap of width `w`
    between measured costs `a` and `b`, imagine descending from both ends
@@ -108,7 +109,7 @@ test the particular heuristic implemented in Makoto.
    also propose a step on smooth objectives. Periodically, or if the line
    runs out of proposals, rank eight candidates by predicted cost and
    distance from the same recent observations.
-4. With eight or more movable coordinates, [shuffle them into groups](../crates/makoto-learn/src/minimize/block.rs)
+4. With two or more movable coordinates, the block fit [shuffles them into groups](../crates/makoto-learn/src/minimize/block.rs)
    of up to eight on the first pass and four thereafter. Probe each
    coordinate once from the same measured point, even if a probe wins.
    Estimate a slope along each axis relative to its span. Try moving
@@ -202,10 +203,7 @@ test the particular heuristic implemented in Makoto.
      one third of the movable axis count rounded down, clamped to
      16–96 evaluations and counted from the start of the run.
      For intervals shorter than 96 calls, halve up to twelve times.
-     At sixteen intervals, resume the interrupted block fit with its
-     own best point, axis order and random stream. Both searches
-     share the observation log and duplicate checks. The result is the
-     best point measured on either path.
+     The region search in step 5 decides when to leave these steps.
    * At the 96-call limit, keep the coordinate search and normally
      halve up to ten times. Compare the cost range on calls 14–48
      with the largest initial probe response. If the range exceeds
@@ -896,7 +894,43 @@ test the particular heuristic implemented in Makoto.
    A repeated regular proposal or zero direction in a completed batch ends
    the joint search and restores local fitting. The search can stop
    anywhere in a group. Only measured candidates can win.
-5. A hash table maps each weighted sum of offsets modulo 2¹²⁸ to
+5. With 2–287 movable coordinates, a [region search](../crates/makoto-learn/src/minimize/regions.rs)
+   uses the block fit as one of its moves. The fit usually probes within
+   a twentieth of a span of its best input, so on its own it tends to
+   stay in the well it starts in. The region search adds three moves.
+
+   * **Search single axes.** Keep the measured costs along each axis
+     through the best input. Between two neighbors, descend from both
+     at a rate taken from the nearby slopes. The two descents meet at
+     the lowest cost those slopes allow. The steepest slope on the axis
+     also counts, scaled by the width of the interval over the widest
+     one. An unmeasured end is probed two thirds of the way out.
+     Evaluate the point with the largest predicted gain over all axes,
+     so an axis without any response costs nothing further. When
+     the best input moves, carry the costs over as if the axes added
+     up. Drop them on an axis if a new measurement misses the
+     prediction by more than 0.3 of that axis's cost range. Each axis
+     keeps at most 64 points.
+   * **Follow a valley.** After each pass over the groups, extend the
+     move from an earlier best input to the current one. Both lie on the
+     floor of a narrow valley, while a group step crosses it. Double
+     the move while the cost falls, then fit a parabola, for at most
+     three calls.
+   * **Open another region.** Compare the best cost whenever the calls
+     spent in a region double. If the latest half brought at most 1% of
+     the region's improvement, descend from a new uniform point. After
+     that region also stalls, return to the best input overall. Then
+     keep alternating.
+
+   Measured gain per call picks the next move. With up to 16 axes the
+   search opens with 2(D + 1) calls on single axes. In larger boxes it
+   starts with the block fit, since that many calls would delay
+   the descent on a smooth cost. After a pass that adds at most an eighth
+   of the improvement so far, it tries single axes for 2(D + 1) calls.
+   They continue for as many again while they beat the last pass. Each
+   later pass competes with the last axis search in the same way. No rule
+   looks at the budget, the ceiling or the kind of objective.
+6. A hash table maps each weighted sum of offsets modulo 2¹²⁸ to
    an initial slot for duplicate detection. The weights are successive odd
    integers starting at one. For N equal spans, the initial midpoint
    and corner keys use the sum of the weights, N². For a changed group,
@@ -920,7 +954,7 @@ test the particular heuristic implemented in Makoto.
    produce an unseen point or detect exhaustion. On a supplied
    pool, start with row zero and update the nearest measured neighbor
    of every unused row after each call.
-6. The interpreter evaluates every selected point. A failed call aborts.
+7. The interpreter evaluates every selected point. A failed call aborts.
    Only a measured hit, the output type minimum, exhaustion or the budget
    ends a successful search for a low value. With a requested ceiling,
    missing it produces a report and status 1.
@@ -980,11 +1014,23 @@ cargo run --release --locked --offline -p makoto-learn --example minimize -- --r
     python3 -S examples/learn-minimize/scaling/ranges.py -
 ```
 
-At the 90% target, Learn reached all 384 one-dimensional wells but
-only 24 of 448 eight-dimensional wells. The eight-dimensional ridge
-gave 364 hits and the terraced objective gave 448. The hidden point
-was found only on the eight-bit domain, where 256 distinct queries
-cover every possible input.
+At the 90% target, Learn reached all 384 one-dimensional wells, 344 of
+448 eight-dimensional wells and 418 of 448 ridges. The terraced objective
+gave 448 of 448. The previous solver reached 24 wells and 364 ridges. The
+hidden point was found only on the eight-bit domain, where 256 distinct
+queries cover every possible input.
+
+A second benchmark covers [30 landscapes and two hopeless controls](../examples/learn-minimize/scaling/regions/README.md)
+on 2 to 128 axes with up to 1,024 calls, including rotated valleys,
+deceptive basins, jumps, plateaus and interacting axes. Eight of the
+formulas were run only once, after the last change to the solver. On
+those 1,296 cases Learn closed 90% of the gap on 1,046, the previous
+solver on 970 and uniform random search on 346. The report lists where
+the new search does worse.
+
+```sh
+cargo run --release --locked --offline -p makoto-learn --example minimize -- --landscapes > landscapes.csv
+```
 
 ## Results under a 64-call budget
 
@@ -1005,15 +1051,17 @@ compilation, proof replay, interpreter overhead and post-run assertions.
 | Problem and acceptance criterion | Hits by 16, Learn / random | Hits by 64, Learn / random | Mean calls, Learn / random |
 | --- | ---: | ---: | ---: |
 | Full `u128` absolute distance ≤ 2¹⁰⁸ | 64 / 0 | 64 / 0 | 4.00 / 64.00 |
-| Three `u32` axes, sum of distances ≤ 2²⁷ | 58 / 0 | 64 / 1 | 13.12 / 63.69 |
-| Two `u32` axes, rotated quadratic ≤ 2⁵⁵ | 7 / 1 | 64 / 4 | 31.81 / 62.17 |
+| Three `u32` axes, sum of distances ≤ 2²⁷ | 10 / 0 | 64 / 1 | 23.45 / 63.69 |
+| Two `u32` axes, rotated quadratic ≤ 2⁵⁵ | 29 / 1 | 64 / 4 | 21.03 / 62.17 |
 | Four unequal wells on a `u32` ring, cost ≤ 2²³ | 64 / 5 | 64 / 12 | 11.72 / 57.25 |
 | One hidden `u32` input, exact match | 0 / 0 | 0 / 0 | 64.00 / 64.00 |
 
 The thresholds are in each objective's own units. The rotated quadratic
 uses `(dx + dy)² + 4(dx − dy)²`. The four wells are equally spaced but
 only the deepest can meet the target. The absolute-distance family is a
-particularly favorable match to the line model. Varying shifts within five
+particularly favorable match to the line model. The previous solver took
+13.12 calls on the three separate axes, where its fixed cycle of line
+searches is close to ideal, and 31.81 on the rotated quadratic. Varying shifts within five
 families gives a regression benchmark, with limited evidence about other
 objectives. For a comparison with five other solvers on 24 function
 families, see the [20 to 640 dimension scaling study](../examples/learn-minimize/scaling/README.md).

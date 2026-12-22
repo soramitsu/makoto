@@ -1,5 +1,8 @@
 # How does integer width affect the first satisfactory input?
 
+> This page describes the solver at commit `f477f622`. The current solver
+> hits [2,042 of these cases](../regions/README.md#integer-benchmark).
+
 With a 256-call limit, Learn closed **90% of the starting gap on 1,668 of
 2,496 cases**. Uniform random search reached the same target on 753.
 The landscape mattered more than width in this sample. Learn hit all
@@ -10,17 +13,20 @@ a guarantee for arbitrary functions.
 
 ## Reproduce
 
-Run from the repository root. The [Rust example](../../../../crates/makoto-learn/examples/minimize/ranges.rs)
+Run from the repository root. The first command checks out the solver
+that produced this archive. The [Rust example](../../../../crates/makoto-learn/examples/minimize/ranges.rs)
 calls the production [minimizer](../../../../crates/makoto-learn/src/minimize.rs).
 The [reader](../ranges.py) uses the Python standard library. To check
 the [archived trials](trials.csv.gz) alone, run the last command.
 
 ```sh
 work=$(mktemp -d)
-cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges > "$work/trials.csv"
+git worktree add --detach "$work/makoto" f477f622
+(cd "$work/makoto" && cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges) > "$work/trials.csv"
 gzip -dc examples/learn-minimize/scaling/ranges/trials.csv.gz | cmp - "$work/trials.csv"
 python3 -S examples/learn-minimize/scaling/ranges.py "$work/trials.csv"
 python3 -S examples/learn-minimize/scaling/ranges.py
+git worktree remove "$work/makoto"
 ```
 
 The two runs on aarch64-apple-darwin with rustc 1.95.0 produced identical
