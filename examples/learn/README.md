@@ -33,12 +33,15 @@ describe their respective fits.
 ## Use your own functions
 
 Start with an editable standalone package without dependencies, a source pin
-or a generator. Declare two distinct public, total, pure functions in the same
-module with postconditions in the sealed `.spec.mkt` file. Use `--item` for
-the reference implementation and `--as` for the function to replace. Both
-must already pass the compiler, including its policy for positive and negative
-contract examples. A wrapper that calls the reference is often enough to get
-started. These two examples use specialized models. See the
+or a generator. Use `--item` for a public, total, pure reference function
+with a sealed contract and checked examples. Omit `--as` to add a function
+with the suffix `_learned` to the output package. To choose a name, pass
+`--as` with a fresh name in the same module. To specify the contract
+yourself, use the name of a second checked function with the same signature.
+For [labeled examples](../../docs/learn.md#learn-from-input-and-output-examples)
+you can start directly from a JSON file without a reference function.
+
+These two examples use specialized models. See the
 [learning guide](../../docs/learn.md) for automatic selection across affine
 models, decision trees and ReLU networks, including record and array inputs.
 

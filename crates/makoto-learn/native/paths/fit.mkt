@@ -22,10 +22,11 @@ fn consistent(samples: &[Selection; TRAIN_ROWS], labels: &[u32; TRAIN_ROWS],
     fits
 }
 
-// Enumerate one position per read scalar in mixed radix order.
+// Try one position per scalar first, then let each scalar in turn
+// supply a second position. Only unresolved outputs enter later passes.
 // A failed search returns no model, including on count overflow.
 fn fit(samples: &[Selection; TRAIN_ROWS], labels: &[u32; TRAIN_ROWS],
-       limits: &[u64; FIELDS]) -> Option<Model> {
+       limits: &[u64; FIELDS], widen: bool) -> Option<Model> {
     if READ_COUNT == 0 { return None; }
     let fields = READS;
     let mut widths = [0usize; READ_COUNT];
@@ -53,29 +54,52 @@ fn fit(samples: &[Selection; TRAIN_ROWS], labels: &[u32; TRAIN_ROWS],
     let blank = Selection { values: [0; READ_COUNT] };
     let mut model = Model { masks: [blank; 32], table: [0; TRAIN_ROWS] };
     let mut pending = 0xffffffffu32;
-    for t in 0usize..candidates {
-        let mut code = t;
-        let mut mask = blank;
-        for j in 0usize..READ_COUNT {
-            let radix = widths[j];
-            if radix == 0 { return None; }
-            let shift = (code % radix) as% u32;
-            if shift >= 64 { return None; }
-            mask.values[j] = 1u64 <<% shift;
-            code = code / radix;
+    let mut table = [0u32; TRAIN_ROWS];
+    for pass in 0usize..(READ_COUNT + 1) {
+        let mut extra = READ_COUNT;
+        let mut trials = candidates;
+        if pass != 0 {
+            extra = pass -% 1;
+            if extra >= READ_COUNT { return None; }
+            let width = widths[extra];
+            if width <= 1 { continue; }
+            trials = candidates *% width;
+            if trials / width != candidates { return None; }
         }
-        let mut table = [0u32; TRAIN_ROWS];
-        let fits = consistent(&samples, &labels, &mask, &mut table, cases, pending);
-        if fits != 0 {
-            for b in 0usize..32 {
-                if fits & (1u32 <<% (b as% u32)) != 0 { model.masks[b] = mask; }
+        for t in 0usize..trials {
+            let mut code = t;
+            let mut mask = blank;
+            for j in 0usize..READ_COUNT {
+                let radix = widths[j];
+                if radix == 0 { return None; }
+                let shift = (code % radix) as% u32;
+                if shift >= 64 { return None; }
+                mask.values[j] = 1u64 <<% shift;
+                code = code / radix;
             }
-            for k in 0usize..cases {
-                if k >= TRAIN_ROWS { return None; }
-                model.table[k] = model.table[k] | (table[k] & fits);
+            if extra < READ_COUNT {
+                if code >= 64 { return None; }
+                let bit = 1u64 <<% (code as% u32);
+                if bit <= mask.values[extra] { continue; }
+                mask.values[extra] = mask.values[extra] | bit;
             }
-            pending = pending & (!fits);
-            if pending == 0 { return Some(model); }
+            let fits = consistent(&samples, &labels, &mask, &mut table, cases, pending);
+            if fits != 0 {
+                for b in 0usize..32 {
+                    if fits & (1u32 <<% (b as% u32)) != 0 { model.masks[b] = mask; }
+                }
+                for k in 0usize..cases {
+                    if k >= TRAIN_ROWS { return None; }
+                    model.table[k] = model.table[k] | (table[k] & fits);
+                }
+                pending = pending & (!fits);
+                if pending == 0 { return Some(model); }
+            }
+        }
+        if pass == 0 {
+            if !widen { return None; }
+            cases = cases *% 2;
+            if cases == 0 || cases > TRAIN_ROWS { return None; }
         }
     }
     None

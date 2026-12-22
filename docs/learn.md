@@ -8,13 +8,115 @@ explain when a small evaluation budget works.
 
 For sensor recordings, the [Rust extrema API](learn-extrema.md) can search
 under a read budget, learn a stopping threshold, or scan for sustained
-peaks and dips. Try the [Kepler, Parkfield and EEG benchmarks](learn-extrema-open.md)
-or the [synthetic recordings](learn-extrema.md#synthetic-recordings).
+peaks and dips. Try the [Kepler, Parkfield and EEG benchmarks](learn-extrema-open.md),
+compare [learned search on unseen recordings](learn-extrema-transfer.md),
+test [multiscale search across earthquakes](learn-extrema-earthquakes.md)
+or explore [synthetic recordings](learn-extrema.md#synthetic-recordings).
 
-To synthesize code, `kamotsu learn --as` runs a checked function on typed inputs, fits several models
-to its outputs and emits a replacement body for a second function. The output
-is a new source package with a `learn.json` report. You can inspect the code,
-run the ordinary test suite and use the function without an inference library.
+`kamotsu learn` can fit a function from **labeled examples** or by **running
+a checked Makoto function**. Both produce a separate source package with a
+public function, a sealed specification and a `learn.json` report. The
+generated code runs without the learner or the training file.
+
+## Learn from input and output examples
+
+Run this from the repository root with the [five calibration pairs](../examples/learn-general/calibration.json).
+The last value in each row is the answer. The learner reads only this
+table and creates a new library without loading the photometry package.
+
+```sh
+cargo build --locked -p kamotsu
+tool="${CARGO_TARGET_DIR:-target}/debug/kamotsu"
+out="$(mktemp -d)"
+"$tool" learn --examples examples/learn-general/calibration.json --max-error 1 \
+    --as model::predict --out "$out/fit"
+cat "$out/fit/src/model.mkt" "$out/fit/src/model.spec.mkt"
+"$tool" --package "$out/fit" test
+```
+
+The affine fit computes `2 * x0 + 10`. Three answers are exact and two
+differ by one. The command checks every supplied answer by running the
+generated code. **Agreement on a table gives no guarantee on unseen rows.**
+
+Use `--examples` for labeled data and `--inputs` for inputs whose answers
+should come from a teacher. A table accepts 1 to 65,536 distinct inputs,
+up to 16 MiB. Use JSON integers or booleans. Each row must have the same
+number of inputs (1–16) and outputs (1–8). Duplicate inputs, conflicting
+answers, fractional numbers and out-of-range values are errors.
+
+| Row | Meaning |
+| --- | --- |
+| `[3, 7]` | One input, answer 7 |
+| `[3, 4, 7]` or `[[3, 4], 7]` | Two inputs, answer 7 |
+| `{"inputs":[3,4],"output":[7,12]}` | Two inputs, two outputs |
+| `[true, false]` | Boolean input and answer |
+
+The generated function takes scalar arguments `x0`, `x1`, … in column
+order. Multiple answers form one fixed array. The learner infers the
+smallest supported integer type covering each input column and a single
+type covering all output values. Nonnegative columns use unsigned types.
+To define a wider domain, wrap the rows in an object and specify types.
+
+```json
+{
+  "input_types": ["u8", "u16"],
+  "output_type": "u16",
+  "examples": [
+    [[0,0], [0,0]], [[1,0], [0,1]],
+    [[0,1], [1,0]], [[1,1], [1,1]]
+  ]
+}
+```
+
+Each type field is optional. Use `bool`, `u8`, `u16`, `u32`, `i8`, `i16`
+or `i32`. Boolean outputs require exact matches. The default error budget
+is zero. Use `--architecture` and `--optimize` to guide the numeric
+search. Tables use static selection. Teacher queries, native timing,
+structured encoders and equivalence proofs require a teacher.
+
+Without a `Kamotsu.toml` Kamotsu creates a standalone library. The default
+name is `model::predict`. In an existing editable package, select an owned
+module with `--as`. An explicitly named, already declared target supplies
+its own signature and contract. Use the ordinary coordinate order for
+array and record fields. The report records the file digest, the ordered
+input and label digests, and the measured errors.
+
+## Learn from a function without writing a wrapper
+
+With the same shell variables, ask Kamotsu to run the calibration function
+on all 256 byte values and add `calibration::corrected_learned` to the copy.
+
+```sh
+"$tool" --package examples/learn-general learn \
+    --item calibration::corrected --max-error 1 \
+    --selection static --out "$out/calibration"
+cat "$out/calibration/src/calibration.mkt" "$out/calibration/learn.json"
+```
+
+Use `--samples 32` for a repeatable subset or `--probes 32` for adaptive
+queries. Omit `--as` for the suffix `_learned`, or choose a new name in
+the same module with `--as calibration::fast`. If the default name is
+taken, provide `--as` explicitly. The input files stay unchanged.
+
+### What the generated specification covers
+
+`generated_target.contract` in `learn.json` describes a newly added function.
+
+| Value | What the compiler checks |
+| --- | --- |
+| `teacher` | The original contract and its examples, copied to the new name for zero error, guarded lookup, and structured or variable-size input modes |
+| `bounded-formula` | For a fixed numeric teacher with a single integer postcondition of the form `ensures result == expression`, the result stays within the requested positive error of that expression |
+| `observations` | For labeled data and other fixed numeric approximations with positive error, the specified result bounds at up to four evenly spaced rows in observation order |
+
+The last mode includes the selected input values and result bounds in
+the public source. A stricter package policy can require more than four
+rows. Supply enough distinct observations to meet its minimum example
+counts. When the budget allows every value of the first output for a
+negative example, the specification fixes one prediction there so the
+compiler can check a forbidden outcome. All modes separately replay
+the emitted code on **every** observation. Supply a predeclared target
+when callers need a specific contract. A review pin on an existing package
+must match both sides, so adding a declaration changes that review.
 
 ## Try an example
 
@@ -196,12 +298,14 @@ cargo test --locked --release -p kamotsu --test learn
 
 ## Define what a replacement may do
 
-Start with an editable standalone package without dependencies, a source pin
-or a generator. Choose two distinct public, total functions in the same
-module with matching signatures and sealed postconditions. Both functions and
-their positive and negative contract examples must already pass the compiler.
-The `--item` function is the teacher. The `--as` function can initially call it.
-Write the behavior callers can rely on in the latter's specification.
+For a teacher or an existing target, start with an editable standalone
+package without dependencies, a source pin or a generator. The teacher
+must be a checked, public, total function with sealed postconditions.
+Kamotsu can [generate a new target](#learn-from-a-function-without-writing-a-wrapper).
+To control its contract, declare a second public, total function in the same
+module with a matching signature and sealed postconditions. Both functions
+and their positive and negative contract examples must already pass the
+compiler. The `--as` function can initially call the `--item` function.
 
 For ordinary return types the entire call graph must be pure. For owned
 node results, Makoto 0.2 code may also allocate and build local vectors.
@@ -226,6 +330,8 @@ allowed. The teacher's actual execution supplies the training label.
 
 ## Describe the input domain
 
+For `--item`, choose how to query the teacher. For labeled data, see
+[learning from examples](#learn-from-input-and-output-examples).
 Numeric learning accepts values and shared references with no preconditions.
 For `&mut` arguments, see [mutable synthesis](#synthesize-a-mutable-transition).
 It handles `bool`, signed and unsigned integers of 8, 16 and 32 bits, nonempty
@@ -2143,13 +2249,173 @@ shared-period learner when the clock supports that assumption. Even
 a minimum model need not identify a unique sensor, physical clock or
 forecast. See the [worked example](../examples/learn-iterate/wide-search/README.md#example).
 
+#### Learn with polynomial running time
+
+For a single autonomous trajectory, start with
+[`layer::learn`](../examples/learn-iterate/wide-search/layer/README.md).
+Let L be the log length and C the number of sensor slots. Give the
+learner L visits and L × C parent indices. Set `fast` to `true`.
+The last three arguments are erased proof values for a competing
+explanation, as in the [worked example](../examples/learn-iterate/wide-search/layer/README.md#an-example-with-a-hidden-phase).
+
+```makoto
+let m = layer::learn(&log, &mut path, &mut sensor, &mut parents, true, [], [], none);
+```
+
+| Condition | Method and guarantee |
+| --- | --- |
+| Every positive window spans at least as many delays as the maximum number of disjoint readings | [`freefit::learn`](../examples/learn-iterate/wide-search/free/README.md) constructs a minimum cycle or excludes the cap in O(L²) time with L scratch indices. |
+| Every delay is fixed | The layered pass follows a single path per candidate. There is no ambiguity from merging paths. |
+| Mixed windows | The layered pass costs O(L² + L C⁴) word operations. A merge may forget how readings were assigned to states. |
+| Ambiguity with a short window | [`split::learn`](../examples/learn-iterate/wide-search/layer/split/README.md) can resolve more cases with another L samples of scratch space and at most O(L²) layered passes. |
+
+For workloads that mix immediate fits and late decisions, use
+[`probe::learn`](../examples/learn-iterate/wide-search/layer/split/probe/README.md)
+with the same arguments as `split::learn`. It tries at most 2L exact
+row attempts before the layered and split passes and up to 32L more
+if both passes still leave the log undecided. The overall running
+time remains polynomial. On the [five-reading test set](../examples/learn-iterate/wide-search/layer/split/probe/README.md#direct-independent-comparison)
+the layered pass decided 57,369 cases, splitting decided 58,941
+and the bounded solver decided all 59,049. A 14-reading example in
+the same package still exhausts both budgets.
+
+For that example and other very long gaps, use
+[`capped::learn`](../examples/learn-iterate/wide-search/layer/split/probe/capped/README.md). A model with at most C states
+can reach every possible destination within the first C allowed
+delays. The proof accounts for the initial transient and the
+cycle. It shortens only the selected arrival and leaves later
+observations unchanged. Supply L scratch samples in `copy`.
+
+```makoto
+let r = capped::learn(&log, &mut path, &mut sensor, &mut parents, &mut copy, [], [], none);
+```
+
+When C disjoint observations force all C states to be used,
+[`bands::learn`](../examples/learn-iterate/wide-search/layer/bands/README.md) can instead narrow a noisy reading
+by intersecting it with each packed reading. It takes an additional
+L scratch indices after `copy`. Both methods cost at most
+O((1 + L C)(L² + L C⁴)) word operations for positive L and C.
+They resolve more cases in polynomial time. Neither promises to
+decide every combination of hidden states, sensors and delays.
+
+The [delay benchmark](../examples/learn-iterate/wide-search/layer/split/probe/capped/bench/README.md)
+checks 455,961 log and cap pairs against independent successor
+tables. It resolves all 64 previously open cases in that set.
+The [band benchmark](../examples/learn-iterate/wide-search/layer/bands/bench/README.md)
+checks a different family with signed intervals and point values.
+It resolves 588 previously open cases out of 1,024. For a workload
+dominated by immediate fits, the cheaper initial search in
+`probe::learn` remains useful.
+
+When adjacent readings reveal the order of uncertain positions,
+[`blocks::learn`](../examples/learn-iterate/wide-search/layer/blocks/README.md)
+tries to arrange a minimum cycle directly. It assigns disjoint
+readings to compatible prefix positions, uses unit transitions to
+orient pairs and verifies the resulting path. It needs L scratch
+indices and costs O(L²) time, even with many ambiguous pairs.
+
+For harder logs [`pairs::learn`](../examples/learn-iterate/wide-search/layer/split/probe/capped/pairs/README.md)
+tries this construction and the one-window pass first. If both
+leave the log undecided, each representative of the first arrival
+can choose its own second window. After a fit with k states, later
+branches need only rule out models through k − 1. This takes two
+L-row scratch logs and up to L C parent indices.
+
+```makoto
+let r = pairs::learn(&log, &mut path, &mut sensor, &mut parents,
+                     &mut outer, &mut inner, [], [], none);
+```
+
+The worst-case cost is O((1 + L C)² (L² + L C⁴)) word operations,
+independent of the widths of the time windows. The
+[two-window benchmark](../examples/learn-iterate/wide-search/layer/split/probe/capped/pairs/bench/README.md)
+checks fits and exclusions against an independent cycle enumeration.
+The one-window pass decided 3,832 of 4,000 cases, the cycle pass
+added 11 fits, and the second window added 22 fits and 135 exclusions.
+In the timing runs, `ticket::learn` was faster on the early
+fit and one constrained late fit. The new solver was faster on
+the hard exclusion and the fit solved by cycle construction.
+
+If a later run reveals the order of earlier readings, try
+[`phase::attempt`](../examples/learn-iterate/wide-search/layer/phase/README.md).
+For example, a marker and four broad intervals can admit 24 different
+orders. A later run of four consecutive distinct values between
+markers can determine that order. The solver processes the log
+backward to avoid committing to the first admissible delay at each
+mask. One suffix pass costs O(L k) for the k-state candidate.
+With bounded alignment passes the cycle attempt costs O(L² k).
+It verifies any new fit against the original log at the proven
+minimum. For the two-window fallback, keep the same scratch
+buffers as `pairs::learn` and call `phase::learn`. The
+[native comparison](../examples/learn-iterate/wide-search/layer/phase/bench/README.md)
+recovered all 1,280 minimum cycles. This includes 30 cases left
+open by the two-window search.
+
+```makoto
+let r = phase::attempt(&log, &mut path, &mut sensor, &mut parents, [], [], none);
+```
+
+To rule out a state cap across fixed delays, use the
+[stride filter](../examples/learn-iterate/wide-search/layer/stride/README.md).
+For instance, a zero and a one separated by two exact gaps of
+one and two ticks cannot be on the same three-cycle once the
+transient is over. This remains true if the middle observation is
+masked. A different run can exclude each other candidate period.
+The filter costs O(L C) word operations and C bands and indices.
+
+```makoto
+let ruled_out = stride::excludes(&log, &mut sensor, &mut marks, [], [], none);
+```
+
+A false result is inconclusive. `stride::attempt` combines the
+filter with cycle fitting and a search over possible returns to
+a nonzero state. `stride::learn` adds the two-window fallback.
+Use the same buffers as the corresponding `phase` entry points.
+For example, `0, 1, 2, 1, 2, 1` at unit delays needs three
+states. The first is transient and the last two form a cycle.
+The [runnable examples](../examples/learn-iterate/wide-search/layer/stride/src/stride.mkt)
+also cover a return inferred across an unknown delay.
+
+On valid inputs with adequate space, status 1 excludes every model
+through C and status 2 supplies a minimum fit. Status 3 leaves the
+question open. Status 0 indicates invalid input or a failed check.
+If a search budget is available, `layer::finish` retries undecided
+logs with the exact enumerator. It can still exhaust the budget.
+[Encoding binary common superstring](../examples/learn-iterate/wide-search/superstring/README.md)
+shows why a polynomial solver that always decides the general case
+would imply P = NP.
+
 #### Prove a minimum hidden model or exclude an entire size range
 
-Use [`refute::learn`](../examples/learn-iterate/wide-search/complete/README.md)
-for the same autonomous joint fitting problem with independent
-elapsed-time windows. At unit gaps the sequence `0, 0, 1` needs
+[`stream::learn`](../examples/learn-iterate/wide-search/stream/README.md)
+proves minimum size or excludes all sizes through the sensor cap
+in **linear workspace**. At unit gaps the sequence `0, 0, 1` needs
 three states. The first two states both emit zero, yet the update
 has to distinguish them to reach one on the next tick.
+
+```makoto
+let m = stream::learn(&log, &mut path, &mut sensor, &mut ids, fuel, true);
+```
+
+Give `path` and `ids` one slot per reading. The caller sets `fuel`
+in row attempts. Status 1 proves rejection through the cap. Status 2
+supplies a minimum-size model. Status 3 means the work budget ran
+out. Status 0 indicates an invalid input or failed check. Code that
+needs the minimum-size inequality for a particular rival can pass its
+path, sensor and model as erased proof arguments to `stream::certify`.
+The [unit-gap bound](../examples/learn-iterate/wide-search/unit/README.md)
+can skip sizes even when many readings have the same value.
+
+[`ticket::learn`](../examples/learn-iterate/wide-search/stream/replay/README.md)
+first checks whether disjoint readings after whole cycles rule out
+every possible period. `ticket::verify` checks an existing witness
+and replays just the smaller sizes. The [comparison](../examples/learn-iterate/wide-search/stream/bench/README.md)
+includes a rejection using 752 bytes of buffer fields, where storing
+every branch took another 16,777,088 bytes. Runtime can still grow
+exponentially.
+
+To retain the individual rejected branches, use
+[`refute::learn`](../examples/learn-iterate/wide-search/complete/README.md).
 
 ```makoto
 let m = refute::learn(&log, &mut path, &mut sensor, &mut ids, &mut cells, true);
@@ -2285,6 +2551,7 @@ reach 255. The cleanup work depends on who owns the nodes.
 | [Owned tree with checked cleanup](../examples/learn-stack-drain/README.md) | `forest::full`, `forest::fast`, `forest::right_first`, `forest::dispose` | Supply an erased upper bound on the entire height, including skipped subtrees |
 | [Reusable `Box<Tree>` pool](../examples/learn-stack-reuse/README.md) | `pool::join`, `pool::consume` | Reserves one free box per parent and reclaims cleared nodes through their own links |
 | [Compact records in an arena](../examples/learn-stack-arena/README.md) | `arena::run` | Reserves space in an existing pool, uses two slices for traversal, erases the reservation and restores the cursor |
+| [Shared subtrees in a forward-linked DAG](../examples/learn-stack-dag/README.md) | `dag::predict` | Computes each node once in reverse order, uses caller-owned storage and clears the workspace on exit |
 | [Borrowed indexed nodes](../examples/learn-stack-visitors/README.md) | `dfs::full`, `dfs::pruned`, `dfs::reverse`, `dfs::compact`, `dfs::stream` | Uses two zeroed `usize` slices with one slot per depth level, restored on return |
 
 The owned visitor can skip accumulation but must still free every box.
@@ -2499,10 +2766,81 @@ The earlier formula still charges its original frontier.
 The [requirement checker](../examples/learn-stack-diagnostics/calls/remaining/README.md)
 verifies how those 3,715 records could share 1,635 independent
 contracts. There are 602 compatible destination groups and 1,033
-individual requirements. The checker takes the greatest retained
-stack and least available caller credit in each group. A bound on
-every matched use would suffice. The missing contracts and live
-stack capacity remain unproved.
+individual requirements. The [extrema proof](../examples/learn-stack-diagnostics/calls/remaining/tight/README.md)
+checks that some use actually attains each limit. For each group,
+the resulting credit and peak inequalities are necessary and
+sufficient for the numeric charges at every assigned use.
+
+The [provider checker](../examples/learn-stack-diagnostics/calls/remaining/contracts/README.md)
+also needs the behavior of each provider. It verifies supplied
+abstract stack programs, including cyclic control flow and return
+permissions. Both replay schedules rejected missing evidence on the
+pinned projection. No authenticated programs were supplied for those
+1,635 requirements. All 3,715 records and live stack capacity remain open.
+
+[`provision::assess`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/README.md)
+accepts a sparse bank. It counts admitted groups and the individual
+uses they cover. A successful accounting pass can leave open groups.
+For the pinned input both schedules report zero admissions and zero
+covered uses. The positive examples use synthetic provider programs.
+
+[`attest::assess`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/README.md)
+authenticates the packet and binds its contents to the typed
+provider and caller tables. [`complete::check`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/closed/README.md)
+additionally requires every group and use to be covered. For this
+projection the expected totals are 1,635 groups and 3,715 uses.
+The verifying key, build and projection identities, generation
+and caller bounds must be independently established. The native
+fixtures have no authority over the pinned XNU image. The
+[evidence review](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/evidence.md)
+records the public sources checked. All 1,635 groups remain open.
+On acceptance, the complete checker's public contract binds every
+caller, payment, incoming state, closure label, receipt and program
+step with depth to the supplied packet bytes.
+
+The [uniform checker](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/README.md)
+gives an alternative if a system-wide provider guarantee is available.
+It proves when a common incoming requirement and a common peak
+fit all residual uses. Computing the two extrema takes one scan,
+and further budget queries are constant time. A shared invariant
+must cover all nested executions, callbacks and reentry, including
+the required behavior on return. The table itself cannot establish
+that invariant. The [pinned run](../examples/learn-stack-diagnostics/calls/README.md#a-common-stack-guarantee)
+found zero minimum credit and 1,488 retained bytes. A shared
+guarantee must therefore require no incoming credit. For a proven
+additional peak P, the room needed at this projection origin is
+1,488 + P bytes. P and actual room are still unknown.
+
+The [separation proof](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/separation/src/separation.proof.mkt)
+keeps those caller requirements fixed. At 1,488 bytes of room,
+a hypothetical zero-extra history fits. A balanced history that
+uses 64 additional bytes fails, then fits at 1,552 bytes. All three
+scenarios have the same caller inventory. To establish a measured
+peak and available room over a set of cases,
+[`space::inspect`](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/README.md)
+pairs each trace with its own capacity, reserved space and incoming
+occupancy. It requires a sample attaining the claimed peak. Applying
+the result to actual providers requires independent evidence for
+the measurements and coverage of all relevant executions.
+
+For a separate answer for each provider, use
+[`groups::inspect`](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/groups/README.md).
+Provide the expected group IDs, their case and trace boundaries
+and the case IDs independently. Only use the output reports on
+success. Peaks, minimum room and shortfalls can have different
+witnesses. The [native example](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/groups/bench/README.md)
+checks every report in a synthetic 1,635-group workload.
+
+To keep the prediction and scratch cleanup inside a region with
+no provider calls, see the [borrowed DAG evaluator](../examples/learn-stack-dag/README.md).
+It requires forward links and caller-provided storage. Provisioning
+and releasing that storage have their own stack requirements.
+[Adaptive prediction](../examples/learn-stack-dag/adaptive/README.md)
+streams unary paths, stops if both channels saturate and switches
+to the DAG implementation at forks. Use `predict` to validate
+every call or `prepare` then `ready` for repeated queries on an
+unchanged graph. The earlier compiled stack result is specific to
+the original DAG routine.
 
 For external providers, see [the boxed-tree example](../examples/learn-stack-plugins/README.md)
 and [the cross-image callback example](../examples/learn-stack-plugins/external/README.md).
@@ -3225,13 +3563,83 @@ mutable argument. The following bounded searches can propose replacement bodies.
   successful exit. The arms can also rejoin at the producer result.
   The proof must reject movement across an invalidating arm effect
   or a final write that changes a live value.
+* [Returning a producer result from one arm](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/weave.rs)
+  lets the other arm finish locally. The first arm can also handle
+  failure before yielding a successful result. Other schedules split
+  the operand reads around the second arm's first statement, or
+  compute a pending update early on just one path while keeping its
+  write in place. Proof checks cover reads moved across either arm's
+  effects, even when both paths eventually write the same field.
+* [Scheduling the predicate input and another result field](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/hinge.rs)
+  keeps the two paths' binary operands independent. On the second
+  path, Learn can save the predicate input and the other result field
+  on opposite sides of the first statement. On the first path it
+  also tries reading the field on success alone. A second pass
+  varies when the expression is calculated relative to the write
+  independently of when the second path saves its operand. The proof must
+  reject a stale predicate input even if the return fields are current,
+  and a stale result even when the final mutable state matches.
+* [Saving the same operand independently on both paths](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/stride.rs)
+  lets the second arm read a projection again after its own effects.
+  Learn can save another result field separately on both paths, move a
+  read or calculation into the second success branch, or move the
+  intervening scalar read around the first statement of that arm.
+  A further pass compares keeping a value local to the first arm
+  with sharing it across both arms. It also places the second arm's
+  calculation on either side of the predicate. The proof checks
+  producer inputs, operand order and returned fields even when the
+  writes leave identical final state.
+* [Separating operand reads from the return calculation](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/inverted.rs)
+  keeps both inverted exits. `lift-result` moves a complete binary
+  expression or one or both operand reads before the last early exit.
+  `recombine-result` reads the operands in either order, together or
+  across the match. It computes the expression in its original operand
+  order at a later point, up to and including the successful exit.
+  The proof must reject a read invalidated by a match arm or final write.
+* [Moving reads around a split return expression](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/inverted/window.rs)
+  reads one operand on each side of the match in either order. The
+  calculation keeps its original operand order. `window-input` moves the
+  producer input or predicate snapshot among those reads. `window-next`
+  computes the pending update earlier and keeps the store after the call.
+  `window-field` interleaves another return field. `window-guard` moves
+  the last early exit into both arms before their effects, allowing
+  either one operand or the whole field to cross the match. Only a
+  plain path or field can be read as the discriminant before that exit.
+  The proof must still establish the original sequence of opaque calls,
+  their inputs, and the current values of every live field.
+* [Moving a second result field independently of a binary operand](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/pivot.rs)
+  lets `refill-field` keep both reads together in the first arm while
+  changing the second arm's reads around its first effect. In
+  `advance-field` the extra read crosses the other operand, the producer,
+  its scalar input or the match. The second arm can take its own fresh
+  copy. With `return-operand` the remaining operand is read at the
+  return. With `success-operand` the expression is evaluated on success
+  just before the write. A write to the operand distinguishes those
+  placements even when the final state agrees. A second pass keeps
+  the first arm fixed. In `split-fill`, the second arm can read the
+  operand and extra field in either order before or after its first
+  effect, or on opposite sides of it. In `fill-order`, the extra read
+  moves to just before the producer or just after the predicate.
+* [Scheduling the first arm around its success test](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/offset.rs)
+  keeps the second arm's operand just before or after its first effect.
+  In `cached-test` the predicate is evaluated among the two result reads
+  and the write is either shared or repeated in the branches.
+  `cached-next` stages the right side of the assignment separately
+  from its write. `cached-input` moves a copy of the predicate input
+  among those reads. `cached-hit` defers reads or a calculation to
+  success. `cached-miss` returns early on failure. Both exits must
+  preserve the write and all uses of the active result fields.
+  A second pass leaves the extra field at the return in one arm.
+  It saves the predicate input (`defer-input`) or pending value
+  (`defer-update`) in its place, also trying a calculation on success
+  (`defer-hit`) or delaying the field in the other arm (`defer-fill`).
 
 All these moves are speculative. The proof rejects changes to opaque call
 arguments, active return payloads or final mutable fields. The scheduler
 never consults a helper implementation.
 
 The [selection loop](../crates/kamotsu/src/commands/learn/synthesis.rs)
-tries at most 2,112 bodies for mutable full-state synthesis. Only the target
+tries at most 3,488 bodies for mutable full-state synthesis. Only the target
 body is editable. The teacher digest and sealed interface must remain
 unchanged. Every measured proposal must pass normal admission, examples,
 tests, the selected all-input proof with zero assumptions and the
@@ -3245,12 +3653,16 @@ The command refuses publication if no proposal qualifies.
 For a focused follow-up, pass a comma-separated list such as
 `--schedule-families snapshot-before-call,guarded-capture,peel-capture`
 to mutable full-state `--synthesize`. Learn takes the bounded list of
-proposals, retains the named families in their original proposal order
-and assigns indices within the filtered list. Each name must occur in
-the proposal list and may appear only once in the option. The report
-records the requested names in `schedule_families`. Use candidate
-digests to identify the same body across different searches. Omitting
-the option runs the full search.
+proposals, retains the requested entries in their original proposal
+order and assigns indices within the filtered list. Append `@N` to
+select just the zero-based proposal N within one family, after body
+deduplication and before filtering or proof. For example,
+`--schedule-families invert-exit@0,recombine-result` keeps the first
+`invert-exit` proposal and all `recombine-result` proposals. Every
+selector must match and selectors cannot overlap. The report records
+the selectors in `schedule_families`. Ordinals can change when schedules
+are added. Use candidate digests to identify the same body across
+searches. Omitting the option runs the full search.
 
 Learn prepares up to four proposals concurrently and joins the workers
 before timing the group in proposal order. For each proved proposal the

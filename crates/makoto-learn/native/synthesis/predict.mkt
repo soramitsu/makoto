@@ -1,0 +1,116 @@
+// A decision list chooses a whole-word regression. Side 0/1 is a low/high
+// prefix of z, side 2/3 is a low/high prefix of y. Side 4 is unconditional.
+const MAX_PIECES: usize = 16;
+const SURFACE: usize = 0;
+const RATIO: usize = 1;
+const SWAPPED: usize = 2;
+const PRODUCT: usize = 3;
+const FEATURE: usize = 4;
+const END_FEATURE: usize = 12;
+
+#[derive(Copy)]
+struct Rule {
+    kind: usize, a: u32, b: u32, gain: u32, bias: u32,
+}
+
+#[derive(Copy)]
+struct Piece { rule: Rule, side: usize, edge: usize }
+
+struct Model {
+    route: Route, calls: usize, used: usize,
+    weights: [u32; 25], pieces: [Piece; MAX_PIECES],
+}
+
+fn constant(word: u32) -> Rule {
+    Rule { kind: FEATURE, a: 0, b: 0, gain: 0, bias: word }
+}
+
+fn empty_model() -> Model {
+    let item = Piece { rule: constant(0), side: 4, edge: 0 };
+    Model { route: empty_route(), calls: 0, used: 0,
+            weights: [0; 25], pieces: [item; MAX_PIECES] }
+}
+
+fn in_piece(side: usize, edge: usize, z: usize, y: usize) -> bool {
+    if side == 4 { return true; }
+    let value = if side < 2 { z } else { y };
+    if side % 2 == 0 { value <= edge } else { value >= edge }
+}
+
+fn power32(x: u32, order: u32) -> u32 {
+    let mut v = 1u32;
+    for i in 0u32..order { v = v *% x; }
+    v
+}
+
+fn feature(kind: usize, z: u32, y: u32) -> u32 {
+    if kind == FEATURE { z }
+    else if kind == 5 { y }
+    else if kind == 6 { z +% y }
+    else if kind == 7 { z -% y }
+    else if kind == 8 { z *% y }
+    else if kind == 9 { z ^ y }
+    else if kind == 10 { z | y }
+    else { z & y }
+}
+
+// Binomial basis for the observed integer grid. At order <= 4 the
+// intermediate product fits u32 on byte coordinates.
+fn basis(x: usize) -> [u32; 5] {
+    let mut values = [1u32; 5];
+    for i in 1usize..5 {
+        values[i] = (values[i - 1] *% ((x +% 1 -% i) as% u32)) / (i as% u32);
+    }
+    values
+}
+
+fn estimate(weights: &[u32; 25], rule: Rule, z: usize, y: usize) -> u32 {
+    if rule.kind == SURFACE {
+        let u = basis(z);
+        let v = basis(y);
+        let mut sum = 0u32;
+        for i in 0usize..25 {
+            sum = sum +% weights[i] *% u[i % 5] *% v[i / 5];
+        }
+        return sum;
+    }
+    let x = z as% u32;
+    let other = y as% u32;
+    let mut value = 0u32;
+    if rule.kind == RATIO || rule.kind == SWAPPED {
+        if rule.b == 0 { return 0; }
+        if rule.kind == RATIO { value = (rule.a *% x +% other) / rule.b; }
+        else { value = (rule.a *% other +% x) / rule.b; }
+    } else if rule.kind == PRODUCT {
+        value = power32(x, rule.a) *% power32(other, rule.b);
+    } else {
+        value = feature(rule.kind, x, other);
+    }
+    rule.gain *% value +% rule.bias
+}
+
+fn response(model: &Model, z: usize, y: usize) -> u32 {
+    for j in 0usize..model.used {
+        if j >= MAX_PIECES { break; }
+        let item = model.pieces[j];
+        if in_piece(item.side, item.edge, z, y) {
+            return estimate(&model.weights, item.rule, z, y);
+        }
+    }
+    0
+}
+
+fn predict(model: &Model, row: &[u64; FIELDS]) -> u32 {
+    let a = KEY_A;
+    let b = KEY_B;
+    let aux = AUX;
+    if a >= FIELDS { return 0; }
+    let mut other = 0usize;
+    let mut y = 0usize;
+    if b < FIELDS { other = row[b] as% usize; }
+    if aux < FIELDS { y = row[aux] as% usize; }
+    let slot = route_slot(&model.route, row[a] as% usize, other);
+    let col = BASE +% slot;
+    if slot >= WIDTH || col >= FIELDS { return 0; }
+    response(&model, row[col] as% usize, y)
+}

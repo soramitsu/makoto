@@ -1,0 +1,66 @@
+// One input class per pair of key groups. A class number has no
+// prescribed correspondence to an array element.
+struct Model {
+    slots: [usize; WIDTH],
+    weights: [u32; 25],
+    jump: u32,
+}
+
+fn empty_model() -> Model {
+    Model { slots: [WIDTH; WIDTH], weights: [0; 25], jump: 0 }
+}
+
+// Choose consecutive interpolation points away from an equality guard.
+// This change of coordinate is its own inverse.
+fn coordinate(x: usize, gate: usize) -> usize {
+    if gate <= DEGREE { 255usize -% x } else { x }
+}
+
+// Newton basis for integer arguments. Every division is exact, including
+// when the fitted differences wrap as u32. Binomials use at most order 4.
+fn basis(x: usize) -> [u32; 5] {
+    let mut values = [1u32; 5];
+    for k in 1usize..5 {
+        values[k] = (values[k - 1] *% ((x +% 1 -% k) as% u32)) / (k as% u32);
+    }
+    values
+}
+
+fn response(model: &Model, z: usize, y: usize) -> u32 {
+    if z > 255 || y > 255 { return 0; }
+    let u = basis(coordinate(z, GATE_Z));
+    let v = basis(coordinate(y, GATE_Y));
+    let mut word = 0u32;
+    for j in 0usize..5 {
+        if j > DEGREE { break; }
+        for i in 0usize..5 {
+            if i > DEGREE { break; }
+            let k = j *% 5 +% i;
+            if k < 25 { word = word +% model.weights[k] *% u[i] *% v[j]; }
+        }
+    }
+    if z == GATE_Z && y == GATE_Y { word = word +% model.jump; }
+    word
+}
+
+fn predict(model: &Model, row: &[u64; FIELDS]) -> u32 {
+    let first = KEY_A;
+    let second = KEY_B;
+    let aux = AUX;
+    if first >= FIELDS || row[first] > 255 { return 0; }
+    let a = (row[first] as% usize) / DIV_A % MOD_A;
+    let mut b = 0usize;
+    if second < FIELDS {
+        if row[second] > 255 { return 0; }
+        b = (row[second] as% usize) / DIV_B % MOD_B;
+    }
+    let cell = a *% MOD_B +% b;
+    if cell >= WIDTH { return 0; }
+    let slot = model.slots[cell];
+    if slot >= WIDTH || BASE >= FIELDS || slot >= FIELDS -% BASE { return 0; }
+    let col = BASE +% slot;
+    let mut y = 0usize;
+    if aux < FIELDS { y = row[aux] as% usize; }
+    if col >= FIELDS || row[col] > 255 { return 0; }
+    response(&model, row[col] as% usize, y)
+}

@@ -1,0 +1,76 @@
+// Each training row has distinct tags. Identify the column copied by
+// each answer before trying any selector or period.
+#[derive(Copy)]
+struct Probe { bytes: [u8; READ_COUNT] }
+
+fn observe(row: &[u64; FIELDS]) -> Option<Probe> {
+    let fields = READS;
+    let mut probe = Probe { bytes: [0; READ_COUNT] };
+    let mut seen = [false; 256];
+    for j in 0usize..READ_COUNT {
+        let f = fields[j];
+        if f >= FIELDS { return None; }
+        let x = row[f];
+        if x > 255 { return None; }
+        let tag = x as% usize;
+        if tag >= 256 || seen[tag] { return None; }
+        seen[tag] = true;
+        probe.bytes[j] = x as% u8;
+    }
+    Some(probe)
+}
+
+fn fit(probes: &[Probe; TRAIN_ROWS], labels: &[u32; TRAIN_ROWS]) -> Option<Model> {
+    if READ_COUNT < 3 || READ_COUNT > 256 { return None; }
+    let fields = READS;
+    let mut origins = [0usize; TRAIN_ROWS];
+    let mut returned = [false; READ_COUNT];
+    let mut distinct = 0usize;
+    for i in 0usize..TRAIN_ROWS {
+        let mut owner = READ_COUNT;
+        for j in 0usize..READ_COUNT {
+            if (probes[i].bytes[j] as u32) == labels[i] {
+                if owner != READ_COUNT { return None; }
+                owner = j;
+            }
+        }
+        if owner >= READ_COUNT || fields[owner] >= FIELDS { return None; }
+        origins[i] = fields[owner];
+        if !returned[owner] {
+            returned[owner] = true;
+            distinct = distinct +% 1;
+        }
+    }
+    if distinct < 2 || distinct >= READ_COUNT { return None; }
+
+    // A candidate key must never supply an output. Its smallest consistent
+    // period needs at least one slot for each observed payload column.
+    let mut answer = Model { selector: FIELDS, period: 0, routes: [FIELDS; READ_COUNT] };
+    for key in 0usize..READ_COUNT {
+        if returned[key] || fields[key] >= FIELDS { continue; }
+        for p in distinct..READ_COUNT {
+            if p == 0 { return None; }
+            let mut routes = [FIELDS; READ_COUNT];
+            let mut used = 0usize;
+            let mut consistent = true;
+            for i in 0usize..TRAIN_ROWS {
+                let slot = (probes[i].bytes[key] as usize) % p;
+                if slot >= READ_COUNT { return None; }
+                if routes[slot] == FIELDS {
+                    routes[slot] = origins[i];
+                    used = used +% 1;
+                } else if routes[slot] != origins[i] {
+                    consistent = false;
+                    break;
+                }
+            }
+            if consistent && used == p {
+                if answer.period != 0 { return None; }
+                answer = Model { selector: fields[key], period: p, routes: routes };
+                break;
+            }
+        }
+    }
+    if answer.period == 0 { return None; }
+    Some(answer)
+}

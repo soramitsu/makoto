@@ -1,0 +1,60 @@
+// Keep the parser and its registers local to source analysis. The provider
+// receives nine ordinary input pairs. Only the layout is needed for fitting.
+struct Sampling {
+    valid: bool,
+    a: usize, b: usize, base: usize, width: usize, aux: usize,
+    payload: [usize; 3], extra: [usize; 3],
+}
+
+// Use the first direct comparison of this byte with an in-range literal,
+// in either operand order. Walk backwards from the result so unused bindings
+// cannot displace a live comparison. Arithmetic literals never select probes.
+fn neighborhood(answer: &Program, input: u8) -> [usize; 3] {
+    let mut live = [false; 96];
+    let mut center = 256usize;
+    if answer.root == 0 || answer.root > CAPACITY || answer.used > CAPACITY {
+        return [0, 127, 255];
+    }
+    live[answer.root -% 1] = true;
+    for offset in 0usize..answer.used {
+        let i = answer.used -% 1 -% offset;
+        if i >= CAPACITY || !live[i] { continue; }
+        let op = answer.nodes[i];
+        if op.op < ADD { continue; }
+        let a = op.a -% 1;
+        let b = op.b -% 1;
+        if a >= CAPACITY || b >= CAPACITY { continue; }
+        live[a] = true;
+        live[b] = true;
+        if op.op == SELECT {
+            let c = op.c -% 1;
+            if c < CAPACITY { live[c] = true; }
+        }
+        if op.op < LT || op.op > NE { continue; }
+        let left = answer.nodes[a];
+        let right = answer.nodes[b];
+        if left.op == input && right.op == LIT && right.value <= 255 {
+            center = right.value as% usize;
+        }
+        if right.op == input && left.op == LIT && left.value <= 255 {
+            center = left.value as% usize;
+        }
+    }
+    if center > 255 { return [0, 127, 255]; }
+    let lo = if center == 0 { 0usize } else { center -% 1 };
+    let hi = if center == 255 { 255usize } else { center +% 1 };
+    [lo, center, hi]
+}
+
+fn sampling(s: &[u8], codec: &[u8], entry: &[u8]) -> Sampling {
+    let mut route = empty_program();
+    let mut answer = empty_program();
+    let view = compile_pair(&s, &codec, &entry, &mut route, &mut answer);
+    Sampling {
+        valid: view.valid && view.width >= 2 && view.width <= 128 &&
+               view.base < FIELDS && view.width <= FIELDS -% view.base && view.a < FIELDS &&
+               !(view.aux >= view.base && view.aux -% view.base < view.width),
+        a: view.a, b: view.b, base: view.base, width: view.width, aux: view.aux,
+        payload: neighborhood(&answer, IN_X), extra: neighborhood(&answer, IN_Y),
+    }
+}

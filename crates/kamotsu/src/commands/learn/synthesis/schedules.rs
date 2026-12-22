@@ -342,8 +342,19 @@ pub(super) fn propose(
     paths::splice::propose(&src, b, paths::splice::Pass::Local, &mut add);
     paths::shared::propose(&src, b, &mut add);
     paths::splice::propose(&src, b, paths::splice::Pass::Boundary, &mut add);
-    paths::weave::propose(&src, b, &mut add);
-    paths::inverted::propose(&src, b, &mut add);
+    paths::weave::propose(&src, b, paths::weave::Pass::Snapshots, &mut add);
+    paths::inverted::propose(&src, b, paths::inverted::Pass::Original, &mut add);
+    paths::weave::propose(&src, b, paths::weave::Pass::Relay, &mut add);
+    paths::hinge::propose(&src, b, paths::hinge::Pass::Independent, &mut add);
+    paths::hinge::propose(&src, b, paths::hinge::Pass::Crossed, &mut add);
+    paths::stride::propose(&src, b, paths::stride::Pass::Separate, &mut add);
+    paths::inverted::propose(&src, b, paths::inverted::Pass::Recombine, &mut add);
+    paths::stride::propose(&src, b, paths::stride::Pass::Placement, &mut add);
+    paths::inverted::propose(&src, b, paths::inverted::Pass::Window, &mut add);
+    paths::pivot::propose(&src, b, paths::pivot::Pass::Cached, &mut add);
+    paths::pivot::propose(&src, b, paths::pivot::Pass::Fill, &mut add);
+    paths::offset::propose(&src, b, paths::offset::Pass::Interleave, &mut add);
+    paths::offset::propose(&src, b, paths::offset::Pass::Defer, &mut add);
     proposals
 }
 

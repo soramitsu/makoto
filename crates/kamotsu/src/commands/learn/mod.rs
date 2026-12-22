@@ -1,7 +1,7 @@
-//! Offline input search and source synthesis. The fitter supplies a replacement block and,
-//! for recursive folds, an optional private helper.
-//! Both snapshots go through ordinary compilation, including proof replay.
-//! Only the second snapshot's checked source bytes are published.
+//! Offline input search and checked source synthesis from a teacher or labeled data.
+//! Check the input package when present, freeze the target interface, then verify
+//! each proposed body and compare its actual results with the observations.
+//! Only the selected checked source bytes are published.
 mod benchmark;
 mod bit_tree;
 #[cfg(test)]
@@ -9,16 +9,18 @@ mod cases;
 mod data;
 mod dynamic;
 mod equivalence;
+mod examples_data;
 mod feature_emit;
 mod fit;
+mod generate;
 mod graph_emit;
 mod hidden_emit;
 mod minimize;
 mod numeric;
 mod options;
 mod proof;
-mod refine_search;
 mod recursive;
+mod refine_search;
 mod rows;
 mod sequence;
 mod shape;
@@ -36,6 +38,7 @@ use makoto_base::{Diagnostic, FileId, SourceMap, Span};
 use makoto_core::QName;
 use makoto_syntax::ast::ItemKind;
 use ofuda::Snapshot;
+use options::Source;
 use serde_json::json;
 use std::fs;
 use std::io;
@@ -59,8 +62,12 @@ pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
             .err()
             .unwrap_or(SUCCESS));
     }
-    if let Some(flag @ ("--check-equivalence" | "--check-refinement")) = args.first().map(String::as_str) {
-        return Ok(proof::replay(ctx, &args[1..], flag == "--check-refinement").err().unwrap_or(SUCCESS));
+    if let Some(flag @ ("--check-equivalence" | "--check-refinement")) =
+        args.first().map(String::as_str)
+    {
+        return Ok(proof::replay(ctx, &args[1..], flag == "--check-refinement")
+            .err()
+            .unwrap_or(SUCCESS));
     }
     if args.iter().any(|flag| flag == "--minimize") {
         let options = options::Minimize::parse(args)?;
@@ -74,6 +81,95 @@ pub fn run(ctx: &Ctx, options: &Options) -> i32 {
     learn(ctx, options).err().unwrap_or(SUCCESS)
 }
 
+struct Training<'a> {
+    fit: Fit,
+    teacher: Option<(&'a QName, String)>,
+    examples_digest: Option<String>,
+    addition: Option<generate::Addition>,
+}
+
+fn train<'a>(
+    options: &'a Options,
+    program: Option<&makoto_core::Program>,
+    root: &graph::Node,
+) -> Result<Training<'a>, String> {
+    let existing = program.filter(|p| p.fns.iter().any(|f| f.name == options.target));
+    if existing.is_some() && options.implicit_target {
+        return Err(format!(
+            "{} already exists. Choose a target explicitly with --as",
+            options.target
+        ));
+    }
+    let target = existing
+        .map(|p| function(p, &options.target, &options.task))
+        .transpose()?;
+    match &options.source {
+        Source::Teacher(name) => {
+            if name == &options.target || name.module != options.target.module {
+                return Err(
+                    "choose two distinct functions in the same module owned by this package".into(),
+                );
+            }
+            let p = program.expect("teacher has a package");
+            let id = function(p, name, &options.task)?;
+            let identity =
+                teacher_digest(p, id).ok_or("cannot identify the teacher's executable closure")?;
+            // Before a fresh function exists its parameter names and types
+            // come from the checked teacher. Verification always resolves the
+            // actual, distinct target in the edited program.
+            let signature = target.unwrap_or(id);
+            if matches!(options.task, options::Task::Lookup(_))
+                && crate::certify::intrinsic_contract(p.func(id))
+                    != crate::certify::intrinsic_contract(p.func(signature))
+            {
+                return Err("guarded lookup needs matching requires and ensures clauses".into());
+            }
+            let fit = Fit::new(p, id, signature, options)?;
+            let addition = target
+                .is_none()
+                .then(|| generate::from_teacher(root, name, options, &fit))
+                .transpose()?;
+            Ok(Training {
+                fit,
+                teacher: Some((name, identity)),
+                examples_digest: None,
+                addition,
+            })
+        }
+        Source::Examples(path) => {
+            let data = examples_data::read(path)?;
+            let shape = if let Some(id) = target {
+                let p = program.expect("target has a package");
+                let shape = shape::Shape::with_inputs(p, id, id, None)?;
+                data.check_types(&shape)?;
+                shape
+            } else {
+                shape::Shape::scalars(&data.inputs, &data.outputs)?
+            };
+            let fit =
+                numeric::Numeric::from_examples(shape, data.rows, data.labels, &options.task)?;
+            let addition = target
+                .is_none()
+                .then(|| {
+                    generate::from_examples(
+                        options,
+                        &fit,
+                        &data.inputs,
+                        &data.outputs,
+                        &root.policy,
+                    )
+                })
+                .transpose()?;
+            Ok(Training {
+                fit: Fit::Numeric(Box::new(fit)),
+                teacher: None,
+                examples_digest: Some(data.digest),
+                addition,
+            })
+        }
+    }
+}
+
 fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     let fail = |message: String| refuse(ctx, message);
     let domain = options
@@ -82,7 +178,31 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         .map(proof::domain)
         .transpose()
         .map_err(fail)?;
-    let graph = graph::discover(&ctx.root).map_err(|err| {
+    let destination = options.out.clone().unwrap_or_else(|| {
+        ctx.target()
+            .join("learn")
+            .join(format!("{}-{}", options.target.module, options.target.name))
+    });
+    check_output(&ctx.root, &destination)
+        .map_err(|e| fail(format!("invalid output {}: {e}", destination.display())))?;
+
+    // A table alone is sufficient. Discover an isolated empty library when
+    // there is no source package, keeping the same compiler and publisher.
+    let absent = |file: &str| match ctx.root.join(file).symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(fail(e.to_string())),
+    };
+    let scratch = if matches!(options.source, Source::Examples(_))
+        && absent("Kamotsu.toml")?
+        && absent(crate::sources::LOCK_FILE)?
+    {
+        Some(generate::library(&options.target.module).map_err(|e| fail(e.to_string()))?)
+    } else {
+        None
+    };
+    let directory = scratch.as_ref().map_or(ctx.root.as_path(), WorkDir::path);
+    let graph = graph::discover(directory).map_err(|err| {
         ctx.diags(&err.diagnostics, &err.map);
         FAILURE
     })?;
@@ -93,41 +213,44 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             "learn needs an editable standalone package without dependencies or a pinned generator",
         ));
     }
-    if options.item == options.target
-        || options.item.module != options.target.module
-        || !root.owned_modules().contains(&options.target.module)
-    {
-        return Err(refuse(
-            ctx,
-            "choose two distinct functions in the same module owned by this package",
-        ));
+    if !root.owned_modules().contains(&options.target.module) {
+        return Err(refuse(ctx, "the target module must belong to this package"));
     }
-    let destination = options.out.clone().unwrap_or_else(|| {
-        ctx.target()
-            .join("learn")
-            .join(format!("{}-{}", options.target.module, options.target.name))
-    });
-    check_output(&ctx.root, &destination)
-        .map_err(|e| fail(format!("invalid output {}: {e}", destination.display())))?;
-    let original = ctx
-        .report_load(frozen::compile(&ctx.root, graph.clone()))
-        .ok_or(FAILURE)?;
-    let p = original.program();
-    let teacher = function(p, &options.item, &options.task).map_err(fail)?;
-    let target = function(p, &options.target, &options.task).map_err(fail)?;
-    if matches!(options.task, options::Task::Lookup(_))
-        && crate::certify::intrinsic_contract(p.func(teacher))
-            != crate::certify::intrinsic_contract(p.func(target))
-    {
-        return Err(refuse(
-            ctx,
-            "guarded lookup needs matching requires and ensures clauses",
-        ));
-    }
-    let identity = teacher_digest(p, teacher)
-        .ok_or_else(|| refuse(ctx, "cannot identify the teacher's executable closure"))?;
-    compiler::check(ctx, &original)?;
-    let fit = Fit::new(p, teacher, target, options).map_err(fail)?;
+    let original = if scratch.is_some() {
+        None
+    } else {
+        let package = ctx
+            .report_load(frozen::compile(directory, graph.clone()))
+            .ok_or(FAILURE)?;
+        compiler::check(ctx, &package)?;
+        Some(package)
+    };
+    let Training {
+        fit,
+        teacher,
+        examples_digest,
+        addition,
+    } = train(options, original.as_ref().map(|pkg| pkg.program()), root).map_err(fail)?;
+    // Freeze the intended sealed interface independently of candidate code.
+    // Review pins still apply to the original and every compiled snapshot.
+    let (template, subject) = if let Some(new) = &addition {
+        let snapshot = new.append(&root.snapshot, &options.target).map_err(fail)?;
+        let mut declared = graph.clone();
+        declared
+            .nodes
+            .get_mut(&declared.root)
+            .expect("root")
+            .snapshot = snapshot.clone();
+        let package = ctx
+            .report_load(frozen::compile(directory, declared))
+            .ok_or(FAILURE)?;
+        (snapshot, review::subject(&package))
+    } else {
+        (
+            root.snapshot.clone(),
+            review::subject(original.as_ref().expect("existing target")),
+        )
+    };
     let native = options.native.unwrap_or(!matches!(&fit, Fit::Wide(_)));
     let mut choices = vec![];
     for ranks in fit.choices(native) {
@@ -141,14 +264,13 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     let check = |ctx: &Ctx, choice: &[usize], optimized: bool| {
         let fail = |message: String| refuse(ctx, message);
         let path = format!("src/{}.mkt", options.target.module);
-        let bytes = root
-            .snapshot
+        let bytes = template
             .get(&path)
             .ok_or_else(|| fail(format!("missing {path}")))?;
         let source = replace_body(
             bytes,
             &options.target,
-            &options.item.name,
+            teacher.as_ref().map_or("", |(name, _)| name.name.as_str()),
             &fit,
             choice,
             optimized,
@@ -156,39 +278,52 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         .map_err(fail)?;
         // Keep the original root files, excluding the library's synthetic entry
         // and any linked standard library modules. Never carry a stale proof lock.
-        let files = root.snapshot.paths().map(|name| {
+        let files = template.paths().map(|name| {
             let bytes = if name == path {
                 source.as_bytes()
             } else {
-                root.snapshot.get(name).expect("snapshot member")
+                template.get(name).expect("snapshot member")
             };
             (name.to_owned(), bytes.to_vec())
         });
         let snapshot = Snapshot::from_files(files, None).map_err(|errors| {
-            ctx.diags(&errors, &original.map);
+            ctx.diags(&errors, &SourceMap::new());
             FAILURE
         })?;
         let mut graph = graph.clone();
         graph.nodes.get_mut(&graph.root).expect("root").snapshot = snapshot.clone();
         let candidate = ctx
-            .report_load(frozen::compile(&ctx.root, graph))
+            .report_load(frozen::compile(directory, graph))
             .ok_or(FAILURE)?;
         let p = candidate.program();
-        let teacher = function(p, &options.item, &options.task).map_err(fail)?;
         let target = function(p, &options.target, &options.task).map_err(fail)?;
-        if review::subject(&original) != review::subject(&candidate)
-            || teacher_digest(p, teacher).as_ref() != Some(&identity)
-        {
-            return Err(refuse(
-                ctx,
-                "the edit changed the sealed interface or the teacher's executable closure",
-            ));
+        if subject != review::subject(&candidate) {
+            return Err(refuse(ctx, "the edit changed the sealed interface"));
         }
+        let teacher = teacher
+            .as_ref()
+            .map(|(name, identity)| {
+                let id = function(p, name, &options.task).map_err(fail)?;
+                if teacher_digest(p, id).as_ref() != Some(identity) {
+                    return Err(refuse(
+                        ctx,
+                        "the edit changed the teacher's executable closure",
+                    ));
+                }
+                Ok(id)
+            })
+            .transpose()?;
         super::test::loaded(ctx, &candidate, false).map_err(|stop| stop.status)?;
-        let validation = fit.validate(p, teacher, target, choice).map_err(fail)?;
+        let validation = match (&fit, teacher) {
+            (Fit::Numeric(n), None) => n.validate(p, target, choice),
+            (_, Some(id)) => fit.validate(p, id, target, choice),
+            _ => unreachable!("only numeric models train on a labeled table"),
+        }
+        .map_err(fail)?;
         let certificate = domain
             .as_ref()
-            .map(|d| proof::prove(p, teacher, target, d))
+            .zip(teacher)
+            .map(|(d, id)| proof::prove(p, id, target, d))
             .transpose()
             .map_err(fail)?;
         Ok((
@@ -236,7 +371,11 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         let mut record = json!({"ranks":choice,"optimization":optimization,"accepted":true});
         let time = if native {
             let timing = fit
-                .measure(candidate.program(), teacher, target)
+                .measure(
+                    candidate.program(),
+                    teacher.expect("native selection needs a teacher"),
+                    target,
+                )
                 .map_err(|message| {
                     refuse(ctx, format!("native selection failed: {message}"));
                     super::INFRASTRUCTURE
@@ -279,15 +418,27 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     };
     let mut report = json!({
         "schema": "makoto.learn.v1",
-        "item": options.item.to_string(), "as": options.target.to_string(),
+        "as": options.target.to_string(),
         "optimize": objective, "model": model,"attempts":attempts,
         "selection":if native {"native"}else{"static"}, "selected_attempt":winner,
-        "teacher_model": format!("sha256:{identity}"),
-        "input_sources": original.inventory.tree, "output_sources": candidate.inventory.tree,
+        "output_sources": candidate.inventory.tree,
         "review_digest": review::candidate(&candidate),
         "proof": {"obligations": goals.obligations.len(), "assumptions":goals.obligations.ledger.len()},
         "validation":validation,
     });
+    if let Some(pkg) = &original {
+        report["input_sources"] = json!(pkg.inventory.tree);
+    }
+    if let Some((name, identity)) = &teacher {
+        report["item"] = json!(name.to_string());
+        report["teacher_model"] = json!(format!("sha256:{identity}"));
+    }
+    if let Some(digest) = examples_digest {
+        report["examples_digest"] = json!(digest);
+    }
+    if let Some(new) = &addition {
+        report["generated_target"] = json!({"contract":new.contract});
+    }
     if let Some(c) = &certificate {
         report["equivalence"] = c.clone();
     }
@@ -298,7 +449,9 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     if r.format() == Format::Human {
         r.text(format!(
             "{} → {} using {}{}\n",
-            options.item,
+            teacher
+                .as_ref()
+                .map_or_else(|| "examples".to_string(), |(name, _)| name.to_string()),
             options.target,
             model["family"].as_str().unwrap_or("model"),
             model["divisor"]
@@ -314,7 +467,9 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
                         validation["inputs"], probes["pool_size"]
                     ));
                 }
-                let scope = if certificate.is_some() {
+                let scope = if teacher.is_none() {
+                    "Measured on labeled examples only."
+                } else if certificate.is_some() {
                     "Training validation."
                 } else if validation["exhaustive"] == true {
                     "Exhaustive comparison."
@@ -334,10 +489,12 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         if let Some(c) = &certificate {
             r.text(format!("{}\n", proof::description(c)));
         }
-        r.text(format!(
-            "Interpreter steps on validation inputs: {} → {}.\n",
-            validation["teacher_steps"], validation["candidate_steps"]
-        ));
+        if teacher.is_some() {
+            r.text(format!(
+                "Interpreter steps on validation inputs: {} → {}.\n",
+                validation["teacher_steps"], validation["candidate_steps"]
+            ));
+        }
         if native {
             let timing = &attempts[winner]["native"];
             let speedup = timing["speedup"].as_f64().unwrap_or(0.);
@@ -417,6 +574,7 @@ fn check_output(root: &Path, destination: &Path) -> io::Result<()> {
                 "Kamotsu.toml",
                 "Kotowari.toml",
                 "Kamotsu.lock",
+                crate::sources::LOCK_FILE,
             ]
             .iter()
             .any(|input| name.eq_ignore_ascii_case(input))

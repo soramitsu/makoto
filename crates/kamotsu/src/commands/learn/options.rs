@@ -63,9 +63,16 @@ pub(super) enum Sampling {
 }
 
 #[derive(Debug)]
+pub(super) enum Source {
+    Teacher(QName),
+    Examples(PathBuf),
+}
+
+#[derive(Debug)]
 pub struct Options {
-    pub(super) item: QName,
+    pub(super) source: Source,
     pub(super) target: QName,
+    pub(super) implicit_target: bool,
     pub(super) task: Task,
     pub(super) discover: bool,
     pub(super) learn_representation: bool,
@@ -163,6 +170,7 @@ impl Minimize {
 impl Options {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut item = None;
+        let mut examples = None;
         let mut target = None;
         let mut keys = None;
         let mut limit = None;
@@ -202,6 +210,7 @@ impl Options {
                 .ok_or_else(|| format!("expected a value after `{flag}`"))?;
             match flag {
                 "--item" if item.is_none() => item = Some(qualified(value)?),
+                "--examples" if examples.is_none() => examples = Some(PathBuf::from(value)),
                 "--as" if target.is_none() => target = Some(qualified(value)?),
                 "--out" if out.is_none() => out = Some(value.into()),
                 "--max-error" if limit.is_none() && keys.is_none() => {
@@ -358,6 +367,41 @@ impl Options {
         if probes.is_some_and(|n| n > maximum) {
             return Err(format!("--probes takes 2..={maximum} for this sampler"));
         }
+        let implicit_target = target.is_none();
+        let (source, target) = match (item, examples) {
+            (Some(name), None) => {
+                let target = target
+                    .unwrap_or_else(|| QName::new(&name.module, format!("{}_learned", name.name)));
+                (Source::Teacher(name), target)
+            }
+            (None, Some(path)) => {
+                if keys.is_some()
+                    || sampling.is_some()
+                    || probes.is_some()
+                    || equivalence.is_some()
+                    || policy.is_some()
+                    || structure != Structure::Auto
+                    || output_length.is_some()
+                    || stop_predicate.is_some()
+                    || hops.is_some()
+                    || hidden.is_some()
+                    || native == Some(true)
+                {
+                    return Err("--examples uses static numeric fitting without teacher queries, sampling, structured modes or equivalence checks".into());
+                }
+                native = Some(false);
+                limit.get_or_insert(0);
+                (
+                    Source::Examples(path),
+                    target.unwrap_or_else(|| QName::new("model", "predict")),
+                )
+            }
+            _ => {
+                return Err(
+                    "learn requires exactly one of --item MODULE::FN and --examples FILE".into(),
+                )
+            }
+        };
         let objective = optimize.unwrap_or(if policy.is_some() {
             Objective::Accuracy
         } else {
@@ -451,8 +495,9 @@ impl Options {
             }
         };
         Ok(Self {
-            item: item.ok_or("learn requires --item MODULE::FN")?,
-            target: target.ok_or("learn requires --as MODULE::FN")?,
+            source,
+            target,
+            implicit_target,
             task,
             discover: policy == Some("--discover"),
             learn_representation: policy == Some("--learn-representation"),

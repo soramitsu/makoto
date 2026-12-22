@@ -1,13 +1,22 @@
 //! Keep a single producer, compute the pending update after it and
 //! invert both exits. Only full-state admission can justify a moved read.
+mod window;
+
 use super::super::continuations::snapshot_field;
 use super::super::{block, exit, Block, ExprKind, Source, StmtKind};
-use super::{capture, join_point, payload, At};
+use super::{capture, capture_named, join_point, payload, At};
 use makoto_syntax::ast::{AssignOp, PatternKind};
+
+pub(in super::super) enum Pass {
+    Original,
+    Recombine,
+    Window,
+}
 
 pub(in super::super) fn propose(
     src: &Source<'_>,
     b: &Block,
+    pass: Pass,
     add: &mut impl FnMut(&'static str, String),
 ) {
     let [prefix @ .., produce, write, test] = b.stmts.as_slice() else {
@@ -44,7 +53,6 @@ pub(in super::super) fn propose(
     };
 
     let head = src.lines(prior);
-    let mut emit = |family, body: String| add(family, head.clone() + &src.inverted(stop, &body));
     let call = src.lines(std::slice::from_ref(produce));
     let next = format!("let learn_next = {};\n", src.text(update.value.span));
     let store = format!("{} = learn_next;\n", src.text(update.place.span));
@@ -58,7 +66,7 @@ pub(in super::super) fn propose(
 
     // Compare testing after the store with binding the test on either
     // side of the pending value, or committing separately at both exits.
-    let ends = |cond: &str| {
+    let ends = |cond: &str, next: &str, yes: &str| {
         let bind = format!("let learn_test = {cond};\n");
         let bound = format!("{store}if !learn_test {leave}\n{yes}");
         [
@@ -68,8 +76,8 @@ pub(in super::super) fn propose(
             format!("{next}if !({cond}) {commit_miss}\n{store}{yes}"),
         ]
     };
-    let copied = ends(&guard);
-    let borrowed = ends(direct);
+    let copied = ends(&guard, &next, &yes);
+    let borrowed = ends(direct, &next, &yes);
     for reverse in [false, true] {
         if reverse
             && m.arms
@@ -84,6 +92,126 @@ pub(in super::super) fn propose(
         } else {
             src.lines(std::slice::from_ref(choice))
         };
+        if matches!(pass, Pass::Window) {
+            // Only a plain discriminant may move before the early exit.
+            let mut place = &m.scrutinee.kind;
+            while let ExprKind::Field { base, .. } = place {
+                place = &base.kind;
+            }
+            let guarded = if matches!(place, ExprKind::Path(_)) {
+                let check = src.lines(std::slice::from_ref(last));
+                src.guarded_arms(choice, [None; 2], reverse, &check)
+                    .map(|arms| format!("let {} = {arms};\n", input.name.name))
+            } else {
+                None
+            };
+            let inputs = window::Window {
+                select: &select,
+                guarded: guarded.as_deref(),
+                read: &read,
+                copy: &copy,
+                call: &call,
+                next: &next,
+                guard: &guard,
+                direct,
+            };
+            window::propose(src, hit, &fields, inputs, ends, |family, body, guarded| {
+                let rest = if guarded {
+                    body
+                } else {
+                    src.inverted(stop, &body)
+                };
+                add(family, head.clone() + &rest);
+            });
+            continue;
+        }
+        if matches!(pass, Pass::Recombine) {
+            let ExprKind::Binary { lhs, rhs, .. } = &first.kind else {
+                return;
+            };
+            let mut emit = |family, before: &str, body: String| {
+                add(family, head.clone() + before + &src.inverted(stop, &body))
+            };
+            // Lift a whole value or just one of its reads over the last
+            // early exit. An invalidated read must fail full-state proof.
+            let mut lift = |before: &str, inside: &str, result: &str| {
+                for (start, cond) in [
+                    (
+                        format!("{inside}{select}{read}{copy}{call}"),
+                        guard.as_str(),
+                    ),
+                    (format!("{inside}{select}{read}{call}"), direct),
+                ] {
+                    for end in [
+                        format!("{next}{store}if !({cond}) {leave}"),
+                        format!("{next}let learn_test = {cond};\n{store}if !learn_test {leave}"),
+                        format!("let learn_test = {cond};\n{next}{store}if !learn_test {leave}"),
+                        format!("{next}if !({cond}) {commit_miss}\n{store}"),
+                    ] {
+                        emit(
+                            "lift-result",
+                            before,
+                            format!("{start}{end}\nreturn {result};\n"),
+                        );
+                    }
+                }
+            };
+            lift(early, "", &saved.result[0]);
+            let across = [At::Match; 2];
+            let late = [At::After; 2];
+            for [left, right] in [[across, late], [late, across]] {
+                let reads = capture(src, hit, &[(lhs, left), (rhs, right)]);
+                lift(&reads.shared, &reads.after[0], &reads.result[0]);
+                lift(
+                    &format!("{}{}", reads.shared, reads.after[0]),
+                    "",
+                    &reads.result[0],
+                );
+            }
+
+            // Bind the operands in either order. Keep their source order
+            // in the calculation, whose position is independent of both
+            // reads. No use can precede the second binding.
+            for [left, right] in [[across, late], [late, across]] {
+                let parts =
+                    capture_named(src, first, &[(lhs, left), (rhs, right)], "learn_operand");
+                let a = &parts.shared;
+                let b = &parts.after[0];
+                let calc = format!("let learn_payload0 = {};\n", parts.result[0]);
+                for split in [false, true] {
+                    let (before, after) = if split {
+                        ("", b.as_str())
+                    } else {
+                        (b.as_str(), "")
+                    };
+                    for bind in [false, true] {
+                        let (predicate, branch) = if bind {
+                            (
+                                format!("let learn_test = {guard};\n"),
+                                format!("if !learn_test {leave}"),
+                            )
+                        } else {
+                            (String::new(), format!("if !({guard}) {leave}"))
+                        };
+                        for pos in usize::from(split)..9 {
+                            if !bind && pos == 6 {
+                                continue;
+                            }
+                            let mut slots = [""; 9];
+                            slots[pos] = &calc;
+                            let [pre, joined, input, copied, produced, pending, tested, committed, success] =
+                                slots;
+                            let start = format!("{a}{before}{pre}{select}{after}{joined}{read}{input}{copy}{copied}{call}{produced}");
+                            let end = format!("{next}{pending}{predicate}{tested}{store}{committed}{branch}\n{success}{yes}");
+                            emit("recombine-result", "", start + &end);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut emit =
+            |family, body: String| add(family, head.clone() + &src.inverted(stop, &body));
         // Vary which inputs have to stay live across the match. The
         // borrowed predicate observes the state at the actual test.
         for (start, tails) in [
@@ -158,6 +286,8 @@ pub(in super::super) fn propose(
 #[test]
 fn inverted_exits_require_current_reads_on_both_paths() {
     use super::super::tests::check_schedules;
+    // Wrapping subtraction exposes a reversed calculation even when
+    // the right operand is captured first.
     let src = r#"
         #[derive(Copy)]
         struct State { key: Option<u8>, n: u8, limit: u8, x: u8, y: u8, z: u8 }
@@ -175,7 +305,7 @@ fn inverted_exits_require_current_reads_on_both_paths() {
             let n = s.n;
             let p = produce(&s, k, n);
             s.n = n +% 1;
-            if check(p, &s.limit) { return Event::Hit(p, s.x ^ s.y, s.z); }
+            if check(p, &s.limit) { return Event::Hit(p, s.x -% s.y, s.z); }
             Event::Idle
         }
         fn preview(t: &mut State) -> Event { 99 }
@@ -187,9 +317,24 @@ fn inverted_exits_require_current_reads_on_both_paths() {
         "inverted-field",
         "inverted-operand",
         "inverted-join",
+        "lift-result",
+        "recombine-result",
     ] {
         assert!(plain.contains(&(family, true)), "{family}");
         assert!(!plain.contains(&(family, false)), "{family}");
+    }
+    // Count both explicit arm orders, including the final pass. All
+    // schedules must still fit the bounded proposal list.
+    for (family, expected) in [
+        ("lift-result", 80),
+        ("recombine-result", 128),
+        ("window-input", 128),
+        ("window-next", 40),
+        ("window-field", 32),
+        ("window-guard", 44),
+    ] {
+        assert!(!plain.contains(&(family, false)), "{family}");
+        assert_eq!(plain.iter().filter(|p| p.0 == family).count(), expected);
     }
     let fill = check_schedules(&src.replace("s.key = Some", "s.n = 9; s.key = Some"));
     assert!(fill.contains(&("inverted-input", true)));
@@ -206,7 +351,7 @@ fn inverted_exits_require_current_reads_on_both_paths() {
             .count(),
         8
     );
-    let operand = check_schedules(&src.replace("s.x ^ s.y", "s.x ^ s.n"));
+    let operand = check_schedules(&src.replace("s.x -% s.y", "s.x -% s.n"));
     assert_eq!(
         operand
             .iter()
@@ -214,8 +359,49 @@ fn inverted_exits_require_current_reads_on_both_paths() {
             .count(),
         8
     );
+    for family in ["lift-result", "recombine-result"] {
+        assert!(operand.contains(&(family, false)));
+        assert!(!operand.contains(&(family, true)));
+    }
+    let changed = check_schedules(&src.replace("s.key = Some", "s.y = 9; s.key = Some"));
+    // Only schedules that save x first and read y after the match
+    // survive. The unbound test has seven slots and the bound test eight.
+    assert_eq!(
+        changed
+            .iter()
+            .filter(|p| **p == ("recombine-result", true))
+            .count(),
+        2 * (7 + 8)
+    );
+    assert!(changed.contains(&("recombine-result", false)));
+    assert!(!changed.contains(&("lift-result", true)));
     let stale = check_schedules(&src.replace("&s.limit", "&s.n"));
+    for family in [
+        "window-input",
+        "window-guard",
+        "window-next",
+        "window-field",
+    ] {
+        assert!(changed.contains(&(family, true)), "{family}");
+        assert!(changed.contains(&(family, false)), "{family}");
+        assert!(!operand.contains(&(family, true)), "{family}");
+    }
+    for family in ["window-input", "window-guard", "window-next"] {
+        assert!(fill.contains(&(family, true)), "{family}");
+        assert!(fill.contains(&(family, false)), "{family}");
+    }
+    assert!(!written.contains(&("window-field", true)));
+    assert!(written.contains(&("window-field", false)));
+    assert!(stale.contains(&("window-input", true)));
+    assert!(stale.contains(&("window-input", false)));
+    for family in ["window-guard", "window-next", "window-field"] {
+        assert!(stale.contains(&(family, false)), "{family}");
+        assert!(!stale.contains(&(family, true)), "{family}");
+    }
     assert!(stale.contains(&("inverted-input", true)));
     assert!(stale.contains(&("inverted-input", false)));
     assert!(!stale.contains(&("inverted-field", true)));
+    assert!(stale.contains(&("lift-result", true)));
+    assert!(stale.contains(&("lift-result", false)));
+    assert!(!stale.contains(&("recombine-result", true)));
 }

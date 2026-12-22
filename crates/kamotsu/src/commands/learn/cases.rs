@@ -83,7 +83,10 @@ modules = ["{module}"]
     let report: Value =
         serde_json::from_slice(&fs::read(dest.join("learn.json")).unwrap()).unwrap();
     assert_eq!(report["selection"], "static");
-    assert_eq!(report["item"], options.item.to_string());
+    let Source::Teacher(name) = &options.source else {
+        unreachable!()
+    };
+    assert_eq!(report["item"], name.to_string());
     assert_eq!(report["as"], options.target.to_string());
     let winner = report["selected_attempt"].as_u64().unwrap() as usize;
     assert_eq!(report["attempts"][winner]["accepted"], true);
@@ -132,7 +135,7 @@ fn lookup_probes_fallbacks_and_validates_the_published_search() {
 #[test]
 fn sealed_teacher_and_target_must_be_distinct_and_eligible() {
     let (body, spec) = example("learn", "tone");
-    for target in ["tone::exact", "tone::absent", "other::preview"] {
+    for target in ["tone::exact", "other::preview"] {
         rejected(
             "tone",
             &body,
@@ -159,7 +162,13 @@ fn sealed_teacher_and_target_must_be_distinct_and_eligible() {
 fn publication_cannot_create_package_inputs_or_replace_existing_files() {
     let temp = WorkDir::create(&std::env::temp_dir()).unwrap();
     let root = temp.path();
-    for name in ["src/hidden", "proofs/new", "Kamotsu.lock", "kotowari.TOML"] {
+    for name in [
+        "src/hidden",
+        "proofs/new",
+        "Kamotsu.lock",
+        "Kamotsu.sources.lock",
+        "kotowari.TOML",
+    ] {
         assert!(check_output(root, &root.join(name)).is_err());
     }
     let path = root.join("candidate");

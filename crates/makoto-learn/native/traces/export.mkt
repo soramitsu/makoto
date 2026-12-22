@@ -1,0 +1,64 @@
+// Lossless storage only. Encode wrapping differences between adjacent
+// words using signed zigzag and printable, escape-free base-32 digits.
+fn print_trace_word(value: u32, previous: u32) uses io {
+    let difference = value -% previous;
+    let mut code = (difference *% 2) ^ (0u32 -% (difference >> 31));
+    let mut bytes = [0u8; 7];
+    for i in 0usize..7 {
+        if code < 32 {
+            bytes[i] = 48 +% (code as% u8);
+            let end = i +% 1;
+            if end <= 7 { print_bytes(&bytes[0..end]); }
+            return;
+        }
+        bytes[i] = 93 +% ((code % 32) as% u8);
+        code = code >> 5;
+    }
+}
+
+// A page has at most 8,192 words, or 57,344 printable bytes even
+// in the worst case. No emitted literal can exceed 65,535 bytes.
+fn export_table(model: &Model, answers: bool) uses io {
+    let n = if answers { ANSWERS } else { ADDRESSES };
+    let mut previous = 0u32;
+    for i in 0usize..n {
+        let page = i / 8192;
+        let pos = i % 8192;
+        if pos == 0 {
+            if answers { print_str("    let y"); } else { print_str("    let a"); }
+            print_uint(page as u64);
+            print_str(" = b\"");
+            previous = 0;
+        }
+        let row = i / 256;
+        let col = i % 256;
+        let mut value = 0u32;
+        if answers {
+            if row >= ANSWER_ROWS { return; }
+            value = model.answers[row][col];
+        } else {
+            if row >= ADDRESS_ROWS { return; }
+            value = model.addresses[row][col] as u32;
+        }
+        print_trace_word(value, previous);
+        previous = value;
+        if pos == 8191 || i +% 1 == n {
+            print_str("\";\n    valid = load_trace_page(&mut model, &");
+            if answers { print_str("y"); } else { print_str("a"); }
+            print_uint(page as u64);
+            print_str(", ");
+            print_uint((i -% pos) as u64);
+            print_str(", ");
+            print_uint((pos +% 1) as u64);
+            if answers { print_str(", true);\n"); } else { print_str(", false);\n"); }
+            print_str("    if !valid { return empty_trace_model(); }\n");
+        }
+    }
+}
+
+fn export_model(model: &Model) uses io {
+    print_str("fn restore() -> Model {\n    let mut model = empty_trace_model();\n    let mut valid = true;\n");
+    export_table(&model, false);
+    export_table(&model, true);
+    print_str("    model\n}\n");
+}

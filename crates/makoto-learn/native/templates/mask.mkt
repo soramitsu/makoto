@@ -1,0 +1,76 @@
+// First appearances define anonymous IDs. Retain shared occurrences,
+// but discard the identity of every routing arithmetic operator, each
+// response comparison and the placement of response literals.
+struct Sketch {
+    route: Program, answer: Program,
+    routes: usize, comparisons: usize, count: usize,
+    pool: [u64; 10],
+}
+
+fn empty_sketch() -> Sketch {
+    Sketch { route: empty_program(), answer: empty_program(), routes: 0,
+             comparisons: 0, count: 0, pool: [0; 10] }
+}
+
+fn intern(bank: &mut [u64; 10], used: usize, value: u64) -> usize {
+    for j in 0usize..used {
+        if j >= 10 { return 10; }
+        if bank[j] == value { return j; }
+    }
+    if used < 10 { bank[used] = value; }
+    used
+}
+
+fn redact(route: &Program, answer: &Program, sketch: &mut Sketch) -> bool {
+    if route.failed || answer.failed || route.root == 0 || answer.root == 0 ||
+       route.root > route.used || answer.root > answer.used ||
+       sketch.route.used != 0 || sketch.answer.used != 0 { return false; }
+    let mut operators = [0u64; 10];
+    for j in 0usize..route.used {
+        if j >= CAPACITY { return false; }
+        let mut t = route.nodes[j];
+        if t.op >= ADD && t.op <= OR {
+            let id = intern(&mut operators, sketch.routes, t.op as u64);
+            if id >= 8 { return false; }
+            if id == sketch.routes { sketch.routes = id +% 1; }
+            t.op = ADD;
+            t.value = id as u64;
+        }
+        let reg = put(&mut sketch.route, t.op, t.a, t.b, t.c, t.value);
+        if reg == 0 { return false; }
+    }
+    sketch.route.root = route.root;
+    let mut comparisons = [0u64; 10];
+    for j in 0usize..answer.used {
+        if j >= CAPACITY { return false; }
+        let mut t = answer.nodes[j];
+        if t.op == LIT {
+            let id = intern(&mut sketch.pool, sketch.count, t.value);
+            if id >= 10 || t.value > 4294967295 { return false; }
+            if id == sketch.count { sketch.count = id +% 1; }
+            t.value = id as u64;
+        } else if t.op >= LT && t.op <= NE {
+            let id = intern(&mut comparisons, sketch.comparisons, t.op as u64);
+            if id >= 6 { return false; }
+            if id == sketch.comparisons { sketch.comparisons = id +% 1; }
+            t.op = LT;
+            t.value = id as u64;
+        }
+        let reg = put(&mut sketch.answer, t.op, t.a, t.b, t.c, t.value);
+        if reg == 0 { return false; }
+    }
+    sketch.answer.root = answer.root;
+    // Only an unordered inventory crosses the analyzer boundary.
+    for i in 0usize..sketch.count {
+        if i >= 10 { return false; }
+        for j in 0usize..i {
+            if j >= 10 { return false; }
+            if sketch.pool[j] > sketch.pool[i] {
+                let swap = sketch.pool[i];
+                sketch.pool[i] = sketch.pool[j];
+                sketch.pool[j] = swap;
+            }
+        }
+    }
+    sketch.routes > 0
+}

@@ -2,6 +2,8 @@
 //! checker and interpreter on the published library without its fit report.
 
 mod common;
+#[path = "learn/automatic.rs"]
+mod automatic;
 #[path = "learn/bit_tree.rs"]
 mod bit_tree;
 #[path = "learn/counts.rs"]
