@@ -966,6 +966,26 @@ measured pairs in order. For structured data, pass feature rows to
 The callback API relies on the caller for determinism and validity.
 The CLI separately enforces Makoto's compiler checks.
 
+## Integer widths and difficult objectives
+
+The [integer benchmark](../examples/learn-minimize/scaling/ranges/README.md)
+repeats the same hidden shifts across 8, 16, 32, 48, 64 and 128 bits
+and a mixed box with one pinned axis. It measures the first call that
+closes 50%, 90% or 99% of the gap from the midpoint to zero. Each run
+uses an explicit ceiling and checks its measurements against an
+untargeted search. A miss costs the full 256 calls.
+
+```sh
+cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges |
+    python3 -S examples/learn-minimize/scaling/ranges.py -
+```
+
+At the 90% target, Learn reached all 384 one-dimensional wells but
+only 24 of 448 eight-dimensional wells. The eight-dimensional ridge
+gave 364 hits and the terraced objective gave 448. The hidden point
+was found only on the eight-bit domain, where 256 distinct queries
+cover every possible input.
+
 ## Results under a 64-call budget
 
 Run the [benchmark](../crates/makoto-learn/examples/minimize.rs) from the

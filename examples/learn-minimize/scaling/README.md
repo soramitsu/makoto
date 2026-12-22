@@ -1,5 +1,12 @@
 # How quickly does Learn reach a target as dimension grows?
 
+To vary **integer width** at fixed dimension, see the
+[8 to 128-bit benchmark](ranges/README.md). It runs six objectives
+on paired shifts, including a ridge, terraces, competing wells and a
+hidden point. With 256 calls Learn closed 90% of the gap on 1,668 of
+2,496 cases and uniform random search on 753. Run `python3 -S ranges.py`
+here to check the archive. The dimensional studies below use a 48-bit grid.
+
 **[Six 640D Weierstrass misses now hit in 536–877 calls](ridge6/README.md)**
 
 [Instance 20776](ridge6/README.md#why-20776-stalled) hit in 536

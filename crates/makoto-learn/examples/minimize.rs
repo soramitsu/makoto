@@ -1,9 +1,13 @@
 //! Run with `cargo run --release --locked -p makoto-learn --example minimize`.
 //! Both policies see the same hidden shifts. Times include search and the
 //! cheap Rust objective, excluding compilation and the checks after each run.
+//! Append `-- --ranges` for deterministic first-hit trials across widths.
 use makoto_learn::minimize::minimize;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
+
+#[path = "minimize/ranges.rs"]
+mod ranges;
 
 const CASES: usize = 64;
 const BUDGET: usize = 64;
@@ -113,7 +117,29 @@ fn compare<const N: usize>(
     random.report(family, "random", threshold);
 }
 
+// Four equally spaced wells on a power-of-two ring. Mask the negative
+// distance to wrap without ever representing the circumference 2^128.
+fn wells(x: u128, center: u128, max: u128) -> u128 {
+    let phase = x.wrapping_sub(center) & max;
+    let quarter = max / 4 + 1;
+    (0..4)
+        .map(|i| {
+            let d = phase.abs_diff(i * quarter);
+            d.min(d.wrapping_neg() & max) + i * (quarter / 32)
+        })
+        .min()
+        .unwrap()
+}
+
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(arg) = args.next() {
+        if arg == "--ranges" && args.next().is_none() {
+            return ranges::run();
+        }
+        eprintln!("usage: minimize [--ranges]");
+        std::process::exit(2);
+    }
     println!("family,policy,at_most,cases,hits_8,hits_16,hits_32,hits_64,mean_calls,median_ns");
     compare("distance128", [u128::MAX], 1 << 108, |x, c| {
         x[0].abs_diff(c[0])
@@ -128,16 +154,9 @@ fn main() {
         let dy = x[1] as i128 - c[1] as i128;
         (dx + dy).unsigned_abs().pow(2) + 4 * (dx - dy).unsigned_abs().pow(2)
     });
-    // Four equally spaced wells on a ring. Only one reaches the threshold.
+    // Only the deepest well reaches this threshold.
     compare("wells", [U32_MAX], 1 << 23, |x, c| {
-        let phase = x[0].wrapping_sub(c[0]) & U32_MAX;
-        (0..4u128)
-            .map(|i| {
-                let d = phase.abs_diff(i << 30);
-                d.min((1 << 32) - d) + (i << 25)
-            })
-            .min()
-            .unwrap()
+        wells(x[0], c[0], U32_MAX)
     });
     compare("needle", [U32_MAX], 0, |x, c| u128::from(x[0] != c[0]));
 }
