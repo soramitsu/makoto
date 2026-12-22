@@ -19,7 +19,7 @@ pub type TaskId = u64;
 /// type is a value of its base type. Integers carry their machine type.
 ///
 /// Representation invariants, which make the derived equality exact:
-/// - an integer that fits `i128` is always [`Value::Int`]; [`Value::Big`] holds only the
+/// - a machine integer that fits `i128` is always [`Value::Int`]; [`Value::Big`] holds only the
 ///   values outside that range (the `u128` values from `2^127`). Build integers of a
 ///   128-bit type with [`Value::int_big`];
 /// - a variant without payload fields is [`Value::Enum`]; [`Value::Variant`] always has a
@@ -31,6 +31,8 @@ pub enum Value {
     Int(i128, IntTy),
     /// [0.2] An integer outside the `i128` range.
     Big(Box<BigInt>, IntTy),
+    /// [0.2] An arbitrary-precision integer. The flag distinguishes BigUint from BigInt.
+    BigInt(Box<BigInt>, bool),
     Enum(TypeId, u32),
     /// [0.2] Variant `k` of a payload enum with its (non-empty) payload fields.
     Variant(TypeId, u32, Vec<Value>),
@@ -135,6 +137,7 @@ impl Value {
             | Value::Bool(_)
             | Value::Int(..)
             | Value::Big(..)
+            | Value::BigInt(..)
             | Value::Enum(..)
             | Value::Option(None)
             | Value::Mutex(_)
@@ -150,7 +153,7 @@ impl Value {
             Value::Unit => SpecValue::Unit,
             Value::Bool(b) => SpecValue::Bool(*b),
             Value::Int(v, _) => SpecValue::Int(BigInt::from(*v)),
-            Value::Big(v, _) => SpecValue::Int((**v).clone()),
+            Value::Big(v, _) | Value::BigInt(v, _) => SpecValue::Int((**v).clone()),
             Value::Enum(t, i) => SpecValue::Enum(*t, *i),
             Value::Variant(t, i, xs) => SpecValue::Variant(*t, *i, Arc::new(xs.iter().map(Value::to_spec).collect())),
             Value::Array(xs) | Value::Vec(xs, _) => SpecValue::Seq(Arc::new(xs.iter().map(Value::to_spec).collect())),
@@ -374,7 +377,7 @@ pub(crate) fn has_refinement(p: &Program, t: &Ty) -> bool {
             }
             Ty::MathMap(k, v) => go(p, k, seen) || go(p, v, seen),
             Ty::MathSet(e) => go(p, e, seen),
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => false,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => false,
         }
     }
     go(p, t, &mut Vec::new())
@@ -405,6 +408,8 @@ pub(crate) fn is_linear(p: &Program, t: &Ty) -> bool {
             Ty::Unit
             | Ty::Bool
             | Ty::Int(_)
+            | Ty::BigInt
+            | Ty::BigUint
             | Ty::Slice(_)
             | Ty::Mutex(_)
             | Ty::Atomic(_)
@@ -428,6 +433,8 @@ pub fn to_exec(p: &Program, v: &SpecValue, t: &Ty) -> Option<Value> {
     match (strip(p, t), v) {
         (Ty::Unit, SpecValue::Unit) => Some(Value::Unit),
         (Ty::Bool, SpecValue::Bool(b)) => Some(Value::Bool(*b)),
+        (Ty::BigInt, SpecValue::Int(x)) => Some(Value::BigInt(Box::new(x.clone()), false)),
+        (Ty::BigUint, SpecValue::Int(x)) if !x.is_negative() => Some(Value::BigInt(Box::new(x.clone()), true)),
         (Ty::Int(it), SpecValue::Int(x)) => it.contains_big(x).then(|| Value::int_big(x.clone(), *it)),
         (Ty::Enum(id), SpecValue::Enum(id2, i)) if id == id2 => match p.types.get(id.index()) {
             Some(TypeDef::Enum(e)) if (*i as usize) < e.variants.len() && e.payload(*i).is_empty() => {
@@ -492,6 +499,8 @@ pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {
 fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {
     match (strip(p, t), v) {
         (Ty::Unit, Value::Unit) | (Ty::Bool, Value::Bool(_)) => true,
+        (Ty::BigInt, Value::BigInt(_, false)) => true,
+        (Ty::BigUint, Value::BigInt(x, true)) => !x.is_negative(),
         (Ty::Int(it), Value::Int(x, vt)) => it == vt && it.contains(*x),
         (Ty::Int(it), Value::Big(x, vt)) => it == vt && it.contains_big(x) && x.to_i128().is_none(),
         (Ty::Enum(id), Value::Enum(id2, i)) => {

@@ -1280,6 +1280,25 @@ pub enum ExprKind {
     Subslice { base: Box<Expr>, lo: Option<Box<Expr>>, hi: Option<Box<Expr>> },
 }
 
+/// Big integers have no fixed width or `::MAX`, so their literal suffixes
+/// are distinct from the machine type names accepted by `IntBound`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntSuffix {
+    Machine(IntType),
+    BigInt,
+    BigUint,
+}
+
+impl IntSuffix {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine(t) => t.as_str(),
+            Self::BigInt => "BigInt",
+            Self::BigUint => "BigUint",
+        }
+    }
+}
+
 /// An integer literal (ch. 01 §1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntLit {
@@ -1287,7 +1306,7 @@ pub struct IntLit {
     /// (`makoto_core::parse_int`).
     pub value: String,
     pub radix: Radix,
-    pub suffix: Option<IntType>,
+    pub suffix: Option<IntSuffix>,
     /// The source text, e.g. `0xFFu8` or `1_000`.
     pub text: String,
 }

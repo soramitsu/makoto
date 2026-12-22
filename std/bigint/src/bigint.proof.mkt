@@ -1,0 +1,134 @@
+lemma raised_step(p: int, b: int, n: int, next: int)
+    requires 0 < n && next == p * b
+    ensures raised(p, b, n) == raised(next, b, n - 1)
+{}
+
+lemma regroup(p: int, b: int)
+    ensures (p * b) * b == p * (b * b)
+{}
+
+// p * b^(2n) == p * (b*b)^n.
+lemma raised_square(p: int, b: int, n: int)
+    requires 0 <= n
+    ensures raised(p, b, 2 * n) == raised(p, b * b, n)
+    decreases n
+{
+    if n > 0 {
+        regroup(p, b);
+        raised_step(p, b, 2 * n, p * b);
+        raised_step(p * b, b, 2 * n - 1, p * (b * b));
+        raised_step(p, b * b, n, p * (b * b));
+        raised_square(p * (b * b), b, n - 1);
+    }
+}
+
+// `rest` with the digits s[count - 1], ..., s[0] written after it.
+spec fn appended(rest: int, s: Seq<u8>, count: int) -> int
+    decreases count
+{
+    if count <= 0 { rest } else if count > s.len() { -1 } else { appended(with_digit(rest, s[count - 1]), s, count - 1) }
+}
+
+// Digits past `count` do not matter.
+lemma appended_same(s: Seq<u8>, t: Seq<u8>, count: int, rest: int)
+    requires 0 <= count && count <= s.len() && s.len() + 1 == t.len()
+    requires t.subrange(0, s.len()) == s
+    ensures appended(rest, t, count) == appended(rest, s, count)
+    decreases count
+{
+    if count > 0 {
+        prefix_at(s, t, count - 1);
+        appended_same(s, t, count - 1, with_digit(rest, s[count - 1]));
+        appended_step(s, count, rest, with_digit(rest, s[count - 1]));
+        appended_step(t, count, rest, with_digit(rest, s[count - 1]));
+    }
+}
+
+lemma appended_step(s: Seq<u8>, count: int, rest: int, next: int)
+    requires 0 < count && count <= s.len()
+    requires next == with_digit(rest, s[count - 1])
+    ensures appended(rest, s, count) == appended(next, s, count - 1)
+{}
+
+lemma appended_none(s: Seq<u8>, rest: int)
+    ensures appended(rest, s, 0) == rest
+{}
+
+lemma decimal_none(s: Seq<u8>)
+    requires s.len() == 0
+    ensures decimal(s) == 0
+{}
+
+lemma prefix_at(s: Seq<u8>, t: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len() && s.len() + 1 == t.len()
+    requires t.subrange(0, s.len()) == s
+    ensures t[i] == s[i]
+{}
+
+lemma pushed(s: Seq<u8>, t: Seq<u8>, digit: u8)
+    requires t == s.push(digit)
+    ensures t.len() == s.len() + 1
+    ensures t[s.len()] == digit
+    ensures t.subrange(0, s.len()) == s
+{}
+
+lemma appended_push(s: Seq<u8>, t: Seq<u8>, digit: u8, rest: int)
+    requires t == s.push(digit)
+    ensures t.len() == s.len() + 1
+    ensures appended(rest, t, t.len()) == appended(with_digit(rest, digit), s, s.len())
+{
+    pushed(s, t, digit);
+    appended_same(s, t, s.len(), with_digit(rest, digit));
+    appended_step(t, t.len(), rest, with_digit(rest, digit));
+}
+
+lemma decimal_push(s: Seq<u8>, t: Seq<u8>, digit: u8)
+    requires t == s.push(digit)
+    ensures t.len() == s.len() + 1
+    ensures s.len() > 0 ==> t[0] == s[0]
+    ensures decimal(t) == with_digit(decimal(s), digit)
+{
+    pushed(s, t, digit);
+    whole(t);
+    decimal_step(t, s.len());
+    if s.len() > 0 {
+        prefix_at(s, t, 0);
+    }
+}
+
+lemma whole(s: Seq<u8>)
+    ensures s.subrange(0, s.len()) == s
+{}
+
+lemma subrange_step(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    ensures s.subrange(0, i + 1).subrange(0, i) == s.subrange(0, i)
+    ensures s.subrange(0, i + 1)[i] == s[i]
+    ensures s.subrange(0, i + 1).len() == i + 1
+{}
+
+lemma decimal_step(s: Seq<u8>, i: int)
+    requires 0 <= i && i < s.len()
+    ensures decimal(s.subrange(0, i + 1)) == with_digit(decimal(s.subrange(0, i)), s[i])
+{
+    subrange_step(s, i);
+}
+
+// One invalid prefix makes every longer prefix invalid.
+lemma decimal_invalid(s: Seq<u8>, i: int, end: int)
+    requires 0 <= i && i <= end && end <= s.len()
+    requires decimal(s.subrange(0, i)) < 0
+    ensures decimal(s.subrange(0, end)) < 0
+    decreases end - i
+{
+    if i < end {
+        decimal_invalid(s, i, end - 1);
+        decimal_step(s, end - 1);
+    }
+}
+
+lemma starts_well(s: Seq<u8>, first: u8, more: int)
+    requires s.len() == 1 + more && 0 <= more && s[0] == first
+    requires more > 0 ==> first > 48
+    ensures canonical(s)
+{}

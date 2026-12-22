@@ -77,6 +77,11 @@ pub enum SpecKind {
     /// An operation that keeps its machine meaning in specifications, at the given type.
     /// Casts take a mathematical integer. Other operands have the result type except for u32 shift amounts.
     Machine(MachineOp, IntTy, Vec<Spec>),
+    /// [0.2] A bitwise operation or shift on `BigInt` or `BigUint`, the type in `ty`.
+    /// Operands denote their infinite two's-complement expansions, so there is no width.
+    /// The operator is one of `BitAnd`, `BitOr`, `BitXor`, `BitNot` (`BigInt` only), `Shl`
+    /// and `Shr`. A shift count is a u32. Every such operation is total.
+    BigBits(MachineOp, Vec<Spec>),
 
     /// Struct field by index. In 0.2 the receiver may be behind transparent
     /// owners (see [`Ty::spec_field_base`]); the field keeps its declared type.
@@ -161,7 +166,8 @@ impl SpecKind {
     pub fn is_02(&self) -> bool {
         match self {
             SpecKind::Variant(_, _, payload) => !payload.is_empty(),
-            SpecKind::MapEmpty
+            SpecKind::BigBits(..)
+            | SpecKind::MapEmpty
             | SpecKind::MapInsert(..)
             | SpecKind::MapRemove(..)
             | SpecKind::MapGet(..)
@@ -337,6 +343,23 @@ pub enum SpecPattern {
 }
 
 /// Parse the decimal string of a [`SpecKind::Int`] or an integer pattern.
+/// The exact value of a bitwise operation or shift on arbitrary-precision integers
+/// ([`SpecKind::BigBits`] and the matching executable operators). Negative operands denote
+/// their infinite two's-complement expansions, so `!a = -a - 1`, `a << k = a * 2^k` and
+/// `a >> k` is the floor of `a / 2^k`. `None` for an operator with a machine width.
+pub fn big_bits(op: MachineOp, a: &BigInt, b: Option<&BigInt>) -> Option<BigInt> {
+    let count = || b.and_then(|k| u32::try_from(k).ok());
+    Some(match op {
+        MachineOp::BitNot => -a - 1,
+        MachineOp::BitAnd => a & b?,
+        MachineOp::BitOr => a | b?,
+        MachineOp::BitXor => a ^ b?,
+        MachineOp::Shl => a << count()?,
+        MachineOp::Shr => a >> count()?,
+        MachineOp::Cast | MachineOp::CastWrap | MachineOp::ShlWrap | MachineOp::AddWrap | MachineOp::SubWrap | MachineOp::MulWrap => return None,
+    })
+}
+
 pub fn parse_int(text: &str) -> Option<BigInt> {
     text.parse().ok()
 }

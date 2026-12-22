@@ -2,6 +2,8 @@
 //! Using a separate compiler invocation permits sanitizer instrumentation of generated code.
 #[path = "differential/driver.rs"]
 mod differential;
+#[path = "behavior/bigint.rs"]
+mod bigint;
 #[path = "behavior/fixtures.rs"]
 mod fixtures;
 #[path = "behavior/integer_core.rs"]

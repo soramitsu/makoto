@@ -1,6 +1,8 @@
 //! Definitional reduction on concrete arguments of verifier-regenerated terms.
 //! Only declarations admitted by DefinitionBodies are available. Each invocation
 //! starts with a fresh environment and executes the domain guard and default.
+mod big_examples;
+pub(crate) use big_examples::BigExamples;
 pub(crate) mod context;
 mod contract_cases;
 mod interval;

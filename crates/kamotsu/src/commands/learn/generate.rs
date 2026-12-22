@@ -9,14 +9,21 @@ use ofuda::{Policy, Snapshot};
 use std::fmt::Write;
 use std::{fs, io};
 
-pub(super) fn library(module: &str) -> io::Result<WorkDir> {
+/// `big` selects the language and proof profile with arbitrary precision.
+pub(super) fn library(module: &str, big: bool) -> io::Result<WorkDir> {
     let dir = WorkDir::create(&std::env::temp_dir())?;
+    let (language, profile) = if big {
+        ("0.2.0", crate::native_proof::PROFILE_4)
+    } else {
+        (
+            crate::identity::MAKOTO_VERSION,
+            crate::native_proof::PROFILE,
+        )
+    };
     let manifest = format!(
         "[package]\nname = \"learned\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n\
-         [toolchain]\nmakoto = \"{}\"\nproof_profile = \"{}\"\n\n\
-         [library]\nmodules = [\"{module}\"]\n",
-        crate::identity::MAKOTO_VERSION,
-        crate::native_proof::PROFILE
+         [toolchain]\nmakoto = \"{language}\"\nproof_profile = \"{profile}\"\n\n\
+         [library]\nmodules = [\"{module}\"]\n"
     );
     fs::write(dir.path().join("Kamotsu.toml"), manifest)?;
     fs::create_dir(dir.path().join("src"))?;

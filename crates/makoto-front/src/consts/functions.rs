@@ -68,6 +68,8 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             Ty::Unit
                 | Ty::Bool
                 | Ty::Int(_)
+                | Ty::BigInt
+                | Ty::BigUint
                 | Ty::Array(..)
                 | Ty::Struct(_)
                 | Ty::Enum(_)
@@ -416,11 +418,12 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             None
         };
         let value = if let Some(op) = a.op.binary_op() {
-            let Ty::Int(it) = self.env.strip(&ty) else {
+            let base = self.env.strip(&ty);
+            if !arithmetic_operand(&base, op) {
                 self.err(
                     codes::BAD_OPERANDS,
                     a.op_span,
-                    "expected a mutable integer for compound assignment",
+                    format!("expected a mutable integer for compound assignment{}", operator_note(&base, op)),
                 );
                 return Err(());
             };
@@ -433,12 +436,12 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 }
             };
             let expected = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
-                IntTy::U32
+                Ty::Int(IntTy::U32)
             } else {
-                it
+                base.clone()
             };
-            let right = self.eval_at(&a.value, &Ty::Int(expected))?;
-            let (from, v) = self.int_op(op, it, left, right, a.op_span)?;
+            let right = self.eval_at(&a.value, &expected)?;
+            let (from, v) = self.int_op(op, base, left, right, a.op_span)?;
             self.coerce(v, &from, &ty, a.op_span)?
         } else {
             self.eval_at(&a.value, &ty)?

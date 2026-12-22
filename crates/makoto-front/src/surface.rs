@@ -561,6 +561,8 @@ impl Normalizer<'_> {
             Ty::Unit => atom("unit"),
             Ty::Bool => atom("bool"),
             Ty::Int(i) => atom(i.name()),
+            Ty::BigInt => atom("BigInt"),
+            Ty::BigUint => atom("BigUint"),
             Ty::MathInt => atom("int"),
             Ty::MathNat => atom("nat"),
             Ty::Struct(i) | Ty::Enum(i) | Ty::Refined(i) => {
@@ -694,6 +696,7 @@ impl Normalizer<'_> {
             View(a) => node("view", vec![self.expr(a)]),
             Binary(op, a, b) => node("binary", vec![atom(format!("{op:?}")), self.expr(a), self.expr(b)]),
             Machine(op, t, args) => node("machine", vec![atom(format!("{op:?}")), atom(t), self.exprs("args", args)]),
+            BigBits(op, args) => node("bigbits", vec![atom(format!("{op:?}")), self.exprs("args", args)]),
             Field(a, i) => {
                 // Only field lookup sees through the owner. Keep the original
                 // receiver in the normalized expression and its dependencies.
@@ -853,6 +856,8 @@ impl World<'_> {
             Ty::Unit => "()".into(),
             Ty::Bool => "bool".into(),
             Ty::Int(i) => i.to_string(),
+            Ty::BigInt => "BigInt".into(),
+            Ty::BigUint => "BigUint".into(),
             Ty::MathInt => "int".into(),
             Ty::MathNat => if base { "int" } else { "nat" }.into(),
             Ty::Refined(i) if base => {
@@ -887,7 +892,7 @@ impl World<'_> {
             Ty::Array(t, _) | Ty::Slice(t) | Ty::Option(t) | Ty::Seq(t) => self.hidden_type(t),
             Ty::Box(t) | Ty::Vec(t) | Ty::Shared(t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Task(t) | Ty::MathSet(t) => self.hidden_type(t),
             Ty::MathMap(k, v) => self.hidden_type(k) || self.hidden_type(v),
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat => false,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => false,
         }
     }
 

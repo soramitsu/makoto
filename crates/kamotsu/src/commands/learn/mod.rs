@@ -9,6 +9,7 @@ mod cases;
 mod data;
 mod dynamic;
 mod equivalence;
+mod exact;
 mod examples_data;
 mod feature_emit;
 mod fit;
@@ -54,6 +55,24 @@ fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
     FAILURE
 }
 
+/// Whether a labeled table gets its own library: when there is no source
+/// package here, or when no target was named and this package has no module
+/// for the default one.
+fn standalone(ctx: &Ctx, target: &QName, implicit: bool) -> Result<bool, i32> {
+    let absent = |file: &str| match ctx.root.join(file).symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(refuse(ctx, e.to_string())),
+    };
+    if absent("Kamotsu.toml")? && absent(crate::sources::LOCK_FILE)? {
+        return Ok(true);
+    }
+    // An invalid package is reported when it is loaded.
+    Ok(implicit
+        && graph::discover(&ctx.root)
+            .is_ok_and(|g| !g.nodes[&g.root].owned_modules().contains(&target.module)))
+}
+
 pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     if let Some(mode @ ("--compare" | "--synthesize" | "--superoptimize")) =
         args.first().map(String::as_str)
@@ -69,11 +88,18 @@ pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
             .err()
             .unwrap_or(SUCCESS));
     }
+    if args.iter().any(|flag| flag == "--evaluate") {
+        return exact::evaluate(ctx, args);
+    }
     if args.iter().any(|flag| flag == "--minimize") {
         let options = options::Minimize::parse(args)?;
         Ok(minimize::run(ctx, &options).err().unwrap_or(SUCCESS))
     } else {
-        Ok(run(ctx, &Options::parse(args)?))
+        let options = Options::parse(args);
+        if let Some(result) = exact::intercept(ctx, args, options.is_ok()) {
+            return Ok(result.err().unwrap_or(SUCCESS));
+        }
+        Ok(run(ctx, &options?))
     }
 }
 
@@ -186,18 +212,11 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     check_output(&ctx.root, &destination)
         .map_err(|e| fail(format!("invalid output {}: {e}", destination.display())))?;
 
-    // A table alone is sufficient. Discover an isolated empty library when
-    // there is no source package, keeping the same compiler and publisher.
-    let absent = |file: &str| match ctx.root.join(file).symlink_metadata() {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(fail(e.to_string())),
-    };
+    // A table alone is sufficient. Keep the same compiler and publisher.
     let scratch = if matches!(options.source, Source::Examples(_))
-        && absent("Kamotsu.toml")?
-        && absent(crate::sources::LOCK_FILE)?
+        && standalone(ctx, &options.target, options.implicit_target)?
     {
-        Some(generate::library(&options.target.module).map_err(|e| fail(e.to_string()))?)
+        Some(generate::library(&options.target.module, false).map_err(|e| fail(e.to_string()))?)
     } else {
         None
     };

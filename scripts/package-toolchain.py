@@ -105,7 +105,7 @@ def source_path(name):
     # kamotsu/build.rs records the flat embedded names for all std modules.
     path = ROOT / name
     if path.parent == ROOT / "std" and not path.exists():
-        for package in ("text", "collections", "uint"):
+        for package in ("text", "collections", "uint", "bigint"):
             candidate = path.parent / package / "src" / path.name
             if candidate.is_file():
                 return candidate

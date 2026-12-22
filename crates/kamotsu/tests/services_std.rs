@@ -331,6 +331,11 @@ fn uint_release_verifies_and_rebuilds_every_witness_without_capabilities() {
 }
 
 #[test]
+fn bigint_release_verifies_and_rebuilds_every_witness() {
+    check_library_release("bigint", "makoto_bigint", 194, &["alloc"]);
+}
+
+#[test]
 fn owned_table_examples_distinguish_collisions_and_previous_values() {
     // A and E hash to the same bucket. Only A is in the table. The second
     // claim returns the new value of A instead of its previous value.

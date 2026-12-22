@@ -8,6 +8,7 @@ pub mod bit_tree;
 pub mod conic;
 pub mod discover;
 mod emit;
+pub mod exact;
 pub mod extrema;
 pub mod feature_graph;
 pub mod fold;

@@ -46,7 +46,7 @@ impl<'a> World<'a> {
         match t {
             Ty::Struct(id) | Ty::Refined(id) | Ty::Enum(id) => id.0 += self.type_offset,
             Ty::Seq(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::Option(t) => self.ty(t),
-            Ty::Unit | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Bool => {}
+            Ty::Unit | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat | Ty::Bool => {}
             // [0.2] Renumbering is total; validation refuses these types before this point.
             Ty::Box(t) | Ty::Vec(t) | Ty::Shared(t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Task(t) | Ty::MathSet(t) => self.ty(t),
             Ty::MathMap(k, v) => {
@@ -95,7 +95,7 @@ impl<'a> World<'a> {
                 id.0 += self.type_offset;
                 for f in fields { self.spec(f); }
             }
-            Machine(_, _, args) | Array(args) | SeqLit(args) => {
+            Machine(_, _, args) | BigBits(_, args) | Array(args) | SeqLit(args) => {
                 for a in args { self.spec(a); }
             }
             Match(e, arms) => {

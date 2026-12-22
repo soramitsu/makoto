@@ -364,8 +364,8 @@ impl<'p> Evaluator<'p> {
                 self.wf(v, &base)? && self.refinement_holds(*id, v)?
             }
             (Ty::Int(it), SpecValue::Int(x)) => it.contains_big(x),
-            (Ty::MathNat, SpecValue::Int(x)) => !x.is_negative(),
-            (Ty::MathInt, SpecValue::Int(_)) | (Ty::Unit, SpecValue::Unit) | (Ty::Bool, SpecValue::Bool(_)) => true,
+            (Ty::MathNat | Ty::BigUint, SpecValue::Int(x)) => !x.is_negative(),
+            (Ty::MathInt | Ty::BigInt, SpecValue::Int(_)) | (Ty::Unit, SpecValue::Unit) | (Ty::Bool, SpecValue::Bool(_)) => true,
             (Ty::Enum(id), SpecValue::Enum(id2, i)) => {
                 id == id2
                     && matches!(self.p.types.get(id.index()), Some(TypeDef::Enum(e))
@@ -513,6 +513,15 @@ impl<'p> Evaluator<'p> {
             SpecKind::Not(x) => Ok(SpecValue::Bool(!self.truth(env, x)?)),
             SpecKind::Neg(x) => Ok(SpecValue::Int(-self.int(env, x)?)),
             SpecKind::Binary(op, a, b) => self.binary(env, e, *op, a, b),
+            SpecKind::BigBits(op, args) => {
+                let Some(first) = args.first() else { return unknown("internal: bitwise operation without operands") };
+                let a = self.int(env, first)?;
+                let b = args.get(1).map(|x| self.int(env, x)).transpose()?;
+                match makoto_core::big_bits(*op, &a, b.as_ref()) {
+                    Some(r) => Ok(SpecValue::Int(r)),
+                    None => unknown("internal: invalid arbitrary-precision bitwise operation"),
+                }
+            }
             SpecKind::Machine(op, t, args) if t.is_wide() => {
                 let mut xs = Vec::with_capacity(args.len());
                 for a in args {
@@ -1092,7 +1101,7 @@ pub(crate) fn same_modulo_spans(a: &Spec, b: &Spec) -> bool {
                 erase(b);
                 erase(c);
             }
-            SpecKind::Machine(_, _, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => {
+            SpecKind::Machine(_, _, xs) | SpecKind::BigBits(_, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => {
                 xs.iter_mut().for_each(erase)
             }
             SpecKind::Match(s, arms) => {

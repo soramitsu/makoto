@@ -55,6 +55,7 @@ The generated function takes scalar arguments `x0`, `x1`, … in column
 order. Multiple answers form one fixed array. The learner infers the
 smallest supported integer type covering each input column and a single
 type covering all output values. Nonnegative columns use unsigned types.
+Larger or quoted values select [exact learning](#learn-with-integers-of-any-size).
 To define a wider domain, wrap the rows in an object and specify types.
 
 ```json
@@ -74,9 +75,10 @@ is zero. Use `--architecture` and `--optimize` to guide the numeric
 search. Tables use static selection. Teacher queries, native timing,
 structured encoders and equivalence proofs require a teacher.
 
-Without a `Kamotsu.toml` Kamotsu creates a standalone library. The default
-name is `model::predict`. In an existing editable package, select an owned
-module with `--as`. An explicitly named, already declared target supplies
+The default name is `model::predict`. Without `--as`, Kamotsu creates a
+standalone library, unless the current package already has a `model` module.
+To add the function to an existing editable package, select an owned module
+with `--as`. An explicitly named, already declared target supplies
 its own signature and contract. Use the ordinary coordinate order for
 array and record fields. The report records the file digest, the ordered
 input and label digests, and the measured errors.
@@ -117,6 +119,134 @@ compiler can check a forbidden outcome. All modes separately replay
 the emitted code on **every** observation. Supply a predeclared target
 when callers need a specific contract. A review pin on an existing package
 must match both sides, so adding a declaration changes that review.
+
+## Learn with integers of any size
+
+Both workflows accept `BigInt`, `BigUint` and every machine integer. Run
+them from a package directory without an error budget or input bounds.
+The package of an `--item` function must select Makoto 0.2.
+
+```sh
+kamotsu learn --examples data.json --out learned
+kamotsu learn --item cost::calculate --out learned
+```
+
+The function in `--item` must be total and pure. It needs no contract, no
+specification file and no `pub`. This is enough:
+
+```makoto
+// src/cost.mkt
+fn calculate(x: BigInt) -> BigInt {
+    let d = x - 1267650600228229401496703205393;
+    d * d - 5
+}
+```
+
+Package policy still requires a declaration with a contract and examples in
+`src/cost.spec.mkt` for a `pub` function. An `ensures` clause that states the
+result is also what makes a proved error bound possible. A `requires` clause
+limits the sampled inputs, and the learned function repeats it.
+
+Observations, coefficients, thresholds, predictions and errors stay exact
+integers from the JSON file to the generated source. Kamotsu uses this
+path when a table has quoted integers or values beyond 32 bits, or when
+the function in a Makoto 0.2 package has an integer wider than 32 bits.
+Small machine types keep the fitter described above. Byte selectors that
+[`bit-tree`](#learn-binary-decisions-on-wide-records) supports also keep it.
+
+Write large values as decimal strings. Bare JSON integers of any length
+are also read exactly. Fractions and exponents are errors. An integer column
+without a declared type becomes `BigInt`, because the largest observed
+value says little about the next one. `input_types` and `output_type`
+also accept `u64`, `i64`, `u128`, `i128`, `usize`, `BigInt` and `BigUint`.
+
+### How a model is chosen
+
+| `--architecture` | Candidate calculation |
+| --- | --- |
+| `constant` | Midpoint of the observed outputs |
+| `affine` | Weighted sum plus a constant, divided by a positive integer. The quotient rounds toward zero |
+| `polynomial` | The same with products of inputs, up to total degree 6 for one input, 4 for two, 3 for three and 2 for four to eight |
+| `piecewise` | A tree of exact linear thresholds with one of the formulas above at each leaf |
+| `table` | One leaf for each of at most 64 observations |
+
+Automatic selection tries these families in order. It takes the first one
+whose maximum error is within `--max-error` and then the shortest formula.
+`--optimize accuracy` compares all families and prefers a smaller error.
+A table is automatic only when it covers the whole domain.
+
+A function is sampled without any bounds. By default 256 repeatable rows
+cover zero, small values, powers of two, constants from the source and
+random values of many lengths. Up to 4,096 more calls locate thresholds
+by bisection. The model is then compared on 64 new rows. A mismatch becomes
+training data for the next round. Use `--samples N`, `--probes N`,
+`--inputs FILE` or `--bounds '[["0", null]]'` to choose the inputs, where
+`null` is an open end. Rows outside a `requires` clause are skipped and
+counted. Any other failure of the function stops the command. With labeled
+data, one fifth of at least eight rows is set aside for comparison.
+
+The error budget is zero unless you raise it. When no model meets it, the
+command writes nothing and reports the smallest budget that it reached.
+
+```text
+no model reproduces every observation exactly. The best one found is an affine
+model with maximum error 9 on 48 inputs. To accept that error, rerun with
+--max-error 9.
+```
+
+### What is measured and what is proved
+
+`learn.json` uses the schema `makoto.learn.exact.v1` and keeps the two apart.
+All large numbers are decimal strings.
+
+- `empirical` holds the exact count, maximum error and total error on the
+  training and holdout rows, with the numbers of calls and skipped rows.
+- `formally_established` describes the sealed contract. The result equals
+  the generated formula on **every** input of the declared types that
+  satisfies `requires`. Results outside a `BigUint` or machine type are
+  clamped, and the contract states the clamp. A predeclared `--as` target
+  keeps its own contract, reported as `declared`, which need not mention
+  the formula.
+- `error_bound` is a proved bound on the difference from the original
+  function. The package then contains a private function that compares both,
+  named in `error_bound_item`. Otherwise `error_bound` is `null` and its
+  status is `not established`. That is always the case when the original
+  function has no postcondition. Agreement on samples does not change it.
+- `examples` counts the candidate contract examples and those that were
+  kept, and lists the obligations that did not prove. If the package policy
+  needs more examples than the checker accepts, the command names the open
+  obligations and writes nothing. This mostly affects functions that return
+  arrays or records with constants beyond 128 bits.
+- `attempts` lists each tried interface and why it was rejected.
+
+## Evaluate and compare saved functions
+
+The output directory is an ordinary package and the saved model. A new
+process can run any checked function in it on new inputs.
+
+```sh
+kamotsu learn --evaluate --item cost::calculate --input '["1208925819614629174706176"]'
+kamotsu --package learned learn --evaluate --item cost::calculate_learned \
+    --inputs rows.json
+```
+
+`--input` takes one row and `--inputs` a JSON list of rows, in the
+coordinate order of array elements and record fields. A function that was
+learned from a table is called `model::predict` unless you chose a name.
+
+Add `--as` to compare two functions. `--model` names the package that holds
+the learned one. Without it both come from the current package.
+
+```sh
+kamotsu learn --evaluate --item cost::calculate \
+    --as cost::calculate_learned --model learned --inputs rows.json
+```
+
+Each row shows both outputs and the exact error, learned minus original.
+The last line gives the number of exact rows, the maximum error and the
+total error. With `--max-error N` a larger error exits with status 1. Add
+`--message-format json` before `learn` for a `makoto.learn.evaluate.v1`
+report. These numbers are measurements on the given rows.
 
 ## Try an example
 

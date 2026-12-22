@@ -19,6 +19,61 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### Arbitrary-precision integers
+
+The [signed and unsigned objectives](../examples/learn-bigint/README.md)
+replayed **14 of 14 obligations** under `makoto-linear/4` on Apple ARM64.
+All four examples agreed with the interpreter in native checked, ASan and
+TSan runs. Independent verification accepted the unreviewed library release.
+A clean locked rebuild reproduced its artifact, lock, Ofuda and all 14
+evidence objects byte for byte. The seven acceptance fixtures retained
+317 of 317 goals and the Norito library pinned in `libraries/sources.toml`
+retained 2,804 of 2,804. The goal IDs and statement digests for both
+corpora matched the previous compiler in order. Both historical signed
+Norito release tests passed, including independent verification, locked
+rebuilds and the negative controls.
+
+```sh
+cargo test --locked --offline -p kamotsu --lib native_proof::replay_tests::linear4::arbitrary_precision
+cargo test --locked --offline -p makoto-cgen --test behavior bigint::
+cargo test --locked --offline -p kamotsu --test learn minimize::
+kamotsu --package examples/learn-bigint proof-coverage
+kamotsu --package examples/learn-bigint test --native --sanitize
+for p in transfer mask fill codec divrem search ledger; do
+    kamotsu --package "examples/$p" proof-coverage
+done
+kamotsu --package libraries/norito proof-coverage
+cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+```
+
+No goals remain open in these fixtures. The first limitation for other
+objectives is symbolic arithmetic with coefficients outside the existing
+checker range. The [closed example evaluator](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+has separate size and depth limits. Both types use the existing `Int`
+carrier and unchanged embedded kernel. The source proofs do not establish
+correctness of the C runtime or optimality of a finite search.
+
+The [standard module](../std/bigint/README.md) `std::bigint` replayed
+**194 of 194 obligations**. It proves integer powers by repeated squaring
+and the conversions to and from decimal text, with no assumptions. Its
+specifications avoid three shapes that this checker leaves open: a product
+of a call and two factors, a quantified predicate over the digits, and
+division by a symbolic divisor. `raised(p, b, n)` carries the product as an
+argument, `decimal` returns −1 for an invalid digit, and `to_decimal`
+divides only by ten. Independent verification and a locked rebuild passed.
+
+Contracts on `&`, `|`, `^`, `!`, `<<` and `>>` use the facts proved in
+[BigBits.lean](../formal/lean/audit/NativeProof/BigBits.lean). The tests
+replay nine such contracts and check that nine false variants each leave
+the edited function open.
+
+```sh
+kamotsu --package std/bigint proof-coverage
+cargo test --locked --offline -p kamotsu --test bigint contracts
+cargo test --locked --offline -p kamotsu --test services_std bigint_release
+cd formal/lean && lake env lean audit/NativeProof/BigBits.lean
+```
+
 ### Unsigned 256-bit integers
 
 On 2026-12-22 the [standalone library](../std/uint/README.md) replayed

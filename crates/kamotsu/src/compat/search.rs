@@ -50,13 +50,13 @@ fn pool(ctx: &Context, ty: &Ty, numbers: &[BigInt], limit: usize, nodes: usize, 
     match ty {
         Ty::Unit => vec![Value::Null],
         Ty::Bool => [json!(false), json!(true)].into_iter().take(limit).collect(),
-        Ty::Int(_) | Ty::MathInt | Ty::MathNat => {
+        Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => {
             let range = match ty {
                 Ty::Int(t) => Some((t.min_big(), t.max_big())),
                 _ => None,
             };
             numbers.iter().filter(|n| {
-                (*ty != Ty::MathNat || **n >= BigInt::from(0))
+                (!matches!(ty, Ty::MathNat | Ty::BigUint) || **n >= BigInt::from(0))
                     && range.as_ref().is_none_or(|(a,b)| a <= *n && *n <= b)
             }).take(limit).map(|n| Value::String(n.to_string())).collect()
         }

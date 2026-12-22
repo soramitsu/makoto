@@ -31,6 +31,7 @@ struct Body {
 pub struct DefinitionBodies {
     structural: Vec<structural::Rule>,
     pub(crate) ground: crate::ground::Bodies,
+    big_examples: crate::ground::BigExamples,
     pub(crate) induction: crate::equations::induction::Properties,
     datatypes: crate::Datatypes,
     sums: crate::GuardedSums,
@@ -47,6 +48,7 @@ impl DefinitionBodies {
             datatypes: crate::Datatypes::from_program(p)?,
             sums: crate::GuardedSums::from_program(p)?,
             countdowns: crate::Countdowns::from_program(p)?,
+            big_examples: crate::ground::BigExamples::from_program(p)?,
             ..Self::default()
         };
         for f in &p.spec_fns {
@@ -158,6 +160,7 @@ impl DefinitionBodies {
     }
 
     pub fn compute(&self, goal: &mut Goal) {
+        self.big_examples.fold(goal);
         self.ground.reduce(goal, &self.datatypes);
     }
 

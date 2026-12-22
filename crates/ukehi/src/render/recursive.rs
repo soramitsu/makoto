@@ -57,7 +57,7 @@ fn check_field(p: &Program, root: TypeId, ty: &Ty, seen: &mut BTreeSet<usize>, s
         }
         Ty::Option(e) | Ty::Array(e, _) | Ty::Seq(e) | Ty::Slice(e) | Ty::Vec(e)
         | Ty::Box(e) | Ty::Shared(e) | Ty::MathSet(e) => check_field(p, root, e, seen, span)?,
-        Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat => {}
+        Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) | Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => {}
     }
     Ok(())
 }

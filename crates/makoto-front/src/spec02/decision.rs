@@ -3,7 +3,7 @@
 //! branch can refer to its payloads, and only a winning row binds user names.
 
 use super::*;
-use crate::patterns::{ctor_tys, ctors_for, shape, specialize, Ctor, Shape};
+use crate::patterns::{ctor_tys, ctors_for, shape, specialize, Ctor};
 use num_bigint::BigInt;
 
 pub(super) fn needs_tree(p: &Pt) -> bool {
@@ -146,18 +146,8 @@ impl Decision<'_> {
             row.expand(&row.patterns[0], &mut expanded);
         }
         let heads: Vec<_> = expanded.iter().map(|r| &r.patterns[0]).collect();
-        let mut sh = shape(cx.env, &value.ty);
+        let sh = shape(cx.env, &value.ty);
         let base = cx.env.strip(&value.ty);
-        // Mathematical integers have no machine bounds. Include a segment
-        // outside each finite endpoint, even at the pattern parser's limit.
-        if let Shape::Int(lo, hi) = &mut sh {
-            if base == Ty::MathInt {
-                *lo -= 1;
-            }
-            if matches!(base, Ty::MathInt | Ty::MathNat) {
-                *hi += 1;
-            }
-        }
         let mut arms = Vec::new();
         let mut intervals = Vec::new();
         for ctor in ctors_for(&sh, &heads, None) {
@@ -221,13 +211,13 @@ impl Decision<'_> {
 
     /// The exhaustive, ordered intervals are disjoint. A cut at the last
     /// upper bound of the lower half therefore selects exactly one leaf.
-    fn interval_tree(&self, x: &Spec, mut cells: Vec<(BigInt, Spec)>) -> Spec {
+    fn interval_tree(&self, x: &Spec, mut cells: Vec<(Option<BigInt>, Spec)>) -> Spec {
         if cells.len() == 1 {
             return cells.pop().unwrap().1;
         }
         let right = cells.split_off(cells.len() / 2);
         let bound = sp(
-            SpecKind::Int(cells.last().unwrap().0.to_string()),
+            SpecKind::Int(cells.last().and_then(|c| c.0.as_ref()).expect("only the last interval can be open").to_string()),
             Ty::MathInt,
             self.span,
         );

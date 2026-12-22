@@ -105,6 +105,16 @@ pub(super) struct Minimize {
     pub bounds: Option<Vec<[serde_json::Value; 2]>>,
 }
 
+// num-bigint also accepts underscores. Keep CLI coordinates and thresholds
+// in the same signed decimal format as the fixed-width path.
+pub(super) fn decimal(s: &str) -> Option<num_bigint::BigInt> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 impl Minimize {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let (mut item, mut probes, mut at_most, mut inputs) = (None, None, None, None);
@@ -140,12 +150,8 @@ impl Minimize {
                 }
                 "--at-most" if at_most.is_none() => {
                     let s = value()?;
-                    at_most = Some(
-                        s.parse::<i128>()
-                            .map(num_bigint::BigInt::from)
-                            .or_else(|_| s.parse::<u128>().map(num_bigint::BigInt::from))
-                            .map_err(|_| "--at-most takes a Makoto integer in decimal")?,
-                    );
+                    at_most =
+                        Some(decimal(s).ok_or("--at-most takes a Makoto integer in decimal")?);
                 }
                 _ => {
                     return Err(format!(

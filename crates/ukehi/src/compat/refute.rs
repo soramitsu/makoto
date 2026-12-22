@@ -11,8 +11,8 @@ use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
-// Every machine carrier fits in 39 decimal digits. `int` and `nat` get room for the
-// constants of field arithmetic. Either bound keeps decimal parsing negligible.
+// Every machine carrier fits in 39 decimal digits. Unbounded integer types get
+// the larger evidence limit to keep certificate decoding bounded.
 const MAX_CARRIER_DIGITS: usize = 39;
 const MAX_MATH_DIGITS: usize = 1024;
 
@@ -115,7 +115,7 @@ impl Decoder<'_> {
                 Some(false) => Term::BFalse,
                 None => return Err("expected a JSON boolean".into()),
             },
-            Ty::Int(_) | Ty::MathInt | Ty::MathNat => {
+            Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => {
                 let s = value.as_str().ok_or("expected a decimal string")?;
                 let limit = if matches!(ty, Ty::Int(_)) { MAX_CARRIER_DIGITS } else { MAX_MATH_DIGITS };
                 if s.strip_prefix('-').unwrap_or(s).len() > limit {
@@ -126,9 +126,10 @@ impl Decoder<'_> {
                     return Err("noncanonical decimal string".into());
                 }
                 match ty {
-                    Ty::Int(i) if n < IntTy::min(*i).into() || n > IntTy::max(*i).into() => {
+                    Ty::Int(i) if !i.contains_big(&n) => {
                         return Err(format!("integer out of range for {i}"));
                     }
+                    Ty::BigUint if n < 0.into() => return Err("negative BigUint".into()),
                     Ty::MathNat if n < 0.into() => return Err("negative nat".into()),
                     _ => {}
                 }
@@ -330,6 +331,11 @@ mod tests {
         let ctx = context(&[(Role::Entry(0), Ty::MathNat), (Role::Result, Ty::MathInt)]);
         assert!(check(&ctx, json!(["0","-99999999999999999999999999"])).is_ok());
         assert!(check(&ctx, json!(["-1", "0"])).is_err());
+        let ctx = context(&[(Role::Entry(0), Ty::BigUint), (Role::Entry(1), Ty::Int(IntTy::U128)), (Role::Result, Ty::BigInt)]);
+        let large = (BigInt::from(1) << 256usize).to_string();
+        assert!(check(&ctx, json!([large, u128::MAX.to_string(), format!("-{large}")])).is_ok());
+        assert!(check(&ctx, json!(["0", large, "0"])).is_err());
+        assert!(check(&ctx, json!(["-1", "0", "0"])).is_err());
     }
 
     #[test]

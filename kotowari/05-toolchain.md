@@ -95,6 +95,19 @@ and produces an Ofuda.
 | `kamotsu repair`, `kamotsu prove --search` | run an Omoikane/Naobi provider | future |
 | `kamotsu add`, `publish`, `doc`, `new --lib` | registry, Fumi, library scaffolding | future |
 
+**Arbitrary-precision minimization (0.2).** `learn --minimize` accepts
+`BigInt` and `BigUint` coordinates and a single integer result, including
+either big type. Fixed arrays and Copy records can combine big and machine
+integers. When any coordinate or the result uses a big type, each `null`
+endpoint in `--bounds` takes the corresponding type limit. Missing limits
+leave the range open. Quote large decimal coordinates in JSON bounds and
+`--inputs` rows. The plain decimal `--at-most` threshold is compared exactly
+against measured outputs. A finite budget can miss the global minimum.
+The fixed-width synthesis modes retain their own type limits.
+
+The interpreter measures the original objective at every probe. Native
+executables use the runtime of §11.6.
+
 Component binaries usable on their own: `makotoc` (`check`, `emit-core`, `emit-c`,
 `obligations`, `run` on a package) and `saniwa` (`check <base> <goal-id> <evidence>`, where
 `<base>` is a base the caller regenerated or authenticated and `<goal-id>` is the caller's
@@ -2667,11 +2680,35 @@ loan rules). Layout, all trusted (ch. 00 §4):
 | `Atomic<T>` | `_Atomic` of `T`'s integer carrier |
 | `Task<T>` | runtime handle `uint64_t` |
 | function-type enum | the enum layout; dispatch is a `switch` |
+| `BigInt`, `BigUint` | `struct { int64_t small; struct mk_big_value *p; }`; see *Arbitrary-precision integers* |
 
 - **Drop glue.** One `static` drop function per affine type with heap storage, called at
   each Core `Drop` and inside intrinsics that discard values. It releases recursively.
   Shared reference counts are decremented with `seq_cst`, and the payload is released at
   zero.
+- **Arbitrary-precision integers.** [`bigint.h`](../crates/makoto-cgen/src/bigint.h) is
+  part of the emitted unit, and only of a unit that uses `BigInt` or `BigUint`. A value that
+  fits in `int64_t` is stored inline with a null `p` and never allocates. Any other value has
+  its sign in `small` and an immutable, counted magnitude of little-endian 64-bit limbs in
+  `p`. The representation is canonical, so equality and zero tests need no normalization.
+  - *Ownership.* Core has no `Drop` for these Copy scalars. The emitter keeps one count for
+    each C slot that stores one: a store retains the new value and releases the old one, a
+    by-value argument is borrowed, a result belongs to the caller, and the single exit of a
+    function releases its locals. Values inside affine containers are released by the
+    container's drop glue. A magnitude is therefore freed when the last slot that holds it is
+    overwritten or leaves its function. A loop keeps only its live values.
+  - *Threads.* Counts are `_Atomic` when the program has the `thread` effect, or in a
+    library. Otherwise they are plain. A big constant is a static object with count zero,
+    which nothing writes.
+  - *Algorithms.* Schoolbook multiplication, then Karatsuba from 24 limbs. Knuth's algorithm
+    D with a precomputed reciprocal, then Burnikel–Ziegler recursion from 32 limbs. Decimal
+    output is quadratic in the number of digits.
+  - *Failure.* When an allocation fails or a size exceeds the address space, the process
+    writes `arbitrary-precision integer allocation failed` to standard error and exits with
+    a failure status. This is resource exhaustion, like a stack overflow, and not a fault of
+    ch. 03. Division by zero and a negative `BigUint` are checked faults (103 and 102).
+  - The runtime is trusted with the back end. It uses `malloc`, `free` and the `memcpy`
+    family from the C library and no arbitrary-precision library.
 - **Checks.** Checked builds keep `VariantCheck` (status 106) and `RangeCheck` (status
   101) guards. Release builds erase them after proof replay, like bounds checks.
 - **Instances.** Every monomorphised function is an ordinary `static` C function with an
@@ -2818,6 +2855,16 @@ incremental route for calling proved kernels from existing native programs (D-19
   `makoto_<pkg>_vec_<T>`, `makoto_<pkg>_box_<T>`, `makoto_<pkg>_e<k>` for payload enums
   (tag and union), and `unsigned __int128` / `__int128`, which match Rust's `u128` and
   `i128` on the three host targets from rustc 1.77.
+- **Arbitrary-precision integers.** `BigInt` and `BigUint` may appear in any exported
+  parameter or result, also inside arrays, tuples and Copy records. The header declares
+  their carrier as `makoto_<pkg>_big` with four functions: `makoto_<pkg>_big_import(limbs,
+  n, negative)` builds a value from little-endian 64-bit limbs, `makoto_<pkg>_big_export(x,
+  limbs, room)` stores the low limbs of the magnitude and returns their full number,
+  `makoto_<pkg>_big_share(x)` makes another owned copy and `makoto_<pkg>_big_discard(x)`
+  ends one. The carrier owns one count. A function borrows its by-value arguments, updates
+  an exclusive argument in place, and returns results that belong to the caller. Counts are
+  atomic, so any thread can use or release a value. An object with all bytes zero is 0. A
+  `BigUint` argument must not be negative, which is part of the callee's precondition.
 - **Releasing results.** For each heap-owning type in an exported result, the header
   declares `void makoto_<pkg>_drop_<T>(makoto_<pkg>_<T> *)`. These names cannot collide
   with function symbols, which have a digit after the package component, or with type

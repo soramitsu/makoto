@@ -728,6 +728,24 @@ expresses literals above `2^126` in magnitude as `q · K + r`, with a shared fre
 checker and its audited Core digest are unchanged. Out-of-range arithmetic or an
 exhausted proof budget leaves a goal open.
 
+The executable types `BigInt` and `BigUint` use the `Int` carrier. Only
+`BigUint` adds the condition `0 ≤ x`. Its subtraction and conversion from
+other integer types must establish this lower bound before assuming it for
+the result. Neither type has an upper bound. Both require a nonzero divisor.
+Signed executable division truncates toward zero.
+
+For a closed example with a `BigInt` or `BigUint` argument or result, the
+[`computed` evaluator](../crates/ukehi/src/ground/big_examples.rs) can
+reduce exact integer literals, negation, addition, subtraction, multiplication,
+comparisons and simple conditionals before evaluating the surrounding
+proposition. Specification division and remainder are Euclidean and require
+a nonzero divisor here. The verifier regenerates the original closed claim
+and checks its structural identity before this reduction. It retains the
+original statement and digest. The reduction visits at most 4,096 nodes on
+128 levels and limits each integer magnitude to 65,536 bits. On an unsupported
+term or an exceeded limit, ordinary replay continues on the unmodified claim.
+The limits on symbolic coefficients still apply.
+
 For countdown admission the source walk visits all map and set operands
 in order. Self calls in the receiver, key, member or value must decrease
 under the original branch guards. The operation result is opaque to

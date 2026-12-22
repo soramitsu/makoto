@@ -38,6 +38,8 @@ pub(crate) fn intrinsic_by_name(name: &str, services: bool) -> Option<Intrinsic>
         return makoto_core::HostOp::named(name).map(Intrinsic::Host);
     }
     match name {
+        "print_bigint" => Some(Intrinsic::PrintBigInt),
+        "print_biguint" => Some(Intrinsic::PrintBigUint),
         "print_bytes" => Some(Intrinsic::PrintBytes),
         "eprint_bytes" => Some(Intrinsic::EprintBytes),
         _ => makoto_core::HostOp::named_02(name).map(Intrinsic::Host)

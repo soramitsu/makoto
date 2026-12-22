@@ -89,7 +89,7 @@ pub(crate) fn children(e: &Spec) -> Vec<&Spec> {
             out.push(b);
             out.push(c);
         }
-        SpecKind::Machine(_, _, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => {
+        SpecKind::Machine(_, _, xs) | SpecKind::BigBits(_, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => {
             out.extend(xs.iter())
         }
         SpecKind::Match(s, arms) => {

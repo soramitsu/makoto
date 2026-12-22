@@ -331,6 +331,70 @@ fn wide_constants_bound_u128_arithmetic() {
     exercise(WIDE, &WIDE.replace("x <= 1000", "x >= 1000"), Class::Overflow, true);
 }
 
+#[test]
+fn arbitrary_precision_operations_check_their_actual_domains() {
+    for (function, guard, false_guard, class) in [
+        ("fn test(x: BigUint, y: BigUint) -> BigUint requires y <= x { x - y }", "y <= x", "y > x", Class::Overflow),
+        ("fn test(x: BigInt) -> BigUint requires x >= 0 { x as BigUint }", "x >= 0", "x < 0", Class::Overflow),
+        ("fn test(x: BigInt, y: BigInt) -> BigInt requires y != 0 { x / y }", "y != 0", "y == 0", Class::DivZero),
+        ("fn test(x: BigUint, y: BigUint) -> BigUint requires y != 0 { x % y }", "y != 0", "y == 0", Class::DivZero),
+        ("fn test(x: BigInt) -> u8 requires 0 <= x <= 255 { x as u8 }", "255", "256", Class::Overflow),
+    ] {
+        let program = format!("{function}\nfn main() {{}}");
+        exercise(&program, &program.replace(guard, false_guard), class, false);
+    }
+}
+
+#[test]
+fn arbitrary_precision_shifted_distance_has_no_implicit_machine_bounds() {
+    let source = r#"
+fn test(x: BigInt) -> BigInt
+    ensures result == x - 1606938044258990275541962092341162602522202993782792835301376
+{
+    x - 1606938044258990275541962092341162602522202993782792835301376
+}
+fn main() {}
+"#;
+    let changed = source.replacen("5301376", "5301377", 1);
+    exercise(source, &changed, Class::Postcondition, false);
+}
+
+#[test]
+fn arbitrary_precision_examples_replay_only_the_checked_contract() {
+    use num_bigint::BigInt;
+    for (ty, x) in [("BigInt", BigInt::from(-1) << 200usize), ("BigUint", BigInt::from(1) << 200usize)] {
+        let compile = |claim: &str| {
+            let square = &x * &x;
+            let spec = format!(
+                "pub fn square(x: {ty}) -> {ty} ensures result == x * x;\nexample square({x}) {claim} {square};"
+            );
+            let body = format!("pub fn square(x: {ty}) -> {ty} {{ x * x }}");
+            let files = [
+                ("src/main.mkt", b"mod data; fn main() {}".as_slice()),
+                ("src/data.spec.mkt", spec.as_bytes()),
+                ("src/data.mkt", body.as_bytes()),
+            ];
+            let options = makoto_front::Options { package: "examples".into(), granted: None };
+            let p = check_linked_package_as(LanguageProfile::V0_2, &files, &options, &[]).unwrap().program;
+            generated(&p, Rules::V2)
+        };
+        let (g, defs) = compile("admits");
+        let i = g.obligations.list.iter().rposition(|o| o.class == Class::Example).unwrap();
+        let statement = &g.bundle.goal_names[i].statement;
+        assert!(statement.contains(&x.magnitude().to_string()) && statement.contains('*'));
+        let cert = accepted(&g, &defs, i);
+        assert!(matches!(cert.translation, Translation::Computed));
+        malformed(&g, &defs, i, &cert);
+
+        let (other, other_defs) = compile("forbids");
+        let mut forged = copy(&cert);
+        forged.base = base(&other, &Digest([7; 32]));
+        forged.goal = other.bundle.goal_names[i].digest;
+        rejected(&other, &other_defs, i, &forged);
+        no_evidence(&other, &other_defs, i);
+    }
+}
+
 const PRODUCT: &str = r#"
 fn test(a: u128, b: u128) -> u128
     requires a <= 18446744073709551615 && b <= 18446744073709551615

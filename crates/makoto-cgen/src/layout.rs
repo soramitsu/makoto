@@ -31,6 +31,7 @@ pub(crate) struct Layout<'a> {
     pub helpers: String,
     /// [0.2] A 128-bit integer occurs, so the unit needs `INT128_PRELUDE`.
     pub wide: bool,
+    pub big: bool,
     /// [0.2] An `Atomic` cell or a `Shared` count occurs, so the unit needs `ATOMIC_PRELUDE`.
     pub atomics: bool,
     /// [0.2] Exclusive reference parameters are declared `restrict` (0.2 programs only).
@@ -49,6 +50,7 @@ impl<'a> Layout<'a> {
             definitions: String::new(),
             helpers: String::new(),
             wide: false,
+            big: false,
             atomics: false,
             restrict: false,
         }
@@ -93,6 +95,10 @@ impl<'a> Layout<'a> {
                 "sizeof(mk_unit) == 1".to_owned(),
             ),
             Ty::Bool => ("uint8_t".to_owned(), String::new(), String::new()),
+            Ty::BigInt | Ty::BigUint => {
+                self.big = true;
+                return Ok("mk_big".to_owned());
+            }
             Ty::Int(t) if t.is_wide() => {
                 self.wide = true;
                 return Ok(WIDE.to_owned());
@@ -319,7 +325,7 @@ impl<'a> Layout<'a> {
     }
 
     fn scalar_name(&mut self, ty: &Ty, span: Span) -> GenResult<String> {
-        if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::Enum(_) | Ty::Refined(_)) {
+        if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::Enum(_) | Ty::Refined(_)) {
             self.name(ty, span)
         } else {
             Err(unsupported(
@@ -371,6 +377,7 @@ impl<'a> Layout<'a> {
         }
         match ty.base(self.program) {
             Ty::Unit => return Ok("1".to_owned()),
+            Ty::BigInt | Ty::BigUint => return Ok(format!("(mk_big_cmp({a}, {b}) == 0)")),
             Ty::Bool | Ty::Int(_) => return Ok(format!("(({a}) == ({b}))")),
             Ty::Enum(id) if !self.has_payloads(*id) => return Ok(format!("(({a}).tag == ({b}).tag)")),
             _ => {}

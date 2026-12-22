@@ -29,6 +29,22 @@ pub(super) fn learnable_closure(p: &Program, id: FnId) -> bool {
             && makoto_core::vector_model_digest(p, id).is_some())
 }
 
+/// A function whose results can be observed. Measurement, evaluation and fitting report
+/// what the checked program returned, so they need neither visibility nor a contract. A
+/// statement about unobserved inputs still needs its own proof.
+pub(super) fn measurable(p: &Program, name: &QName) -> Result<FnId, String> {
+    let index = p
+        .fns
+        .iter()
+        .position(|f| f.name == *name)
+        .ok_or_else(|| format!("unknown function `{name}`"))?;
+    let id = FnId(index as u32);
+    if p.func(id).test || !learnable_closure(p, id) {
+        return Err(format!("`{name}` must be total and pure"));
+    }
+    Ok(id)
+}
+
 pub(super) fn teacher(p: &Program, name: &QName) -> Result<FnId, String> {
     let index = p
         .fns

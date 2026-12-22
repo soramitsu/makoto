@@ -1,0 +1,96 @@
+use std::task;
+
+const START: BigInt = 0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;
+
+struct Total {
+    sum: BigInt,
+    pair: (BigInt, BigUint),
+}
+
+fn step(seed: BigInt, rounds: u32) -> BigInt {
+    let mut x = seed;
+    for i in 0..rounds {
+        x = x * 3 + START;
+        if x > (1BigInt << 2000) { x >>= 1900; }
+    }
+    x
+}
+
+// Every worker reads the shared vector, updates the total under the lock and returns a value.
+fn worker(values: Shared<Vec<BigInt>>, total: Shared<Mutex<Total>>, id: u32) -> BigInt uses alloc, thread {
+    let mut mine: BigInt = id as BigInt;
+    let mut i: usize = 0;
+    while i < 16 decreases 16 - i {
+        if i >= (*values).len() { break; }
+        let v: BigInt = (*values)[i];
+        let next: BigInt = step(v ^ mine, 40);
+        mine += next;
+        total.with_lock(|t: &mut Total| add(&mut t, next));
+        i += 1;
+    }
+    mine
+}
+
+fn add(t: &mut Total, x: BigInt) {
+    t.sum += x;
+    t.pair = (t.pair.0 - x, t.pair.1 + 1);
+}
+
+fn start(values: &Shared<Vec<BigInt>>, total: &Shared<Mutex<Total>>, id: u32) -> Option<Task<BigInt>> uses alloc, thread {
+    let a: Shared<Vec<BigInt>> = shared_clone(&values);
+    let b: Shared<Mutex<Total>> = shared_clone(&total);
+    let n: u32 = id;
+    match task::spawn(move || worker(a, b, n)) {
+        Ok(t) => Some(t),
+        Err(_) => None,
+    }
+}
+
+fn finish(t: Option<Task<BigInt>>) -> BigInt uses thread {
+    match t {
+        Some(t) => task_join(t),
+        None => 0,
+    }
+}
+
+fn run() -> Option<BigInt> uses alloc, thread {
+    let mut v: Vec<BigInt> = vec_new();
+    for i in 0u32..16 {
+        let room = vec_try_reserve(&mut v, 1);
+        if !room { return None; }
+        vec_push(&mut v, START << (i * 40));
+    }
+    let values: Shared<Vec<BigInt>> = match shared_try_new(v) { Some(s) => s, None => { return None; } };
+    let total: Shared<Mutex<Total>> = match shared_try_new(Mutex::new(Total { sum: 0, pair: (0, 0) })) { Some(s) => s, None => { return None; } };
+    let t0 = start(&values, &total, 0);
+    let t1 = start(&values, &total, 1);
+    let t2 = start(&values, &total, 2);
+    let t3 = start(&values, &total, 3);
+    let t4 = start(&values, &total, 4);
+    let t5 = start(&values, &total, 5);
+    let t6 = start(&values, &total, 6);
+    let t7 = start(&values, &total, 7);
+    let results = finish(t0) + finish(t1) + finish(t2) + finish(t3) + finish(t4) + finish(t5) + finish(t6) + finish(t7);
+    let sum: (BigInt, BigUint) = total.with_lock(|t: &mut Total| read(&mut t));
+    if sum.1 == 128 && results == sum.0 + 28 { Some(sum.0) } else { Some(-1) }
+}
+
+fn read(t: &mut Total) -> (BigInt, BigUint) {
+    if t.sum == -t.pair.0 { (t.sum, t.pair.1) } else { (0, 0) }
+}
+
+// The same work through the package's test runner: interpreter, native, ASan and TSan.
+#[test]
+fn workers_agree_with_one_thread() uses io, alloc, thread {
+    match run() {
+        Some(x) => { print_bigint(x); println(); }
+        None => {}
+    }
+}
+
+fn main() uses io, alloc, thread {
+    match run() {
+        Some(x) => { print_bigint(x); println(); }
+        None => { print_str("failed"); println(); }
+    }
+}

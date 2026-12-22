@@ -264,6 +264,15 @@ impl Gate {
         }
     }
 
+    fn int_suffix(&mut self, t: IntSuffix, span: Span) {
+        match t {
+            IntSuffix::Machine(t) => self.int_type(t, span),
+            IntSuffix::BigInt | IntSuffix::BigUint => {
+                self.other(Unsupported::WideIntegers.code(), span, "arbitrary-precision integer literals")
+            }
+        }
+    }
+
     fn module_prefix(&mut self, prefix: &Ident) {
         if prefix.name.starts_with("std::") {
             self.unsupported(Unsupported::NestedModules, prefix.span);
@@ -508,7 +517,7 @@ impl Gate {
         match &e.kind {
             ExprKind::Int(l) => {
                 if let Some(t) = l.suffix {
-                    self.int_type(t, e.span);
+                    self.int_suffix(t, e.span);
                 }
             }
             ExprKind::Bool(_)
@@ -673,7 +682,7 @@ impl Gate {
             PatternKind::OptionSome(SomeBinding::Name(_) | SomeBinding::Wildcard(_)) => {}
             PatternKind::Int { lit, .. } => {
                 if let Some(t) = lit.suffix {
-                    self.int_type(t, p.span);
+                    self.int_suffix(t, p.span);
                 }
             }
             // A pattern beyond 0.1 is reported once, at its outermost node.

@@ -294,6 +294,31 @@ For a statement `Let dst = op(a, b)` on integer type *T* with width *N*, with `M
 | `Load`, `Len` | the projection chain: `e.f_<f>`, `Makoto.Seq.get e i`; `Makoto.Seq.len e` |
 | `Struct`, `Array`, `Repeat`, `Some`, `None`, `Variant` | the ascribed structure constructor, the ascribed list literal, `List.replicate (n : Nat) e`, `some e`, the ascribed `none`, the constructor |
 
+For `BigInt` and `BigUint` there is no width. `Add`, `Sub`, `Mul`, `Neg`, `Div` and `Rem`
+have the values above, with the Euclidean `/` and `%` for `BigUint`. The other operations
+denote the infinite two's-complement expansion:
+
+| Operation | Value of `dst` |
+| --- | --- |
+| `Shl`, `Shr` | `a * p`, `a / p` with `p = (2^k : Int)` as a literal when the count is a constant `k ≤ 65536`; otherwise `p = Makoto.pow2 k` |
+| `BitNot` | `-a - (1 : Int)` |
+| `BitAnd` with a literal operand `2^k - 1`, `k ≥ 1` | `a % (2^k : Int)`, `a` the other operand |
+| other `BitAnd`, and `BitOr`, `BitXor` | `Makoto.band w true a b`, `Makoto.bor w true a b`, `Makoto.bxor w true a b` with `w = (a * a + b * b + (1 : Int)).toNat` |
+
+The width `w` satisfies `|a|, |b| < 2^(w-1)`, so both operands and the result are exact at
+that width. An operation that keeps `Makoto.band`, `Makoto.bor`, `Makoto.bxor` or a symbolic
+`Makoto.pow2` also supplies these facts about `d = dst`, which hold for all integers. The
+[bitwise audit](../formal/lean/audit/NativeProof/BigBits.lean) proves them, the exactness of
+the width for every bit, and the remainder form of a literal mask.
+
+| Operation | Facts |
+| --- | --- |
+| `BitAnd` | `0 ≤ a → 0 ≤ d ∧ d ≤ a`; `0 ≤ b → 0 ≤ d ∧ d ≤ b` |
+| `BitOr` | `0 ≤ a ∧ 0 ≤ b → a ≤ d ∧ b ≤ d ∧ d ≤ a + b` |
+| `BitXor` | `0 ≤ a ∧ 0 ≤ b → 0 ≤ d ∧ d ≤ a + b` |
+| `Shl` | `0 ≤ a → a ≤ d`; `a ≤ 0 → d ≤ a` |
+| `Shr` | `0 ≤ a → 0 ≤ d ∧ d ≤ a`; `a < 0 → a ≤ d ∧ d < 0` |
+
 A store `Assign place = v` introduces a new version of the root, equal to the old root with
 the component replaced. The update is built by recursion from the current root down the
 saved path and reconstructed outward: a field step is `{ e with f_<f> := … }`, an element
@@ -316,7 +341,7 @@ fact).
 | `Eq`, `Ne` | `=`, `≠` at the carrier (Booleans: §4) |
 | `Lt Le Gt Ge` | on `Int` |
 | `And Or Implies Iff Not` | `∧ ∨ → ↔ ¬`; inside a recursive spec function `And`, `Or` and `Implies` are dependent conditionals (§7) |
-| `Machine(op, T, …)` | as the executable operation of §6.1 |
+| `Machine(op, T, …)`, `BigBits(op, …)` | as the executable operation of §6.1 |
 | `IntMin(T)`, `IntMax(T)`, `Int(n)` | ascribed literals |
 | `Field` | projection |
 | `SeqLen SeqIndex SeqUpdate SeqSubrange SeqPush SeqConcat` | `Makoto.Seq.len/get/update/subrange/push/concat` |

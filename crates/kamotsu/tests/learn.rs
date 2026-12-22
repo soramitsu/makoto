@@ -10,6 +10,8 @@ mod bit_tree;
 mod counts;
 #[path = "learn/equivalence_modes.rs"]
 mod equivalence_modes;
+#[path = "learn/exact.rs"]
+mod exact;
 #[path = "learn/feature_graphs.rs"]
 mod feature_graphs;
 #[path = "learn/fold_extra.rs"]

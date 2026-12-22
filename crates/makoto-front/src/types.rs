@@ -6,7 +6,8 @@ use crate::codes;
 use crate::env::{Ctx, Def, Env, FieldInfo, Lazy, Resolved, SynthType, TypeSrc, VariantInfo, VariantShape};
 use makoto_base::{Diagnostic, Span};
 use makoto_core::{IntTy, Ty, TypeId};
-use makoto_syntax::ast::{self, IntType, TypeKind};
+use makoto_syntax::ast::{self, BinaryOp, IntSuffix, IntType, TypeKind};
+use num_bigint::{BigInt, Sign};
 use std::collections::BTreeSet;
 
 pub(crate) fn int_ty(t: IntType) -> IntTy {
@@ -27,6 +28,30 @@ pub(crate) fn int_ty(t: IntType) -> IntTy {
     }
 }
 
+pub(crate) fn suffix_ty(s: IntSuffix) -> Ty {
+    match s {
+        IntSuffix::Machine(i) => Ty::Int(int_ty(i)),
+        IntSuffix::BigInt => Ty::BigInt,
+        IntSuffix::BigUint => Ty::BigUint,
+    }
+}
+
+/// Every integer type has the arithmetic, bitwise and shift operators. The wrapping forms
+/// reduce modulo a machine width, which `BigInt` and `BigUint` do not have.
+pub(crate) fn arithmetic_operand(ty: &Ty, op: BinaryOp) -> bool {
+    matches!(ty, Ty::Int(_))
+        || (ty.is_big() && !matches!(op, BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap | BinaryOp::ShlWrap))
+}
+
+/// The diagnostic for a type on which `op` is not defined.
+pub(crate) fn operator_note(ty: &Ty, op: BinaryOp) -> &'static str {
+    if ty.is_big() && !arithmetic_operand(ty, op) {
+        " (a wrapping operator needs a machine width)"
+    } else {
+        ""
+    }
+}
+
 /// Where a type occurs, for the formation rules of ch. 01 §3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pos {
@@ -39,6 +64,38 @@ pub(crate) enum Pos {
 }
 
 impl<'a> Env<'a> {
+    /// Resolve the same literals in constants, executable code and specifications.
+    /// An explicit suffix always wins over the contextual integer type.
+    pub fn integer_literal(
+        &mut self,
+        lit: &ast::IntLit,
+        negative: bool,
+        hint: Option<&Ty>,
+        span: Span,
+        spec: bool,
+    ) -> Result<(Ty, BigInt), ()> {
+        let mut value: BigInt = lit.value.parse().map_err(|_| ())?;
+        if negative {
+            value = -value;
+        }
+        let ty = lit.suffix.map(suffix_ty).unwrap_or_else(|| match hint.map(|h| self.strip(h)) {
+            Some(t @ (Ty::Int(_) | Ty::BigInt | Ty::BigUint)) => t,
+            Some(Ty::MathNat) if spec && value.sign() != Sign::Minus => Ty::MathNat,
+            _ if spec => Ty::MathInt,
+            _ => Ty::Int(IntTy::I32),
+        });
+        let fits = match ty {
+            Ty::Int(t) => t.contains_big(&value),
+            Ty::BigUint => value.sign() != Sign::Minus,
+            _ => true,
+        };
+        if !fits {
+            self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{}`", if negative { "-" } else { "" }, lit.text, self.ty_str(&ty)));
+            return Err(());
+        }
+        Ok((ty, value))
+    }
+
     /// Resolve a surface type. Reference types are handled by parameter resolution only; here
     /// they are an error (the parser already rejects them elsewhere).
     pub fn resolve_type(&mut self, cx: Ctx, t: &ast::Type) -> Result<Ty, ()> {
@@ -62,6 +119,16 @@ impl<'a> Env<'a> {
             TypeKind::Path(p) => {
                 if let Some(t) = self.type_argument(cx, p) {
                     return t;
+                }
+                // Like AllocError these are 0.2 prelude names. Source-defined types win.
+                if p.prefix.is_none() && matches!(p.name.name.as_str(), "BigInt" | "BigUint")
+                    && self.lookup_local_ns(cx.module, &p.name.name).is_none()
+                {
+                    if !self.v02() {
+                        self.err(codes::BAD_TYPE_POSITION, p.span, format!("`{}` requires Makoto 0.2", p.name.name));
+                        return Err(());
+                    }
+                    return Ok(Ty::big(p.name.name == "BigUint"));
                 }
                 if self.is_alloc_error(cx, p) {
                     return Ok(Ty::Struct(self.synth_id(SynthType::AllocError)));
@@ -538,12 +605,12 @@ impl<'a> Env<'a> {
         out
     }
 
-    /// Scalars: `bool`, machine integers, fieldless enums and refinements of those (a
+    /// Scalars: `bool`, executable integers, fieldless enums and refinements of those (a
     /// refinement's base is checked to be a scalar at its definition).
     pub fn is_scalar(&self, t: &Ty) -> bool {
         match t {
             Ty::Refined(id) => self.invariant_base(*id).is_none(),
-            Ty::Bool | Ty::Int(_) => true,
+            Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,
             // [0.2] An enum with payloads is not a scalar.
             Ty::Enum(id) => !self.enum_has_payloads(*id),
             _ => false,
@@ -563,7 +630,7 @@ impl<'a> Env<'a> {
     pub fn is_copy(&self, t: &Ty) -> bool {
         match t {
             Ty::Refined(id) => self.invariant_base(*id).is_none_or(|base| self.struct_is_copy(base)),
-            Ty::Unit | Ty::Bool | Ty::Int(_) => true,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,
             Ty::Enum(id) => self.enum_is_copy(*id),
             Ty::Array(e, _) | Ty::Option(e) => self.is_copy(e),
             Ty::Struct(id) => self.struct_is_copy(*id),
@@ -583,9 +650,9 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// Integer-like: a machine integer, `int`, `nat`, or a refinement of a machine integer.
+    /// Integer-like: an executable integer or refinement, `int` or `nat`.
     pub fn is_int_like(&mut self, t: &Ty) -> bool {
-        matches!(self.base(t), Ty::Int(_) | Ty::MathInt)
+        matches!(self.base(t), Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt)
     }
 
     /// Render a type for messages.
@@ -594,6 +661,8 @@ impl<'a> Env<'a> {
             Ty::Unit => "()".into(),
             Ty::Bool => "bool".into(),
             Ty::Int(i) => i.name().into(),
+            Ty::BigInt => "BigInt".into(),
+            Ty::BigUint => "BigUint".into(),
             Ty::Array(e, n) => format!("[{}; {n}]", self.ty_str(e)),
             Ty::Slice(e) => format!("[{}]", self.ty_str(e)),
             Ty::Option(e) => format!("Option<{}>", self.ty_str(e)),
@@ -637,7 +706,8 @@ impl<'a> Env<'a> {
     fn formation(&mut self, t: &Ty, spec_ok: bool) -> Result<(), String> {
         match t {
             Ty::Int(i) if i.is_wide() && !self.v02() => Err(format!("`{}`: not supported in 0.1", i.name())),
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) => Ok(()),
+            Ty::BigInt | Ty::BigUint if !self.v02() => Err(format!("`{}`: not supported in 0.1", self.ty_str(t))),
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) => Ok(()),
             Ty::Box(e) | Ty::Vec(e) | Ty::Shared(e) | Ty::Mutex(e) | Ty::Atomic(e) | Ty::Task(e) if self.v02() => self.formation(e, false),
             Ty::MathMap(k, v) if self.v02() && spec_ok => {
                 self.formation(k, true)?;
@@ -762,7 +832,7 @@ impl<'a> Env<'a> {
     /// task has no specification value, including inside owners (02 §11.1).
     /// Functions may still project unrelated fields and match option tags.
     pub fn contains_handle(&mut self, ty: &Ty) -> bool {
-        if matches!(ty, Ty::Unit | Ty::Int(_) | Ty::Bool | Ty::MathInt | Ty::MathNat) {
+        if matches!(ty, Ty::Unit | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::Bool | Ty::MathInt | Ty::MathNat) {
             return false;
         }
         let mut seen = BTreeSet::new();

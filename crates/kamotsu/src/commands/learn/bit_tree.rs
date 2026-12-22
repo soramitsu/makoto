@@ -59,6 +59,11 @@ enum Input {
     Optional(usize, Box<Input>),
 }
 
+/// Whether an unqualified exact search already belongs to the wide learner.
+pub(super) fn applies(p: &Program, id: FnId) -> bool {
+    Layout::new(p, id, id).is_ok()
+}
+
 impl Layout {
     fn new(p: &Program, teacher: FnId, target: FnId) -> Result<Self, String> {
         Shape::check_signature(p, teacher, target)?;

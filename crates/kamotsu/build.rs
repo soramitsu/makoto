@@ -118,7 +118,7 @@ fn std_identity(root: &Path, out_dir: &Path) -> Vec<(String, String)> {
     let mut embedded = String::from("&[\n");
     let mut intrinsics = Vec::new();
     let mut sources = sorted_entries(&std_dir);
-    for package in ["text", "collections", "uint"] {
+    for package in ["text", "collections", "uint", "bigint"] {
         sources.extend(sorted_entries(&std_dir.join(package).join("src")));
     }
     sources.sort_by(|a, b| a.file_name().cmp(&b.file_name()));

@@ -42,6 +42,8 @@ impl Dependencies {
             | Ty::Bool
             | Ty::Int(_)
             | Ty::MathInt
+            | Ty::BigInt
+            | Ty::BigUint
             | Ty::MathNat => {}
         }
     }

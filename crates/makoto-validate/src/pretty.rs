@@ -544,6 +544,8 @@ pub fn ty(p: &Program, t: &Ty) -> String {
         },
         Ty::MathInt => "int".into(),
         Ty::MathNat => "nat".into(),
+        Ty::BigInt => "BigInt".into(),
+        Ty::BigUint => "BigUint".into(),
         Ty::Seq(e) => format!("Seq<{}>", ty(p, e)),
         Ty::Box(e) => format!("Box<{}>", ty(p, e)),
         Ty::Vec(e) => format!("Vec<{}>", ty(p, e)),
@@ -605,6 +607,7 @@ fn const_val(c: &ConstVal) -> String {
     match c {
         ConstVal::Unit => "()".into(),
         ConstVal::Bool(b) => b.to_string(),
+        ConstVal::BigInt { value, unsigned } => format!("{value}{}", if *unsigned { "BigUint" } else { "BigInt" }),
         ConstVal::Int { value, ty } => format!("{value}{ty}"),
         ConstVal::Bytes(bytes) => {
             let mut s = String::from("b\"");
@@ -1044,6 +1047,7 @@ fn spec_in(p: &Program, locals: &[LocalDecl], names: &std::collections::BTreeMap
         SpecKind::Neg(x) => format!("-{}", s(x)),
         SpecKind::Binary(op, a, b) => format!("({} {} {})", s(a), spec_binop(*op), s(b)),
         SpecKind::Machine(op, t, xs) => format!("{t}::{}({})", machine_op(*op), list(xs)),
+        SpecKind::BigBits(op, xs) => format!("{}::{}({})", ty(p, &e.ty), machine_op(*op), list(xs)),
         SpecKind::Field(x, i) => format!("{}.{}", s(x), field_name(p, x.ty.spec_field_base(), *i)),
         SpecKind::View(x) => format!("view({})", s(x)),
         SpecKind::SeqLen(x) => format!("{}.len()", s(x)),

@@ -20,6 +20,7 @@ pub(super) struct Extra {
     pub glue: crate::drop_glue::DropGlue,
     /// Task thunks by callee index.
     pub thunks: BTreeMap<u32, String>,
+    pub integers: crate::bigint::Literals,
     /// Read-only constants by `Program.consts` index.
     pub consts: BTreeMap<u32, String>,
     pub heap: bool,
@@ -209,11 +210,19 @@ impl Function<'_, '_> {
         if binds.len() != fields.len() {
             return Err(bad_core(span, "binding pattern arity differs from the variant's payload"));
         }
-        let moved = matches!(scrutinee, Operand::Move(_));
+        // A managed scrutinee keeps its payload, whichever way Core reads it.
+        let managed = crate::bigint::managed(self.program, ty);
+        let moved = matches!(scrutinee, Operand::Move(_)) && !managed;
         for ((field_ty, field), bind) in fields.iter().zip(binds) {
             match bind {
                 Some(local) => {
                     let (_, target) = self.slot(*local, span)?;
+                    if !moved {
+                        if let Some(keep) = self.extra.glue.keep(self.layout, field_ty, field, span)? {
+                            self.out.line(keep);
+                        }
+                    }
+                    self.vacate(field_ty, &target, span)?;
                     self.out.line(format!("{target} = {field};"));
                 }
                 None if moved => {
@@ -247,6 +256,7 @@ impl Function<'_, '_> {
                 };
                 let p = self.layout.name(&payload, span)?;
                 self.extra.heap = true;
+                self.vacate(dst_ty, target, span)?;
                 // Move the payload out, then release the box storage without the payload.
                 self.out.line(format!("{target} = *{boxed};"));
                 self.out.line(format!("mk_heap_free({boxed}, sizeof({p}), _Alignof({p}));"));
@@ -254,10 +264,7 @@ impl Function<'_, '_> {
             }
             Rvalue::Variant { ty, index, fields } if !fields.is_empty() => {
                 let name = self.layout.name(&Ty::Enum(*ty), span)?;
-                let values = fields
-                    .iter()
-                    .map(|o| self.operand(o, span).map(|(_, s)| s))
-                    .collect::<GenResult<Vec<_>>>()?;
+                let values = self.owned_operands(fields, span)?;
                 format!("({name}){{ .tag = UINT32_C({index}), .u = {{ .v{index} = {{ {} }} }} }}", values.join(", "))
             }
             Rvalue::Some(payload) if self.layout.niche(dst_ty) => self.operand(payload, span)?.1,
@@ -445,6 +452,7 @@ impl Function<'_, '_> {
             (SpecKind::Int(text), Ty::Int(t)) => {
                 crate::integer::literal(*t, text).ok_or_else(|| bad_core(span, "invalid integer constant"))?
             }
+            (SpecKind::Int(text), Ty::BigInt | Ty::BigUint) => self.extra.integers.initializer(text, span)?,
             (SpecKind::IntMin(t), Ty::Int(_)) => crate::integer::literal(*t, &t.min_big().to_string()).ok_or_else(unsupported_value)?,
             (SpecKind::IntMax(t), Ty::Int(_)) => crate::integer::literal(*t, &t.max_big().to_string()).ok_or_else(unsupported_value)?,
             (SpecKind::Variant(_, index, payload), Ty::Enum(id)) => {
@@ -541,6 +549,14 @@ impl Function<'_, '_> {
                 writeln!(thunk, "    mk_heap_free(block, sizeof({block}), _Alignof({block}));").expect("String write");
             }
             writeln!(thunk, "    {ret} result = mk_fn{}({});", callee.0, actuals.join(", ")).expect("String write");
+            for (ty, actual) in types.iter().zip(&actuals) {
+                // The callee borrowed the block's copies.
+                if crate::bigint::managed(self.program, ty) {
+                    if let Some(release) = self.extra.glue.release(self.layout, ty, actual, span)? {
+                        writeln!(thunk, "    {release}").expect("String write");
+                    }
+                }
+            }
             thunk.push_str("    memcpy(ret, &result, sizeof result);\n}\n");
             self.extra.thunks.insert(callee.0, thunk);
         }
@@ -554,7 +570,8 @@ impl Function<'_, '_> {
         } else {
             self.out.line(format!("{block} *block = mk_heap_alloc(sizeof({block}), _Alignof({block}));"));
             self.out.begin("if (block)");
-            for (i, v) in values.iter().enumerate() {
+            for (i, (arg, v)) in args.iter().zip(&values).enumerate() {
+                self.own(arg, span)?;
                 self.out.line(format!("block->a{i} = {v};"));
             }
             self.out.line(format!("task = mk_rt_spawn(mk_task_entry{}, block, sizeof({ret}));", callee.0));
@@ -570,7 +587,7 @@ impl Function<'_, '_> {
             self.out.end();
             let mut releases = Vec::new();
             for ((arg, ty), v) in args.iter().zip(&types).zip(&values) {
-                if matches!(arg, Operand::Move(_)) {
+                if matches!(arg, Operand::Move(_)) && !crate::bigint::managed(self.program, ty) {
                     if let Some(release) = self.extra.glue.release(self.layout, ty, v, span)? {
                         releases.push(release);
                     }
@@ -611,13 +628,11 @@ impl Function<'_, '_> {
         let call = format!("mk_fn{}({})", callee.0, actuals.join(", "));
         // A lock body never blocks (D-188): the task that locks is the one that unlocks.
         self.out.line(format!("mk_rt_lock(&({cell}).lock);"));
-        match dst {
-            Some(d) => {
-                let (_, target) = self.slot(d, span)?;
-                self.out.line(format!("{target} = {call};"));
-            }
-            None => self.out.line(format!("(void){call};")),
-        }
+        let target = match dst {
+            Some(d) => Some(self.slot(d, span)?.1),
+            None => None,
+        };
+        self.deliver(target.as_deref(), &f.ret, &call, span)?;
         self.out.line(format!("mk_rt_unlock(&({cell}).lock);"));
         Ok(())
     }
@@ -628,9 +643,20 @@ impl Function<'_, '_> {
             Some(d) => Some(self.slot(d, span)?.1),
             None => None,
         };
-        let assign = |value: String| match &target {
-            Some(t) => format!("{t} = {value};"),
-            None => format!("(void)({value});"),
+        // Every intrinsic result is owned. A managed one replaces the value of its slot, which
+        // its expression can still read.
+        let managed = if crate::bigint::managed(self.program, &f.ret) {
+            let slot = target.as_deref().unwrap_or("fresh");
+            let release = self.extra.glue.release(self.layout, &f.ret, slot, span)?;
+            Some((self.layout.name(&f.ret, span)?, release.unwrap_or_default()))
+        } else {
+            None
+        };
+        let assign = |value: String| match (&target, &managed) {
+            (Some(t), Some((name, release))) => format!("{{ {name} fresh = {value}; {release} {t} = fresh; }}"),
+            (None, Some((name, release))) => format!("{{ {name} fresh = {value}; {release} }}"),
+            (Some(t), None) => format!("{t} = {value};"),
+            (None, None) => format!("(void)({value});"),
         };
         let param_ty = |k: usize| -> GenResult<Ty> {
             f.params
@@ -643,6 +669,12 @@ impl Function<'_, '_> {
             return Err(bad_core(span, "intrinsic call arity mismatch"));
         }
         match op {
+            Intrinsic::PrintBigInt | Intrinsic::PrintBigUint => {
+                let [Arg::Value(value)] = args else { return Err(bad_core(span, "expected a big integer argument")) };
+                let (_, n) = self.operand(value, span)?;
+                self.out.line(format!("mk_big_print(stdout, {n});"));
+                Ok(())
+            }
             Intrinsic::PrintBytes | Intrinsic::EprintBytes => {
                 let (data, len) = match args {
                     [Arg::Shared(p)] => {
@@ -656,10 +688,18 @@ impl Function<'_, '_> {
                 self.out.line(format!("if ({len}) (void)fwrite({data}, 1, (size_t){len}, {stream});"));
                 Ok(())
             }
-            Intrinsic::Heap(op) => self.heap_op(op, f, &param_ty, args, target.as_deref(), &assign, span),
+            Intrinsic::Heap(op) => self.heap_op(op, f, &param_ty, args, &assign, span),
             Intrinsic::Sync(op) => self.sync_op(op, f, &param_ty, args, target.as_deref(), &assign, span),
             _ => Err(bad_core(span, "expected a 0.2 console, heap or synchronisation intrinsic")),
         }
+    }
+
+    /// An argument that the intrinsic stores.
+    fn stored_arg(&mut self, arg: &Arg, span: Span) -> GenResult<String> {
+        if let Arg::Value(o) = arg {
+            self.own(o, span)?;
+        }
+        self.value_arg(arg, span)
     }
 
     fn value_arg(&mut self, arg: &Arg, span: Span) -> GenResult<String> {
@@ -695,7 +735,6 @@ impl Function<'_, '_> {
         f: &Func,
         param_ty: &dyn Fn(usize) -> GenResult<Ty>,
         args: &[Arg],
-        target: Option<&str>,
         assign: &dyn Fn(String) -> String,
         span: Span,
     ) -> GenResult<()> {
@@ -740,9 +779,9 @@ impl Function<'_, '_> {
             }
             VecPush => {
                 let (_, v) = self.loan_arg(&args[0], span)?;
-                let x = self.value_arg(&args[1], span)?;
                 self.out.begin("");
                 self.guard(format!("({v}).len >= ({v}).cap"));
+                let x = self.stored_arg(&args[1], span)?;
                 self.out.line(format!("({v}).ptr[({v}).len] = {x};"));
                 self.out.line(format!("({v}).len += 1;"));
                 self.out.end();
@@ -764,10 +803,10 @@ impl Function<'_, '_> {
                 let p = self.layout.name(&t, span)?;
                 let (_, v) = self.loan_arg(&args[0], span)?;
                 let i = self.value_arg(&args[1], span)?;
-                let x = self.value_arg(&args[2], span)?;
                 self.out.begin("");
                 self.out.line(format!("uint64_t at = {i};"));
                 self.guard(format!("at > ({v}).len || ({v}).len >= ({v}).cap"));
+                let x = self.stored_arg(&args[2], span)?;
                 self.out.line(format!("memmove(&({v}).ptr[at + 1], &({v}).ptr[at], (size_t)(({v}).len - at) * sizeof({p}));"));
                 self.out.line(format!("({v}).ptr[at] = {x};"));
                 self.out.line(format!("({v}).len += 1;"));
@@ -788,11 +827,7 @@ impl Function<'_, '_> {
                     self.out.line(format!("({v}).ptr[at] = ({v}).ptr[({v}).len - 1];"));
                 }
                 self.out.line(format!("({v}).len -= 1;"));
-                if let Some(t) = target {
-                    self.out.line(format!("{t} = removed;"));
-                } else {
-                    self.out.line("(void)removed;");
-                }
+                self.out.line(assign("removed".to_owned()));
                 self.out.end();
             }
             VecTruncate => {
@@ -827,6 +862,9 @@ impl Function<'_, '_> {
                 self.out.line(format!("uint64_t count = {len};"));
                 self.guard(format!("count > ({v}).cap - ({v}).len"));
                 self.out.line(format!("if (count) memcpy(&({v}).ptr[({v}).len], {data}, (size_t)count * sizeof({p}));"));
+                if let Some(keep) = self.extra.glue.keep(self.layout, &t, &format!("({v}).ptr[({v}).len + i]"), span)? {
+                    self.out.line(format!("for (uint64_t i = 0; i < count; ++i) {keep}"));
+                }
                 self.out.line(format!("({v}).len += count;"));
                 self.out.end();
             }
@@ -875,10 +913,13 @@ impl Function<'_, '_> {
                 if op == SharedTryNew {
                     self.out.line("MK_ATOMIC_STORE(&cell->rc, 1);");
                 }
+                self.stored_arg(&args[0], span)?;
                 self.out.line(format!("{value} = {x};"));
                 self.out.end();
                 // The argument was moved in: without storage it is released here.
-                if let (Arg::Value(Operand::Move(_)), Some(release)) =
+                if crate::bigint::managed(self.program, &t) {
+                    // Its own slot still owns it.
+                } else if let (Arg::Value(Operand::Move(_)), Some(release)) =
                     (&args[0], self.extra.glue.release(self.layout, &t, &x, span)?)
                 {
                     self.out.line(format!("else {release}"));
@@ -896,14 +937,11 @@ impl Function<'_, '_> {
             MemReplace => {
                 let (ty, place) = self.loan_arg(&args[0], span)?;
                 let p = self.layout.name(&ty, span)?;
-                let x = self.value_arg(&args[1], span)?;
                 self.out.begin("");
                 self.out.line(format!("{p} previous = {place};"));
+                let x = self.stored_arg(&args[1], span)?;
                 self.out.line(format!("{place} = {x};"));
-                match target {
-                    Some(t) => self.out.line(format!("{t} = previous;")),
-                    None => self.out.line("(void)previous;"),
-                }
+                self.out.line(assign("previous".to_owned()));
                 self.out.end();
             }
             MemSwap => {
@@ -942,10 +980,7 @@ impl Function<'_, '_> {
                 self.out.begin("");
                 self.out.line(format!("{r} joined;"));
                 self.out.line(format!("mk_rt_join({t}, &joined);"));
-                match target {
-                    Some(d) => self.out.line(format!("{d} = joined;")),
-                    None => self.out.line("(void)joined;"),
-                }
+                self.out.line(assign("joined".to_owned()));
                 self.out.end();
             }
             TaskDetach => {
@@ -979,7 +1014,7 @@ impl Function<'_, '_> {
             RuntimeWorkers => self.out.line(assign("mk_rt_workers()".to_owned())),
             MutexNew => {
                 let name = self.layout.name(&f.ret, span)?;
-                let x = self.value_arg(&args[0], span)?;
+                let x = self.stored_arg(&args[0], span)?;
                 self.out.line(assign(format!("({name}){{ .lock = {{0}}, .value = {x} }}")));
             }
             MutexIntoInner => {

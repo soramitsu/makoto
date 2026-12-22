@@ -28,10 +28,27 @@ commands:
         [--optimize latency|accuracy|size] [--selection static]
                                      fit labeled JSON rows [[x,y], ...] or [[[x0,x1],y], ...]
                                      defaults to model::predict and zero error on supplied rows
-                                     creates a library when there is no Kamotsu.toml
+                                     without --as, creates a library unless this package has a
+                                     model module
+                                     quoted and larger integers select exact learning, see below
+  learn --item MODULE::FN [--as MODULE::FN] [--max-error N] [--samples N | --inputs FILE]
+        [--bounds JSON] [--probes N] [--architecture auto|constant|affine|polynomial|piecewise|table]
+        [--optimize accuracy|size] [--out NEW-DIR]
+                                     exact learning for BigInt, BigUint and integers beyond 32 bits
+                                     in a 0.2 package, for --item and --examples
+                                     needs no bounds, refuses any error unless --max-error allows it
+                                     and reports the smallest budget it reached
+  learn --evaluate --item MODULE::FN [--as MODULE::FN [--model DIR] [--max-error N]]
+        (--input JSON-ROW | --inputs FILE)
+                                     run a checked function on new inputs and print exact outputs
+                                     --as compares it with a learned function from this package or
+                                     from the saved package DIR, exit 1 above --max-error
   learn --item MODULE::FN --minimize [--probes N] [--at-most VALUE]
         [--bounds JSON | --inputs FILE] [--expect-review DIGEST]
                                      search for a low measured output in up to N calls (default 64)
+                                     BigInt and BigUint inputs and costs can exceed 128 bits
+                                     quote large JSON coordinates, pass --at-most in plain decimal
+                                     for big integers, null bounds default to the type's endpoints
   learn --item MODULE::FN [--as MODULE::FN] --discover --samples N --max-error 0 [--out NEW-DIR]
                                      discover a computation graph from observed answers
   learn --item MODULE::FN [--as MODULE::FN] --learn-representation --samples N --max-error 0 [--out NEW-DIR]

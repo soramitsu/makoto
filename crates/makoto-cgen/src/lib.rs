@@ -19,6 +19,7 @@ mod crc_loop;
 mod drop_glue;
 mod emit;
 mod executable_identity;
+mod bigint;
 mod int128;
 mod integer;
 mod layout;

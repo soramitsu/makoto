@@ -70,6 +70,8 @@ fn write_type(program: &Program, ty: &Ty, out: &mut String) {
             }
         },
         Ty::MathInt => out.push_str("int"),
+        Ty::BigInt => out.push_str("BigInt"),
+        Ty::BigUint => out.push_str("BigUint"),
         Ty::MathNat => out.push_str("nat"),
         Ty::Seq(t) => wrap("Seq", t, out),
         Ty::Box(t) => wrap("Box", t, out),

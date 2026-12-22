@@ -27,6 +27,16 @@ use crate::patterns::{check_match, shape, Pt, Shape};
 use makoto_base::Span;
 use makoto_core::*;
 use makoto_syntax::ast::{self, ExprKind};
+use num_bigint::BigInt;
+
+/// `n` as a constant of an executable integer type, whose range contains it.
+pub(crate) fn integer_constant(base: &Ty, n: &BigInt) -> Option<Operand> {
+    match base {
+        Ty::Int(t) => Some(Operand::Const(ConstVal::int_big(n, *t))),
+        _ if base.is_big() => Some(Operand::Const(ConstVal::big_int(n, *base == Ty::BigUint))),
+        _ => None,
+    }
+}
 
 /// A scrutinee after evaluation.
 #[derive(Clone, Debug)]
@@ -407,16 +417,17 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             Pt::Int(n) => {
                 let v = self.load_scalar(place, ty, span);
-                let Ty::Int(it) = self.env.strip(ty) else { return set(self, false) };
-                self.emit(StmtKind::Let { dst, rv: Rvalue::Binary { op: BinOp::Eq, lhs: v, rhs: Operand::Const(ConstVal::int_big(n, it)) } }, span);
+                let Some(n) = integer_constant(&self.env.strip(ty), n) else { return set(self, false) };
+                self.emit(StmtKind::Let { dst, rv: Rvalue::Binary { op: BinOp::Eq, lhs: v, rhs: n } }, span);
             }
             Pt::Range(lo, hi) => {
                 let v = self.load_scalar(place, ty, span);
-                let Ty::Int(it) = self.env.strip(ty) else { return set(self, false) };
+                let base = self.env.strip(ty);
+                let (Some(lo), Some(hi)) = (integer_constant(&base, lo), integer_constant(&base, hi)) else { return set(self, false) };
                 let c = self.temp(Ty::Bool, span);
-                self.emit(StmtKind::Let { dst: c, rv: Rvalue::Binary { op: BinOp::Ge, lhs: v.clone(), rhs: Operand::Const(ConstVal::int_big(lo, it)) } }, span);
+                self.emit(StmtKind::Let { dst: c, rv: Rvalue::Binary { op: BinOp::Ge, lhs: v.clone(), rhs: lo } }, span);
                 let (then_block, _, ()) = self.sub_block(|this| {
-                    this.emit(StmtKind::Let { dst, rv: Rvalue::Binary { op: BinOp::Le, lhs: v, rhs: Operand::Const(ConstVal::int_big(hi, it)) } }, span);
+                    this.emit(StmtKind::Let { dst, rv: Rvalue::Binary { op: BinOp::Le, lhs: v, rhs: hi } }, span);
                 });
                 let (else_block, _, ()) = self.sub_block(|this| set(this, false));
                 self.emit(StmtKind::If { cond: Operand::Copy(c), then_block, else_block }, span);

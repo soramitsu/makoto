@@ -5,7 +5,7 @@
 //! diagnosed) so that the parser can recover without cascading messages. The token list
 //! always ends with exactly one [`TokenKind::Eof`].
 
-use crate::ast::{IntType, Radix};
+use crate::ast::{IntSuffix, IntType, Radix};
 use crate::codes::{self, Unsupported};
 use makoto_base::{Diagnostic, Diagnostics, FileId, Span};
 
@@ -44,7 +44,7 @@ pub struct IntToken {
     /// Decimal value without leading zeros.
     pub value: String,
     pub radix: Radix,
-    pub suffix: Option<IntType>,
+    pub suffix: Option<IntSuffix>,
 }
 
 /// A well-formed string literal.
@@ -616,7 +616,12 @@ fn parse_int_literal(text: &str) -> Result<IntToken, IntError> {
     let is_digit_char = |c: u8| {
         c == b'_' || if radix == Radix::Hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() }
     };
-    let split = body.bytes().position(|c| !is_digit_char(c)).unwrap_or(body.len());
+    // Strip an explicit big-integer suffix first: its initial B is a hex digit.
+    let split = if let Some(digits) = body.strip_suffix("BigInt").or_else(|| body.strip_suffix("BigUint")) {
+        digits.len()
+    } else {
+        body.bytes().position(|c| !is_digit_char(c)).unwrap_or(body.len())
+    };
     let (digits, suffix) = body.split_at(split);
     if !digits.bytes().any(|c| c != b'_') {
         return Err(IntError::Malformed(format!("no digit after `{prefix}`")));
@@ -643,8 +648,10 @@ fn parse_int_literal(text: &str) -> Result<IntToken, IntError> {
     }
     let suffix = match suffix {
         "" => None,
+        "BigInt" => Some(IntSuffix::BigInt),
+        "BigUint" => Some(IntSuffix::BigUint),
         s => match IntType::lookup(s) {
-            Some(t) => Some(t),
+            Some(t) => Some(IntSuffix::Machine(t)),
             None => {
                 return Err(match s {
                     "isize" => IntError::Unsupported(Unsupported::WideIntegers),
@@ -655,18 +662,38 @@ fn parse_int_literal(text: &str) -> Result<IntToken, IntError> {
         },
     };
     let clean: String = digits.chars().filter(|&c| c != '_').collect();
-    Ok(IntToken { value: to_decimal(&clean, base), radix, suffix })
+    let value = if radix == Radix::Dec {
+        let digits = clean.trim_start_matches('0');
+        if digits.is_empty() { "0".into() } else { digits.to_owned() }
+    } else {
+        to_decimal(&clean, base)
+    };
+    Ok(IntToken { value, radix, suffix })
 }
 
 /// Convert validated digits of `radix` to a decimal string without leading zeros.
 fn to_decimal(digits: &str, radix: u32) -> String {
     const LIMB: u64 = 1_000_000_000;
+    // The most digits whose value fits in 32 bits, so a limb's product fits in 64.
+    let group = match radix {
+        16 => 8,
+        8 => 10,
+        2 => 32,
+        _ => 9,
+    };
     // Little-endian base-10⁹ limbs.
     let mut limbs: Vec<u64> = vec![0];
-    for c in digits.chars() {
-        let mut carry = u64::from(c.to_digit(radix).expect("validated digit"));
+    // Only the first group can be short.
+    let (first, rest) = digits.split_at(digits.len() % group);
+    for chunk in std::iter::once(first.as_bytes()).chain(rest.as_bytes().chunks(group)) {
+        let mut carry = 0;
+        let mut scale = 1;
+        for &c in chunk {
+            carry = carry * u64::from(radix) + u64::from(char::from(c).to_digit(radix).expect("validated digit"));
+            scale *= u64::from(radix);
+        }
         for limb in limbs.iter_mut() {
-            let v = *limb * u64::from(radix) + carry;
+            let v = *limb * scale + carry;
             *limb = v % LIMB;
             carry = v / LIMB;
         }
@@ -705,13 +732,20 @@ mod tests {
             "340282366920938463463374607431768211456"
         );
         assert_eq!(to_decimal("1010", 2), "10");
+        // Every split into a short first group and full ones, checked against u128.
+        for (radix, digits) in [(16, "f0e1d2c3b4a5968778695a4b3c2d1e0f"), (8, "3777777777777777777777777777777777777777"), (2, &"10".repeat(64))] {
+            for n in 1..=digits.len() {
+                let expected = u128::from_str_radix(&digits[..n], radix).unwrap().to_string();
+                assert_eq!(to_decimal(&digits[..n], radix), expected);
+            }
+        }
         assert_eq!(to_decimal("17", 8), "15");
         assert_eq!(to_decimal("1000000000", 10), "1000000000");
     }
 
     #[test]
     fn literals() {
-        let k = kinds("1_000 0xFFu8 0o17 0b1010 7usize");
+        let k = kinds("1_000 0xFFu8 0o17 0b1010 7usize 0xFFBigInt 42BigUint");
         let ints: Vec<_> = k
             .iter()
             .filter_map(|t| match t {
@@ -723,10 +757,12 @@ mod tests {
             ints,
             vec![
                 ("1000", None),
-                ("255", Some(IntType::U8)),
+                ("255", Some(IntSuffix::Machine(IntType::U8))),
                 ("15", None),
                 ("10", None),
-                ("7", Some(IntType::Usize)),
+                ("7", Some(IntSuffix::Machine(IntType::Usize))),
+                ("255", Some(IntSuffix::BigInt)),
+                ("42", Some(IntSuffix::BigUint)),
             ]
         );
         for bad in ["0x", "0b102", "1__0", "1_", "1_u8", "0x_1", "12u7", "0o8", "1e5", "0B1"] {

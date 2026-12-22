@@ -130,7 +130,7 @@ impl Source<'_> {
             SeqUpdate(a, b, c) => opaque(vec![child(a)?, child(b)?, child(c)?]),
             SeqPush(a, b) | SeqConcat(a, b) => opaque(vec![child(a)?, child(b)?]),
             Old(a) | Field(a, _) | Repeat(a, _) | Some(a) => opaque(vec![child(a)?]),
-            SeqLit(xs) | Array(xs) | Struct(_, xs) | Machine(_, _, xs) => opaque(self.args(xs, d)?),
+            SeqLit(xs) | Array(xs) | Struct(_, xs) | Machine(_, _, xs) | BigBits(_, xs) => opaque(self.args(xs, d)?),
             SelfValue | Result | Unit | IntMin(_) | IntMax(_) | SeqEmpty | None => opaque(vec![]),
             Variant(_, _, payload) if payload.is_empty() => opaque(vec![]),
             // Collections supply no arithmetic facts, including cardinality.

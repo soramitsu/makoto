@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 const NUMBERED: &[&str] = &[
     "mk_s", "mk_e", "mk_fn", "mk_reuse_fn", "mk_project_fn", "mk_const", "mk_table", "mk_task",
     "mk_task_entry", "mk_break_s", "mk_continue_s", "mk_a", "mk_bulk_map", "mk_pending_fault_",
-    "mk_pending_copy_", "mk_pending_read_", "mk_resume", "mk_device_", "mk_batch",
+    "mk_pending_copy_", "mk_pending_read_", "mk_resume", "mk_device_", "mk_batch", "mk_integer", "mk_limbs",
 ];
 /// Generated families followed by a word from a fixed list (`mk_bulk_{copy,backcopy,fill}{bits}`).
 const KINDS: &[&str] = &["mk_bulk_"];
 /// Generated families followed by the C name of a type (`mk_vec_{pointee}`, …).
 const TYPED: &[&str] = &[
     "mk_slice_", "mk_opt_", "mk_box_", "mk_vec_", "mk_rc_", "mk_shared_", "mk_mutex_", "mk_atomic_",
-    "mk_drop_", "mk_dropv_",
+    "mk_drop_", "mk_dropv_", "mk_keep_",
 ];
 /// Templates over closed key sets whose results are the fixed names themselves: host
 /// externs `mk_{op}` and `mk_test_{op}`, world tables `mk_world_{steady,unix}`, and the

@@ -232,3 +232,143 @@ fn bounds_pin_context_and_allow_arbitrary_full_width_intervals() {
         assert!(run.record("learn").is_none());
     }
 }
+
+fn big_objectives(tmp: &Dir) -> &Path {
+    let pkg = tmp.path();
+    copy_package(&repo().join("examples/learn-minimize"), pkg);
+    fs::write(
+        pkg.join("src/calibration.mkt"),
+        r#"pub fn units(x: BigUint) -> BigUint { x }
+pub fn twice(x: BigInt) -> BigInt { x + x }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/calibration.spec.mkt"),
+        r#"pub fn units(x: BigUint) -> BigUint
+    ensures result == x;
+
+pub fn twice(x: BigInt) -> BigInt
+    ensures result == x + x;
+
+example units(7) admits 7;
+example units(8) forbids 7;
+example twice(-3) admits -6;
+example twice(0) forbids 1;
+"#,
+    )
+    .unwrap();
+    pkg
+}
+
+#[test]
+fn open_search_finds_distant_minima_with_exact_large_costs() {
+    let pkg = repo().join("examples/learn-bigint");
+    let center = "1606938044258990275541962092341162602522202993782792835301393";
+    let floor = "340282366920938463463374607431768211463";
+    for (item, x, target) in [
+        ("cost::distance", center.to_owned(), "0"),
+        ("cost::loss", format!("-{center}"), floor),
+    ] {
+        let run = search(&pkg, item, &["--probes", "32", "--at-most", target], 0);
+        assert_eq!(run["best"]["input"], json!([x]));
+        assert_eq!(run["best"]["value"], target);
+        assert_eq!(run["stop"], "target");
+        assert!(run["evaluations"].as_u64().unwrap() <= 32);
+    }
+}
+
+#[test]
+fn big_defaults_distinguish_zero_from_a_type_minimum() {
+    let tmp = Dir::new("minimize-big-defaults");
+    let pkg = big_objectives(&tmp);
+    let unsigned = search(pkg, "calibration::units", &[], 0);
+    assert_eq!(unsigned["domain"]["min"], json!(["0"]));
+    assert_eq!(unsigned["domain"]["max"], json!([null]));
+    assert_eq!(unsigned["stop"], "type-minimum");
+    assert_eq!(unsigned["best"]["value"], "0");
+    let signed = search(pkg, "calibration::twice", &["--at-most", "-2"], 0);
+    assert_eq!(signed["domain"]["min"], json!([null]));
+    assert_eq!(signed["domain"]["max"], json!([null]));
+    assert_eq!(signed["model"]["family"], "big-lines-v1");
+    assert_eq!(signed["model"]["observations"][0]["value"], "0");
+    assert_eq!(signed["best"]["input"], json!(["-1"]));
+    assert_eq!(signed["best"]["value"], "-2");
+    assert_eq!(signed["stop"], "target");
+}
+
+#[test]
+fn big_bounds_pool_and_thresholds_preserve_low_bits_and_sign() {
+    let tmp = Dir::new("minimize-big-precision");
+    let pkg = big_objectives(&tmp);
+    let x = num_bigint::BigInt::from(1u8) << 257usize;
+    let lo = x.to_string();
+    let hi = (&x + 1u8).to_string();
+    let bounds = json!([[lo, hi]]).to_string();
+    let run = search(
+        pkg,
+        "calibration::units",
+        &["--bounds", &bounds, "--at-most", &lo],
+        0,
+    );
+    assert_eq!(run["domain"]["min"], json!([lo]));
+    assert_eq!(run["domain"]["max"], json!([hi]));
+    assert_eq!(run["model"]["spans"], json!(["1"]));
+    assert_eq!(run["best"]["input"], json!([lo]));
+    assert_eq!(run["best"]["value"], lo);
+    assert_eq!(run["stop"], "target");
+
+    let path = pkg.join("pool.json");
+    let rows = json!([[lo], [format!("-{lo}")], [format!("-{hi}")]]);
+    fs::write(&path, rows.to_string()).unwrap();
+    let cost = ((-&x - 1u8) * 2u8).to_string();
+    let run = search(
+        pkg,
+        "calibration::twice",
+        &["--inputs", path.to_str().unwrap(), "--at-most", &cost],
+        0,
+    );
+    assert_eq!(run["model"]["family"], "big-pool-v1");
+    assert_eq!(run["best"]["index"], 2);
+    assert_eq!(run["best"]["input"], rows[2]);
+    assert_eq!(run["best"]["value"], cost);
+    assert_eq!(run["stop"], "target");
+}
+
+#[test]
+fn big_search_rejects_lossy_or_out_of_domain_values_before_querying() {
+    let tmp = Dir::new("minimize-big-invalid");
+    let pkg = big_objectives(&tmp);
+    let prefix = &["learn", "--item", "calibration::units", "--minimize"][..];
+    for (flag, value, code) in [
+        ("--at-most", "-1", 1),
+        ("--at-most", "3.5", 2),
+        ("--at-most", "1_000", 2),
+        ("--bounds", "[[-1, 2]]", 1),
+        ("--bounds", r#"[["-1", null]]"#, 1),
+        ("--bounds", r#"[["1.5", "2"]]"#, 1),
+        ("--bounds", "[[1.0, 2]]", 1),
+        ("--bounds", "[[2, 1]]", 1),
+    ] {
+        let run = kamotsu(pkg, &[prefix, &[flag, value]].concat());
+        assert_eq!(run.code, code, "{flag} {value}: {}", run.summary());
+        assert!(run.record("learn").is_none());
+    }
+    let path = pkg.join("pool.json");
+    let args = [
+        prefix,
+        &["--probes", "1", "--inputs", path.to_str().unwrap()],
+    ]
+    .concat();
+    for rows in [
+        r#"[[0], ["-1"]]"#,
+        r#"[[0], ["1.5"]]"#,
+        "[[0], [1.5]]",
+        r#"[[0], ["0"]]"#,
+    ] {
+        fs::write(&path, rows).unwrap();
+        let run = kamotsu(pkg, &args);
+        assert_eq!(run.code, 1, "{rows}: {}", run.summary());
+        assert!(run.record("learn").is_none());
+    }
+}

@@ -39,10 +39,32 @@ The first run finds `[-7301,12803]` with cost 0. The second finds
 `[-7000,12803]` with cost 301. Equal endpoints pin a coordinate. Use this
 to keep a measurement or configuration fixed while changing other fields.
 
+## Search beyond 128 bits
+
+In a 0.2 package, use `BigInt` for signed integers or `BigUint` for
+nonnegative integers. [These two functions](../learn-bigint/src/cost.mkt)
+use a setpoint just above 2²⁰⁰. Try an unsigned distance with no upper
+bound and a signed loss whose minimum exceeds `u128::MAX`.
+
+```sh
+"$k" --package examples/learn-bigint learn --item cost::distance \
+    --minimize --bounds '[["340282366920938463463374607431768211456",null]]' --at-most 0
+"$k" --package examples/learn-bigint learn --item cost::loss \
+    --minimize --probes 32 --at-most 340282366920938463463374607431768211463
+```
+
+Quote large coordinates in `--bounds` or an `--inputs` file. Pass
+`--at-most` as a plain decimal integer. The comparison is exact.
+When any coordinate or the result uses a big integer, a `null` endpoint
+defaults to that side of the coordinate's type range. Omitting
+`--bounds` uses both defaults. The search expands into open ranges
+heuristically and can miss the global minimum. Use `--inputs` instead
+to limit queries to known candidates.
+
 ## Choose a domain
 
 The objective must be a public, total, pure Makoto function with a sealed
-postcondition, no preconditions, at least one parameter and one machine
+postcondition, no preconditions, at least one parameter and one executable
 integer result. Its entire package must pass the ordinary compiler and proof
 checks. Functions can branch, combine inputs and use loops. A function
 returning several quantities can expose a scalar cost through a wrapper.
@@ -55,10 +77,12 @@ For example, a wrapper can assign a penalty to an unacceptable configuration.
 | `--inputs FILE` | Choose among the supplied rows only. The reported index is zero-based in the original JSON array. |
 
 The first two modes accept values and shared references to booleans,
-all Makoto machine integers including `usize`, nonempty fixed arrays and
-nonempty named nongeneric Copy records. Flatten in parameter, field and
+machine integers (including `usize`), `BigInt` and `BigUint`. You can mix
+these types in parameters, nonempty fixed arrays and nonempty named
+nongeneric Copy records. Flatten in parameter, field and
 array index order, with 1–256 coordinates and up to 32 nesting levels.
-Use a 0.2 package for `i128` or `u128`. For JSON bounds and numeric rows,
+Use a 0.2 package for `i128`, `u128`, `BigInt` or `BigUint`.
+For JSON bounds and numeric rows,
 use 0 and 1 or JSON booleans for boolean coordinates. Quote wide integers
 as decimal strings to preserve every digit. Values outside the range from
 `i64::MIN` to `u64::MAX` require strings.
@@ -93,9 +117,11 @@ This selects row 1, the sequence `[0]`, with measured cost 2.
   indicates a refusal or failure. Invalid command syntax returns 2.
 * With no threshold, the command returns the lowest measured result.
   A value at the return type's minimum stops the search immediately.
+  `BigUint` has minimum zero. `BigInt` has no minimum.
   Running out of distinct points also stops it. Ties retain the first
   measurement. Increasing the budget extends the same deterministic search.
-* Search and synthesis flags are separate. Omit `--as`, `--max-error`,
+* The fixed-width source synthesis modes keep their existing type limits.
+  For minimization omit `--as`, `--max-error`,
   `--selection` and `--out`. Use `--expect-review DIGEST` to pin the
   reviewed package interface.
 
@@ -112,7 +138,8 @@ Its `report` uses schema `makoto.learn.minimize.v1`. Check `best.value`,
 `budget` or `exhausted`. If the last allowed call uses the final available
 point, the budget takes precedence over exhaustion. The report includes
 the objective and source identities, model spans and ordered measurements.
-Costs, numeric coordinates and spans use decimal strings. Encoded features
+Costs, numeric coordinates and finite spans use decimal strings. An
+unbounded endpoint or span appears as `null`. Encoded features
 are offsets from `domain.feature_min`. Keep the original pool with its digest
 to recover structured data by index.
 

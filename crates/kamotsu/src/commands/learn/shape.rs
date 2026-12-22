@@ -14,12 +14,11 @@ pub(super) struct Shape {
     channel: bool,
 }
 
-/// Search uses an unsigned offset from each scalar's minimum. Even the full
-/// i128 and u128 domains have a representable last offset.
+/// A search axis retains its exact type. Only finite machine-only searches
+/// translate to unsigned offsets, including the full u128 domain.
 pub(super) struct SearchShape {
     params: Vec<Node>,
-    // None denotes a boolean, displayed as a numeric coordinate.
-    axes: Vec<Option<IntTy>>,
+    pub(super) axes: Vec<Ty>,
 }
 
 const MAX_SEARCH_INPUTS: usize = 256;
@@ -35,7 +34,7 @@ impl SearchShape {
     pub(super) fn maxes(&self) -> Vec<u128> {
         self.axes
             .iter()
-            .map(|axis| axis.map_or(1, |ty| u128::MAX >> (128 - ty.bits())))
+            .map(|axis| machine_axis(axis).map_or(1, |ty| u128::MAX >> (128 - ty.bits())))
             .collect()
     }
 
@@ -51,7 +50,8 @@ impl SearchShape {
             .iter()
             .zip(row)
             .enumerate()
-            .map(|(i, (&axis, value))| {
+            .map(|(i, (ty, value))| {
+                let axis = machine_axis(ty);
                 offset(axis, value).ok_or_else(|| {
                     let ty = axis.map_or("bool", IntTy::name);
                     format!("coordinate {} needs an exact {ty} value, use decimal strings for large integers", i + 1)
@@ -62,7 +62,7 @@ impl SearchShape {
 
     pub(super) fn arguments(&self, row: &[u128]) -> Vec<Value> {
         assert_eq!(row.len(), self.axes.len());
-        let scalar = |i: usize, axis: Option<IntTy>| match axis {
+        let scalar = |i: usize, axis: &Ty| match machine_axis(axis) {
             None => Value::Bool(row[i] != 0),
             Some(IntTy::U128) => Value::int_big(row[i].into(), IntTy::U128),
             Some(ty) => {
@@ -77,16 +77,38 @@ impl SearchShape {
             .collect()
     }
 
+    pub(super) fn exact_arguments(&self, row: &[num_bigint::BigInt]) -> Vec<Value> {
+        let scalar = |i: usize, ty: &Ty| match ty {
+            Ty::Bool => Value::Bool(row[i] != num_bigint::BigInt::default()),
+            Ty::Int(t) => Value::int_big(row[i].clone(), *t),
+            Ty::BigInt | Ty::BigUint => Value::BigInt(Box::new(row[i].clone()), *ty == Ty::BigUint),
+            _ => unreachable!("validated numeric coordinate"),
+        };
+        self.params
+            .iter()
+            .map(|param| param.value(&scalar))
+            .collect()
+    }
+
     pub(super) fn display(&self, row: &[u128]) -> Vec<String> {
         assert_eq!(row.len(), self.axes.len());
         self.axes
             .iter()
             .zip(row)
-            .map(|(axis, &offset)| match axis {
+            .map(|(axis, &offset)| match machine_axis(axis) {
                 Some(ty) => (ty.min_big() + offset).to_string(),
                 None => offset.to_string(),
             })
             .collect()
+    }
+}
+
+// Source fitting and the fixed-width solver only receive bool and machine integers.
+fn machine_axis(ty: &Ty) -> Option<IntTy> {
+    match ty {
+        Ty::Bool => None,
+        Ty::Int(t) => Some(*t),
+        _ => unreachable!("non-machine coordinate in finite layout"),
     }
 }
 
@@ -118,12 +140,11 @@ fn offset(axis: Option<IntTy>, value: &Json) -> Option<u128> {
 /// original types instead, to keep all 128 bits of each coordinate.
 enum Layout<'a> {
     Fit(&'a mut Vec<Bounds>, usize),
-    Search(&'a mut Vec<Option<IntTy>>),
+    Search(&'a mut Vec<Ty>),
 }
 
 enum Node {
-    Bool(usize),
-    Int(usize, IntTy),
+    Scalar(usize, Ty),
     Array(Vec<Node>),
     Record {
         id: TypeId,
@@ -253,7 +274,7 @@ impl Shape {
 
     pub(super) fn arguments(&self, row: &[i64]) -> Vec<Value> {
         assert_eq!(row.len(), self.inputs.len());
-        let scalar = |i: usize, axis: Option<IntTy>| match axis {
+        let scalar = |i: usize, axis: &Ty| match machine_axis(axis) {
             None => Value::Bool(row[i] != 0),
             Some(ty) => Value::int(row[i].into(), ty),
         };
@@ -332,14 +353,14 @@ impl Node {
         match axis {
             None => {
                 bounds.push(Bounds { min: 0, max: 1 });
-                Self::Bool(index)
+                Self::Scalar(index, Ty::Bool)
             }
             Some(ty) => {
                 bounds.push(Bounds {
                     min: ty.min() as i64,
                     max: ty.max() as i64,
                 });
-                Self::Int(index, ty)
+                Self::Scalar(index, Ty::Int(ty))
             }
         }
     }
@@ -379,22 +400,19 @@ impl Node {
             return Err("learning supports up to 32 levels of nesting".into());
         }
         let wide = matches!(layout, Layout::Search(_));
+        match (ty, &mut *layout) {
+            (Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint, Layout::Search(axes)) => {
+                axes.push(ty.clone());
+                return Ok(Self::Scalar(index, ty.clone()));
+            }
+            (Ty::Bool, Layout::Fit(bounds, _)) => return Ok(Self::fit_scalar(bounds, None)),
+            (Ty::Int(t), Layout::Fit(bounds, _)) if t.bits() <= 32 => {
+                return Ok(Self::fit_scalar(bounds, Some(*t)));
+            }
+            _ => {}
+        }
         let mut child = |t: &Ty| Self::read(p, t, module, layout, depth + 1);
         match ty {
-            Ty::Bool => match layout {
-                Layout::Fit(bounds, _) => Ok(Self::fit_scalar(bounds, None)),
-                Layout::Search(axes) => {
-                    axes.push(None);
-                    Ok(Self::Bool(index))
-                }
-            },
-            Ty::Int(t) if wide || t.bits() <= 32 => match layout {
-                Layout::Fit(bounds, _) => Ok(Self::fit_scalar(bounds, Some(*t))),
-                Layout::Search(axes) => {
-                    axes.push(Some(*t));
-                    Ok(Self::Int(index, *t))
-                }
-            },
             Ty::Array(t, n) if *n != 0 => {
                 let items = (0..*n).map(|_| child(t)).collect::<Result<_, _>>()?;
                 Ok(Self::Array(items))
@@ -439,10 +457,9 @@ impl Node {
         }
     }
 
-    fn value(&self, scalar: &impl Fn(usize, Option<IntTy>) -> Value) -> Value {
+    fn value(&self, scalar: &impl Fn(usize, &Ty) -> Value) -> Value {
         match self {
-            Self::Bool(i) => scalar(*i, None),
-            Self::Int(i, t) => scalar(*i, Some(*t)),
+            Self::Scalar(i, t) => scalar(*i, t),
             Self::Array(items) => {
                 Value::Array(items.iter().map(|item| item.value(scalar)).collect())
             }
@@ -458,8 +475,8 @@ impl Node {
 
     fn flatten(&self, v: &Value, out: &mut Vec<i64>) -> Result<(), String> {
         match (self, v) {
-            (Self::Bool(_), Value::Bool(x)) => out.push(i64::from(*x)),
-            (Self::Int(_, t), Value::Int(x, ty)) if t == ty && t.contains(*x) => {
+            (Self::Scalar(_, Ty::Bool), Value::Bool(x)) => out.push(i64::from(*x)),
+            (Self::Scalar(_, Ty::Int(t)), Value::Int(x, ty)) if t == ty && t.contains(*x) => {
                 out.push(*x as i64)
             }
             (Self::Array(items), Value::Array(xs)) if items.len() == xs.len() => {
@@ -486,8 +503,7 @@ impl Node {
         out: &mut Vec<String>,
     ) {
         match self {
-            Self::Bool(i) => out.push(scalar(*i, path, None)),
-            Self::Int(i, ty) => out.push(scalar(*i, path, Some(*ty))),
+            Self::Scalar(i, ty) => out.push(scalar(*i, path, machine_axis(ty))),
             Self::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
                     item.paths(&format!("{path}[{i}]"), scalar, out);
@@ -503,8 +519,7 @@ impl Node {
 
     fn render(&self, scalar: &impl Fn(usize, Option<IntTy>) -> String) -> String {
         match self {
-            Self::Bool(i) => scalar(*i, None),
-            Self::Int(i, t) => scalar(*i, Some(*t)),
+            Self::Scalar(i, t) => scalar(*i, machine_axis(t)),
             Self::Array(items) => {
                 let values = items
                     .iter()

@@ -126,6 +126,12 @@ record supports checked and wrapping arithmetic, division and remainder,
 logical shifts and 32-byte encodings in both byte orders. `uint::mul_div`
 and `uint::mul_div_u256` divide the full product before narrowing.
 
+For integers without a fixed width, use the built-in types `BigInt` and
+`BigUint` with the ordinary operators. They hold every value exactly in
+the interpreter, in native code and in constants, and a contract on them
+is a statement about all integers. [`std::bigint`](std/bigint/README.md)
+adds powers and conversion to and from decimal text.
+
 The other services include [router](examples/0.2/router),
 [amount](examples/0.2/amount) and [sorted](examples/0.2/sorted).
 Linux ARM64 and x86-64 both reproduced the `fees` and `split` releases.

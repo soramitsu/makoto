@@ -174,7 +174,7 @@ impl Ids {
 
     fn ty(&mut self, ty: &mut Ty) -> Option<()> {
         match ty {
-            Ty::Unit | Ty::Bool | Ty::Int(_) => Some(()),
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => Some(()),
             Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => self.named(id),
             Ty::Array(elem, _)
             | Ty::Slice(elem)

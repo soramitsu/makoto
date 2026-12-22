@@ -87,6 +87,28 @@ test the particular heuristic implemented in Makoto.
 
 ## How the search works
 
+### Arbitrary-precision inputs and costs
+
+If any numeric coordinate or the return type is `BigInt` or `BigUint`,
+the [arbitrary-precision search](../crates/makoto-learn/src/minimize/big.rs)
+keeps coordinates, costs and thresholds in their original units.
+`BigInt` extends in both directions. `BigUint` starts at zero.
+The [walkthrough](../examples/learn-minimize/README.md#search-beyond-128-bits)
+shows how to supply bounds or leave an endpoint open.
+
+The search starts each finite interval at its upper midpoint, each
+one-sided interval at its finite endpoint and a fully open axis at zero.
+It usually varies one coordinate through the best measured point. On
+open domains, a stalled search also tries several coordinates together.
+On open sides it probes nearby values and expands the search as it goes.
+Line crossings and quadratic fits use integer arithmetic to suggest new
+probes. With `--inputs`, the search instead ranks unused rows by nearest
+measured cost and distance. Neither strategy guarantees a global minimum
+within a finite budget. A flat slice can hide an improvement that needs
+multiple coordinates to change together.
+
+### Machine integers
+
 1. The [command](../crates/kamotsu/src/commands/learn/minimize.rs) checks
    the package and the objective's executable closure. It maps each legal
    coordinate to an unsigned offset from its lower endpoint. For a signed
@@ -942,7 +964,13 @@ objective can be faster to scan directly.
 
 ## Reuse from Rust
 
-The library takes an arbitrary deterministic callback. Encode the input
+For arbitrary precision, `makoto_learn::minimize::big::minimize` takes
+inclusive pairs of optional `num_bigint::BigInt` endpoints. Use `None`
+for each open side. Both this function and `big::minimize_pool` take
+an optional target and an optional output type minimum. The winning
+measurement is `&run.observations[run.best]`.
+
+The machine-integer API takes a deterministic callback. Encode the input
 and output as ordered offsets with lower bound zero. For signed data, do
 the conversion in widened or unsigned arithmetic. The endpoint vector
 contains inclusive maxima. A callback can capture other read-only data.

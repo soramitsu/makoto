@@ -144,6 +144,8 @@ impl<'a> Range<'a> {
             Ty::Unit
             | Ty::Bool
             | Ty::MathInt
+            | Ty::BigInt
+            | Ty::BigUint
             | Ty::Int(_)
             | Ty::Seq(_)
             | Ty::Vec(_)

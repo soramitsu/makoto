@@ -47,7 +47,8 @@ fn place_02(p: &Place) -> bool {
 
 // A narrowing cast, comparison or match may never give its wide input a local.
 fn wide_literal(op: &Operand) -> bool {
-    matches!(op, Operand::Const(ConstVal::Int { ty, .. }) if ty.is_wide())
+    matches!(op, Operand::Const(ConstVal::BigInt { .. }))
+        || matches!(op, Operand::Const(ConstVal::Int { ty, .. }) if ty.is_wide())
 }
 
 fn arg_02(a: &Arg) -> bool {

@@ -592,8 +592,14 @@ impl Reason {
 
     /// The reason as an error diagnostic (no source span: the subject is in the message).
     pub fn to_diagnostic(&self) -> Diagnostic {
-        Diagnostic::error(self.code, Span::DUMMY, format!("policy refusal: {}", self.message))
-            .with_note(format!("requirement `{}`", self.requirement))
+        let d = Diagnostic::error(self.code, Span::DUMMY, format!("policy refusal: {}", self.message))
+            .with_note(format!("requirement `{}`", self.requirement));
+        match (self.code, self.subject.as_deref().and_then(|f| f.split_once("::"))) {
+            (codes::CONTRACT_NOT_SEALED, Some((module, _))) => d.with_note(format!(
+                "declare it with a contract and examples in src/{module}.spec.mkt, or remove `pub` if only this package uses it"
+            )),
+            _ => d,
+        }
     }
 }
 

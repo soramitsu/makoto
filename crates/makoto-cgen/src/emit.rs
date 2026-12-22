@@ -530,8 +530,11 @@ pub(super) fn translation_unit_inner(
             range_guards: !profile_02 || !crate::profile::func_02(func),
             extra: &mut extra,
             loops: Vec::new(),
+            owned: Vec::new(),
         };
+        emitter.enter(body)?;
         emitter.block(body)?;
+        emitter.leave()?;
         if let Some(plan) = &fold {
             plan.finish(&mut code);
         }
@@ -550,6 +553,13 @@ pub(super) fn translation_unit_inner(
             }
         }
         code.end();
+        let mut interface = Layout::new(program);
+        for (_, func) in public_functions(program, modules) {
+            public_signature(&mut interface, func, "")?;
+        }
+        if interface.big {
+            code.text.push_str(&crate::bigint::library_functions(&library_prefix(&program.package)));
+        }
         for (index, func) in public_functions(program, modules) {
             let name = public_symbol(&program.package, &func.name);
             let declaration = public_signature(&mut layout, func, &name)?;
@@ -742,6 +752,13 @@ pub(super) fn translation_unit_inner(
     if layout.wide {
         algorithms.push_str(crate::int128::PRELUDE);
     }
+    if layout.big {
+        // Tasks share magnitudes, and a library cannot tell whether its callers do.
+        if threads || library.is_some() {
+            algorithms.push_str(crate::bigint::SHARED);
+        }
+        algorithms.push_str(crate::bigint::PRELUDE);
+    }
     if layout.atomics || inputs.is_some() || test_process {
         algorithms.push_str(crate::tasks::ATOMIC_PRELUDE);
     }
@@ -778,6 +795,7 @@ pub(super) fn translation_unit_inner(
     if extra.intrinsic_fault {
         runtime_declarations.push_str(crate::tasks::INTRINSIC_FAULT);
     }
+    runtime_declarations.push_str(&extra.integers.definitions);
     for constant in extra.consts.values() {
         runtime_declarations.push_str(constant);
     }
@@ -858,7 +876,7 @@ fn public_functions<'a>(
 /// §11.9). Every 0.1 public function passes.
 fn refuse_export(program: &Program, func: &Func) -> GenResult<()> {
     let runtime_typed = |ty: &Ty| {
-        crate::drop_glue::needs_drop(program, ty)
+        crate::drop_glue::owns_container(program, ty)
             || matches!(ty.base(program), Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))
     };
     let reason = if func.name.name.contains('<') {
@@ -920,29 +938,35 @@ fn declare_locals(
         !local.ghost && indices.get(id).is_none() && !tables.contains(id) && results.target(id).is_none()
     });
     let grouped = slots.clone().take(8).count() == 8;
-    let mut by_type = BTreeMap::<String, Vec<usize>>::new();
+    // A managed slot starts as zero, which owns nothing.
+    let mut by_type = BTreeMap::<(String, bool), Vec<usize>>::new();
     for (i, local) in slots {
         if matches!(local.ty.base(layout.program()), Ty::Slice(_)) {
             return Err(unsupported(local.span, "local slice bindings"));
         }
         let id = params.len() + i;
         let ty = layout.name(&local.ty, local.span)?;
+        let managed = crate::bigint::managed(layout.program(), &local.ty);
         // Current local layouts have complete typedef names. If a future
         // layout spells a pointer or other declarator inline, keep it separate
         // so a declarator such as `T *a, b` cannot change the type of b.
         if grouped && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            by_type.entry(ty).or_default().push(id);
+            by_type.entry((ty, managed)).or_default().push(id);
+        } else if managed {
+            code.line(format!("{ty} v{id} = {{0}};"));
+            code.line(format!("(void)&v{id};"));
         } else {
             code.line(format!("{ty} v{id};"));
             code.line(format!("(void)&v{id};"));
         }
     }
     let emitted_groups = !by_type.is_empty();
-    for (ty, ids) in by_type {
+    for ((ty, managed), ids) in by_type {
+        let zero = if managed { " = {0}" } else { "" };
         for chunk in ids.chunks(16) {
-            let mut line = format!("MK_UNUSED_LOCAL {ty} v{}", chunk[0]);
+            let mut line = format!("MK_UNUSED_LOCAL {ty} v{}{zero}", chunk[0]);
             for id in &chunk[1..] {
-                write!(line, ", v{id}").expect("String write");
+                write!(line, ", v{id}{zero}").expect("String write");
             }
             line.push(';');
             code.line(line);
@@ -963,16 +987,21 @@ fn public_signature(layout: &mut Layout<'_>, func: &Func, name: &str) -> GenResu
     Ok(format!("{result} {name}({})", params.join(", ")))
 }
 
+fn library_prefix(package: &str) -> String {
+    format!("makoto_{}_", package_component(package))
+}
+
 /// Give generated C declarations and fixtures the type names used by the
 /// package's public header. The generator reserves the leading `mk_` prefix
 /// for type names in these fragments. Nested names keep their inner prefixes.
 pub fn qualify_library_types(package: &str, source: &str) -> String {
-    let prefix = format!("makoto_{}_", package_component(package));
+    let prefix = library_prefix(package);
     source.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .map(|token| token.strip_prefix("mk_").map_or_else(|| token.to_owned(), |ty| format!("{prefix}{ty}")))
         .collect()
 }
 
+#[cfg(test)]
 #[test]
 fn qualifies_only_the_outer_type_prefix_for_a_dashed_package() {
     assert_eq!(
@@ -988,6 +1017,9 @@ pub(crate) fn library_header(program: &Program, modules: &BTreeSet<String>) -> G
         refuse_export(program, func)?;
         let signature = public_signature(&mut layout, func, &public_symbol(&program.package, &func.name))?;
         writeln!(declarations, "{signature};").expect("String write");
+    }
+    if layout.big {
+        layout.definitions.insert_str(0, crate::bigint::LIBRARY_HEADER);
     }
     // Each library has a separate type table. Qualify its type names so headers from
     // different packages can be consumed together even when both contain e.g. mk_s0.
@@ -1116,6 +1148,8 @@ struct Function<'p, 'e> {
     range_guards: bool,
     extra: &'e mut emit_02::Extra,
     loops: Vec<emit_02::LoopFrame>,
+    /// The slots of managed types that this function releases at its exit.
+    owned: Vec<LocalId>,
 }
 
 impl Function<'_, '_> {
@@ -1148,6 +1182,10 @@ impl Function<'_, '_> {
             }
             Operand::Const(ConstVal::Bool(b)) => Ok((Ty::Bool, u8::from(*b).to_string())),
             Operand::Const(ConstVal::Unit) => Ok((Ty::Unit, "(mk_unit){0}".to_owned())),
+            Operand::Const(ConstVal::BigInt { value, unsigned }) => {
+                self.layout.big = true;
+                Ok((Ty::big(*unsigned), self.extra.integers.value(value, span)?))
+            }
             Operand::Const(ConstVal::Int { ty, value }) => {
                 // A literal can need the wide carrier without a wide local.
                 self.layout.wide |= ty.is_wide();
@@ -1489,9 +1527,11 @@ impl Function<'_, '_> {
         match &stmt.kind {
             StmtKind::Let { dst, rv } => self.initialize(*dst, rv, stmt)?,
             StmtKind::Assign { place, src } => {
-                let (_, target) = self.place(place, span)?;
+                let (ty, target) = self.place(place, span)?;
                 let (_, value) = self.operand(src, span)?;
                 if target != value {
+                    self.own(src, span)?;
+                    self.vacate(&ty, &target, span)?;
                     self.out.line(format!("{target} = {value};"));
                 }
             }
@@ -1627,7 +1667,23 @@ impl Function<'_, '_> {
                 };
                 if self.fold.is_some() {
                     self.out.line(format!("mk_result = {ret}; goto mk_ascend;"));
+                } else if !self.owned.is_empty() {
+                    // The exit releases the slots, so a returned one is emptied instead of
+                    // being counted twice.
+                    self.out.line(format!("mk_result = {ret};"));
+                    match value {
+                        Some(Operand::Copy(id) | Operand::Move(id)) if self.owned.contains(id) => {
+                            let name = self.layout.name(&self.func.ret, span)?;
+                            self.out.line(format!("{ret} = ({name}){{0}};"));
+                        }
+                        Some(op) => self.own(op, span)?,
+                        None => {}
+                    }
+                    self.out.line("goto mk_exit;");
                 } else {
+                    if let Some(op) = value {
+                        self.own(op, span)?;
+                    }
                     self.out.line(format!("return {ret};"));
                 }
             }
@@ -1636,7 +1692,11 @@ impl Function<'_, '_> {
             }
             StmtKind::Unreachable => {
                 let ret = self.layout.name(&self.func.ret, span)?;
-                self.out.line(format!("return ({ret}){{0}};"));
+                if self.owned.is_empty() {
+                    self.out.line(format!("return ({ret}){{0}};"));
+                } else {
+                    self.out.line("goto mk_exit;");
+                }
             }
             StmtKind::Ghost(_) => {}
             StmtKind::Break { .. }
@@ -1808,14 +1868,48 @@ impl Function<'_, '_> {
         let (ty, target) = self.slot(dst, span)?;
         let ty = ty.clone();
         let name = self.layout.name(&ty, span)?;
+        // A big integer that this statement computes is owned by nothing else yet.
+        let mut fresh = false;
         let value = match rv {
-            Rvalue::Use(o) | Rvalue::Coerce(o) => self.operand(o, span)?.1,
-            Rvalue::Load(p) => self.place(p, span)?.1,
+            Rvalue::Coerce(o) if ty.base(self.program).is_big() => {
+                let (from, x) = self.operand(o, span)?;
+                let from = from.base(self.program).clone();
+                let (value, negative) = match from {
+                    Ty::Int(t) => {
+                        fresh = true;
+                        (crate::bigint::widen(t, &x), t.signed().then(|| crate::bigint::negative(t, &x)))
+                    }
+                    Ty::BigInt => (x.clone(), Some(format!("mk_big_negative({x})"))),
+                    _ => (x, None),
+                };
+                let mut faults = Vec::new();
+                if let (Ty::BigUint, Some(negative)) = (ty.base(self.program), negative) {
+                    faults.push(("overflow", negative));
+                }
+                let value = self.operation(stmt, Operation { value, faults })?;
+                self.own(o, span)?;
+                value
+            }
+            Rvalue::Use(o) | Rvalue::Coerce(o) => {
+                self.own(o, span)?;
+                self.operand(o, span)?.1
+            }
+            Rvalue::Load(p) => {
+                let (ty, value) = self.place(p, span)?;
+                if let Some(keep) = self.extra.glue.keep(self.layout, &ty, &value, span)? {
+                    self.out.line(keep);
+                }
+                value
+            }
             Rvalue::Len(p) => self.length(p, span)?.0,
             Rvalue::Unary { op, arg } => {
                 let (ty, a) = self.operand(arg, span)?;
                 match op {
                     UnOp::Not => format!("!({a})"),
+                    UnOp::Neg | UnOp::BitNot if ty.base(self.program).is_big() => {
+                        fresh = true;
+                        if *op == UnOp::Neg { format!("mk_big_neg({a})") } else { format!("mk_big_not({a})") }
+                    }
                     UnOp::Neg | UnOp::BitNot => {
                         let int = self.int_ty(&ty, span)?;
                         let operation = if *op == UnOp::Neg {
@@ -1837,6 +1931,17 @@ impl Function<'_, '_> {
                     } else {
                         format!("!({same})")
                     }
+                } else if left_ty.base(self.program).is_big() {
+                    let unsigned = *left_ty.base(self.program) == Ty::BigUint;
+                    let outcome = crate::bigint::binary(*op, unsigned, &a, &b)
+                        .ok_or_else(|| bad_core(span, "invalid arbitrary-precision operation"))?;
+                    match outcome {
+                        crate::bigint::Outcome::Fresh(op) => {
+                            fresh = true;
+                            self.operation(stmt, op)?
+                        }
+                        crate::bigint::Outcome::Scalar(op) => self.operation(stmt, op)?,
+                    }
                 } else {
                     let int = self.int_ty(&left_ty, span)?;
                     self.operation(stmt, integer::binary(*op, int, &a, &b))?
@@ -1844,14 +1949,16 @@ impl Function<'_, '_> {
             }
             Rvalue::Cast { arg, to, wrapping } => {
                 let (from, a) = self.operand(arg, span)?;
-                let int = self.int_ty(&from, span)?;
-                self.operation(stmt, integer::cast(int, *to, *wrapping, &a))?
+                if from.base(self.program).is_big() {
+                    self.layout.wide |= to.is_wide();
+                    self.operation(stmt, crate::bigint::narrow(*to, &a))?
+                } else {
+                    let int = self.int_ty(&from, span)?;
+                    self.operation(stmt, integer::cast(int, *to, *wrapping, &a))?
+                }
             }
             Rvalue::Struct { fields, .. } | Rvalue::Array(fields) => {
-                let fields = fields
-                    .iter()
-                    .map(|o| self.operand(o, span).map(|(_, s)| s))
-                    .collect::<GenResult<Vec<_>>>()?;
+                let fields = self.owned_operands(fields, span)?;
                 if fields.is_empty() {
                     format!("({name}){{0}}")
                 } else if matches!(rv, Rvalue::Array(_)) {
@@ -1863,8 +1970,10 @@ impl Function<'_, '_> {
             Rvalue::Repeat { elem, len } => {
                 let (_, a) = self.operand(elem, span)?;
                 if *len > 0 {
+                    self.vacate(&ty, &target, span)?;
                     self.out
                         .begin(&format!("for (size_t i = 0; i < {len}; ++i)"));
+                    self.own(elem, span)?;
                     self.out.line(format!("{target}.data[i] = {a};"));
                     self.out.end();
                     return Ok(());
@@ -1876,10 +1985,10 @@ impl Function<'_, '_> {
                 Some(value) => value,
                 None => return Ok(()),
             },
-            Rvalue::Some(payload) => format!(
-                "({name}){{ .tag = 1, .value = {} }}",
-                self.operand(payload, span)?.1
-            ),
+            Rvalue::Some(payload) => {
+                self.own(payload, span)?;
+                format!("({name}){{ .tag = 1, .value = {} }}", self.operand(payload, span)?.1)
+            }
             Rvalue::None => format!("({name}){{0}}"),
             Rvalue::Variant { index, fields, .. } if fields.is_empty() => format!("({name}){{ .tag = UINT32_C({index}) }}"),
             Rvalue::Variant { .. } | Rvalue::Tag(_) | Rvalue::Unbox(_) | Rvalue::Unpack(_) => match self.rvalue_02(&ty, &target, rv, stmt)? {
@@ -1887,7 +1996,109 @@ impl Function<'_, '_> {
                 None => return Ok(()),
             },
         };
+        if fresh {
+            self.out.line(format!("mk_big_take(&{target}, {value});"));
+            return Ok(());
+        }
+        // The value's operands are other slots, or `target` itself with a count of its own.
+        self.vacate(&ty, &target, span)?;
         self.out.line(format!("{target} = {value};"));
+        Ok(())
+    }
+
+    /// Declare the exit of a function that owns slots of managed types.
+    fn enter(&mut self, body: &Block) -> GenResult<()> {
+        let kept = crate::bigint::kept_parameters(self.program, self.func, body);
+        for &id in &kept {
+            let (ty, slot) = self.slot(id, self.func.span)?;
+            let ty = ty.clone();
+            if let Some(keep) = self.extra.glue.keep(self.layout, &ty, &slot, self.func.span)? {
+                self.out.line(keep);
+            }
+        }
+        self.owned = kept;
+        for (i, local) in self.func.locals.iter().enumerate().skip(self.func.params.len()) {
+            if !local.ghost && crate::bigint::managed(self.program, &local.ty) {
+                self.owned.push(LocalId(i as u32));
+            }
+        }
+        if !self.owned.is_empty() {
+            let ret = self.layout.name(&self.func.ret, self.func.span)?;
+            self.out.line(format!("{ret} mk_result = {{0}};"));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) -> GenResult<()> {
+        if self.owned.is_empty() {
+            return Ok(());
+        }
+        // A body that never returns still names the label.
+        self.out.line("goto mk_exit;");
+        self.out.line("mk_exit: ;");
+        for id in self.owned.clone() {
+            let (ty, slot) = self.slot(id, self.func.span)?;
+            let ty = ty.clone();
+            self.vacate(&ty, &slot, self.func.span)?;
+        }
+        self.out.line("return mk_result;");
+        Ok(())
+    }
+
+    /// Count the copy of a managed operand that a new slot is about to hold. A literal is
+    /// not counted, and a value of any other type is moved.
+    pub(super) fn own(&mut self, operand: &Operand, span: Span) -> GenResult<()> {
+        if let Operand::Copy(id) | Operand::Move(id) = operand {
+            let (ty, slot) = self.slot(*id, span)?;
+            let ty = ty.clone();
+            if let Some(keep) = self.extra.glue.keep(self.layout, &ty, &slot, span)? {
+                self.out.line(keep);
+            }
+        }
+        Ok(())
+    }
+
+    /// The operands' values, each owned by the aggregate they are about to form.
+    pub(super) fn owned_operands(&mut self, operands: &[Operand], span: Span) -> GenResult<Vec<String>> {
+        operands
+            .iter()
+            .map(|o| {
+                self.own(o, span)?;
+                Ok(self.operand(o, span)?.1)
+            })
+            .collect()
+    }
+
+    /// Release the value of a managed slot that the next store replaces.
+    pub(super) fn vacate(&mut self, ty: &Ty, slot: &str, span: Span) -> GenResult<()> {
+        if crate::bigint::managed(self.program, ty) {
+            if let Some(release) = self.extra.glue.release(self.layout, ty, slot, span)? {
+                self.out.line(release);
+            }
+        }
+        Ok(())
+    }
+
+    /// Store or discard an owned result. Its expression can still read the old slot.
+    pub(super) fn deliver(&mut self, target: Option<&str>, ty: &Ty, value: &str, span: Span) -> GenResult<()> {
+        if !crate::bigint::managed(self.program, ty) {
+            self.out.line(match target {
+                Some(t) => format!("{t} = {value};"),
+                None => format!("(void){value};"),
+            });
+            return Ok(());
+        }
+        let name = self.layout.name(ty, span)?;
+        self.out.begin("");
+        self.out.line(format!("{name} fresh = {value};"));
+        match target {
+            Some(t) => {
+                self.vacate(ty, t, span)?;
+                self.out.line(format!("{t} = fresh;"));
+            }
+            None => self.vacate(ty, "fresh", span)?,
+        }
+        self.out.end();
         Ok(())
     }
 
@@ -1972,6 +2183,10 @@ impl Function<'_, '_> {
                     Pattern::None => format!("!({value}).tag"),
                     Pattern::Variant(n) => format!("({value}).tag == UINT32_C({n})"),
                     Pattern::Bool(b) => format!("({value}) == {}", u8::from(*b)),
+                    Pattern::Int(decimal) if ty.base(self.program).is_big() => {
+                        let constant = self.extra.integers.value(decimal, span)?;
+                        format!("mk_big_cmp({value}, {constant}) == 0")
+                    }
                     Pattern::Int(decimal) => {
                         let int = self.int_ty(&ty, span)?;
                         let bits = integer::literal(int, decimal)
@@ -2178,11 +2393,13 @@ impl Function<'_, '_> {
                 let (_, target) = self.slot(dst, span)?;
                 self.out.line(format!("{target} = cache{i}->value;"));
             }
-        } else if let Some(id) = dst {
-            let (_, target) = self.slot(id, span)?;
-            self.out.line(format!("{target} = {call}"));
         } else {
-            self.out.line(format!("(void){call}"));
+            let target = match dst {
+                Some(id) => Some(self.slot(id, span)?.1),
+                None => None,
+            };
+            let value = call.strip_suffix(';').expect("a call statement").to_owned();
+            self.deliver(target.as_deref(), &f.ret, &value, span)?;
         }
         if has_scratch {
             for index in scratch {
