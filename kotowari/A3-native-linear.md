@@ -898,6 +898,30 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   [The frame proof](../formal/lean/audit/S1/BlendCells.lean) allows
   arbitrary reply elements. The Rust recognition of these premises
   remains trusted. Evidence supplies only the ordinary replay payload.
+- **Reads through nested branches.** The rules-2 profile
+  `makoto-linear/4-branch-reads/1` requires `prepared = true` in a
+  `makoto-linear/4` package. Regenerate the opened premises and require
+  a disjunction among their unconditional conjuncts. Consider closed
+  reads assigned unconditionally to variables. For each `get(current,j)`,
+  try earlier reads of distinct list variables `old` of the same carrier.
+  Trace the current list back to `old` at the fixed index `j` as follows.
+  - Follow a variable equality or a splice assignment. For each splice,
+    check the bounds, reply width and exclusion of `j` in the current
+    context using the same literal-offset test as for a conditional splice.
+  - At a join, require a disjunction `G ∨ H` in this context with an
+    assignment to the requested version under each guard. In each arm,
+    expose one layer of implications with exactly that guard and split
+    conjunctions. Both paths must reach the same earlier list. No arm
+    supplies facts to its sibling.
+
+  Add `get(current,j) = get(old,j)` on success. The earlier read can have
+  a different index. Using congruence to identify the two observations
+  still requires equal indices. Require a new equation and run ordinary
+  version 4 preparation. The bounds are 288 facts per context, 32 steps
+  per path, 768 visits across all candidate pairs and 96 new equations.
+  Exhausting a bound rejects this preparation. [The semantic proof](../formal/lean/audit/S1/BlendReadProof.lean)
+  checks the steps. The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+  remains trusted to reconstruct them. The certificate supplies no path.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
 - **Nonempty vector slices.** `makoto-linear/4-vector-slice/1` requires
   a `makoto-linear/4` package and `prepared = true`. Search tries this route

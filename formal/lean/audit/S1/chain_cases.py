@@ -18,7 +18,7 @@ CONTROLS = [f"Chain.Cases.{case}.{edit}.{name}" for case, _, _, _, edits in CASE
 
 def header(family, *, signed=False):
     mode = " true" if signed else ""
-    dependency = "BlendNested" if family == "Blend" else family + "Release"
+    dependency = "BlendActualRelease" if family == "Blend" else family + "Release"
     return f"""import {dependency}
 
 namespace Makoto.S1.{family}.Cases
@@ -103,12 +103,12 @@ def accept(family, guarded=False):
         return """
 private theorem safe : program.Guarded := by decide +kernel
 private theorem posts : program.PostsOK := by decide +kernel
-theorem requires_history : ¬ program.Safe := by decide +kernel
+theorem requires_history : ¬ program.Safe ∧ program.Apart = false := by decide +kernel
 
 theorem valid : Valid observed.rows := Blend.guarded_checked source matched safe posts
 
 theorem correct : ∀ t, CoreBytes.Projected bytes Blend.decode t → t.Correct :=
-  Blend.guarded_released source matched safe posts
+  Blend.released_of_valid source matched valid
 """
     if family == "Blend":
         return """
@@ -118,7 +118,7 @@ private theorem posts : program.PostsOK := by decide +kernel
 theorem valid : Valid observed.rows := Blend.checked source matched safe posts
 
 theorem correct : ∀ t, CoreBytes.Projected bytes Blend.decode t → t.Correct :=
-  Blend.released_of_valid source matched (by decide +kernel) valid
+  Blend.released_of_valid source matched valid
 """
     proof = "(by decide +kernel)"
     if family in ("Forest", "Grid", "Nest"):
@@ -211,7 +211,7 @@ def probes(failed, values):
 
 
 def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *,
-                   byte=0, byte_roots=None, signed=False, guarded=(), arrays=None):
+                   byte=0, byte_roots=None, signed=False, guarded=(), arrays=None, decode_controls=None):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
@@ -236,6 +236,8 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
         text = evidence(raw, info, shape, quoter, family) + accept(family, case in guarded)
         if controls:
             text += OPTION_BYTE
+            if decode_controls is not None:
+                text += decode_controls(case, raw)
             if arrays and any(key[0] == case for key in arrays):
                 text += """
 private theorem sampleBytes {xs : List Int}

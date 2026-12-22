@@ -128,21 +128,6 @@ theorem execution_of_apart {bytes : CoreBytes.Bytes} {v : Inventory}
   obtain ⟨safe,posts⟩ := (Shape.iff_apart (bounded read) free).mp valid
   exact decoded_execution source seen safe posts
 
-theorem execution_of_valid {bytes : CoreBytes.Bytes} {v : Inventory}
-    (source : CoreBytes.Projected bytes decode q) (seen : Matches q v)
-    (free : q.code.Separated = true) (valid : Valid v.rows) :
-    ∃ p, Execution bytes q v p :=
-  execution_of_apart source seen (Code.apart_of_separate (frozen := []) free) valid
-
-theorem released_of_valid {bytes : CoreBytes.Bytes} {v : Inventory}
-    (source : CoreBytes.Projected bytes decode q) (seen : Matches q v)
-    (free : q.code.Separated = true) (valid : Valid v.rows) :
-    ∀ t, CoreBytes.Projected bytes decode t → t.Correct := by
-  intro t read
-  cases source.unique read
-  obtain ⟨_,run⟩ := execution_of_valid source seen free valid
-  exact run.correct
-
 namespace Controls
 
 -- Endpoints through these four cuts are [7,9], [4,9], [3,10] and

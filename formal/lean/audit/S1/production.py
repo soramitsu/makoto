@@ -34,6 +34,7 @@ import nest_cases
 import projection_cases
 import signed_scale
 import signed_slice
+import split_mix
 import tuple_cases
 import weighted_cases
 
@@ -515,4 +516,5 @@ end {label}
         blend_cases.generate(directory, exe, work, controls, kamotsu)
         dual_slice.generate(directory, exe, work, controls, kamotsu)
         dual_mix.generate(directory, exe, work, controls, kamotsu)
+        split_mix.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

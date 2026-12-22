@@ -207,12 +207,13 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 252 goals and seven failures. The [live guard cases](../formal/lean/audit/S1/dispatch_cases.py)
    add 284 goals and six failures. The [signed slices](../formal/lean/audit/S1/signed_slice.py)
    add 42 goals and thirteen false rows in eight edits. The [signed call trees](../formal/lean/audit/S1/blend_cases.py)
-   add 249 goals and twelve false rows in eleven edits. Independent signed endpoints
+   add 461 goals and fifteen false rows in fourteen edits. Independent signed endpoints
    for a [store](../formal/lean/audit/S1/dual_slice.py) and a
    [mixed call](../formal/lean/audit/S1/dual_mix.py) add 54 goals
-   and thirteen false rows in nine edits. Across all 118 fixtures, 120 source
+   and thirteen false rows in nine edits. The [per-loan cases](../formal/lean/audit/S1/split_mix.py)
+   add 66 goals and seven false rows in three edits. Across all 125 fixtures, 127 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 221 other variants. Source diagnostics
+   The release gate refuses 227 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -402,19 +403,23 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    The [row proof](../formal/lean/audit/S1/BlendSufficient.lean) and
    [execution proof](../formal/lean/audit/S1/BlendRun.lean) use absolute
    addresses at each possible index. Comparisons survive a direct call
-   outside both writable ranges, and survive cuts and joins on roots
-   outside the write set. [The converse](../formal/lean/audit/S1/BlendNested.lean)
-   constructs endpoint valuations throughout bounded trees satisfying
-   [address separation](../formal/lean/audit/S1/BlendNestedReach.lean).
-   It derives safety, the length contracts and execution from valid rows
-   without assuming the intermediate arithmetic. For the three cases that
-   depend on a preserved comparison across a change of index or a write
-   to the same array, a pointwise check supplies a sufficient condition.
-   Removing the separation premise for a general converse remains open.
+   outside both writable ranges. At a [join](../formal/lean/audit/S1/BlendJoin.lean)
+   a test survives when both arms preserve the cell. At a loop cut
+   the check still forgets written roots. [Execution from rows](../formal/lean/audit/S1/BlendActualRelease.lean)
+   requires neither address separation nor a separate safety proof.
+   The [induction](../formal/lean/audit/S1/BlendDerive.lean) uses actual
+   bytes, coefficients and allocation outcomes to realize reached
+   premises. It recovers intermediate bounds, byte provenance and length
+   contracts. [Address separation](../formal/lean/audit/S1/BlendNestedReach.lean)
+   remains a premise of the [interval equivalence](../formal/lean/audit/S1/BlendNested.lean).
    [DualSlice](../formal/lean/audit/S1/DualSliceRelease.lean) proves the
    two independent signed endpoint calculations safe exactly when their
    corner checks hold. [DualMix](../formal/lean/audit/S1/DualMixRelease.lean)
    covers a shared dynamic window on three distinct equal-length arrays.
+   [SplitMix](../formal/lean/audit/S1/SplitMixRelease.lean) checks six
+   independent signed offsets and three distinct array lengths at one
+   helper site under two countdowns. It fixes a common counter sum
+   and checks all casts before either loop.
    A general proof of the Rust generator remains open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
@@ -618,7 +623,8 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
 `makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
 `makoto-linear/4-record-concat/1`, `makoto-linear/4-joined-reads/1`,
-`makoto-linear/4-vector-slice/1` and `makoto-linear/4-field-slice/1`
+`makoto-linear/4-branch-reads/1`, `makoto-linear/4-vector-slice/1` and
+`makoto-linear/4-field-slice/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
@@ -653,6 +659,23 @@ remains trusted to select the right equations. The After release used this
 profile for `main::fill#s26.bounds.2`. Both readers accepted all 37 receipts.
 Removing the prepared flag, changing to either plain version 4 or guarded
 data, and zeroing weights each failed replay after rehashing.
+
+For branch reads, [ReadPath.sound](../formal/lean/audit/S1/BlendReadProof.lean)
+proves preservation at one index through aliases, length-preserving
+splices outside the index and nested joins. Every split needs a covering
+disjunction in its own context. Both alternatives must preserve the read.
+The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+remains trusted to identify these premises. It cannot infer preservation
+across a loop cut that supplies a fresh array without a frame condition.
+
+The [Both fixture](../formal/lean/audit/S1/blend_inputs.py) used
+`makoto-linear/4-branch-reads/1` for `main::fill#s43.bounds.2`. The two
+typed readers agreed on 929 controls and accepted all 54 certificates,
+including 11 prepared certificates. The locked rebuild reproduced the
+release bytes. Four independent changes selected the joined-read profile,
+selected plain version 4, removed the preparation flag or zeroed the
+weights. The verifier rejected each rehashed certificate with `K0402`
+at the same obligation.
 
 ## Deterministic service results
 

@@ -14,6 +14,7 @@
 //! fires only on the exact term shapes Ukehi's rules version 2 emit (ch. 04 §9.3, A1 §11)
 //! and leaves every other term unchanged. A goal without those shapes, products or wide
 //! literals is returned unchanged.
+mod branch_reads;
 mod closed_store;
 mod closed_vector;
 mod constructor;
@@ -59,6 +60,10 @@ pub(super) fn prepare_contiguous(goal: &Goal, definitions: &DefinitionBodies) ->
 
 pub(super) fn prepare_joined_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, joined_reads::normalize)
+}
+
+pub(super) fn prepare_branch_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, branch_reads::normalize)
 }
 
 pub(super) fn prepare_vector_slice(goal: &Goal) -> R<Goal> {

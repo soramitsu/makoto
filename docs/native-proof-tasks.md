@@ -2004,7 +2004,7 @@ Both archives and pairs passed validation. The grouped checks rejected
 eight controls and the count checks rejected 33. These commands inspect
 the retained evidence without executing the Linux payloads.
 
-### S1 execution and obligation generation on 2026-12-21
+### S1 execution and obligation generation on 2026-12-22
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -2030,8 +2030,10 @@ the retained evidence without executing the Linux payloads.
 [live byte branch theorem](../formal/lean/audit/S1/DispatchRelease.lean),
 [signed call tree theorem](../formal/lean/audit/S1/BlendRelease.lean),
 [nested cut theorem](../formal/lean/audit/S1/BlendNested.lean),
+[execution from valid rows](../formal/lean/audit/S1/BlendActualRelease.lean),
 [independent endpoints](../formal/lean/audit/S1/DualSliceRelease.lean),
 [signed mixed call theorem](../formal/lean/audit/S1/DualMixRelease.lean),
+[per-loan endpoint theorem](../formal/lean/audit/S1/SplitMixRelease.lean),
 [signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
@@ -2058,9 +2060,9 @@ command to run one at a time. The release builds, locked rebuilds and
 combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 2,648 distinct conclusions normally and 3,113 with
-controls. Across 118 fixtures, 120 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 221 invalid variants
+transitive assumptions of 2,791 distinct conclusions normally and 3,277 with
+controls. Across 125 fixtures, 127 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 227 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -2373,8 +2375,18 @@ over six independent signed inputs. [DualMix](../formal/lean/audit/S1/DualMixRel
 derives the common window, grant and refusal effects, and cleanup of
 the owning slots from valid rows.
 
+[SplitMix](../formal/lean/audit/S1/SplitMixRelease.lean) uses six independently
+bounded signed offsets, converted before two nested countdowns. Each
+loan has its own lower and upper offset from the sum of the decremented
+counters. The [finite criterion](../formal/lean/audit/S1/SplitMixValid.lean)
+is equivalent to validity, including when either loop cannot run.
+The [two programs](../formal/lean/audit/S1/split_mix.py) passed 66/66
+obligations. Three edits reopen seven rows, covering each empty or
+oversized range and a negative cast on a skipped traversal. Five Core
+edits test the conversions, counter sum, endpoint operands and range alias.
+
 The [signed call trees](../formal/lean/audit/S1/blend_inputs.py) cover
-249/249 obligations across six programs. Twin (56) uses two independent
+461/461 obligations across eleven programs. Twin (56) uses two independent
 `i64` coefficients. It calls the helper, reads the resulting array twice
 and enters a second countdown when the byte is in `[17,20)`. Repeated (61)
 reads one cell on either side of a call that writes two other roots.
@@ -2382,17 +2394,23 @@ Edge (27) checks arithmetic even when the loop body makes no call.
 Shift (31) changes the index inside a countdown. At the only possible
 overrun, the two guard addresses coincide. Side and After (37 each)
 read a byte just before the write or at its exclusive upper bound.
-Eleven edits leave twelve false rows, including distinct bytes at two
-addresses and an actual change of the tested byte on a granted write.
+Then (39), Else (39), Both (54), Nested (41) and Near (39) preserve
+a guard across joins that write elsewhere on its root. Fourteen edits
+leave fifteen false rows, including distinct bytes at two addresses and
+an actual change of the tested byte on a granted write.
 The [decoder](../formal/lean/audit/S1/BlendDecode.lean) checks each factor
 slot, cast and data dependency. The [guard proof](../formal/lean/audit/S1/BlendFeasible.lean)
 characterizes the possible outcomes of another comparison of the same
-cell. [BlendNested](../formal/lean/audit/S1/BlendNested.lean) constructs
-both endpoint valuations at nested cuts. For bounded trees satisfying
-`Shape.Apart`, valid rows imply safety and length contracts and conversely.
-Twin, Repeated and Edge derive decoded execution from validity this way.
-Shift, Side and After use the [pointwise check](../formal/lean/audit/S1/BlendPath.lean).
-Each proves that forgetting the earlier comparison loses the proof.
+cell. [BlendJoin](../formal/lean/audit/S1/BlendJoin.lean) follows the selected
+root version when both arms preserve that cell. [BlendDerive](../formal/lean/audit/S1/BlendDerive.lean)
+builds valuations from actual inputs, current bytes and allocation
+choices. It derives safety of reached arithmetic, reads and calls from
+valid rows at every depth. All eleven programs use the resulting
+[execution and length theorem](../formal/lean/audit/S1/BlendActualRelease.lean).
+Eight refute both `Safe` and `Apart` while passing the
+[pointwise check](../formal/lean/audit/S1/BlendPath.lean). Only the
+separate [interval equivalence](../formal/lean/audit/S1/BlendNested.lean)
+needs address separation to realize both extrema.
 
 The [joined read rule](../crates/kamotsu/src/native_proof/linear4/joined_reads.rs)
 uses a separate prepared certificate profile, `makoto-linear/4-joined-reads/1`.
@@ -2400,8 +2418,14 @@ It preserves an observed cell across both a declined allocation and a
 granted nonoverlapping splice. [BlendCells](../formal/lean/audit/S1/BlendCells.lean)
 proves the equation under the matched hypotheses. Rust matching remains
 trusted. The verifier rejected all four rehashed changes to After's
-certificate for `main::fill#s26.bounds.2`. The independent typed readers
-agreed on 872 controls, including the new profile.
+certificate for `main::fill#s26.bounds.2`. The new
+[branch read rule](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+uses `makoto-linear/4-branch-reads/1`. It requires both arms of each
+disjunction to preserve the read through all intervening joins and
+splices. [ReadPath.sound](../formal/lean/audit/S1/BlendReadProof.lean)
+proves the resulting equation. The verifier refused four rehashed
+certificate changes at Both's `main::fill#s43.bounds.2`. The independent
+typed readers agreed on 929 controls and read all 54 Both certificates.
 
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
@@ -2435,12 +2459,12 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Derive the pointwise guard check from
-valid rows when forgotten addresses coincide. This requires accounting
-for correlations between reachable indices, coefficients and earlier
-byte tests. Retain unchanged cells of written roots at loop cuts and
-branch joins where the emitted premises justify them. Give individual
-loans independent signed endpoints in nested mixed call trees. Cover
+**First open proof families.** Supply and justify frame facts at loop
+cuts to preserve unaffected cells of written roots. Make the finite
+guard check account for correlations between reachable indices,
+coefficients and earlier tests. Combine per-loan endpoint arithmetic
+with arbitrary signed call trees, including distinct counter expressions
+and signed arithmetic evaluated in the loop body. Cover
 comparisons of computed values and predicates on other types.
 Extend mixed calls beyond three distinct roots per site.
 Cover same-root disjoint loans with other roots, nested places,

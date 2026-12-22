@@ -57,6 +57,7 @@ let map_cancel=cert.profile==MAP_CANCEL && version==Version::V4 && cert.prepared
 let map_updates=cert.profile==MAP_UPDATES && version==Version::V4 && cert.prepared;
 let record_concat=cert.profile==RECORD_CONCAT && version==Version::V4 && cert.prepared;
 let joined_reads=cert.profile==JOINED_READS && version==Version::V4 && cert.prepared;
+let branch_reads=cert.profile==BRANCH_READS && version==Version::V4 && cert.prepared;
 if IDENTITY {return Err(FAIL.into(),);}
 if cert.encode()?!=bytes {return Err(FAIL.into());}
 if cert.prepared && version!=Version::V4 {return Err(FAIL.into());}
@@ -74,6 +75,9 @@ let goal=if contracts {
  &prepared_goal
 } else if joined_reads {
  prepared_goal=linear4::prepare_joined_reads(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if branch_reads {
+ prepared_goal=linear4::prepare_branch_reads(&obligation.goal,definitions)?;
  &prepared_goal
 } else if halves {
  prepared_goal=linear4::prepare_contiguous(&obligation.goal,definitions)?;
@@ -253,7 +257,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!joined_reads&&!vector_slice&&!field_slice&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!joined_reads&&!branch_reads&&!vector_slice&&!field_slice&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     # The first two disjuncts are refusals tied to the regenerated goal,
     # independent of the four fields carried by the certificate.
@@ -297,6 +301,7 @@ def extract(source, derivation):
                       ("MAP_UPDATES", identity_rules.MAP_UPDATES),
                       ("RECORD_CONCAT", identity_rules.RECORD_CONCAT),
                       ("JOINED_READS", identity_rules.JOINED_READS),
+                      ("BRANCH_READS", identity_rules.BRANCH_READS),
                       ("VECTOR_SLICE", identity_rules.VECTOR_SLICE),
                       ("FIELD_SLICE", identity_rules.FIELD_SLICE)):
         line = f'const {key}: &str = "{text}";'
@@ -364,6 +369,7 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def mapUpdates : String := "{identity_rules.MAP_UPDATES}"\n'
     lean += f'def recordConcat : String := "{identity_rules.RECORD_CONCAT}"\n'
     lean += f'def joinedReads : String := "{identity_rules.JOINED_READS}"\n'
+    lean += f'def branchReads : String := "{identity_rules.BRANCH_READS}"\n'
     lean += f'def vectorSlice : String := "{identity_rules.VECTOR_SLICE}"\n'
     lean += f'def fieldSlice : String := "{identity_rules.FIELD_SLICE}"\n'
     lean += f'def guardedData : String := "{identity_rules.GUARDED_DATA}"\n'
@@ -648,6 +654,7 @@ def services_cases(names, tags):
               ("map_updates", identity_rules.MAP_UPDATES, 1617),
               ("record_concat", identity_rules.RECORD_CONCAT, 1717),
               ("joined_reads", identity_rules.JOINED_READS, 2517),
+              ("branch_reads", identity_rules.BRANCH_READS, 2617),
               ("vector_slice", identity_rules.VECTOR_SLICE, 2317),
               ("field_slice", identity_rules.FIELD_SLICE, 2417)]
     for key, profile, goal in routes:
@@ -807,6 +814,10 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_joined_reads(&obligation.goal, definitions)?", "obligation.goal", "v4-joined_reads-unprepared-weight"),
         ("linear4::prepare_joined_reads(", "linear4::prepare_guarded_data(", "v4-joined_reads-with-data"),
         ("linear4::prepare_guarded_data(", "linear4::prepare_joined_reads(", "v4-data-with-joined_reads"),
+        ("BRANCH_READS && version == Version::V4 && cert.prepared", "BRANCH_READS && version == Version::V4", "v4-branch_reads-no-flag"),
+        ("linear4::prepare_branch_reads(&obligation.goal, definitions)?", "obligation.goal", "v4-branch_reads-unprepared-weight"),
+        ("linear4::prepare_branch_reads(", "linear4::prepare_joined_reads(", "v4-branch_reads-with-joined_reads"),
+        ("linear4::prepare_joined_reads(", "linear4::prepare_branch_reads(", "v4-joined_reads-with-branch_reads"),
         ("VECTOR_SLICE && version == Version::V4 && cert.prepared", "VECTOR_SLICE && version == Version::V4", "v4-vector_slice-no-flag"),
         ("linear4::prepare_vector_slice(&obligation.goal)?", "obligation.goal", "v4-vector_slice-unprepared-weight"),
         ("linear4::prepare_vector_slice(&obligation.goal)?", "linear4::prepare_contiguous(&obligation.goal, definitions)?", "v4-vector_slice-with-contiguous"),
@@ -833,7 +844,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !vector_slice && !field_slice && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),
