@@ -1,0 +1,225 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -470,10 +470,11 @@
+ // one place, the observation log, rather than duplicating every wide input.
+ struct Visited {
+     keys: Vec<u128>,
+-    // A zero marks an empty slot. Occupied slots hold one-based row numbers.
++    // Use one-based links so a zero-filled table has no entries.
+     // Keys and observations use the same zero-based row number.
+     // The number of slots is a power of two and the load at most 1/2.
+-    slots: Vec<usize>,
++    heads: Vec<usize>,
++    previous: Vec<usize>,
+ }
+ 
+ impl Visited {
+@@ -483,9 +484,10 @@
+         let capacity = budget.min(INITIAL_CAPACITY);
+         Self {
+             keys: Vec::with_capacity(capacity),
+-            // Start sparsely for short searches. Limit the initial table
+-            // to 1024 slots (8 KiB on 64-bit machines).
+-            slots: vec![Self::END; (capacity * 8).clamp(2, 1024).next_power_of_two()],
++            // A quarter-full initial table shortens collision chains on
++            // small budgets. Growth still starts at half load.
++            heads: vec![Self::END; (capacity * 4).max(2).next_power_of_two()],
++            previous: Vec::with_capacity(capacity),
+         }
+     }
+ 
+@@ -513,61 +515,45 @@
+         (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.trailing_zeros())) as usize
+     }
+ 
+-    // Triangular offsets visit every slot in a power-of-two table.
+-    // For 0 <= i < j < len, (j-i)(j+i+1) cannot be a multiple of
+-    // 2*len since one factor is odd and the other is below 2*len.
+-    // There are no deletions, so the first vacant slot ends a lookup.
+-    #[inline(always)]
+-    fn locate(&self, key: u128, mut matches: impl FnMut(usize) -> bool) -> usize {
+-        let mask = self.slots.len() - 1;
+-        let mut slot = Self::bucket(key, self.slots.len());
+-        let mut distance = 1;
+-        loop {
+-            let row = self.slots[slot];
+-            if row == Self::END || matches(row - 1) {
+-                return slot;
+-            }
+-            slot = (slot + distance) & mask;
+-            distance += 1;
+-        }
+-    }
+-
+-    #[inline(always)]
+-    fn lookup(&self, model: &Surrogate, x: &[u128], key: u128) -> usize {
+-        self.locate(key, |i| {
+-            self.keys[i] == key && model.observations[i].input == x
+-        })
+-    }
+-
+     fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+-        self.slots[self.lookup(model, x, key)] != Self::END
++        self.match_at(model, x, key, Self::bucket(key, self.heads.len()))
+     }
+ 
+-    // Reinsert the known distinct rows under the new mask. The pending
+-    // key was also checked before growth, so only find a free slot.
+-    #[inline(never)]
+-    fn grow(&mut self, key: u128) -> usize {
+-        let len = self.slots.len() * 2;
+-        self.slots.fill(Self::END);
+-        self.slots.resize(len, Self::END);
+-        for (i, &prior) in self.keys.iter().enumerate() {
+-            let slot = self.locate(prior, |_| false);
+-            self.slots[slot] = i + 1;
++    fn match_at(&self, model: &Surrogate, x: &[u128], key: u128, slot: usize) -> bool {
++        let mut link = self.heads[slot];
++        while link != Self::END {
++            let i = link - 1;
++            if self.keys[i] == key && model.observations[i].input == x {
++                return true;
++            }
++            link = self.previous[i];
+         }
+-        self.locate(key, |_| false)
++        false
+     }
+ 
+     #[inline(always)]
+     fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+         debug_assert_eq!(key, Self::key(x));
+-        let mut slot = self.lookup(model, x, key);
+-        if self.slots[slot] != Self::END {
++        let mut slot = Self::bucket(key, self.heads.len());
++        if self.match_at(model, x, key, slot) {
+             return false;
+         }
+-        if 2 * self.keys.len() == self.slots.len() {
+-            slot = self.grow(key);
++        if 2 * self.keys.len() == self.heads.len() {
++            // Doubling adds one index bit. Relink the existing entries
++            // using only their saved keys, without reading wide inputs.
++            let len = self.heads.len() * 2;
++            self.heads.fill(Self::END);
++            self.heads.resize(len, Self::END);
++            for (i, &prior) in self.keys.iter().enumerate() {
++                let slot = Self::bucket(prior, len);
++                self.previous[i] = std::mem::replace(&mut self.heads[slot], i + 1);
++            }
++            slot = Self::bucket(key, len);
+         }
+-        self.slots[slot] = self.keys.len() + 1;
++        self.previous.push(std::mem::replace(
++            &mut self.heads[slot],
++            self.keys.len() + 1,
++        ));
+         self.keys.push(key);
+         true
+     }
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -1326,26 +1326,12 @@
+         let rows = &log[self.start..];
+         let first = rows.get(..n)?;
+         let first_low = low(first);
+-        let fit = rows.last()?;
+-        if self.batch == 1 {
+-            // All probes lost to the midpoint despite a better corner
+-            // and a subsequent local record. A fit near the top of this
+-            // weak batch supports keeping half the local displacement.
+-            if first_low > midpoint
+-                && log[1].value.min(log[2].value) < midpoint
+-                && best >= 3 + BLOCK + 2
+-                && (1..n / 4).contains(&first.iter().filter(|p| p.value < fit.value).count())
+-            {
+-                self.center = Self::between(&log[0], &log[best]);
+-                return Some(Self::REGROUP);
+-            }
+-            return None;
+-        }
+         let prior = if best < self.start {
+             log[best].value
+         } else {
+             low(&log[..self.start])
+         };
++        let fit = rows.last()?;
+         let recovery = Directions::Balanced {
+             radius: 0.045,
+             stride: 0.14,
+@@ -1603,17 +1589,8 @@
+         if self.blend_after.is_some() {
+             // Both centers were deferred and the entire second batch
+             // lost to the midpoint. Keep the scheduled blend.
+-            if provisional && b > midpoint {
+-                if best < self.start {
+-                    return Some(Self::RECOVERY_DIRECTIONS);
+-                }
+-                // The third fit beat the first probes despite losing to
+-                // its own. Keep a fourth fit that confirms a new record.
+-                if fit < a && best + 1 == log.len() {
+-                    return Some(Self::HALF_CYCLE);
+-                }
+-            }
+-            return None;
++            return (provisional && b > midpoint && best < self.start)
++                .then_some(Self::RECOVERY_DIRECTIONS);
+         }
+         let u = log[second].value;
+         if u <= b || u <= log[third].value {
+@@ -1843,16 +1820,11 @@
+             period: Self::WINDOW / 2,
+         };
+         if self.start == Self::RECOVERY {
+-            if wins[1] >= few && wins[2] >= wins[1] && gains[2] < gains[1] && wins[3] == 0 {
+-                // Smaller gains despite sustained records, then a complete
+-                // stop. Keep half the winning displacement for a long cycle.
+-                self.center = Self::between(&log[0], &log[best]);
+-                self.directions = Self::LONG_CYCLE;
+-            } else if log[0].value - low < strong.saturating_mul(2)
+-                && wins[..4].iter().all(|&n| n >= few)
++            // A steady stream of small records favors keeping the same
++            // axis grouping longer. After a weak second window, use
++            // shorter steps if records resume and gains become large.
++            if log[0].value - low < strong.saturating_mul(2) && wins[..4].iter().all(|&n| n >= few)
+             {
+-                // A steady stream of small records favors keeping the
+-                // same axis grouping longer.
+                 self.directions = balanced(0.14);
+             } else if initial.saturating_sub(log[3 + BLOCK].value.min(log[4 + BLOCK].value)) > peak
+                 && gains[1] > 0
+@@ -1870,21 +1842,6 @@
+             }
+             return;
+         }
+-        // One isolated gain, then frequent records through the final
+-        // three windows. Return to the midpoint and keep the same grouping
+-        // for longer if progress had already recovered in window three.
+-        if wins[1] == 1 && wins[3..].iter().all(|&n| n >= few) {
+-            self.directions = if wins[2] >= few {
+-                Directions::Balanced {
+-                    radius: 0.05,
+-                    stride: 0.15,
+-                    period: Self::WINDOW,
+-                }
+-            } else {
+-                Self::RECOVERY_DIRECTIONS
+-            };
+-            return;
+-        }
+         let middle = gains[2] + gains[3];
+         let recent = gains[4] + gains[5];
+         let renewed = wins[1] < few && gains[4] / 2 >= peak;
+@@ -2396,10 +2353,8 @@
+                     self.cycle_seed = word(rng) as u64;
+                 }
+             }
+-            if matches!(
+-                self.batch,
+-                1 | 2 | 4 | 6 | Self::REVIEW_BATCH | Self::PROBES
+-            ) && matches!(self.directions, Directions::Random)
++            if matches!(self.batch, 2 | 4 | 6 | Self::REVIEW_BATCH | Self::PROBES)
++                && matches!(self.directions, Directions::Random)
+             {
+                 if let Some(directions) = self.review_early(log, best) {
+                     self.directions = directions;

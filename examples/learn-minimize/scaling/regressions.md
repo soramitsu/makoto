@@ -6,6 +6,105 @@ known optimum. We check every previous 50%, 90% and 99% hit for a
 delay, every recorded checkpoint for lost progress, and each final
 cost even on misses. See the [main report](README.md) for timings.
 
+## Six recoveries across 8,600 Weierstrass cases
+
+All [six previous 640D misses](ridge6/README.md) reached the target
+in 536–877 calls. On [20776](ridge6/README.md#why-20776-stalled)
+two large setbacks after a productive start led to a change at
+call 129. The first hit came at 536 after previously missing through
+4,096. Across 13,209,600 best costs, 10,561 improved and none
+worsened. No previous 50%, 90% or 99% hit was delayed.
+
+Both versions missed [seven of 400 fresh cases](ridge6/extra640.csv.gz)
+by 1,024 calls, all at 640D. Instances 3302, 3313, 3357, 3365,
+20823, 20835 and 20850 hit in 1,030–1,421 calls. Their best costs
+matched through 4,096.
+
+On the six recoveries, [median paired time to return](ridge6/README.md#time-to-return)
+fell 31.9% at an 896-call cap and 33.2% at 1,024. The [fixed-budget
+comparison](ridge6/README.md#short-budget-timing) was mixed. At
+320D and 64 calls native replay slowed by about 0.15%. At 640D
+and 256 calls the main replay improved by 1.2% but the independently
+built libraries were slower overall. No live short-budget interval
+excluded parity.
+
+## Eight recoveries across 8,200 Weierstrass cases
+
+All [eight earlier misses](bend8/README.md) hit in 315–894 calls.
+[320D instance 20670](bend8/README.md#why-20670-stalled) had four
+measurements below the previous low but just one record. Starting
+halfway back toward the midpoint at call 129 led to a hit at 315.
+No prior 50%, 90% or 99% hit was delayed. Across 12,595,200
+best-cost comparisons, 13,343 improved and none worsened.
+
+Both versions missed [six of 400 fresh cases](bend8/extra640.csv.gz)
+by 1,024 calls, all at 640D. Instances 3202, 3237, 3297, 20763 and
+20799 hit in 1,033–1,234 calls. **20776** reached only 32.72% of the
+gap by call 4,096. The best costs matched through 4,096 on all six.
+
+On the eight recoveries, [median paired time to return](bend8/README.md#time-to-return)
+fell 30.3%. At 640D and 256 calls [native replay](bend8/README.md#short-budget-timing)
+was 3.1% faster and 3.4% faster on repeat. The live fixed-budget
+timing was inconclusive. At 640D and 64 calls the 0.09% slowdown in
+native replay reversed on repeat.
+
+## Seven recoveries across 7,800 Weierstrass cases
+
+All [seven earlier misses](trough7/README.md#what-changed-on-the-other-six)
+hit in 472–860 evaluations. [20445](trough7/README.md#why-20445-stalled)
+previously missed through 4,096. No previous 50%, 90% or 99% hit was
+delayed. No best cost worsened in 11,980,800 comparisons. The
+[rejected pilot](trough7/pilot.csv.gz) lost ground on 3038 and 3056.
+The final version matched both previous histories through 4,096.
+
+Both versions missed eight of the 800 additional cases by 1,024.
+[640D instances 3117, 3134, 3182, 20509, 20527, 20571 and 20648](trough7/extra640.csv.gz)
+first hit in 1,030–1,118 evaluations. **[320D instance 20670](trough7/extra320.csv.gz)**
+closed 25.38% of the gap after 4,096 calls on both versions.
+
+On the seven recoveries [median paired return time](trough7/README.md#time-to-return)
+fell 29.9%. Fixed-budget live timings were inconclusive.
+[Native replay](trough7/README.md#short-budget-timing) was 0.7% faster
+at 320D and 64 calls. It slowed by 0.4–0.5% at 128 calls and by
+0.5% at 320D and 0.9% at 640D at 256 calls. The 640D slowdown
+repeated at 1.8%.
+
+## Five recoveries across 7,000 Weierstrass cases
+
+All [five earlier 640D misses](horizon5/README.md#why-the-five-searches-ran-late)
+hit within 608–877 calls. The other 6,595 earlier cases retained the
+same input sequences. No best cost worsened in 10,752,000 comparisons
+and no earlier 50%, 90% or 99% hit was delayed. The [4,096-call checks](horizon5/README.md#evaluation-efficiency-and-coverage)
+on 28 cases also showed no worse best costs.
+
+Both versions missed 640D instances [2919, 2956 and 2986](horizon5/fresh.csv.gz)
+and [20414, 20433, 20445 and 20487](horizon5/independent.csv.gz)
+by 1,024 calls. Six reached the target by 1,084 calls. **20445**
+closed only 27.32% of the gap [after 4,096 calls](horizon5/extension-fresh.csv.gz).
+
+At 320D and 64 calls [native replay time](horizon5/README.md#the-64-call-slowdown)
+fell 1.8% and live Weierstrass time was effectively unchanged.
+Fixed 320D quadratic time rose 0.16–0.19% at 128 and 256 calls.
+At 640D and 256 calls replay was 2.4% faster in the primary run
+and 1.4% slower with a single code generation unit.
+
+## Fourteen recoveries across 6,600 Weierstrass cases
+
+All [14 earlier 640D misses](range14/README.md#why-the-searches-ran-late)
+reached the target in 608–931 calls. The new solver preserved every
+earlier 50%, 90% and 99% hit. No best-so-far value worsened in
+10,137,600 comparisons, or in the separate 4,096-call runs on 20
+previously difficult cases. On 400 new cases, both versions missed
+640D instances [2806, 2807 and 2869](range14/fresh.csv.gz) and
+[20328 and 20363](range14/independent.csv.gz) at the fixed limit.
+All five reached the target by call 1,106.
+
+At 256 calls, [640D replay time](range14/README.md#the-256-call-slowdown)
+fell 3.4% against the previous version and 1.3% against the version
+before the slowdown. Full Weierstrass times showed no clear change.
+The 64-call replay at 320D slowed 1.0%. The fixed-size quadratic
+controls slowed 0.08–0.31%.
+
 ## Six recoveries across 6,200 Weierstrass cases
 
 The [new reviews](reconsider/README.md#what-held-the-search-back)

@@ -247,6 +247,11 @@ mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
+patch -d "$src" -p1 < ridge6/previous.patch
+patch -d "$src" -p1 < bend8/previous.patch
+patch -d "$src" -p1 < trough7/previous.patch
+patch -d "$src" -p1 < horizon5/previous.patch
+patch -d "$src" -p1 < range14/previous.patch
 patch -d "$src" -p1 < reconsider/previous.patch
 patch -d "$src" -p1 < crossing/previous.patch
 patch -d "$src" -p1 < fourlate/previous.patch

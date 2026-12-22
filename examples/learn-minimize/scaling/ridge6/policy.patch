@@ -1,0 +1,191 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -251,11 +251,8 @@
+             && rest.iter().all(|&v| v == m)
+     });
+     let mut active = Vec::with_capacity(maxes.len());
+-    // For uniform blocks the first permutation can fill the entire
+-    // axis buffer directly. A line search still needs its indices here.
+-    let defer_axes = uniform.is_some_and(|m| m != 0) && maxes.len() >= block::BLOCK;
+     let initial = if let Some(m) = uniform {
+-        if m != 0 && !defer_axes {
++        if m != 0 {
+             active.extend(0..maxes.len());
+         }
+         let weight = (maxes.len() as u128).pow(2);
+@@ -270,19 +267,11 @@
+         );
+         None
+     };
+-    let fixed = !defer_axes && active.is_empty();
++    let fixed = active.is_empty();
+     // For a block search, reuse the active list as the shuffle buffer.
+     // Small boxes retain the original list for their line search.
+-    let count = if defer_axes {
+-        maxes.len()
+-    } else {
+-        active.len()
+-    };
+-    let mut blocks = block::Blocks::new(
+-        &mut active,
+-        count,
+-        uniform.is_some_and(|m| m <= u64::MAX as u128),
+-    );
++    let mut blocks =
++        block::Blocks::new(&mut active, uniform.is_some_and(|m| m <= u64::MAX as u128));
+     let mut local = active
+         .iter()
+         .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -3,7 +3,7 @@
+ use super::{word, Observation, Surrogate, Visited};
+ use std::ops::Range;
+ 
+-pub(super) const BLOCK: usize = 8;
++const BLOCK: usize = 8;
+ const RAY_TRIALS: usize = 256;
+ const ROWS: usize = 64;
+ const SWEEP_ROWS: usize = ROWS * 2;
+@@ -62,7 +62,7 @@
+ // Reuse initial permutations when searches alternate between dimensions.
+ // Twelve slots for up to 1024 axes and one for up to 2048 use at most 28 KiB
+ // of packed indices per thread. No spans, costs or observations are cached.
+-fn first_order(axes: &mut Vec<usize>, dimension: usize, rng: &mut u64) -> bool {
++fn first_order(axes: &mut [usize], rng: &mut u64) -> bool {
+     const SMALL: usize = 12;
+     thread_local! {
+         static ORDERS: std::cell::RefCell<[Vec<u16>; SMALL + 1]> = const {
+@@ -80,48 +80,45 @@
+         }
+         draws
+     };
+-    dimension <= LIMIT
++    axes.len() <= LIMIT
+         && ORDERS
+             .try_with(|slot| {
+                 let mut orders = slot.borrow_mut();
+                 // Keep the twelve most recently used small permutations.
+                 // Check lengths directly so any set of twelve sizes can share
+                 // the cache, regardless of their spacing.
+-                let saved = if dimension <= LIMIT / 2 {
++                let saved = if axes.len() <= LIMIT / 2 {
+                     let small = &mut orders[..SMALL];
+                     let index = small
+                         .iter()
+-                        .position(|v| v.len() == dimension)
++                        .position(|v| v.len() == axes.len())
+                         .unwrap_or(small.len() - 1);
+                     small[..=index].rotate_right(1);
+                     &mut small[0]
+                 } else {
+                     &mut orders[SMALL]
+                 };
+-                if saved.len() == dimension {
+-                    axes.clear();
+-                    axes.extend(saved.iter().map(|&j| usize::from(j)));
+-                } else {
+-                    if axes.is_empty() {
+-                        axes.extend(0..dimension);
++                if saved.len() == axes.len() {
++                    for (axis, &j) in axes.iter_mut().zip(saved.iter()) {
++                        *axis = usize::from(j);
+                     }
++                } else {
+                     // The draws repeat on a cache miss, even as the moduli vary.
+-                    for (i, &draw) in (1..dimension).rev().zip(&DRAWS) {
++                    for (i, &draw) in (1..axes.len()).rev().zip(&DRAWS) {
+                         axes.swap(i, draw as usize % (i + 1));
+                     }
+                     saved.clear();
+-                    saved.reserve_exact(dimension);
++                    saved.reserve_exact(axes.len());
+                     saved.extend(axes.iter().map(|&j| j as u16));
+                 }
+-                *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(dimension as u64 - 1));
++                *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64 - 1));
+             })
+             .is_ok()
+ }
+ 
+ impl Blocks {
+-    // An empty vector with a positive count denotes all axes. Leave
+-    // the buffer empty until the initial order is known in begin().
+-    pub(super) fn new(axes: &mut Vec<usize>, count: usize, uniform_word: bool) -> Option<Self> {
++    pub(super) fn new(axes: &mut Vec<usize>, uniform_word: bool) -> Option<Self> {
++        let count = axes.len();
+         (count >= BLOCK).then(|| Self {
+             axes: std::mem::take(axes),
+             uniform_word,
+@@ -230,18 +227,15 @@
+     #[inline(never)]
+     fn begin(&mut self, best: usize, count: usize, rng: &mut u64, dimension: usize) {
+         let mut first = self.group.end;
+-        if first == self.axes.len() || self.axes.is_empty() {
++        if first == self.axes.len() {
+             // Only the initial permutation of a fully movable box depends
+             // solely on dimension. A duplicate corner can already have
+             // consumed draws, so check the stream as well as the count.
+             if count != 3
+-                || first != dimension
++                || self.axes.len() != dimension
+                 || *rng != super::SEED
+-                || !first_order(&mut self.axes, dimension, rng)
++                || !first_order(&mut self.axes, rng)
+             {
+-                if self.axes.is_empty() {
+-                    self.axes.extend(0..dimension);
+-                }
+                 shuffle(&mut self.axes, rng);
+             }
+             first = 0;
+@@ -2873,24 +2867,6 @@
+                 let down = if values[i] > 0. { -a } else { a };
+                 pair.copy_from_slice(&[down, -down]);
+             }
+-            // On smaller spans both a coordinate and a full-span move
+-            // fit in half the positive range. Clip once per column.
+-            if first <= (i64::MAX / 2) as u128 {
+-                let limit = first as i64;
+-                for step in &mut offsets {
+-                    *step = (*step).clamp(-limit, limit);
+-                }
+-                return Some(
+-                    self.center
+-                        .input(model)
+-                        .iter()
+-                        .zip(&self.columns)
+-                        .map(|(&v, &column)| {
+-                            (v as i64 + offsets[column as usize]).clamp(0, limit) as u128
+-                        })
+-                        .collect(),
+-                );
+-            }
+             // Flipping the sign bit maps u64 in order onto the entire
+             // i64 range. Signed saturation then clips at the same bounds.
+             const SIGN: u64 = 1 << 63;
+@@ -3135,23 +3111,13 @@
+                 word(&mut rng);
+             }
+             let mut direct = rng;
+-            let mut deferred_rng = rng;
+             for i in (1..n).rev() {
+                 expected.swap(i, word(&mut direct) as usize % (i + 1));
+             }
+-            let mut blocks = Blocks::new(&mut axes, n, false).unwrap();
++            let mut blocks = Blocks::new(&mut axes, false).unwrap();
+             blocks.begin(0, 3, &mut rng, n + usize::from(fixed));
+             assert_eq!(blocks.axes, expected);
+             assert_eq!(rng, direct);
+-            if !fixed {
+-                // A uniform box can defer loading the identity even if a
+-                // duplicate corner advanced the stream before the first block.
+-                let mut empty = Vec::with_capacity(n);
+-                let mut deferred = Blocks::new(&mut empty, n, true).unwrap();
+-                deferred.begin(0, 3, &mut deferred_rng, n);
+-                assert_eq!(deferred.axes, expected);
+-                assert_eq!(deferred_rng, direct);
+-            }
+         }
+     }
+ }

@@ -128,6 +128,12 @@ test the particular heuristic implemented in Makoto.
    draws, reducing each draw modulo its current shuffle size. For other
    boxes and later passes, shuffle directly.
 
+   For equal positive spans and at least eight axes, leave the axis
+   buffer empty until the first shuffle. On a hit, copy the saved
+   order directly. When a shuffle is needed, fill in the original
+   order first. This includes a search where a duplicate corner has
+   already advanced the generator.
+
    Probes normally start at 1/20 of each span. If the first group's
    largest change times the number of movable coordinates is at most
    half the largest cost difference to a corner, a longer move may help.
@@ -247,10 +253,14 @@ test the particular heuristic implemented in Makoto.
    improvements. Require the D × P test, a range at most 4P on
    calls 14–64, a range above 4P on calls 14–128 and a setback
    above P from the best of the first three
-   costs on calls 65–128. At most one of the latter 64 measurements
-   may beat the best through call 64. If the previous rule did not
-   apply, probe around the best measured input with a 16-batch cycle
-   and coefficients 0.035 and 0.12.
+   costs on calls 65–128. With at most one measurement below the
+   best through call 64, probe around the winner with a 16-batch
+   cycle and coefficients 0.035 and 0.12 unless the previous rule
+   applies. If several beat the old low but only one sets a new
+   record, require call 64 to match the first window's best. Start
+   halfway from the midpoint to the winner with a 16-batch cycle
+   and coefficients 0.045 and 0.14. This catches
+   [a stall after a productive window](../examples/learn-minimize/scaling/bend8/README.md#why-20670-stalled).
 
    On those same dimensions, check again at 192 if no switch is
    active or pending. Let S be the range of the first three costs.
@@ -301,6 +311,22 @@ test the particular heuristic implemented in Makoto.
    Use a 64-batch sign cycle, radius coefficient 0.035 and step
    coefficient 0.14.
 
+   The same halfway start at call 129 can help after a
+   [productive joint step from a corner](../examples/learn-minimize/scaling/ridge6/README.md#why-20776-stalled).
+   Keep the dimension, corner, D × P and overall range tests above.
+   Require a joint gain above P and at most 8P, and a range at most
+   4P on calls 14–64. Calls 65–128 must beat the low on calls 14–64
+   and include at least two costs more than 4P above the better
+   corner. A single outlier leaves this search alone.
+
+   [A corner can also hide variation](../examples/learn-minimize/scaling/trough7/README.md#why-20445-stalled).
+   Above 512 movable axes, keep the D × P test and consider a range
+   at most 4P on calls 14–64. Require the better corner to beat the
+   midpoint and every trial on calls 4–13. If the later window has
+   both a gain and a setback larger than P relative to that corner,
+   start probing from the midpoint at call 65. Use the balanced
+   16-batch cycle with coefficients 0.045 and 0.14.
+
    One exceptionally good axis can make 4P too large. At call 64
    only, if the range on calls 14–64 is at most 4P, keep the D × P
    test but also check the second-largest absolute response Q on
@@ -317,7 +343,54 @@ test the particular heuristic implemented in Makoto.
    immediately halfway to the best input from the box midpoint. Use
    a 64-batch cycle with radius and step coefficients 0.04 and 0.12.
 
-   Normally start the joint search at the midpoint. After 256 calls
+   Above 512 movable axes, review the record counts and total gains
+   in successive 64-call windows once at the start of joint search.
+   A record strictly improves the lowest cost seen so far. The
+   [first study](../examples/learn-minimize/scaling/range14/README.md)
+   and [follow-up](../examples/learn-minimize/scaling/horizon5/README.md)
+   give examples of the following decisions, in priority order.
+
+   * At 256, only review a balanced start at the midpoint. Suppose
+     window two sets at least four records and window three sets at
+     least as many with a smaller total gain. If window four sets no
+     records, start halfway to the winner from the midpoint. Use a
+     64-batch cycle with coefficients 0.035 and 0.14.
+   * Otherwise at 256, four or
+     more records in each window but a total gain below 4P favor a
+     32-batch cycle with coefficients 0.045 and 0.14. Otherwise,
+     if the initial joint gain exceeds P, the second window gains
+     more than zero but less than half of P (rounded down), the
+     third sets at least four records and the fourth gains more
+     than 2P, use 0.035 and 0.12 over 32 batches. Keep the original
+     schedule if the smaller radius would round to zero on every
+     axis by the second batch.
+   * At 384, check for exactly one record in window two and at least
+     four in each of windows four, five and six. Start at the midpoint.
+     If window three also set at least four records, use a 64-batch
+     cycle with coefficients 0.05 and 0.15. Otherwise use a 16-batch
+     cycle with coefficients 0.045 and 0.14.
+   * At 384, if windows two and four each set at least four records,
+     look for a decline to at least two but fewer records in window
+     five, then none in window six. Require one of windows four and
+     five to gain less than P/2 and the other more than P. Start
+     halfway to the winner. If the larger gain came last, use
+     coefficients 0.04 and 0.12 over 64 batches. If it came first,
+     refresh signs every 16 batches with 0.045 and 0.14.
+   * Otherwise at 384, if window six sets more records than window five,
+     check for either of two patterns. Windows two and three set
+     no records, windows three and four together gain less than P,
+     and window six sets at least four records. Or window four gains
+     more than 2P and window six gains less than window five. In
+     either case start halfway between the midpoint and the winner
+     with a 32-batch cycle and radius coefficient 0.045. Use step
+     coefficient 0.14 if the first pattern has a record in window
+     four, and 0.125 otherwise.
+   * If window two sets fewer than four records, window three sets
+     none, window four sets at least four, window five gains at
+     least 2P and window six sets fewer than four records, start at
+     the winner with coefficients 0.035 and 0.125 over 16 batches.
+
+   For the remaining cases start at the midpoint by default. After 256 calls
    with at most 384 movable axes, start halfway from the midpoint
    to the best point measured so far. Also use this halfway start
    after 384 calls when D exceeds 512 and a productive sweep has
@@ -407,18 +480,28 @@ test the particular heuristic implemented in Makoto.
    step times D² fits in a word. The odd weights in the visited key
    sum to D², so this bounds the total decrease from the key with all
    axes high. Accumulate that key at full width and the decreases per
-   signed column in single words. Store the 16 sign bits below the
+   signed column in single words. When centered at the original
+   midpoint, compute the two shared offsets once. Multiply the high
+   offset by D² for the baseline key. For each signed column, sum
+   its odd weights and multiply by the difference between the offsets.
+   Store the 16 sign bits below the
    upper offset in one word and keep the lower offset in another.
+   Select eight packed pairs at a time. Capture the row mask by
+   value so the selection loop can keep it in a register.
    For other word spans store the upper offset and the bitwise XOR
-   of the offsets, reading the signs separately. Select offsets
-   eight axes at a time, then process remaining axes individually.
+   of the offsets, reading the signs separately. Select eight pairs
+   at a time in that case. Both loops handle remaining axes individually.
    A 16 KiB table generated at compile time holds the initial random
    column choices. When the requested group fits, advance the stream
    by the corresponding draw count. Otherwise generate the whole
    group directly. Both paths give the same coordinates and state.
    Use signed word offsets for the fitted center only when every rounded
    magnitude is strictly less than 2⁶³. Compute both signs once per
-   column so each axis can look up its signed step directly. Flip bit 63
+   column so each axis can look up its signed step directly. On a
+   uniform span M ≤ 2⁶² − 1, first clip each signed step to [−M, M].
+   A larger step would land at the same boundary. Add the step to
+   each coordinate and clip to [0, M]. The sum lies in [−M, 2M]
+   and fits in a signed word. For larger word spans, flip bit 63
    to map the unsigned coordinate and span into signed order, add with
    saturation, clip to the translated span and flip back. For larger
    steps or unequal spans, shift each coordinate separately. Where
@@ -433,7 +516,7 @@ test the particular heuristic implemented in Makoto.
    * For ordinary starts after 64 or 384 calls, draw new signed columns each
      batch. Divide the probe radius of 0.035 span and root mean square
      step of `0.09 × sqrt(16/D)` span by `1 + 2t`.
-   * For a start after 256 calls, distribute the shuffled axes evenly
+   * For an ordinary start after 256 calls, spread the shuffled axes evenly
      across the columns. Within each column, vary the relative signs
      using a second Walsh pattern over 16 batches. Draw new random
      signs for each cycle. Divide the radius of 0.045 span and step
@@ -466,6 +549,13 @@ test the particular heuristic implemented in Makoto.
    of the first 13 costs in the fourth batch and give the three unseen
    rows zero weight. The provisional step can win. Its cost stays out
    of the full 16-row fit that sets the next center.
+
+   For an ordinary start after 64 calls above 512 movable axes, check
+   for a corner that beat the midpoint and a later winner from calls
+   14–64. If all 16 first probes lost to the midpoint and one to three
+   beat the measured fit, start batch two halfway from the midpoint
+   to that winner. Retain the batch count and use balanced signs over
+   16 batches, the 256-call decay and coefficients 0.035 and 0.12.
 
    For an ordinary start after 64 calls above 512 dimensions, keep
    a winning fourth-batch preview at call 128 if both the second
@@ -504,6 +594,14 @@ test the particular heuristic implemented in Makoto.
    Resume the same sequence from the latest center. The extra trial
    can win or stop the run, and stays out of every batch fit.
 
+   Above 512 axes, review an ordinary delayed start at call 385
+   after two complete random batches. Require a winner from calls
+   369–384 that still leads, and at most eight first probes beating
+   the midpoint. If both centers improved in turn from the midpoint
+   but the second gained less than the integer part of one eighth
+   of the winner’s gain, start halfway from the midpoint to that
+   winner. Use coefficients 0.045 and 0.14 over 16 batches.
+
    After an ordinary delayed start at call 385 with more than 384 movable axes,
    check the first three centers if all three were measured and the
    best point still predates the switch. If the second center costs
@@ -512,6 +610,14 @@ test the particular heuristic implemented in Makoto.
    with the original radius numerator of 0.035. Keep the batch count
    and draw fresh signs for the remainder of the cycle. Returning to
    a measured center costs no extra call.
+
+   Above 512 axes, the same three measured batches can also reveal a
+   reversal in the best probes while the fits keep improving. Require
+   the pre-switch winner to lead and the second probe winner to beat
+   the third. In ascending cost order the next points must be the third
+   fit, first probe winner, second fit and first fit, with no ties.
+   Keep the third fit and switch to balanced signs over 16 batches
+   with coefficients 0.045 and 0.14.
 
    Above 512 axes, check any delayed start after four measured batches
    if the pre-switch winner still leads. Require one to three probes
@@ -626,9 +732,11 @@ test the particular heuristic implemented in Makoto.
    If the best probe got worse in batch two, check the following.
 
    * If both initial centers were skipped, every second-batch probe
-     must cost more than the midpoint and the pre-switch winner must
-     still stand. Keep the latest center and pending blend. Use the
-     balanced 256-call settings with coefficients 0.045 and 0.14.
+     must cost more than the midpoint. If the pre-switch winner still
+     leads, use the balanced 256-call settings with coefficients 0.045
+     and 0.14. If the third fit beat the first batch's best probe and
+     the fourth fit set a record, use a 32-batch cycle with coefficients
+     0.035 and 0.125. Both keep the latest center and pending blend.
    * With a measured second center, it must lose to its own best
      probe and to the third center. If the first center was skipped,
      require a still worse third probe winner and no new incumbent.
@@ -687,21 +795,126 @@ test the particular heuristic implemented in Makoto.
      lost to the first probe winner. Use coefficients 0.04 and 0.125
      over 64 batches.
 
+   For starts at 64 with more than 512 movable axes, check completed
+   batches that still use random directions after the earlier reviews.
+   Count support as the number of probes that beat the box midpoint.
+   Compare a fit to the best probe in its batch separately. These
+   checks spend no calls and keep the current batch number for decay.
+
+   * When the midpoint is at least as good as both corners and
+     both joint trials lost to all three anchors, check the first
+     measured fit. If it beat every probe but lost to the midpoint,
+     return to a winner from calls 49–64. Use coefficients 0.035
+     and 0.12 over 16 batches.
+   * After a provisional first fit, check for at least two supporting
+     first probes and more than twice that many supporting second
+     probes, still fewer than eight. The first probe winner must
+     retain less than half the local winner’s gain. If the second
+     center beat every second probe but lost to the first probe
+     winner, return to the leading local winner. Use coefficients
+     0.04 and 0.12 over 64 batches.
+   * If the preview at call 128 still leads after the fourth fit,
+     check for a provisional first fit and this strict order from
+     best to worst cost. The fourth fit beats the second fit, which
+     beats the local winner, followed by the third fit and the
+     second and third probe winners. Start halfway from the preview
+     to the fourth fit with coefficients 0.04 and 0.12 over 64 batches.
+   * If all first probes lost to the midpoint but the first fit beat
+     it, compare the gain to the local winner's gain. If the fit
+     retained less than half and the winner came on call 64,
+     start halfway from the first fit to that winner with 0.035
+     and 0.12 over 16 batches. For winners from calls 49–63,
+     require the initial joint gain to exceed P and the first fit
+     to beat both initial joint trials. Return to the winner
+     with coefficients 0.05 and 0.125 over 64 batches.
+   * After two measured fits, consider a first batch entirely worse
+     than the midpoint, fewer than 16 improvements on the midpoint
+     in calls 14–64, and at most four supporting second probes. The
+     second probes must beat the previous local best and their fit
+     must beat the midpoint. Keep a record fit with coefficients
+     0.035 and 0.12 over 16 batches. If the fit lost to its probes
+     and at least three supported it, start halfway back to the
+     winner with 0.045 and 0.14 over 64 batches.
+   * If all 48 probes in the first three batches and the first
+     fit lost to the midpoint but the next two fits set records,
+     revisit after six complete batches. If the sixth fit lost
+     to the fifth, return to the best measured input with 0.04
+     and 0.12 over 64 batches.
+   * After a skipped first fit, check for weak support and a fourth
+     fit worse than both its partial estimate and the third fit.
+     If the sixth fit approaches the local best from above, use
+     0.045 and 0.14 over 64 batches. The check accounts for a
+     skipped second fit when locating the preview.
+   * With a skipped first fit and a measured second fit, a single
+     supporting first probe can precede a record in batch two. If the
+     preview at call 128 strictly beat every other point through batch
+     four and the sixth fit lost to the fourth, start halfway from the
+     sixth fit to the winner with 0.04 and 0.12 over 64 batches.
+   * With the same fit schedule, suppose the second probe winner
+     improves on the first but still loses to the local winner. If
+     both batches have equal support of one or two, check the third.
+     If the best probe got worse and the second fit beat the midpoint
+     but the third lost to it, keep the third fit and use 0.04 and
+     0.14 over 32 batches. Still take the preview at call 128. If the
+     fit in batch two beat its own probes and the next fit got worse,
+     a record fit at batch 12 can instead start a 64-batch cycle with
+     0.04 and 0.12.
+   * With a skipped first fit and a measured second, check for
+     fewer than four supporting first probes and strictly increasing
+     support through batch three. Suppose a second probe beat the
+     local winner, the second fit lost to it, and the third fit
+     beat it. If the third probe winner improved, still beat its fit
+     and had at most four supporting probes, keep the fit with
+     0.035 and 0.14 over 64 batches. If the third fit fell between
+     the second probe winner and a worse third probe winner, use
+     0.045 and 0.14 over 16 batches. Retain the preview at call 128.
+   * With the same fit schedule, if both first batches had equal
+     support of one or two and the second probe winner was worse,
+     require the second fit to beat the local winner. The third
+     fit must beat the second fit and all its own probes, then the
+     preview and full fourth fit must each improve on the preceding
+     fit. Keep a record fourth fit with 0.04 and 0.12 over 64 batches.
+   * If at least eight first probes supported the move, the second
+     probe winner improved but still lost to the local winner, and
+     the best probes then worsened twice, count the preview among
+     the fourth probes. Also require strictly improving fits from
+     batch two through four. If the fit at batch 15 is still the winner
+     after batch 16, keep the latest fit with 0.04 and 0.14 over
+     32 batches. This also requires skipping only the first fit.
+   * If the second fit was measured and the best probe improved in
+     each of the first three batches, look for confirmation in the
+     fourth fit or a sparse start followed by a stall or a record
+     at the 12th or 16th batch. The exact support and ordering checks
+     are in `Projection::review_early`. Use 0.04 and 0.12 over 64
+     batches when confirmed.
+
+   When converting nonnegative step sizes to integer offsets, use a
+   64-bit conversion followed by widening for amounts below 2⁶⁴.
+   Convert amounts at or above that boundary directly to 128 bits.
+   Each proposal keeps its original rounding or truncation rule.
+
    A repeated regular proposal or zero direction in a completed batch ends
    the joint search and restores local fitting. The search can stop
    anywhere in a group. Only measured candidates can win.
 5. A hash table maps each weighted sum of offsets modulo 2¹²⁸ to
-   a bucket of observation indices. The weights are successive odd
+   an initial slot for duplicate detection. The weights are successive odd
    integers starting at one. For N equal spans, the initial midpoint
    and corner keys use the sum of the weights, N². For a changed group,
-   weight each changed coordinate's wrapping difference once. Reserve
-   four buckets per planned call up
-   to 256 calls, rounded up to a power of two with a minimum of two
-   buckets. The links count from one, leaving zero for an empty chain.
-   Reuse the bucket from the duplicate check unless the table grows.
-   The table doubles when half full and rebuilds its chains
-   from saved sums. Check sums first and compare
-   full inputs on a match to decide equality.
+   weight each changed coordinate's wrapping difference once.
+   For a fitted center with equal spans below 2⁴⁸ and at most 2,048
+   coordinates, every weight is below 2¹². Each group of 16 weighted
+   terms fits in a 64-bit sum. Widen the group sums to 128 bits
+   before adding them. Longer, mixed and larger boxes keep the
+   general wrapping sum.
+
+   Start with eight slots per planned call, rounded up to a power
+   of two and capped at 1,024 slots. A slot holds a
+   one-based observation index or zero if vacant. On a collision,
+   advance by one slot, then two, then three and so on, wrapping at
+   the table size. This visits every slot. Compare saved sums first
+   and check full inputs on a match. The first vacancy proves absence
+   because entries are never deleted. Insert there unless the table
+   is half full, in which case double it and reinsert the saved sums.
    Proposal order is independent of the hash table's iteration order.
    Allocate the mixed-radix cursor only on fallback. It can always
    produce an unseen point or detect exhaustion. On a supplied

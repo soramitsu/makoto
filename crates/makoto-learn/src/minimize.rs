@@ -251,8 +251,11 @@ pub fn minimize(
             && rest.iter().all(|&v| v == m)
     });
     let mut active = Vec::with_capacity(maxes.len());
+    // For uniform blocks the first permutation can fill the entire
+    // axis buffer directly. A line search still needs its indices here.
+    let defer_axes = uniform.is_some_and(|m| m != 0) && maxes.len() >= block::BLOCK;
     let initial = if let Some(m) = uniform {
-        if m != 0 {
+        if m != 0 && !defer_axes {
             active.extend(0..maxes.len());
         }
         let weight = (maxes.len() as u128).pow(2);
@@ -267,11 +270,19 @@ pub fn minimize(
         );
         None
     };
-    let fixed = active.is_empty();
+    let fixed = !defer_axes && active.is_empty();
     // For a block search, reuse the active list as the shuffle buffer.
     // Small boxes retain the original list for their line search.
-    let mut blocks =
-        block::Blocks::new(&mut active, uniform.is_some_and(|m| m <= u64::MAX as u128));
+    let count = if defer_axes {
+        maxes.len()
+    } else {
+        active.len()
+    };
+    let mut blocks = block::Blocks::new(
+        &mut active,
+        count,
+        uniform.is_some_and(|m| m <= u64::MAX as u128),
+    );
     let mut local = active
         .iter()
         .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
@@ -470,11 +481,10 @@ fn perturb(model: &Surrogate, best: usize, rng: &mut u64, subset: bool) -> Vec<u
 // one place, the observation log, rather than duplicating every wide input.
 struct Visited {
     keys: Vec<u128>,
-    // Use one-based links so a zero-filled table has no entries.
+    // A zero marks an empty slot. Occupied slots hold one-based row numbers.
     // Keys and observations use the same zero-based row number.
     // The number of slots is a power of two and the load at most 1/2.
-    heads: Vec<usize>,
-    previous: Vec<usize>,
+    slots: Vec<usize>,
 }
 
 impl Visited {
@@ -484,10 +494,9 @@ impl Visited {
         let capacity = budget.min(INITIAL_CAPACITY);
         Self {
             keys: Vec::with_capacity(capacity),
-            // A quarter-full initial table shortens collision chains on
-            // small budgets. Growth still starts at half load.
-            heads: vec![Self::END; (capacity * 4).max(2).next_power_of_two()],
-            previous: Vec::with_capacity(capacity),
+            // Start sparsely for short searches. Limit the initial table
+            // to 1024 slots (8 KiB on 64-bit machines).
+            slots: vec![Self::END; (capacity * 8).clamp(2, 1024).next_power_of_two()],
         }
     }
 
@@ -515,45 +524,61 @@ impl Visited {
         (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.trailing_zeros())) as usize
     }
 
-    fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
-        self.match_at(model, x, key, Self::bucket(key, self.heads.len()))
+    // Triangular offsets visit every slot in a power-of-two table.
+    // For 0 <= i < j < len, (j-i)(j+i+1) cannot be a multiple of
+    // 2*len since one factor is odd and the other is below 2*len.
+    // There are no deletions, so the first vacant slot ends a lookup.
+    #[inline(always)]
+    fn locate(&self, key: u128, mut matches: impl FnMut(usize) -> bool) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut slot = Self::bucket(key, self.slots.len());
+        let mut distance = 1;
+        loop {
+            let row = self.slots[slot];
+            if row == Self::END || matches(row - 1) {
+                return slot;
+            }
+            slot = (slot + distance) & mask;
+            distance += 1;
+        }
     }
 
-    fn match_at(&self, model: &Surrogate, x: &[u128], key: u128, slot: usize) -> bool {
-        let mut link = self.heads[slot];
-        while link != Self::END {
-            let i = link - 1;
-            if self.keys[i] == key && model.observations[i].input == x {
-                return true;
-            }
-            link = self.previous[i];
+    #[inline(always)]
+    fn lookup(&self, model: &Surrogate, x: &[u128], key: u128) -> usize {
+        self.locate(key, |i| {
+            self.keys[i] == key && model.observations[i].input == x
+        })
+    }
+
+    fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+        self.slots[self.lookup(model, x, key)] != Self::END
+    }
+
+    // Reinsert the known distinct rows under the new mask. The pending
+    // key was also checked before growth, so only find a free slot.
+    #[inline(never)]
+    fn grow(&mut self, key: u128) -> usize {
+        let len = self.slots.len() * 2;
+        self.slots.fill(Self::END);
+        self.slots.resize(len, Self::END);
+        for (i, &prior) in self.keys.iter().enumerate() {
+            let slot = self.locate(prior, |_| false);
+            self.slots[slot] = i + 1;
         }
-        false
+        self.locate(key, |_| false)
     }
 
     #[inline(always)]
     fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
         debug_assert_eq!(key, Self::key(x));
-        let mut slot = Self::bucket(key, self.heads.len());
-        if self.match_at(model, x, key, slot) {
+        let mut slot = self.lookup(model, x, key);
+        if self.slots[slot] != Self::END {
             return false;
         }
-        if 2 * self.keys.len() == self.heads.len() {
-            // Doubling adds one index bit. Relink the existing entries
-            // using only their saved keys, without reading wide inputs.
-            let len = self.heads.len() * 2;
-            self.heads.fill(Self::END);
-            self.heads.resize(len, Self::END);
-            for (i, &prior) in self.keys.iter().enumerate() {
-                let slot = Self::bucket(prior, len);
-                self.previous[i] = std::mem::replace(&mut self.heads[slot], i + 1);
-            }
-            slot = Self::bucket(key, len);
+        if 2 * self.keys.len() == self.slots.len() {
+            slot = self.grow(key);
         }
-        self.previous.push(std::mem::replace(
-            &mut self.heads[slot],
-            self.keys.len() + 1,
-        ));
+        self.slots[slot] = self.keys.len() + 1;
         self.keys.push(key);
         true
     }

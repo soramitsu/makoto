@@ -30,7 +30,7 @@ def verify(y, row):
             raise ValueError(f"unexpected previous hit on {row}")
 
 
-def replay(root, previous, dest, cache=None):
+def replay(root, previous, dest, cache=None, reference=cases, ends=(2700, 20200)):
     for v, source in (("previous", previous), ("current", benchmark.SOURCE.parent)):
         for name in ("minimize.rs", "minimize/block.rs"):
             data = (source / name).read_bytes()
@@ -46,16 +46,16 @@ def replay(root, previous, dest, cache=None):
         # Split at the gap. A list of hundreds of individual instance IDs
         # exceeds COCO's selection buffer even when the count is valid.
         options = "dimensions: 320,640 function_indices: 16"
-        suites = (paired.InstanceSuites(range(1, 2701), options),
-                  paired.InstanceSuites(range(20001, 20201), options))
+        suites = (paired.InstanceSuites(range(1, ends[0] + 1), options),
+                  paired.InstanceSuites(range(20001, ends[1] + 1), options))
     with dest.open("x", newline="") as out, subprocess.Popen(
             [root / "path"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow(("d", "instance", "budget", "trace_sha256", "first_change"))
         try:
-            for n, ((d, f, i), row) in enumerate(cases(), 1):
+            for n, ((d, f, i), row) in enumerate(reference(), 1):
                 if cache is None:
-                    benchmark.suite = suites[int(i > 2700)]
+                    benchmark.suite = suites[int(i > ends[0])]
                     values = []
                     benchmark.run_case(d, f, i, scaled=True, trace=values)
                 else:
@@ -82,6 +82,23 @@ if __name__ == "__main__":
     parser.add_argument("--previous", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cache", type=Path, help="Previously measured old costs as D_I.npy files")
+    parser.add_argument("--study", choices=("reconsider", "range14", "horizon5", "trough7", "bend8", "ridge6"), default="reconsider")
     args = parser.parse_args()
+    options = {}
+    if args.study == "range14":
+        import range14
+        options = dict(reference=range14.cases, ends=(2800, 20300))
+    elif args.study == "horizon5":
+        import horizon5
+        options = dict(reference=horizon5.cases, ends=(2900, 20400))
+    elif args.study == "ridge6":
+        import ridge6
+        options = dict(reference=ridge6.cases, ends=(3300, 20800))
+    elif args.study == "bend8":
+        import bend8
+        options = dict(reference=bend8.cases, ends=(3200, 20700))
+    elif args.study == "trough7":
+        import trough7
+        options = dict(reference=trough7.cases, ends=(3000, 20500))
     with tempfile.TemporaryDirectory() as tmp:
-        replay(Path(tmp), args.previous, args.out, args.cache)
+        replay(Path(tmp), args.previous, args.out, args.cache, **options)

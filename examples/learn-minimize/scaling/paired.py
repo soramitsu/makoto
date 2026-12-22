@@ -45,8 +45,15 @@ class InstanceSuites:
                 selection = f"{group[0]}-{group[-1]}"
             else:
                 selection = ",".join(map(str, group))
-            suite = benchmark.cocoex.Suite("bbob-largescale", f"instances:{selection}", options)
-            self.by_instance.update(dict.fromkeys(group, suite))
+            # Long comma-separated lists can abort the COCO process even
+            # below its instance count limit. Keep compact ranges intact.
+            if len(selection) > 160 and len(group) > 1:
+                half = len(group) // 2
+                for part in (group[:half], group[half:]):
+                    self.by_instance.update(InstanceSuites(part, options).by_instance)
+            else:
+                suite = benchmark.cocoex.Suite("bbob-largescale", f"instances:{selection}", options)
+                self.by_instance.update(dict.fromkeys(group, suite))
 
     def get_problem_by_function_dimension_instance(self, f, d, instance):
         suite = self.by_instance[instance]
