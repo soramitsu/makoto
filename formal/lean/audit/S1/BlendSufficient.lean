@@ -1,3 +1,4 @@
+import BlendJoin
 import BlendIndex
 import ForestPosts
 
@@ -119,14 +120,21 @@ theorem Code.sufficient (small : ∀ n ∈ q.sizes, n ≤ 65535)
     · intro τ h
       obtain ⟨prior,join⟩ := holds_append.mp h
       obtain ⟨entry,len,k,hist,idx,seen,_,_,_,ok⟩ := pre τ (holds_append.mp prior).1
-      refine ⟨entry,Forest.join_lengths ?_ ?_ join,k,retain hist (fun j => y.writes j || z.writes j),idx,seen.after ?_,ok⟩
+      refine ⟨entry,Forest.join_lengths ?_ ?_ join,k,shared hist k y z,idx,?_,ok⟩
       · exact fun ys => Code.lengths len ys
       · exact fun zs => Code.lengths len zs
-      · intro j off
-        rw [Bool.or_eq_false_iff] at off
-        simp only [Cursor.join,Forest.merge,Forest.modified,List.mem_filter,
-          Code.stable off.1,Code.stable off.2,Dispatch.load,Cursor.enter,bne_self_eq_false,
-          Bool.false_eq_true,and_false,if_false]
+      intro p hp
+      obtain ⟨mem,keep⟩ := List.mem_filter.mp hp
+      obtain ⟨l,h⟩ := Bool.and_eq_true_iff.mp keep
+      have one : Cells τ s.root [p] := by simpa [Cells] using seen p mem
+      refine Cells.join (ns := q.sizes) (p := p) ?_ ?_ ?_ join p List.mem_cons_self
+      · intro hi
+        rw [Code.stable (Code.off_high byes hi),Code.stable (Code.off_high bno hi)]
+        rfl
+      · intro chosen
+        exact Code.preserves byes l idx one chosen
+      intro chosen
+      exact Code.preserves bno h idx one chosen
 
 theorem Shape.Guarded.sufficient (bound : q.Bounded) (safe : q.Guarded) (posts : q.PostsOK) :
     Valid q.goals := by

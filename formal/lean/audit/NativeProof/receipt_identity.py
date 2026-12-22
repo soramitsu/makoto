@@ -35,11 +35,12 @@ MAP_CANCEL = "makoto-linear/4-map-cancel/1"
 MAP_UPDATES = "makoto-linear/4-map-updates/1"
 RECORD_CONCAT = "makoto-linear/4-record-concat/1"
 JOINED_READS = "makoto-linear/4-joined-reads/1"
+BRANCH_READS = "makoto-linear/4-branch-reads/1"
 PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CRYPTO_EQUALITY, CLOSED_CONSTRUCTOR,
                      GUARDED_DATA, RECORD_CASES, FINITE_COLLECTIONS, CONSTRUCTOR_EQUALITY,
                      RECORD_SEQUENCES, FINITE_CONTRACTS, CONTRACT_MODELS, SYMBOLIC_MODELS,
                      CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES,
-                     RECORD_CONCAT, JOINED_READS)
+                     RECORD_CONCAT, JOINED_READS, BRANCH_READS)
 
 
 def canonical(value):

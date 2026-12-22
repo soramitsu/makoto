@@ -19,6 +19,31 @@ def outside (k : Nat) (p : Test) (arg : Forest.Arg) : Bool :=
 def across (hist : List Test) (k : Nat) (g : Forest.Call) :=
   hist.filter fun p => outside k p g.a && outside k p g.c
 
+-- Both possible arms must preserve a byte for the continuation to use it.
+-- At loop exits the generated fresh array has only size and byte constraints.
+def Code.keeps (k : Nat) (p : Test) : Code → Bool
+  | .done => true
+  | .call g more => (outside k p g.a && outside k p g.c) && more.keeps k p
+  | .loop _ _ _ body more => !(body.writes p.r) && more.keeps k p
+  | .branch _ _ _ y z more => (y.keeps k p && z.keeps k p) && more.keeps k p
+
+def shared (hist : List Test) (k : Nat) (y z : Code) :=
+  hist.filter fun p => y.keeps k p && z.keeps k p
+
+theorem Code.keeps_of_off {c : Code} {p : Test} {k : Nat}
+    (off : c.writes p.r = false) : c.keeps k p = true := by
+  induction c with
+  | done => rfl
+  | call g more tail =>
+    simp only [writes,Bool.or_eq_false_iff,beq_eq_false_iff_ne] at off
+    simp [keeps,outside,Ne.symm off.1.1,Ne.symm off.1.2,tail off.2]
+  | loop _ _ _ _ _ _ tail =>
+    rw [writes,Bool.or_eq_false_iff] at off
+    simp [keeps,off.1,tail off.2]
+  | branch _ _ _ _ _ _ left right tail =>
+    simp only [writes,Bool.or_eq_false_iff] at off
+    simp [keeps,left off.1.1,right off.1.2,tail off.2]
+
 def Band.single (k : Nat) : Band := ⟨k,k⟩
 
 def Code.Path (q : Shape) (k : Nat) (hist : List Test) : Code → Prop
@@ -34,7 +59,7 @@ def Code.Path (q : Shape) (k : Nat) (hist : List Test) : Code → Prop
     k+o < Forest.size q.sizes r ∧
     (allows hist r (k+o) t true = true → y.Path q k (⟨r,k+o,t,true⟩::hist)) ∧
     (allows hist r (k+o) t false = true → z.Path q k (⟨r,k+o,t,false⟩::hist)) ∧
-    more.Path q k (retain hist (fun j => y.writes j || z.writes j))
+    more.Path q k (shared hist k y z)
 
 def Shape.Guarded (q : Shape) :=
   ∀ k ∈ (Band.mk q.low q.l).points, q.code.Path q k []
@@ -52,7 +77,7 @@ instance decidePath (q : Shape) (k : Nat) (hist : List Test) :
   | .branch r o t y z more =>
     letI := decidePath q k (⟨r,k+o,t,true⟩::hist) y
     letI := decidePath q k (⟨r,k+o,t,false⟩::hist) z
-    letI := decidePath q k (retain hist (fun j => y.writes j || z.writes j)) more
+    letI := decidePath q k (shared hist k y z) more
     by rw [Code.Path]; infer_instance
 
 instance (q : Shape) : Decidable q.Guarded := by unfold Shape.Guarded; infer_instance
@@ -106,10 +131,15 @@ theorem Code.Accept.path (ok : c.Accept q u old) (has : u.Has k)
     omega
   | branch r o t y z more yes no next =>
     rw [Accept] at ok
-    exact ⟨Nat.lt_of_le_of_lt (Nat.add_le_add_right has.2 _) ok.1,
+    refine ⟨Nat.lt_of_le_of_lt (Nat.add_le_add_right has.2 _) ok.1,
       fun h => yes (ok.2.1 (cov.branch h).1) has (cov.branch h).2,
       fun h => no (ok.2.2.1 (cov.branch h).1) has (cov.branch h).2,
-      next ok.2.2.2 has (cov.retain_both _)⟩
+      next ok.2.2.2 has ?_⟩
+    intro p hp
+    obtain ⟨mem,off⟩ := List.mem_filter.mp hp
+    simp only [Bool.not_eq_true',Bool.or_eq_false_iff] at off
+    exact List.mem_filter.mpr ⟨cov p mem,Bool.and_eq_true_iff.mpr
+      ⟨keeps_of_off off.1,keeps_of_off off.2⟩⟩
 
 theorem Shape.Safe.guarded (safe : q.Safe) : q.Guarded :=
   fun _ mem => Code.Accept.path safe (Band.mem_points.mp mem) (by simp [Covers])

@@ -106,7 +106,7 @@ theorem Code.attempted (off : c.writes r = false)
       exact no off.1.2 hit
     exact next off.2 later
 
-private theorem effect_off {ys : Attempts}
+theorem effect_off {ys : Attempts}
     (keep : ∀ u ∈ ys, r ≠ u.2.a.root ∧ r ≠ u.2.c.root) :
     effect oracle x ys cursor a r = a r := by
   induction ys generalizing cursor a with
@@ -208,6 +208,48 @@ theorem Seen.after_branch {pos : Nat} {hist : List Test} (prior : Seen hist pos 
   · exact Code.attempted off.1 mem
   exact Code.attempted off.2 mem
 
+theorem Code.kept {p : Test} {ns : List Nat} (keep : c.keeps k p = true)
+    (seen : Seen [p] 0 a) (fit : Within ns (c.attempts oracle x i j cs k cursor a)) :
+    Seen [p] 0 (effect oracle x (c.attempts oracle x i j cs k cursor a) cursor a) := by
+  induction c generalizing cursor a with
+  | done => exact seen
+  | call g more tail =>
+    rw [keeps,Bool.and_eq_true] at keep
+    rw [attempts] at fit ⊢
+    apply tail _ (show Seen [p] 0 (if oracle cursor then g.changed k x a else a) from ?_)
+      (fun v m => fit v (List.mem_cons_of_mem _ m))
+    · exact keep.2
+    simpa [Blend.across,keep.1] using seen.across (fit _ List.mem_cons_self).2 (oracle cursor) x
+  | loop b cap f body rest _ tail =>
+    rw [keeps,Bool.and_eq_true,Bool.not_eq_true'] at keep
+    rw [attempts] at fit ⊢
+    rw [Forest.effect_append]
+    apply tail keep.2 _ (fun v m => fit v (List.mem_append.mpr (Or.inr m)))
+    simpa [retain,keep.1] using seen.after_loop (i := i) (j := j) (cs := cs)
+      (k := k) (cursor := cursor) (oracle := oracle) (x := x) body f (seed b i j)
+  | branch r o t y z more left right tail =>
+    simp only [keeps,Bool.and_eq_true] at keep
+    rw [attempts] at fit ⊢
+    rw [Forest.effect_append]
+    apply tail keep.2 _ (fun v m => fit v (List.mem_append.mpr (Or.inr m)))
+    split at fit <;> rename_i side_ok <;> simp only [side_ok,if_true]
+    · exact left keep.1.1 seen fun v m => fit v (List.mem_append.mpr (Or.inl m))
+    exact right keep.1.2 seen fun v m => fit v (List.mem_append.mpr (Or.inl m))
+
+theorem Seen.shared {hist : List Test} {ns : List Nat} (seen : Seen hist 0 a)
+    (y z : Code) (side : Bool)
+    (fit : Within ns (if side then y.attempts oracle x i j cs k cursor a
+      else z.attempts oracle x i j cs k cursor a)) :
+    Seen (Blend.shared hist k y z) 0 (effect oracle x (if side then
+      y.attempts oracle x i j cs k cursor a else z.attempts oracle x i j cs k cursor a) cursor a) := by
+  intro p hp
+  obtain ⟨mem,keep⟩ := List.mem_filter.mp hp
+  obtain ⟨l,h⟩ := Bool.and_eq_true_iff.mp keep
+  have one : Seen [p] 0 a := by simpa [Seen] using seen p mem
+  split at fit <;> rename_i side_ok <;> simp only [side_ok,if_true]
+  · exact Code.kept l one fit _ List.mem_cons_self
+  exact Code.kept h one fit _ List.mem_cons_self
+
 theorem Code.within {hist : List Test}
     (pre : i ≤ q.l) (pre' : j ≤ q.m) (coeff : q.Input cs)
     (bounded : c.Bounded q.sizes.length q.factors.length) (fit : c.Path q k hist)
@@ -242,19 +284,20 @@ theorem Code.within {hist : List Test}
     rw [Bounded] at bounded
     rw [Path] at fit
     obtain ⟨_,_,_,_,byes,bno,bnext⟩ := bounded
+    have chosen : Within q.sizes (if takeYes root o t k a then
+        y.attempts oracle x i j cs k cursor a else z.attempts oracle x i j cs k cursor a) := by
+      cases eq : takeYes root o t k a with
+      | true =>
+        have here := (absolute root o t k a).trans eq
+        exact yes byes (fit.2.1 (allows_ok seen here)) (seen.extend here)
+      | false =>
+        have here := (absolute root o t k a).trans eq
+        exact no bno (fit.2.2.1 (allows_ok seen here)) (seen.extend here)
     intro u mem
     simp only [attempts,List.mem_append] at mem
     rcases mem with hit | later
-    · cases eq : takeYes root o t k a with
-      | true =>
-        simp only [eq,if_true] at hit
-        have here := (absolute root o t k a).trans eq
-        exact yes byes (fit.2.1 (allows_ok seen here)) (seen.extend here) u hit
-      | false =>
-        simp only [eq,Bool.false_eq_true,if_false] at hit
-        have here := (absolute root o t k a).trans eq
-        exact no bno (fit.2.2.1 (allows_ok seen here)) (seen.extend here) u hit
-    exact next bnext fit.2.2.2 (seen.after_branch y z (takeYes root o t k a)) u later
+    · exact chosen u hit
+    exact next bnext fit.2.2.2 (seen.shared y z _ chosen) u later
 
 theorem Shape.Guarded.within (bounded : q.Bounded) (safe : q.Guarded)
     (low : q.low ≤ i) (pre : i ≤ q.l) (pre' : j ≤ q.m) (coeff : q.Input cs) :

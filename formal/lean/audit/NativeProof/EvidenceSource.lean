@@ -185,6 +185,7 @@ def mapCancel : String := "makoto-linear/4-map-cancel/1"
 def mapUpdates : String := "makoto-linear/4-map-updates/1"
 def recordConcat : String := "makoto-linear/4-record-concat/1"
 def joinedReads : String := "makoto-linear/4-joined-reads/1"
+def branchReads : String := "makoto-linear/4-branch-reads/1"
 def guardedData : String := "makoto-linear/4-guarded-data/1"
 def closedConstructor : String := "makoto-linear/4-closed-constructor/1"
 

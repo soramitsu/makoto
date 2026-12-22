@@ -51,7 +51,8 @@ def production_schema():
                  f'const MAP_CANCEL: &str = "{identity.MAP_CANCEL}";',
                  f'const MAP_UPDATES: &str = "{identity.MAP_UPDATES}";',
                  f'const RECORD_CONCAT: &str = "{identity.RECORD_CONCAT}";',
-                 f'const JOINED_READS: &str = "{identity.JOINED_READS}";'):
+                 f'const JOINED_READS: &str = "{identity.JOINED_READS}";',
+                 f'const BRANCH_READS: &str = "{identity.BRANCH_READS}";'):
         if module.count(line) != 1:
             raise ValueError(f"production identity or size limit changed: {line}")
     attrs = '#[derive(Clone, Copy, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]'
@@ -93,9 +94,10 @@ def production_schema():
         let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
         let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
         let joined_reads = cert.profile == JOINED_READS && version == Version::V4 && cert.prepared;
+        let branch_reads = cert.profile == BRANCH_READS && version == Version::V4 && cert.prepared;
         if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
             || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && cert.profile != version.profile()) || cert.base != base
+            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && cert.profile != version.profile()) || cert.base != base
             || cert.id != obligation.id || cert.goal != g.bundle.goal_names[i].digest {
             return Err("native evidence does not match the regenerated profile, base or obligation".into(),);
         }""")
@@ -119,6 +121,9 @@ def production_schema():
             &prepared_goal
         } else if joined_reads {
             prepared_goal = linear4::prepare_joined_reads(&obligation.goal, definitions)?;
+            &prepared_goal
+        } else if branch_reads {
+            prepared_goal = linear4::prepare_branch_reads(&obligation.goal, definitions)?;
             &prepared_goal
     """)
     groups = re.findall(r"else if matches!\(\s*cert\.translation,\s*([\w:\s|]+?)\s*\)\s*\{", check)

@@ -5,7 +5,7 @@
 use super::{applied, conjuncts, Prep, LIMIT, MAX_FACTS, R};
 use ukehi::term::{eq, infix, int, le, seq_get, seq_len, Op, Term};
 
-fn assignment(t: &Term) -> Option<(&Term, &Term)> {
+pub(super) fn assignment(t: &Term) -> Option<(&Term, &Term)> {
     let Term::Infix(Op::Eq, name, rhs) = t else {
         return None;
     };
@@ -14,7 +14,7 @@ fn assignment(t: &Term) -> Option<(&Term, &Term)> {
 
 // Split conjunctions only under the selected guard. No descent under
 // nested conditions, negation or a binder.
-fn collect<'a>(t: &'a Term, facts: &mut Vec<&'a Term>) -> R<()> {
+pub(super) fn collect<'a>(t: &'a Term, facts: &mut Vec<&'a Term>) -> R<()> {
     if facts.len() >= MAX_FACTS * 3 {
         return Err(LIMIT.into());
     }
@@ -60,7 +60,7 @@ fn offset<'a>(
     None
 }
 
-fn framed(facts: &[&Term], old: &Term, lo: &Term, hi: &Term, reply: &Term, index: &Term) -> bool {
+pub(super) fn framed(facts: &[&Term], old: &Term, lo: &Term, hi: &Term, reply: &Term, index: &Term) -> bool {
     let Some((base, j)) = offset(facts, index) else {
         return false;
     };

@@ -42,8 +42,11 @@ slice endpoints and the resulting byte store.
 [DualSliceRelease.lean](DualSliceRelease.lean) and
 [DualMixRelease.lean](DualMixRelease.lean) check independently computed
 signed endpoints for a store and a mixed call.
-[BlendRelease.lean](BlendRelease.lean) covers live guards, independent
-signed coefficients and accumulated indices in the same call tree.
+[SplitMixRelease.lean](SplitMixRelease.lean) checks six endpoint inputs
+for three loans inside nested countdowns.
+[BlendActualRelease.lean](BlendActualRelease.lean) derives execution
+from valid rows for trees with live guards, independent signed
+coefficients and accumulated indices.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -65,7 +68,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 118 original programs
+native releases. Without `--controls`, it observes the 125 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -1031,6 +1034,56 @@ slots and the other temporaries through call replay. Two [store cases](dual_slic
 and one [mixed case](dual_mix.py) cover 54 rows. Nine edits reopen
 thirteen rows, and five Core mutations test the decoder.
 
+### Independent endpoints in nested mixed calls
+
+[SplitMixDecode](SplitMixDecode.lean) follows six independently bounded
+`i64` parameters through checked conversions to `usize` before either
+countdown starts. On each inner iteration, the procedure adds the two
+decremented counters to obtain `k`, then tries to allocate a box. A
+grant reaches three separate half-open ranges on distinct byte arrays.
+The table uses the converted offsets.
+
+| Array | Loan | Range | Effect of the helper |
+| --- | --- | --- | --- |
+| `p0` | Exclusive | `k+a .. k+b` | Copies the byte at `p1[k+d]` to `p0[k+a]` |
+| `p1` | Shared | `k+d .. k+e` | Preserves every byte |
+| `p2` | Exclusive | `k+f .. k+g` | Stores the boxed byte at `p2[k+f]` |
+
+[SplitMixGoals](SplitMixGoals.lean) reconstructs 33 ordered obligations.
+Three concern the helper, six check conversions, eight concern the loops
+and one checks the counter sum. The grant arm contributes six additions,
+six range checks and three helper preconditions.
+[SplitMixValid](SplitMixValid.lean) proves that validity is equivalent to
+a finite check. All six input minima must be nonnegative. If both counter
+limits `u` and `v` are positive, let `K = (u - 1) + (v - 1)`. For each
+loan the largest lower offset must be strictly less than the smallest
+upper offset, and `K` plus the largest upper offset must fit that array.
+The converse constructs valuations at both maximal loop cuts. It uses
+separate choices of offsets for strict order and for the upper limits,
+deriving each intermediate bound from the corresponding row.
+
+[SplitMixRelease](SplitMixRelease.lean) checks the endpoint slots and
+call order against decoded Core. [Replay](SplitMixReplay.lean) uses the
+decoded plans and helper body. For initial counts `i` and `j`, the
+[execution proof](SplitMixRun.lean) accounts for exactly `i * j`
+allocation attempts, including refusals that leave all arrays unchanged.
+It traces each output byte to an input cell or a granted box and proves
+that the two owning slots are vacant on return. The proof fixes two
+countdowns, a common counter sum and one helper site. General signed
+expressions evaluated inside each loan and independent counter expressions
+for each endpoint remain open.
+
+The [Nested and Skipped fixtures](split_mix.py) passed all 66 obligations
+on arrays of lengths 11, 13 and 15. Both native releases passed independent
+verification and byte-identical locked rebuilds. Nested allows up to twelve attempts.
+Skipped sets the outer limit to zero, so an oversized last endpoint
+is harmless while a negative offset still fails conversion. Three
+source edits reopen seven rows, one for each empty or oversized loan
+and one for the negative cast. Five Core edits test wrapping conversion,
+a doubled counter, two reused endpoint operands and a stale range alias.
+[Execution controls](SplitMixControls.lean) check repeated indices,
+mixed grants and refusals, byte origins, faults and empty traversals.
+
 ## Signed call trees and correlated reads
 
 [BlendDecode](BlendDecode.lean) follows each countdown's coefficient
@@ -1053,37 +1106,57 @@ earlier one. The continuation resumes at its enclosing index.
 [BlendPath](BlendPath.lean) checks absolute addresses for each index
 in the current interval. When the index changes, a comparison can
 constrain a read through a different expression for the same address.
-At a loop cut or branch join, the proof retains facts on roots outside
-the write set. At an individual call, [BlendCells](BlendCells.lean)
-also keeps facts on cells outside both half-open write ranges. The
-argument allows any reply of the required length and covers refusal.
+At an individual call, [BlendCells](BlendCells.lean) keeps facts on
+cells outside both half-open write ranges. The argument allows any
+reply of the required length and covers refusal. At a branch join,
+[BlendJoin](BlendJoin.lean) follows the selected definition. A comparison
+survives if both arms preserve its cell, even if they write elsewhere
+in that array. This check recurses through nested joins. A loop cut
+retains comparisons on roots outside the loop's write set.
 [BlendFeasible](BlendFeasible.lean) constructs a byte satisfying each
 allowed outcome when the retained comparisons admit a witness.
 
-[BlendSufficient](BlendSufficient.lean) proves all ordered obligations
-under the interval and guard checks. [BlendRun](BlendRun.lean) establishes
-the chosen calls, provenance of output bytes and cleanup under the same
-checks. [BlendNested](BlendNested.lean) derives the whole interval
-check and length contracts from valid rows for bounded trees satisfying
-`Shape.Apart`. It constructs two valuations at every active cut, including
-when an inner level reuses an outer coefficient. Each valuation chooses
-the counter extreme appropriate for the sign of that coefficient.
-[The address check](BlendNestedReach.lean) prevents a new test from
-choosing a conflicting value at an address constrained by a forgotten
-test in that endpoint model. The simpler `Code.Separated` condition
-tracks entire roots and implies `Shape.Apart`. Both conditions are
-independent of the supplied proof of row validity.
+[BlendSufficient](BlendSufficient.lean) proves row validity using the
+finite interval and guard checks. In the other direction,
+[BlendActualRelease](BlendActualRelease.lean) takes decoded Core,
+the matching inventory and valid rows. It proves execution, cleanup,
+byte provenance and every length postcondition. Neither the interval
+check nor separation of guard addresses is a premise.
 
-The [six programs](blend_inputs.py) cover 249 obligations. In one,
+[BlendContext](BlendContext.lean) starts with the actual input bytes,
+counts and factors. A reached prefix leaves room to assign the unused
+declarations. [BlendActualCall](BlendActualCall.lean) tests the grant
+path before [BlendReply](BlendReply.lean) realizes the actual result,
+including a refused box. [BlendActualFork](BlendActualFork.lean) reads
+the current byte and extends only the chosen arm, reserving the other
+arm's declaration slots. [BlendActualCut](BlendActualCut.lean) uses the
+same inputs at each loop cut, a possible remaining count and legal
+arrays agreeing on every unmodified root. [BlendDerive](BlendDerive.lean)
+combines these steps inductively. Each executed call fits, all five
+arithmetic operations at each reached cut are safe and the resulting
+arrays realize the next prefix. A legal initial state witnesses that
+the final length checks have satisfiable premises.
+
+The separate [interval equivalence](BlendNested.lean) still uses
+`Shape.Apart` to construct two endpoint valuations at every active cut.
+It prevents a probe from assigning a conflicting value to an earlier
+test. Execution from rows does not require these probes.
+
+The [eleven programs](blend_inputs.py) cover 461 obligations. In one,
 an invalid slice lies in the false arm of a byte comparison with 25.
 The earlier comparison with 20 and an intervening shared read make
 that arm unreachable. Changing 25 to 17 makes byte 17 a counterexample.
-Twin, Repeated and Edge derive execution via `released_of_valid`.
+All eleven derive execution via `released_of_valid`.
 Shift needs the fact that advancing to index 3 forces the earlier
 read at `i + 1` to be at 3. Side and After read immediately before
-and at the exclusive end of a write. Each of these three proves
-`Guarded` and refutes the coarser `Safe` criterion. Eleven edits reopen
-twelve rows. The [execution examples](BlendRunExamples.lean)
+and at the exclusive end of a write. Then, Else, Both, Nested and Near
+test a write in one or both arms, nested joins and an exclusive endpoint.
+These eight prove `Guarded` and refute both `Safe` and `Apart`. Fourteen
+edits reopen fifteen rows. Overlap uses a reply permitted by the helper
+contract. BothBad copies an actual byte that changes the guard outcome.
+[BlendReadProof](BlendReadProof.lean) proves the semantic steps of the
+native branch read rule. Matching these steps to Rust terms remains
+trusted. The [execution examples](BlendRunExamples.lean)
 also check changed bytes after grants, declined allocations and faults
 at each of the five arithmetic sites.
 
@@ -1104,11 +1177,11 @@ trace also need a production bridge. The nested mixed proof fixes the
 helper body, three distinct arrays per call, the formal modes and one
 moved box per success. The weighted guard proof fixes one allocation
 attempt per innermost iteration. The interleaved and live branch proofs
-allow many attempts at each depth. Deriving the finer guard check from
-valid rows without address separation remains open. The pointwise check
-uses interval overapproximations and forgets whole written roots at joins
-and loop cuts. Other open cases include per-loan signed endpoint
-expressions within a nested call tree,
+allow many attempts at each depth. The finite guard check may consider
+unreachable indices. At loop cuts the generated facts for written
+arrays only constrain lengths and element types. Further work includes
+carrying unchanged cells through those cuts with justified frame facts,
+using independent signed expressions per loan at arbitrary depths,
 comparisons of computed values, nested places and several disjoint loans on one root
 alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
