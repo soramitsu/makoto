@@ -1,14 +1,10 @@
 //! Budgeted black-box minimization on integer boxes and finite feature pools.
-//! For machine integers, coordinates and costs are offsets from their type minima.
-//! Use [`big`] for unbounded coordinates or costs, in their original units.
-//! In the machine-integer API,
+//! All integers are ordered offsets from their type minima. In particular,
 //! a full-width axis has maximum offset u128::MAX, not a representable length.
 //! Models choose queries. Only measured values can win or stop the search.
 
 // Reserve space for short runs without trusting an unbounded user budget.
 const INITIAL_CAPACITY: usize = 256;
-
-pub mod big;
 
 #[path = "minimize/block.rs"]
 mod block;
