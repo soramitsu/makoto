@@ -120,6 +120,12 @@ including termination of the recursive undo history. The standalone
 1,617 and 206 obligations respectively. Their totals overlap with
 the store's.
 
+Makoto 0.2 also includes [`std::uint`](std/uint/README.md) for unsigned
+256-bit arithmetic. Import it with `use std::uint;`. The `uint::U256`
+record supports checked and wrapping arithmetic, division and remainder,
+logical shifts and 32-byte encodings in both byte orders. `uint::mul_div`
+and `uint::mul_div_u256` divide the full product before narrowing.
+
 The other services include [router](examples/0.2/router),
 [amount](examples/0.2/amount) and [sorted](examples/0.2/sorted).
 Linux ARM64 and x86-64 both reproduced the `fees` and `split` releases.

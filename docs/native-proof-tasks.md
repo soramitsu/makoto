@@ -19,6 +19,79 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### Unsigned 256-bit integers
+
+On 2026-12-22 the [standalone library](../std/uint/README.md) replayed
+**974 of 974 obligations** on Apple ARM64 under `makoto-linear/4`, with no
+open proof families, unadmitted definitions, axioms or assumptions. The
+count includes 116 postconditions, 118 lemma goals and 146 obligations
+from 73 examples. All 73 examples agreed between the interpreter and the
+checked native build, including the AddressSanitizer and ThreadSanitizer
+runs. Independent verification accepted the unreviewed local release. A
+clean locked rebuild reproduced the lock, Ofuda, library and all evidence
+objects byte for byte with Lean and elan off the tool path.
+
+The [contracts](../std/uint/src/uint.spec.mkt) state `checked_div`,
+`checked_rem`, `mul_div`, `mul_div_u256` and `widening_mul_u256` on the
+represented integers, using logic `/` and `%`. Addition, subtraction and
+multiplication keep equations on both words, and public lemmas in the
+[proof module](../std/uint/src/uint.proof.mkt) derive a + b, a − b, a × b
+and the overflow conditions from them. These proofs replaced the earlier
+bit recurrence, whose meaning only the optional Lean audit established.
+
+Two limits of the checker shape the proofs. Goal preparation splits a
+literal above 2^126 over a fresh binder, so a variable times 2^128 is no
+longer linear. The lemmas keep the radix as `pow2(128)` instead. A closed
+example is evaluated on signed 128-bit integers, so `value` handles a zero
+high word separately and the examples that name a quotient, remainder or
+wide product use one-word operands. Larger operands are covered by the
+comparisons below. Shifts, bitwise operations and byte conversions have no
+integer lemma.
+
+The [division controls](../crates/kamotsu/tests/uint_arithmetic.rs) make
+six edits: ignoring the bit carried out of the doubled remainder, stopping
+the loop one step early, admitting a divisor of 65 bits to the two-digit
+path, accepting an equal high word, dropping a carry from the 512-bit
+product, and returning the quotient as the remainder. Each leaves exactly
+one named obligation open. In separate copies, dropping the carry into
+the high word left two `overflowing_add` postconditions open, and omitting
+`high(p10)` left the `widening_mul` postcondition open.
+
+To reproduce from the repository root on macOS, use a fixed checkout
+and a fresh target directory. The [release regression](../crates/kamotsu/tests/services_std.rs)
+also compares the clean rebuild and checks a consumer with a false assertion.
+
+```sh
+out=$(mktemp -d)
+export CARGO_TARGET_DIR="$out/cargo"
+cargo build --release --locked --offline -p kamotsu
+cp "$CARGO_TARGET_DIR/release/kamotsu" "$out/kamotsu"
+cp -R std/uint "$out/uint"
+(
+    cd "$out/uint" || exit 1
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin ELAN_HOME="$out/absent" KAMOTSU_EVIDENCE_CACHE=off
+    "$out/kamotsu" proof-coverage --report "$out/uint.json"
+    "$out/kamotsu" test --native --sanitize
+    "$out/kamotsu" build --release --unreviewed
+    "$out/kamotsu" verify --unreviewed target/release/makoto_uint.ofuda target/release/makoto_uint
+)
+cargo test --release --locked --offline -p kamotsu --test services_std --test uint_arithmetic uint
+(cd formal/lean && lean audit/NativeProof/UintArithmetic.lean)
+```
+
+The [whole-integer comparison](../crates/kamotsu/tests/uint_arithmetic.rs)
+runs the Makoto functions against Rust `BigUint` in the interpreter, and
+compiles the division and wide-product cases against the carried module.
+The proofs stop at checked Core, so the compiled run also exercises the
+trusted back end. The optional
+[Lean audit](../formal/lean/audit/NativeProof/UintArithmetic.lean)
+proves the transcribed carry, borrow and product equations and the word
+test in `checked_div_u128` against mathematical arithmetic. The
+transcription is manual. The [source audit](native-proof-soundness.md)
+describes the trusted translation. The [ARM64 inventory](arm64-qualification-inventory.md)
+tracks separate machine-code proofs. This result covers source contracts
+at stage S0 with the trusted back end.
+
 ### S1 execution and obligation generation on 2026-12-20
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the

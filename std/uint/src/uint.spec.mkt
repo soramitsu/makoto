@@ -1,0 +1,435 @@
+/// An unsigned integer with value hi * 2^128 + lo. Every bit pattern is valid.
+#[derive(Copy)]
+pub struct U256 {
+    pub hi: u128,
+    pub lo: u128,
+}
+
+pub const ZERO: U256 = U256 { hi: 0, lo: 0 };
+pub const ONE: U256 = U256 { hi: 0, lo: 1 };
+pub const MAX: U256 = U256 { hi: u128::MAX, lo: u128::MAX };
+
+/// 2^n for n >= 0.
+pub spec fn pow2(n: int) -> int
+    decreases n
+{
+    if n <= 0 { 1 } else { pow2(n - 1) * 2 }
+}
+
+/// The integer x represents. Separating the one-word case lets small
+/// examples be evaluated without forming 2^128.
+pub spec fn value(x: U256) -> int {
+    if x.hi == 0 { x.lo as int } else { x.hi * pow2(128) + x.lo }
+}
+
+spec fn whole(x: U256) -> int {
+    x.hi * pow2(128) + x.lo
+}
+
+spec fn less(a: U256, b: U256) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+/// Widen an unsigned word without changing its value.
+pub fn from_u128(x: u128) -> U256
+    ensures result.hi == 0 && result.lo == x;
+
+/// Narrow exactly, returning None if any high bits would be lost.
+pub fn to_u128(x: U256) -> Option<u128>
+    ensures match result {
+        Some(v) => x.hi == 0 && v == x.lo,
+        None => x.hi != 0,
+    };
+
+/// Unsigned comparison, most significant word first.
+pub fn lt(a: U256, b: U256) -> bool
+    ensures result == less(a, b);
+
+// The sum of two words and a carry needs at most one subtraction.
+// Pass the word limit explicitly so the native proof sees the full-width bound.
+spec fn sum_mod(x: int, m: int) -> int {
+    if x > m { x - m - 1 } else { x }
+}
+
+spec fn sum_hi(a: U256, b: U256) -> int {
+    a.hi + b.hi + (if a.lo + b.lo > u128::MAX { 1 } else { 0 })
+}
+
+/// Sum modulo 2^256 and a flag indicating overflow.
+pub fn overflowing_add(a: U256, b: U256) -> (U256, bool)
+    ensures result.0.lo == sum_mod(a.lo + b.lo, u128::MAX as int)
+    ensures result.0.hi == sum_mod(sum_hi(a, b), u128::MAX as int)
+    ensures result.1 == (sum_hi(a, b) > u128::MAX);
+
+/// Exact sum, or None if it exceeds MAX.
+pub fn checked_add(a: U256, b: U256) -> Option<U256>
+    ensures match result {
+        Some(v) => v.lo == sum_mod(a.lo + b.lo, u128::MAX as int)
+            && v.hi == sum_mod(sum_hi(a, b), u128::MAX as int)
+            && sum_hi(a, b) <= u128::MAX,
+        None => sum_hi(a, b) > u128::MAX,
+    };
+
+/// Sum modulo 2^256.
+pub fn wrapping_add(a: U256, b: U256) -> U256
+    ensures result.lo == sum_mod(a.lo + b.lo, u128::MAX as int)
+    ensures result.hi == sum_mod(sum_hi(a, b), u128::MAX as int);
+
+// The difference of two words and a borrow needs at most one correction.
+spec fn diff_mod(x: int, m: int) -> int {
+    if x < 0 { x + m + 1 } else { x }
+}
+
+spec fn diff_hi(a: U256, b: U256) -> int {
+    a.hi - b.hi - (if a.lo < b.lo { 1 } else { 0 })
+}
+
+/// Difference modulo 2^256 and a flag indicating underflow.
+pub fn overflowing_sub(a: U256, b: U256) -> (U256, bool)
+    ensures result.0.lo == diff_mod(a.lo - b.lo, u128::MAX as int)
+    ensures result.0.hi == diff_mod(diff_hi(a, b), u128::MAX as int)
+    ensures result.1 == (diff_hi(a, b) < 0);
+
+/// Exact difference, or None if the minuend is smaller.
+pub fn checked_sub(a: U256, b: U256) -> Option<U256>
+    ensures match result {
+        Some(v) => v.lo == diff_mod(a.lo - b.lo, u128::MAX as int)
+            && v.hi == diff_mod(diff_hi(a, b), u128::MAX as int)
+            && diff_hi(a, b) >= 0,
+        None => diff_hi(a, b) < 0,
+    };
+
+/// Difference modulo 2^256.
+pub fn wrapping_sub(a: U256, b: U256) -> U256
+    ensures result.lo == diff_mod(a.lo - b.lo, u128::MAX as int)
+    ensures result.hi == diff_mod(diff_hi(a, b), u128::MAX as int);
+
+// Each 128-bit word has two base-2^64 digits. The two cross products
+// receive carries separately so no intermediate needs a 129th bit.
+spec fn hi(a: int) -> int {
+    (a / 18446744073709551616) % 18446744073709551616
+}
+
+spec fn lo(a: int) -> int {
+    a % 18446744073709551616
+}
+
+spec fn cross_lo_hi(a: int, b: int) -> int {
+    lo(a) * hi(b) + hi(lo(a) * lo(b))
+}
+
+spec fn cross_hi_lo(a: int, b: int) -> int {
+    hi(a) * lo(b) + lo(cross_lo_hi(a, b))
+}
+
+spec fn product_hi(a: u128, b: u128) -> int {
+    hi(a as int) * hi(b as int)
+        + hi(cross_lo_hi(a as int, b as int))
+        + hi(cross_hi_lo(a as int, b as int))
+}
+
+spec fn product_lo(a: u128, b: u128) -> int {
+    lo(cross_hi_lo(a as int, b as int)) * 18446744073709551616 + lo(lo(a as int) * lo(b as int))
+}
+
+/// The full 256-bit product of two 128-bit words.
+pub fn widening_mul(a: u128, b: u128) -> U256
+    ensures result.hi == product_hi(a, b)
+    ensures result.lo == product_lo(a, b);
+
+spec fn partial_sum(a: U256, b: U256) -> int {
+    product_hi(a.lo, b.lo) + product_lo(a.hi, b.lo)
+}
+
+spec fn final_sum(a: U256, b: U256) -> int {
+    sum_mod(partial_sum(a, b), u128::MAX as int) + product_lo(a.lo, b.hi)
+}
+
+spec fn upper_word(a: U256, b: U256) -> int {
+    sum_mod(final_sum(a, b), u128::MAX as int)
+}
+
+spec fn product_overflows(a: U256, b: U256) -> bool {
+    (a.hi != 0 && b.hi != 0)
+        || product_hi(a.hi, b.lo) != 0
+        || product_hi(a.lo, b.hi) != 0
+        || partial_sum(a, b) > u128::MAX
+        || final_sum(a, b) > u128::MAX
+}
+
+/// Product modulo 2^256 and a flag indicating overflow.
+pub fn overflowing_mul(a: U256, b: U256) -> (U256, bool)
+    ensures result.0.lo == product_lo(a.lo, b.lo)
+    ensures result.0.hi == upper_word(a, b)
+    ensures result.1 == product_overflows(a, b);
+
+/// Product modulo 2^256.
+pub fn wrapping_mul(a: U256, b: U256) -> U256
+    ensures result.lo == product_lo(a.lo, b.lo)
+    ensures result.hi == upper_word(a, b);
+
+/// Exact product, or None if it exceeds MAX.
+pub fn checked_mul(a: U256, b: U256) -> Option<U256>
+    ensures match result {
+        Some(v) => !product_overflows(a, b)
+            && v.lo == product_lo(a.lo, b.lo)
+            && v.hi == upper_word(a, b),
+        None => product_overflows(a, b),
+    };
+
+/// Quotient, rounding down. None only for a zero divisor.
+pub fn checked_div(a: U256, d: U256) -> Option<U256>
+    ensures match result {
+        Some(q) => value(d) != 0 && value(q) == value(a) / value(d),
+        None => d.hi == 0 && d.lo == 0,
+    };
+
+/// Remainder of the division rounded down. None only for a zero divisor.
+pub fn checked_rem(a: U256, d: U256) -> Option<U256>
+    ensures match result {
+        Some(r) => value(d) != 0 && value(r) == value(a) % value(d),
+        None => d.hi == 0 && d.lo == 0,
+    };
+
+/// Quotient and remainder of one division. None only for a zero divisor.
+pub fn checked_div_rem(a: U256, d: U256) -> Option<(U256, U256)>
+    ensures match result {
+        Some(v) => value(d) != 0
+            && value(v.0) == value(a) / value(d)
+            && value(v.1) == value(a) % value(d),
+        None => d.hi == 0 && d.lo == 0,
+    };
+
+/// Divide by a single word, rounding down. None means a zero divisor
+/// or a quotient that would exceed u128::MAX.
+pub fn checked_div_u128(a: U256, d: u128) -> Option<u128>
+    ensures match result {
+        Some(q) => d != 0 && q == value(a) / d,
+        None => a.hi >= d,
+    };
+
+/// Remainder after dividing by a single word. None only for a zero divisor.
+pub fn checked_rem_u128(a: U256, d: u128) -> Option<u128>
+    ensures match result {
+        Some(r) => d != 0 && r == value(a) % d,
+        None => d == 0,
+    };
+
+/// Floor of the full product divided by d. Only the final quotient must
+/// fit a word. Returns None for a zero divisor or an oversized quotient.
+pub fn mul_div(a: u128, b: u128, d: u128) -> Option<u128>
+    ensures match result {
+        Some(q) => d != 0 && q == a * b / d,
+        None => d == 0 || a * b / d > u128::MAX,
+    };
+
+/// The full 512-bit product as its high and low halves.
+pub fn widening_mul_u256(a: U256, b: U256) -> (U256, U256)
+    ensures value(result.0) * pow2(256) + value(result.1) == value(a) * value(b);
+
+/// Floor of the full 512-bit product divided by d. Only the final quotient
+/// must fit. Returns None for a zero divisor or an oversized quotient.
+pub fn mul_div_u256(a: U256, b: U256, d: U256) -> Option<U256>
+    ensures match result {
+        Some(q) => value(d) != 0 && value(q) == value(a) * value(b) / value(d),
+        None => value(d) == 0 || value(a) * value(b) / value(d) >= pow2(256),
+    };
+
+pub fn bitand(a: U256, b: U256) -> U256
+    ensures a == b ==> result == a
+    ensures a != b ==> result.hi == (a.hi & b.hi)
+    ensures a != b ==> result.lo == (a.lo & b.lo);
+
+pub fn bitor(a: U256, b: U256) -> U256
+    ensures a == b ==> result == a
+    ensures a != b ==> result.hi == (a.hi | b.hi)
+    ensures a != b ==> result.lo == (a.lo | b.lo);
+
+pub fn bitxor(a: U256, b: U256) -> U256
+    ensures a == b ==> result.hi == 0 && result.lo == 0
+    ensures a != b ==> result.hi == (a.hi ^ b.hi)
+    ensures a != b ==> result.lo == (a.lo ^ b.lo);
+
+pub fn bitnot(a: U256) -> U256
+    ensures result.hi == u128::MAX - a.hi
+    ensures result.lo == u128::MAX - a.lo;
+
+/// Logical left shift, discarding shifted-out bits. Counts at least 256 give zero.
+pub fn shl(a: U256, n: u32) -> U256
+    ensures n == 0 ==> result == a
+    ensures 0 < n && n < 128 ==> result.hi == ((a.hi <<% n) | (a.lo >> (128u32 -% n)))
+    ensures 0 < n && n < 128 ==> result.lo == (a.lo <<% n)
+    ensures 128 <= n && n < 256 ==> result.hi == (a.lo <<% (n -% 128u32))
+    ensures n >= 128 ==> result.lo == 0
+    ensures n >= 256 ==> result.hi == 0;
+
+/// Logical right shift, filling vacated bits with zeros. Counts at least 256 give zero.
+pub fn shr(a: U256, n: u32) -> U256
+    ensures n == 0 ==> result == a
+    ensures 0 < n && n < 128 ==> result.hi == (a.hi >> n)
+    ensures 0 < n && n < 128 ==> result.lo == ((a.lo >> n) | (a.hi <<% (128u32 -% n)))
+    ensures 128 <= n && n < 256 ==> result.lo == (a.hi >> (n -% 128u32))
+    ensures n >= 128 ==> result.hi == 0
+    ensures n >= 256 ==> result.lo == 0;
+
+/// Exactly 32 bytes, least significant byte first.
+pub fn to_le_bytes(a: U256) -> [u8; 32]
+    ensures forall |i in 0..16| result[i] == ((a.lo >> ((8 * i) as u32)) as% u8)
+    ensures forall |i in 0..16| result[16 + i] == ((a.hi >> ((8 * i) as u32)) as% u8);
+
+/// Exactly 32 bytes, most significant byte first.
+pub fn to_be_bytes(a: U256) -> [u8; 32]
+    ensures forall |i in 0..16| result[i] == ((a.hi >> ((8 * (15 - i)) as u32)) as% u8)
+    ensures forall |i in 0..16| result[16 + i] == ((a.lo >> ((8 * (15 - i)) as u32)) as% u8);
+
+spec fn decode2(bytes: Seq<u8>, i: int, be: bool) -> int
+    requires 0 <= i && i + 2 <= 32 && bytes.len() == 32
+{
+    if be { bytes[31 - i] + bytes[30 - i] * 256 } else { bytes[i] + bytes[i + 1] * 256 }
+}
+
+spec fn decode4(bytes: Seq<u8>, i: int, be: bool) -> int
+    requires 0 <= i && i + 4 <= 32 && bytes.len() == 32
+{
+    decode2(bytes, i, be) + decode2(bytes, i + 2, be) * 65536
+}
+
+spec fn decode8(bytes: Seq<u8>, i: int, be: bool) -> int
+    requires 0 <= i && i + 8 <= 32 && bytes.len() == 32
+{
+    decode4(bytes, i, be) + decode4(bytes, i + 4, be) * 4294967296
+}
+
+spec fn decode16(bytes: Seq<u8>, i: int, be: bool) -> int
+    requires 0 <= i && i + 16 <= 32 && bytes.len() == 32
+{
+    decode8(bytes, i + 8, be) * 18446744073709551616 + decode8(bytes, i, be)
+}
+
+/// Decode all 32 bytes, least significant byte first.
+pub fn from_le_bytes(bytes: [u8; 32]) -> U256
+    ensures result.lo == decode16(bytes@, 0, false)
+    ensures result.hi == decode16(bytes@, 16, false);
+
+/// Decode all 32 bytes, most significant byte first.
+pub fn from_be_bytes(bytes: [u8; 32]) -> U256
+    ensures result.lo == decode16(bytes@, 0, true)
+    ensures result.hi == decode16(bytes@, 16, true);
+
+example from_u128(u128::MAX) == U256 { hi: 0, lo: u128::MAX };
+example from_u128(1) != ZERO;
+example to_u128(U256 { hi: 1, lo: 0 }) == None;
+example to_u128(ONE) != None;
+example lt(U256 { hi: 0, lo: u128::MAX }, U256 { hi: 1, lo: 0 }) == true;
+example lt(MAX, MAX) != true;
+example overflowing_add(U256 { hi: 1, lo: 2 }, ONE) == (U256 { hi: 1, lo: 3 }, false);
+example overflowing_add(ONE, ONE) != (ZERO, false);
+example checked_add(MAX, ONE) == None;
+example checked_add(ONE, ONE) == Some(U256 { hi: 0, lo: 2 });
+example checked_add(MAX, ONE) != Some(ZERO);
+example wrapping_add(U256 { hi: 1, lo: 0 }, ONE) == U256 { hi: 1, lo: 1 };
+example wrapping_add(ONE, ONE) != ZERO;
+example overflowing_sub(ZERO, ONE) == (MAX, true);
+example overflowing_sub(ZERO, ONE) != (ZERO, false);
+example checked_sub(U256 { hi: 1, lo: 0 }, ONE) == Some(U256 { hi: 0, lo: u128::MAX });
+example checked_sub(ZERO, ONE) == None;
+example checked_sub(ONE, ONE) != None;
+example wrapping_sub(ZERO, ONE) == MAX;
+example wrapping_sub(MAX, ZERO) != ZERO;
+
+example widening_mul(18446744073709551616, 18446744073709551616) == U256 { hi: 1, lo: 0 };
+example widening_mul(2, 3) != U256 { hi: 0, lo: 5 };
+example overflowing_mul(U256 { hi: 1, lo: 0 }, U256 { hi: 1, lo: 0 }) == (ZERO, true);
+example overflowing_mul(U256 { hi: 1, lo: 0 }, U256 { hi: 1, lo: 0 }) != (ZERO, false);
+example wrapping_mul(U256 { hi: 1, lo: 2 }, U256 { hi: 1, lo: 3 }) == U256 { hi: 5, lo: 6 };
+example wrapping_mul(U256 { hi: 1, lo: 0 }, U256 { hi: 1, lo: 0 }) != U256 { hi: 1, lo: 0 };
+example checked_mul(U256 { hi: 1, lo: 0 }, U256 { hi: 1, lo: 0 }) == None;
+example checked_mul(U256 { hi: 1, lo: 0 }, U256 { hi: 0, lo: 2 }) != None;
+
+example checked_div(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 5 }) == Some(U256 { hi: 0, lo: 3 });
+example checked_div(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 5 }) != Some(U256 { hi: 0, lo: 4 });
+example checked_div(MAX, ZERO) == None;
+example checked_div(MAX, MAX) != None;
+example checked_rem(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 5 }) == Some(U256 { hi: 0, lo: 2 });
+example checked_rem(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 5 }) != Some(U256 { hi: 0, lo: 7 });
+example checked_rem(MAX, ZERO) == None;
+example checked_div_rem(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 5 }) == Some((
+    U256 { hi: 0, lo: 3 },
+    U256 { hi: 0, lo: 2 },
+));
+example checked_div_rem(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 5 }) != Some((
+    U256 { hi: 0, lo: 2 },
+    U256 { hi: 0, lo: 7 },
+));
+example checked_div_rem(ONE, ZERO) == None;
+example checked_div_u128(U256 { hi: 0, lo: 17 }, 5) == Some(3);
+example checked_div_u128(U256 { hi: 1, lo: 0 }, 1) == None;
+example checked_div_u128(U256 { hi: 1, lo: 0 }, 2) != None;
+example checked_div_u128(U256 { hi: 0, lo: 7 }, 0) == None;
+example checked_rem_u128(U256 { hi: 0, lo: 17 }, 5) == Some(2);
+example checked_rem_u128(U256 { hi: 1, lo: 0 }, 2) != None;
+example checked_rem_u128(ONE, 0) == None;
+example mul_div(17, 3, 5) == Some(10);
+example mul_div(17, 3, 5) != Some(11);
+example mul_div(1, 2, 0) == None;
+example widening_mul_u256(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 3 }) == (
+    ZERO,
+    U256 { hi: 0, lo: 51 },
+);
+example widening_mul_u256(U256 { hi: 0, lo: 17 }, U256 { hi: 0, lo: 3 }) != (
+    ZERO,
+    U256 { hi: 0, lo: 50 },
+);
+example mul_div_u256(
+    U256 { hi: 0, lo: 17 },
+    U256 { hi: 0, lo: 3 },
+    U256 { hi: 0, lo: 5 },
+) == Some(U256 { hi: 0, lo: 10 });
+example mul_div_u256(
+    U256 { hi: 0, lo: 17 },
+    U256 { hi: 0, lo: 3 },
+    U256 { hi: 0, lo: 5 },
+) != Some(U256 { hi: 0, lo: 11 });
+example mul_div_u256(ONE, ONE, ZERO) == None;
+
+example bitand(U256 { hi: 7, lo: 1 }, U256 { hi: 7, lo: 1 }) == U256 { hi: 7, lo: 1 };
+example bitand(U256 { hi: 7, lo: 1 }, U256 { hi: 7, lo: 1 }) != U256 { hi: 7, lo: 0 };
+example bitor(U256 { hi: 7, lo: 1 }, U256 { hi: 7, lo: 1 }) == U256 { hi: 7, lo: 1 };
+example bitor(U256 { hi: 7, lo: 1 }, U256 { hi: 7, lo: 1 }) != U256 { hi: 7, lo: 0 };
+example bitxor(U256 { hi: 7, lo: 1 }, U256 { hi: 7, lo: 1 }) == ZERO;
+example bitxor(U256 { hi: 7, lo: 1 }, U256 { hi: 7, lo: 1 }) != U256 { hi: 7, lo: 0 };
+example bitnot(ONE) == U256 { hi: u128::MAX, lo: 340282366920938463463374607431768211454 };
+example bitnot(ONE) != U256 { hi: 1, lo: 0 };
+example shl(U256 { hi: 1, lo: 3 }, 128) == U256 { hi: 3, lo: 0 };
+example shl(U256 { hi: 1, lo: 3 }, 256) != U256 { hi: 1, lo: 3 };
+example shr(U256 { hi: 3, lo: 1 }, 129) == ONE;
+example shr(U256 { hi: 3, lo: 1 }, 256) != U256 { hi: 3, lo: 1 };
+
+example to_le_bytes(
+    U256 { hi: 0x30313233343536373839414243444546, lo: 0x66656463626139383736353433323130 },
+) == b"0123456789abcdefFEDCBA9876543210";
+example to_le_bytes(
+    U256 { hi: 0x30313233343536373839414243444546, lo: 0x66656463626139383736353433323130 },
+) != [0u8; 32];
+example to_be_bytes(
+    U256 { hi: 0x30313233343536373839414243444546, lo: 0x66656463626139383736353433323130 },
+) == b"0123456789ABCDEFfedcba9876543210";
+example to_be_bytes(
+    U256 { hi: 0x30313233343536373839414243444546, lo: 0x66656463626139383736353433323130 },
+) != [0u8; 32];
+example from_le_bytes(b"0123456789abcdefFEDCBA9876543210") == U256 {
+    hi: 0x30313233343536373839414243444546,
+    lo: 0x66656463626139383736353433323130,
+};
+example from_le_bytes([0u8; 32]) != U256 {
+    hi: 0x30313233343536373839414243444546,
+    lo: 0x66656463626139383736353433323130,
+};
+example from_be_bytes(b"0123456789ABCDEFfedcba9876543210") == U256 {
+    hi: 0x30313233343536373839414243444546,
+    lo: 0x66656463626139383736353433323130,
+};
+example from_be_bytes([0u8; 32]) != U256 {
+    hi: 0x30313233343536373839414243444546,
+    lo: 0x66656463626139383736353433323130,
+};
