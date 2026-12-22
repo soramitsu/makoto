@@ -61,6 +61,30 @@ defaults to that side of the coordinate's type range. Omitting
 heuristically and can miss the global minimum. Use `--inputs` instead
 to limit queries to known candidates.
 
+Here a search that finds no threshold to stop at also reports when the cost
+was still falling at the farthest inputs it measured. Such a cost may have
+no minimum at all.
+
+## Continue a search later
+
+Keep the measurements in a file, look at them and add 8 more calls. No
+saved input is measured again except the best one, which confirms that the
+file matches the function.
+
+```sh
+run="$(mktemp -d)/run.json"
+"$k" --package examples/learn-minimize learn --item calibration::alignment \
+    --minimize --probes 4 --save "$run"
+"$k" learn --inspect "$run"
+"$k" --package examples/learn-minimize learn --item calibration::alignment \
+    --minimize --probes 8 --resume "$run" --save "$run"
+```
+
+For an expensive function, `--guide MODULE::FN` can also name a cheap
+approximation with the same parameters. It proposes inputs. The result still
+comes from the original function. See [the details of both
+options](../../docs/learn-minimize.md#save-inspect-and-resume-a-search).
+
 ## Choose a domain
 
 The objective must be a public, total, pure Makoto function with a sealed
@@ -110,6 +134,7 @@ This selects row 1, the sequence `[0]`, with measured cost 2.
   64. Package loading, proof replay and checking specification examples
   are separate. A probe can be expensive. This is a call budget without a
   wall-clock deadline.
+  With `--resume` it counts additional evaluations.
 * `--at-most VALUE` stops at the first measured result less than or equal
   to the decimal threshold. It must fit the return type. Exit status 0 means
   success. Status 1 with a result means the search missed the threshold.
@@ -120,6 +145,8 @@ This selects row 1, the sequence `[0]`, with measured cost 2.
   `BigUint` has minimum zero. `BigInt` has no minimum.
   Running out of distinct points also stops it. Ties retain the first
   measurement. Increasing the budget extends the same deterministic search.
+  The arbitrary-precision search also uses the threshold as a hint, so
+  changing it can change the calls.
 * The fixed-width source synthesis modes keep their existing type limits.
   For minimization omit `--as`, `--max-error`,
   `--selection` and `--out`. Use `--expect-review DIGEST` to pin the
@@ -136,10 +163,12 @@ Its `report` uses schema `makoto.learn.minimize.v1`. Check `best.value`,
 `best.input` (numeric coordinates) or `best.index` (pool), `evaluations`,
 `target_met` and `stop`. The stop reason is `target`, `type-minimum`,
 `budget` or `exhausted`. If the last allowed call uses the final available
-point, the budget takes precedence over exhaustion. The report includes
+point, the budget takes precedence for machine integers. The
+arbitrary-precision search reports exhaustion. The report includes
 the objective and source identities, model spans and ordered measurements.
 Costs, numeric coordinates and finite spans use decimal strings. An
-unbounded endpoint or span appears as `null`. Encoded features
+unbounded endpoint or span appears as `null`. `resumed`, `guide` and
+`unbounded_evidence` are `null` unless they apply. Encoded features
 are offsets from `domain.feature_min`. Keep the original pool with its digest
 to recover structured data by index.
 

@@ -388,6 +388,7 @@ fn concrete_recursion_needs_the_last_cell() {
     );
 }
 
+mod big_integers;
 mod cache_poison;
 mod closed_store;
 mod fold_step;
@@ -398,6 +399,7 @@ mod map_cancel;
 mod map_updates;
 mod paths;
 mod record_paths;
+pub(super) mod semantics;
 mod structural;
 mod structural_wf;
 mod tree;

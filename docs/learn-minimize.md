@@ -32,8 +32,10 @@ noisy or expensive experiments to a compiler tool.
   Auer, ICML 2026](https://proceedings.mlr.press/v306/rouyer26a.html)
   analyzed how proximity to a threshold complicates decisions under noise.
   An exact Makoto result settles the comparison in one call. The CLI uses
-  the threshold for stopping. Its candidate order is independent of the
-  threshold, so a run can be evaluated against multiple budgets.
+  the threshold for stopping. For machine integers its candidate order is
+  independent of the threshold, so a run can be evaluated against multiple
+  budgets. The arbitrary-precision search also uses the threshold as a hint
+  for how far to extrapolate.
 * [Wilson, NeurIPS 2024](https://proceedings.neurips.cc/paper_files/paper/2024/hash/b204de7078301292a8876a762eed3dcb-Abstract-Conference.html)
   studies stopping based on the probability of being within a tolerance of
   the optimum under a probabilistic model. That stronger question needs
@@ -99,14 +101,104 @@ shows how to supply bounds or leave an endpoint open.
 
 The search starts each finite interval at its upper midpoint, each
 one-sided interval at its finite endpoint and a fully open axis at zero.
-It usually varies one coordinate through the best measured point. On
-open domains, a stalled search also tries several coordinates together.
-On open sides it probes nearby values and expands the search as it goes.
-Line crossings and quadratic fits use integer arithmetic to suggest new
-probes. With `--inputs`, the search instead ranks unused rows by nearest
-measured cost and distance. Neither strategy guarantees a global minimum
-within a finite budget. A flat slice can hide an improvement that needs
-multiple coordinates to change together.
+All arithmetic is exact. No input is ever measured twice.
+
+1. **Along one line, let models compete.** A polynomial of degree at most
+   six reveals itself through integral divided differences. A kink is where
+   the straight pieces on both sides of a gap meet, which takes two slopes
+   but no knowledge of the minimum's value. A parabola through three points
+   covers the rest. Each new measurement scores the predictions. Follow the
+   model with the smaller recent error and halve the bracket if progress
+   stops. While the cost keeps falling toward an open side, take longer
+   steps, at least to where the current slope would reach the threshold or
+   zero. On a flat line, double the exponent of the step.
+2. **Combine up to eight coordinates.** Measure each axis from the same
+   point and move all of them to their predicted minima at once. If that
+   call returns the predicted cost, the axes are separate and each keeps
+   its own line. Otherwise measure the cross terms. Solve the resulting
+   quadratic exactly, then take Newton steps from adjacent integers for
+   other smooth costs. For sharp ridges, minimize the largest of the
+   measured tangent planes with an exact linear program. If a point still
+   resists, repeat the separation test with some moves reversed. Then
+   displace one coordinate and let the others make up for it.
+3. **Explore when the models are finished.** Leap from the best input by a
+   distance borrowed from earlier measurements and descend briefly from
+   there. Every eighth leap doubles the explored distance, so no plateau
+   confines the search on an open side. If nothing else is left in a finite
+   domain, take the remaining points in order until it is exhausted.
+
+A call can only grow the numbers by a limited amount. A coordinate may
+always use 64 bits. The next call may then add as many bits as the widest
+coordinate has, at most 4,096, or reach the width of the largest cost seen.
+Beyond 65,536 bits, each call adds at most 256. This bounds the growth per
+call, not the magnitude that a search can reach.
+
+With `--inputs`, the search ranks unused rows by nearest measured cost and
+distance. If the rows have a single feature, three of four choices are the
+unused rows closest to where the line models point.
+
+The report claims a global minimum in two cases only. `exhausted` means
+that every input was measured. `type-minimum` means that no value of the
+return type is lower. If the best input is also the farthest one on an open
+side after at least four improvements that each doubled its distance,
+`unbounded_evidence` names the coordinates. This suggests that the cost has
+no minimum. It is not a proof.
+
+### Save, inspect and resume a search
+
+`--save FILE` keeps every measurement, `--inspect FILE` prints them and
+`--resume FILE` continues the search. With `--resume`, `--probes N` allows
+N additional calls. Name the same file twice to extend it.
+
+```sh
+k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+"$k" --package examples/learn-bigint learn --item cost::loss \
+    --minimize --probes 3 --save run.json
+"$k" learn --inspect run.json
+"$k" --package examples/learn-bigint learn --item cost::loss \
+    --minimize --probes 9 --resume run.json --save run.json
+```
+
+The result is the same as with a single run of 12 calls and the same
+threshold. If you change the threshold, the guide or the bounds, the search
+takes another path but still learns from every saved measurement in the
+domain.
+
+* The file has the schema `makoto.learn.observations.v1`. It records the
+  function, its executable digest, types and domain, and each input and cost
+  as decimal strings. A search writes it before the first call, about once
+  per second, after a failure and at the end. Each write replaces the file
+  in one step.
+* A file is not evidence. Resuming checks that the function and its types
+  are unchanged and rejects a row that is malformed, repeated or outside
+  the file's domain. It then measures the best saved input once more and
+  stops if the result differs. `resumed.rechecks` counts this call
+  separately. The other saved costs steer the search but are not checked.
+* Without `--bounds`, a resumed search keeps the saved bounds. New bounds
+  may be narrower or wider. Measurements outside them stay in the file
+  under `outside_domain`. A saved candidate list needs the same `--inputs`.
+* `--save` refuses to replace a file unless `--resume` names it too.
+* With any of these flags or `--guide`, machine integers also use the
+  arbitrary-precision search. Its calls differ from those of a plain run.
+
+### Let an approximation propose inputs
+
+If the function is expensive, `--guide MODULE::FN` can name a cheap
+approximation in the same package, such as one from `learn --item`. It must
+take the same parameters and may return any integer type. It must not call
+the function itself, since those calls would escape the count.
+
+The search first minimizes the guide with up to 1,024 calls to it and
+measures the function at the result. Later the guide may replace every other
+exploratory leap with one where it predicts an improvement. It is dropped if
+its minimizer is no better than the starting point or after two of these
+predictions fail in a row. With `--inputs`, the guide ranks all rows once
+and chooses the first and every second one after that.
+
+Only measured costs of the original function enter the result. The report
+counts calls to the guide under `guide.evaluations`, with the inputs it
+proposed and how many of them improved the result. The
+[results below](#arbitrary-precision-benchmark) include misleading guides.
 
 ### Machine integers
 
@@ -1002,7 +1094,28 @@ For arbitrary precision, `makoto_learn::minimize::big::minimize` takes
 inclusive pairs of optional `num_bigint::BigInt` endpoints. Use `None`
 for each open side. Both this function and `big::minimize_pool` take
 an optional target and an optional output type minimum. The winning
-measurement is `&run.observations[run.best]`.
+measurement is `&run.observations[run.best]`. To continue from earlier
+measurements or add a guide, fill in `big::Search` or `big::Candidates`
+and call `run`.
+
+```rust
+use makoto_learn::minimize::big::Search;
+use num_bigint::BigInt;
+
+let center = BigInt::from(7) << 4000;
+let search = Search {
+    bounds: &[(None, None)],
+    budget: 16,
+    ..Search::default()
+};
+let run = search
+    .run(|x| {
+        let d: BigInt = &x[0] - &center;
+        Ok(&d * &d - 5)
+    })
+    .unwrap();
+assert_eq!(run.observations[run.best].input[0], center);
+```
 
 The machine-integer API takes a deterministic callback. Encode the input
 and output as ordered offsets with lower bound zero. For signed data, do
@@ -1059,6 +1172,379 @@ the new search does worse.
 ```sh
 cargo run --release --locked --offline -p makoto-learn --example minimize -- --landscapes > landscapes.csv
 ```
+
+## Arbitrary-precision benchmark
+
+The [benchmark](../crates/makoto-learn/examples/minimize_big.rs) compares
+three searches with 256 calls each. *Random* samples uniformly between two
+bounds and picks a random scale for open sides. *Previous* is a verbatim
+copy of the arbitrary-precision search that the current one replaced.
+*Current* is the search described above.
+
+There are 5,124 instances with a minimum, 12 for each family, dimension and
+width. The widths are 8, 64, 128, 256, 1,024, 4,096 and 16,384 bits. Domains
+are open, open on one side or bounded. Each instance hides its minimum and
+adds an unknown floor to the cost. No search receives a threshold.
+
+Each cell gives the share of instances solved, then the median and the 90th
+percentile of the calls needed. `>` means more than 256. "99%" closes 99% of
+the gap between the first cost and the minimum. "Exact" is the minimum.
+
+The policies and constants were tuned on other seeds of the same families,
+so the results say little about other kinds of objectives. An earlier
+held-out set was scored and read before the final version. A failing guide
+test then exposed a defect. A test that moved two coordinates the same way
+took a term like `|x + y|` for two separate ones, and the search stalled
+beside the minimum. The fix was tuned on the tuning seeds. The earlier set
+is now called `seen`. These tables use a third set, scored once.
+
+| Family | Random, 99% | Previous, 99% | Current, 99% | Random, exact | Previous, exact | Current, exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 11%, >, > | 100%, 12, 32 | 100%, 8, 18 | 1%, >, > | 100%, 12, 32 | 100%, 8, 18 |
+| distance | 4%, >, > | 99%, 16, 62 | 100%, 8, 18 | 1%, >, > | 99%, 20, 64 | 100%, 8, 18 |
+| asymmetric | 4%, >, > | 50%, >, > | 100%, 19, 40 | 0%, >, > | 17%, >, > | 100%, 19, 40 |
+| kinks | 6%, >, > | 57%, 149, > | 100%, 30, 72 | 1%, >, > | 12%, >, > | 100%, 37, 89 |
+| waves | 10%, >, > | 98%, 12, 33 | 98%, 9, 33 | 1%, >, > | 12%, >, > | 40%, >, > |
+| rotated | 16%, >, > | 79%, 32, > | 100%, 17, 69 | 0% | 4%, >, > | 100%, 23, 69 |
+| crossed | 0%, >, > | 78%, 77, > | 94%, 52, 216 | 0% | 10%, >, > | 93%, 58, 226 |
+| valley | 8%, >, > | 83%, 36, > | 90%, 44, 236 | 0% | 2%, >, > | 60%, 184, > |
+| parabola | 20%, >, > | 64%, 28, > | 74%, 44, > | 0% | 1%, >, > | 34%, >, > |
+| steps | 12%, >, > | 41%, >, > | 80%, 89, > | 10%, >, > | 40%, >, > | 75%, 95, > |
+| penalty | 5%, >, > | 56%, 184, > | 75%, 115, > | 1%, >, > | 13%, >, > | 64%, 176, > |
+| quartic | 20%, >, > | 89%, 48, > | 100%, 17, 38 | 1%, >, > | 9%, >, > | 100%, 17, 38 |
+| needle | 4%, >, > | 5%, >, > | 1%, >, > | 0%, >, > | 2%, >, > | 1%, >, > |
+
+The current search is not better everywhere.
+
+* The previous search solves more instances of `valley` and `parabola` with
+  eight inputs to 99%, and more one-dimensional needles. It often needs
+  fewer median calls for the 99% level of `rotated`, `crossed`, `valley` and
+  `parabola`, but rarely reaches their exact minimum.
+* Neither search finds a needle beyond one input except by luck.
+* `waves` with eight inputs has thousands of local minima. The current
+  search never found the best one. `parabola`, `valley` and `penalty` with
+  eight inputs reach the exact minimum in 7%, 8% and 11% of instances.
+
+| Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 1 | 100%, 4, 5 | 100%, 4, 5 | 100%, 4, 5 | 100%, 4, 5 |
+| quadratic | 2 | 100%, 8, 9 | 100%, 6, 7 | 100%, 8, 9 | 100%, 6, 7 |
+| quadratic | 3 | 100%, 12, 13 | 100%, 8, 9 | 100%, 12, 13 | 100%, 8, 9 |
+| quadratic | 5 | 100%, 20, 20 | 100%, 12, 13 | 100%, 20, 21 | 100%, 12, 13 |
+| quadratic | 8 | 100%, 32, 32 | 100%, 18, 19 | 100%, 32, 33 | 100%, 18, 19 |
+| distance | 1 | 99%, 4, 6 | 100%, 3, 5 | 99%, 4, 6 | 100%, 4, 5 |
+| distance | 2 | 100%, 8, 16 | 100%, 6, 6 | 100%, 14, 16 | 100%, 6, 6 |
+| distance | 3 | 98%, 12, 24 | 100%, 8, 8 | 98%, 24, 28 | 100%, 8, 8 |
+| distance | 5 | 98%, 28, 41 | 100%, 12, 12 | 98%, 40, 60 | 100%, 12, 12 |
+| distance | 8 | 99%, 58, 64 | 100%, 18, 18 | 99%, 64, 99 | 100%, 18, 18 |
+| asymmetric | 1 | 95%, 8, 48 | 100%, 3, 7 | 51%, 181, > | 100%, 6, 7 |
+| asymmetric | 2 | 76%, 78, > | 100%, 14, 15 | 13%, >, > | 100%, 14, 15 |
+| asymmetric | 3 | 57%, 219, > | 100%, 19, 20 | 11%, >, > | 100%, 19, 20 |
+| asymmetric | 5 | 18%, >, > | 100%, 28, 30 | 8%, >, > | 100%, 28, 30 |
+| asymmetric | 8 | 2%, >, > | 100%, 40, 43 | 0% | 100%, 40, 43 |
+| kinks | 1 | 99%, 10, 25 | 100%, 8, 13 | 33%, >, > | 100%, 12, 15 |
+| kinks | 2 | 95%, 39, 181 | 100%, 21, 27 | 13%, >, > | 100%, 25, 31 |
+| kinks | 3 | 75%, 103, > | 100%, 30, 37 | 13%, >, > | 100%, 37, 43 |
+| kinks | 5 | 13%, >, > | 100%, 48, 57 | 0% | 100%, 57, 68 |
+| kinks | 8 | 1%, >, > | 100%, 72, 86 | 0% | 99%, 88, 108 |
+| waves | 1 | 99%, 4, 7 | 100%, 5, 10 | 35%, >, > | 90%, 40, 233 |
+| waves | 2 | 100%, 8, 27 | 100%, 7, 33 | 11%, >, > | 57%, 229, > |
+| waves | 3 | 100%, 12, 29 | 100%, 9, 32 | 8%, >, > | 39%, >, > |
+| waves | 5 | 99%, 20, 44 | 96%, 13, 51 | 5%, >, > | 12%, >, > |
+| waves | 8 | 93%, 32, 114 | 93%, 19, 90 | 0% | 0% |
+| rotated | 2 | 95%, 4, 8 | 100%, 7, 8 | 14%, >, > | 100%, 8, 18 |
+| rotated | 3 | 81%, 8, > | 100%, 10, 18 | 1%, >, > | 100%, 12, 24 |
+| rotated | 5 | 79%, 81, > | 100%, 23, 40 | 0% | 100%, 23, 40 |
+| rotated | 8 | 60%, 161, > | 100%, 47, 72 | 0% | 100%, 47, 72 |
+| crossed | 2 | 65%, 28, > | 99%, 19, 34 | 14%, >, > | 99%, 22, 47 |
+| crossed | 3 | 81%, 40, > | 99%, 28, 65 | 13%, >, > | 99%, 32, 66 |
+| crossed | 5 | 82%, 76, > | 93%, 95, 235 | 11%, >, > | 90%, 101, 245 |
+| crossed | 8 | 83%, 116, > | 86%, 173, > | 1%, >, > | 83%, 187, > |
+| valley | 2 | 67%, 8, > | 100%, 14, 37 | 4%, >, > | 99%, 73, 126 |
+| valley | 3 | 75%, 20, > | 98%, 24, 98 | 2%, >, > | 87%, 148, > |
+| valley | 5 | 93%, 47, 98 | 94%, 59, 235 | 1%, >, > | 45%, >, > |
+| valley | 8 | 96%, 77, 155 | 70%, 123, > | 1%, >, > | 8%, >, > |
+| parabola | 2 | 61%, 9, > | 99%, 13, 204 | 1%, >, > | 62%, 173, > |
+| parabola | 3 | 64%, 9, > | 71%, 10, > | 1%, >, > | 38%, >, > |
+| parabola | 5 | 67%, 16, > | 68%, 44, > | 0% | 30%, >, > |
+| parabola | 8 | 63%, 32, > | 57%, 114, > | 0% | 7%, >, > |
+| steps | 1 | 46%, >, > | 96%, 14, 22 | 43%, >, > | 96%, 15, 23 |
+| steps | 2 | 43%, >, > | 96%, 55, 120 | 43%, >, > | 96%, 60, 137 |
+| steps | 3 | 43%, >, > | 88%, 83, > | 43%, >, > | 87%, 90, > |
+| steps | 5 | 38%, >, > | 76%, 134, > | 38%, >, > | 63%, 150, > |
+| steps | 8 | 35%, >, > | 45%, >, > | 33%, >, > | 33%, >, > |
+| penalty | 1 | 85%, 17, > | 94%, 11, 80 | 37%, >, > | 94%, 17, 154 |
+| penalty | 2 | 75%, 60, > | 94%, 63, 181 | 14%, >, > | 93%, 92, 216 |
+| penalty | 3 | 62%, 146, > | 87%, 96, > | 10%, >, > | 81%, 146, > |
+| penalty | 5 | 49%, >, > | 67%, 178, > | 5%, >, > | 42%, >, > |
+| penalty | 8 | 10%, >, > | 33%, >, > | 0% | 11%, >, > |
+| quartic | 1 | 52%, 255, > | 100%, 6, 7 | 33%, >, > | 100%, 6, 7 |
+| quartic | 2 | 94%, 35, 195 | 100%, 13, 15 | 10%, >, > | 100%, 13, 15 |
+| quartic | 3 | 100%, 44, 74 | 100%, 17, 19 | 2%, >, > | 100%, 17, 19 |
+| quartic | 5 | 100%, 69, 81 | 100%, 25, 28 | 0% | 100%, 26, 28 |
+| quartic | 8 | 100%, 96, 123 | 100%, 38, 39 | 0% | 100%, 38, 40 |
+| needle | 1 | 27%, >, > | 5%, >, > | 8%, >, > | 5%, >, > |
+| needle | 2 | 0% | 1%, >, > | 0% | 1%, >, > |
+| needle | 3 | 0% | 0% | 0% | 0% |
+| needle | 5 | 0% | 0% | 0% | 0% |
+| needle | 8 | 0% | 0% | 0% | 0% |
+
+### Scaling with magnitude and dimension
+
+The number of calls barely depends on the width. The time for the search
+itself does, because the numbers grow. It is the median over all families in
+milliseconds and excludes the cost of a call to an expensive function. The
+machine was shared and heavily loaded.
+
+| Bits | Random, 99% | Previous, 99% | Current, 99% | Previous, exact | Current, exact | Previous, ms | Current, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 12%, >, > | 76%, 44, > | 86%, 32, > | 47%, >, > | 78%, 41, > | 0.41 | 0.17 |
+| 64 | 10%, >, > | 69%, 43, > | 85%, 22, > | 27%, >, > | 76%, 39, > | 0.85 | 0.34 |
+| 128 | 9%, >, > | 69%, 40, > | 86%, 22, > | 25%, >, > | 75%, 41, > | 0.97 | 0.51 |
+| 256 | 8%, >, > | 68%, 44, > | 85%, 23, > | 22%, >, > | 74%, 40, > | 1.02 | 0.58 |
+| 1024 | 9%, >, > | 67%, 45, > | 85%, 22, > | 20%, >, > | 74%, 40, > | 2.43 | 1.80 |
+| 4096 | 9%, >, > | 67%, 48, > | 85%, 23, > | 20%, >, > | 73%, 45, > | 99.37 | 47.61 |
+| 16384 | 8%, >, > | 64%, 52, > | 86%, 23, > | 20%, >, > | 72%, 46, > | 841.96 | 590.11 |
+
+| Inputs | Random, 99% | Previous, 99% | Current, 99% | Previous, exact | Current, exact | Previous, ms | Current, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 28%, >, > | 78%, 7, > | 88%, 6, > | 49%, >, > | 87%, 8, > | 6.21 | 0.24 |
+| 2 | 13%, >, > | 75%, 21, > | 91%, 14, 171 | 26%, >, > | 85%, 25, > | 2.11 | 0.48 |
+| 3 | 8%, >, > | 72%, 40, > | 88%, 20, > | 23%, >, > | 79%, 38, > | 1.66 | 0.91 |
+| 5 | 2%, >, > | 64%, 76, > | 84%, 41, > | 20%, >, > | 68%, 75, > | 1.10 | 1.87 |
+| 8 | 0%, >, > | 57%, 120, > | 76%, 73, > | 18%, >, > | 57%, 141, > | 1.22 | 3.31 |
+
+### Costs without a minimum
+
+A cost that falls forever never satisfies the search, so its numbers keep
+growing. A 256-call search then took 0.02 to 1.1 seconds, with a median of
+0.4, mostly for arithmetic with 100,000-bit numbers. The median for 1,024-bit
+instances with a minimum was 2 ms. All 420 of these runs were flagged in
+`unbounded_evidence`. So were 5 of the 5,124 instances that do have a minimum,
+all in `valley` and `parabola`, so treat the flag as a hint. The table shows
+two of seven widths and three of five dimensions.
+
+| Bits | Dimensions | Search | Median bits of the best cost | Flagged | Median ms |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 64 | 1 | Random | 30522 | 0/12 | 0.5 |
+| 64 | 1 | Previous | 15942 | 0/12 | 19.7 |
+| 64 | 1 | Current | 123941 | 12/12 | 191.8 |
+| 64 | 3 | Random | 31922 | 0/12 | 1.2 |
+| 64 | 3 | Previous | 3930 | 0/12 | 0.6 |
+| 64 | 3 | Current | 98870 | 12/12 | 381.9 |
+| 64 | 8 | Random | 32353 | 0/12 | 4.3 |
+| 64 | 8 | Previous | 1466 | 0/12 | 0.6 |
+| 64 | 8 | Current | 91196 | 12/12 | 670.3 |
+| 16384 | 1 | Random | 30122 | 0/12 | 0.4 |
+| 16384 | 1 | Previous | 20353 | 0/12 | 85.2 |
+| 16384 | 1 | Current | 128745 | 12/12 | 225.1 |
+| 16384 | 3 | Random | 32454 | 0/12 | 21.0 |
+| 16384 | 3 | Previous | 20488 | 0/12 | 21.1 |
+| 16384 | 3 | Current | 103665 | 12/12 | 534.9 |
+| 16384 | 8 | Random | 32476 | 0/12 | 3.9 |
+| 16384 | 8 | Previous | 17791 | 0/12 | 4.0 |
+| 16384 | 8 | Current | 95989 | 12/12 | 476.4 |
+
+### Whole commands
+
+These runs of `kamotsu learn --minimize --probes 256` receive the exact
+minimum as `--at-most`. The time includes startup and proof checks, which
+the first row shows alone. Prefer the CPU time, since the machine was busy.
+
+| Objective | Search | Minimum reached | Calls | Widest input, bits | CPU s | Elapsed s | Peak MiB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| (checks only) | current | - | 1 | 0 | 0.04 | 0.31 | 18 |
+| (checks only) | previous | - | 1 | 0 | 0.05 | 0.55 | 17 |
+| `bowl_64` | current | yes | 4 | 64 | 0.04 | 0.44 | 17 |
+| `bowl_64` | previous | yes | 4 | 64 | 0.04 | 0.48 | 17 |
+| `distance_64` | current | yes | 3 | 64 | 0.04 | 0.35 | 18 |
+| `distance_64` | previous | yes | 10 | 128 | 0.04 | 0.45 | 18 |
+| `steps_64` | current | yes | 18 | 64 | 0.04 | 0.32 | 17 |
+| `steps_64` | previous | yes | 225 | 120 | 0.08 | 1.31 | 18 |
+| `ridge_64` | current | yes | 22 | 69 | 0.05 | 0.56 | 18 |
+| `ridge_64` | previous | no | 256 | 132 | 0.08 | 1.40 | 18 |
+| `bowl_1024` | current | yes | 4 | 1024 | 0.04 | 0.41 | 18 |
+| `bowl_1024` | previous | yes | 4 | 1024 | 0.04 | 0.24 | 18 |
+| `distance_1024` | current | yes | 3 | 1024 | 0.04 | 0.29 | 17 |
+| `distance_1024` | previous | yes | 6 | 1088 | 0.04 | 0.23 | 17 |
+| `steps_1024` | current | yes | 20 | 1024 | 0.04 | 0.26 | 17 |
+| `steps_1024` | previous | no | 256 | 1080 | 0.08 | 0.79 | 18 |
+| `ridge_1024` | current | yes | 22 | 1027 | 0.05 | 0.42 | 17 |
+| `ridge_1024` | previous | no | 256 | 1089 | 0.08 | 0.60 | 18 |
+| `bowl_16384` | current | yes | 4 | 16384 | 0.05 | 0.50 | 18 |
+| `bowl_16384` | previous | yes | 4 | 16384 | 0.05 | 0.36 | 17 |
+| `distance_16384` | current | yes | 3 | 16384 | 0.04 | 0.30 | 17 |
+| `distance_16384` | previous | yes | 6 | 16448 | 0.03 | 0.30 | 17 |
+| `steps_16384` | current | yes | 20 | 16384 | 0.10 | 0.88 | 18 |
+| `steps_16384` | previous | no | 256 | 10616 | 0.14 | 1.78 | 24 |
+| `ridge_16384` | current | yes | 22 | 16389 | 0.06 | 0.57 | 19 |
+| `ridge_16384` | previous | no | 256 | 16449 | 1.29 | 13.70 | 36 |
+| `endless` | current | - | 256 | 102501 | 0.87 | 8.91 | 95 |
+| `endless` | previous | - | 256 | 5824 | 0.11 | 1.65 | 20 |
+| `needle` | current | no | 256 | 24605 | 0.10 | 1.33 | 23 |
+| `needle` | previous | no | 256 | 34 | 0.08 | 1.00 | 18 |
+
+### Guides
+
+A *displaced* guide is the same cost with each input moved by up to 1/64 of
+the largest magnitude. An *unrelated* guide belongs to another instance of the
+family, and a *negated* guide points away from the minimum. These runs use
+1,584 instances of 64 and 1,024 bits. Calls to the guide are not counted.
+
+| Family | Threshold | No guide | Displaced | Unrelated | Negated |
+| --- | --- | ---: | ---: | ---: | ---: |
+| quadratic | 99% | 100%, 8, 18 | 100%, 2, 2 | 100%, 9, 19 | 100%, 8, 18 |
+| quadratic | exact | 100%, 8, 18 | 100%, 9, 19 | 100%, 9, 19 | 100%, 8, 18 |
+| distance | 99% | 100%, 8, 18 | 100%, 7, 19 | 100%, 9, 19 | 100%, 8, 18 |
+| distance | exact | 100%, 8, 18 | 100%, 9, 19 | 100%, 9, 19 | 100%, 8, 18 |
+| asymmetric | 99% | 100%, 18, 39 | 100%, 8, 38 | 100%, 20, 40 | 100%, 19, 39 |
+| asymmetric | exact | 100%, 18, 39 | 100%, 20, 40 | 100%, 20, 40 | 100%, 19, 39 |
+| kinks | 99% | 100%, 29, 71 | 100%, 2, 41 | 100%, 30, 74 | 100%, 30, 72 |
+| kinks | exact | 100%, 38, 90 | 99%, 26, 73 | 100%, 38, 90 | 100%, 38, 90 |
+| waves | 99% | 100%, 9, 19 | 100%, 2, 2 | 100%, 10, 20 | 100%, 9, 19 |
+| waves | exact | 40%, >, > | 32%, >, > | 34%, >, > | 35%, >, > |
+| rotated | 99% | 100%, 14, 47 | 100%, 2, 6 | 100%, 15, 48 | 100%, 15, 48 |
+| rotated | exact | 100%, 23, 47 | 100%, 13, 48 | 100%, 24, 48 | 100%, 23, 48 |
+| crossed | 99% | 97%, 52, 193 | 99%, 25, 104 | 97%, 53, 196 | 97%, 53, 193 |
+| crossed | exact | 97%, 58, 202 | 97%, 66, 211 | 97%, 59, 205 | 97%, 59, 202 |
+| valley | 99% | 92%, 54, 235 | 99%, 2, 6 | 90%, 45, > | 92%, 54, 235 |
+| valley | exact | 59%, 193, > | 86%, 86, > | 64%, 176, > | 59%, 194, > |
+| parabola | 99% | 67%, 53, > | 72%, 2, > | 76%, 2, > | 67%, 53, > |
+| parabola | exact | 33%, >, > | 39%, >, > | 35%, >, > | 32%, >, > |
+| steps | 99% | 82%, 106, > | 89%, 2, > | 81%, 85, > | 81%, 106, > |
+| steps | exact | 75%, 109, > | 75%, 16, > | 75%, 100, > | 75%, 110, > |
+| penalty | 99% | 73%, 116, > | 91%, 17, 173 | 73%, 79, > | 74%, 117, > |
+| penalty | exact | 66%, 141, > | 80%, 39, > | 65%, 131, > | 62%, 162, > |
+| quartic | 99% | 100%, 17, 37 | 100%, 2, 2 | 100%, 18, 38 | 100%, 17, 38 |
+| quartic | exact | 100%, 17, 38 | 100%, 18, 39 | 100%, 18, 39 | 100%, 17, 38 |
+| needle | 99% | 0% | 0% | 0% | 0% |
+| needle | exact | 0% | 0% | 0% | 0% |
+
+A close guide helps most when the goal is a good input rather than the exact
+minimum. For exact minima it saves calls on `penalty`, `valley`, `steps` and
+`kinks`. It costs successes on `waves`. With one input, the exact success
+rate falls from 96% to 67%. Unrelated and negated guides change most results
+by a few calls. The worst loss is `penalty` with three inputs, where a
+negated guide lowers the exact success rate from 88% to 71% of 24 instances.
+Part of that is chance. In an earlier version on the tuning instances,
+another random seed alone moved the unguided rate between 67% and 83%. With
+up to 1,024 calls to these cheap guides, the median search took 0.05 to 2
+seconds.
+
+### Is it worth fitting a guide?
+
+Not for a single search. This test fits a real guide with
+`learn --item F --max-error N --inputs FILE` on 16 or 64 random inputs, then
+minimizes the original with and without it. It has 216 held-out instances
+with one to three `i16` inputs. "With training" adds the calls that
+labeled the training rows and counts a row that already meets the
+threshold. If no guide could be fitted, the search runs without one.
+*Default* is the search for machine integers, *Exact* the one that
+`--guide` uses. Cells give the success rate and the median calls. The last
+column counts the guides fitted to 16 and to 64 rows.
+
+| Family | Runs | Threshold | Default | Exact | 16 rows, search only | 16 rows, with training | 64 rows, search only | 64 rows, with training | Guides fitted |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 24 | 99% | 100%, 18 | 100%, 7 | 100%, 8 | 100%, 24 | 100%, 7 | 100%, 71 | 24, 11 |
+| quadratic | 24 | exact | 100%, 24 | 100%, 67 | 100%, 62 | 100%, 78 | 100%, 67 | 100%, 131 | 24, 11 |
+| distance | 24 | 99% | 100%, 10 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 2 | 100%, 66 | 24, 22 |
+| distance | 24 | exact | 100%, 10 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 7 | 100%, 71 | 24, 22 |
+| asymmetric | 24 | 99% | 96%, 41 | 100%, 15 | 100%, 15 | 100%, 31 | 100%, 2 | 100%, 66 | 24, 22 |
+| asymmetric | 24 | exact | 46%, > | 100%, 15 | 100%, 16 | 100%, 32 | 100%, 15 | 100%, 79 | 24, 22 |
+| waves | 24 | 99% | 100%, 24 | 100%, 19 | 100%, 16 | 100%, 27 | 100%, 19 | 100%, 82 | 24, 9 |
+| waves | 24 | exact | 67%, 104 | 96%, 41 | 100%, 41 | 96%, 57 | 96%, 37 | 96%, 101 | 24, 9 |
+| steps | 24 | 99% | 100%, 10 | 100%, 29 | 100%, 34 | 100%, 50 | 100%, 2 | 100%, 66 | 23, 22 |
+| steps | 24 | exact | 100%, 10 | 100%, 29 | 100%, 34 | 100%, 50 | 100%, 2 | 100%, 66 | 23, 22 |
+| penalty | 24 | 99% | 100%, 10 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
+| penalty | 24 | exact | 92%, 10 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
+| rotated | 16 | 99% | 100%, 44 | 56%, 97 | 56%, 245 | 44%, > | 69%, 52 | 69%, 103 | 15, 3 |
+| rotated | 16 | exact | 6%, > | 12%, > | 19%, > | 19%, > | 19%, > | 12%, > | 15, 3 |
+| crossed | 16 | 99% | 56%, 143 | 100%, 19 | 100%, 28 | 100%, 44 | 100%, 23 | 100%, 87 | 16, 12 |
+| crossed | 16 | exact | 0%, > | 100%, 22 | 100%, 32 | 100%, 48 | 100%, 32 | 100%, 96 | 16, 12 |
+| parabola | 16 | 99% | 88%, 46 | 69%, 62 | 75%, 48 | 75%, 64 | 62%, 99 | 62%, 163 | 16, 3 |
+| parabola | 16 | exact | 62%, 133 | 75%, 77 | 88%, 61 | 88%, 77 | 69%, 77 | 69%, 141 | 16, 3 |
+| needle | 24 | 99% | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 24, 24 |
+| needle | 24 | exact | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 24, 24 |
+| all | 216 | 99% | 84%, 23 | 83%, 18 | 84%, 20 | 83%, 35 | 84%, 9 | 84%, 73 | 214, 145 |
+| all | 216 | exact | 61%, 55 | 80%, 31 | 82%, 33 | 81%, 49 | 80%, 27 | 80%, 91 | 214, 145 |
+
+* **With training included, no family needs fewer median calls.** The
+  closest is the exact minimum of `parabola`, with an equal median and 14
+  instead of 12 hits in 16 runs.
+* If the training data already exists, a guide from 64 rows lowers the
+  median for the 99% level of `distance`, `asymmetric` and `steps` to 2
+  calls. It also does so for the exact minimum of `steps`. A guide from 16
+  rows changes little.
+* 71 of 216 fits on 64 rows failed, and 2 of 216 on 16 rows. A fit fails if
+  no model meets the tolerance or if the proofs for its generated code do
+  not close. The tolerance was 5% of the true cost range, which users rarely
+  know. With a looser one the fit can return a constant, which is useless
+  as a guide.
+* For machine integers, `--guide` also gives up the default search, which is
+  better on some of these costs. It needs 10 calls for `steps` where the
+  exact search needs 29. It solves every `rotated` instance to 99%, and the
+  exact search only 56%. That cost is rounded, which hides its quadratic
+  shape from exact differences.
+* In this version `learn --item` accepts inputs and outputs of up to 32
+  bits, so fitted guides for `BigInt` objectives were not measured.
+
+### Candidate lists
+
+With `--inputs`, 64 calls to search 2,000 random candidates of 64 or 1,024
+bits gave these results. The gain is limited to rows with a single feature.
+Rows with several features use the same ranking as before.
+
+| Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 1 | 100%, 6, 12 | 100%, 4, 4 | 100%, 22, 24 | 100%, 4, 4 |
+| quadratic | 3 | 92%, 34, 62 | 92%, 34, 62 | 79%, 48, > | 79%, 48, > |
+| distance | 1 | 100%, 15, 19 | 100%, 3, 7 | 100%, 19, 27 | 100%, 4, 7 |
+| distance | 3 | 75%, 43, > | 75%, 43, > | 71%, 47, > | 71%, 47, > |
+| asymmetric | 1 | 100%, 14, 22 | 100%, 3, 8 | 100%, 20, 23 | 100%, 3, 8 |
+| asymmetric | 3 | 67%, 48, > | 67%, 48, > | 67%, 50, > | 67%, 50, > |
+| kinks | 1 | 96%, 11, 19 | 100%, 8, 14 | 96%, 20, 27 | 100%, 12, 18 |
+| kinks | 3 | 79%, 43, > | 79%, 43, > | 71%, 51, > | 71%, 51, > |
+| waves | 1 | 100%, 10, 18 | 100%, 6, 6 | 100%, 20, 24 | 100%, 6, 6 |
+| waves | 3 | 100%, 34, 50 | 100%, 34, 50 | 88%, 46, > | 88%, 46, > |
+| rotated | 3 | 96%, 14, 44 | 96%, 14, 44 | 21%, >, > | 21%, >, > |
+| crossed | 3 | 83%, 44, > | 83%, 44, > | 79%, 44, > | 79%, 44, > |
+| valley | 3 | 96%, 32, 62 | 96%, 32, 62 | 54%, 63, > | 54%, 63, > |
+| parabola | 3 | 96%, 10, 24 | 96%, 10, 24 | 12%, >, > | 12%, >, > |
+| steps | 1 | 100%, 11, 19 | 100%, 8, 14 | 100%, 14, 22 | 100%, 8, 14 |
+| steps | 3 | 79%, 46, > | 79%, 46, > | 79%, 46, > | 79%, 46, > |
+| penalty | 1 | 88%, 15, > | 88%, 12, > | 79%, 23, > | 83%, 19, > |
+| penalty | 3 | 42%, >, > | 42%, >, > | 38%, >, > | 38%, >, > |
+| quartic | 1 | 100%, 5, 8 | 100%, 6, 6 | 100%, 20, 24 | 100%, 6, 6 |
+| quartic | 3 | 100%, 12, 28 | 100%, 12, 28 | 92%, 43, 64 | 92%, 43, 64 |
+| needle | 1 | 38%, >, > | 33%, >, > | 38%, >, > | 33%, >, > |
+| needle | 3 | 100%, 1, 1 | 100%, 1, 1 | 100%, 1, 1 | 100%, 1, 1 |
+
+### Reproduce these tables
+
+The archived trials are in `examples/learn-minimize/scaling/big`. The first
+two commands print every table from them. The others measure again.
+
+```sh
+python3 -S examples/learn-minimize/scaling/big_trials.py
+python3 -S examples/learn-minimize/scaling/fitted.py --summary
+
+minimize_big() {
+    cargo run --release --locked --offline -p makoto-learn \
+        --example minimize_big -- --csv "$@"
+}
+minimize_big > trials.csv
+minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
+minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
+python3 -S examples/learn-minimize/scaling/big_trials.py trials.csv
+
+cargo build --release --locked --offline -p kamotsu
+k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+python3 -S examples/learn-minimize/scaling/fitted.py "$k" > fitted.csv
+python3 -S examples/learn-minimize/scaling/big.py "$k"
+```
+
+Pass an older `kamotsu` as a second argument to `big.py` to compare it. Add
+`--set tune` to either benchmark to use the tuning seeds.
 
 ## Results under a 64-call budget
 

@@ -14,9 +14,12 @@ pub(super) fn range(ty: &Ty) -> Bound {
     }
 }
 
-pub(super) fn contains(ty: &Ty, n: &BigInt) -> bool {
-    let (min, max) = range(ty);
+pub(super) fn within((min, max): &Bound, n: &BigInt) -> bool {
     min.as_ref().is_none_or(|x| x <= n) && max.as_ref().is_none_or(|x| n <= x)
+}
+
+pub(super) fn contains(ty: &Ty, n: &BigInt) -> bool {
+    within(&range(ty), n)
 }
 
 fn coordinate(i: usize, ty: &Ty, value: &Json) -> Result<BigInt, String> {
@@ -65,9 +68,13 @@ pub(super) fn row(shape: &SearchShape, row: &[Json]) -> Result<Vec<BigInt>, Stri
         .collect()
 }
 
+pub(super) fn ranges(shape: &SearchShape) -> Vec<Bound> {
+    shape.axes.iter().map(range).collect()
+}
+
 pub(super) fn bounds(shape: &SearchShape, options: &Minimize) -> Result<Vec<Bound>, String> {
     let Some(bounds) = &options.bounds else {
-        return Ok(shape.axes.iter().map(range).collect());
+        return Ok(ranges(shape));
     };
     if bounds.len() != shape.axes.len() {
         return Err(format!("expected {} pairs in --bounds", shape.axes.len()));

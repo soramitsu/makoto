@@ -460,20 +460,46 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-constructor-equality/1`, `makoto-linear/4-record-sequences/1`,
 `makoto-linear/4-closed-store/1`, `makoto-linear/4-record-paths/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
-`makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1` and
-`makoto-linear/4-record-concat/1`
+`makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
+`makoto-linear/4-record-concat/1` and `makoto-linear/4-big-integers/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
 The [routing proof](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
 characterizes the allowed profile and flag pairs. It preserves the original
 base, ID and digest while directing the arithmetic check to the selected
-goal. The [rules-2 identity proof](../formal/lean/audit/NativeProof/ServiceReceipt.lean)
+goal. It also shows that accepted evidence using `lifted_products`, as its
+translation, a component or a step, has the big integer identity. The [rules-2 identity proof](../formal/lean/audit/NativeProof/ServiceReceipt.lean)
 ties this route to the statement at the specified inventory position.
 The goal preparation functions and the branch generator are inputs to the
 model. A proof that the selected goal implies the original claim still
 depends on the particular transformation. See the
 [audit commands and limits](native-proof-tasks.md#independent-audit-boundary).
+
+## Integers of any size
+
+`makoto-linear/4-big-integers/1` enlarges the trusted translation by the
+[preparation](../crates/kamotsu/src/native_proof/linear4/big_integers.rs), its
+[exact evaluator](../crates/kamotsu/src/native_proof/linear4/exact.rs) and the
+[lifted rows](../crates/kamotsu/src/native_proof/lifted.rs). `num-bigint` becomes
+trusted for closed arithmetic, as it already was for literals. The embedded
+checker, its audited Core digest and the matrices of all other evidence are
+unchanged. The [simplex search](../crates/kamotsu/src/native_proof/simplex.rs)
+is untrusted.
+
+[BigIntegers.lean](../formal/lean/audit/NativeProof/BigIntegers.lean) proves the
+facts that the preparation adds: both kinds of quotient and remainder, negative
+and zero divisors, powers of two, distribution over a conditional, corner bounds,
+products and squares. It also proves that every signed width containing both
+operands gives a bitwise operation the same value. The statements about the
+constants are closed comparisons, which the verifier evaluates before it adds
+them. Lean does not check the Rust code that applies these facts.
+
+The [semantic tests](../crates/kamotsu/src/native_proof/replay_tests/big_integers.rs)
+evaluate random goals and their preparations with a separate evaluator. Under
+the canonical assignment the added premises hold and the truth of the goal is
+preserved. A second test does the same for the lifted rows of each branch. These
+are tests of the translator. They accept no proposition.
 
 ## Deterministic service results
 

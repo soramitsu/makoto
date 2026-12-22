@@ -51,6 +51,7 @@ inductive Selector where
   | affine
   | arithmeticClasses
   | affineClasses
+  | liftedProducts
   deriving DecidableEq
 
 inductive Step where
@@ -125,6 +126,7 @@ def selectorName : Selector → String
   | .affine => "affine"
   | .arithmeticClasses => "arithmetic_classes"
   | .affineClasses => "affine_classes"
+  | .liftedProducts => "lifted_products"
 
 inductive Payload where
   | text (s : String) | num (z : Int) | pair (a b : Nat)
@@ -184,6 +186,7 @@ def foldStep : String := "makoto-linear/4-fold-step/1"
 def mapCancel : String := "makoto-linear/4-map-cancel/1"
 def mapUpdates : String := "makoto-linear/4-map-updates/1"
 def recordConcat : String := "makoto-linear/4-record-concat/1"
+def bigIntegers : String := "makoto-linear/4-big-integers/1"
 def guardedData : String := "makoto-linear/4-guarded-data/1"
 def closedConstructor : String := "makoto-linear/4-closed-constructor/1"
 

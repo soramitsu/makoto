@@ -60,6 +60,7 @@ def selector : Selector → String
   | .affine => "affine"
   | .arithmeticClasses => "arithmetic_classes"
   | .affineClasses => "affine_classes"
+  | .liftedProducts => "lifted_products"
 
 def stepValue : Step → Value
   | .by p0 => .object [("by",.string (selector p0))]

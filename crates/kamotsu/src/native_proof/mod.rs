@@ -24,6 +24,7 @@ mod instances;
 mod instantiate;
 mod integers;
 mod kernel;
+mod lifted;
 mod linear4;
 mod linear_slice;
 mod list_equality;
@@ -46,6 +47,7 @@ mod recursive;
 mod rounded;
 mod search;
 mod sequent;
+mod simplex;
 mod specialize;
 mod stored_cells;
 mod sums;
@@ -90,6 +92,22 @@ const CONSTRUCTOR_EQUALITY: &str = "makoto-linear/4-constructor-equality/1";
 const FINITE_COLLECTIONS: &str = "makoto-linear/4-finite-collections/1";
 const GUARDED_DATA: &str = "makoto-linear/4-guarded-data/1";
 const CLOSED_CONSTRUCTOR: &str = "makoto-linear/4-closed-constructor/1";
+/// Integers of any size, rules 2 only. The only identity that admits `lifted_products`.
+const BIG_INTEGERS: &str = "makoto-linear/4-big-integers/1";
+/// What the producer tries on a [`BIG_INTEGERS`] goal. The general portfolio has already
+/// failed on the same obligation by then. Verification admits every translation.
+const BIG_INTEGER_SEARCH: [Translation; 10] = [
+    Translation::Direct,
+    Translation::Congruence,
+    Translation::Contextual,
+    Translation::Focused,
+    Translation::Polynomial,
+    Translation::LiftedProducts,
+    Translation::ArithmeticClasses,
+    Translation::IntegerRelations,
+    Translation::AffineClasses,
+    Translation::Abstract,
+];
 pub(crate) const PORTFOLIO_4: &str = "linear-elimination/4";
 pub(crate) const MAX_EVIDENCE_BYTES: usize = 1 << 20;
 
@@ -312,6 +330,7 @@ enum Translation {
     Affine,
     ArithmeticClasses,
     AffineClasses,
+    LiftedProducts,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -449,6 +468,7 @@ fn matrices(
         Translation::FrameReturn => frames::accepted::matrices(goal, definitions),
         Translation::CopyStep => frames::observations::copy(goal, definitions),
         Translation::Polynomial => Ok((polynomial::lower(goal, definitions)?, None)),
+        Translation::LiftedProducts => lifted::matrices(goal, definitions),
         Translation::IntegerRelations => {
             if !integers::establish(goal, definitions) {
                 return Err("integer relations do not entail the claim".into());
@@ -609,11 +629,12 @@ fn check(
     let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
     let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
     let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
+    let big_integers = cert.profile == BIG_INTEGERS && version == Version::V4 && cert.prepared;
     // A proof using a contract projection must be decoded and checked
     // under its own identity, even when its weight vector is empty.
     if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
         || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
+        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !big_integers && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -627,6 +648,14 @@ fn check(
     }
     if cert.prepared && version != Version::V4 {
         return Err("native goal preparation outside makoto-linear/4".into());
+    }
+    let lifted = |t: &Translation| matches!(t, Translation::LiftedProducts);
+    if !big_integers
+        && (lifted(&cert.translation)
+            || cert.components.iter().any(lifted)
+            || cert.steps.iter().any(|s| matches!(s, derivation::Step::By(t) if lifted(t))))
+    {
+        return Err("lifted products outside the big integer interpretation".into());
     }
     let selected = obligation.for_model_proof(symbolic);
     let obligation = selected.as_ref();
@@ -690,6 +719,9 @@ fn check(
         &prepared_goal
     } else if record_concat {
         prepared_goal = linear4::prepare_record_concat(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if big_integers {
+        prepared_goal = linear4::prepare_big_integers(&obligation.goal, definitions)?;
         &prepared_goal
     } else if cert.prepared {
         prepared_goal = linear4::prepare(&obligation.goal, definitions)?;
@@ -971,6 +1003,9 @@ pub(crate) fn search(
             *replays += 1;
             return replay_evidence(definitions, g, base, i, &bytes);
         }
+        if let Ok(prepared) = linear4::prepare_big_integers(goal, definitions) {
+            outcome = search_goal(definitions, g, base, i, &prepared, Some(BIG_INTEGERS), replays);
+        }
     }
     outcome
 }
@@ -990,8 +1025,9 @@ fn search_goal(
     };
     let profile = preparation.unwrap_or(Version::of(g).profile());
     let prepared = preparation.is_some();
+    let big = preparation == Some(BIG_INTEGERS);
     let mut failure = None;
-    for translation in [
+    let general = [
         Translation::Direct,
         Translation::Bounds,
         Translation::Congruence,
@@ -1029,7 +1065,9 @@ fn search_goal(
         Translation::Relational,
         Translation::Recursive,
         Translation::RecursiveCore,
-    ] {
+    ];
+    let translations: &[Translation] = if big { &BIG_INTEGER_SEARCH } else { &general };
+    for &translation in translations {
         match witness_with(translation, definitions, goal, prepared) {
             Ok(weights) => {
                 let cert = Certificate {
@@ -1081,7 +1119,7 @@ fn search_goal(
             }
         }
     }
-    for rule in [
+    let general = [
         Translation::Components,
         Translation::Cases,
         Translation::WordCases,
@@ -1093,7 +1131,9 @@ fn search_goal(
         Translation::DiscreteCases,
         Translation::DiscreteRanges,
         Translation::Induction,
-    ] {
+    ];
+    let rules: &[Translation] = if big { &[Translation::Components, Translation::Control] } else { &general };
+    for &rule in rules {
         let Ok(goals) = component_goals(rule, goal, definitions) else {
             continue;
         };
@@ -1133,8 +1173,10 @@ fn search_goal(
                 Translation::Recursive,
                 Translation::RecursiveCore,
             ];
+            let choices: &[Translation] = if big { &BIG_INTEGER_SEARCH } else { &choices };
             let Some((choice, found)) = choices
-                .into_iter()
+                .iter()
+                .copied()
                 .find_map(|choice| witness_with(choice, definitions, part, prepared).ok().map(|w| (choice, w)))
             else {
                 break;
@@ -1160,6 +1202,9 @@ fn search_goal(
                 Err(msg) => open(OpenReason::NoEvidence, msg),
             };
         }
+    }
+    if big {
+        return open(OpenReason::NoEvidence, failure.unwrap_or_default());
     }
     if let Some((steps, weights)) = derivation::produce(goal, definitions) {
         let cert = Certificate {
@@ -1238,7 +1283,11 @@ fn witness_with(
     let (branches, omitted) = matrices(translation, definitions, goal)?;
     branches
         .iter()
-        .map(|rows| if prepared { search::refute_wide(rows) } else { search::refute(rows) })
+        .map(|rows| match translation {
+            Translation::LiftedProducts => simplex::refute(rows),
+            _ if prepared => search::refute_wide(rows),
+            _ => search::refute(rows),
+        })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
             omitted.map_or_else(

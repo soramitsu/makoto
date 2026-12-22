@@ -1,7 +1,8 @@
 //! [0.2] Whether a program uses any construct of the services profile (`kotowari/03-core.md`
 //! §6). A program that uses none is emitted by exactly the 0.1 paths, byte for byte. A
-//! program that uses one retains the 0.2 runtime conventions. Only functions
-//! with 0.1 shapes remain eligible for guarded scalar slice bounds hoisting.
+//! program that uses one retains the 0.2 runtime conventions. A loop with only 0.1 shapes
+//! remains eligible for the release loop rewrites, whatever surrounds it.
+use crate::walk;
 use makoto_core::*;
 
 pub(crate) fn uses_02(program: &Program) -> bool {
@@ -35,6 +36,52 @@ pub(crate) fn func_02(f: &Func) -> bool {
         || ty_02(&f.ret)
         || f.locals.iter().any(|l| !l.ghost && ty_02(&l.ty))
         || f.body.as_deref().is_some_and(block_02)
+}
+
+/// Whether a loop has only 0.1 statements and every value it names has a 0.1 type.
+/// The function and the program can use 0.2 constructs elsewhere.
+pub(crate) fn plain_loop(p: &Program, f: &Func, head: &[Stmt], body: &[Stmt]) -> bool {
+    if f.partial || f.clear_registers || block_02(head) || block_02(body) {
+        return false;
+    }
+    let plain = |id: LocalId| f.locals.get(id.index()).is_some_and(|l| plain_type(p, &l.ty));
+    [head, body].into_iter().all(|block| {
+        walk::walk(block, &mut |stmt, _| {
+            let mut known = match &stmt.kind {
+                StmtKind::Let { dst, .. }
+                | StmtKind::BoundsCheck { dst, .. }
+                | StmtKind::Call { dst: Some(dst), .. } => plain(*dst),
+                StmtKind::Switch { arms, .. } => arms.iter().all(|arm| match arm.pattern {
+                    Pattern::Some(Some(id)) => plain(id),
+                    _ => true,
+                }),
+                _ => true,
+            };
+            walk::inputs(stmt, |id, _| known &= plain(id));
+            known.then_some(())
+        })
+        .is_some()
+    })
+}
+
+/// A 0.1 type through its nominal definitions, which a type alone does not show.
+fn plain_type(p: &Program, ty: &Ty) -> bool {
+    if ty_02(ty) {
+        return false;
+    }
+    match ty {
+        Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => match p.types.get(id.index()) {
+            Some(def) if !type_02(def) => match def {
+                TypeDef::Struct(s) => s.fields.iter().all(|f| plain_type(p, &f.ty)),
+                TypeDef::Refine(r) => plain_type(p, &r.base),
+                TypeDef::Enum(_) => true,
+            },
+            _ => false,
+        },
+        Ty::Array(t, _) | Ty::Slice(t) => t.is_scalar(p) && plain_type(p, t),
+        Ty::Option(t) => plain_type(p, t),
+        _ => true,
+    }
 }
 
 fn block_02(block: &[Stmt]) -> bool {

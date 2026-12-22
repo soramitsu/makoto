@@ -9,7 +9,7 @@ open EvidenceSource EvidenceReplay EvidenceWire
 inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
-  | map_cancel | map_updates | record_concat
+  | map_cancel | map_updates | record_concat | big_integers
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -36,6 +36,7 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = mapCancel ∧ flag then some .map_cancel
     else if actual = mapUpdates ∧ flag then some .map_updates
     else if actual = recordConcat ∧ flag then some .record_concat
+    else if actual = bigIntegers ∧ flag then some .big_integers
     else if actual = expected then some (if flag then .prepared else .original)
     else none
   else if expected = profile ∧ actual = expected ∧ !flag then some .original
@@ -62,6 +63,7 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .map_cancel ↔ p = profile4 ∧ q = mapCancel ∧ flag = true) ∧
     (select p q flag = some .map_updates ↔ p = profile4 ∧ q = mapUpdates ∧ flag = true) ∧
     (select p q flag = some .record_concat ↔ p = profile4 ∧ q = recordConcat ∧ flag = true) ∧
+    (select p q flag = some .big_integers ↔ p = profile4 ∧ q = bigIntegers ∧ flag = true) ∧
     (select p q flag = some .prepared ↔ p = profile4 ∧ q = profile4 ∧ flag = true) ∧
     (select p q flag = some .original ↔ (p = profile ∨ p = profile4) ∧ q = p ∧ flag = false) := by
   cases flag <;> by_cases rule : p = profile4
@@ -110,6 +112,8 @@ theorem selected (p q : String) (flag : Bool) :
     · subst q; simp (config := { decide := true })
     by_cases record_concat : q = recordConcat
     · subst q; simp (config := { decide := true })
+    by_cases big_integers : q = bigIntegers
+    · subst q; simp (config := { decide := true })
     simp [select, *]
   · simp [select,rule]
 
@@ -142,6 +146,7 @@ structure Prepare (G : Type) where
   map_cancel : G → Option G
   map_updates : G → Option G
   record_concat : G → Option G
+  big_integers : G → Option G
 
 /-- The profile selects the input to preparation. Only the symbolic route
 may use the extra hypotheses of the original, digest-bound obligation. -/
@@ -171,6 +176,7 @@ def prepare (p : Prepare G) (g : G) : Mode → Option G
   | .map_cancel => p.map_cancel g
   | .map_updates => p.map_updates g
   | .record_concat => p.record_concat g
+  | .big_integers => p.big_integers g
 
 def target (p : Prepare G) (g : G) (m : Mode) : Option G :=
   prepare p (input p g m) m
@@ -223,13 +229,20 @@ theorem conflicting_routes (p : Prepare G) (g : G) (m : Mode)
   have impossible := (c rfl hc).symm.trans (d rfl hm)
   contradiction
 
-/-- Model successful replay. The post-routing checker still compares all
-four fields, canonical bytes, branch counts and arithmetic witnesses. -/
+/-- Whether a certificate multiplies rows, by its translation, a component or a step. -/
+def lifted (c : Cert) : Bool :=
+  c.translation == .liftedProducts || c.parts.contains .liftedProducts ||
+    c.steps.contains (.by .liftedProducts)
+
+/-- Model successful replay. Only the big integer route admits lifted products. The
+post-routing checker still compares all four fields, canonical bytes, branch counts and
+arithmetic witnesses. -/
 def replay (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
     (kernel : Matrix → Weights → Bool) (e : Expected) (g : G) (bytes : Bytes) : Option Unit := do
   let c ← read bytes
   let m ← select e.profile c.profile c.prepared
   authorize e.profile p g m
+  guard (m = .big_integers ∨ lifted c = false)
   let goal ← target p g m
   accept read canonical r kernel {e with profile := c.profile} goal bytes
 
@@ -239,10 +252,11 @@ theorem routed (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
     ∃ c : Cert, ∃ m goal bs, select e.profile c.profile c.prepared = some m ∧ target p g m = some goal ∧
       (e.profile = profile4 → p.contractCases g = true → m = .contracts) ∧
       (e.profile = profile4 → p.contractModels g = true → m = .models) ∧
+      (lifted c = true → m = .big_integers) ∧
       c.base = e.base ∧ c.id = e.id ∧ c.goal = e.goal ∧
       Accepted read canonical r kernel {e with profile := c.profile} goal bytes c bs := by
   simp only [replay, bind, Option.bind_eq_some_iff] at ok
-  obtain ⟨c,decoded,m,route,⟨⟩,guarded,goal,prepared,ok⟩ := ok
+  obtain ⟨c,decoded,m,route,⟨⟩,guarded,⟨⟩,products,goal,prepared,ok⟩ := ok
   obtain ⟨other,bs,checked⟩ := accepted _ _ _ _ _ _ _ ok
   have same : c = other := Option.some.inj (decoded.symm.trans checked.decoded)
   subst other
@@ -250,6 +264,9 @@ theorem routed (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
   have id := congrArg Expected.id checked.identity
   have statement := congrArg Expected.goal checked.identity
   obtain ⟨casesGuard,modelsGuard⟩ := (authorized _ _ _ _).mp guarded
-  exact ⟨c,m,goal,bs,route,prepared,casesGuard,modelsGuard,base,id,statement,checked⟩
+  have only : lifted c = true → m = .big_integers := by
+    intro uses
+    simpa [guard,uses] using products
+  exact ⟨c,m,goal,bs,route,prepared,casesGuard,modelsGuard,only,base,id,statement,checked⟩
 
 end NativeProof.EvidencePreparation

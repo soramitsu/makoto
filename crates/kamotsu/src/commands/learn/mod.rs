@@ -91,6 +91,12 @@ pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     if args.iter().any(|flag| flag == "--evaluate") {
         return exact::evaluate(ctx, args);
     }
+    if args.first().is_some_and(|flag| flag == "--inspect") {
+        let [_, file] = args else {
+            return Err("--inspect takes one file from --minimize --save".into());
+        };
+        return Ok(minimize::inspect(ctx, Path::new(file)));
+    }
     if args.iter().any(|flag| flag == "--minimize") {
         let options = options::Minimize::parse(args)?;
         Ok(minimize::run(ctx, &options).err().unwrap_or(SUCCESS))

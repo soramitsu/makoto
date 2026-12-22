@@ -1456,6 +1456,17 @@ fn libraries_refuse_partial_effectful_and_heap_typed_exports() {
     let mut heap_param = export();
     heap_param.param("v", Ty::Vec(bx(u8t())), ParamMode::Ref);
     assert!(refuse(heap_param.finish(vec![ret_unit()])).contains("own heap or runtime storage"));
+    // Drop glue ignores a borrowed element, but a foreign caller must still build it.
+    for (element, mode) in [
+        (Ty::Vec(bx(u8t())), ParamMode::Ref),
+        (Ty::Vec(bx(u8t())), ParamMode::RefMut),
+        (Ty::Option(bx(Ty::Box(bx(u64t())))), ParamMode::Ref),
+        (Ty::Atomic(bx(u64t())), ParamMode::Ref),
+    ] {
+        let mut elements = export();
+        elements.param("v", Ty::Slice(bx(element)), mode);
+        assert!(refuse(elements.finish(vec![ret_unit()])).contains("own heap or runtime storage"));
+    }
     let mut network = export();
     network.uses(Effect::Net);
     assert!(refuse(network.finish(vec![ret_unit()])).contains("effect other than"));

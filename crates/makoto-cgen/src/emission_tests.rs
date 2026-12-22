@@ -20,6 +20,9 @@ mod rust_inline;
 mod saturating;
 mod scalar_order;
 mod scalar_select;
+mod cursor_bounds;
+mod plain_loops;
+mod stream_prefix;
 mod window_guards;
 mod zero_product;
 

@@ -297,6 +297,10 @@ fn compare(
     out.line(format!("{i} += {advance};"));
 }
 
+pub(super) fn is_grouped_comparison(f: &Func, head: &[Stmt], cond: &Operand, body: &[Stmt]) -> bool {
+    recognize(f, head, cond, body).is_some()
+}
+
 impl Function<'_, '_> {
     pub(super) fn compare_slice_groups(
         &mut self,

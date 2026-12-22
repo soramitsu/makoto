@@ -89,7 +89,7 @@ def binding_controls(fixtures):
     # occurrence. Test the two versions and each prepared subprofile separately.
     for name in ("direct", "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-crypto", "v4-constructor", "v4-data", "v4-records",
                  "v4-finite", "v4-equality", "v4-sequences", "v4-contracts", "v4-models", "v4-symbolic", "v4-closed_store", "v4-record_paths", "v4-structural_wf",
-                 "v4-fold_step", "v4-map_cancel", "v4-map_updates", "v4-record_concat"):
+                 "v4-fold_step", "v4-map_cancel", "v4-map_updates", "v4-record_concat", "v4-big_integers"):
         cert = json.loads(fixtures[name].read_bytes())
         profile = identity.PROFILE if name == "direct" else identity.PROFILE_4
         goal = {"id": cert["id"], "goal": cert["goal"]}
@@ -170,6 +170,7 @@ def compare(work, archives, lean_path):
                  "v4-models", "v4-models-tree", "v4-models-pruned", "v4-models-parts",
                  "v4-symbolic", "v4-symbolic-tree", "v4-symbolic-pruned", "v4-symbolic-parts",
                  "v4-record_concat", "v4-record_concat-tree", "v4-record_concat-pruned", "v4-record_concat-parts",
+                 "v4-big_integers", "v4-big_integers-tree", "v4-big_integers-pruned", "v4-big_integers-parts",
                  "v4-prepare-pruned", "v4-contiguous-tree"):
         if verdicts[name] != "true":
             raise ValueError(f"canonical fixture refused: {name}")

@@ -12,7 +12,8 @@ private def selectors : List Selector :=
    .copyStep, .pruned, .grounded, .concreteEncodings, .wordCases, .caseComponents,
    .integerRelations, .predicateFacts, .functionBounds, .boundedWords, .tree, .sliced,
    .integerCuts, .focusedCuts, .control, .finiteRange, .invertedCases, .contractCases,
-   .discreteCases, .discreteRanges, .affine, .arithmeticClasses, .affineClasses]
+   .discreteCases, .discreteRanges, .affine, .arithmeticClasses, .affineClasses,
+   .liftedProducts]
 
 def selector (name : String) : Option Selector :=
   selectors.find? fun s => selectorName s == name

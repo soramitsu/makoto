@@ -75,7 +75,10 @@ and produces an Ofuda.
 | `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
 | `kamotsu learn --examples FILE [--as M::G] [--max-error N] [--architecture FAMILY] [--optimize OBJECTIVE] [--out DIR]` | fit labeled JSON rows, generate a checked library or use a named target, and compare the emitted function against every row ([table format](../docs/learn.md#learn-from-input-and-output-examples)) | yes |
 | `kamotsu learn --item M::F [--as M::G] (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--hidden-width auto\|N] [--samples N \| --inputs FILE] [--probes N] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, generate a function or replace a named body, check its sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
-| `kamotsu learn --item M::F --minimize [--probes N] [--at-most VALUE] [--bounds JSON \| --inputs FILE]` | search for a low measured integer result and report the best observed input. A missed threshold returns status 1 with the incumbent. See [input domains and limits](../examples/learn-minimize/README.md). | yes |
+| `kamotsu learn --item M::F [--as M::G] [--max-error N] [--samples N \| --inputs FILE] [--bounds JSON] [--probes N] [--out DIR]` | in a 0.2 package, learn a function over `BigInt`, `BigUint` or integers beyond 32 bits. Without `--max-error`, only a model with zero error on every checked row is accepted ([exact learning](../docs/learn.md#learn-with-integers-of-any-size)) | yes |
+| `kamotsu learn --evaluate --item M::F [--as M::G [--model DIR] [--max-error N]] (--input ROW \| --inputs FILE)` | print the exact outputs of a function on new inputs, or compare it with a learned function. An error above `--max-error` returns status 1 | yes |
+| `kamotsu learn --item M::F --minimize [--probes N] [--at-most VALUE] [--bounds JSON \| --inputs FILE] [--guide M::G] [--save FILE] [--resume FILE]` | search for a low measured integer result and report the best observed input. A missed threshold returns status 1 with the incumbent. `--guide` names an approximation that may propose inputs. See [input domains and limits](../examples/learn-minimize/README.md) | yes |
+| `kamotsu learn --inspect FILE` | print the measurements and the best result of a saved search | yes |
 | `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
@@ -102,11 +105,26 @@ integers. When any coordinate or the result uses a big type, each `null`
 endpoint in `--bounds` takes the corresponding type limit. Missing limits
 leave the range open. Quote large decimal coordinates in JSON bounds and
 `--inputs` rows. The plain decimal `--at-most` threshold is compared exactly
-against measured outputs. A finite budget can miss the global minimum.
-The fixed-width synthesis modes retain their own type limits.
+against measured outputs. A finite budget can miss the global minimum. The
+report claims a global minimum only if every input was measured or no value
+of the return type is lower.
 
 The interpreter measures the original objective at every probe. Native
-executables use the runtime of §11.6.
+executables use the runtime of §11.6. `--save` writes the measured inputs and
+costs as decimal strings under `makoto.learn.observations.v1`. `--resume`
+rejects a file whose function, types or rows do not match, measures the best
+saved input again and stops if the cost differs. A guide only proposes
+inputs. Its outputs never enter the result.
+
+**Exact learning (0.2).** `learn --item` and `learn --examples` also accept
+`BigInt`, `BigUint` and quoted integers. Samples, coefficients, errors and
+the serialized model stay exact integers or rationals. The generated function
+passes the ordinary checks of its package. `learn.json` keeps the largest
+error on the checked rows apart from a bound for all inputs, which it reports
+as proved only after the checker has replayed that proof. Measured and
+evaluated functions must be total and pure. They can be private and need no
+contract. The neural, tree and superoptimizing modes keep the integer widths
+of their own sections.
 
 Component binaries usable on their own: `makotoc` (`check`, `emit-core`, `emit-c`,
 `obligations`, `run` on a package) and `saniwa` (`check <base> <goal-id> <evidence>`, where
@@ -854,6 +872,11 @@ entry. Recursive and effectful functions are omitted. A recognized unsigned
 byte comparison also provides `ordering_SYMBOL`, which returns Rust's
 `core::cmp::Ordering` directly. The original entry returns its usual rank
 in 0 through 2. Checked mode has no inline output.
+
+A loop that compares two byte streams inside the borrowed slices can skip
+their common prefix, as in a release C library (§7.1). The skip uses slice
+ranges that it has checked against the lengths. A stream that would leave
+its slice skips nothing, so the original loop panics at the same subscript.
 
 The inline emitter also recognizes the length of a common byte prefix.
 Both shared slices must be scanned from zero with the same unit-step
@@ -2105,6 +2128,22 @@ The emitter is kept small enough to inspect, and obeys:
   the first and last bytes cover that span. Any overlap has already compared equal before
   the second read. An empty span needs no data pointer. Checked builds and
   standalone executables retain the source loop.
+- **Byte ranges.** A release library can skip the common prefix of two byte
+  streams before the loop that compares them. The streams can be ranges of one
+  buffer, or of slices, arrays and vectors in local values and struct fields.
+  The [analysis](../crates/makoto-cgen/src/stream_prefix.rs) evaluates one
+  iteration for two equal bytes. That iteration may only move each cursor by one
+  and must end closer to every limit that it tests. Both subscripts must advance
+  by one. The analysis then evaluates a smaller and a larger left byte. Neither
+  may continue the loop. The smallest distance to a limit at the entry gives
+  the number of bytes to compare. The comparison runs only if both ranges lie
+  within their sequences. It reads whole words inside those ranges and uses
+  `memcmp` to order more than 32 bytes. If a difference returns constants or the
+  position without other effects, the function returns immediately. Otherwise
+  the cursors move to the first difference. They also do so in a function that
+  releases big integers at its exit. The original loop always follows. It
+  runs the remaining iterations, including those of a range that leaves its
+  sequence. Checked builds and standalone executables retain the source loop.
 - **Checked signed addition.** Release libraries recognize a complete Core
   helper taking two same-width signed values and a mutable output. For a
   positive second operand `b`, the helper rejects `a > MAX - b`. For a
@@ -2163,6 +2202,25 @@ The emitter is kept small enough to inspect, and obeys:
   preserves the cursor. A failing comparison selects the original ordered loop,
   including its per-access checks. Array offsets computed inside the loop keep their
   original evaluation order.
+- **Cursor bounds.** Release C can also check a subscript once at the entry when its
+  check depends on the data of earlier iterations. The
+  [analysis](../crates/makoto-cgen/src/cursor_bounds.rs) follows each path through an
+  iteration without nested loops and applies to borrowed slices. The middle of a halved
+  search interval stays below the end of the interval, so the first end has to fit the
+  slice. The subscript can add a fixed offset and scale the middle by a constant. A cursor
+  that advances by at most one, and on no path further than the cursors in the loop head
+  together, stays within the distance from those cursors to their limits. That distance
+  at the entry has to fit behind the cursor. This covers a filter that appends each
+  element at most once, and a merge or intersection. A failing condition selects the
+  original loop with its per-access checks. Other cursors keep their checks, which the
+  processor predicts. An entry test would slow short loops.
+- **Loops in 0.2 programs.** The loop forms above depend on the statements and types of
+  the loop itself. A loop with only 0.1 statements and values compiles in the same way
+  if another part of the program uses a 0.2 construct. Loops that contain `break`,
+  `continue`, wide integers, tuples, payload enums or subslices keep the 0.2 lowering,
+  apart from the skip of a common byte prefix. Automatic parallelization and bulk
+  kernels apply to 0.1 programs only. In a 0.2 program the C compiler can still
+  vectorize the guarded form of a pointwise map.
 - **Automatic parallelization.** A pointwise map reads only its own input elements and
   loop-invariant scalars and writes a distinct output element. The native back end
   recognizes such loops in Core. Contiguous fills of at least 512 bytes can use a
@@ -2850,7 +2908,8 @@ incremental route for calling proved kernels from existing native programs (D-19
   value or by loan, and slices. Results may additionally own heap values (`Vec`, `String`,
   `Box`, and enums and structs containing them). Heap-typed parameters are refused,
   because a foreign caller cannot build a Makoto heap value with the right allocator and
-  invariants. Inputs arrive as slices.
+  invariants. This includes a slice whose elements own heap storage, such as
+  `&[Vec<u8>]`. Inputs arrive as slices of plain values.
 - **New layouts in the header.** The layouts of §11.6, named in the same namespace:
   `makoto_<pkg>_vec_<T>`, `makoto_<pkg>_box_<T>`, `makoto_<pkg>_e<k>` for payload enums
   (tag and union), and `unsigned __int128` / `__int128`, which match Rust's `u128` and

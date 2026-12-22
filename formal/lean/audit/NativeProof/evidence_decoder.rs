@@ -231,6 +231,10 @@ mod audit_decoder {
             record(format!("record_concat({g})"));
             Ok(*g + 1700)
         }
+        pub(super) fn prepare_big_integers(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("big_integers({g})"));
+            Ok(*g + 2300)
+        }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));
             Ok(*g + 600)
@@ -272,7 +276,7 @@ mod audit_decoder {
     ) -> Result<(Branches, Option<String>), String> {
         let selector = serde_json::to_value(t).unwrap();
         record(format!("leaf({g},{})", selector.as_str().unwrap()));
-        if matches!(t, Translation::Direct) {
+        if matches!(t, Translation::Direct | Translation::LiftedProducts) {
             return Ok((vec![vec![vec![*g as i128]]], None));
         }
         if matches!(t, Translation::Expanded) {

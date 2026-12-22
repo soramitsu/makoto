@@ -3,6 +3,7 @@
 //! here: atomic propositions take their real truth values, integer atoms their
 //! real values, and other observed data values an injective integer encoding
 //! within their carrier. No distinctness is asserted for different expressions.
+use super::lifted::Products;
 use super::{
     cases, conditionals, context, division, instantiate, lower, premises, quantifiers, Branches,
 };
@@ -21,6 +22,8 @@ struct Pass<'a> {
     facts: Vec<Hyp>,
     app: Vec<Observation>,
     fuel: usize,
+    /// The monomials of nonlinear products, for the lifted translation only.
+    products: Option<Products>,
 }
 
 struct Observation {
@@ -130,6 +133,44 @@ impl Pass<'_> {
         });
         Ok(v)
     }
+    /// A factor of a product as a linear form over named atoms. A conditional or a quotient
+    /// takes a name of its own, with an equation to the named expression.
+    fn factor(&mut self, t: &Term, d: usize) -> R<Term> {
+        let value = self.data(t, d)?;
+        if self.products.as_mut().is_some_and(|p| p.linear(&value).is_some()) {
+            return Ok(value);
+        }
+        self.named(t, value)
+    }
+    fn named(&mut self, t: &Term, value: Term) -> R<Term> {
+        let (v, fresh) = self.atom(t, false)?;
+        if fresh {
+            self.facts.push(Hyp { term: eq(v.clone(), value), origin: "named factor".into() });
+        }
+        Ok(v)
+    }
+    /// Expand a product of linear forms over monomials with shared names. A product past the
+    /// degree or size of a polynomial multiplies the names of its factors.
+    fn product(&mut self, a: &Term, b: &Term, d: usize) -> R<Term> {
+        let (x, y) = (self.factor(a, d)?, self.factor(b, d)?);
+        let mut expanded = self.products.as_mut().and_then(|p| p.multiply(&x, &y));
+        if expanded.is_none() {
+            let (x, y) = (self.named(a, x)?, self.named(b, y)?);
+            expanded = self.products.as_mut().and_then(|p| p.multiply(&x, &y));
+        }
+        let expanded = expanded.ok_or(LIMIT)?;
+        for (_, bv) in &expanded.fresh {
+            if self.binders.len() >= 128 {
+                return Err(LIMIT.into());
+            }
+            self.binders.push(GoalBinder {
+                bv: bv.clone(),
+                carrier: Carrier::Int,
+                source: "product of observed expressions".into(),
+            });
+        }
+        Ok(expanded.term)
+    }
     fn data(&mut self, t: &Term, d: usize) -> R<Term> {
         self.tick(d)?;
         Ok(match t {
@@ -150,6 +191,7 @@ impl Pass<'_> {
             {
                 infix(Op::Mul, self.data(a, d + 1)?, self.data(b, d + 1)?)
             }
+            Term::Infix(Op::Mul, a, b) if self.products.is_some() => self.product(a, b, d + 1)?,
             Term::Ite(c, a, b) | Term::CIte(_, c, a, b) => Term::Ite(
                 Box::new(self.prop(c, d + 1)?),
                 Box::new(self.data(a, d + 1)?),
@@ -215,6 +257,8 @@ impl Pass<'_> {
                 let b = self.prop(b, d + 1)?;
                 ukehi::term::and(imp(c.clone(), a), imp(not(c), b))
             }
+            // Quantified propositions stay opaque. `lifted.rs` depends on this: a product of
+            // bound variables has no single value, so it must never receive a monomial.
             _ => self.observed(t, true, d)?,
         })
     }
@@ -228,6 +272,20 @@ pub(super) fn matrices(
 }
 
 pub(super) fn prepare(source: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(source, definitions, None).map(|(goal, _)| goal)
+}
+
+/// The abstraction with each product of observed expressions expanded into monomials.
+pub(super) fn prepare_products(source: &Goal, definitions: &DefinitionBodies) -> R<(Goal, Products)> {
+    let (goal, products) = prepare_with(source, definitions, Some(Products::default()))?;
+    Ok((goal, products.expect("requested above")))
+}
+
+fn prepare_with(
+    source: &Goal,
+    definitions: &DefinitionBodies,
+    products: Option<Products>,
+) -> R<(Goal, Option<Products>)> {
     let mut goal = source.clone();
     cases::simplify(&mut goal, &[])?;
     if goal.hyps.len() > 96 {
@@ -252,6 +310,7 @@ pub(super) fn prepare(source: &Goal, definitions: &DefinitionBodies) -> R<Goal> 
         facts: vec![],
         app: vec![],
         fuel: 32_768,
+        products,
     };
     let claim = pass.prop(&goal.claim, 0)?;
     let mut hyps = Vec::new();
@@ -269,7 +328,11 @@ pub(super) fn prepare(source: &Goal, definitions: &DefinitionBodies) -> R<Goal> 
     };
     conditionals::normalize(&mut out)?;
     division::normalize(&mut out)?;
-    Ok(out)
+    #[cfg(test)]
+    if let Some(products) = &mut pass.products {
+        products.observed = pass.numeric;
+    }
+    Ok((out, pass.products))
 }
 
 #[cfg(test)]

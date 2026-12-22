@@ -50,13 +50,14 @@ theorem accepted (hash : Bytes → Bytes) (kernel prelude definitions : Bytes) (
       select EvidenceSource.profile4 c.profile c.prepared = some m ∧
       (p.contractCases g = true → m = .contracts) ∧
       (p.contractModels g = true → m = .models) ∧
+      (lifted c = true → m = .big_integers) ∧
       target p g m = some goal ∧
       Accepted read canonical route invoke {e with profile := c.profile} goal bytes c bs := by
   obtain ⟨s,atPos,version,statement,inventory⟩ := original_at _ _ _ _ _ _ _ h
-  obtain ⟨c,m,goal,bs,mode,prepared,casesGuard,modelsGuard,base,id,digest,checked⟩ := routed _ _ _ _ _ _ _ ok
+  obtain ⟨c,m,goal,bs,mode,prepared,casesGuard,modelsGuard,products,base,id,digest,checked⟩ := routed _ _ _ _ _ _ _ ok
   rw [version] at mode
   exact ⟨c,s,m,goal,bs,by rw [id,atPos],digest.trans statement,base.trans inventory,mode,
-    casesGuard version,modelsGuard version,prepared,checked⟩
+    casesGuard version,modelsGuard version,products,prepared,checked⟩
 
 end NativeProof.ServiceReceipt
 

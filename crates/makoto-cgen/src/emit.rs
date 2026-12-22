@@ -16,6 +16,10 @@ mod slice_sum;
 mod slice_compare;
 #[path = "lexicographic.rs"]
 mod lexicographic;
+#[path = "stream_prefix.rs"]
+mod stream_prefix;
+#[path = "cursor_bounds.rs"]
+mod cursor_bounds;
 #[path = "rust_inline.rs"]
 pub(crate) mod rust_inline;
 #[path = "emit_02.rs"]
@@ -175,6 +179,14 @@ impl Code {
         self.line(format!("{prefix} {{"));
         self.depth += 1;
     }
+    /// Begin a block that only limits the scope of its names.
+    fn open(&mut self) {
+        self.line("{");
+        self.depth += 1;
+    }
+    fn lines(&mut self, text: &str) {
+        text.lines().for_each(|line| self.line(line));
+    }
     fn end(&mut self) {
         self.depth -= 1;
         self.line("}");
@@ -235,7 +247,7 @@ pub(super) fn translation_unit_inner(
     let table_bindings: Vec<_> = program
         .fns
         .iter()
-        .map(|f| if profile_02 { Default::default() } else { table_pool.bind(f) })
+        .map(|f| if profile_02 && crate::profile::func_02(f) { Default::default() } else { table_pool.bind(f) })
         .collect();
     let mut host_ops = BTreeSet::new();
     for f in &program.fns {
@@ -417,7 +429,8 @@ pub(super) fn translation_unit_inner(
         }
         // Hosted libraries have C11 memcmp. The standalone recipes have their
         // own fixed import sets, and checked builds keep the original sites.
-        if library.is_some() && mode == Mode::Release && !profile_02
+        if library.is_some() && mode == Mode::Release
+            && (!profile_02 || !crate::profile::func_02(func))
             && route.is_none() && count == 0 && !projected && lexicographic::emit(&mut code, func, body)
         {
             code.end();
@@ -531,6 +544,7 @@ pub(super) fn translation_unit_inner(
             extra: &mut extra,
             loops: Vec::new(),
             owned: Vec::new(),
+            library: library.is_some(),
         };
         emitter.enter(body)?;
         emitter.block(body)?;
@@ -732,6 +746,9 @@ pub(super) fn translation_unit_inner(
             algorithms.push_str(include_str!("sha256/byte_pair.c"));
         }
     }
+    if ["mk_order_bytes(", "mk_same_bytes(", "mk_shared_bytes("].iter().any(|name| code.text.contains(name)) {
+        algorithms.push_str(stream_prefix::PRELUDE);
+    }
     if needs_unroll {
         algorithms.push_str(include_str!("unroll.h"));
     }
@@ -875,10 +892,13 @@ fn public_functions<'a>(
 /// [0.2] C0722: what `emit-c --library` cannot export (`kotowari/05-toolchain.md` §11.3,
 /// §11.9). Every 0.1 public function passes.
 fn refuse_export(program: &Program, func: &Func) -> GenResult<()> {
-    let runtime_typed = |ty: &Ty| {
+    let owns = |ty: &Ty| {
         crate::drop_glue::owns_container(program, ty)
             || matches!(ty.base(program), Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_))
     };
+    // Drop glue stops at a slice because its owner releases the elements. A foreign caller
+    // would still have to build them.
+    let runtime_typed = |ty: &Ty| owns(ty) || matches!(ty.base(program), Ty::Slice(t) if owns(t));
     let reason = if func.name.name.contains('<') {
         "a generic function instance"
     } else if func.partial {
@@ -1150,6 +1170,7 @@ struct Function<'p, 'e> {
     loops: Vec<emit_02::LoopFrame>,
     /// The slots of managed types that this function releases at its exit.
     owned: Vec<LocalId>,
+    library: bool,
 }
 
 impl Function<'_, '_> {
@@ -1624,17 +1645,31 @@ impl Function<'_, '_> {
             StmtKind::While {
                 head, cond, body, unroll, ..
             } => {
+                // The recipes for executables admit only their fixed preludes.
+                if self.library && self.mode == Mode::Release && self.route.is_none() && self.fold.is_none() {
+                    if let Some(plan) = stream_prefix::analyze(self.program, self.func, head, cond, body) {
+                        self.skip_common_prefix(&plan, span)?;
+                        // Only a first difference or an out-of-range stream is left.
+                        return self.loop_02(stmt.site, head, cond, body, span);
+                    }
+                }
                 let unroll = *unroll || self.inferred_loop == Some(stmt.site);
+                // A folded body cannot return from inside a group of elements.
+                let plain = !self.profile_02
+                    || (self.fold.is_none()
+                        && crate::profile::plain_loop(self.program, self.func, head, body));
                 let scalar = |this: &mut Self| {
-                    if this.profile_02 {
-                        this.loop_02(stmt.site, head, cond, body, span)
-                    } else {
+                    if plain {
                         this.emit_loop(head, cond, body, span, unroll)
+                    } else {
+                        this.loop_02(stmt.site, head, cond, body, span)
                     }
                 };
-                if !self.range_guards {
+                if !self.range_guards && !plain {
                     return scalar(self);
                 }
+                // A 0.2 program keeps the guarded map. The C compiler vectorizes it with its
+                // own overlap test, and short maps avoid the startup cost of a bulk kernel.
                 if !self.profile_02 {
                     if let Some(plan) = crate::parallel_loops::LoopPlan::analyze(
                         self.func, head, cond, body, self.mode, Some(self.tables),
@@ -1643,22 +1678,32 @@ impl Function<'_, '_> {
                         return scalar(self);
                     }
                 }
-                if let Some(checks) = crate::range_checks::analyze(self.func, head, cond, body) {
-                    if let Some(guard) = &checks.guard {
-                        self.out.begin(&format!("if ({guard})"));
-                    }
-                    let previous = std::mem::replace(&mut self.in_range, checks.sites);
-                    scalar(self)?;
-                    self.in_range = previous;
-                    if checks.guard.is_some() {
+                let checks = crate::range_checks::analyze(self.func, head, cond, body);
+                // A specialized loop has its own guards and leaves a short scalar tail.
+                if plain
+                    && self.mode == Mode::Release
+                    && self.route.is_none()
+                    && !is_grouped_count(self.func, head, cond, body)
+                    && !slice_compare::is_grouped_comparison(self.func, head, cond, body)
+                    && crate::byte_scan::recognize(self.func, head, cond, body).is_none()
+                {
+                    let covered = checks.as_ref().map(|c| c.sites.clone()).unwrap_or_default();
+                    if let Some((guard, sites)) = self.cursor_bounds(head, cond, body, &covered, span)? {
+                        let first = checks.as_ref().and_then(|c| c.guard.clone());
+                        let guards: Vec<_> = first.into_iter().chain([guard]).collect();
+                        self.out.begin(&format!("if ({})", guards.join(" && ")));
+                        let previous = std::mem::replace(&mut self.in_range, covered);
+                        self.in_range.extend(sites);
+                        scalar(self)?;
+                        self.in_range = previous;
                         self.out.end();
                         self.out.begin("else");
-                        scalar(self)?;
+                        self.guarded_loop(checks, scalar)?;
                         self.out.end();
+                        return Ok(());
                     }
-                    return Ok(());
                 }
-                scalar(self)?;
+                self.guarded_loop(checks, scalar)?;
             }
             StmtKind::Return { value } => {
                 let ret = match value {
@@ -1706,6 +1751,28 @@ impl Function<'_, '_> {
             | StmtKind::Drop { .. }
             | StmtKind::Spawn { .. }
             | StmtKind::WithLock { .. } => self.statement_02(stmt)?,
+        }
+        Ok(())
+    }
+
+    /// Select between a loop without the covered checks and the original loop.
+    fn guarded_loop(
+        &mut self,
+        checks: Option<crate::range_checks::RangeChecks>,
+        scalar: impl Fn(&mut Self) -> GenResult<()>,
+    ) -> GenResult<()> {
+        let Some(checks) = checks else { return scalar(self) };
+        if let Some(guard) = &checks.guard {
+            self.out.begin(&format!("if ({guard})"));
+        }
+        let previous = std::mem::replace(&mut self.in_range, checks.sites);
+        scalar(self)?;
+        self.in_range = previous;
+        if checks.guard.is_some() {
+            self.out.end();
+            self.out.begin("else");
+            scalar(self)?;
+            self.out.end();
         }
         Ok(())
     }

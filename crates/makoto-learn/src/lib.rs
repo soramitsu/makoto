@@ -57,6 +57,7 @@ pub mod minimize {
 
     // Reserve space for short runs without trusting an unbounded user budget.
     const INITIAL_CAPACITY: usize = 256;
+    const SEED: u64 = 0x6d616b6f746f;
 
     pub mod big;
 

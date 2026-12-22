@@ -44,11 +44,15 @@ commands:
                                      --as compares it with a learned function from this package or
                                      from the saved package DIR, exit 1 above --max-error
   learn --item MODULE::FN --minimize [--probes N] [--at-most VALUE]
-        [--bounds JSON | --inputs FILE] [--expect-review DIGEST]
+        [--bounds JSON | --inputs FILE] [--guide MODULE::FN] [--save FILE] [--resume FILE]
+        [--expect-review DIGEST]
                                      search for a low measured output in up to N calls (default 64)
                                      BigInt and BigUint inputs and costs can exceed 128 bits
                                      quote large JSON coordinates, pass --at-most in plain decimal
                                      for big integers, null bounds default to the type's endpoints
+                                     --save keeps every measurement, --resume adds up to N calls to
+                                     a saved search, --guide proposes inputs from an approximation
+  learn --inspect FILE               print the measurements and best result of a saved search
   learn --item MODULE::FN [--as MODULE::FN] --discover --samples N --max-error 0 [--out NEW-DIR]
                                      discover a computation graph from observed answers
   learn --item MODULE::FN [--as MODULE::FN] --learn-representation --samples N --max-error 0 [--out NEW-DIR]

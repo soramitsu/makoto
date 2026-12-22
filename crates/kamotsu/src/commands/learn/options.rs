@@ -103,6 +103,9 @@ pub(super) struct Minimize {
     pub at_most: Option<num_bigint::BigInt>,
     pub inputs: Option<PathBuf>,
     pub bounds: Option<Vec<[serde_json::Value; 2]>>,
+    pub guide: Option<QName>,
+    pub save: Option<PathBuf>,
+    pub resume: Option<PathBuf>,
 }
 
 // num-bigint also accepts underscores. Keep CLI coordinates and thresholds
@@ -116,10 +119,16 @@ pub(super) fn decimal(s: &str) -> Option<num_bigint::BigInt> {
 }
 
 impl Minimize {
+    /// Whether the search needs exact observations that can leave it.
+    pub fn traced(&self) -> bool {
+        self.guide.is_some() || self.save.is_some() || self.resume.is_some()
+    }
+
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let (mut item, mut probes, mut at_most, mut inputs) = (None, None, None, None);
         let mut minimize = false;
         let mut bounds = None;
+        let (mut guide, mut save, mut resume) = (None, None, None);
         let mut it = args.iter().map(String::as_str);
         while let Some(flag) = it.next() {
             let mut value = || {
@@ -148,6 +157,9 @@ impl Minimize {
                             .ok_or("--minimize --probes takes 1..=1024")?,
                     );
                 }
+                "--guide" if guide.is_none() => guide = Some(qualified(value()?)?),
+                "--save" if save.is_none() => save = Some(value()?.into()),
+                "--resume" if resume.is_none() => resume = Some(value()?.into()),
                 "--at-most" if at_most.is_none() => {
                     let s = value()?;
                     at_most =
@@ -169,6 +181,9 @@ impl Minimize {
             at_most,
             inputs,
             bounds,
+            guide,
+            save,
+            resume,
         })
     }
 }

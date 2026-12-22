@@ -1,6 +1,6 @@
 //! Inlinable release definitions from the same verified Core as the C library.
 //! Unsupported definitions have no entry. Consumers retain the C exports.
-use super::{bit_width, checked_add, lexicographic, public_functions, public_symbol, Code};
+use super::{bit_width, checked_add, lexicographic, public_functions, public_symbol, stream_prefix, Code};
 use crate::Mode;
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,7 +216,7 @@ fn function(
             decrement.emit(code, name);
         }
         if let Some(test) = predicate::comparison(f, body) {
-            let expr = Body(f, pending).expr(test)?;
+            let expr = Body(f, pending, program).expr(test)?;
             code.line("#[inline(always)]");
             code.line("#[allow(dead_code, unused_variables)]");
             code.begin(&format!(
@@ -351,7 +351,7 @@ fn function(
         for (i, local) in f.locals.iter().enumerate().skip(f.params.len()) {
             output.line(format!("let mut v{i}: {};", local_type(&local.ty)?));
         }
-        let mut emitter = Body(f, pending);
+        let mut emitter = Body(f, pending, program);
         if let Some((prefix, minimum)) = scalar_order::minimum(f, body) {
             emitter.block(output, prefix)?;
             minimum.emit(output);
@@ -361,7 +361,7 @@ fn function(
     }
     Some(())
 }
-struct Body<'a>(&'a Func, &'a mut BTreeSet<usize>);
+struct Body<'a>(&'a Func, &'a mut BTreeSet<usize>, &'a Program);
 impl Body<'_> {
     fn local(&self, id: LocalId) -> String {
         if self
@@ -448,6 +448,93 @@ impl Body<'_> {
             _ => None,
         }
     }
+    fn sum(&self, sum: &stream_prefix::Sum) -> Option<String> {
+        use stream_prefix::Term;
+        let mut text: Option<String> = None;
+        for (term, k) in &sum.terms {
+            let value = match term {
+                Term::Local(id) => match self.0.locals[id.index()].ty {
+                    Ty::Int(IntTy::Usize) => self.local(*id),
+                    _ => format!("({} as usize)", self.local(*id)),
+                },
+                Term::Length(p) => format!("{}.len()", self.sequence(p)?),
+                Term::Field(_) | Term::Middle(_) => return None,
+            };
+            text = Some(match (*k, text) {
+                (1, None) => value,
+                (1, Some(sum)) => format!("{sum}.wrapping_add({value})"),
+                (u64::MAX, Some(sum)) => format!("{sum}.wrapping_sub({value})"),
+                (k, None) => format!("{value}.wrapping_mul({k})"),
+                (k, Some(sum)) => format!("{sum}.wrapping_add({value}.wrapping_mul({k}))"),
+            });
+        }
+        Some(match (sum.constant, text) {
+            (n, None) => format!("{n}usize"),
+            (0, Some(sum)) => sum,
+            (n, Some(sum)) => format!("{sum}.wrapping_add({n})"),
+        })
+    }
+
+    /// Advance the cursors over equal bytes, or return at the first difference.
+    /// A stream that would leave its slice skips nothing and panics where it did before.
+    fn skip_common_prefix(&self, out: &mut Code, plan: &stream_prefix::Plan) -> Option<()> {
+        use stream_prefix::Exit;
+        out.open();
+        for (i, limit) in plan.limits.iter().enumerate() {
+            let (low, high) = (self.sum(&limit.low)?, self.sum(&limit.high)?);
+            let distance = if limit.ordered { "saturating_sub" } else { "wrapping_sub" };
+            let least = if i == 0 { String::new() } else { ".min(shared)".into() };
+            out.line(format!("let shared = {high}.{distance}({low}){least};"));
+        }
+        let mut guards = vec!["shared != 0".to_owned()];
+        let mut data = Vec::new();
+        for (name, stream) in ["left", "right"].into_iter().zip(&plan.streams) {
+            out.line(format!("let {name} = {};", self.sum(&stream.index)?));
+            let bytes = self.sequence(&stream.place)?;
+            if !plan.within(stream) {
+                guards.push(format!("{name} <= {bytes}.len() && shared <= {bytes}.len() - {name}"));
+            }
+            data.push(format!("&{bytes}[{name}..{name} + shared]"));
+        }
+        out.begin(&format!("if {}", guards.join(" && ")));
+        out.line(format!("let (a, b) = ({});", data.join(", ")));
+        let mut skipped = "shared";
+        match &plan.exit {
+            Exit::Constants([less, greater]) => {
+                let less = self.operand(&Operand::Const(less.clone()))?;
+                let greater = self.operand(&Operand::Const(greater.clone()))?;
+                if less == greater {
+                    out.lines(include_str!("stream_same.rs.txt"));
+                    out.line(format!("if !same(a, b) {{ return {less}; }}"));
+                } else {
+                    out.lines(include_str!("stream_order.rs.txt"));
+                    out.line("let order = order(a, b);");
+                    out.line(format!("if order.is_ne() {{ return if order.is_lt() {{ {less} }} else {{ {greater} }}; }}"));
+                }
+            }
+            Exit::Position(_) | Exit::Resume => {
+                skipped = "skipped";
+                out.lines(include_str!("stream_shared.rs.txt"));
+                out.line("let skipped = shared_prefix(a, b);");
+            }
+        }
+        for (cursor, step) in &plan.cursors {
+            let method = if *step == 1 { "wrapping_add" } else { "wrapping_sub" };
+            let cast = match self.0.locals[cursor.index()].ty {
+                Ty::Int(IntTy::Usize) => "",
+                _ => " as u64",
+            };
+            let cursor = self.local(*cursor);
+            out.line(format!("{cursor} = {cursor}.{method}({skipped}{cast});"));
+        }
+        if let Exit::Position(sum) = &plan.exit {
+            out.line(format!("if skipped < shared {{ return {}; }}", self.sum(sum)?));
+        }
+        out.end();
+        out.end();
+        Some(())
+    }
+
     fn block(&mut self, out: &mut Code, block: &[Stmt]) -> Option<()> {
         use StmtKind::*;
         for stmt in block {
@@ -510,6 +597,9 @@ impl Body<'_> {
                 While {
                     head, cond, body, ..
                 } => {
+                    if let Some(plan) = stream_prefix::analyze(self.2, self.0, head, cond, body) {
+                        self.skip_common_prefix(out, &plan)?;
+                    }
                     out.begin("loop");
                     self.block(out, head)?;
                     out.line(format!("if !{} {{ break; }}", self.operand(cond)?));

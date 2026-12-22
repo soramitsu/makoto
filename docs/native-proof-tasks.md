@@ -46,17 +46,57 @@ kamotsu --package libraries/norito proof-coverage
 cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
 ```
 
-No goals remain open in these fixtures. The first limitation for other
-objectives is symbolic arithmetic with coefficients outside the existing
-checker range. The [closed example evaluator](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
-has separate size and depth limits. Both types use the existing `Int`
+No goals remain open in these fixtures. Both types use the existing `Int`
 carrier and unchanged embedded kernel. The source proofs do not establish
 correctness of the C runtime or optimality of a finite search.
+
+Contracts with wider coefficients use the separate evidence identity
+[`makoto-linear/4-big-integers/1`](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02).
+The corpus below has 88 modules with literals up to 16,384 bits: shifted
+quadratics, distances, affine and piecewise functions, clamps, narrowing,
+division by literals and variables, loops, records, arrays and closed
+examples. On 2026-12-22 it replayed **299 of 301 obligations** on Apple
+ARM64, 89 of them under the new identity. The previous compiler replayed 210.
+Each of 109 false variants changes a literal by one, a sign, a bound or an
+operation. All 109 kept an obligation open.
+
+```sh
+cargo build --release --locked --offline -p kamotsu
+python3 -B formal/lean/audit/NativeProof/big_integer_corpus.py target/release/kamotsu
+cargo test --locked --offline -p kamotsu --lib native_proof::replay_tests::big_integers
+cargo test --locked --offline -p kamotsu --lib native_proof::lifted
+cargo test --release --locked --offline -p kamotsu --test big_integer_proofs
+```
+
+The ordinary search runs first, so goals that it closes keep their evidence.
+The seven fixtures, `learn-bigint`, the standalone standard libraries and the
+pinned Norito library kept every goal digest, evidence profile and
+translation of the previous compiler. Norito retired 448 billion
+instructions against 449 billion before, with the evidence cache off. The
+release test hides Lean, verifies the archive and compares a clean locked
+rebuild byte for byte. Eight of its 29 evidence objects have the new
+identity. The previous verifier, given that archive rebound to its own
+toolchain, accepted the other 21 and rejected those eight.
+
+The first open families are:
+
+- [ ] Products of three bounds. `x ≥ C → x³ ≥ C³` stays open. The lifted
+  rows multiply at most two premises, or a square and a premise.
+- [ ] A bound that needs the expansion of `(C + D)²` over two literals, such
+  as the largest square of an `i64` minus a wide constant. A relation between
+  constants names one product.
+- [ ] Bitwise operations on symbolic operands. They are opaque integers apart
+  from the bounds in the goal.
+- [ ] Goals that need both a product and the unfolding of a recursive
+  specification. State the unfolding as a lemma. A product with an uninterpreted
+  call, such as `(power(b, n) * b) * b == power(b, n) * (b * b)`, replays.
+- [ ] More than twelve independent wide literals, eight quotients or 64 columns
+  in one branch.
 
 The [standard module](../std/bigint/README.md) `std::bigint` replayed
 **194 of 194 obligations**. It proves integer powers by repeated squaring
 and the conversions to and from decimal text, with no assumptions. Its
-specifications avoid three shapes that this checker leaves open: a product
+specifications avoid three shapes that the general rules leave open: a product
 of a call and two factors, a quantified predicate over the digits, and
 division by a symbolic divisor. `raised(p, b, n)` carries the product as an
 argument, `decimal` returns −1 for an invalid digit, and `to_decimal`

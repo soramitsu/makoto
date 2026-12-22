@@ -6,19 +6,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ukehi::term::{Bid, Carrier, Op, Term};
 use ukehi::{DefinitionBodies, Goal};
 
-type Monomial = Vec<usize>;
+pub(super) type Monomial = Vec<usize>;
 #[derive(Clone, Default, Eq, PartialEq)]
-struct Poly(BTreeMap<Monomial, i128>);
+pub(super) struct Poly(pub(super) BTreeMap<Monomial, i128>);
 
 impl Poly {
-    fn coordinate(m: Monomial, c: i128) -> Self {
+    pub(super) fn coordinate(m: Monomial, c: i128) -> Self {
         let mut p = Self::default();
         if c != 0 {
             p.0.insert(m, c);
         }
         p
     }
-    fn add(&mut self, m: Monomial, coef: i128) -> Option<()> {
+    pub(super) fn add(&mut self, m: Monomial, coef: i128) -> Option<()> {
         let value = self.0.get(&m).copied().unwrap_or(0).checked_add(coef)?;
         if value == 0 {
             self.0.remove(&m);
@@ -27,13 +27,13 @@ impl Poly {
         }
         (self.0.len() <= 32).then_some(())
     }
-    fn sum(mut self, b: &Self, sgn: i128) -> Option<Self> {
+    pub(super) fn sum(mut self, b: &Self, sgn: i128) -> Option<Self> {
         for (m, n) in &b.0 {
             self.add(m.clone(), n.checked_mul(sgn)?)?;
         }
         Some(self)
     }
-    fn product(&self, b: &Self) -> Option<Self> {
+    pub(super) fn product(&self, b: &Self) -> Option<Self> {
         let mut p = Self::default();
         for (i, a) in &self.0 {
             for (j, b) in &b.0 {
@@ -48,7 +48,7 @@ impl Poly {
         }
         Some(p)
     }
-    fn negative(&self) -> Option<Self> {
+    pub(super) fn negative(&self) -> Option<Self> {
         Self::default().sum(self, -1)
     }
 }

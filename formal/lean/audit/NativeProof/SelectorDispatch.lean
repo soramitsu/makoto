@@ -45,6 +45,7 @@ def pinned : Selector → Route
   | .focusedCuts => .call "rounded::checked" "goal, definitions, Translation::Focused"
   | .arithmeticClasses => .call "congruence::arithmetic::matrices" "goal, definitions"
   | .affineClasses => .call "congruence::arithmetic::affine_classes" "goal, definitions"
+  | .liftedProducts => .call "lifted::matrices" "goal, definitions"
   | .recursive => .call "recursive::matrices" "definitions, goal"
   | .recursiveCore => .call "recursive::core" "definitions, goal"
   -- Frame and store observations.
