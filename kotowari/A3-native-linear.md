@@ -882,6 +882,22 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   The [list theorem and counterexamples](../formal/lean/audit/NativeProof/ContiguousSplice.lean)
   give the equations under these guards. Rust matching remains trusted. Evidence
   carries no alias, endpoint, source term or supplied equality.
+- **Reads after a conditional splice.** A prepared rules-2 certificate
+  `makoto-linear/4-joined-reads/1` in a `makoto-linear/4` package
+  regenerates the opened premises. Require an unconditional disjunction
+  `G ∨ H`. Under `G`, require `written = splice(old,lo,hi,reply)`,
+  `merged = written`, `0 ≤ lo ≤ hi ≤ len old` and `len reply = hi − lo`.
+  Under `H`, require `merged = old`. Each arm uses unconditional conjuncts
+  and conjunctions directly guarded by that arm. For a closed read
+  `get(merged,j)` assigned in an unconditional premise, establish
+  `j < lo` or `hi ≤ j` under `G` by following at most seven variable
+  equalities to additions of integer literals to the same base.
+  Add `get(merged,j) = get(old,j)` and run the ordinary preparation.
+  The matcher allows at most 192 unconditional conjuncts, 288 facts
+  per arm, 768 splice/read pairs and 96 distinct new equalities.
+  [The frame proof](../formal/lean/audit/S1/BlendCells.lean) allows
+  arbitrary reply elements. The Rust recognition of these premises
+  remains trusted. Evidence supplies only the ordinary replay payload.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
 - **Guarded push.** `makoto-linear/4-guarded-push/1` requires a prepared
   version 4 goal with a guarded sequence push. Project equal vectors to equal

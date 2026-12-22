@@ -14,11 +14,15 @@ open Forest (callSites binding exclusiveAt effect Roots State size Provenance)
 
 variable {bytes : CoreBytes.Bytes} {q : Shape} {v : Inventory} {p : Schema.Program}
 
-theorem checked (source : CoreBytes.Projected bytes decode q) (seen : Matches q v)
-    (safe : q.Safe) (posts : q.PostsOK) : Valid v.rows := by
+theorem guarded_checked (source : CoreBytes.Projected bytes decode q) (seen : Matches q v)
+    (safe : q.Guarded) (posts : q.PostsOK) : Valid v.rows := by
   obtain ⟨_,_,read,_⟩ := projected source
   rw [← seen.raw]
-  exact Shape.sufficient (bounded read) safe posts
+  exact Shape.Guarded.sufficient (bounded read) safe posts
+
+theorem checked (source : CoreBytes.Projected bytes decode q) (seen : Matches q v)
+    (safe : q.Safe) (posts : q.PostsOK) : Valid v.rows :=
+  guarded_checked source seen safe.guarded posts
 
 -- In the other direction, the five rows alone give the checked
 -- arithmetic of a leading loop for every admitted runtime coefficient.
@@ -55,12 +59,17 @@ structure Execution (bytes : CoreBytes.Bytes) (q : Shape) (v : Inventory)
   correct : q.Correct
   contracts : q.PostsOK
 
-theorem decoded_execution (source : CoreBytes.Projected bytes decode q)
-    (seen : Matches q v) (safe : q.Safe) (posts : q.PostsOK) :
+theorem guarded_execution (source : CoreBytes.Projected bytes decode q)
+    (seen : Matches q v) (safe : q.Guarded) (posts : q.PostsOK) :
     ∃ p, Execution bytes q v p := by
   obtain ⟨p,schema,shape,sites⟩ := connected source
-  exact ⟨p,schema,shape,seen,checked source seen safe posts,sites,sites.order seen,replay_fn shape sites,
-    Shape.correct (bounded shape) safe,posts⟩
+  exact ⟨p,schema,shape,seen,guarded_checked source seen safe posts,sites,sites.order seen,replay_fn shape sites,
+    Shape.Guarded.correct (bounded shape) safe,posts⟩
+
+theorem decoded_execution (source : CoreBytes.Projected bytes decode q)
+    (seen : Matches q v) (safe : q.Safe) (posts : q.PostsOK) :
+    ∃ p, Execution bytes q v p :=
+  guarded_execution source seen safe.guarded posts
 
 theorem Execution.postconditions (h : Execution bytes q v p)
     {t : Frame} {b : Roots} (out : State q.sizes t b) :
@@ -92,13 +101,18 @@ theorem Execution.initial (h : Execution bytes q v p) (oracle : Heap.Oracle) (cu
   rw [h.replayed]
   exact h.correct.initial len bytesOk small low pre pre' coeff
 
-theorem released (source : CoreBytes.Projected bytes decode q)
-    (seen : Matches q v) (safe : q.Safe) (posts : q.PostsOK) :
+theorem guarded_released (source : CoreBytes.Projected bytes decode q)
+    (seen : Matches q v) (safe : q.Guarded) (posts : q.PostsOK) :
     ∀ t, CoreBytes.Projected bytes decode t → t.Correct := by
   intro t read
   cases source.unique read
-  obtain ⟨_,run⟩ := decoded_execution source seen safe posts
+  obtain ⟨_,run⟩ := guarded_execution source seen safe posts
   exact run.correct
+
+theorem released (source : CoreBytes.Projected bytes decode q)
+    (seen : Matches q v) (safe : q.Safe) (posts : q.PostsOK) :
+    ∀ t, CoreBytes.Projected bytes decode t → t.Correct :=
+  guarded_released source seen safe.guarded posts
 
 theorem invalid (source : CoreBytes.Projected bytes decode q) (seen : Matches q v)
     (fail : ¬ Valid v.rows) : ¬ (q.Safe ∧ q.PostsOK) :=

@@ -1,3 +1,4 @@
+import BlendCells
 import BlendRunCode
 import DispatchRunGuard
 
@@ -129,20 +130,75 @@ theorem Seen.after_call {hist : List Test} (prior : Seen hist k a) (g : Call)
   · rw [Call.changed,if_neg (Ne.symm safe.1),if_neg (Ne.symm safe.2)]
   rfl
 
-theorem Seen.after_loop {hist : List Test} (prior : Seen hist k a) (body : Code)
+theorem absolute (r o t k : Nat) (a : Roots) :
+    takeYes r (k+o) t 0 a = takeYes r o t k a := by simp [takeYes]
+
+theorem Seen.across {hist : List Test} {ns : List Nat} {g : Call}
+    (prior : Seen hist 0 a) (fit : g.Fits ns k) (grant : Bool) (x : Int) :
+    Seen (Blend.across hist k g) 0 (if grant then g.changed k x a else a) := by
+  intro p hp
+  obtain ⟨mem,off⟩ := List.mem_filter.mp hp
+  obtain ⟨left,right⟩ := Bool.and_eq_true_iff.mp off
+  have initial := prior p mem
+  have preserved :
+      ((if grant then g.changed k x a else a) p.r)[p.o]? = (a p.r)[p.o]? := by
+    split
+    · rw [Call.changed]
+      split
+      · next h =>
+          have := outside_iff.mp left h
+          have := fit.1.1
+          exact List.getElem?_set_ne (by omega)
+      split
+      · next h =>
+          have := outside_iff.mp right h
+          have := fit.2.2.1
+          exact List.getElem?_set_ne (by omega)
+      rfl
+    rfl
+  simpa only [takeYes,Nat.zero_add,preserved] using initial
+
+theorem Seen.visit {hist : List Test} {body : Code}
+    (prior : Seen (retain hist body.writes) 0 a) :
+    Seen (retain hist body.writes) 0
+      (effect oracle x (body.attempts oracle x i j cs k cursor a) cursor a) := by
+  intro p hp
+  have off : body.writes p.r = false := by simpa using (List.mem_filter.mp hp).2
+  have eq := effect_off (oracle := oracle) (x := x)
+    (fun u m => Code.attempted (i := i) (j := j) (cs := cs) (k := k)
+      (oracle := oracle) (x := x) (cursor := cursor) (a := a) off (u := u) m)
+    (cursor := cursor) (a := a)
+  simpa only [takeYes,eq] using prior p hp
+
+theorem tour_preserved {visit : Visit} {inv : Roots → Prop} {p : Nat × Call → Prop}
+    (start : inv a)
+    (keep : ∀ k < i, ∀ c b, inv b → inv (effect oracle x (visit k c b) c b))
+    (each : ∀ k < i, ∀ c b, inv b → ∀ u ∈ visit k c b, p u) :
+    ∀ u ∈ tour oracle x visit i cursor a, p u := by
+  induction i generalizing cursor a with
+  | zero => simp [tour]
+  | succ i ih =>
+    intro u mem
+    rw [tour] at mem
+    rcases List.mem_append.mp mem with first | tail
+    · exact each i (by omega) _ _ start u first
+    exact ih (keep i (by omega) cursor a start) (fun k lt => keep k (by omega))
+      (fun k lt => each k (by omega)) u tail
+
+theorem Seen.after_loop {pos : Nat} {hist : List Test} (prior : Seen hist pos a) (body : Code)
     (f count : Nat) :
     let visit := fun u => body.attempts oracle x i j cs (index k u (cs f))
     let xs := tour oracle x visit count cursor a
-    Seen (retain hist body.writes) k (effect oracle x xs cursor a) := by
+    Seen (retain hist body.writes) pos (effect oracle x xs cursor a) := by
   apply prior.after
   intro r off
   apply effect_off
   exact tour_all (fun _ _ _ _ _ m => Code.attempted off m)
 
-theorem Seen.after_branch {hist : List Test} (prior : Seen hist k a) (y z : Code) (side : Bool) :
+theorem Seen.after_branch {pos : Nat} {hist : List Test} (prior : Seen hist pos a) (y z : Code) (side : Bool) :
     let xs := if side then y.attempts oracle x i j cs k cursor a
       else z.attempts oracle x i j cs k cursor a
-    Seen (retain hist (fun r => y.writes r || z.writes r)) k (effect oracle x xs cursor a) := by
+    Seen (retain hist (fun r => y.writes r || z.writes r)) pos (effect oracle x xs cursor a) := by
   apply prior.after
   intro r off
   rw [Bool.or_eq_false_iff] at off
@@ -152,37 +208,39 @@ theorem Seen.after_branch {hist : List Test} (prior : Seen hist k a) (y z : Code
   · exact Code.attempted off.1 mem
   exact Code.attempted off.2 mem
 
-theorem Code.within {band : Band} {hist : List Test}
+theorem Code.within {hist : List Test}
     (pre : i ≤ q.l) (pre' : j ≤ q.m) (coeff : q.Input cs)
-    (bounded : c.Bounded q.sizes.length q.factors.length) (fit : c.Accept q band hist)
-    (le : band.Has k) (seen : Seen hist k a) :
+    (bounded : c.Bounded q.sizes.length q.factors.length) (fit : c.Path q k hist)
+    (seen : Seen hist 0 a) :
     Within q.sizes (c.attempts oracle x i j cs k cursor a) := by
-  induction c generalizing k band hist cursor a with
+  induction c generalizing k hist cursor a with
   | done => simp [Within,attempts]
   | call g more ih =>
     rw [Bounded] at bounded
-    rw [Accept] at fit
+    rw [Path] at fit
     intro u mem
     rw [attempts] at mem
     rcases List.mem_cons.mp mem with rfl | tail
-    · exact ⟨bounded.1,fits_mono fit.1 le.2⟩
-    exact ih bounded.2 fit.2 le (seen.after_call g (oracle cursor) x) u tail
+    · exact ⟨bounded.1,fit.1⟩
+    exact ih bounded.2 fit.2 (seen.across fit.1 (oracle cursor) x) u tail
   | loop b cap f body rest h next =>
     rw [Bounded] at bounded
-    rw [Accept] at fit
+    rw [Path] at fit
     intro u mem
     simp only [attempts,List.mem_append] at mem
     rcases mem with hit | later
     · have high := Nat.le_trans (seed_mono b pre pre') fit.1
-      refine tour_all (p := fun v => v.2.Bounded q.sizes.length ∧ v.2.Fits q.sizes v.1) ?_ u hit
-      intro m lt c a'
+      refine tour_preserved (p := fun v => v.2.Bounded q.sizes.length ∧ v.2.Fits q.sizes v.1)
+        (inv := Seen (retain hist body.writes) 0) (seen.after fun _ _ => rfl)
+        (fun _ _ _ _ kept => kept.visit) ?_ u hit
+      intro m lt c a' kept
       obtain ⟨safe,valid⟩ := fit.2.1 (by omega)
-      have val := Band.eval safe le (show m < cap by omega) (coeff f bounded.2.1)
-      exact h bounded.2.2.1 valid val.2.2.2.2.2 Seen.empty
-    exact next bounded.2.2.2 fit.2.2 le (seen.after_loop body f (seed b i j)) u later
+      have val := Band.eval (k := k) safe ⟨Nat.le_refl _,Nat.le_refl _⟩ (show m < cap by omega) (coeff f bounded.2.1)
+      exact h bounded.2.2.1 (valid _ (Band.mem_points.mpr val.2.2.2.2.2)) kept
+    exact next bounded.2.2.2 fit.2.2 (seen.after_loop body f (seed b i j)) u later
   | branch root o t y z _ yes no next =>
     rw [Bounded] at bounded
-    rw [Accept] at fit
+    rw [Path] at fit
     obtain ⟨_,_,_,_,byes,bno,bnext⟩ := bounded
     intro u mem
     simp only [attempts,List.mem_append] at mem
@@ -190,16 +248,23 @@ theorem Code.within {band : Band} {hist : List Test}
     · cases eq : takeYes root o t k a with
       | true =>
         simp only [eq,if_true] at hit
-        exact yes byes (fit.2.1 (allows_ok seen eq)) le (seen.extend eq) u hit
+        have here := (absolute root o t k a).trans eq
+        exact yes byes (fit.2.1 (allows_ok seen here)) (seen.extend here) u hit
       | false =>
         simp only [eq,Bool.false_eq_true,if_false] at hit
-        exact no bno (fit.2.2.1 (allows_ok seen eq)) le (seen.extend eq) u hit
-    exact next bnext fit.2.2.2 le (seen.after_branch y z (takeYes root o t k a)) u later
+        have here := (absolute root o t k a).trans eq
+        exact no bno (fit.2.2.1 (allows_ok seen here)) (seen.extend here) u hit
+    exact next bnext fit.2.2.2 (seen.after_branch y z (takeYes root o t k a)) u later
+
+theorem Shape.Guarded.within (bounded : q.Bounded) (safe : q.Guarded)
+    (low : q.low ≤ i) (pre : i ≤ q.l) (pre' : j ≤ q.m) (coeff : q.Input cs) :
+    Within q.sizes (q.schedule oracle x i j cs cursor a) :=
+  Code.within pre pre' coeff bounded.2.2.2.2.2.1 (safe i (Band.mem_points.mpr ⟨low,pre⟩)) Seen.empty
 
 theorem Shape.within (bounded : q.Bounded) (safe : q.Safe)
     (low : q.low ≤ i) (pre : i ≤ q.l) (pre' : j ≤ q.m) (coeff : q.Input cs) :
     Within q.sizes (q.schedule oracle x i j cs cursor a) :=
-  Code.within pre pre' coeff bounded.2.2.2.2.2.1 safe ⟨low,pre⟩ Seen.empty
+  Shape.Guarded.within bounded safe.guarded low pre pre' coeff
 
 theorem Shape.untouched (root : r < q.sizes.length) (off : r ∉ cuts q.sizes.length q.code) :
     effect oracle x (q.schedule oracle x i j cs cursor a) cursor a r = a r := by

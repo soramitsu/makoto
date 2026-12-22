@@ -18,13 +18,13 @@ private def decimal (x : String) : Option Int := do
     return -Int.ofNat n
   | _ => return Int.ofNat (← Owned.decimal false x)
 
-private def ordinary (name : String) (f : Schema.Func) : Bool :=
+def ordinary (name : String) (f : Schema.Func) : Bool :=
   f.name.modName == "main" && f.name.name == name && !f.isPublic && !f.test &&
   !f.inlineAlways && !f.clearRegisters && !f.mayDiverge && f.contractCases.isEmpty &&
   f.traitContract.isNone && f.intrinsic.isNone && f.decreases.isEmpty && f.effects.isEmpty &&
   match f.ret with | .Unit => true | _ => false
 
-private def helper (f : Schema.Func) : Option (Nat × Nat) := do
+def helper (f : Schema.Func) : Option (Nat × Nat) := do
   let [⟨0,.RefMut⟩] := f.params | none
   let [⟨.Source "p" 0,.Slice (.Int .U8),false,false,_⟩,
        ⟨.Temp 0,.Int .Usize,false,false,_⟩] := f.locals | none
@@ -50,14 +50,14 @@ private def slot (i : Nat) : Schema.Spec → Bool
   | ⟨.Lift ⟨.Local j,.Int .I64,_⟩,.MathInt,_⟩ => i == j
   | _ => false
 
-private def limits (i : Nat) : Schema.Clause → Schema.Clause → Option Bounds
+def limits (i : Nat) : Schema.Clause → Schema.Clause → Option Bounds
   | ⟨⟨.Binary .Le ⟨.Int lo,.MathInt,_⟩ x,.Bool,_⟩,.Inline,_⟩,
     ⟨⟨.Binary .Le y ⟨.Int hi,.MathInt,_⟩,.Bool,_⟩,.Inline,_⟩ => do
     guard (slot i x && slot i y)
     return ⟨← decimal lo,← decimal hi⟩
   | _,_ => none
 
-private def post (n expect : Nat) : List Schema.Clause → Bool
+def post (n expect : Nat) : List Schema.Clause → Bool
   | [⟨⟨.Binary .Eq ⟨.SeqLen ⟨.View ⟨.Local 0,.Array (.Int .U8) m,_⟩,.Seq (.Int .U8),_⟩,
        .MathInt,_⟩ ⟨.Int size,.MathInt,_⟩,.Bool,_⟩,.Inline,_⟩,
      ⟨⟨.Binary .Eq ⟨.SeqIndex ⟨.View ⟨.Local 0,.Array (.Int .U8) k,_⟩,.Seq (.Int .U8),_⟩

@@ -19,15 +19,17 @@ def Complete (ns : List Nat) (oracle : Heap.Oracle) (x : Int) (code : Code)
     Delta ns.length lo (dst+code.slots) s t
 
 def BodyOK (ns : List Nat) (oracle : Heap.Oracle) (x : Int) (code : Code)
-    (dst i bound : Nat) (act : Nat → Action) (visit : Visit) (s : Frame) :=
-  ∀ k < i, ∀ t c b, State ns t b → Code.Free t (dst+8) code →
+    (dst i bound : Nat) (act : Nat → Action) (visit : Visit) (s : Frame) (inv : Roots → Prop) :=
+  ∀ k < i, ∀ t c b, inv b → State ns t b → Code.Free t (dst+8) code →
     Delta ns.length dst (dst+8+code.slots) s t → t dst = some (.num .usize k) →
     Complete ns oracle x code (dst+3) (dst+8) bound act (visit k c b) t c b
 
 theorem countdown_ok (site cursor : Nat)
     (base : State ns s a) (free : Code.Free s (dst+8) code) (idx : s dst = some (.num .usize i))
     (low : ns.length ≤ dst) (small : i < 2^64)
-    (each : BodyOK ns oracle x code dst i bound act visit s) :
+    (inv : Roots → Prop) (initial : inv a)
+    (keep : ∀ u < i, ∀ c b, inv b → inv (effect oracle x (visit u c b) c b))
+    (each : BodyOK ns oracle x code dst i bound act visit s inv) :
     let xs := tour oracle x visit i cursor a
     ∃ t, (∀ fuel inner, i < fuel → bound < inner →
       countdown site dst (act inner) fuel s cursor = some (t,cursor+xs.length)) ∧
@@ -54,13 +56,14 @@ theorem countdown_ok (site cursor : Nat)
     have reserved := free.keep (t := v) fun j _ _ => d.off j (by omega) (by omega)
     have advance := d.widen (p := dst) (q := dst+8+code.slots) (by omega) (by omega)
     obtain ⟨w,run,stored,vacant,frame⟩ :=
-      each k (by omega) v cursor a current reserved advance (if_pos rfl)
+      each k (by omega) v cursor a initial current reserved advance (if_pos rfl)
     have next : w dst = some (.num .usize k) :=
       (frame.off _ (by omega) (by omega)).trans (if_pos rfl)
     have step := advance.trans (frame.widen (by omega) (by omega))
     obtain ⟨out,tail,last,clear,final⟩ :=
       ih (cursor+(visit k cursor a).length) stored vacant next (by omega)
-      (fun j lt p c b ok free' d' => each j (by omega) p c b ok free' (step.trans d'))
+      (keep k (by omega) cursor a initial) (fun j lt => keep j (by omega))
+      (fun j lt p c b kept ok free' d' => each j (by omega) p c b kept ok free' (step.trans d'))
     simp only [tour,Forest.effect_append,List.length_append,← Nat.add_assoc]
     refine ⟨out,?_,last,clear,step.trans final⟩
     rintro (_|f) inner enough room
@@ -73,7 +76,9 @@ theorem countdown_ok (site cursor : Nat)
 theorem start_ok (site cursor : Nat)
     (base : State ns s a) (free : Code.Free s (dst+8) code) (idx : s src = some (.num .usize i))
     (low : ns.length ≤ dst) (small : i < 2^64)
-    (each : BodyOK ns oracle x code dst i bound act visit s) :
+    (inv : Roots → Prop) (initial : inv a)
+    (keep : ∀ u < i, ∀ c b, inv b → inv (effect oracle x (visit u c b) c b))
+    (each : BodyOK ns oracle x code dst i bound act visit s inv) :
     Complete ns oracle x code dst (dst+8) (max i bound)
       (fun fuel => start site src dst (act fuel) fuel)
       (tour oracle x visit i cursor a) s cursor a := by
@@ -83,8 +88,8 @@ theorem start_ok (site cursor : Nat)
   have init := d.widen (p := dst) (q := dst+8+code.slots) (by omega) (by omega)
   obtain ⟨out,run,stored,clear,last⟩ := countdown_ok (i := i) (dst := dst) (act := act)
     (visit := visit) (oracle := oracle) (bound := bound) site cursor (base.slot _ low)
-    current (if_pos rfl) low small
-    (fun k lt p c b ok free' frame => each k lt p c b ok free' (init.trans frame))
+    current (if_pos rfl) low small inv initial keep
+    (fun k lt p c b kept ok free' frame => each k lt p c b kept ok free' (init.trans frame))
   refine ⟨out,?_,stored,clear,init.trans last⟩
   intro fuel enough
   simp only [start,Dynamic.init_copy ⟨6,site⟩ idx]

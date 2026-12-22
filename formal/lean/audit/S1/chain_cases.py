@@ -18,7 +18,8 @@ CONTROLS = [f"Chain.Cases.{case}.{edit}.{name}" for case, _, _, _, edits in CASE
 
 def header(family, *, signed=False):
     mode = " true" if signed else ""
-    return f"""import {family}Release
+    dependency = "BlendNested" if family == "Blend" else family + "Release"
+    return f"""import {dependency}
 
 namespace Makoto.S1.{family}.Cases
 open Windows NativeProof.CoreJson Projection
@@ -97,7 +98,18 @@ theorem matched : {family}.Matches program observed :=
 """
 
 
-def accept(family):
+def accept(family, guarded=False):
+    if guarded:
+        return """
+private theorem safe : program.Guarded := by decide +kernel
+private theorem posts : program.PostsOK := by decide +kernel
+theorem requires_history : ¬ program.Safe := by decide +kernel
+
+theorem valid : Valid observed.rows := Blend.guarded_checked source matched safe posts
+
+theorem correct : ∀ t, CoreBytes.Projected bytes Blend.decode t → t.Correct :=
+  Blend.guarded_released source matched safe posts
+"""
     if family == "Blend":
         return """
 private theorem safe : program.Safe := by decide +kernel
@@ -106,7 +118,7 @@ private theorem posts : program.PostsOK := by decide +kernel
 theorem valid : Valid observed.rows := Blend.checked source matched safe posts
 
 theorem correct : ∀ t, CoreBytes.Projected bytes Blend.decode t → t.Correct :=
-  Blend.released source matched safe posts
+  Blend.released_of_valid source matched (by decide +kernel) valid
 """
     proof = "(by decide +kernel)"
     if family in ("Forest", "Grid", "Nest"):
@@ -123,7 +135,7 @@ theorem correct : ∀ t, CoreBytes.Projected bytes {family}.decode t → t.Corre
 
 
 def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
-              byte, byte_roots, byte_proofs, signed=False):
+              byte, byte_roots, byte_proofs, signed=False, arrays=None):
     i = [g["id"] for g in info["goals"]].index(failed)
     goal = info["goals"][i]
     names = goal["binders"]
@@ -141,11 +153,18 @@ def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
         bits = str([n in flags for n in names]).lower()
         flag_expr = f"fun i => ({bits} : List Bool)[i]?.getD false"
     opts = "[" + ", ".join("some 0" if n in grants else "none" for n in names) + "]"
+    lists = f"List.replicate (({lengths} : List Nat)[i]?.getD 0) {byte}"
+    for name, cells in (arrays or {}).items():
+        index = names.index(name)
+        if len(cells) != lengths[index] or not all(0 <= x <= 255 for x in cells):
+            raise ValueError(f"bad byte array in {failed} for {name}")
+        lists = f"if i = {index} then {cells} else {lists}"
+        byte_proofs += f"\n      | exact sampleBytes (xs := {cells}) (by decide +kernel)"
     return f"""
 private def probe : Row := {projection_terms.row(goal, signed=signed)}
 private def sample : Env := {{
   ints := fun i => ({ints} : List Int)[i]?.getD 0
-  lists := fun i => List.replicate (({lengths} : List Nat)[i]?.getD 0) {byte}
+  lists := fun i => {lists}
   flags := {flag_expr}
   options := fun i => ({opts} : List (Option Int))[i]?.getD none }}
 
@@ -192,7 +211,7 @@ def probes(failed, values):
 
 
 def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *,
-                   byte=0, byte_roots=None, signed=False):
+                   byte=0, byte_roots=None, signed=False, guarded=(), arrays=None):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
@@ -214,9 +233,18 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
             verify_release(kamotsu, raw, info, sources=(src, spec), alloc=True)
         print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
         quoter = Quoter(signed=signed)
-        text = evidence(raw, info, shape, quoter, family) + accept(family)
+        text = evidence(raw, info, shape, quoter, family) + accept(family, case in guarded)
         if controls:
             text += OPTION_BYTE
+            if arrays and any(key[0] == case for key in arrays):
+                text += """
+private theorem sampleBytes {xs : List Int}
+    (h : xs.all (fun x => decide (0 ≤ x ∧ x ≤ 255)) = true) : BytesOK xs := by
+  intro j l hi
+  have inside : j.toNat < xs.length := by omega
+  have ok := List.all_eq_true.mp h _ (List.getElem_mem inside)
+  simpa [Makoto.Seq.get,l,List.getD_eq_getElem?_getD,inside,Word] using ok
+"""
             if byte:
                 text += f"""
 private theorem probeBytes (n : Nat) : BytesOK (List.replicate n {byte}) := by
@@ -236,7 +264,7 @@ private theorem probeBytes (n : Nat) : BytesOK (List.replicate n {byte}) := by
                 for scope, goal, ints in examples:
                     proof = rejection(case, goals, goal, ints, *sample, family=family, roots=roots,
                                       byte=byte, byte_roots=byte_roots, byte_proofs=byte_proofs,
-                                      signed=signed)
+                                      signed=signed, arrays=(arrays or {}).get((case, edit)))
                     text += f"\nnamespace {scope}\n{proof}\nend {scope}\n" if scope else proof
                 text += f"\nend {edit}\n"
         text = (header(family, signed=signed) + f"\nnamespace {case}\n"

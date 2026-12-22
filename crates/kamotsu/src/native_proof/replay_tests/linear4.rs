@@ -166,6 +166,71 @@ fn main() {}
     }
 }
 
+#[test]
+fn joined_slice_reads_require_the_same_root_and_an_untouched_cell() {
+    let source = r#"
+fn put(a: &mut [u8], b: &[u8], c: &mut [u8], z: Box<u8>)
+    requires a.len() > 0
+    requires b.len() > 0
+    requires c.len() > 0
+{
+    a[0] = b[0];
+    c[0] = *z;
+}
+
+fn fill(p: &mut [u8; 8], q: &mut [u8; 9], r: &mut [u8; 10], i: usize, x: u8)
+    uses alloc
+    requires 1 <= i
+    requires i <= 2
+{
+    if p[i + 0] < 20 {
+        match box_try_new(x) {
+            Some(z) => { put(&mut p[i + 1..i + 3], &q[i + 0..i + 2], &mut r[i + 2..i + 5], z); }
+            None => {}
+        }
+        if p[i + 0] < 25 {
+        } else {
+            match box_try_new(x) {
+                Some(z) => { put(&mut r[i + 0..i + 10], &p[i + 0..i + 1], &mut q[i + 0..i + 1], z); }
+                None => {}
+            }
+        }
+    } else {}
+}
+fn main() {}
+"#;
+    let (g, defs) = generate_02(source);
+    let id = "main::fill#s26.bounds.2";
+    let i = g.obligations.list.iter().position(|o| o.id == id).unwrap();
+    let cert = accepted_under(&g, &defs, i, JOINED_READS);
+    malformed(&g, &defs, i, &cert);
+    let mut plain = copy(&cert);
+    plain.profile = PROFILE_4.into();
+    rejected(&g, &defs, i, &plain);
+
+    // Removing any necessary link in the successful or failed allocation
+    // path must prevent the checker from carrying this read across the call.
+    let goal = &g.obligations.list[i].goal;
+    let prepare = |goal: &ukehi::Goal| crate::native_proof::linear4::prepare_joined_reads(goal, &defs);
+    // Cover, lower endpoint, order, upper limit, width, splice, both
+    // merged versions, and the index aliases and read of that version.
+    for j in [19, 22, 26, 27, 30, 31, 56, 58, 60, 61, 64, 66, 69] {
+        let mut changed = goal.clone();
+        changed.hyps.remove(j);
+        assert!(prepare(&changed).is_err(), "missing hypothesis {j}");
+    }
+
+    // The helper can now overwrite the tested cell. Rebinding a good
+    // certificate to the same source site cannot validate the bad arm.
+    let (bad, other) = generate_02(&source.replace("if p[i + 0]", "if p[i + 1]"));
+    assert_eq!(bad.obligations.list[i].id, id);
+    let mut rebound = copy(&cert);
+    rebound.base = base(&bad, &Digest([7; 32]));
+    rebound.goal = bad.bundle.goal_names[i].digest;
+    rejected(&bad, &other, i, &rebound);
+    no_evidence(&bad, &other, i);
+}
+
 /// A hand-built goal in place of obligation `i` (for shapes the 0.2 front end does not yet
 /// produce): supported, malformed, and the false goal.
 fn exercise_goal(source: &str, goal: ukehi::Goal, false_goal: ukehi::Goal, prepared: bool) {

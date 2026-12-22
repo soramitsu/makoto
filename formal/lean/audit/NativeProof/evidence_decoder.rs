@@ -231,6 +231,10 @@ mod audit_decoder {
             record(format!("record_concat({g})"));
             Ok(*g + 1700)
         }
+        pub(super) fn prepare_joined_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("joined_reads({g})"));
+            Ok(*g + 2300)
+        }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));
             Ok(*g + 600)

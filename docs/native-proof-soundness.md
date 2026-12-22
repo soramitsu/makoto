@@ -64,9 +64,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 252 goals and seven failures. The [live guard cases](../formal/lean/audit/S1/dispatch_cases.py)
    add 284 goals and six failures. The [signed slices](../formal/lean/audit/S1/signed_slice.py)
    add 42 goals and thirteen false rows in eight edits. The [signed call trees](../formal/lean/audit/S1/blend_cases.py)
-   add 144 goals and eight false rows in seven edits. Across all 112 fixtures, 114 source
+   add 249 goals and twelve false rows in eleven edits. Independent signed endpoints
+   for a [store](../formal/lean/audit/S1/dual_slice.py) and a
+   [mixed call](../formal/lean/audit/S1/dual_mix.py) add 54 goals
+   and thirteen false rows in nine edits. Across all 118 fixtures, 120 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 208 other variants. Source diagnostics
+   The release gate refuses 221 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -253,15 +256,23 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    level selects a coefficient by the decoded multiplier operand.
    [Guard feasibility](../formal/lean/audit/S1/BlendFeasible.lean) is
    exact for retained tests of the same cell with a prior byte witness.
-   Facts survive calls, loops and joins only for roots outside the write
-   set. The [row proof](../formal/lean/audit/S1/BlendSufficient.lean) and
-   [execution proof](../formal/lean/audit/S1/BlendRun.lean) share a
-   sufficient interval and path check. [The converse](../formal/lean/audit/S1/BlendEndpoints.lean)
-   derives a leading loop's arithmetic bounds from valid rows by
-   constructing both endpoint valuations. At deeper cuts the
-   [corresponding implication](../formal/lean/audit/S1/BlendBounds.lean)
-   requires endpoint witnesses. Deriving the whole nested check from row
-   validity alone and proving the general Rust generator remain open.
+   The [row proof](../formal/lean/audit/S1/BlendSufficient.lean) and
+   [execution proof](../formal/lean/audit/S1/BlendRun.lean) use absolute
+   addresses at each possible index. Comparisons survive a direct call
+   outside both writable ranges, and survive cuts and joins on roots
+   outside the write set. [The converse](../formal/lean/audit/S1/BlendNested.lean)
+   constructs endpoint valuations throughout bounded trees satisfying
+   [address separation](../formal/lean/audit/S1/BlendNestedReach.lean).
+   It derives safety, the length contracts and execution from valid rows
+   without assuming the intermediate arithmetic. For the three cases that
+   depend on a preserved comparison across a change of index or a write
+   to the same array, a pointwise check supplies a sufficient condition.
+   Removing the separation premise for a general converse remains open.
+   [DualSlice](../formal/lean/audit/S1/DualSliceRelease.lean) proves the
+   two independent signed endpoint calculations safe exactly when their
+   corner checks hold. [DualMix](../formal/lean/audit/S1/DualMixRelease.lean)
+   covers a shared dynamic window on three distinct equal-length arrays.
+   A general proof of the Rust generator remains open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each
@@ -458,10 +469,12 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-closed-constructor/1`, `makoto-linear/4-guarded-data/1`,
 `makoto-linear/4-finite-collections/1`, `makoto-linear/4-record-cases/1`,
 `makoto-linear/4-constructor-equality/1`, `makoto-linear/4-record-sequences/1`,
+`makoto-linear/4-finite-contracts/1`, `makoto-linear/4-contract-models/1`,
+`makoto-linear/4-symbolic-models/1`,
 `makoto-linear/4-closed-store/1`, `makoto-linear/4-record-paths/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
-`makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1` and
-`makoto-linear/4-record-concat/1`
+`makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
+`makoto-linear/4-record-concat/1` and `makoto-linear/4-joined-reads/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
@@ -474,6 +487,16 @@ The goal preparation functions and the branch generator are inputs to the
 model. A proof that the selected goal implies the original claim still
 depends on the particular transformation. See the
 [audit commands and limits](native-proof-tasks.md#independent-audit-boundary).
+
+For joined reads, [the list proof](../formal/lean/audit/S1/BlendCells.lean)
+allows arbitrary elements in a length-preserving reply. The disjunction
+must cover both alternatives, and only the write branch needs to establish
+the window bounds, width and exclusion of the observed index. The
+[Rust matcher](../crates/kamotsu/src/native_proof/linear4/joined_reads.rs)
+remains trusted to select the right equations. The After release used this
+profile for `main::fill#s26.bounds.2`. Both readers accepted all 37 receipts.
+Removing the prepared flag, changing to either plain version 4 or guarded
+data, and zeroing weights each failed replay after rehashing.
 
 ## Deterministic service results
 
