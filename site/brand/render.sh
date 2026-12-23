@@ -6,8 +6,8 @@
 #     sh site/brand/render.sh cards    # share cards only
 #     sh site/brand/render.sh icons    # touch icons only
 #
-# Cards: og.png (1200x630) into each site's assets/, and og-learn.png, og-rust.png, og-docs.png
-# and og-install.png into makoto-lang.org/assets/, with the headline and subline in cards/og.html.
+# Cards: og.png (1200x630) into each site's assets/, and og-<page>.png for each guide page in the
+# loop below into makoto-lang.org/assets/, with the headline and subline in cards/og.html.
 # Icons: apple-touch-icon.png (180x180) into each site's assets/. The cards load their fonts
 # from Google Fonts, so rendering them needs the network.
 set -eu
@@ -29,7 +29,7 @@ shot() { # url width height output
 if [ "$what" = all ] || [ "$what" = cards ]; then
     shot "file://$here/cards/og.html?site=makoto" 1200 630 "$site/makoto-lang.org/assets/og.png"
     shot "file://$here/cards/og.html?site=kamotsu" 1200 630 "$site/kamotsu.io/assets/og.png"
-    for page in learn rust docs install; do
+    for page in learn rust docs install makoto-learn errors language; do
         shot "file://$here/cards/og.html?site=makoto&page=$page" 1200 630 "$site/makoto-lang.org/assets/og-$page.png"
     done
 fi

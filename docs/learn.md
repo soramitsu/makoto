@@ -1,5 +1,18 @@
 # Learning a Makoto function
 
+| You want to | Start here |
+| --- | --- |
+| Try it for the first time | [Guided walkthrough](https://makoto-lang.org/makoto-learn/) |
+| Fit a table of examples | [Learn from input and output examples](#learn-from-input-and-output-examples) |
+| Replace a function you already have | [Learn from a function](#learn-from-a-function-without-writing-a-wrapper) |
+| Work with `BigInt` or integers beyond 32 bits | [Learn with integers of any size](#learn-with-integers-of-any-size) |
+| Compare a learned function with the original | [Evaluate and compare](#evaluate-and-compare-saved-functions) |
+| Find an input with a low output | [Search for an input](learn-minimize.md) |
+| Learn over graphs, trees or sequences | [Variable-sized arguments](#train-on-variable-sized-arguments), [graphs](#learn-a-multi-hop-graph-network), [trees](#learn-a-recursive-tree-function), [sequences](#generate-a-sequence) |
+| Find a loop invariant | [Discover a loop invariant](#discover-a-loop-invariant) |
+| Prove that two functions agree | [Compare existing functions](#compare-existing-functions), [prove equivalence](#prove-equivalence-to-a-teacher) |
+| Understand the report | [What is measured and what is proved](#what-is-measured-and-what-is-proved), [selection report](#read-the-selection-report) |
+
 To find an input with a sufficiently low measured output, use
 [`kamotsu learn --minimize`](../examples/learn-minimize/README.md).
 It can search the full `u128` range, hold selected fields fixed or choose
