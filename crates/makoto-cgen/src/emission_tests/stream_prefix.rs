@@ -50,7 +50,7 @@ const SHARED: &str = "
     }
     i";
 
-const POSITIVE: [(&str, &str, &str); 13] = [
+const POSITIVE: [(&str, &str, &str); 17] = [
     ("order", "mk_order_bytes(", ORDER),
     ("position", "mk_shared_bytes(", SHARED),
     (
@@ -189,6 +189,49 @@ const POSITIVE: [(&str, &str, &str); 13] = [
         }
         1",
     ),
+    (
+        "a read beside the streams",
+        "mk_shared_bytes(",
+        "let mut i = 0usize;
+        while i < m && i < n decreases m - i {
+            let z = p[m + i];
+            if p[a + i] != p[b + i] { return i; }
+            i += 1;
+        }
+        i + 1000",
+    ),
+    (
+        "a fixed read",
+        "mk_order_bytes(",
+        "let mut i = 0usize;
+        while i < m && i < n decreases m - i {
+            let z = p[n];
+            if p[a + i] < p[b + i] { return 3; }
+            if p[a + i] > p[b + i] { return 5; }
+            i += 1;
+        }
+        i + 1000",
+    ),
+    (
+        "a read only at the difference",
+        "mk_shared_bytes(",
+        "let mut i = 0usize;
+        while i < m && i < n decreases m - i {
+            if p[a + i] != p[b + i] { let z = p[m + n]; return 5; }
+            i += 1;
+        }
+        i + 1000",
+    ),
+    (
+        "a division only at the difference",
+        "mk_shared_bytes(",
+        "let mut i = 0usize;
+        while i < m && i < n decreases m - i {
+            if p[a + i] != p[b + i] { let z = i / (m - n); return 5; }
+            i += 1;
+        }
+        i + 1000",
+    ),
 ];
 
 #[test]
@@ -223,7 +266,7 @@ fn equal_iterations_that_only_advance_become_word_comparisons() {
 #[test]
 fn a_loop_that_differs_in_meaning_is_not_skipped() {
     // Each change replaces text of the byte order or of the shared length.
-    let edits: [(&str, &str, &str, &str); 14] = [
+    let edits: [(&str, &str, &str, &str); 21] = [
         ("a wider stride", ORDER, "i += 1", "i += 2"),
         ("a fixed right byte", ORDER, "p[b + i]", "p[b]"),
         ("a descending right stream", ORDER, "p[b + i]", "p[b - i]"),
@@ -282,6 +325,50 @@ fn a_loop_that_differs_in_meaning_is_not_skipped() {
             SHARED,
             "i < m && i < n",
             "p[a + i] == p[b + i]",
+        ),
+        // The skip would pass over a fault of these iterations.
+        (
+            "a read at each other byte",
+            SHARED,
+            "i += 1",
+            "let z = p[2 * i]; i += 1",
+        ),
+        (
+            "a read of falling bytes",
+            SHARED,
+            "i += 1",
+            "let z = p[m - i]; i += 1",
+        ),
+        (
+            "a read at a loaded subscript",
+            SHARED,
+            "i += 1",
+            "let z = p[p[a + i] as usize]; i += 1",
+        ),
+        (
+            "a variable divisor",
+            SHARED,
+            "i += 1",
+            "let z = m / n; i += 1",
+        ),
+        (
+            "a variable shift",
+            SHARED,
+            "i += 1",
+            "let z = m >> ((n % 64) as u32); i += 1",
+        ),
+        // A sum modulo 2^64 is not the exact value of these limits.
+        (
+            "a limit below an exact difference",
+            SHARED,
+            "i < m && i < n",
+            "(i as BigInt) < (n as BigInt) - (m as BigInt)",
+        ),
+        (
+            "an exact sum below a limit",
+            ORDER,
+            "i < m && i < n",
+            "i < m && (i as BigUint) + (a as BigUint) < (n as BigUint)",
         ),
     ];
     let mut cases: Vec<(&str, String)> = edits
@@ -432,6 +519,151 @@ fn matches_the_original_loop(name: &str, body: &str) {
 }
 
 #[test]
+fn exact_limits_end_the_loop_at_their_exact_value() {
+    // The skip once took the limits of these loops modulo 2^64.
+    let p = program(
+        "pub fn below(a: &[u8], b: &[u8], n: usize, k: usize) -> usize {
+            let mut i = 0usize;
+            while i < a.len() && i < b.len() && (i as BigInt) < (n as BigInt) - (k as BigInt)
+                decreases a.len() - i
+            {
+                if a[i] != b[i] { return i; }
+                i += 1;
+            }
+            i
+        }
+        pub fn above(a: &[u8], b: &[u8], start: usize, n: usize, k: usize) -> usize {
+            let mut i = start;
+            while i < a.len() && i < b.len() && (i as BigUint) + (k as BigUint) < (n as BigUint)
+                decreases a.len() - i
+            {
+                if a[i] != b[i] { return i; }
+                i += 1;
+            }
+            i
+        }
+        fn main() {}",
+    );
+    let release = library(&p, Mode::Release);
+    let driver = r#"
+static const uint64_t some[] = {0, 1, 2, 3, 5, 20, 39, 40, 41, UINT64_C(1) << 63, UINT64_MAX - 3, UINT64_MAX};
+int main(void) {
+    uint8_t x[40] = {0}, y[40] = {0};
+    mk_slice_uint8_t a = {x, 40}, b = {y, 40};
+    const unsigned count = sizeof some / sizeof *some;
+    for (unsigned at = 0; at <= 40; at += 5) {
+        if (at < 40) y[at] = 1;
+        for (unsigned s = 0; s < count; s++) for (unsigned i = 0; i < count; i++) for (unsigned j = 0; j < count; j++) {
+            const uint64_t start = some[s], n = some[i], k = some[j];
+            uint64_t below = 0, above = start;
+            while (below < 40 && n > k && below < n - k && x[below] == y[below]) below++;
+            while (above < 40 && n > k && above < n - k && x[above] == y[above]) above++;
+            if (BELOW(&a, &b, n, k) != below) return 1;
+            if (ABOVE(&a, &b, start, n, k) != above) return 2;
+        }
+        if (at < 40) y[at] = 0;
+    }
+    return 0;
+}
+"#
+    .replace("BELOW", &format!("mk_fn{}", function(&p, "below").0))
+    .replace("ABOVE", &format!("mk_fn{}", function(&p, "above").0));
+    for sanitize in [false, cfg!(unix)] {
+        let out = native(&format!("{}{driver}", release.source), &[], sanitize);
+        assert!(out.status.success(), "{:?}", out.status);
+    }
+}
+
+#[test]
+fn inline_rust_reads_a_limit_through_a_reference() {
+    let shapes = [
+        (
+            "a limit",
+            "usize",
+            "i < limit && i < a.len() && i < b.len()",
+            "a[i]",
+        ),
+        (
+            "a longer limit",
+            "usize",
+            "i < limit +% 3 && i < a.len() && i < b.len()",
+            "a[i]",
+        ),
+        (
+            "a scaled limit",
+            "usize",
+            "i < limit *% 2 && i < a.len() && i < b.len()",
+            "a[i]",
+        ),
+        (
+            "a limit to subtract",
+            "usize",
+            "i < 9 -% limit && i < a.len() && i < b.len()",
+            "a[i]",
+        ),
+        (
+            "a narrow limit",
+            "u32",
+            "i < (limit as usize) && i < a.len() && i < b.len()",
+            "a[i]",
+        ),
+        ("an offset", "usize", "i < b.len()", "a[limit +% i]"),
+    ];
+    let mut modules = String::new();
+    let mut calls = String::new();
+    for (i, (name, ty, head, left)) in shapes.into_iter().enumerate() {
+        let p = program(&format!(
+            "pub fn shape(a: &[u8], b: &[u8], limit: &mut {ty}) -> usize {{
+                let mut i = 0usize;
+                while {head} decreases b.len() - i {{
+                    if {left} != b[i] {{ return i; }}
+                    i += 1;
+                }}
+                limit = (i % 100) as {ty};
+                i + 100
+            }}
+            fn main() {{}}"
+        ));
+        let release = library(&p, Mode::Release);
+        let rust = &release.rust_inline[PREFIX];
+        assert_eq!(rust.matches("if shared != 0").count(), 1, "{name}\n{rust}");
+        let original = rust.replace("if shared != 0", "if usize::MAX == 0 && shared != 0");
+        modules.push_str(&format!(
+            "mod fast{i} {{\n{rust}\n}}\nmod slow{i} {{\n{original}\n}}\n"
+        ));
+        calls.push_str(&format!(
+            "{{
+                let run = |f: fn(&[u8], &[u8], &mut {ty}) -> usize| {{
+                    let mut limit = limit as {ty};
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&a, &b, &mut limit)));
+                    (result.ok(), limit)
+                }};
+                assert_eq!(run(fast{i}::{PREFIX}), run(slow{i}::{PREFIX}), \"{name}: {{limit}} {{a:?}} {{b:?}}\");
+            }}\n"
+        ));
+    }
+    super::rust_inline::run(
+        "stream-reference",
+        &format!(
+            "{modules}
+fn main() {{
+    std::panic::set_hook(Box::new(|_| {{}}));
+    for len in 0..40usize {{
+        for at in 0..=len {{
+            for limit in [0, 1, 2, 7, 9, 20, 39, 40, usize::MAX - 2, usize::MAX] {{
+                let a = vec![0u8; len];
+                let mut b = vec![0u8; 30];
+                if at < 30 {{ b[at] = 1; }}
+                {calls}
+            }}
+        }}
+    }}
+}}"
+        ),
+    );
+}
+
+#[test]
 fn inline_rust_results_and_panics_match_the_original_loop() {
     let mut modules = String::new();
     let mut table = String::new();
@@ -449,7 +681,7 @@ fn inline_rust_results_and_panics_match_the_original_loop() {
             "({name:?}, fast{i}::{PREFIX}, slow{i}::{PREFIX}),\n"
         ));
     }
-    assert!(table.lines().count() >= 10, "{table}");
+    assert!(table.lines().count() >= 14, "{table}");
     super::rust_inline::run(
         "stream-prefix",
         &format!(

@@ -81,8 +81,51 @@ pub fn search(out: &mut [u32], x: &[u32], y: &[u32], limit: u32) -> usize {
 }
 ";
 
-/// This construct selects the 0.2 conventions for the whole program.
-const WIDE: &str = "pub fn wide(x: u64) -> u64 { (((x as u128) *% (x as u128)) >> 64) as u64 }";
+/// Wide integers select the 0.2 conventions for the whole program. The limits of the first
+/// three loops have no 64-bit value for some arguments.
+const WIDE: &str = "
+pub fn wide(x: u64) -> u64 { (((x as u128) *% (x as u128)) >> 64) as u64 }
+pub fn below(p: &[u8], a: usize, m: usize, b: usize, n: usize) -> usize {
+    let mut i = 0usize;
+    while a + i < p.len() && b + i < p.len() && (i as BigInt) < (m as BigInt) - (n as BigInt)
+        decreases p.len() - i
+    {
+        if p[a + i] != p[b + i] { return i; }
+        i += 1;
+    }
+    i + 1000
+}
+pub fn above(p: &[u8], a: usize, m: usize, b: usize, n: usize) -> usize {
+    let mut i = 0usize;
+    while a + i < p.len() && b + i < p.len() decreases p.len() - i {
+        if (i as BigUint) + (n as BigUint) >= (m as BigUint) { return i + 2000; }
+        if p[a + i] < p[b + i] { return 3; }
+        if p[a + i] > p[b + i] { return 5; }
+        i += 1;
+    }
+    i + 1000
+}
+pub fn wider(p: &[u8], a: usize, m: usize, b: usize, n: usize) -> usize {
+    let mut i = 0usize;
+    while a + i < p.len() && b + i < p.len() && (i as i128) < (m as i128) - (n as i128)
+        decreases p.len() - i
+    {
+        if p[a + i] != p[b + i] { return i; }
+        i += 1;
+    }
+    i + 1000
+}
+pub fn beside(p: &[u8], a: usize, m: usize, b: usize, n: usize) -> usize {
+    let mut i = 0usize;
+    while a + i < p.len() && b + i < p.len() decreases p.len() - i {
+        let other = p[i];
+        let first = p[0];
+        if p[a + i] != p[b + i] { return i * 65536 + (other as usize) * 256 + (first as usize); }
+        i += 1;
+    }
+    i + 1000
+}
+";
 
 fn program(source: &str) -> Program {
     check_linked_package_as(
@@ -161,7 +204,7 @@ static unsigned long long number(void) {
 }
 int main(void) {
     for (unsigned long long id; scanf("%llu", &id) == 1;) {
-        if (id < 3) {
+        if (id < COUNT) {
             mk_slice_uint8_t p = {NULL, number()};
             p.data = calloc(p.len + !p.len, 1);
             for (uint64_t i = 0; i < p.len; i++) p.data[i] = (uint8_t)number();
@@ -178,7 +221,7 @@ int main(void) {
             }
             uint32_t limit = (uint32_t)number();
             uint64_t (*const f[])(mk_slice_uint32_t *, mk_slice_uint32_t *, mk_slice_uint32_t *, uint32_t) = {WORDS};
-            printf("%llu", (unsigned long long)f[id - 3](&s[0], &s[1], &s[2], limit));
+            printf("%llu", (unsigned long long)f[id - COUNT](&s[0], &s[1], &s[2], limit));
             for (uint64_t i = 0; i < s[0].len; i++) printf(" %u", s[0].data[i]);
             puts("");
             for (int k = 0; k < 3; k++) free(s[k].data);
@@ -188,7 +231,10 @@ int main(void) {
 }
 "#;
 
-const BYTES: [&str; 3] = ["order", "equal", "shared"];
+/// The first three are in every program, and the others only beside wide integers.
+const BYTES: [&str; 7] = [
+    "order", "equal", "shared", "below", "above", "wider", "beside",
+];
 const WORDS: [&str; 4] = ["filter", "intersect", "merge", "search"];
 
 /// The words of the driver's input for some integers, after their number.
@@ -203,17 +249,27 @@ fn list<T: ToString>(values: &[T]) -> String {
 #[test]
 fn release_loops_return_what_the_interpreter_returns() {
     let dir = common::Dir::new("byte-loops");
-    for source in [SOURCE.to_owned(), format!("{SOURCE}{WIDE}")] {
+    for (source, bytes) in [
+        (SOURCE.to_owned(), &BYTES[..3]),
+        (format!("{SOURCE}{WIDE}"), &BYTES[..]),
+    ] {
+        let count = bytes.len();
         let p = program(&format!("{source}\nfn main() {{}}"));
         let find =
             |name: &str| FnId(p.fns.iter().position(|f| f.name.name == name).unwrap() as u32);
-        let names = [&BYTES[..], &WORDS[..]].concat();
+        let names = [bytes, &WORDS[..]].concat();
         let mut random = Random(88172645463325252);
         let mut runs: Vec<Vec<(Vec<Value>, Vec<_>)>> = vec![Vec::new(); names.len()];
         let mut cases = Vec::new();
         for round in 0..756 {
             let (bytes, bounds) = ranges(&mut random, round);
-            for id in 0..BYTES.len() {
+            for id in 0..count {
+                let mut bounds = bounds;
+                if id >= 3 {
+                    let far = [0, 1, 3, 8, 21, 64, 65, 1 << 63, usize::MAX - 5, usize::MAX];
+                    bounds[1] = far[random.next(10)];
+                    bounds[3] = far[random.next(10)];
+                }
                 let args = bounds.map(|n| Value::Int(n as i128, IntTy::Usize));
                 runs[id].push((
                     [ints(&bytes, IntTy::U8)].into_iter().chain(args).collect(),
@@ -238,7 +294,7 @@ fn release_loops_return_what_the_interpreter_returns() {
                 // The exact room is the smallest that the entry test can accept.
                 for spare in [0, 3] {
                     let out = vec![7u32; room + spare];
-                    let id = BYTES.len() + i;
+                    let id = count + i;
                     let args = [&out, &x, &y].map(|v| ints(v, IntTy::U32));
                     let args = args
                         .into_iter()
@@ -303,7 +359,8 @@ fn release_loops_return_what_the_interpreter_returns() {
                 .join(", ")
         };
         let driver = DRIVER
-            .replace("BYTES", &table(&BYTES))
+            .replace("COUNT", &count.to_string())
+            .replace("BYTES", &table(bytes))
             .replace("WORDS", &table(&WORDS));
         let path = dir.path().join("case.c");
         fs::write(&path, format!("{c}\n{driver}")).unwrap();

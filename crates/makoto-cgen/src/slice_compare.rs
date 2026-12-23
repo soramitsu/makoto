@@ -289,8 +289,8 @@ fn compare(
     out.line(format!(
         "for (unsigned k = 0; k < {words}; ++k) different |= left[k] ^ right[k];"
     ));
-    if let Some(value) = mismatch {
-        out.line(format!("if (different) return {value};"));
+    if let Some(leave) = mismatch {
+        out.line(format!("if (different) {leave}"));
     } else {
         out.line("if (different) break;");
     }
@@ -319,7 +319,7 @@ impl Function<'_, '_> {
             .as_ref()
             .map(|op| self.operand(op, span))
             .transpose()?
-            .map(|(_, value)| value);
+            .map(|(_, value)| self.return_scalar(&value));
         let element = plan.streams[0].element;
         let byte_constant = element == IntTy::U8 && mismatch.is_some();
         let mut guards = if byte_constant {

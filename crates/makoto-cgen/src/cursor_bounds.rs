@@ -60,6 +60,17 @@ fn borrowed_slice(f: &Func, id: LocalId) -> bool {
     by_reference(f, id) && matches!(f.locals[id.index()].ty, Ty::Slice(_))
 }
 
+/// Whether the function alone can change this sum. A foreign caller could make a reference
+/// overlap a stored element, so a sum that reads one never qualifies.
+fn unaliased(f: &Func, sum: &Sum) -> bool {
+    sum.terms.iter().all(|(term, _)| match term {
+        Term::Local(id) => !by_reference(f, *id),
+        Term::Field(place) => !by_reference(f, place.local),
+        Term::Length(place) => borrowed_slice(f, place.local) || !by_reference(f, place.local),
+        Term::Middle(of) => of.iter().all(|sum| unaliased(f, sum)),
+    })
+}
+
 /// The path that follows this outcome of a condition, unless the outcome cannot occur.
 fn follow<'a>(path: &Path<'a>, cond: &Operand, taken: bool) -> Option<Path<'a>> {
     let mut path = path.clone();
@@ -223,23 +234,22 @@ impl<'a> Paths<'a> {
         Some(paths)
     }
 
-    /// Whether every iteration sees the value that the sum has at the entry. A foreign
-    /// caller could make a reference overlap a stored element, so it never qualifies.
+    /// Whether every iteration sees the value that the sum has at the entry.
     fn fixed(&self, func: &Func, sum: &Sum) -> bool {
-        sum.terms.iter().all(|(term, _)| {
-            let root = match term {
-                Term::Local(id) => *id,
-                Term::Field(place) => place.local,
-                Term::Length(place) if borrowed_slice(func, place.local) => return true,
-                Term::Length(place) => place.local,
-                Term::Middle(_) => return false,
-            };
-            !by_reference(func, root)
-                && !self
+        unaliased(func, sum)
+            && sum.terms.iter().all(|(term, _)| {
+                let root = match term {
+                    Term::Local(id) => *id,
+                    Term::Field(place) => place.local,
+                    Term::Length(place) if borrowed_slice(func, place.local) => return true,
+                    Term::Length(place) => place.local,
+                    Term::Middle(_) => return false,
+                };
+                !self
                     .ends
                     .iter()
                     .any(|end| end.carried.contains(&root) || end.bound.contains(&root))
-        })
+            })
     }
 
     /// Whether no iteration raises this limit above its value at the entry. The end of a
@@ -310,7 +320,7 @@ impl Bound {
         counters: &[(Limit, Vec<u64>)],
         at: &Subscript,
     ) -> Option<Self> {
-        let index = at.index.as_ref()?;
+        let index = at.index.as_ref().filter(|index| unaliased(func, index))?;
         let size = length(at.slice);
         if at
             .facts

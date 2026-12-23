@@ -2,9 +2,13 @@
 //!
 //! A loop qualifies when an iteration that reads two equal bytes only advances its
 //! cursors. The analysis evaluates one iteration symbolically for equal bytes, then for a
-//! smaller and a larger left byte. Every limit tested by the equal iteration and both
-//! accesses bound the skip, which reads whole words. The original loop follows the skip
-//! and still runs every iteration that the skip did not prove.
+//! smaller and a larger left byte. Every limit tested by the equal iteration and each of
+//! its subscripts bound the skip, which reads whole words. The original loop follows the
+//! skip and still runs every iteration that the skip did not prove.
+//!
+//! Sums are modulo 2^64. They stand only for values of an unsigned 64-bit type, whose
+//! arithmetic wraps in the same way in a release. A value that changes to another type
+//! loses its sum. Only an unsigned conversion to 64 bits starts a new one.
 use super::Function;
 use crate::GenResult;
 use makoto_base::Span;
@@ -103,7 +107,7 @@ impl PartialEq for Sum {
     }
 }
 
-/// The byte `place[index]`.
+/// The element `place[index]`.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Access {
     pub(super) place: Place,
@@ -124,6 +128,8 @@ pub(super) struct Plan {
     pub(super) cursors: Vec<(LocalId, u64)>,
     pub(super) limits: Vec<Limit>,
     pub(super) streams: [Access; 2],
+    /// The other subscripts of an equal iteration. Each stays fixed or advances by one.
+    pub(super) reads: Vec<(Access, u64)>,
     pub(super) exit: Exit,
 }
 
@@ -139,17 +145,18 @@ pub(super) enum Exit {
 }
 
 impl Plan {
-    /// Whether one of the limits already keeps every access of this stream in bounds.
-    pub(super) fn within(&self, stream: &Access) -> bool {
-        let end = Sum::term(Term::Length(stream.place.clone()));
+    /// Whether one of the limits already keeps this subscript in bounds.
+    pub(super) fn within(&self, access: &Access) -> bool {
+        let end = Sum::term(Term::Length(access.place.clone()));
         self.limits
             .iter()
-            .any(|l| l.ordered && l.low == stream.index && l.high == end)
+            .any(|l| l.ordered && l.low == access.index && l.high == end)
     }
 }
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Value {
+    /// An integer of an unsigned 64-bit type.
     Sum(Sum),
     /// An unsigned integer below 64 bits, whose own arithmetic wraps earlier.
     Narrow(Term),
@@ -221,6 +228,8 @@ pub(super) struct Iteration<'a> {
     pub(super) carried: BTreeSet<LocalId>,
     pub(super) limits: Vec<Limit>,
     streams: Option<[Access; 2]>,
+    /// The subscripts of the equal iteration.
+    reads: Vec<Access>,
     pure: bool,
 }
 
@@ -244,6 +253,7 @@ impl<'a> Iteration<'a> {
             carried: BTreeSet::new(),
             limits: Vec::new(),
             streams: None,
+            reads: Vec::new(),
             pure: true,
         }
     }
@@ -321,20 +331,59 @@ impl<'a> Iteration<'a> {
         }
     }
 
-    /// A subscript of bytes whose storage and length cannot change in the iteration.
-    fn index(&mut self, place: &Place, index: Value) -> Value {
-        let bytes = matches!(self.field_type(place),
-            Some(Ty::Slice(t) | Ty::Vec(t) | Ty::Array(t, 1..)) if **t == Ty::Int(IntTy::U8));
-        match index {
-            Value::Sum(index) if bytes && !self.values.contains_key(&place.local) => {
-                self.entry.insert(place.local);
-                Value::Index(Access {
-                    place: place.clone(),
-                    index,
-                })
-            }
-            _ => Value::Other,
+    /// A subscript of a sequence whose storage and length cannot change in the iteration.
+    fn access(&mut self, place: &Place, index: Value) -> Option<Access> {
+        let sequence = matches!(
+            self.field_type(place),
+            Some(Ty::Slice(_) | Ty::Vec(_) | Ty::Array(_, 1..))
+        );
+        let Value::Sum(index) = index else {
+            return None;
+        };
+        if !sequence || self.values.contains_key(&place.local) {
+            return None;
         }
+        self.entry.insert(place.local);
+        Some(Access {
+            place: place.clone(),
+            index,
+        })
+    }
+
+    /// Whether a release can fault here. Its other arithmetic wraps, and its casts truncate.
+    fn faults(&self, op: BinOp, lhs: &Operand, rhs: &Operand) -> bool {
+        let constant = |op: &Operand| match op {
+            Operand::Const(c) => c.as_int(),
+            _ => None,
+        };
+        let bits = match lhs {
+            Operand::Copy(id) | Operand::Move(id) => {
+                self.func.locals[id.index()].ty.as_int(self.program)
+            }
+            Operand::Const(_) => constant(lhs).map(|(_, ty)| ty),
+        }
+        .map_or(0, |ty| i128::from(ty.bits()));
+        match (op, constant(rhs)) {
+            (BinOp::Div | BinOp::Rem, divisor) => divisor.is_none_or(|(n, _)| n <= 0),
+            (BinOp::Shl | BinOp::ShlWrap | BinOp::Shr, count) => {
+                count.is_none_or(|(n, _)| !(0..bits).contains(&n))
+            }
+            _ => false,
+        }
+    }
+
+    /// The value as the type of `dst` represents it. `BigInt` and `BigUint` never wrap, so
+    /// arithmetic on them would leave the sums behind. A conversion keeps the order of
+    /// bytes and of loaded values.
+    fn typed(&self, dst: LocalId, value: Value) -> Value {
+        let ty = self.func.locals[dst.index()].ty.base(self.program);
+        let fits = match &value {
+            Value::Sum(_) | Value::Half(_) => word(ty).is_some_and(|t| t.bits() == 64),
+            Value::Narrow(_) => word(ty).is_some_and(|t| t.bits() < 64),
+            Value::Known(ConstVal::Int { ty: own, .. }) => *ty == Ty::Int(*own),
+            _ => true,
+        };
+        if fits { value } else { Value::Other }
     }
 
     fn rvalue(&mut self, rv: &Rvalue) -> Option<Value> {
@@ -368,10 +417,13 @@ impl<'a> Iteration<'a> {
                 _ => Value::Other,
             },
             Rvalue::Binary { op, lhs, rhs } => {
+                if !self.open && self.faults(*op, lhs, rhs) {
+                    return None;
+                }
                 let (x, y) = (self.operand(lhs)?, self.operand(rhs)?);
                 self.binary(*op, x, y)
             }
-            // Other values can consume an operand or allocate.
+            // Other values can consume an operand, allocate or fault.
             _ => return None,
         })
     }
@@ -475,6 +527,7 @@ impl<'a> Iteration<'a> {
                     None if self.exact() => return None,
                     None => self.effect(),
                 };
+                let value = self.typed(*dst, value);
                 let integer = matches!(self.func.locals[dst.index()].ty, Ty::Int(_));
                 self.bind(
                     *dst,
@@ -486,7 +539,21 @@ impl<'a> Iteration<'a> {
             }
             StmtKind::BoundsCheck { dst, index, place } => {
                 let index = self.operand(index)?;
-                let value = self.index(place, index);
+                let access = self.access(place, index);
+                if !self.open {
+                    match &access {
+                        Some(access) if self.reads.contains(access) => {}
+                        Some(access) if self.exact() => self.reads.push(access.clone()),
+                        None if self.exact() => return None,
+                        // Only the original iteration faults here if this leaves the place.
+                        _ => {
+                            self.effect();
+                        }
+                    }
+                }
+                let bytes = matches!(self.field_type(place),
+                    Some(Ty::Slice(t) | Ty::Vec(t) | Ty::Array(t, _)) if **t == Ty::Int(IntTy::U8));
+                let value = access.filter(|_| bytes).map_or(Value::Other, Value::Index);
                 self.bind(*dst, value);
             }
             StmtKind::Assign { place, src } if place.proj.is_empty() => {
@@ -648,6 +715,14 @@ pub(super) fn analyze(
     if equal.limits.is_empty() || !equal.limits.iter().all(shrinks) {
         return None;
     }
+    let mut reads = Vec::new();
+    for read in equal.reads.iter().filter(|read| !streams.contains(read)) {
+        let step = read.index.step(&cursors);
+        if step > 1 {
+            return None;
+        }
+        reads.push((read.clone(), step));
+    }
 
     let mut results = Vec::new();
     for order in [Ordering::Less, Ordering::Greater] {
@@ -655,6 +730,7 @@ pub(super) fn analyze(
             order,
             limits: equal.limits.clone(),
             streams: Some(streams.clone()),
+            reads: equal.reads.clone(),
             ..start.clone()
         };
         let Flow::Leave(result) = unequal.run(head, cond, body)? else {
@@ -681,9 +757,14 @@ pub(super) fn analyze(
         cursors,
         limits: equal.limits,
         streams,
+        reads,
         exit,
     })
 }
+
+#[cfg(test)]
+#[path = "stream_prefix_tests.rs"]
+mod tests;
 
 /// Included in a library unit that skips a common prefix.
 pub(super) const PRELUDE: &str = include_str!("stream_prefix.h");
@@ -736,7 +817,7 @@ impl Function<'_, '_> {
     }
 
     /// Advance the cursors over equal bytes, or return at the first difference.
-    /// A stream that would leave its slice skips nothing.
+    /// Nothing is skipped if a subscript would leave its sequence.
     pub(super) fn skip_common_prefix(&mut self, plan: &Plan, span: Span) -> GenResult<()> {
         self.out.open();
         for (i, limit) in plan.limits.iter().enumerate() {
@@ -771,6 +852,19 @@ impl Function<'_, '_> {
                 "data"
             };
             data.push(format!("{base}.{member} + {name}"));
+        }
+        for (i, (read, step)) in plan.reads.iter().enumerate() {
+            if plan.within(read) {
+                continue;
+            }
+            let start = self.sum(&read.index, span)?;
+            let len = self.length(&read.place, span)?.0;
+            if *step == 0 {
+                guards.push(format!("{start} < {len}"));
+            } else {
+                self.out.line(format!("const uint64_t read{i} = {start};"));
+                guards.push(format!("read{i} <= {len} && shared <= {len} - read{i}"));
+            }
         }
         let streams = data.join(", ");
         self.out.begin(&format!("if ({})", guards.join(" && ")));

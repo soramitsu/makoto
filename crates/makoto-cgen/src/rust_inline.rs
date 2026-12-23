@@ -361,6 +361,10 @@ fn function(
     }
     Some(())
 }
+/// A dereference binds less tightly than a method call on it.
+fn receiver(value: String) -> String {
+    if value.starts_with('*') { format!("({value})") } else { value }
+}
 struct Body<'a>(&'a Func, &'a mut BTreeSet<usize>, &'a Program);
 impl Body<'_> {
     fn local(&self, id: LocalId) -> String {
@@ -462,16 +466,20 @@ impl Body<'_> {
             };
             text = Some(match (*k, text) {
                 (1, None) => value,
-                (1, Some(sum)) => format!("{sum}.wrapping_add({value})"),
-                (u64::MAX, Some(sum)) => format!("{sum}.wrapping_sub({value})"),
-                (k, None) => format!("{value}.wrapping_mul({k})"),
-                (k, Some(sum)) => format!("{sum}.wrapping_add({value}.wrapping_mul({k}))"),
+                (1, Some(sum)) => format!("{}.wrapping_add({value})", receiver(sum)),
+                (u64::MAX, Some(sum)) => format!("{}.wrapping_sub({value})", receiver(sum)),
+                (k, None) => format!("{}.wrapping_mul({k})", receiver(value)),
+                (k, Some(sum)) => format!(
+                    "{}.wrapping_add({}.wrapping_mul({k}))",
+                    receiver(sum),
+                    receiver(value)
+                ),
             });
         }
         Some(match (sum.constant, text) {
             (n, None) => format!("{n}usize"),
             (0, Some(sum)) => sum,
-            (n, Some(sum)) => format!("{sum}.wrapping_add({n})"),
+            (n, Some(sum)) => format!("{}.wrapping_add({n})", receiver(sum)),
         })
     }
 
@@ -484,7 +492,7 @@ impl Body<'_> {
             let (low, high) = (self.sum(&limit.low)?, self.sum(&limit.high)?);
             let distance = if limit.ordered { "saturating_sub" } else { "wrapping_sub" };
             let least = if i == 0 { String::new() } else { ".min(shared)".into() };
-            out.line(format!("let shared = {high}.{distance}({low}){least};"));
+            out.line(format!("let shared = {}.{distance}({low}){least};", receiver(high)));
         }
         let mut guards = vec!["shared != 0".to_owned()];
         let mut data = Vec::new();
@@ -495,6 +503,18 @@ impl Body<'_> {
                 guards.push(format!("{name} <= {bytes}.len() && shared <= {bytes}.len() - {name}"));
             }
             data.push(format!("&{bytes}[{name}..{name} + shared]"));
+        }
+        for (i, (read, step)) in plan.reads.iter().enumerate() {
+            if plan.within(read) {
+                continue;
+            }
+            let (start, len) = (self.sum(&read.index)?, self.sequence(&read.place)?);
+            if *step == 0 {
+                guards.push(format!("{start} < {len}.len()"));
+            } else {
+                out.line(format!("let read{i} = {start};"));
+                guards.push(format!("read{i} <= {len}.len() && shared <= {len}.len() - read{i}"));
+            }
         }
         out.begin(&format!("if {}", guards.join(" && ")));
         out.line(format!("let (a, b) = ({});", data.join(", ")));

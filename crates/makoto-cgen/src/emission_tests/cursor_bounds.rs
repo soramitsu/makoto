@@ -276,6 +276,61 @@ fn cursors_that_can_leave_the_slice_keep_every_check() {
     assert!(checked(&c), "{c}");
 }
 
+#[test]
+fn a_test_of_a_borrowed_scalar_does_not_cover_a_subscript() {
+    // One path stores at the cursor, which the entry can bound. The other path stores at a
+    // subscript that it tested. That test must not count if a store could change its value.
+    let source = |mode: &str, k: &str, at: &str| {
+        format!(
+            "pub fn shape(out: &mut [usize], x: &[u32], k: {mode}) -> usize {{
+                let mut i = 0usize;
+                let mut j = 0usize;
+                while i < x.len() decreases x.len() - i {{
+                    let v = x[i];
+                    let mut at = j;
+                    if v == 9 {{ if {k} < out.len() {{ at = {at}; }} }}
+                    out[at] = i;
+                    if v > 3 {{ j += 1; }}
+                    i += 1;
+                }}
+                j
+            }}
+            fn main() {{}}"
+        )
+    };
+    for (name, source, keeps) in [
+        ("a value", source("usize", "k", "k"), false),
+        ("a borrowed scalar", source("&mut usize", "k", "k"), true),
+        ("a sum with one", source("&usize", "k +% 1", "k +% 1"), true),
+    ] {
+        let p = program(&source);
+        let c = implementation(&release(&p), &p, "shape").to_owned();
+        assert_eq!(checked(&c), keeps, "{name}\n{c}");
+    }
+    // The middle of an interval that starts at a borrowed scalar.
+    let halved = |mode: &str| {
+        format!(
+            "pub fn shape(out: &mut [usize], x: &[usize], lo: {mode}, n: usize) {{
+                let mut hi = n;
+                while lo < hi decreases hi - lo {{
+                    let mid = lo + (hi - lo) / 2;
+                    out[mid] = 3;
+                    if x[0] < 7 {{ hi = mid; }} else {{ return; }}
+                }}
+            }}
+            fn main() {{}}"
+        )
+    };
+    for (name, mode, keeps) in [
+        ("a value", "usize", false),
+        ("a borrowed scalar", "&mut usize", true),
+    ] {
+        let p = program(&halved(mode));
+        let c = implementation(&release(&p), &p, "shape").to_owned();
+        assert_eq!(checked(&c), keeps, "{name}\n{c}");
+    }
+}
+
 /// Slices of every relation to the limits, including ones that are too short, and offsets
 /// that wrap. Every slice has one spare element for the original loop on an empty slice.
 const DRIVER: &str = r#"

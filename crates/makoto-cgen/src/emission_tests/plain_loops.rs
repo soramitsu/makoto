@@ -201,6 +201,106 @@ fn a_specialized_loop_keeps_the_exit_that_releases_big_integers() {
     }
 }
 
+/// The grouped comparison returns from code of its own, without a Core `Return`.
+#[test]
+fn a_grouped_comparison_returns_through_the_exit_of_its_function() {
+    let kernel = |element: &str, own: &str| {
+        format!(
+            "pub fn same(a: &[{element}], b: &[{element}]) -> bool {{
+                {own}
+                if a.len() != b.len() {{ return false; }}
+                let mut i = 0usize;
+                while i < a.len() decreases a.len() - i {{
+                    if a[i] != b[i] {{ return false; }}
+                    i += 1;
+                }}
+                true
+            }}
+            fn main() {{ let wide = 1u128; }}"
+        )
+    };
+    let returns = |c: &str| -> Vec<String> {
+        let lines = c.lines().filter(|l| l.contains("return"));
+        lines.map(|l| l.trim().to_owned()).collect()
+    };
+    for element in ["u8", "u16", "u32", "i64"] {
+        for (own, leave) in [
+            ("", "if (different) return 0;"),
+            (
+                "let big: BigUint = 7BigUint;",
+                "if (different) { mk_result = 0; goto mk_exit; }",
+            ),
+        ] {
+            let p = program(&kernel(element, own));
+            // A library compares bytes with the prefix skip instead.
+            let mut units = vec![crate::emit_c(&p, Mode::Release).unwrap()];
+            if element != "u8" {
+                units.push(library(&p));
+            }
+            for unit in units {
+                let c = implementation(&unit, &p, "same");
+                assert!(c.contains(leave), "{element}: {own}\n{c}");
+                if !own.is_empty() {
+                    assert_eq!(returns(&c), ["return mk_result;"], "{element}\n{c}");
+                }
+            }
+        }
+    }
+}
+
+/// The text of an inline Rust definition releases nothing.
+#[test]
+fn inline_rust_owns_no_value_that_needs_a_release() {
+    let find = |own: &str, used: &str, effects: &str| {
+        format!(
+            "pub fn find(xs: &[u8], b: u8, x: u64) -> usize {effects} {{
+                {own}
+                let mut i = 0usize;
+                while i < xs.len() decreases xs.len() - i {{
+                    if xs[i] == b {{ return i; }}
+                    i += 1;
+                }}
+                {used}
+                i
+            }}
+            fn main() {{ let wide = 1u128; }}"
+        )
+    };
+    let vector = "let mut held: Vec<u8> = vec_new(); vec_try_reserve(&mut held, 1);";
+    for (own, used, effects, inline) in [
+        ("", "", "", true),
+        (
+            "let big = x as BigInt;",
+            "if big == 3 { return 1; }",
+            "",
+            false,
+        ),
+        (
+            "let big = [x as BigUint];",
+            "if big[0] == 3 { return 1; }",
+            "",
+            false,
+        ),
+        (
+            "let big = Some(x as BigInt);",
+            "if big == None { return 1; }",
+            "",
+            false,
+        ),
+        (
+            vector,
+            "if held.len() == 3 { return 1; }",
+            "uses alloc",
+            false,
+        ),
+    ] {
+        let p = program(&find(own, used, effects));
+        let modules = ["main".into()].into();
+        let bundle = emit_library_bundle(&p, Mode::Release, &modules, Target::Portable).unwrap();
+        assert_eq!(bundle.rust_inline.len(), inline as usize, "{own}");
+    }
+}
+
 /// Each program prints its results, so that the checked build is the reference.
 #[test]
 fn executables_with_a_construct_match_their_checked_build() {

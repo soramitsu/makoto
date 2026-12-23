@@ -2096,6 +2096,15 @@ impl Function<'_, '_> {
         Ok(())
     }
 
+    /// Return a scalar from code that has no Core statement of its own.
+    fn return_scalar(&self, value: &str) -> String {
+        if self.owned.is_empty() {
+            format!("return {value};")
+        } else {
+            format!("{{ mk_result = {value}; goto mk_exit; }}")
+        }
+    }
+
     fn leave(&mut self) -> GenResult<()> {
         if self.owned.is_empty() {
             return Ok(());

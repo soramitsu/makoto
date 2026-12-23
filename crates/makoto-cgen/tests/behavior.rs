@@ -4,6 +4,8 @@
 mod differential;
 #[path = "behavior/bigint.rs"]
 mod bigint;
+#[path = "behavior/early_exits.rs"]
+mod early_exits;
 #[path = "behavior/fixtures.rs"]
 mod fixtures;
 #[path = "behavior/integer_core.rs"]

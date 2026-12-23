@@ -875,8 +875,9 @@ in 0 through 2. Checked mode has no inline output.
 
 A loop that compares two byte streams inside the borrowed slices can skip
 their common prefix, as in a release C library (§7.1). The skip uses slice
-ranges that it has checked against the lengths. A stream that would leave
-its slice skips nothing, so the original loop panics at the same subscript.
+ranges that it has checked against the lengths. Any other subscript of a
+skipped iteration is checked first as well. If one of them would leave its
+slice, nothing is skipped, and the original loop panics at the same subscript.
 
 The inline emitter also recognizes the length of a common byte prefix.
 Both shared slices must be scanned from zero with the same unit-step
@@ -2132,15 +2133,27 @@ The emitter is kept small enough to inspect, and obeys:
   streams before the loop that compares them. The streams can be ranges of one
   buffer, or of slices, arrays and vectors in local values and struct fields.
   The [analysis](../crates/makoto-cgen/src/stream_prefix.rs) evaluates one
-  iteration for two equal bytes. That iteration may only move each cursor by one
-  and must end closer to every limit that it tests. Both subscripts must advance
-  by one. The analysis then evaluates a smaller and a larger left byte. Neither
-  may continue the loop. The smallest distance to a limit at the entry gives
-  the number of bytes to compare. The comparison runs only if both ranges lie
-  within their sequences. It reads whole words inside those ranges and uses
-  `memcmp` to order more than 32 bytes. If a difference returns constants or the
-  position without other effects, the function returns immediately. Otherwise
-  the cursors move to the first difference. They also do so in a function that
+  iteration for two equal bytes. That iteration may only move each cursor by one.
+  It must test at least one limit. Each test besides the one of the two bytes must
+  compare values of an unsigned 64-bit type whose distance falls by one per
+  iteration. The analysis follows such values modulo 2^64, as release arithmetic
+  computes them.
+  It stops following a value that changes to another type, and starts again only
+  when a narrower unsigned value widens to 64 bits. A loop whose limit is computed
+  in `BigInt`, `BigUint`, a signed or a 128-bit type is therefore not rewritten.
+  Neither is a loop whose iteration for equal bytes divides or shifts a `BigInt` or
+  `BigUint` or takes its remainder, even with a constant right operand. The loop can
+  still do so after a difference.
+  Both compared subscripts must advance by one. Every other subscript of the
+  iteration must advance by one or stay fixed. A division or shift needs a
+  constant right operand that cannot fault. The analysis then evaluates a smaller
+  and a larger left byte. Neither may continue the loop. The smallest distance to
+  a limit at the entry gives the number of bytes to compare. The comparison runs
+  only if every subscript that it passes over lies within its sequence. It reads
+  whole words inside the two ranges and uses `memcmp` to order more than 32 bytes.
+  If a difference returns constants or the position, and has no other effect,
+  subscript or possible fault, the function returns immediately. Otherwise the
+  cursors move to the first difference. They also do so in a function that
   releases big integers at its exit. The original loop always follows. It
   runs the remaining iterations, including those of a range that leaves its
   sequence. Checked builds and standalone executables retain the source loop.
@@ -2212,7 +2225,9 @@ The emitter is kept small enough to inspect, and obeys:
   together, stays within the distance from those cursors to their limits. That distance
   at the entry has to fit behind the cursor. This covers a filter that appends each
   element at most once, and a merge or intersection. A failing condition selects the
-  original loop with its per-access checks. Other cursors keep their checks, which the
+  original loop with its per-access checks. A subscript or limit that reads a scalar
+  through a reference never qualifies, because a foreign caller could make the reference
+  overlap a stored element. Other cursors keep their checks, which the
   processor predicts. An entry test would slow short loops.
 - **Loops in 0.2 programs.** The loop forms above depend on the statements and types of
   the loop itself. A loop with only 0.1 statements and values compiles in the same way
