@@ -112,14 +112,14 @@ def big_source(source):
     if code+tests!=source.rstrip("\n"):
         raise ValueError("unrecognized code after the big example tests")
     total = re.findall(r"Op::(Add|Sub|Mul) => Term::Int\((x \S y)\),",code)
-    partial = re.findall(r"Op::(Div|Mod) if !y\.is_zero\(\) => Term::Int\((x \S y|x\.\w+\(y\))\),",code)
+    guarded_ops = re.findall(r"Op::(Div|Mod) if !y\.is_zero\(\) => Term::Int\((x \S y|x\.\w+\(y\))\),",code)
     relations = re.findall(r"Op::(Eq|Ne|Lt|Le|Gt|Ge) => prop\(x (\S+) y\),",code)
     limit = re.search(r"const MAX_BITS: u64 = ([\d_]+);",code)
-    if ([k for k,_ in [*total,*partial,*relations]]!="Add Sub Mul Div Mod Eq Ne Lt Le Gt Ge".split() or not limit
-            or any(op not in BIG_NUMBERS for _,op in [*total,*partial]) or any(op not in BIG_RELATIONS for _,op in relations)):
+    if ([k for k,_ in [*total,*guarded_ops,*relations]]!="Add Sub Mul Div Mod Eq Ne Lt Le Gt Ge".split() or not limit
+            or any(op not in BIG_NUMBERS for _,op in [*total,*guarded_ops]) or any(op not in BIG_RELATIONS for _,op in relations)):
         raise ValueError("unrecognized exact integer dispatch")
     arms = [f"Op::{k}=>Term::Int({op})," for k,op in total]
-    arms += [f"Op::{k} if !y.is_zero()=>Term::Int({op})," for k,op in partial]
+    arms += [f"Op::{k} if !y.is_zero()=>Term::Int({op})," for k,op in guarded_ops]
     arms += [f"Op::{k}=>prop(x {op} y)," for k,op in relations]
     require(code,'''
       use crate::term::{Op,Term};use crate::{Class,Goal};use makoto_base::Diagnostic;use makoto_core::Program;
@@ -160,7 +160,7 @@ def big_source(source):
         (!matches!(t,Term::Int(n)if n.bits()>MAX_BITS)).then_some(())}
     ''')
     lines = [f"  | .{k.lower()} => some ({BIG_NUMBERS[op]})" for k,op in total]
-    lines += [f"  | .{k.lower()} => if b=0 then none else some ({BIG_NUMBERS[op]})" for k,op in partial]
+    lines += [f"  | .{k.lower()} => if b=0 then none else some ({BIG_NUMBERS[op]})" for k,op in guarded_ops]
     return '''
 inductive BigNumber where | add | sub | mul | div | mod deriving DecidableEq
 inductive BigRelation where | eq | ne | lt | le | gt | ge deriving DecidableEq
