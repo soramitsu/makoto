@@ -922,6 +922,21 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   Exhausting a bound rejects this preparation. [The semantic proof](../formal/lean/audit/S1/BlendReadProof.lean)
   checks the steps. The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
   remains trusted to reconstruct them. The certificate supplies no path.
+- **Loop frame reads.** A prepared rules-2 certificate with identity
+  `makoto-linear/4-frame-reads/1` in a `makoto-linear/4` package
+  handles a direct equality between a closed read `get(current,j)` and
+  a snapshot expression. Require an unconditional premise equating
+  `get(previous,j)` to that same expression. Either equality may be
+  reversed. Both lists must be distinct outer variables of the same
+  list carrier, and the indices must be identical. Reconstruct the
+  branch-read proof above from the premises alone, starting at
+  `current` and ending at `previous`. Use the same limits of 288
+  facts per context, 32 steps per path and 768 visits in total.
+  On the first success add only `get(current,j) = get(previous,j)`,
+  then run ordinary version 4 preparation. An exhausted bound or a
+  missing path rejects this preparation. The claim selects the read
+  to prove. It contributes no facts to either branch. The initial
+  equality still needs its own proof on loop entry.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
 - **Guarded push.** `makoto-linear/4-guarded-push/1` requires a prepared
   version 4 goal with a guarded sequence push. Project equal vectors to equal

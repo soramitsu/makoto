@@ -239,6 +239,10 @@ mod audit_decoder {
             record(format!("branch_reads({g})"));
             Ok(*g + 2400)
         }
+        pub(super) fn prepare_frame_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("frame_reads({g})"));
+            Ok(*g + 2500)
+        }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));
             Ok(*g + 600)

@@ -9,7 +9,7 @@ open EvidenceSource EvidenceReplay EvidenceWire
 inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
-  | map_cancel | map_updates | record_concat | joined_reads | branch_reads
+  | map_cancel | map_updates | record_concat | joined_reads | branch_reads | frame_reads
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -21,6 +21,7 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = symbolicModels ∧ flag then some .symbolic
     else if actual = joinedReads ∧ flag then some .joined_reads
     else if actual = branchReads ∧ flag then some .branch_reads
+    else if actual = frameReads ∧ flag then some .frame_reads
     else if actual = contiguous ∧ flag then some .halves
     else if actual = guardedPush ∧ flag then some .push
     else if actual = hostEquality ∧ flag then some .host
@@ -49,6 +50,7 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .symbolic ↔ p = profile4 ∧ q = symbolicModels ∧ flag = true) ∧
     (select p q flag = some .joined_reads ↔ p = profile4 ∧ q = joinedReads ∧ flag = true) ∧
     (select p q flag = some .branch_reads ↔ p = profile4 ∧ q = branchReads ∧ flag = true) ∧
+    (select p q flag = some .frame_reads ↔ p = profile4 ∧ q = frameReads ∧ flag = true) ∧
     (select p q flag = some .halves ↔ p = profile4 ∧ q = contiguous ∧ flag = true) ∧
     (select p q flag = some .push ↔ p = profile4 ∧ q = guardedPush ∧ flag = true) ∧
     (select p q flag = some .host ↔ p = profile4 ∧ q = hostEquality ∧ flag = true) ∧
@@ -83,6 +85,8 @@ theorem selected (p q : String) (flag : Bool) :
     by_cases joined_reads : q = joinedReads
     · subst q; simp (config := { decide := true })
     by_cases branch_reads : q = branchReads
+    · subst q; simp (config := { decide := true })
+    by_cases frame_reads : q = frameReads
     · subst q; simp (config := { decide := true })
     by_cases halves : q = contiguous
     · subst q; simp (config := { decide := true })
@@ -152,6 +156,7 @@ structure Prepare (G : Type) where
   record_concat : G → Option G
   joined_reads : G → Option G
   branch_reads : G → Option G
+  frame_reads : G → Option G
 
 /-- The profile selects the input to preparation. Only the symbolic route
 may use the extra hypotheses of the original, digest-bound obligation. -/
@@ -183,6 +188,7 @@ def prepare (p : Prepare G) (g : G) : Mode → Option G
   | .record_concat => p.record_concat g
   | .joined_reads => p.joined_reads g
   | .branch_reads => p.branch_reads g
+  | .frame_reads => p.frame_reads g
 
 def target (p : Prepare G) (g : G) (m : Mode) : Option G :=
   prepare p (input p g m) m

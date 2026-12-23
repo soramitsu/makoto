@@ -44,6 +44,11 @@ slice endpoints and the resulting byte store.
 signed endpoints for a store and a mixed call.
 [SplitMixRelease.lean](SplitMixRelease.lean) checks six endpoint inputs
 for three loans inside nested countdowns.
+[SignedTreeRelease.lean](SignedTreeRelease.lean) checks signed expressions
+over counters and inputs at arbitrary countdown depth.
+[FrameLoopRelease.lean](FrameLoopRelease.lean) checks a snapshot invariant
+on a writable root. [WideMixRelease.lean](WideMixRelease.lean) handles
+any number of distinct roots from three upwards at one call.
 [BlendActualRelease.lean](BlendActualRelease.lean) derives execution
 from valid rows for trees with live guards, independent signed
 coefficients and accumulated indices.
@@ -68,7 +73,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 125 original programs
+native releases. Without `--controls`, it observes the 131 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -1034,6 +1039,48 @@ slots and the other temporaries through call replay. Two [store cases](dual_slic
 and one [mixed case](dual_mix.py) cover 54 rows. Nine edits reopen
 thirteen rows, and five Core mutations test the decoder.
 
+### Signed expression trees at arbitrary countdown depth
+
+[SignedTreeDecode](SignedTreeDecode.lean) follows any finite sequence
+of nested countdowns, each initialized from either of the two caller
+counts. The innermost body can combine any enclosing decremented
+counter, signed input or earlier signed result using checked `i64`
+addition, subtraction and multiplication. An earlier expression can
+feed several later expressions. [SignedTreeFlow](SignedTreeFlow.lean)
+recovers each operation's operands and the six checked conversions to
+`usize` from the decoded statements.
+
+[SignedTreeGoals](SignedTreeGoals.lean) generates each overflow row
+before adding its result to the premises. The six endpoint conversions
+precede the allocation. A grant checks three ranges and the helper's
+three nonempty preconditions. [SignedTreeValid](SignedTreeValid.lean)
+proves that row validity is equivalent to safe arithmetic and loans at
+every tuple of counter values and signed inputs admitted by the cuts.
+The converse builds valuations through all enclosing loops and a
+successful allocation. [SignedTreeFinite](SignedTreeFinite.lean) gives
+an exhaustive decision procedure for the small fixture domains.
+[SignedTreeRelease](SignedTreeRelease.lean) relates those rows to
+execution with the decoded helper and allocation plans.
+
+[SignedTreeRun](SignedTreeRun.lean) proves the number of attempts is the
+product of the selected counts. A zero count skips all inner arithmetic.
+The [execution controls](SignedTreeRunControls.lean) check four levels,
+the origins of the copied and boxed bytes, two refused draws and a
+protected byte at every prefix. A failed allocation cannot mask a
+signed overflow or a negative conversion earlier in that iteration.
+
+The [Deep and Products fixtures](signed_tree.py) cover 37 and 46
+obligations respectively. Deep multiplies the outer counter by a
+signed runtime factor across three levels. Products uses four levels
+and computes all six endpoints, including the sum of two products
+of separate counters. Three edits reopen a negative conversion, an
+oversized upper bound and an empty loan. Five Core edits exercise a
+wrapping cast, a stale counter slot, a forward reference, a cast of
+its own destination and an incorrect range alias. This family fixes
+one helper site, three distinct arrays and one moved box. General
+branching between expression steps and further arithmetic operators
+remain open.
+
 ### Independent endpoints in nested mixed calls
 
 [SplitMixDecode](SplitMixDecode.lean) follows six independently bounded
@@ -1069,9 +1116,9 @@ decoded plans and helper body. For initial counts `i` and `j`, the
 allocation attempts, including refusals that leave all arrays unchanged.
 It traces each output byte to an input cell or a granted box and proves
 that the two owning slots are vacant on return. The proof fixes two
-countdowns, a common counter sum and one helper site. General signed
-expressions evaluated inside each loan and independent counter expressions
-for each endpoint remain open.
+countdowns, a common counter sum and one helper site. The
+[signed tree theorem](SignedTreeRelease.lean) covers the separate
+case of independent counter expressions evaluated inside the loops.
 
 The [Nested and Skipped fixtures](split_mix.py) passed all 66 obligations
 on arrays of lengths 11, 13 and 15. Both native releases passed independent
@@ -1083,6 +1130,49 @@ and one for the negative cast. Five Core edits test wrapping conversion,
 a doubled counter, two reused endpoint operands and a stale range alias.
 [Execution controls](SplitMixControls.lean) check repeated indices,
 mixed grants and refusals, byte origins, faults and empty traversals.
+
+## Preserving a byte across loop cuts
+
+[FrameLoopDecode](FrameLoopDecode.lean) checks one immutable index
+`i + offset` on either writable array. Its `snapshot_flow` theorem
+recovers both operands of the invariant from Core. They read the same
+cell, with `old` applied to the array on the right. Both arrays may change
+elsewhere. [FrameLoopGoals](FrameLoopGoals.lean) emits separate read
+checks at entry, at the cut and after the join. The preservation row
+must reestablish the equality before the next iteration can use it.
+
+[FrameLoopValid](FrameLoopValid.lean) proves an exact criterion. The
+largest index must fit, the initial count must respect the invariant
+limit and the exit threshold must admit every allowed input byte.
+When the invariant permits a positive counter, all three ranges must
+fit and the watched byte must lie outside the mutable range on its
+root. [The converse](FrameLoopRestore.lean) uses all-one replies on
+zero arrays to witness any overlap permitted by the helper contract.
+[Execution](FrameLoopRun.lean) preserves the byte after every prefix
+of attempts, including refused allocations, and clears the owning slots.
+
+The [two fixtures](frame_loop.py) cover 66 obligations. Left watches a
+byte before the first write. Right watches the exclusive end of the
+second write. The full audit with `--controls` above also checks two
+overlaps, a tighter exit threshold and five malformed Core variants.
+Each source edit reopens exactly one row. For a focused native check,
+run `cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_preserve_explicit_loop_frames`.
+The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+uses `makoto-linear/4-frame-reads/1` to relate the joined read to the
+incoming cut read. Verification refused four rehashed changes to
+`main::fill#s1.invariant_preserved.2` using the branch profile, the
+plain profile, a missing prepared flag or zero weights.
+
+This family fixes one countdown with one mixed call on three distinct
+arrays. It requires the explicit snapshot invariant. A fresh array's
+length and byte type alone cannot justify preserving any earlier read.
+
+[LoopCells](LoopCells.lean) also proves an execution property for nested
+calls. It tracks an absolute byte through every prefix of the schedule.
+For Blend it checks all arms and visits at the actual weights, including
+an index change between levels. For SignedTree the premise is exclusion
+from both writable ranges for every admitted counter tuple. A later
+test can refer to the same cell with a different base and offset.
 
 ## Signed call trees and correlated reads
 
@@ -1160,6 +1250,31 @@ trusted. The [execution examples](BlendRunExamples.lean)
 also check changed bytes after grants, declined allocations and faults
 at each of the five arithmetic sites.
 
+## Arbitrary numbers of arrays in one mixed call
+
+[WideMixDecode](WideMixDecode.lean) checks a single fallible call with
+`n ≥ 3` distinct byte arrays and one moved box. Every slice starts at
+the runtime index `i` and has its own constant upper endpoint. The
+first loan is shared. On a grant the [helper](WideMixHelper.lean)
+writes the boxed byte into the second slice and copies the first
+slice's initial byte to every remaining slice. [Replay](WideMixReplay.lean)
+uses the decoded calls and helper body. It proves the origin of every
+output byte, preservation of lengths and cleanup of the option and
+box slots. A refusal leaves the caller unchanged.
+
+[WideMixRelease](WideMixRelease.lean) accounts for exactly `4*n`
+obligations, one helper bound, two range checks and one precondition
+per loan. [Validity](WideMixValid.lean) is equivalent to checking
+`limit < end[j] ≤ size[j]` for every root. The converse constructs a
+grant at `i = limit` and satisfies each prefix in order. The
+[four- and seven-root programs](wide_mix.py) passed 44/44 obligations.
+Three source edits each reopen one row. Five Core mutations change a
+root, alias slot, loan mode, box transfer or final store. The four-root
+execution control checks both allocation outcomes and an empty donor
+outside the contract. The proof
+fixes the common lower operand, helper body and formal order. Combining
+this arity with repeated sites and nested loops remains open.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
@@ -1178,11 +1293,10 @@ helper body, three distinct arrays per call, the formal modes and one
 moved box per success. The weighted guard proof fixes one allocation
 attempt per innermost iteration. The interleaved and live branch proofs
 allow many attempts at each depth. The finite guard check may consider
-unreachable indices. At loop cuts the generated facts for written
-arrays only constrain lengths and element types. Further work includes
-carrying unchanged cells through those cuts with justified frame facts,
-using independent signed expressions per loan at arbitrary depths,
-comparisons of computed values, nested places and several disjoint loans on one root
+unreachable indices. Further work includes proving snapshot invariants
+for multiple cells across nested cuts with changing indices, combining
+signed expression trees with interleaved branches and calls of arbitrary
+arity, comparisons of computed values, nested places and several disjoint loans on one root
 alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and

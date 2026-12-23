@@ -20,10 +20,21 @@ def Call.ranges (g : Call) (site src dst : Nat) (s : Frame) : Option Frame := do
   let u ← g.b.check (site+5) src (dst+6) t
   g.c.check (site+8) src (dst+10) u
 
-structure Checked (g : Call) (s : Frame) (dst k : Nat) : Prop where
-  first : Ends s (dst+4) (k+g.a.lo) (k+g.a.hi)
-  shared : Ends s (dst+8) (k+g.b.lo) (k+g.b.hi)
-  third : Ends s (dst+12) (k+g.c.lo) (k+g.c.hi)
+-- Offsets from the first slot beyond the option and box. The standard
+-- lowering interleaves additions with range checks. Precomputed endpoints
+-- instead leave three consecutive pairs of range aliases.
+structure Layout where
+  a : Nat
+  b : Nat
+  c : Nat
+
+def Layout.padded : Layout := ⟨2,6,10⟩
+def Layout.compact : Layout := ⟨0,2,4⟩
+
+structure Checked (g : Call) (s : Frame) (dst k : Nat) (layout : Layout := .padded) : Prop where
+  first : Ends s (dst+2+layout.a) (k+g.a.lo) (k+g.a.hi)
+  shared : Ends s (dst+2+layout.b) (k+g.b.lo) (k+g.b.hi)
+  third : Ends s (dst+2+layout.c) (k+g.c.lo) (k+g.c.hi)
 
 variable {ns : List Nat} {a : Roots} {b : Arg} {g : Call} {s t : Frame}
   {src dst site k r d l h : Nat} {xs : List Value}

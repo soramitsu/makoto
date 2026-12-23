@@ -72,6 +72,7 @@ pub(crate) const PROFILE_5: &str = "makoto-linear/5";
 const CONTIGUOUS: &str = "makoto-linear/4-contiguous/1";
 const JOINED_READS: &str = "makoto-linear/4-joined-reads/1";
 const BRANCH_READS: &str = "makoto-linear/4-branch-reads/1";
+const FRAME_READS: &str = "makoto-linear/4-frame-reads/1";
 /// Guard-preserving length and constructor-tag projections of premises, rules 2 only.
 const GUARDED_PUSH: &str = "makoto-linear/4-guarded-push/1";
 const HOST_EQUALITY: &str = "makoto-linear/4-host-equality/1";
@@ -613,11 +614,12 @@ fn check(
     let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
     let joined_reads = cert.profile == JOINED_READS && version == Version::V4 && cert.prepared;
     let branch_reads = cert.profile == BRANCH_READS && version == Version::V4 && cert.prepared;
+    let frame_reads = cert.profile == FRAME_READS && version == Version::V4 && cert.prepared;
     // A proof using a contract projection must be decoded and checked
     // under its own identity, even when its weight vector is empty.
     if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
         || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && cert.profile != version.profile())
+        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !frame_reads && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -649,6 +651,9 @@ fn check(
         &prepared_goal
     } else if branch_reads {
         prepared_goal = linear4::prepare_branch_reads(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if frame_reads {
+        prepared_goal = linear4::prepare_frame_reads(&obligation.goal, definitions)?;
         &prepared_goal
     } else if halves {
         prepared_goal = linear4::prepare_contiguous(&obligation.goal, definitions)?;
@@ -953,7 +958,7 @@ pub(crate) fn search(
     // candidate goes through the same original-goal replay as verify.
     let mut outcome = equality;
     type Prepare = fn(&ukehi::Goal, &ukehi::DefinitionBodies) -> linear4::R<ukehi::Goal>;
-    let candidates: [(&str, Prepare); 10] = [
+    let candidates: [(&str, Prepare); 11] = [
         (RECORD_SEQUENCES, linear4::prepare_sequences),
         (CLOSED_STORE, linear4::prepare_closed_store),
         (RECORD_PATHS, linear4::prepare_record_paths),
@@ -964,6 +969,7 @@ pub(crate) fn search(
         (RECORD_CONCAT, linear4::prepare_record_concat),
         (JOINED_READS, linear4::prepare_joined_reads),
         (BRANCH_READS, linear4::prepare_branch_reads),
+        (FRAME_READS, linear4::prepare_frame_reads),
     ];
     for (profile, prepare) in candidates {
         if let Ok(prepared) = prepare(goal, definitions) {

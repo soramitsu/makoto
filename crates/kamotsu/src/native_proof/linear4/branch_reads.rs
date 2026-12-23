@@ -117,3 +117,54 @@ pub(super) fn normalize(p: &mut Prep) -> R<()> {
     }
     Ok(())
 }
+
+/// A loop invariant often compares a read directly to a snapshot. The
+/// goal identifies the requested read but supplies no equations. Recover
+/// its pre-head version from an unconditional invariant and prove the
+/// frame equation from the guarded updates alone.
+pub(super) fn frame(p: &mut Prep) -> R<()> {
+    let fact = frame_equation(p)?;
+    p.fact(fact, "loop frame read")
+}
+
+fn frame_equation(p: &Prep) -> R<Term> {
+    let Term::Infix(Op::Eq, left, right) = &p.goal.claim else {
+        return Err("no read equality".into());
+    };
+    let facts = conjuncts(&p.goal);
+    if facts.len() > MAX_FACTS * 3 {
+        return Err(LIMIT.into());
+    }
+    let mut budget = MAX_FACTS * 8;
+    for (read, snapshot) in [(left, right), (right, left)] {
+        let Some([current @ Term::Var(_), j]) = applied(read, "Makoto.Seq.get") else {
+            continue;
+        };
+        if !p.closed(read) || p.list_carrier(current).is_none() {
+            continue;
+        }
+        for h in &facts {
+            let Term::Infix(Op::Eq, a, b) = h else {
+                continue;
+            };
+            let previous = if a == snapshot {
+                b
+            } else if b == snapshot {
+                a
+            } else {
+                continue;
+            };
+            let Some([old @ Term::Var(_), k]) = applied(previous, "Makoto.Seq.get") else {
+                continue;
+            };
+            if j == k
+                && current != old
+                && p.list_carrier(current) == p.list_carrier(old)
+                && preserves(&facts, current, old, j, 32, &mut budget)?
+            {
+                return Ok(eq((**read).clone(), (**previous).clone()));
+            }
+        }
+    }
+    Err("no preserved loop read".into())
+}

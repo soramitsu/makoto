@@ -315,6 +315,69 @@ fn main() {}
     }
 }
 
+#[test]
+fn joined_slice_reads_preserve_explicit_loop_frames() {
+    let source = r#"
+fn put(a: &mut [u8], b: &[u8], c: &mut [u8], z: Box<u8>)
+    requires a.len() > 0
+    requires b.len() > 0
+    requires c.len() > 0
+{
+    a[0] = b[0];
+    c[0] = *z;
+}
+
+fn fill(p0: &mut [u8; 8], p1: &mut [u8; 9], p2: &mut [u8; 10], i: usize, x: u8, j: usize)
+    uses alloc
+    requires i <= 3
+    requires j <= 4
+    requires p0[i + 0] < 20
+    ensures p0[i + 0] < 25
+{
+    let mut n0 = j;
+    while n0 > 0
+        invariant n0 <= 4
+        invariant p0[i + 0] == old(p0)[i + 0]
+        decreases n0 as int
+    {
+        n0 = n0 - 1;
+        match box_try_new(x) {
+            Some(z) => {
+                put(&mut p0[i + 1..i + 3], &p1[i + 0..i + 2], &mut p2[i + 2..i + 5], z);
+            }
+            None => {}
+        }
+    }
+}
+
+fn main() {}
+"#;
+    let (g, defs) = generate_02(source);
+    let id = "main::fill#s1.invariant_preserved.2";
+    let i = g.obligations.list.iter().position(|o| o.id == id).unwrap();
+    let cert = accepted_under(&g, &defs, i, FRAME_READS);
+    malformed(&g, &defs, i, &cert);
+    let mut wrong = copy(&cert);
+    wrong.profile = BRANCH_READS.into();
+    rejected(&g, &defs, i, &wrong);
+
+    // A claim cannot act as its own frame hypothesis. Moving the write
+    // onto the guarded byte must also leave the invariant open.
+    let goal = &g.obligations.list[i].goal;
+    let mut changed = goal.clone();
+    changed.hyps.retain(|h| !h.origin.ends_with("invariant 2 at the pre-head"));
+    assert_eq!(changed.hyps.len() + 1, goal.hyps.len());
+    assert!(crate::native_proof::linear4::prepare_frame_reads(&changed, &defs).is_err());
+    let other = source.replace("i + 1..i + 3", "i + 0..i + 3");
+    let (bad, other_defs) = generate_02(&other);
+    assert_eq!(bad.obligations.list[i].id, id);
+    let mut rebound = copy(&cert);
+    rebound.base = base(&bad, &Digest([7; 32]));
+    rebound.goal = bad.bundle.goal_names[i].digest;
+    rejected(&bad, &other_defs, i, &rebound);
+    no_evidence(&bad, &other_defs, i);
+}
+
 /// A hand-built goal in place of obligation `i` (for shapes the 0.2 front end does not yet
 /// produce): supported, malformed, and the false goal.
 fn exercise_goal(source: &str, goal: ukehi::Goal, false_goal: ukehi::Goal, prepared: bool) {

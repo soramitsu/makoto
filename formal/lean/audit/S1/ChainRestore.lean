@@ -8,7 +8,7 @@ open Loans
 
 variable {s out : Frame} {r t f j u w k h m : Nat} {xs ys : List Value} {v z : Value}
 
-private theorem restore_one {a : Range}
+theorem restore_one {a : Range}
     (root : s r = some (.array xs)) (left : index s a.start = some a.lo)
     (right : index s a.stop = some a.hi) (inside : a.lo < a.hi)
     (stop : a.hi ≤ xs.length) (result : out f = some (.array ((a.slice xs).set 0 v))) :

@@ -57,7 +57,7 @@ private theorem fits (small : k < 2^64) : Ty.usize.Fits k := by
   change (0 : Int) ≤ k ∧ (k : Int) ≤ 18446744073709551615
   omega
 
-private theorem check_ok {root : Nat} (site dst : Nat)
+theorem check_ok {root : Nat} (site dst : Nat)
     (cursor : s src = some (.num .usize k)) (arr : s root = some (.array xs))
     (live : ∀ v ∈ xs, v.allowed .read = true)
     (order : k ≤ h) (stop : h ≤ xs.length) (small : h < 2^64) :
