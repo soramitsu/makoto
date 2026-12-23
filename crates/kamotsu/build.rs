@@ -95,12 +95,12 @@ fn main() {
     fs::write(out_dir.join("toolchain_sources.json"), json).expect("write the toolchain source inventory");
 }
 
-/// [0.2] The `std` library the toolchain carries (ch. 05 §11.4). The text and
-/// collections libraries are also standalone packages. Embed their actual source
+/// [0.2] The `std` library the toolchain carries (ch. 05 §11.4). Several
+/// modules are also standalone packages. Embed their actual source
 /// files once, with the same flat module names as the files directly in `std/`.
 /// Test packages, package manifests and artifacts stay outside the inventory. Writes
 /// - `std/<file>`, a copy of each, and `std_files.rs`, the slice of `(file name, bytes)` that
-///   `kamotsu` embeds and links into every 0.2 program;
+///   `kamotsu` embeds and selects by import for each 0.2 program;
 /// - `std_sources.json`, the inventory of exactly those bytes, in the record shape of the
 ///   toolchain inventory without the `rustc` record (the `std` identity digest);
 /// - `std_intrinsics.spec.mkt`, the bytes of `std/intrinsics.spec.mkt` (the intrinsic contract
@@ -118,7 +118,7 @@ fn std_identity(root: &Path, out_dir: &Path) -> Vec<(String, String)> {
     let mut embedded = String::from("&[\n");
     let mut intrinsics = Vec::new();
     let mut sources = sorted_entries(&std_dir);
-    for package in ["text", "collections"] {
+    for package in ["text", "collections", "uint", "bigint"] {
         sources.extend(sorted_entries(&std_dir.join(package).join("src")));
     }
     sources.sort_by(|a, b| a.file_name().cmp(&b.file_name()));

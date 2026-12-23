@@ -1,0 +1,94 @@
+// Each row permits a set of positions. No caller needs to know which
+// position was accessed. A projection prefix fixes a residue modulo 2^k.
+// Fold the set to those residues before deciding whether to extend it.
+fn prefix_possible(cases: &Cases, route: &Route, modulus: usize) -> bool {
+    if modulus == 0 { return false; }
+    for i in 0usize..ROUTE_ROWS {
+        let row = cases.rows[i];
+        let low = route_projection(&route, row.x, row.y) % modulus;
+        if modulus == WIDTH {
+            if !permits(row, low) { return false; }
+        } else {
+            let mut options = row.lo | row.hi;
+            if modulus <= 32 { options = options | (options >> 32); }
+            if modulus <= 16 { options = options | (options >> 16); }
+            if modulus <= 8 { options = options | (options >> 8); }
+            if modulus <= 4 { options = options | (options >> 4); }
+            if modulus <= 2 { options = options | (options >> 2); }
+            if (options & (1u64 <<% ((low % 64) as% u32))) == 0 { return false; }
+        }
+    }
+    true
+}
+
+// Search all input positions, allowing reuse. Backtrack when any row
+// contradicts a prefix. Bound work per origin and direction on weak data.
+fn fit_projection(cases: &Cases, route: &mut Route) -> bool {
+    if WIDTH < 2 || WIDTH > 128 || (WIDTH & (WIDTH -% 1)) != 0 { return false; }
+    for direction in 0usize..2 {
+        route.descending = direction != 0;
+        for offset in 0usize..WIDTH {
+            route.offset = offset;
+            let mut depth = 0usize;
+            let mut next = [0usize; 7];
+            for visit in 0usize..1000000 {
+                if depth >= 7 { return false; }
+                if next[depth] == 16 {
+                    if depth == 0 { break; }
+                    depth = depth -% 1;
+                    continue;
+                }
+                route.sources[depth] = next[depth];
+                next[depth] = next[depth] +% 1;
+                route.bits = depth +% 1;
+                let modulus = 2usize <<% (depth as% u32);
+                if prefix_possible(&cases, &route, modulus) {
+                    if modulus == WIDTH { return true; }
+                    depth = depth +% 1;
+                    if depth >= 7 { return false; }
+                    next[depth] = 0;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn accepts_program(cases: &Cases, code: usize, steps: usize, parameter: usize) -> bool {
+    for i in 0usize..ROUTE_ROWS {
+        let row = cases.rows[i];
+        let index = route_program(code, steps, parameter, row.x, row.y);
+        if index >= WIDTH || !permits(row, index) { return false; }
+    }
+    // Every divisor is either a raw byte or the immediate. Reject
+    // programs undefined on any pair, even if fitting missed zero.
+    route_program(code, steps, parameter, 0, 0) < WIDTH
+}
+
+fn fit_route(cases: &Cases, route: &mut Route) -> bool {
+    if WIDTH < 2 || WIDTH > 128 || ROUTE_ROWS == 0 { return false; }
+    for i in 0usize..ROUTE_ROWS {
+        let row = cases.rows[i];
+        if (row.lo | row.hi) == 0 { return false; }
+    }
+    let projected = fit_projection(&cases, &mut route);
+    if projected { return true; }
+    // Every code chooses its starting byte, operands and operations
+    // independently. Try the full byte range as a reusable parameter.
+    for parameter in 0usize..256 {
+        let mut count = 2usize;
+        for steps in 0usize..5 {
+            for code in 0usize..count {
+                if accepts_program(&cases, code, steps, parameter) {
+                    route.bits = 0;
+                    route.code = code;
+                    route.steps = steps;
+                    route.parameter = parameter;
+                    return true;
+                }
+            }
+            count = count *% 18;
+        }
+    }
+    false
+}

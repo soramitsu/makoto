@@ -38,11 +38,16 @@ JOINED_READS = "makoto-linear/4-joined-reads/1"
 BRANCH_READS = "makoto-linear/4-branch-reads/1"
 VECTOR_SLICE = "makoto-linear/4-vector-slice/1"
 FIELD_SLICE = "makoto-linear/4-field-slice/1"
+FRAME_READS = "makoto-linear/4-frame-reads/1"
+BIG_INTEGERS = "makoto-linear/4-big-integers/1"
+SIGNED_RANGES = "makoto-linear/4-signed-ranges/1"
+OFFSET_FRAMES = "makoto-linear/4-offset-frames/1"
 PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CRYPTO_EQUALITY, CLOSED_CONSTRUCTOR,
                      GUARDED_DATA, RECORD_CASES, FINITE_COLLECTIONS, CONSTRUCTOR_EQUALITY,
                      RECORD_SEQUENCES, FINITE_CONTRACTS, CONTRACT_MODELS, SYMBOLIC_MODELS,
                      CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES,
-                     RECORD_CONCAT, JOINED_READS, BRANCH_READS, VECTOR_SLICE, FIELD_SLICE)
+                     RECORD_CONCAT, JOINED_READS, BRANCH_READS, VECTOR_SLICE, FIELD_SLICE,
+                     FRAME_READS, BIG_INTEGERS, SIGNED_RANGES, OFFSET_FRAMES)
 
 
 def canonical(value):

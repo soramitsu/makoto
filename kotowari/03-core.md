@@ -522,7 +522,8 @@ treats them as part of the 0.1 model.
 ```
 IntTy     += U128 | I128
 
-Ty        += Box(Ty) | Vec(Ty) | Shared(Ty) | Mutex(Ty) | Atomic(Ty) | Task(Ty)
+Ty        += BigInt | BigUint
+           | Box(Ty) | Vec(Ty) | Shared(Ty) | Mutex(Ty) | Atomic(Ty) | Task(Ty)
            | MathMap(Ty, Ty) | MathSet(Ty)                  -- specification only
 
 TypeDef   :  Struct { name, fields, copy, linear?, origin?, span }
@@ -534,7 +535,8 @@ TypeDef   :  Struct { name, fields, copy, linear?, origin?, span }
 Func      += partial?                          -- default false
            , trait_contract?: { requires: [Clause], ensures: [Clause] }
 Effect    := Io | Alloc | Fs | Net | Time | Rand | Env | Thread     -- declaration order is the sort order
-Intrinsic += Host(HostOp) | Heap(HeapOp) | Sync(SyncOp)
+Intrinsic += Host(HostOp) | Heap(HeapOp) | Sync(SyncOp) | PrintBigInt | PrintBigUint
+ConstVal  += BigInt { value: String, unsigned: bool }
 
 StmtKind  += Break    { depth: u32 }
            | Continue { depth: u32 }
@@ -561,6 +563,7 @@ SpecKind  += MapEmpty | MapInsert(Spec, Spec, Spec) | MapRemove(Spec, Spec) | Ma
            | MapDom(Spec) | SetEmpty | SetInsert(Spec, Spec) | SetRemove(Spec, Spec)
            | SetContains(Spec, Spec) | SetLen(Spec) | Tag(Spec) | Capacity(Spec)
            | Variant(TypeId, index, [Spec])    -- payload operands, absent when empty
+           | BigBits(MachineOp, [Spec])        -- BitAnd | BitOr | BitXor | BitNot | Shl | Shr
 SpecPattern += Bind { variant: u32, binders: [Binder?] }
 ```
 
@@ -593,10 +596,32 @@ canonical name among instances of one declaration.
 
 - **Integers.** `U128` and `I128` follow §2 and ch. 01 §6.1 unchanged, with
   `2^128` and `2^127` bounds. Integer constants remain decimal strings.
+- **Arbitrary precision.** `BigInt` and `BigUint` are distinct executable
+  Copy scalars. `ConstVal::BigInt` holds canonical decimal text, with
+  `unsigned = true` for `BigUint` and `false` for `BigInt`. A negative
+  unsigned literal is invalid. `SpecKind::Int` uses the same spelling at
+  the declared type, and `Lift` preserves its value as a mathematical integer.
+  `Binary` admits same-type comparisons and the arithmetic, bitwise and shift
+  operations of ch. 01 §8.3 with no wrapping form. A shift count is a `u32`
+  and raises no `shift` obligation. `Unary` admits negation and `BitNot` of
+  `BigInt`. `SpecKind::BigBits` is the same bitwise operation or shift in a
+  specification. It has the type of its first operand and no machine width.
+  A `Switch` or `Match` on either type takes canonical decimal patterns and
+  needs a wildcard arm. A conversion to a different
+  big integer type from an executable integer uses `Coerce` after weakening
+  any refinements. A conversion to a machine type uses `Cast` with
+  `wrapping = false`. Subtraction in `BigUint` and conversion to `BigUint`
+  require nonnegative results (`overflow`). Division and remainder require
+  nonzero divisors (`div_zero`).
+- **Big integer output.** Each call to `print_bigint` or `print_biguint`
+  uses the matching optional `@builtin` record with one value parameter
+  `x: BigInt` or `x: BigUint`, a unit result, effect `io` and no contract.
+  Each used record appears once in name order after the user functions.
+  The five fixed output records keep their original ids.
 - **Heap types.** `Box(T)`, `Vec(T)` and `Shared(T)` are owned, non-Copy types with value
   semantics (§6.4). `Mutex(T)` and `Atomic(T)` are non-Copy and may be locals, fields,
   payloads and elements. Their content is reached only by `WithLock` and the atomic
-  intrinsics, and never by a projection. `Atomic(T)` requires `T` to be an integer type or
+  intrinsics, and never by a projection. `Atomic(T)` requires `T` to be a machine integer type or
   a refinement of one. `Task(T)` is the handle of a spawned task. It is
   linear (§6.3). `MathMap` and `MathSet` are specification types, like `Seq`.
 - **Enums.** `payloads[k]` lists the field types of variant `k`. `Rvalue::Variant`

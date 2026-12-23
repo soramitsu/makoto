@@ -1,0 +1,79 @@
+// Scalar register evaluator. Both branches of a selection may contain
+// arithmetic, so an invalid operation invalidates only the path using it.
+struct Model { route: Program, answer: Program }
+fn empty_model() -> Model {
+    Model { route: empty_program(), answer: empty_program() }
+}
+
+#[derive(Copy)]
+struct Word { ok: bool, value: u64 }
+
+fn truth(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+fn calculate(prog: &Program, x: u64, y: u64, wide: bool) -> Word {
+    let bad = Word { ok: false, value: 0 };
+    let mut regs = [bad; 97];
+    for i in 0usize..prog.used {
+        if i >= CAPACITY { return bad; }
+        let t = prog.nodes[i];
+        if t.a > i || t.b > i || t.c > i { return bad; }
+        let left = regs[t.a];
+        let right = regs[t.b];
+        let a = left.value;
+        let b = right.value;
+        let op = t.op;
+        let mut ok = left.ok && right.ok;
+        let mut v = 0u64;
+        if op == IN_X { v = x; ok = true; }
+        else if op == IN_Y { v = y; ok = true; }
+        else if op == LIT { v = t.value; ok = true; }
+        else if op == ADD { v = a +% b; }
+        else if op == SUB { v = a -% b; }
+        else if op == MUL { v = a *% b; }
+        else if op == DIV || op == REM {
+            if b == 0 { ok = false; }
+            else if op == DIV { v = a / b; }
+            else { v = a % b; }
+        }
+        else if op == XOR { v = a ^ b; }
+        else if op == AND { v = a & b; }
+        else if op == OR { v = a | b; }
+        else if op == LT { v = truth(a < b); }
+        else if op == LE { v = truth(a <= b); }
+        else if op == GT { v = truth(a > b); }
+        else if op == GE { v = truth(a >= b); }
+        else if op == EQ { v = truth(a == b); }
+        else if op == NE { v = truth(a != b); }
+        else if op == BOTH { v = truth(a != 0 && b != 0); ok = left.ok && (a == 0 || right.ok); }
+        else if op == EITHER { v = truth(a != 0 || b != 0); ok = left.ok && (a != 0 || right.ok); }
+        else if op == SELECT {
+            let last = regs[t.c];
+            if a != 0 { v = b; }
+            else { v = last.value; ok = left.ok && last.ok; }
+        }
+        else { return bad; }
+        if !wide { v = v & 4294967295; }
+        regs[i + 1] = Word { ok: ok, value: v };
+    }
+    let root = prog.root;
+    if root == 0 || root > CAPACITY || root > prog.used || prog.failed { return bad; }
+    regs[root]
+}
+
+fn predict(model: &Model, row: &[u64; FIELDS]) -> u32 {
+    let a = KEY_A;
+    let b = KEY_B;
+    let aux = AUX;
+    if a >= FIELDS { return 0; }
+    let mut y = 0u64;
+    let mut other = 0u64;
+    if b < FIELDS { y = row[b]; }
+    if aux < FIELDS { other = row[aux]; }
+    let index = calculate(&model.route, row[a], y, true);
+    if !index.ok || index.value >= WIDTH as u64 { return 0; }
+    let col = BASE +% (index.value as% usize);
+    if col >= FIELDS { return 0; }
+    let value = calculate(&model.answer, row[col], other, false);
+    if !value.ok { return 0; }
+    value.value as% u32
+}

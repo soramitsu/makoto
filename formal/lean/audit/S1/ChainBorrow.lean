@@ -26,7 +26,7 @@ theorem part_first (lo : k < h) (hi : h ≤ xs.length) :
   simp [part,List.getElem?_drop,show 0 < h-k by omega,
     List.getElem?_eq_getElem (show k < xs.length by omega)]
 
-private theorem read_part (i : Nat) (ex : Bool) (root : s slot = some (.array xs))
+theorem read_part (i : Nat) (ex : Bool) (root : s slot = some (.array xs))
     (live : ∀ v ∈ xs, v.allowed .read = true) (ok : Ends s dst k h)
     (lo : k < h) (hi : h ≤ xs.length) :
     read s (Window.slice slot i (spanOf dst k h) ex) = some (.array (part xs k h)) := by
@@ -57,7 +57,7 @@ private theorem check_plan (s : Frame) (ord : g.Ordered) (far : 4 < dst) :
     Mixed.away,stable,pairs,apart,ab,ac,bc]
   omega
 
-private theorem move_box (box : s (dst+1) = some (.box (.num .u8 x))) :
+theorem move_box (box : s (dst+1) = some (.box (.num .u8 x))) :
     operand s (.move (dst+1)) = some (.box (.num .u8 x),setSlot s (dst+1) none) := by
   simp [operand,readSlot,box,Value.num,Value.allowed,Value.mustCopy,guard]
   rfl

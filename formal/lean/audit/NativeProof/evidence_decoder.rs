@@ -233,19 +233,35 @@ mod audit_decoder {
         }
         pub(super) fn prepare_vector_slice(g: &usize) -> Result<usize, String> {
             record(format!("vector_slice({g})"));
-            Ok(*g + 2300)
+            Ok(*g + 2900)
         }
         pub(super) fn prepare_field_slice(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("field_slice({g})"));
-            Ok(*g + 2400)
+            Ok(*g + 3000)
         }
         pub(super) fn prepare_joined_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("joined_reads({g})"));
-            Ok(*g + 2500)
+            Ok(*g + 2300)
         }
         pub(super) fn prepare_branch_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("branch_reads({g})"));
+            Ok(*g + 2400)
+        }
+        pub(super) fn prepare_frame_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("frame_reads({g})"));
+            Ok(*g + 2500)
+        }
+        pub(super) fn prepare_big_integers(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("big_integers({g})"));
             Ok(*g + 2600)
+        }
+        pub(super) fn prepare_signed_ranges(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("signed_ranges({g})"));
+            Ok(*g + 2700)
+        }
+        pub(super) fn prepare_offset_frames(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("offset_frames({g})"));
+            Ok(*g + 2800)
         }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));
@@ -288,7 +304,7 @@ mod audit_decoder {
     ) -> Result<(Branches, Option<String>), String> {
         let selector = serde_json::to_value(t).unwrap();
         record(format!("leaf({g},{})", selector.as_str().unwrap()));
-        if matches!(t, Translation::Direct) {
+        if matches!(t, Translation::Direct | Translation::LiftedProducts) {
             return Ok((vec![vec![vec![*g as i128]]], None));
         }
         if matches!(t, Translation::Expanded) {

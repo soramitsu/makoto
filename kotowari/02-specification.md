@@ -604,6 +604,7 @@ Lifting (§2.1) extends as follows. A specification sees:
 | Executable type | Specification value |
 | --- | --- |
 | `u128`, `i128` | lifted to `int` like the other machine integers |
+| `BigInt`, `BigUint` | lifted to `int` under §2.1, with `0 <= x` for each `BigUint` value `x` |
 | tuple, payload enum, `Result` | the same structure; `match` with binding patterns; `t.0` |
 | `Box<T>` | the value of `T` (`*b` and `b` denote the same value) |
 | `Vec<T>` | `Seq<T>`, written `v@` or implicitly where a `Seq` is expected; `v.len()`; `capacity(v)`, an `int` with `len ≤ capacity` |
@@ -613,6 +614,19 @@ Lifting (§2.1) extends as follows. A specification sees:
 | `Task<T>` | no value |
 | function values | no value. A specification cannot call a function value |
 | `std` collections | the `@` view the collection declares (`VecDeque<T>@: Seq<T>`, `HashMap<K, V>@: Map<K, V>`, `BTreeMap<K, V>@: Map<K, V>`, `HashSet<T>@: Set<T>`) |
+
+`BigInt` and `BigUint` retain their types in function signatures, literals
+and closed examples. Arithmetic in a contract such as
+`ensures result == x - y` computes the difference in `int`. This includes
+negative differences between unsigned values. Specification `/` and `%`
+remain Euclidean. Use `x as int` for an explicit lift, including at a call
+to a specification function expecting `int`. Casts with a big integer
+destination are available in executable code only.
+
+The bitwise operators and shifts on `BigInt` and `BigUint` have the values of
+ch. 01 §8.3 in specifications too, and they are total. Their operands have the
+same big type, or a big type and a `u32` shift count, and so does the result.
+They do not apply to `int`, whose operands have no executable type.
 
 A type declares its view with a `spec fn view(&self) -> V` in an inherent `impl`, and `x@`
 is sugar for it. The `std` collections are verified against their views (D-172).

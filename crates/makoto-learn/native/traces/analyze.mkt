@@ -1,0 +1,236 @@
+// Separate one indexed byte read from the calculation before and after it.
+// Use the paths analyzer for bindings, record origins and scalar reads.
+// Byte spans are used only to emit a training-time address observer.
+struct Cut {
+    valid: bool,
+    a: usize, b: usize, aux: usize,
+    base: usize, width: usize,
+    parameter: ScanToken, prefix: ScanToken, index: ScanToken,
+}
+
+fn no_cut() -> Cut {
+    let empty = ScanToken { lo: 0, hi: 0 };
+    Cut { valid: false, a: FIELDS, b: FIELDS, aux: FIELDS, base: 0, width: 0,
+          parameter: empty, prefix: empty, index: empty }
+}
+
+struct Access {
+    base: usize, width: usize, index: ScanToken, end: usize,
+}
+
+fn no_access() -> Access {
+    Access { base: 0, width: 0, index: ScanToken { lo: 0, hi: 0 }, end: 0 }
+}
+
+// Return the next token after a required token. A failed match never
+// restarts the scan at the beginning of the source.
+fn expect_next(s: &[u8], t: ScanToken, word: &[u8]) -> ScanToken {
+    if !scan_is(&s, t, &word) { return ScanToken { lo: 0, hi: 0 }; }
+    scan_token(&s, t.hi)
+}
+
+// Only accept a guard of the form "if i >= length { return 0; }".
+// Training independently checks every computed address before access.
+fn skip_guard(s: &[u8], start: ScanToken, index: ScanToken, width: usize) -> usize {
+    let name = expect_next(&s, start, b"if");
+    if !scan_equal(&s, name, &s, index) { return 0; }
+    let ge = scan_token(&s, name.hi);
+    let eq = expect_next(&s, ge, b">");
+    let bound = expect_next(&s, eq, b"=");
+    if codec_size(&s, bound) != width { return 0; }
+    let open = scan_token(&s, bound.hi);
+    let ret = expect_next(&s, open, b"{");
+    let zero = expect_next(&s, ret, b"return");
+    let semi = expect_next(&s, zero, b"0");
+    let close = expect_next(&s, semi, b";");
+    if !scan_is(&s, close, b"}") { return 0; }
+    close.hi
+}
+
+fn after_widening(s: &[u8], at: usize) -> usize {
+    let cast = scan_token(&s, at);
+    if !scan_is(&s, cast, b"as") { return at; }
+    let ty = scan_token(&s, cast.hi);
+    if !scan_is(&s, ty, b"u32") { return 0; }
+    ty.hi
+}
+
+// Require the helper to forward the exact array and index supplied by
+// its caller. In particular a shifted subscript cannot be silently lost.
+fn accessor(s: &[u8], name: ScanToken, width: usize) -> bool {
+    if name.lo >= name.hi || name.hi > s.len() { return false; }
+    let at = declaration(&s, &s[name.lo..name.hi]);
+    if at == 0 { return false; }
+    let array = scan_token(&s, at);
+    let index = expect_next(&s, after_formal(&s, array), b",");
+    let body = body_start(&s, after_formal(&s, index));
+    if body == 0 { return false; }
+    let mut first = scan_token(&s, body);
+    if scan_is(&s, first, b"if") {
+        let end = skip_guard(&s, first, index, width);
+        if end == 0 { return false; }
+        first = scan_token(&s, end);
+    }
+    if !scan_equal(&s, first, &s, array) { return false; }
+    let arg = expect_next(&s, scan_token(&s, first.hi), b"[");
+    if !scan_equal(&s, arg, &s, index) { return false; }
+    let close = scan_token(&s, arg.hi);
+    if !scan_is(&s, close, b"]") { return false; }
+    let end = after_widening(&s, close.hi);
+    end != 0 && scan_is(&s, scan_token(&s, end), b"}")
+}
+
+// Recognize either path[index] or an accessor(&path, index). The
+// subscript must be a local name so that its definition can be isolated.
+fn access_at(s: &[u8], codec: &[u8], env: &mut TraceEnv, first: ScanToken) -> Access {
+    if first.lo >= s.len() || !scan_ident(s[first.lo]) { return no_access(); }
+    let scope = Scope { start: 0, end: env.used };
+    let open = scan_token(&s, first.hi);
+    let call = scan_is(&s, open, b"(");
+    let mut root = first;
+    if call { root = expect_next(&s, scan_token(&s, open.hi), b"&"); }
+    let mut list = lookup(&s, &env, scope, root);
+    let mut sep = scan_token(&s, root.hi);
+    for step in 0usize..s.len() {
+        if !scan_is(&s, sep, b".") { break; }
+        let part = scan_token(&s, sep.hi);
+        list = member_origin(&s, &codec, list, part, &mut env);
+        sep = scan_token(&s, part.hi);
+    }
+    if list.kind != ARRAY || list.extent == 0 || list.extent > 256 { return no_access(); }
+    if call {
+        if !scan_is(&s, sep, b",") || !accessor(&s, first, list.extent) { return no_access(); }
+    } else if !scan_is(&s, sep, b"[") { return no_access(); }
+    let index = scan_token(&s, sep.hi);
+    let value = lookup(&s, &env, scope, index);
+    if value.kind != SCALAR && value.kind != BELOW { return no_access(); }
+    let close = scan_token(&s, index.hi);
+    if call && !scan_is(&s, close, b")") { return no_access(); }
+    if !call && !scan_is(&s, close, b"]") { return no_access(); }
+    let end = after_widening(&s, close.hi);
+    if end == 0 { return no_access(); }
+    Access { base: list.base, width: list.extent, index: index, end: end }
+}
+
+// Before the cut allow only straight-line immutable calculations with
+// literal array reads. Additional control flow might bypass the cut.
+fn straight(s: &[u8], begin: usize, end: usize) -> bool {
+    let mut pos = begin;
+    for step in 0usize..s.len() {
+        let t = scan_token(&s, pos);
+        if t.lo >= t.hi { return false; }
+        if t.lo >= end { return true; }
+        if scan_is(&s, t, b"return") || scan_is(&s, t, b"{") ||
+           scan_is(&s, t, b"}") || scan_is(&s, t, b"mut") { return false; }
+        let next = scan_token(&s, t.hi);
+        if scan_is(&s, t, b"[") && numeric_origin(&s, next).kind != LITERAL { return false; }
+        if t.lo < s.len() && scan_ident(s[t.lo]) && scan_is(&s, next, b"(") { return false; }
+        pos = t.hi;
+    }
+    false
+}
+
+// Remove all numerical bindings made before the read. Object and array
+// aliases remain available for static reads in the suffix. Any reuse of
+// an address calculation in the answer now fails the dependency walk.
+fn output_dependencies(s: &[u8], codec: &[u8], env: &mut TraceEnv,
+                       name: ScanToken, end: usize) -> bool {
+    let next = scan_token(&s, end);
+    env.reads = no_plan();
+    if name.hi == 0 { return scan_is(&s, next, b"}"); }
+    if !scan_is(&s, next, b";") { return false; }
+    for j in 0usize..env.used {
+        if j >= BINDINGS { return false; }
+        let v = env.slots[j].value;
+        if v.kind >= SCALAR { env.slots[j].value = origin(0); }
+    }
+    let ok = bind(&mut env, name, origin(SCALAR));
+    if !ok { return false; }
+    let scope = Scope { start: 0, end: env.used };
+    let suffix = walk(&s, &codec, &mut env, scope, next.hi, BODY, NESTING);
+    suffix.value.kind >= SCALAR && env.reads.count <= 1
+}
+
+fn cut(s: &[u8], codec: &[u8], target: &[u8]) -> Cut {
+    let at = declaration(&s, &target);
+    if at == 0 { return no_cut(); }
+    let param = scan_token(&s, at);
+    let close = after_formal(&s, param);
+    let body = body_start(&s, close);
+    if body == 0 { return no_cut(); }
+    let empty = ScanToken { lo: 0, hi: 0 };
+    let slot = Binding { name: empty, value: origin(0) };
+    let mut env = TraceEnv {
+        slots: [slot; BINDINGS], used: 0, reads: no_plan(), early_return: false,
+    };
+    let bound = bind(&mut env, param, origin(OBJECT));
+    if !bound { return no_cut(); }
+    let mut pos = body;
+    for step in 0usize..BINDINGS {
+        let mut first = scan_token(&s, pos);
+        if first.lo >= first.hi { return no_cut(); }
+        let mut guard = empty;
+        if scan_is(&s, first, b"if") {
+            guard = first;
+            let idx = scan_token(&s, first.hi);
+            let ge = scan_token(&s, idx.hi);
+            let eq = scan_token(&s, ge.hi);
+            let limit = codec_size(&s, scan_token(&s, eq.hi));
+            let after = skip_guard(&s, first, idx, limit);
+            if limit == 0 || after == 0 { return no_cut(); }
+            first = scan_token(&s, after);
+        }
+        let mut name = empty;
+        if scan_is(&s, first, b"let") {
+            name = scan_token(&s, first.hi);
+            if name.lo >= s.len() || !scan_ident(s[name.lo]) || scan_is(&s, name, b"mut") {
+                return no_cut();
+            }
+            first = expect_next(&s, scan_token(&s, name.hi), b"=");
+            if first.hi == 0 { return no_cut(); }
+        }
+        let site = access_at(&s, &codec, &mut env, first);
+        if site.end != 0 {
+            if guard.hi != 0 && skip_guard(&s, guard, site.index, site.width) == 0 {
+                return no_cut();
+            }
+            if env.reads.count == 0 || env.reads.count > 2 || FIELDS < 2 { return no_cut(); }
+            let a = env.reads.fields[0];
+            let mut b = FIELDS;
+            if env.reads.count == 2 { b = env.reads.fields[1]; }
+            let valid = output_dependencies(&s, &codec, &mut env, name, site.end);
+            if !valid { return no_cut(); }
+            let mut aux = FIELDS;
+            if env.reads.count == 1 { aux = env.reads.fields[0]; }
+            if aux < FIELDS && (aux == a || aux == b) { return no_cut(); }
+            return Cut {
+                valid: true, a: a, b: b, aux: aux, base: site.base, width: site.width,
+                parameter: ScanToken { lo: param.lo, hi: close.lo },
+                prefix: ScanToken { lo: body, hi: pos }, index: site.index,
+            };
+        }
+        if guard.hi != 0 || name.hi == 0 { return no_cut(); }
+        let scope = Scope { start: 0, end: env.used };
+        let rhs = walk(&s, &codec, &mut env, scope, first.lo, INITIALIZER, NESTING);
+        if rhs.value.kind == 0 || !straight(&s, first.lo, rhs.stop.lo) { return no_cut(); }
+        let ok = bind(&mut env, name, rhs.value);
+        if !ok { return no_cut(); }
+        pos = rhs.stop.hi;
+    }
+    no_cut()
+}
+
+fn emit_span(s: &[u8], span: ScanToken) uses io {
+    if span.lo < span.hi && span.hi <= s.len() { print_bytes(&s[span.lo..span.hi]); }
+}
+
+// This temporary prefix runs only while labeling the address examples.
+fn render(s: &[u8], view: &Cut) uses io {
+    print_str("fn observe_address(");
+    emit_span(&s, view.parameter);
+    print_str(") -> usize {");
+    emit_span(&s, view.prefix);
+    print_str("\n    ");
+    emit_span(&s, view.index);
+    print_str("\n}\n");
+}

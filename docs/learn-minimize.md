@@ -32,8 +32,10 @@ noisy or expensive experiments to a compiler tool.
   Auer, ICML 2026](https://proceedings.mlr.press/v306/rouyer26a.html)
   analyzed how proximity to a threshold complicates decisions under noise.
   An exact Makoto result settles the comparison in one call. The CLI uses
-  the threshold for stopping. Its candidate order is independent of the
-  threshold, so a run can be evaluated against multiple budgets.
+  the threshold for stopping. For machine integers its candidate order is
+  independent of the threshold, so a run can be evaluated against multiple
+  budgets. The arbitrary-precision search also uses the threshold as a hint
+  for how far to extrapolate.
 * [Wilson, NeurIPS 2024](https://proceedings.neurips.cc/paper_files/paper/2024/hash/b204de7078301292a8876a762eed3dcb-Abstract-Conference.html)
   studies stopping based on the probability of being within a tolerance of
   the optimum under a probabilistic model. That stronger question needs
@@ -62,9 +64,10 @@ noisy or expensive experiments to a compiler tool.
   [Tang, Kudva and Paulson, AISTATS 2026](https://proceedings.mlr.press/v300/tang26c.html)
   learn curvature in low-dimensional subspaces. Together these results
   argue for testing simple local models before fitting all interactions.
-  Learn uses one-dimensional models for small boxes and joint steps in
-  shuffled groups of coordinates for larger boxes. A rotated cost surface
-  tests whether these groups capture enough of the interactions.
+  Learn combines joint steps in shuffled groups of coordinates with
+  one-dimensional models of each coordinate. It switches between them by
+  their measured gain per call. A rotated cost surface tests whether
+  these simple models capture enough of the interactions.
 * [Malherbe and Vayatis, ICML 2017](https://proceedings.mlr.press/v70/malherbe17a.html)
   analyze sequential optimization under a Lipschitz condition, a bound on
   how quickly the objective changes with distance. [Almasi, Anahideh and
@@ -87,6 +90,121 @@ test the particular heuristic implemented in Makoto.
 
 ## How the search works
 
+### Arbitrary-precision inputs and costs
+
+If any numeric coordinate or the return type is `BigInt` or `BigUint`,
+the [arbitrary-precision search](../crates/makoto-learn/src/minimize/big.rs)
+keeps coordinates, costs and thresholds in their original units.
+`BigInt` extends in both directions. `BigUint` starts at zero.
+The [walkthrough](../examples/learn-minimize/README.md#search-beyond-128-bits)
+shows how to supply bounds or leave an endpoint open.
+
+The search starts each finite interval at its upper midpoint, each
+one-sided interval at its finite endpoint and a fully open axis at zero.
+All arithmetic is exact. No input is ever measured twice.
+
+1. **Along one line, let models compete.** A polynomial of degree at most
+   six reveals itself through integral divided differences. A kink is where
+   the straight pieces on both sides of a gap meet, which takes two slopes
+   but no knowledge of the minimum's value. A parabola through three points
+   covers the rest. Each new measurement scores the predictions. Follow the
+   model with the smaller recent error and halve the bracket if progress
+   stops. While the cost keeps falling toward an open side, take longer
+   steps, at least to where the current slope would reach the threshold or
+   zero. On a flat line, double the exponent of the step.
+2. **Combine up to eight coordinates.** Measure each axis from the same
+   point and move all of them to their predicted minima at once. If that
+   call returns the predicted cost, the axes are separate and each keeps
+   its own line. Otherwise measure the cross terms. Solve the resulting
+   quadratic exactly, then take Newton steps from adjacent integers for
+   other smooth costs. For sharp ridges, minimize the largest of the
+   measured tangent planes with an exact linear program. If a point still
+   resists, repeat the separation test with some moves reversed. Then
+   displace one coordinate and let the others make up for it. Rounding or a
+   small remainder term hides the shape from adjacent integers. In that case
+   fit the quadratic to distant points, after one more measurement on each of
+   two axes confirms the curve.
+3. **Explore when the models are finished.** Leap from the best input by a
+   distance borrowed from earlier measurements and descend briefly from
+   there. Every eighth leap doubles the explored distance, so no plateau
+   confines the search on an open side. If nothing else is left in a finite
+   domain, take the remaining points in order until it is exhausted.
+
+A call can only grow the numbers by a limited amount. A coordinate may
+always use 64 bits. The next call may then add as many bits as the widest
+coordinate has, at most 4,096, or reach the width of the largest cost seen.
+Beyond 65,536 bits, each call adds at most 256. This bounds the growth per
+call, not the magnitude that a search can reach.
+
+With `--inputs`, the search ranks unused rows by nearest measured cost and
+distance. If the rows have a single feature, three of four choices are the
+unused rows closest to where the line models point.
+
+The report claims a global minimum in two cases only. `exhausted` means
+that every input was measured. `type-minimum` means that no value of the
+return type is lower. If the best input is also the farthest one on an open
+side after at least four improvements that each doubled its distance,
+`unbounded_evidence` names the coordinates. This suggests that the cost has
+no minimum. It is not a proof.
+
+### Save, inspect and resume a search
+
+`--save FILE` keeps every measurement, `--inspect FILE` prints them and
+`--resume FILE` continues the search. With `--resume`, `--probes N` allows
+N additional calls. Name the same file twice to extend it.
+
+```sh
+k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+"$k" --package examples/learn-bigint learn --item cost::loss \
+    --minimize --probes 3 --save run.json
+"$k" learn --inspect run.json
+"$k" --package examples/learn-bigint learn --item cost::loss \
+    --minimize --probes 9 --resume run.json --save run.json
+```
+
+The result is the same as with a single run of 12 calls and the same
+threshold. If you change the threshold, the guide or the bounds, the search
+takes another path but still learns from every saved measurement in the
+domain.
+
+* The file has the schema `makoto.learn.observations.v1`. It records the
+  function, its executable digest, types and domain, and each input and cost
+  as decimal strings. A search writes it before the first call, about once
+  per second, after a failure and at the end. Each write replaces the file
+  in one step.
+* A file is not evidence. Resuming checks that the function and its types
+  are unchanged and rejects a row that is malformed, repeated or outside
+  the file's domain. It then measures the best saved input once more and
+  stops if the result differs. `resumed.rechecks` counts this call
+  separately. The other saved costs steer the search but are not checked.
+* Without `--bounds`, a resumed search keeps the saved bounds. New bounds
+  may be narrower or wider. Measurements outside them stay in the file
+  under `outside_domain`. A saved candidate list needs the same `--inputs`.
+* `--save` refuses to replace a file unless `--resume` names it too.
+* With any of these flags or `--guide`, machine integers also use the
+  arbitrary-precision search. Its calls differ from those of a plain run.
+
+### Let an approximation propose inputs
+
+If the function is expensive, `--guide MODULE::FN` can name a cheap
+approximation in the same package, such as one from `learn --item`. It must
+take the same parameters and may return any integer type. It must not call
+the function itself, since those calls would escape the count.
+
+The search first minimizes the guide with up to 1,024 calls to it and
+measures the function at the result. Later the guide may replace every other
+exploratory leap with one where it predicts an improvement. It is dropped if
+its minimizer is no better than the starting point or after two of these
+predictions fail in a row. With `--inputs`, the guide ranks all rows once
+and chooses the first and every second one after that.
+
+Only measured costs of the original function enter the result. The report
+counts calls to the guide under `guide.evaluations`, with the inputs it
+proposed and how many of them improved the result. The
+[results below](#arbitrary-precision-benchmark) include misleading guides.
+
+### Machine integers
+
 1. The [command](../crates/kamotsu/src/commands/learn/minimize.rs) checks
    the package and the objective's executable closure. It maps each legal
    coordinate to an unsigned offset from its lower endpoint. For a signed
@@ -96,7 +214,7 @@ test the particular heuristic implemented in Makoto.
    midpoint and the all-low and all-high corners. It never forms the product
    of the widths. Each call adds one input and its measured score to the
    model. The best input changes only on a strict improvement.
-3. For fewer than eight movable coordinates, search along a line through
+3. For one movable coordinate, search along a line through
    the best input. Use the last 64 observations and the incumbent, keeping
    only points whose other coordinates match. Test missing endpoints. For a gap of width `w`
    between measured costs `a` and `b`, imagine descending from both ends
@@ -108,7 +226,7 @@ test the particular heuristic implemented in Makoto.
    also propose a step on smooth objectives. Periodically, or if the line
    runs out of proposals, rank eight candidates by predicted cost and
    distance from the same recent observations.
-4. With eight or more movable coordinates, [shuffle them into groups](../crates/makoto-learn/src/minimize/block.rs)
+4. With two or more movable coordinates, the block fit [shuffles them into groups](../crates/makoto-learn/src/minimize/block.rs)
    of up to eight on the first pass and four thereafter. Probe each
    coordinate once from the same measured point, even if a probe wins.
    Estimate a slope along each axis relative to its span. Try moving
@@ -127,6 +245,12 @@ test the particular heuristic implemented in Makoto.
    draws. On a cache miss, rebuild from a shared 16 KiB table of initial
    draws, reducing each draw modulo its current shuffle size. For other
    boxes and later passes, shuffle directly.
+
+   For equal positive spans and at least eight axes, leave the axis
+   buffer empty until the first shuffle. On a hit, copy the saved
+   order directly. When a shuffle is needed, fill in the original
+   order first. This includes a search where a duplicate corner has
+   already advanced the generator.
 
    Probes normally start at 1/20 of each span. If the first group's
    largest change times the number of movable coordinates is at most
@@ -196,10 +320,7 @@ test the particular heuristic implemented in Makoto.
      one third of the movable axis count rounded down, clamped to
      16–96 evaluations and counted from the start of the run.
      For intervals shorter than 96 calls, halve up to twelve times.
-     At sixteen intervals, resume the interrupted block fit with its
-     own best point, axis order and random stream. Both searches
-     share the observation log and duplicate checks. The result is the
-     best point measured on either path.
+     The region search in step 5 decides when to leave these steps.
    * At the 96-call limit, keep the coordinate search and normally
      halve up to ten times. Compare the cost range on calls 14–48
      with the largest initial probe response. If the range exceeds
@@ -247,10 +368,14 @@ test the particular heuristic implemented in Makoto.
    improvements. Require the D × P test, a range at most 4P on
    calls 14–64, a range above 4P on calls 14–128 and a setback
    above P from the best of the first three
-   costs on calls 65–128. At most one of the latter 64 measurements
-   may beat the best through call 64. If the previous rule did not
-   apply, probe around the best measured input with a 16-batch cycle
-   and coefficients 0.035 and 0.12.
+   costs on calls 65–128. With at most one measurement below the
+   best through call 64, probe around the winner with a 16-batch
+   cycle and coefficients 0.035 and 0.12 unless the previous rule
+   applies. If several beat the old low but only one sets a new
+   record, require call 64 to match the first window's best. Start
+   halfway from the midpoint to the winner with a 16-batch cycle
+   and coefficients 0.045 and 0.14. This catches
+   [a stall after a productive window](../examples/learn-minimize/scaling/bend8/README.md#why-20670-stalled).
 
    On those same dimensions, check again at 192 if no switch is
    active or pending. Let S be the range of the first three costs.
@@ -301,6 +426,22 @@ test the particular heuristic implemented in Makoto.
    Use a 64-batch sign cycle, radius coefficient 0.035 and step
    coefficient 0.14.
 
+   The same halfway start at call 129 can help after a
+   [productive joint step from a corner](../examples/learn-minimize/scaling/ridge6/README.md#why-20776-stalled).
+   Keep the dimension, corner, D × P and overall range tests above.
+   Require a joint gain above P and at most 8P, and a range at most
+   4P on calls 14–64. Calls 65–128 must beat the low on calls 14–64
+   and include at least two costs more than 4P above the better
+   corner. A single outlier leaves this search alone.
+
+   [A corner can also hide variation](../examples/learn-minimize/scaling/trough7/README.md#why-20445-stalled).
+   Above 512 movable axes, keep the D × P test and consider a range
+   at most 4P on calls 14–64. Require the better corner to beat the
+   midpoint and every trial on calls 4–13. If the later window has
+   both a gain and a setback larger than P relative to that corner,
+   start probing from the midpoint at call 65. Use the balanced
+   16-batch cycle with coefficients 0.045 and 0.14.
+
    One exceptionally good axis can make 4P too large. At call 64
    only, if the range on calls 14–64 is at most 4P, keep the D × P
    test but also check the second-largest absolute response Q on
@@ -317,7 +458,54 @@ test the particular heuristic implemented in Makoto.
    immediately halfway to the best input from the box midpoint. Use
    a 64-batch cycle with radius and step coefficients 0.04 and 0.12.
 
-   Normally start the joint search at the midpoint. After 256 calls
+   Above 512 movable axes, review the record counts and total gains
+   in successive 64-call windows once at the start of joint search.
+   A record strictly improves the lowest cost seen so far. The
+   [first study](../examples/learn-minimize/scaling/range14/README.md)
+   and [follow-up](../examples/learn-minimize/scaling/horizon5/README.md)
+   give examples of the following decisions, in priority order.
+
+   * At 256, only review a balanced start at the midpoint. Suppose
+     window two sets at least four records and window three sets at
+     least as many with a smaller total gain. If window four sets no
+     records, start halfway to the winner from the midpoint. Use a
+     64-batch cycle with coefficients 0.035 and 0.14.
+   * Otherwise at 256, four or
+     more records in each window but a total gain below 4P favor a
+     32-batch cycle with coefficients 0.045 and 0.14. Otherwise,
+     if the initial joint gain exceeds P, the second window gains
+     more than zero but less than half of P (rounded down), the
+     third sets at least four records and the fourth gains more
+     than 2P, use 0.035 and 0.12 over 32 batches. Keep the original
+     schedule if the smaller radius would round to zero on every
+     axis by the second batch.
+   * At 384, check for exactly one record in window two and at least
+     four in each of windows four, five and six. Start at the midpoint.
+     If window three also set at least four records, use a 64-batch
+     cycle with coefficients 0.05 and 0.15. Otherwise use a 16-batch
+     cycle with coefficients 0.045 and 0.14.
+   * At 384, if windows two and four each set at least four records,
+     look for a decline to at least two but fewer records in window
+     five, then none in window six. Require one of windows four and
+     five to gain less than P/2 and the other more than P. Start
+     halfway to the winner. If the larger gain came last, use
+     coefficients 0.04 and 0.12 over 64 batches. If it came first,
+     refresh signs every 16 batches with 0.045 and 0.14.
+   * Otherwise at 384, if window six sets more records than window five,
+     check for either of two patterns. Windows two and three set
+     no records, windows three and four together gain less than P,
+     and window six sets at least four records. Or window four gains
+     more than 2P and window six gains less than window five. In
+     either case start halfway between the midpoint and the winner
+     with a 32-batch cycle and radius coefficient 0.045. Use step
+     coefficient 0.14 if the first pattern has a record in window
+     four, and 0.125 otherwise.
+   * If window two sets fewer than four records, window three sets
+     none, window four sets at least four, window five gains at
+     least 2P and window six sets fewer than four records, start at
+     the winner with coefficients 0.035 and 0.125 over 16 batches.
+
+   For the remaining cases start at the midpoint by default. After 256 calls
    with at most 384 movable axes, start halfway from the midpoint
    to the best point measured so far. Also use this halfway start
    after 384 calls when D exceeds 512 and a productive sweep has
@@ -407,18 +595,28 @@ test the particular heuristic implemented in Makoto.
    step times D² fits in a word. The odd weights in the visited key
    sum to D², so this bounds the total decrease from the key with all
    axes high. Accumulate that key at full width and the decreases per
-   signed column in single words. Store the 16 sign bits below the
+   signed column in single words. When centered at the original
+   midpoint, compute the two shared offsets once. Multiply the high
+   offset by D² for the baseline key. For each signed column, sum
+   its odd weights and multiply by the difference between the offsets.
+   Store the 16 sign bits below the
    upper offset in one word and keep the lower offset in another.
+   Select eight packed pairs at a time. Capture the row mask by
+   value so the selection loop can keep it in a register.
    For other word spans store the upper offset and the bitwise XOR
-   of the offsets, reading the signs separately. Select offsets
-   eight axes at a time, then process remaining axes individually.
+   of the offsets, reading the signs separately. Select eight pairs
+   at a time in that case. Both loops handle remaining axes individually.
    A 16 KiB table generated at compile time holds the initial random
    column choices. When the requested group fits, advance the stream
    by the corresponding draw count. Otherwise generate the whole
    group directly. Both paths give the same coordinates and state.
    Use signed word offsets for the fitted center only when every rounded
    magnitude is strictly less than 2⁶³. Compute both signs once per
-   column so each axis can look up its signed step directly. Flip bit 63
+   column so each axis can look up its signed step directly. On a
+   uniform span M ≤ 2⁶² − 1, first clip each signed step to [−M, M].
+   A larger step would land at the same boundary. Add the step to
+   each coordinate and clip to [0, M]. The sum lies in [−M, 2M]
+   and fits in a signed word. For larger word spans, flip bit 63
    to map the unsigned coordinate and span into signed order, add with
    saturation, clip to the translated span and flip back. For larger
    steps or unequal spans, shift each coordinate separately. Where
@@ -433,7 +631,7 @@ test the particular heuristic implemented in Makoto.
    * For ordinary starts after 64 or 384 calls, draw new signed columns each
      batch. Divide the probe radius of 0.035 span and root mean square
      step of `0.09 × sqrt(16/D)` span by `1 + 2t`.
-   * For a start after 256 calls, distribute the shuffled axes evenly
+   * For an ordinary start after 256 calls, spread the shuffled axes evenly
      across the columns. Within each column, vary the relative signs
      using a second Walsh pattern over 16 batches. Draw new random
      signs for each cycle. Divide the radius of 0.045 span and step
@@ -466,6 +664,13 @@ test the particular heuristic implemented in Makoto.
    of the first 13 costs in the fourth batch and give the three unseen
    rows zero weight. The provisional step can win. Its cost stays out
    of the full 16-row fit that sets the next center.
+
+   For an ordinary start after 64 calls above 512 movable axes, check
+   for a corner that beat the midpoint and a later winner from calls
+   14–64. If all 16 first probes lost to the midpoint and one to three
+   beat the measured fit, start batch two halfway from the midpoint
+   to that winner. Retain the batch count and use balanced signs over
+   16 batches, the 256-call decay and coefficients 0.035 and 0.12.
 
    For an ordinary start after 64 calls above 512 dimensions, keep
    a winning fourth-batch preview at call 128 if both the second
@@ -504,6 +709,14 @@ test the particular heuristic implemented in Makoto.
    Resume the same sequence from the latest center. The extra trial
    can win or stop the run, and stays out of every batch fit.
 
+   Above 512 axes, review an ordinary delayed start at call 385
+   after two complete random batches. Require a winner from calls
+   369–384 that still leads, and at most eight first probes beating
+   the midpoint. If both centers improved in turn from the midpoint
+   but the second gained less than the integer part of one eighth
+   of the winner’s gain, start halfway from the midpoint to that
+   winner. Use coefficients 0.045 and 0.14 over 16 batches.
+
    After an ordinary delayed start at call 385 with more than 384 movable axes,
    check the first three centers if all three were measured and the
    best point still predates the switch. If the second center costs
@@ -512,6 +725,14 @@ test the particular heuristic implemented in Makoto.
    with the original radius numerator of 0.035. Keep the batch count
    and draw fresh signs for the remainder of the cycle. Returning to
    a measured center costs no extra call.
+
+   Above 512 axes, the same three measured batches can also reveal a
+   reversal in the best probes while the fits keep improving. Require
+   the pre-switch winner to lead and the second probe winner to beat
+   the third. In ascending cost order the next points must be the third
+   fit, first probe winner, second fit and first fit, with no ties.
+   Keep the third fit and switch to balanced signs over 16 batches
+   with coefficients 0.045 and 0.14.
 
    Above 512 axes, check any delayed start after four measured batches
    if the pre-switch winner still leads. Require one to three probes
@@ -626,9 +847,11 @@ test the particular heuristic implemented in Makoto.
    If the best probe got worse in batch two, check the following.
 
    * If both initial centers were skipped, every second-batch probe
-     must cost more than the midpoint and the pre-switch winner must
-     still stand. Keep the latest center and pending blend. Use the
-     balanced 256-call settings with coefficients 0.045 and 0.14.
+     must cost more than the midpoint. If the pre-switch winner still
+     leads, use the balanced 256-call settings with coefficients 0.045
+     and 0.14. If the third fit beat the first batch's best probe and
+     the fourth fit set a record, use a 32-batch cycle with coefficients
+     0.035 and 0.125. Both keep the latest center and pending blend.
    * With a measured second center, it must lose to its own best
      probe and to the third center. If the first center was skipped,
      require a still worse third probe winner and no new incumbent.
@@ -687,27 +910,168 @@ test the particular heuristic implemented in Makoto.
      lost to the first probe winner. Use coefficients 0.04 and 0.125
      over 64 batches.
 
+   For starts at 64 with more than 512 movable axes, check completed
+   batches that still use random directions after the earlier reviews.
+   Count support as the number of probes that beat the box midpoint.
+   Compare a fit to the best probe in its batch separately. These
+   checks spend no calls and keep the current batch number for decay.
+
+   * When the midpoint is at least as good as both corners and
+     both joint trials lost to all three anchors, check the first
+     measured fit. If it beat every probe but lost to the midpoint,
+     return to a winner from calls 49–64. Use coefficients 0.035
+     and 0.12 over 16 batches.
+   * After a provisional first fit, check for at least two supporting
+     first probes and more than twice that many supporting second
+     probes, still fewer than eight. The first probe winner must
+     retain less than half the local winner’s gain. If the second
+     center beat every second probe but lost to the first probe
+     winner, return to the leading local winner. Use coefficients
+     0.04 and 0.12 over 64 batches.
+   * If the preview at call 128 still leads after the fourth fit,
+     check for a provisional first fit and this strict order from
+     best to worst cost. The fourth fit beats the second fit, which
+     beats the local winner, followed by the third fit and the
+     second and third probe winners. Start halfway from the preview
+     to the fourth fit with coefficients 0.04 and 0.12 over 64 batches.
+   * If all first probes lost to the midpoint but the first fit beat
+     it, compare the gain to the local winner's gain. If the fit
+     retained less than half and the winner came on call 64,
+     start halfway from the first fit to that winner with 0.035
+     and 0.12 over 16 batches. For winners from calls 49–63,
+     require the initial joint gain to exceed P and the first fit
+     to beat both initial joint trials. Return to the winner
+     with coefficients 0.05 and 0.125 over 64 batches.
+   * After two measured fits, consider a first batch entirely worse
+     than the midpoint, fewer than 16 improvements on the midpoint
+     in calls 14–64, and at most four supporting second probes. The
+     second probes must beat the previous local best and their fit
+     must beat the midpoint. Keep a record fit with coefficients
+     0.035 and 0.12 over 16 batches. If the fit lost to its probes
+     and at least three supported it, start halfway back to the
+     winner with 0.045 and 0.14 over 64 batches.
+   * If all 48 probes in the first three batches and the first
+     fit lost to the midpoint but the next two fits set records,
+     revisit after six complete batches. If the sixth fit lost
+     to the fifth, return to the best measured input with 0.04
+     and 0.12 over 64 batches.
+   * After a skipped first fit, check for weak support and a fourth
+     fit worse than both its partial estimate and the third fit.
+     If the sixth fit approaches the local best from above, use
+     0.045 and 0.14 over 64 batches. The check accounts for a
+     skipped second fit when locating the preview.
+   * With a skipped first fit and a measured second fit, a single
+     supporting first probe can precede a record in batch two. If the
+     preview at call 128 strictly beat every other point through batch
+     four and the sixth fit lost to the fourth, start halfway from the
+     sixth fit to the winner with 0.04 and 0.12 over 64 batches.
+   * With the same fit schedule, suppose the second probe winner
+     improves on the first but still loses to the local winner. If
+     both batches have equal support of one or two, check the third.
+     If the best probe got worse and the second fit beat the midpoint
+     but the third lost to it, keep the third fit and use 0.04 and
+     0.14 over 32 batches. Still take the preview at call 128. If the
+     fit in batch two beat its own probes and the next fit got worse,
+     a record fit at batch 12 can instead start a 64-batch cycle with
+     0.04 and 0.12.
+   * With a skipped first fit and a measured second, check for
+     fewer than four supporting first probes and strictly increasing
+     support through batch three. Suppose a second probe beat the
+     local winner, the second fit lost to it, and the third fit
+     beat it. If the third probe winner improved, still beat its fit
+     and had at most four supporting probes, keep the fit with
+     0.035 and 0.14 over 64 batches. If the third fit fell between
+     the second probe winner and a worse third probe winner, use
+     0.045 and 0.14 over 16 batches. Retain the preview at call 128.
+   * With the same fit schedule, if both first batches had equal
+     support of one or two and the second probe winner was worse,
+     require the second fit to beat the local winner. The third
+     fit must beat the second fit and all its own probes, then the
+     preview and full fourth fit must each improve on the preceding
+     fit. Keep a record fourth fit with 0.04 and 0.12 over 64 batches.
+   * If at least eight first probes supported the move, the second
+     probe winner improved but still lost to the local winner, and
+     the best probes then worsened twice, count the preview among
+     the fourth probes. Also require strictly improving fits from
+     batch two through four. If the fit at batch 15 is still the winner
+     after batch 16, keep the latest fit with 0.04 and 0.14 over
+     32 batches. This also requires skipping only the first fit.
+   * If the second fit was measured and the best probe improved in
+     each of the first three batches, look for confirmation in the
+     fourth fit or a sparse start followed by a stall or a record
+     at the 12th or 16th batch. The exact support and ordering checks
+     are in `Projection::review_early`. Use 0.04 and 0.12 over 64
+     batches when confirmed.
+
+   When converting nonnegative step sizes to integer offsets, use a
+   64-bit conversion followed by widening for amounts below 2⁶⁴.
+   Convert amounts at or above that boundary directly to 128 bits.
+   Each proposal keeps its original rounding or truncation rule.
+
    A repeated regular proposal or zero direction in a completed batch ends
    the joint search and restores local fitting. The search can stop
    anywhere in a group. Only measured candidates can win.
-5. A hash table maps each weighted sum of offsets modulo 2¹²⁸ to
-   a bucket of observation indices. The weights are successive odd
+5. With 2–287 movable coordinates, a [region search](../crates/makoto-learn/src/minimize/regions.rs)
+   uses the block fit as one of its moves. The fit usually probes within
+   a twentieth of a span of its best input, so on its own it tends to
+   stay in the well it starts in. The region search adds three moves.
+
+   * **Search single axes.** Keep the measured costs along each axis
+     through the best input. Between two neighbors, descend from both
+     at a rate taken from the nearby slopes. The two descents meet at
+     the lowest cost those slopes allow. The steepest slope on the axis
+     also counts, scaled by the width of the interval over the widest
+     one. An unmeasured end is probed two thirds of the way out.
+     Evaluate the point with the largest predicted gain over all axes,
+     so an axis without any response costs nothing further. When
+     the best input moves, carry the costs over as if the axes added
+     up. Drop them on an axis if a new measurement misses the
+     prediction by more than 0.3 of that axis's cost range. Each axis
+     keeps at most 64 points.
+   * **Follow a valley.** After each pass over the groups, extend the
+     move from an earlier best input to the current one. Both lie on the
+     floor of a narrow valley, while a group step crosses it. Double
+     the move while the cost falls, then fit a parabola, for at most
+     three calls.
+   * **Open another region.** Compare the best cost whenever the calls
+     spent in a region double. If the latest half brought at most 1% of
+     the region's improvement, descend from a new uniform point. After
+     that region also stalls, return to the best input overall. Then
+     keep alternating.
+
+   Measured gain per call picks the next move. With up to 16 axes the
+   search opens with 2(D + 1) calls on single axes. In larger boxes it
+   starts with the block fit, since that many calls would delay
+   the descent on a smooth cost. After a pass that adds at most an eighth
+   of the improvement so far, it tries single axes for 2(D + 1) calls.
+   They continue for as many again while they beat the last pass. Each
+   later pass competes with the last axis search in the same way. No rule
+   looks at the budget, the ceiling or the kind of objective.
+6. A hash table maps each weighted sum of offsets modulo 2¹²⁸ to
+   an initial slot for duplicate detection. The weights are successive odd
    integers starting at one. For N equal spans, the initial midpoint
    and corner keys use the sum of the weights, N². For a changed group,
-   weight each changed coordinate's wrapping difference once. Reserve
-   four buckets per planned call up
-   to 256 calls, rounded up to a power of two with a minimum of two
-   buckets. The links count from one, leaving zero for an empty chain.
-   Reuse the bucket from the duplicate check unless the table grows.
-   The table doubles when half full and rebuilds its chains
-   from saved sums. Check sums first and compare
-   full inputs on a match to decide equality.
+   weight each changed coordinate's wrapping difference once.
+   For a fitted center with equal spans below 2⁴⁸ and at most 2,048
+   coordinates, every weight is below 2¹². Each group of 16 weighted
+   terms fits in a 64-bit sum. Widen the group sums to 128 bits
+   before adding them. Longer, mixed and larger boxes keep the
+   general wrapping sum.
+
+   Start with eight slots per planned call, rounded up to a power
+   of two and capped at 1,024 slots. A slot holds a
+   one-based observation index or zero if vacant. On a collision,
+   advance by one slot, then two, then three and so on, wrapping at
+   the table size. This visits every slot. Compare saved sums first
+   and check full inputs on a match. The first vacancy proves absence
+   because entries are never deleted. Insert there unless the table
+   is half full, in which case double it and reinsert the saved sums.
    Proposal order is independent of the hash table's iteration order.
    Allocate the mixed-radix cursor only on fallback. It can always
    produce an unseen point or detect exhaustion. On a supplied
    pool, start with row zero and update the nearest measured neighbor
    of every unused row after each call.
-6. The interpreter evaluates every selected point. A failed call aborts.
+7. The interpreter evaluates every selected point. A failed call aborts.
    Only a measured hit, the output type minimum, exhaustion or the budget
    ends a successful search for a low value. With a requested ceiling,
    missing it produces a report and status 1.
@@ -729,7 +1093,34 @@ objective can be faster to scan directly.
 
 ## Reuse from Rust
 
-The library takes an arbitrary deterministic callback. Encode the input
+For arbitrary precision, `makoto_learn::minimize::big::minimize` takes
+inclusive pairs of optional `num_bigint::BigInt` endpoints. Use `None`
+for each open side. Both this function and `big::minimize_pool` take
+an optional target and an optional output type minimum. The winning
+measurement is `&run.observations[run.best]`. To continue from earlier
+measurements or add a guide, fill in `big::Search` or `big::Candidates`
+and call `run`.
+
+```rust
+use makoto_learn::minimize::big::Search;
+use num_bigint::BigInt;
+
+let center = BigInt::from(7) << 4000;
+let search = Search {
+    bounds: &[(None, None)],
+    budget: 16,
+    ..Search::default()
+};
+let run = search
+    .run(|x| {
+        let d: BigInt = &x[0] - &center;
+        Ok(&d * &d - 5)
+    })
+    .unwrap();
+assert_eq!(run.observations[run.best].input[0], center);
+```
+
+The machine-integer API takes a deterministic callback. Encode the input
 and output as ordered offsets with lower bound zero. For signed data, do
 the conversion in widened or unsigned arithmetic. The endpoint vector
 contains inclusive maxima. A callback can capture other read-only data.
@@ -753,6 +1144,432 @@ measured pairs in order. For structured data, pass feature rows to
 The callback API relies on the caller for determinism and validity.
 The CLI separately enforces Makoto's compiler checks.
 
+## Integer widths and difficult objectives
+
+The [integer benchmark](../examples/learn-minimize/scaling/ranges/README.md)
+repeats the same hidden shifts across 8, 16, 32, 48, 64 and 128 bits
+and a mixed box with one pinned axis. It measures the first call that
+closes 50%, 90% or 99% of the gap from the midpoint to zero. Each run
+uses an explicit ceiling and checks its measurements against an
+untargeted search. A miss costs the full 256 calls.
+
+```sh
+cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges |
+    python3 -S examples/learn-minimize/scaling/ranges.py -
+```
+
+At the 90% target, Learn reached all 384 one-dimensional wells, 344 of
+448 eight-dimensional wells and 418 of 448 ridges. The terraced objective
+gave 448 of 448. The previous solver reached 24 wells and 364 ridges. The
+hidden point was found only on the eight-bit domain, where 256 distinct
+queries cover every possible input.
+
+A second benchmark covers [30 landscapes and two hopeless controls](../examples/learn-minimize/scaling/regions/README.md)
+on 2 to 128 axes with up to 1,024 calls, including rotated valleys,
+deceptive basins, jumps, plateaus and interacting axes. Eight of the
+formulas were run only once, after the last change to the solver. On
+those 1,296 cases Learn closed 90% of the gap on 1,046, the previous
+solver on 970 and uniform random search on 346. The report lists where
+the new search does worse.
+
+```sh
+cargo run --release --locked --offline -p makoto-learn --example minimize -- --landscapes > landscapes.csv
+```
+
+## Arbitrary-precision benchmark
+
+The [benchmark](../crates/makoto-learn/examples/minimize_big.rs) compares
+three searches with 256 calls each. *Random* samples uniformly between two
+bounds and picks a random scale for open sides. *Previous* is a verbatim
+copy of the arbitrary-precision search that the current one replaced.
+*Current* is the search described above.
+
+There are 5,796 instances with a minimum, 12 for each family, dimension and
+width. The widths are 8, 64, 128, 256, 1,024, 4,096 and 16,384 bits. Domains
+are open, open on one side or bounded. Each instance hides its minimum and
+adds an unknown floor to the cost. No search receives a threshold.
+`rounded` is a tilted quadratic divided by a constant, as integer code often
+does. `ripples` adds a small remainder term to one.
+
+Each cell gives the share of instances solved, then the median and the 90th
+percentile of the calls needed. `>` means more than 256. "99%" closes 99% of
+the gap between the first cost and the minimum. "Exact" is the minimum.
+
+The policies and constants were tuned on other seeds of the same families,
+so the results say little about other kinds of objectives. Two earlier
+held-out sets were scored and read before the final version. Each exposed a
+defect. A test that moved two coordinates the same way took a term like
+`|x + y|` for two separate ones. Later, a cost divided by a constant hid its
+quadratic shape from differences between adjacent integers. Both fixes were
+tuned on the tuning seeds, and `rounded` and `ripples` were added there. The
+earlier sets are now called `seen` and `seen-too`. These tables use a fourth
+set, scored once.
+
+| Family | Random, 99% | Previous, 99% | Current, 99% | Random, exact | Previous, exact | Current, exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 11%, >, > | 100%, 12, 32 | 100%, 8, 18 | 1%, >, > | 100%, 12, 32 | 100%, 8, 18 |
+| distance | 4%, >, > | 99%, 19, 63 | 100%, 8, 18 | 1%, >, > | 99%, 20, 64 | 100%, 8, 18 |
+| asymmetric | 6%, >, > | 51%, 223, > | 100%, 21, 42 | 1%, >, > | 16%, >, > | 100%, 21, 42 |
+| kinks | 6%, >, > | 57%, 152, > | 100%, 33, 77 | 0%, >, > | 10%, >, > | 100%, 39, 88 |
+| waves | 10%, >, > | 99%, 12, 32 | 98%, 9, 31 | 1%, >, > | 10%, >, > | 39%, >, > |
+| rotated | 18%, >, > | 79%, 28, > | 99%, 16, 50 | 0% | 4%, >, > | 99%, 23, 50 |
+| crossed | 1%, >, > | 75%, 84, > | 91%, 54, 227 | 0%, >, > | 7%, >, > | 91%, 60, 236 |
+| valley | 9%, >, > | 82%, 48, > | 92%, 44, 220 | 0% | 2%, >, > | 63%, 173, > |
+| parabola | 17%, >, > | 63%, 27, > | 72%, 43, > | 0% | 0% | 36%, >, > |
+| steps | 13%, >, > | 40%, >, > | 78%, 95, > | 12%, >, > | 40%, >, > | 73%, 99, > |
+| penalty | 6%, >, > | 57%, 163, > | 75%, 112, > | 1%, >, > | 11%, >, > | 63%, 163, > |
+| quartic | 21%, >, > | 88%, 48, > | 100%, 17, 38 | 1%, >, > | 10%, >, > | 100%, 17, 38 |
+| needle | 4%, >, > | 5%, >, > | 1%, >, > | 0%, >, > | 1%, >, > | 1%, >, > |
+| rounded | 18%, >, > | 82%, 40, > | 95%, 20, 117 | 0%, >, > | 4%, >, > | 84%, 47, > |
+| ripples | 15%, >, > | 82%, 32, > | 95%, 17, 72 | 0% | 1%, >, > | 51%, 144, > |
+
+The current search is not better everywhere.
+
+* With eight inputs the previous search closes 99% of the gap more often for
+  `crossed`, `valley` and `parabola`. It also finds more one-dimensional
+  needles. It often needs fewer median calls for the 99% level of `valley`
+  and `parabola`, but rarely reaches their exact minimum. For `waves` it
+  closes 99% of the gap about as often.
+* Neither search finds a needle beyond one input except by luck.
+* `waves` with eight inputs has thousands of local minima. The current
+  search found the best one in 2% of instances. `parabola`, `penalty` and
+  `valley` with eight inputs reach the exact minimum in 4%, 8% and 10%.
+* Roughness hides the exact minimum. `ripples` gets within 1% in 95% of
+  instances and reaches the minimum in 51%.
+
+| Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 1 | 100%, 4, 5 | 100%, 4, 5 | 100%, 4, 5 | 100%, 4, 5 |
+| quadratic | 2 | 100%, 8, 9 | 100%, 6, 7 | 100%, 8, 9 | 100%, 6, 7 |
+| quadratic | 3 | 100%, 12, 13 | 100%, 8, 9 | 100%, 12, 13 | 100%, 8, 9 |
+| quadratic | 5 | 100%, 20, 20 | 100%, 12, 13 | 100%, 20, 21 | 100%, 12, 13 |
+| quadratic | 8 | 100%, 32, 32 | 100%, 18, 19 | 100%, 32, 33 | 100%, 18, 19 |
+| distance | 1 | 100%, 4, 6 | 100%, 3, 4 | 100%, 4, 6 | 100%, 4, 5 |
+| distance | 2 | 99%, 8, 16 | 100%, 6, 6 | 99%, 14, 16 | 100%, 6, 6 |
+| distance | 3 | 96%, 20, 32 | 100%, 8, 8 | 96%, 24, 35 | 100%, 8, 8 |
+| distance | 5 | 99%, 32, 53 | 100%, 12, 12 | 99%, 40, 59 | 100%, 12, 12 |
+| distance | 8 | 99%, 32, 67 | 100%, 18, 18 | 99%, 64, 101 | 100%, 18, 18 |
+| asymmetric | 1 | 99%, 4, 23 | 100%, 3, 6 | 45%, >, > | 100%, 7, 7 |
+| asymmetric | 2 | 73%, 61, > | 100%, 17, 18 | 13%, >, > | 100%, 17, 18 |
+| asymmetric | 3 | 55%, 186, > | 100%, 21, 25 | 13%, >, > | 100%, 21, 25 |
+| asymmetric | 5 | 25%, >, > | 100%, 30, 42 | 7%, >, > | 100%, 30, 42 |
+| asymmetric | 8 | 2%, >, > | 100%, 42, 45 | 0% | 100%, 42, 45 |
+| kinks | 1 | 99%, 10, 33 | 100%, 8, 12 | 26%, >, > | 100%, 11, 15 |
+| kinks | 2 | 86%, 43, > | 100%, 24, 29 | 13%, >, > | 100%, 27, 36 |
+| kinks | 3 | 71%, 156, > | 100%, 32, 39 | 10%, >, > | 100%, 38, 50 |
+| kinks | 5 | 25%, >, > | 100%, 49, 62 | 0% | 100%, 58, 72 |
+| kinks | 8 | 2%, >, > | 100%, 76, 88 | 0% | 100%, 88, 109 |
+| waves | 1 | 99%, 4, 7 | 100%, 5, 7 | 25%, >, > | 90%, 42, 233 |
+| waves | 2 | 100%, 8, 19 | 100%, 7, 26 | 11%, >, > | 60%, 172, > |
+| waves | 3 | 100%, 12, 24 | 99%, 9, 35 | 10%, >, > | 30%, >, > |
+| waves | 5 | 100%, 20, 53 | 98%, 13, 65 | 6%, >, > | 12%, >, > |
+| waves | 8 | 96%, 32, 74 | 94%, 19, 122 | 0% | 2%, >, > |
+| rotated | 2 | 96%, 5, 8 | 100%, 7, 8 | 15%, >, > | 100%, 8, 17 |
+| rotated | 3 | 85%, 8, > | 98%, 10, 15 | 0% | 98%, 12, 24 |
+| rotated | 5 | 69%, 159, > | 100%, 23, 40 | 0% | 100%, 23, 40 |
+| rotated | 8 | 68%, 152, > | 100%, 47, 72 | 0% | 100%, 47, 72 |
+| crossed | 2 | 58%, 36, > | 100%, 21, 39 | 10%, >, > | 100%, 24, 41 |
+| crossed | 3 | 74%, 43, > | 99%, 30, 73 | 8%, >, > | 99%, 34, 77 |
+| crossed | 5 | 87%, 68, > | 96%, 58, 152 | 7%, >, > | 96%, 60, 171 |
+| crossed | 8 | 81%, 132, > | 70%, 195, > | 1%, >, > | 69%, 204, > |
+| valley | 2 | 65%, 9, > | 99%, 19, 37 | 4%, >, > | 99%, 73, 106 |
+| valley | 3 | 73%, 25, > | 100%, 31, 67 | 5%, >, > | 93%, 139, 239 |
+| valley | 5 | 92%, 56, 116 | 95%, 59, 199 | 0% | 50%, 254, > |
+| valley | 8 | 98%, 64, 125 | 75%, 116, > | 0% | 10%, >, > |
+| parabola | 2 | 61%, 9, > | 98%, 7, 204 | 0% | 83%, 67, > |
+| parabola | 3 | 65%, 9, > | 71%, 9, > | 0% | 30%, >, > |
+| parabola | 5 | 65%, 17, > | 67%, 43, > | 0% | 29%, >, > |
+| parabola | 8 | 61%, 32, > | 52%, 187, > | 0% | 4%, >, > |
+| steps | 1 | 45%, >, > | 95%, 15, 31 | 44%, >, > | 95%, 15, 38 |
+| steps | 2 | 43%, >, > | 98%, 48, 125 | 43%, >, > | 96%, 54, 153 |
+| steps | 3 | 43%, >, > | 87%, 85, > | 43%, >, > | 83%, 86, > |
+| steps | 5 | 36%, >, > | 60%, 177, > | 36%, >, > | 52%, 224, > |
+| steps | 8 | 33%, >, > | 49%, >, > | 33%, >, > | 37%, >, > |
+| penalty | 1 | 81%, 18, > | 100%, 16, 50 | 29%, >, > | 100%, 24, 62 |
+| penalty | 2 | 77%, 53, > | 95%, 55, 177 | 14%, >, > | 94%, 71, 211 |
+| penalty | 3 | 71%, 109, > | 87%, 106, > | 10%, >, > | 79%, 144, > |
+| penalty | 5 | 44%, >, > | 67%, 217, > | 4%, >, > | 33%, >, > |
+| penalty | 8 | 10%, >, > | 25%, >, > | 0% | 8%, >, > |
+| quartic | 1 | 52%, 255, > | 100%, 6, 7 | 35%, >, > | 100%, 6, 7 |
+| quartic | 2 | 95%, 35, 119 | 100%, 13, 16 | 11%, >, > | 100%, 13, 16 |
+| quartic | 3 | 96%, 47, 73 | 100%, 17, 21 | 2%, >, > | 100%, 17, 21 |
+| quartic | 5 | 98%, 68, 81 | 100%, 25, 28 | 0% | 100%, 26, 28 |
+| quartic | 8 | 100%, 96, 120 | 100%, 38, 41 | 0% | 100%, 38, 41 |
+| needle | 1 | 23%, >, > | 5%, >, > | 5%, >, > | 5%, >, > |
+| needle | 2 | 0% | 0% | 0% | 0% |
+| needle | 3 | 0% | 0% | 0% | 0% |
+| needle | 5 | 0% | 0% | 0% | 0% |
+| needle | 8 | 0% | 0% | 0% | 0% |
+| rounded | 2 | 95%, 5, 21 | 100%, 8, 10 | 18%, >, > | 99%, 17, 31 |
+| rounded | 3 | 88%, 13, > | 99%, 11, 20 | 0% | 96%, 25, 141 |
+| rounded | 5 | 80%, 96, > | 94%, 26, 110 | 0% | 75%, 47, > |
+| rounded | 8 | 67%, 159, > | 88%, 50, > | 0% | 65%, 95, > |
+| ripples | 2 | 94%, 5, 12 | 100%, 8, 8 | 5%, >, > | 80%, 17, > |
+| ripples | 3 | 90%, 9, 247 | 99%, 10, 17 | 0% | 56%, 51, > |
+| ripples | 5 | 77%, 73, > | 92%, 26, 175 | 0% | 46%, >, > |
+| ripples | 8 | 64%, 141, > | 90%, 50, 210 | 0% | 24%, >, > |
+
+### Scaling with magnitude and dimension
+
+The number of calls barely depends on the width. The time for the search
+itself does, because the numbers grow. It is the median over all families in
+milliseconds and excludes the cost of a call to an expensive function. The
+machine was shared and heavily loaded.
+
+| Bits | Random, 99% | Previous, 99% | Current, 99% | Previous, exact | Current, exact | Previous, ms | Current, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 14%, >, > | 75%, 45, > | 87%, 30, > | 40%, >, > | 79%, 42, > | 0.41 | 0.15 |
+| 64 | 11%, >, > | 71%, 40, > | 87%, 22, > | 23%, >, > | 74%, 47, > | 0.81 | 0.36 |
+| 128 | 10%, >, > | 70%, 44, > | 86%, 22, > | 21%, >, > | 73%, 43, > | 0.91 | 0.47 |
+| 256 | 10%, >, > | 69%, 44, > | 86%, 23, > | 20%, >, > | 73%, 47, > | 1.00 | 0.66 |
+| 1024 | 10%, >, > | 70%, 44, > | 86%, 22, > | 18%, >, > | 73%, 47, > | 2.22 | 1.78 |
+| 4096 | 10%, >, > | 68%, 51, > | 86%, 24, > | 18%, >, > | 72%, 47, > | 69.32 | 33.68 |
+| 16384 | 10%, >, > | 67%, 53, > | 85%, 23, > | 17%, >, > | 71%, 47, > | 512.98 | 379.15 |
+
+| Inputs | Random, 99% | Previous, 99% | Current, 99% | Previous, exact | Current, exact | Previous, ms | Current, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30%, >, > | 78%, 7, > | 89%, 6, > | 45%, >, > | 88%, 8, > | 6.89 | 0.24 |
+| 2 | 16%, >, > | 76%, 14, > | 93%, 13, 98 | 24%, >, > | 87%, 24, > | 2.03 | 0.41 |
+| 3 | 11%, >, > | 74%, 36, > | 89%, 20, > | 20%, >, > | 78%, 38, > | 1.50 | 1.03 |
+| 5 | 3%, >, > | 66%, 77, > | 85%, 39, > | 17%, >, > | 66%, 66, > | 1.22 | 1.86 |
+| 8 | 0%, >, > | 59%, 132, > | 76%, 71, > | 16%, >, > | 55%, 157, > | 1.26 | 3.64 |
+
+### Costs without a minimum
+
+A cost that falls forever never satisfies the search, so its numbers keep
+growing. A 256-call search then took 0.02 to 0.7 seconds, with a median of
+0.3, mostly for arithmetic with 100,000-bit numbers. The median for 1,024-bit
+instances with a minimum was 2 ms. All 420 of these runs were flagged in
+`unbounded_evidence`. So were 13 of the 5,796 instances that do have a minimum,
+in `valley`, `parabola`, `crossed`, `rounded` and `ripples`, so treat the flag
+as a hint. The table shows
+two of seven widths and three of five dimensions.
+
+| Bits | Dimensions | Search | Median bits of the best cost | Flagged | Median ms |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 64 | 1 | Random | 30827 | 0/12 | 0.5 |
+| 64 | 1 | Previous | 16066 | 0/12 | 7.4 |
+| 64 | 1 | Current | 123941 | 12/12 | 180.2 |
+| 64 | 3 | Random | 31898 | 0/12 | 1.2 |
+| 64 | 3 | Previous | 3846 | 0/12 | 0.7 |
+| 64 | 3 | Current | 98870 | 12/12 | 329.9 |
+| 64 | 8 | Random | 32558 | 0/12 | 10.2 |
+| 64 | 8 | Previous | 1225 | 0/12 | 0.6 |
+| 64 | 8 | Current | 91196 | 12/12 | 519.8 |
+| 16384 | 1 | Random | 31850 | 0/12 | 0.4 |
+| 16384 | 1 | Previous | 28451 | 0/12 | 60.2 |
+| 16384 | 1 | Current | 128746 | 12/12 | 77.0 |
+| 16384 | 3 | Random | 32172 | 0/12 | 1.4 |
+| 16384 | 3 | Previous | 20486 | 0/12 | 3.3 |
+| 16384 | 3 | Current | 103408 | 12/12 | 281.3 |
+| 16384 | 8 | Random | 32383 | 0/12 | 3.4 |
+| 16384 | 8 | Previous | 16390 | 0/12 | 3.8 |
+| 16384 | 8 | Current | 95734 | 12/12 | 516.3 |
+
+### Whole commands
+
+These runs of `kamotsu learn --minimize --probes 256` receive the exact
+minimum as `--at-most`. The time includes startup and proof checks, which
+the first row shows alone. Prefer the CPU time, since the machine was busy.
+
+| Objective | Search | Minimum reached | Calls | Widest input, bits | CPU s | Elapsed s | Peak MiB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| (checks only) | current | - | 1 | 0 | 0.04 | 0.10 | 18 |
+| (checks only) | previous | - | 1 | 0 | 0.04 | 0.15 | 17 |
+| `bowl_64` | current | yes | 4 | 64 | 0.04 | 0.20 | 18 |
+| `bowl_64` | previous | yes | 4 | 64 | 0.04 | 0.14 | 17 |
+| `distance_64` | current | yes | 3 | 64 | 0.04 | 0.15 | 18 |
+| `distance_64` | previous | yes | 10 | 128 | 0.04 | 0.18 | 17 |
+| `steps_64` | current | yes | 18 | 64 | 0.04 | 0.12 | 18 |
+| `steps_64` | previous | yes | 225 | 120 | 0.06 | 0.19 | 17 |
+| `ridge_64` | current | yes | 24 | 70 | 0.05 | 0.07 | 18 |
+| `ridge_64` | previous | no | 256 | 132 | 0.06 | 0.47 | 18 |
+| `bowl_1024` | current | yes | 4 | 1024 | 0.04 | 0.14 | 18 |
+| `bowl_1024` | previous | yes | 4 | 1024 | 0.05 | 0.21 | 18 |
+| `distance_1024` | current | yes | 3 | 1024 | 0.04 | 0.08 | 17 |
+| `distance_1024` | previous | yes | 6 | 1088 | 0.04 | 0.07 | 17 |
+| `steps_1024` | current | yes | 20 | 1024 | 0.04 | 0.09 | 18 |
+| `steps_1024` | previous | no | 256 | 1080 | 0.07 | 0.19 | 18 |
+| `ridge_1024` | current | yes | 24 | 1028 | 0.04 | 0.03 | 18 |
+| `ridge_1024` | previous | no | 256 | 1089 | 0.08 | 0.31 | 19 |
+| `bowl_16384` | current | yes | 4 | 16384 | 0.05 | 0.07 | 18 |
+| `bowl_16384` | previous | yes | 4 | 16384 | 0.04 | 0.08 | 17 |
+| `distance_16384` | current | yes | 3 | 16384 | 0.04 | 0.11 | 17 |
+| `distance_16384` | previous | yes | 6 | 16448 | 0.03 | 0.11 | 17 |
+| `steps_16384` | current | yes | 20 | 16384 | 0.10 | 0.41 | 19 |
+| `steps_16384` | previous | no | 256 | 10616 | 0.11 | 0.44 | 24 |
+| `ridge_16384` | current | yes | 24 | 16390 | 0.06 | 0.14 | 19 |
+| `ridge_16384` | previous | no | 256 | 16449 | 1.25 | 8.93 | 36 |
+| `endless` | current | - | 256 | 102501 | 0.89 | 5.41 | 95 |
+| `endless` | previous | - | 256 | 5824 | 0.07 | 0.25 | 20 |
+| `needle` | current | no | 256 | 24605 | 0.09 | 0.35 | 24 |
+| `needle` | previous | no | 256 | 34 | 0.06 | 0.25 | 18 |
+
+### Guides
+
+A *displaced* guide is the same cost with each input moved by up to 1/64 of
+the largest magnitude. An *unrelated* guide belongs to another instance of the
+family, and a *negated* guide points away from the minimum. These runs use
+1,656 instances of 64 and 1,024 bits. Calls to the guide are not counted.
+
+| Family | Threshold | No guide | Displaced | Unrelated | Negated |
+| --- | --- | ---: | ---: | ---: | ---: |
+| quadratic | 99% | 100%, 8, 18 | 100%, 2, 2 | 100%, 9, 19 | 100%, 8, 18 |
+| quadratic | exact | 100%, 8, 18 | 100%, 9, 19 | 100%, 9, 19 | 100%, 8, 18 |
+| distance | 99% | 100%, 8, 18 | 100%, 7, 19 | 100%, 9, 19 | 100%, 8, 18 |
+| distance | exact | 100%, 8, 18 | 100%, 9, 19 | 100%, 9, 19 | 100%, 8, 18 |
+| asymmetric | 99% | 100%, 21, 42 | 100%, 7, 41 | 100%, 22, 43 | 100%, 21, 42 |
+| asymmetric | exact | 100%, 21, 42 | 100%, 21, 43 | 100%, 22, 43 | 100%, 21, 42 |
+| kinks | 99% | 100%, 31, 76 | 100%, 4, 33 | 100%, 30, 75 | 100%, 31, 76 |
+| kinks | exact | 100%, 38, 89 | 100%, 29, 77 | 100%, 39, 87 | 100%, 39, 89 |
+| waves | 99% | 100%, 9, 19 | 100%, 2, 2 | 100%, 10, 20 | 100%, 9, 19 |
+| waves | exact | 34%, >, > | 31%, >, > | 31%, >, > | 35%, >, > |
+| rotated | 99% | 100%, 17, 47 | 100%, 2, 5 | 100%, 18, 48 | 100%, 18, 48 |
+| rotated | exact | 100%, 23, 47 | 100%, 13, 48 | 99%, 24, 48 | 100%, 23, 48 |
+| crossed | 99% | 97%, 54, 189 | 100%, 25, 104 | 98%, 55, 190 | 97%, 55, 190 |
+| crossed | exact | 96%, 60, 198 | 99%, 61, 200 | 97%, 61, 199 | 96%, 61, 199 |
+| valley | 99% | 93%, 44, 221 | 100%, 2, 2 | 91%, 45, 237 | 93%, 44, 221 |
+| valley | exact | 65%, 153, > | 86%, 86, > | 66%, 159, > | 65%, 153, > |
+| parabola | 99% | 66%, 44, > | 72%, 2, > | 72%, 2, > | 66%, 45, > |
+| parabola | exact | 33%, >, > | 40%, >, > | 26%, >, > | 32%, >, > |
+| steps | 99% | 79%, 100, > | 95%, 2, 149 | 78%, 93, > | 79%, 100, > |
+| steps | exact | 75%, 103, > | 81%, 13, > | 72%, 104, > | 75%, 103, > |
+| penalty | 99% | 75%, 108, > | 94%, 34, 171 | 78%, 102, > | 72%, 121, > |
+| penalty | exact | 62%, 163, > | 82%, 52, > | 62%, 154, > | 62%, 166, > |
+| quartic | 99% | 100%, 17, 38 | 100%, 2, 2 | 100%, 18, 39 | 100%, 17, 38 |
+| quartic | exact | 100%, 17, 38 | 100%, 18, 38 | 100%, 18, 39 | 100%, 18, 38 |
+| needle | 99% | 0% | 0% | 0% | 0% |
+| needle | exact | 0% | 0% | 0% | 0% |
+| rounded | 99% | 99%, 18, 62 | 100%, 2, 6 | 98%, 19, 132 | 99%, 18, 62 |
+| rounded | exact | 88%, 47, > | 100%, 32, 96 | 85%, 48, > | 88%, 47, > |
+| ripples | 99% | 94%, 15, 117 | 98%, 2, 8 | 93%, 16, 118 | 94%, 16, 117 |
+| ripples | exact | 46%, >, > | 62%, 50, > | 49%, >, > | 45%, >, > |
+
+A close guide helps most when the goal is a good input rather than the exact
+minimum. For exact minima it saves calls on `valley`, `steps`, `penalty`,
+`rounded`, `ripples` and `kinks`. It costs a few successes on `waves`.
+Unrelated and negated guides change most results by a few calls. The worst
+losses come from unrelated guides, which lower the exact success rate of
+`parabola` with two inputs from 88% to 67% and of `waves` with one input from
+83% to 62% of 24 instances. Part of that is chance. With up to 1,024 calls to
+these cheap guides, the median search took 0.03 to 0.4 seconds.
+
+### Is it worth fitting a guide?
+
+Not for a single search. This test fits a real guide with
+`learn --item F --max-error N --inputs FILE` on 16 or 64 random inputs, then
+minimizes the original with and without it. It has 216 held-out instances
+with one to three `i16` inputs. "With training" adds the calls that
+labeled the training rows and counts a row that already meets the
+threshold. If no guide could be fitted, the search runs without one.
+*Default* is the search for machine integers, *Exact* the one that
+`--guide` uses. Cells give the success rate and the median calls. The last
+column counts the guides fitted to 16 and to 64 rows.
+
+| Family | Runs | Threshold | Default | Exact | 16 rows, search only | 16 rows, with training | 64 rows, search only | 64 rows, with training | Guides fitted |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 24 | 99% | 100%, 11 | 100%, 7 | 100%, 8 | 100%, 24 | 100%, 7 | 100%, 71 | 24, 11 |
+| quadratic | 24 | exact | 92%, 68 | 100%, 13 | 100%, 13 | 100%, 29 | 100%, 13 | 100%, 77 | 24, 11 |
+| distance | 24 | 99% | 100%, 18 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 2 | 100%, 66 | 24, 22 |
+| distance | 24 | exact | 83%, 22 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 7 | 100%, 71 | 24, 22 |
+| asymmetric | 24 | 99% | 96%, 40 | 100%, 17 | 100%, 16 | 100%, 32 | 100%, 2 | 100%, 66 | 24, 22 |
+| asymmetric | 24 | exact | 42%, > | 100%, 17 | 100%, 18 | 100%, 34 | 100%, 18 | 100%, 82 | 24, 22 |
+| waves | 24 | 99% | 100%, 11 | 100%, 13 | 100%, 11 | 100%, 27 | 100%, 13 | 100%, 77 | 24, 9 |
+| waves | 24 | exact | 33%, > | 96%, 43 | 100%, 41 | 100%, 57 | 96%, 31 | 96%, 95 | 24, 9 |
+| steps | 24 | 99% | 100%, 19 | 100%, 29 | 100%, 36 | 100%, 52 | 100%, 2 | 100%, 66 | 23, 22 |
+| steps | 24 | exact | 100%, 19 | 100%, 29 | 100%, 36 | 100%, 52 | 100%, 2 | 100%, 66 | 23, 22 |
+| penalty | 24 | 99% | 96%, 26 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
+| penalty | 24 | exact | 67%, 44 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
+| rotated | 16 | 99% | 100%, 21 | 100%, 13 | 100%, 15 | 100%, 31 | 100%, 13 | 100%, 77 | 15, 3 |
+| rotated | 16 | exact | 88%, 92 | 100%, 14 | 100%, 15 | 100%, 31 | 100%, 14 | 100%, 78 | 15, 3 |
+| crossed | 16 | 99% | 69%, 101 | 100%, 21 | 100%, 30 | 100%, 46 | 100%, 28 | 100%, 92 | 16, 12 |
+| crossed | 16 | exact | 6%, > | 100%, 24 | 100%, 34 | 100%, 50 | 94%, 34 | 88%, 98 | 16, 12 |
+| parabola | 16 | 99% | 75%, 61 | 75%, 66 | 75%, 46 | 75%, 62 | 69%, 66 | 69%, 130 | 16, 3 |
+| parabola | 16 | exact | 25%, > | 75%, 81 | 81%, 63 | 81%, 79 | 69%, 81 | 69%, 145 | 16, 3 |
+| needle | 24 | 99% | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 24, 24 |
+| needle | 24 | exact | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 24, 24 |
+| all | 216 | 99% | 84%, 26 | 87%, 17 | 87%, 18 | 87%, 34 | 87%, 10 | 87%, 73 | 214, 145 |
+| all | 216 | exact | 55%, 150 | 87%, 18 | 88%, 20 | 88%, 36 | 86%, 18 | 85%, 82 | 214, 145 |
+
+* **With training included, only `parabola` needs fewer median calls**, and
+  only with 16 rows: 62 instead of 66 for the 99% level and 79 instead of 81
+  for the exact minimum, in 16 runs.
+* If the training data already exists, a guide from 64 rows lowers the
+  median for the 99% level of `distance`, `asymmetric` and `steps` to 2
+  calls. It also does so for the exact minimum of `steps`. A guide from 16
+  rows changes little.
+* 71 of 216 fits on 64 rows failed, and 2 of 216 on 16 rows. A fit fails if
+  no model meets the tolerance or if the proofs for its generated code do
+  not close. The tolerance was 5% of the true cost range, which users rarely
+  know. With a looser one the fit can return a constant, which is useless
+  as a guide.
+* For machine integers, `--guide` also gives up the default search, which
+  needs 19 calls for `steps` where the exact search needs 29.
+* These instances were also used to read an earlier version, so unlike the
+  tables above they are not a fresh sample. They cover `i16` inputs only. The
+  [walkthrough](../examples/learn-bigint/README.md) fits and uses a guide for
+  one `BigInt` objective.
+
+### Candidate lists
+
+With `--inputs`, 64 calls to search 2,000 random candidates of 64 or 1,024
+bits gave these results. The gain is limited to rows with a single feature.
+Rows with several features use the same ranking as before.
+
+| Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| quadratic | 1 | 100%, 8, 14 | 100%, 4, 4 | 100%, 19, 24 | 100%, 4, 4 |
+| quadratic | 3 | 100%, 35, 56 | 100%, 35, 56 | 92%, 46, 60 | 92%, 46, 60 |
+| distance | 1 | 100%, 15, 19 | 100%, 3, 7 | 100%, 22, 26 | 100%, 3, 7 |
+| distance | 3 | 79%, 46, > | 79%, 46, > | 71%, 51, > | 71%, 51, > |
+| asymmetric | 1 | 100%, 15, 22 | 100%, 3, 8 | 100%, 22, 26 | 100%, 3, 8 |
+| asymmetric | 3 | 62%, 51, > | 62%, 51, > | 62%, 56, > | 62%, 56, > |
+| kinks | 1 | 100%, 10, 16 | 100%, 7, 14 | 100%, 19, 24 | 100%, 12, 18 |
+| kinks | 3 | 83%, 48, > | 83%, 48, > | 62%, 51, > | 62%, 51, > |
+| waves | 1 | 100%, 7, 16 | 100%, 6, 6 | 100%, 20, 23 | 100%, 6, 6 |
+| waves | 3 | 100%, 34, 48 | 100%, 34, 48 | 100%, 44, 60 | 100%, 44, 60 |
+| rotated | 3 | 96%, 24, 58 | 96%, 24, 58 | 12%, >, > | 12%, >, > |
+| crossed | 3 | 71%, 47, > | 71%, 47, > | 71%, 50, > | 71%, 50, > |
+| valley | 3 | 96%, 18, 56 | 96%, 18, 56 | 67%, 56, > | 67%, 56, > |
+| parabola | 3 | 96%, 19, 32 | 96%, 19, 32 | 12%, >, > | 12%, >, > |
+| steps | 1 | 100%, 11, 20 | 100%, 7, 13 | 100%, 12, 23 | 100%, 7, 13 |
+| steps | 3 | 79%, 46, > | 79%, 46, > | 79%, 46, > | 79%, 46, > |
+| penalty | 1 | 92%, 14, 39 | 96%, 11, 50 | 92%, 20, 47 | 88%, 14, > |
+| penalty | 3 | 54%, 56, > | 54%, 56, > | 46%, >, > | 46%, >, > |
+| quartic | 1 | 100%, 3, 12 | 100%, 6, 6 | 100%, 20, 23 | 100%, 6, 6 |
+| quartic | 3 | 100%, 19, 32 | 100%, 19, 32 | 71%, 54, > | 71%, 54, > |
+| needle | 1 | 38%, >, > | 42%, >, > | 38%, >, > | 42%, >, > |
+| needle | 3 | 100%, 1, 1 | 100%, 1, 1 | 100%, 1, 1 | 100%, 1, 1 |
+| rounded | 3 | 92%, 17, 59 | 92%, 17, 59 | 12%, >, > | 12%, >, > |
+| ripples | 3 | 92%, 19, 62 | 92%, 19, 62 | 21%, >, > | 21%, >, > |
+
+### Reproduce these tables
+
+The archived trials are in `examples/learn-minimize/scaling/big`. The first
+two commands print every table from them. The others measure again.
+
+```sh
+python3 -S examples/learn-minimize/scaling/big_trials.py
+python3 -S examples/learn-minimize/scaling/fitted.py --summary
+
+minimize_big() {
+    cargo run --release --locked --offline -p makoto-learn \
+        --example minimize_big -- --csv "$@"
+}
+minimize_big > trials.csv
+minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
+minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
+python3 -S examples/learn-minimize/scaling/big_trials.py trials.csv
+
+cargo build --release --locked --offline -p kamotsu
+k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+python3 -S examples/learn-minimize/scaling/fitted.py "$k" > fitted.csv
+python3 -S examples/learn-minimize/scaling/big.py "$k"
+```
+
+Pass an older `kamotsu` as a second argument to `big.py` to compare it. Add
+`--set tune` to either benchmark to use the tuning seeds.
+
 ## Results under a 64-call budget
 
 Run the [benchmark](../crates/makoto-learn/examples/minimize.rs) from the
@@ -772,15 +1589,17 @@ compilation, proof replay, interpreter overhead and post-run assertions.
 | Problem and acceptance criterion | Hits by 16, Learn / random | Hits by 64, Learn / random | Mean calls, Learn / random |
 | --- | ---: | ---: | ---: |
 | Full `u128` absolute distance ≤ 2¹⁰⁸ | 64 / 0 | 64 / 0 | 4.00 / 64.00 |
-| Three `u32` axes, sum of distances ≤ 2²⁷ | 58 / 0 | 64 / 1 | 13.12 / 63.69 |
-| Two `u32` axes, rotated quadratic ≤ 2⁵⁵ | 7 / 1 | 64 / 4 | 31.81 / 62.17 |
+| Three `u32` axes, sum of distances ≤ 2²⁷ | 10 / 0 | 64 / 1 | 23.45 / 63.69 |
+| Two `u32` axes, rotated quadratic ≤ 2⁵⁵ | 29 / 1 | 64 / 4 | 21.03 / 62.17 |
 | Four unequal wells on a `u32` ring, cost ≤ 2²³ | 64 / 5 | 64 / 12 | 11.72 / 57.25 |
 | One hidden `u32` input, exact match | 0 / 0 | 0 / 0 | 64.00 / 64.00 |
 
 The thresholds are in each objective's own units. The rotated quadratic
 uses `(dx + dy)² + 4(dx − dy)²`. The four wells are equally spaced but
 only the deepest can meet the target. The absolute-distance family is a
-particularly favorable match to the line model. Varying shifts within five
+particularly favorable match to the line model. The previous solver took
+13.12 calls on the three separate axes, where its fixed cycle of line
+searches is close to ideal, and 31.81 on the rotated quadratic. Varying shifts within five
 families gives a regression benchmark, with limited evidence about other
 objectives. For a comparison with five other solvers on 24 function
 families, see the [20 to 640 dimension scaling study](../examples/learn-minimize/scaling/README.md).

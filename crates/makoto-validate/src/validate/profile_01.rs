@@ -189,6 +189,7 @@ impl<'p> Gate<'p> {
     /// payloads. Named types are checked at their definitions.
     fn ty(&mut self, t: &Ty, span: Span) {
         match t {
+            Ty::BigInt | Ty::BigUint => self.refuse(span, "arbitrary-precision integers"),
             Ty::Int(it) if it.is_wide() => self.refuse(span, "128-bit integers"),
             Ty::Box(_) | Ty::Vec(_) | Ty::Shared(_) | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => {
                 self.refuse(span, "heap, lock, atomic and task types")
@@ -329,6 +330,7 @@ impl<'p> Gate<'p> {
     /// `bytes_ok`: the operand is the argument of `print_str`.
     fn operand(&mut self, o: &Operand, span: Span, bytes_ok: bool) {
         match o {
+            Operand::Const(ConstVal::BigInt { .. }) => self.refuse(span, "arbitrary-precision integer constant"),
             Operand::Const(ConstVal::Int { ty, .. }) if ty.is_wide() => self.refuse(span, format_args!("{ty} constant: 128-bit integers")),
             Operand::Const(ConstVal::Bytes(_)) if !bytes_ok => self.refuse(span, "a byte-string constant outside the argument of print_str"),
             Operand::Copy(_) | Operand::Move(_) | Operand::Const(_) => {}
@@ -418,6 +420,7 @@ impl<'p> Gate<'p> {
         if n.kind.is_02() {
             let what = match &n.kind {
                 SpecKind::Variant(..) => "a variant with a payload",
+                SpecKind::BigBits(..) => "arbitrary-precision bitwise terms",
                 _ => "`Map`, `Set`, tag and capacity terms",
             };
             self.refuse(n.span, what);

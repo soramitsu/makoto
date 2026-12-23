@@ -169,10 +169,10 @@ impl Scan {
     }
 
     fn operand(&mut self, o: &Operand, span: Span) {
-        if let Operand::Const(ConstVal::Int { ty, .. }) = o {
-            if ty.is_wide() {
-                self.hit(span, "a 128-bit constant");
-            }
+        match o {
+            Operand::Const(ConstVal::Int { ty, .. }) if ty.is_wide() => self.hit(span, "a 128-bit constant"),
+            Operand::Const(ConstVal::BigInt { .. }) => self.hit(span, "an arbitrary-precision constant"),
+            _ => {}
         }
     }
 

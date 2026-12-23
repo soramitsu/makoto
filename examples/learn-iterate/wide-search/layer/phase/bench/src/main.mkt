@@ -1,0 +1,547 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+fn fixed(x: i64) -> Band {
+    Band { lo: x, hi: x }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+fn start() -> Sample {
+    Sample { first: 0, last: 0, value: fixed(4) }
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+
+fn solve(log: &[Sample], mode: usize, cap: usize) -> [usize; 2]
+    requires log.len() <= 22 && cap <= 7
+{
+    let mut path = [blank(); 22];
+    let mut sensor = [fixed(0); 7];
+    let mut mem = [0usize; 154];
+    let mut work = [start(); 22];
+    let mut inner = [start(); 22];
+    let n = log.len();
+    let m = if mode == 0 {
+        phase::learn(
+            &log,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut mem,
+            &mut work[0..n],
+            &mut inner[0..n],
+            [],
+            [],
+            none(),
+        )
+    } else if mode == 1 {
+        pairs::learn(
+            &log,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut mem,
+            &mut work[0..n],
+            &mut inner[0..n],
+            [],
+            [],
+            none(),
+        )
+    } else if mode == 3 {
+        phase::attempt(&log, &mut path[0..n], &mut sensor[0..cap], &mut mem, [], [], none())
+    } else {
+        ticket::learn(
+            &log,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut mem[0..n],
+            4000000,
+            true,
+            [],
+            [],
+            none(),
+        )
+    };
+    if m.status == 1 {
+        return [0, m.tried];
+    }
+    if m.status == 3 {
+        return [8, m.tried];
+    }
+    if m.status == 2 && m.states == cap && wander::check(&log, &path[0..n], &sensor[0..cap], m) {
+        return [cap, m.tried];
+    }
+    let invalid = usize::MAX;
+    [invalid, m.tried]
+}
+
+// The prefix forces a five-cycle with two unknown low positions
+// and two unknown high positions. Anchor a zero and a two. Later
+// constrain each group with a pair of unit-spaced observations.
+fn prepare(log: &mut [Sample], a: usize, b: usize, bits: usize, tight: bool)
+    requires log.len() >= 12
+    ensures log.len() == old(log).len()
+{
+    let n = log.len();
+    let low = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let high = Sample { first: 1, last: 1, value: Band { lo: 2, hi: 3 } };
+    log[0] = start();
+    log[1] = low;
+    log[2] = low;
+    log[3] = high;
+    log[4] = high;
+    log[5] = Sample { first: 1, last: 1, value: fixed(4) };
+    log[6] = Sample { first: a, last: usize::MAX, value: fixed(0) };
+    log[7] = Sample { first: b, last: usize::MAX, value: fixed(2) };
+    let mut i = 8usize;
+    while i < n - 4
+        invariant i >= 8 && i <= n - 4 && n == log.len()
+        decreases n - i
+    {
+        log[i] = Sample { first: 1, last: usize::MAX, value: Band { lo: i64::MIN, hi: i64::MAX } };
+        i = i + 1;
+    }
+    let last = if tight { 1usize } else { usize::MAX };
+    log[n - 4] = Sample { first: 1, last: last, value: fixed((bits / 8 % 2) as i64) };
+    log[n - 3] = Sample { first: 1, last: 1, value: fixed((bits / 4 % 2) as i64) };
+    log[n - 2] = Sample { first: 1, last: usize::MAX, value: fixed((2 + bits / 2 % 2) as i64) };
+    log[n - 1] = Sample { first: 1, last: 1, value: fixed((2 + bits % 2) as i64) };
+}
+
+// Four indistinguishable prefix positions must emit a permutation
+// disclosed only by the final unit run. Three earlier anchors
+// and the masked arrivals each need a compatible phase.
+fn quartet(log: &mut [Sample], permutation: usize, gaps: usize)
+    requires log.len() >= 14 && log.len() <= 22
+    ensures log.len() == old(log).len()
+{
+    let n = log.len();
+    log[0] = start();
+    log[5] = Sample { first: 1, last: 1, value: fixed(4) };
+    let mut order = [0i64, 1, 2, 3];
+    let mut x = permutation;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4 && n == log.len() && n >= 14
+        decreases 4 - i
+    {
+        let k = i + x % (4 - i);
+        if k >= 4 {
+            return;
+        }
+        let v = order[k];
+        order[k] = order[i];
+        order[i] = v;
+        x = x / (4 - i);
+        log[i + 1] = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 3 } };
+        log[n - 4 + i] = Sample { first: 1, last: 1, value: fixed(v) };
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    let mut bits = gaps;
+    while j < 3
+        invariant j <= 3 && n == log.len() && n >= 14
+        decreases 3 - j
+    {
+        log[6 + j] = Sample { first: 1 + bits % 2, last: usize::MAX, value: fixed(j as i64) };
+        bits = bits / 2;
+        j = j + 1;
+    }
+    let mut pos = 9usize;
+    while pos < n - 4
+        invariant pos <= n - 4 && n == log.len() && n >= 14
+        decreases n - 4 - pos
+    {
+        log[pos] = Sample {
+            first: 1,
+            last: usize::MAX,
+            value: Band { lo: i64::MIN, hi: i64::MAX },
+        };
+        pos = pos + 1;
+    }
+}
+fn seven(log: &mut [Sample], flips: usize, starts: usize, split: bool)
+    requires log.len() >= 18 && log.len() <= 22
+    ensures log.len() == old(log).len()
+{
+    let n = log.len();
+    let top = fixed(6);
+    log[0] = Sample { first: 0, last: 0, value: top };
+    log[7] = Sample { first: 1, last: 1, value: top };
+    let mut j = 0usize;
+    let mut bits = flips;
+    let mut gaps = starts;
+    while j < 3
+        invariant j <= 3 && n == log.len() && n >= 18
+        decreases 3 - j
+    {
+        let side = 2 * j;
+        let broad = Sample {
+            first: 1,
+            last: 1,
+            value: Band { lo: side as i64, hi: (side + 1) as i64 },
+        };
+        log[1 + side] = broad;
+        log[2 + side] = broad;
+        log[8 + j] = Sample { first: 2 + gaps % 2, last: usize::MAX, value: fixed(side as i64) };
+        let x = side + bits % 2;
+        let y = side + 1 - bits % 2;
+        let final_gap = if split && j > 0 { usize::MAX } else { 1usize };
+        log[n - 6 + side] = Sample { first: 1, last: final_gap, value: fixed(x as i64) };
+        log[n - 5 + side] = Sample { first: 1, last: 1, value: fixed(y as i64) };
+        bits = bits / 2;
+        gaps = gaps / 2;
+        j = j + 1;
+    }
+    let mut i = 11usize;
+    while i < n - 6
+        invariant i <= n - 6 && n == log.len() && n >= 18
+        decreases n - 6 - i
+    {
+        log[i] = Sample { first: 1, last: usize::MAX, value: Band { lo: i64::MIN, hi: i64::MAX } };
+        i = i + 1;
+    }
+}
+fn num(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+
+// A unique marker at both ends of an exact prefix forces a cycle.
+// Its interior sensor table can repeat any point allowed by each
+// prefix band. Enumerate those tables without using either fitter.
+fn generates(log: &[Sample], cap: usize, broad: bool, bits: usize) -> bool
+    requires log.len() > 0 && (cap == 5 || cap == 7)
+{
+    let mut emit = [0i64; 7];
+    emit[0] = (cap - 1) as i64;
+    let mut x = bits;
+    let mut h = 1usize;
+    while h < cap
+        invariant 1 <= h && h <= cap && cap <= 7
+        decreases cap - h
+    {
+        if broad {
+            emit[h] = (x % 4) as i64;
+            x = x / 4;
+        } else {
+            emit[h] = (2 * ((h - 1) / 2) + x % 2) as i64;
+            x = x / 2;
+        }
+        h = h + 1;
+    }
+
+    let z = log[0];
+    if z.first != 0 || z.last != 0 || z.value.lo > emit[0] || z.value.hi < emit[0] {
+        return false;
+    }
+    let mut active = [false; 7];
+    active[0] = true;
+    let mut i = 1usize;
+    while i < log.len()
+        invariant i <= log.len() && 0 < cap && cap <= 7
+        decreases log.len() - i
+    {
+        let r = log[i];
+        if r.first == 0 || r.last < r.first {
+            return false;
+        }
+        // Reducing first before adding d also covers maximum gaps.
+        let limit = if r.last - r.first >= cap { cap } else { r.last - r.first + 1 };
+        let mut next = [false; 7];
+        let mut s = 0usize;
+        let mut hit = false;
+        while s < cap
+            invariant s <= cap && cap > 0 && cap <= 7 && limit <= cap
+            decreases cap - s
+        {
+            if active[s] {
+                let mut d = 0usize;
+                while d < limit
+                    invariant d <= limit && limit <= cap && s < cap && cap <= 7
+                    decreases limit - d
+                {
+                    let t = (s + r.first % cap + d) % cap;
+                    if r.value.lo <= emit[t] && emit[t] <= r.value.hi {
+                        next[t] = true;
+                        hit = true;
+                    }
+                    d = d + 1;
+                }
+            }
+            s = s + 1;
+        }
+        if !hit {
+            return false;
+        }
+        let mut k = 0usize;
+        while k < cap
+            invariant k <= cap && cap <= 7
+            decreases cap - k
+        {
+            active[k] = next[k];
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn minimum(log: &[Sample], cap: usize, broad: bool) -> usize
+    requires log.len() > 0 && (cap == 5 || cap == 7) && (broad ==> cap == 5)
+{
+    let limit = if broad { 256usize } else if cap == 5 { 16usize } else { 64usize };
+    let mut bits = 0usize;
+    while bits < limit
+        invariant bits <= limit
+        decreases limit - bits
+    {
+        if generates(&log, cap, broad, bits) {
+            return cap;
+        }
+        bits = bits + 1;
+    }
+    0
+}
+// Sort by the smallest number of masked observations first. Every
+// generated log has at least one wide gap immediately before the
+// exact suffix, so a permutation consistent with all rows exists.
+fn compare(code: usize, broad: bool) -> usize {
+    let mut log = [start(); 22];
+    let cap = if broad { 5usize } else { 7usize };
+    let n = if broad { 14 + code % 4 } else { 18 + code % 4 };
+    if broad {
+        quartet(&mut log[0..n], code / 4 % 24, code / 96);
+    } else {
+        seven(&mut log[0..n], code / 4 % 8, code / 32 % 8, code >= 256);
+    }
+    let want = minimum(&log[0..n], cap, broad);
+    let fresh = solve(&log[0..n], 0, cap);
+    let prior = solve(&log[0..n], 1, cap);
+    let ticket = solve(&log[0..n], 2, cap);
+    let direct = solve(&log[0..n], 3, cap);
+    if direct[0] != want
+        || want != cap
+        || fresh[0] != want
+        || (prior[0] != want && prior[0] != 8)
+        || ticket[0] != want {
+        return 2;
+    }
+    if prior[0] == 8 { 1usize } else { 0usize }
+}
+
+fn count(broad: bool) -> usize
+    uses io
+{
+    let total = if broad { 768usize } else { 512usize };
+    let mut fresh = 0usize;
+    let mut i = 0usize;
+    while i < total
+        invariant i <= total && fresh <= i
+        decreases total - i
+    {
+        let k = compare(i, broad);
+        if k > 1 {
+            print_str("mismatch ");
+            num(i);
+            println();
+            return usize::MAX;
+        }
+        fresh = fresh + k;
+        i = i + 1;
+    }
+    if broad {
+        print_str("quartet ");
+    } else {
+        print_str("seven ");
+    }
+    num(total);
+    num(total - fresh);
+    print_uint(fresh as u64);
+    println();
+    fresh
+}
+
+fn size(kind: usize) -> usize
+    ensures 14 <= result && result <= 22
+    ensures kind == 2 ==> result >= 18
+{
+    if kind == 2 { 20usize } else if kind == 3 { 17usize } else { 16usize }
+}
+
+fn setup(log: &mut [Sample], kind: usize) -> usize
+    requires 14 <= log.len() && log.len() <= 22
+    requires kind == 2 ==> log.len() >= 18
+    ensures log.len() == old(log).len()
+    ensures result == 5 || result == 7
+    ensures kind == 3 ==> result == 5
+{
+    if kind == 2 {
+        seven(&mut log, 0, 6, false);
+        return 7;
+    }
+    if kind == 3 {
+        quartet(&mut log, 6, 6);
+    } else {
+        prepare(&mut log, if kind == 0 { 2usize } else { 1usize }, 1, 5, kind == 0);
+    }
+    5
+}
+
+// Force an impossible final pair 3,3 on the same five-state
+// control as the previous one-window and two-window benchmarks.
+fn reject() -> bool {
+    let mut log = [start(); 16];
+    prepare(&mut log, 1, 1, 3, false);
+    let want = minimum(&log, 5, false);
+    let direct = solve(&log, 3, 5);
+    let fresh = solve(&log, 0, 5);
+    let prior = solve(&log, 1, 5);
+    let ticket = solve(&log, 2, 5);
+    want == 0 && direct[0] == 8 && fresh[0] == 0 && prior[0] == 0 && ticket[0] == 0
+}
+
+fn exclude() -> bool {
+    let mut log = [start(); 12];
+    prepare(&mut log, 1, 1, 3, false);
+    let want = minimum(&log, 5, false);
+    let fresh = solve(&log, 0, 5);
+    let prior = solve(&log, 1, 5);
+    let ticket = solve(&log, 2, 5);
+    want == 0 && fresh[0] == 0 && prior[0] == 0 && ticket[0] == 0
+}
+example exclude() admits true;
+
+// Keep interpreter cases short. The executable checks all masks.
+fn fixture(kind: usize) -> bool {
+    let mut log = [start(); 18];
+    let n = if kind == 2 { 18usize } else { 14usize };
+    let cap = setup(&mut log[0..n], kind);
+    let got = solve(&log[0..n], 0, cap);
+    let direct = solve(&log[0..n], 3, cap);
+    let expected = minimum(&log[0..n], cap, kind == 3);
+    got[0] == expected && direct[0] == expected && expected == cap
+}
+example fixture(0) admits true;
+example fixture(1) admits true;
+example fixture(2) admits true;
+example fixture(3) admits true;
+fn elapsed(log: &[Sample], mode: usize, cap: usize, count: usize, expected: [usize; 2]) -> i64
+    requires log.len() <= 22 && cap <= 7
+    uses time
+{
+    let begin = os_steady_ms();
+    let mut k = 0usize;
+    while k < count
+        invariant k <= count
+        decreases count - k
+    {
+        let actual = solve(&log, mode, cap);
+        if actual[0] != expected[0] || actual[1] != expected[1] {
+            return -1;
+        }
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+
+// Each solver goes first, second and third equally often. Use all
+// six orderings twice to balance any effect of the preceding batch.
+fn measure(kind: usize, fast: usize, before: usize, full: usize) -> bool
+    uses io, time
+{
+    let mut log = [start(); 22];
+    let n = size(kind);
+    let cap = setup(&mut log[0..n], kind);
+    let want = minimum(&log[0..n], cap, kind == 3);
+    let fresh = solve(&log[0..n], 0, cap);
+    let prior = solve(&log[0..n], 1, cap);
+    let ticket = solve(&log[0..n], 2, cap);
+    let direct = solve(&log[0..n], 3, cap);
+    if fresh[0] != cap || ticket[0] != cap || want != cap || direct[0] != cap {
+        return false;
+    }
+    if (kind == 3 && prior[0] != 8) || (prior[0] != cap && (kind < 2 || prior[0] != 8)) {
+        return false;
+    }
+    print_str("previous ");
+    num(kind);
+    print_uint(prior[0] as u64);
+    println();
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let mut t = [0i64; 3];
+        let mut j = 0usize;
+        while j < 3
+            invariant j <= 3
+            decreases 3 - j
+        {
+            let mode = if i % 2 == 0 { (i / 2 + j) % 3 } else { (i / 2 + 3 - j) % 3 };
+            let ms = if mode == 0 {
+                elapsed(&log[0..n], 0, cap, fast, fresh)
+            } else if mode == 1 {
+                elapsed(&log[0..n], 1, cap, before, prior)
+            } else {
+                elapsed(&log[0..n], 2, cap, full, ticket)
+            };
+            if ms <= 0 {
+                return false;
+            }
+            t[mode] = ms;
+            j = j + 1;
+        }
+        num(kind);
+        num(i);
+        num(fresh[1]);
+        num(prior[1]);
+        num(ticket[1]);
+        num(fast);
+        num(before);
+        num(full);
+        print_int(t[0]);
+        print_str(" ");
+        print_int(t[1]);
+        print_str(" ");
+        print_int(t[2]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !reject() {
+        return 1;
+    }
+    let small = count(false);
+    let large = count(true);
+    if small == usize::MAX || large == usize::MAX || (small == 0 && large == 0) {
+        return 2;
+    }
+    if !measure(0, 32768, 512, 1024) {
+        return 3;
+    }
+    if !measure(1, 32768, 32768, 32768) {
+        return 4;
+    }
+    if !measure(2, 32768, 64, 128) {
+        return 5;
+    }
+    if !measure(3, 32768, 64, 128) {
+        return 6;
+    }
+    0
+}

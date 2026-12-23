@@ -14,7 +14,7 @@ import tempfile
 import mixed_receipt as receipt
 from fixture_cli import lean_environment
 from runtime_rvalues import check_slot_transfers
-from runtime_arithmetic import block
+from runtime_arithmetic import BIG_BINARY, BIG_SHIFT, block
 
 HERE = Path(__file__).resolve().parent
 I32 = {"Int": "I32"}
@@ -108,7 +108,9 @@ def check_interpreter(root):
         "exec.rs": [
             "Operand::Copy(l) => Self::slot_value(fr, *l).cloned(),",
             "let a = self.operand(fr, lhs)?; let b = self.operand(fr, rhs)?;",
-            "match (op, &a, &b) { (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, "
+            # The arbitrary-precision arms cannot match two machine words.
+            "match (op, &a, &b) { " + " ".join((BIG_BINARY + BIG_SHIFT).split())
+            + " (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, "
             "Value::Int(x, _), Value::Int(y, _)) => { Ok(Value::Bool(compare(*op, *x, *y))) }",
             "StmtKind::If { cond, then_block, else_block } => match self.operand(fr, cond)? { "
             "Value::Bool(true) => Ok(Step::Enter(then_block)), Value::Bool(false) => Ok(Step::Enter(else_block)),",

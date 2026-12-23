@@ -285,7 +285,7 @@ fn integer_bounds_and_literals() {
     let ExprKind::Int(lit) = &c.value.kind else { panic!() };
     assert_eq!(lit.value, "18446744073709551615");
     assert_eq!(lit.text, "0xFFFF_FFFF_FFFF_FFFFu64");
-    assert_eq!(lit.suffix, Some(makoto_syntax::ast::IntType::U64));
+    assert_eq!(lit.suffix, Some(makoto_syntax::ast::IntSuffix::Machine(makoto_syntax::ast::IntType::U64)));
 }
 
 #[test]

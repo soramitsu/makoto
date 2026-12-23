@@ -22,7 +22,7 @@ use std::path::Path;
 
 // Separate budget for composing mutable schedules. The scalar, structured
 // and refinement searches keep their own limits.
-const MAX_ATTEMPTS: usize = 2112;
+const MAX_ATTEMPTS: usize = 3488;
 type Candidate = paired::Candidate<Snapshot>;
 
 // Filter the bounded proposal list in place. The command-line order must
@@ -32,16 +32,42 @@ fn retain_families<'a>(
     filter: &'a str,
 ) -> Result<Vec<&'a str>, String> {
     let mut names = Vec::new();
-    for name in filter.split(',') {
-        if name.is_empty() || names.contains(&name) {
-            return Err("--schedule-families expects distinct nonempty names".into());
+    let mut keep = vec![false; proposals.len()];
+    for selector in filter.split(',') {
+        let (name, ordinal) = match selector.split_once('@') {
+            None => (selector, None),
+            Some((name, n)) => {
+                let ordinal = n
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| format!("invalid schedule ordinal in {selector:?}"))?;
+                (name, Some(ordinal))
+            }
+        };
+        let mut found = false;
+        for (n, (i, _)) in proposals
+            .iter()
+            .enumerate()
+            .filter(|(_, (family, _))| *family == name)
+            .enumerate()
+        {
+            if ordinal.is_some_and(|target| target != n) {
+                continue;
+            }
+            if keep[i] {
+                return Err(format!("overlapping schedule selector {selector:?}"));
+            }
+            keep[i] = true;
+            found = true;
         }
-        if !proposals.iter().any(|&(family, _)| family == name) {
-            return Err(format!("no proposals for schedule family {name:?}"));
+        if !found {
+            return Err(format!("no proposals for schedule family {selector:?}"));
         }
-        names.push(name);
+        names.push(selector);
     }
-    proposals.retain(|(family, _)| names.contains(family));
+    let mut keep = keep.into_iter();
+    proposals.retain(|_| keep.next().unwrap());
     Ok(names)
 }
 
@@ -398,9 +424,35 @@ mod tests {
             ("c", "3".into()),
             ("a", "4".into()),
         ];
-        for invalid in ["", "a,", "a,a", "a,missing", "a, b"] {
+        let original = proposals.clone();
+        for invalid in [
+            "",
+            "a,",
+            "a,a",
+            "a,missing",
+            "a, b",
+            "a@",
+            "a@-1",
+            "a@+1",
+            "a@2",
+            "a@1@0",
+            "@0",
+            "a@0,a",
+            "a,a@1",
+            "a@1,a@1",
+        ] {
             assert!(retain_families(&mut proposals, invalid).is_err());
         }
+        assert_eq!(proposals, original);
+        let mut focused = original.clone();
+        assert_eq!(
+            retain_families(&mut focused, "a@1,b").unwrap(),
+            ["a@1", "b"]
+        );
+        assert_eq!(focused, [original[1].clone(), original[3].clone()]);
+        let mut both = original.clone();
+        retain_families(&mut both, "a@1,a@0").unwrap();
+        assert_eq!(both, [original[0].clone(), original[3].clone()]);
         assert_eq!(retain_families(&mut proposals, "c,a").unwrap(), ["c", "a"]);
         let bodies: Vec<_> = proposals.iter().map(|(_, body)| body.as_str()).collect();
         assert_eq!(bodies, ["1", "3", "4"]);

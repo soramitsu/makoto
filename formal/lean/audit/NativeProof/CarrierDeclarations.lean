@@ -7,7 +7,7 @@ namespace NativeProof.CarrierDeclarations
 open CarrierDefaults
 
 inductive Ref where
-  | unit | boolean | machineInt (kind : Nat) | mathInt | mathNat
+  | unit | boolean | machineInt (kind : Nat) | bigInt | bigUint | mathInt | mathNat
   | array (element : Ref) (length : Nat) | slice (element : Ref) | seq (element : Ref)
   | vector (element : Ref) | boxed (element : Ref) | shared (element : Ref)
   | mutex (element : Ref) | atomic (element : Ref) | task (element : Ref)
@@ -20,6 +20,8 @@ def resolve (table : Table) : Ref → Option Qualified
   | .unit => some ⟨.unit,trivial⟩
   | .boolean => some ⟨.boolean,trivial⟩
   | .machineInt k => some ⟨.machineInt k,trivial⟩
+  | .bigInt => some ⟨.bigInt,trivial⟩
+  | .bigUint => some ⟨.bigUint,trivial⟩
   | .mathInt => some ⟨.mathInt,trivial⟩
   | .mathNat => some ⟨.mathNat,trivial⟩
   | .named i => table.lookup i

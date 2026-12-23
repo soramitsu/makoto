@@ -1,0 +1,300 @@
+fn disjoint(log: &[Sample], i: usize, j: usize) -> bool
+    requires i < log.len() && j < log.len()
+    ensures result == apart(log, i as int, j as int)
+{
+    let x = log[i].value;
+    let y = log[j].value;
+    x.hi < y.lo || y.hi < x.lo
+}
+fn reverse(log: &[Sample], a: usize, b: usize, p: usize, z: usize) -> usize
+    requires trimmed(log, a as int, b as int, z as int)
+        && a < b
+        && b <= log.len()
+        && 0 < p
+        && p < b - a
+    ensures limit(log, a as int, b as int, p as int, result as int)
+{
+    let mut j = if z > a + p { z } else { a + p };
+    proof {
+        skip(log@, a as int, b as int, p as int, z as int, j as int);
+    }
+    while j > a + p
+        invariant a + p <= j && j <= b
+        invariant !conflict(log, p as int, b as int, b - j)
+        decreases j
+    {
+        let i = j - 1;
+        let found = disjoint(&log, i - p, i);
+        proof {
+            unroll(log@, p as int, b as int, b - i);
+        }
+        if found {
+            return j - a;
+        }
+        j = i;
+    }
+    p
+}
+fn forward(log: &[Sample], a: usize, b: usize, p: usize) -> usize
+    requires a < b && b <= log.len() && 0 < p && p < b - a
+    ensures limit(log, a as int, b as int, p as int, result as int)
+{
+    let mut t = p;
+    let mut j = a + p;
+    while j < b
+        invariant a + p <= j && j <= b && p <= t && a + t <= j
+        invariant passes(log, a as int, b as int, t as int, p as int)
+        invariant forall |i in a + t..j| !apart(log, i - p, i)
+        decreases b - j
+    {
+        let found = disjoint(&log, j - p, j);
+        if found {
+            proof {
+                unroll(log@, p as int, b as int, b - j);
+            }
+            t = j + 1 - a;
+        } else {
+            proof {
+                assert forall |i in a + t..j + 1| !apart(log, i - p, i) by {
+                    if i < j {
+                        assert !apart(log, i - p, i);
+                    } else {
+                        assert j == i;
+                    }
+                };
+            }
+        }
+        j = j + 1;
+    }
+    proof {
+        none(log@, p as int, b as int, b - a - t);
+    }
+    t
+}
+fn scan(log: &[Sample], a: usize, b: usize, fast: bool) -> Cut
+    requires block(log, a as int, b as int) && a < b
+    ensures proven(log, result) && result.start == a && result.end == b
+    ensures peak(log, a as int, b as int, result.size as int)
+{
+    let z = if fast { trim(&log, a, b) } else { b };
+    let mut size = b - a;
+    let mut p = 1usize;
+    while p < size
+        invariant 1 <= p && p <= b - a && 0 < size && size <= b - a
+        invariant good(log, a as int, b as int, size as int, p as int)
+        invariant size == b - a || !good(log, a as int, b as int, size + 1, size + 1)
+        decreases b - a - p
+    {
+        let t = if fast { reverse(&log, a, b, p, z) } else { forward(&log, a, b, p) };
+        let k = if t < size { t } else { size };
+        proof {
+            extend(log@, a as int, b as int, size as int, p as int, t as int, k as int);
+            if t < size {
+                fixed(log@, a as int, b as int, p as int, t as int);
+            }
+        }
+        size = k;
+        p = p + 1;
+    }
+    let c = Cut { start: a, end: b, size: size };
+    proof {
+        narrow(log@, a as int, b as int, size as int, p as int);
+        use_cut(log@, a as int, b as int, c);
+    }
+    c
+}
+fn stop(log: &[Sample], a: usize) -> usize
+    requires a < log.len()
+    ensures a < result && result <= log.len() && block(log, a as int, result as int)
+{
+    let mut b = a + 1;
+    while b < log.len()
+        invariant a < b && b <= log.len()
+        invariant forall |i in a + 1..b| one(log, i)
+        decreases log.len() - b
+    {
+        if log[b].first != 1 || log[b].last != 1 {
+            return b;
+        }
+        proof {
+            assert forall |i in a + 1..b + 1| one(log, i) by {
+                if i < b {
+                    assert one(log, i);
+                } else {
+                    assert i == b;
+                }
+            };
+        }
+        b = b + 1;
+    }
+    b
+}
+pub fn bound(log: &[Sample], fast: bool) -> Cut {
+    let mut top = Cut { start: 0, end: 0, size: 0 };
+    let mut a = 0usize;
+    while a < log.len()
+        invariant a <= log.len() && top.size <= a && proven(log, top)
+        invariant a > 0 ==> top.size > 0
+        invariant top.size > 0 ==> peak(log, top.start as int, top.end as int, top.size as int)
+        decreases log.len() - a
+    {
+        let b = stop(&log, a);
+        if b - a > top.size {
+            let q = scan(&log, a, b, fast);
+            if q.size > top.size {
+                top = q;
+            }
+        }
+        a = b;
+    }
+    top
+}
+// A completely masked suffix cannot supply the later endpoint of a
+// disjoint pair for any shift. Locate it once for all shifts.
+fn trim(log: &[Sample], a: usize, b: usize) -> usize
+    requires a <= b && b <= log.len()
+    ensures trimmed(log, a as int, b as int, result as int)
+{
+    let mut z = b;
+    while z > a
+        invariant a <= z && z <= b
+        invariant forall |i in z..b| missing(log, i)
+        decreases z - a
+    {
+        let x = log[z - 1].value;
+        if x.lo != i64::MIN || x.hi != i64::MAX {
+            return z;
+        }
+        proof {
+            assert forall |i in z - 1..b| missing(log, i) by {
+                if i >= z {
+                    assert missing(log, i);
+                } else {
+                    assert i == z - 1;
+                }
+            };
+        }
+        z = z - 1;
+    }
+    z
+}
+
+// Four early readings can all share a sensor value, but any reuse
+// would force that value at the marker. The next two rows are masked.
+fn late(fast: bool) -> bool {
+    let low = Band { lo: -9, hi: -2 };
+    let high = Band { lo: 3, hi: 4 };
+    let hidden = Band { lo: i64::MIN, hi: i64::MAX };
+    let x = Sample { first: 1, last: 1, value: low };
+    let y = Sample { first: 1, last: 1, value: high };
+    let z = Sample { first: 1, last: 1, value: hidden };
+    let log = [Sample { first: 0, last: 0, value: low }, x, x, x, y, z, z];
+    let c = bound(&log, fast);
+    let sensor = [low, low, low, low, high];
+    let path = [
+        Visit { state: 0, delay: 0, saved: hidden },
+        Visit { state: 1, delay: 1, saved: hidden },
+        Visit { state: 2, delay: 1, saved: hidden },
+        Visit { state: 3, delay: 1, saved: hidden },
+        Visit { state: 4, delay: 1, saved: hidden },
+        Visit { state: 1, delay: 1, saved: hidden },
+        Visit { state: 2, delay: 1, saved: hidden },
+    ];
+    let m = Model { status: 2, states: 5, entry: 1, tried: 0 };
+    let ok = wander::check(&log, &path, &sensor, m);
+    if !ok {
+        return false;
+    }
+    proof {
+        safe(log, c, path, sensor, m);
+    }
+    assert c.size <= m.states;
+    c.size == 5 && c.start == 0 && c.end == 7
+}
+example late(true) admits true;
+example late(false) admits true;
+
+fn split(fast: bool) -> bool {
+    let a = Band { lo: i64::MIN, hi: -1 };
+    let b = Band { lo: 0, hi: i64::MAX };
+    let zero = Sample { first: 0, last: 0, value: a };
+    let x = Sample { first: 1, last: 1, value: a };
+    let y = Sample { first: 1, last: 1, value: b };
+    let u = Sample { first: 1, last: usize::MAX, value: a };
+    let log = [zero, y, u, x, x, y, u, x];
+    let c = bound(&log, fast);
+    c.start == 2 && c.end == 6 && c.size == 4
+}
+example split(true) admits true;
+example split(false) admits true;
+
+/// A two-tick delay makes a two-state orbit possible. Treating
+/// the first gap as certainly one would incorrectly insist on three.
+fn uncertain(fast: bool) -> bool {
+    let low = Band { lo: 0, hi: 0 };
+    let high = Band { lo: 7, hi: 7 };
+    let log = [
+        Sample { first: 0, last: 0, value: low },
+        Sample { first: 1, last: 2, value: low },
+        Sample { first: 1, last: 1, value: high },
+    ];
+    let c = bound(&log, fast);
+    let path = [
+        Visit { state: 0, delay: 0, saved: low },
+        Visit { state: 0, delay: 2, saved: low },
+        Visit { state: 1, delay: 1, saved: low },
+    ];
+    let sensor = [low, high];
+    let m = Model { status: 2, states: 2, entry: 0, tried: 0 };
+    let ok = wander::check(&log, &path, &sensor, m);
+    if !ok {
+        return false;
+    }
+    proof {
+        safe(log, c, path, sensor, m);
+    }
+    assert c.size <= m.states;
+    c.size == 2 && c.start == 1 && c.end == 3
+}
+example uncertain(true) admits true;
+example uncertain(false) admits true;
+
+fn repeated(fast: bool) -> bool {
+    let a = Band { lo: 0, hi: 1 };
+    let b = Band { lo: 2, hi: 3 };
+    let w = Band { lo: 1, hi: 2 };
+    let x = Sample { first: 1, last: 1, value: a };
+    let y = Sample { first: 1, last: 1, value: b };
+    let z = Sample { first: 1, last: 1, value: w };
+    let zero = Sample { first: 0, last: 0, value: a };
+    let cycle = [zero, y, x, y, x, y];
+    let overlap = [zero, z, y];
+    let u = bound(&cycle, fast);
+    let v = bound(&overlap, fast);
+    u.size == 2 && v.size == 1
+}
+example repeated(true) admits true;
+example repeated(false) admits true;
+
+fn masked(fast: bool) -> bool {
+    let w = Band { lo: i64::MIN, hi: i64::MAX };
+    let x = Sample { first: 1, last: 1, value: w };
+    let log = [Sample { first: 0, last: 0, value: w }, x, x, x];
+    let u = bound(&log, fast);
+    u.size == 1 && u.start == 0 && u.end == 4
+}
+example masked(true) admits true;
+example masked(false) admits true;
+
+#[test]
+fn no_readings() {
+    let log = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 0];
+    let c = bound(&log, true);
+    assert c.size == 0;
+}
+#[test]
+fn one_reading() {
+    let log = [Sample { first: 0, last: 0, value: Band { lo: 2, hi: 5 } }];
+    let c = bound(&log, false);
+    assert c.size == 1;
+}

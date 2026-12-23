@@ -39,11 +39,57 @@ The first run finds `[-7301,12803]` with cost 0. The second finds
 `[-7000,12803]` with cost 301. Equal endpoints pin a coordinate. Use this
 to keep a measurement or configuration fixed while changing other fields.
 
+## Search beyond 128 bits
+
+In a 0.2 package, use `BigInt` for signed integers or `BigUint` for
+nonnegative integers. [`distance` and `loss`](../learn-bigint/src/cost.mkt)
+use a setpoint just above 2²⁰⁰. Try an unsigned distance with no upper
+bound and a signed loss whose minimum exceeds `u128::MAX`.
+
+```sh
+"$k" --package examples/learn-bigint learn --item cost::distance \
+    --minimize --bounds '[["340282366920938463463374607431768211456",null]]' --at-most 0
+"$k" --package examples/learn-bigint learn --item cost::loss \
+    --minimize --probes 32 --at-most 340282366920938463463374607431768211463
+```
+
+Quote large coordinates in `--bounds` or an `--inputs` file. Pass
+`--at-most` as a plain decimal integer. The comparison is exact.
+When any coordinate or the result uses a big integer, a `null` endpoint
+defaults to that side of the coordinate's type range. Omitting
+`--bounds` uses both defaults. The search expands into open ranges
+heuristically and can miss the global minimum. Use `--inputs` instead
+to limit queries to known candidates.
+
+Here a search that finds no threshold to stop at also reports when the cost
+was still falling at the farthest inputs it measured. Such a cost may have
+no minimum at all.
+
+## Continue a search later
+
+Keep the measurements in a file, look at them and add 8 more calls. No
+saved input is measured again except the best one, which confirms that the
+file matches the function.
+
+```sh
+run="$(mktemp -d)/run.json"
+"$k" --package examples/learn-minimize learn --item calibration::alignment \
+    --minimize --probes 4 --save "$run"
+"$k" learn --inspect "$run"
+"$k" --package examples/learn-minimize learn --item calibration::alignment \
+    --minimize --probes 8 --resume "$run" --save "$run"
+```
+
+For an expensive function, `--guide MODULE::FN` can also name a cheap
+approximation with the same parameters. It proposes inputs. The result still
+comes from the original function. See [the details of both
+options](../../docs/learn-minimize.md#save-inspect-and-resume-a-search).
+
 ## Choose a domain
 
-The objective must be a public, total, pure Makoto function with a sealed
-postcondition, no preconditions, at least one parameter and one machine
-integer result. Its entire package must pass the ordinary compiler and proof
+The objective must be a total, pure Makoto function with no preconditions,
+at least one parameter and one executable integer result. It can be private.
+A public function also needs a sealed postcondition. Its entire package must pass the ordinary compiler and proof
 checks. Functions can branch, combine inputs and use loops. A function
 returning several quantities can expose a scalar cost through a wrapper.
 For example, a wrapper can assign a penalty to an unacceptable configuration.
@@ -55,10 +101,12 @@ For example, a wrapper can assign a penalty to an unacceptable configuration.
 | `--inputs FILE` | Choose among the supplied rows only. The reported index is zero-based in the original JSON array. |
 
 The first two modes accept values and shared references to booleans,
-all Makoto machine integers including `usize`, nonempty fixed arrays and
-nonempty named nongeneric Copy records. Flatten in parameter, field and
+machine integers (including `usize`), `BigInt` and `BigUint`. You can mix
+these types in parameters, nonempty fixed arrays and nonempty named
+nongeneric Copy records. Flatten in parameter, field and
 array index order, with 1–256 coordinates and up to 32 nesting levels.
-Use a 0.2 package for `i128` or `u128`. For JSON bounds and numeric rows,
+Use a 0.2 package for `i128`, `u128`, `BigInt` or `BigUint`.
+For JSON bounds and numeric rows,
 use 0 and 1 or JSON booleans for boolean coordinates. Quote wide integers
 as decimal strings to preserve every digit. Values outside the range from
 `i64::MIN` to `u64::MAX` require strings.
@@ -86,6 +134,7 @@ This selects row 1, the sequence `[0]`, with measured cost 2.
   64. Package loading, proof replay and checking specification examples
   are separate. A probe can be expensive. This is a call budget without a
   wall-clock deadline.
+  With `--resume` it counts additional evaluations.
 * `--at-most VALUE` stops at the first measured result less than or equal
   to the decimal threshold. It must fit the return type. Exit status 0 means
   success. Status 1 with a result means the search missed the threshold.
@@ -93,9 +142,13 @@ This selects row 1, the sequence `[0]`, with measured cost 2.
   indicates a refusal or failure. Invalid command syntax returns 2.
 * With no threshold, the command returns the lowest measured result.
   A value at the return type's minimum stops the search immediately.
+  `BigUint` has minimum zero. `BigInt` has no minimum.
   Running out of distinct points also stops it. Ties retain the first
   measurement. Increasing the budget extends the same deterministic search.
-* Search and synthesis flags are separate. Omit `--as`, `--max-error`,
+  The arbitrary-precision search also uses the threshold as a hint, so
+  changing it can change the calls.
+* The fixed-width source synthesis modes keep their existing type limits.
+  For minimization omit `--as`, `--max-error`,
   `--selection` and `--out`. Use `--expect-review DIGEST` to pin the
   reviewed package interface.
 
@@ -110,9 +163,12 @@ Its `report` uses schema `makoto.learn.minimize.v1`. Check `best.value`,
 `best.input` (numeric coordinates) or `best.index` (pool), `evaluations`,
 `target_met` and `stop`. The stop reason is `target`, `type-minimum`,
 `budget` or `exhausted`. If the last allowed call uses the final available
-point, the budget takes precedence over exhaustion. The report includes
+point, the budget takes precedence for machine integers. The
+arbitrary-precision search reports exhaustion. The report includes
 the objective and source identities, model spans and ordered measurements.
-Costs, numeric coordinates and spans use decimal strings. Encoded features
+Costs, numeric coordinates and finite spans use decimal strings. An
+unbounded endpoint or span appears as `null`. `resumed`, `guide` and
+`unbounded_evidence` are `null` unless they apply. Encoded features
 are offsets from `domain.feature_min`. Keep the original pool with its digest
 to recover structured data by index.
 
@@ -120,5 +176,7 @@ The compiler checks the declared contracts. The model makes heuristic
 predictions. A budget miss leaves unmeasured inputs unresolved. See the
 [review and benchmarks](../../docs/learn-minimize.md) for the algorithm,
 Rust API and limits on what can be inferred from a few calls. The
+[integer benchmark](scaling/ranges/README.md) measures first hits across
+8 to 128 bits and a mixed box with a pinned coordinate. The
 [large-scale benchmark](scaling/README.md) compares Learn with five other
 solvers and measures how quickly they meet a target as dimension grows.

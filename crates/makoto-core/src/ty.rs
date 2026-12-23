@@ -267,6 +267,9 @@ pub enum Ty {
     MathMap(Box<Ty>, Box<Ty>),
     /// `Set<T>` [0.2] — specification only.
     MathSet(Box<Ty>),
+    /// [0.2] Executable arbitrary-precision integers with immutable value semantics.
+    BigInt,
+    BigUint,
 }
 
 impl Ty {
@@ -277,6 +280,14 @@ impl Ty {
 
     pub fn int(t: IntTy) -> Ty {
         Ty::Int(t)
+    }
+
+    pub fn is_big(&self) -> bool {
+        matches!(self, Ty::BigInt | Ty::BigUint)
+    }
+
+    pub fn big(unsigned: bool) -> Self {
+        if unsigned { Ty::BigUint } else { Ty::BigInt }
     }
 
     /// Whether the type exists only in specifications.
@@ -292,16 +303,17 @@ impl Ty {
             | Ty::Mutex(t)
             | Ty::Atomic(t)
             | Ty::Task(t) => t.is_spec_only(),
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) => false,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::Struct(_) | Ty::Enum(_) | Ty::Refined(_) => false,
         }
     }
 
     /// Whether the type is one of the 0.2 additions at its head (ch. 03 §6.1): a 128-bit
-    /// integer, `Box`, `Vec`, `Shared`, `Mutex`, `Atomic`, `Task`, `Map` or `Set`. Nested
+    /// or arbitrary-precision integer, `Box`, `Vec`, `Shared`, `Mutex`, `Atomic`, `Task`, `Map` or `Set`. Nested
     /// occurrences are found by [`Ty::mentions_02`].
     pub fn is_02_head(&self) -> bool {
         match self {
             Ty::Int(t) => t.is_wide(),
+            Ty::BigInt | Ty::BigUint => true,
             Ty::Box(_)
             | Ty::Vec(_)
             | Ty::Shared(_)
@@ -367,16 +379,16 @@ impl Ty {
         }
     }
 
-    /// Scalars: `bool`, machine integers, fieldless enums, and refinements of those.
+    /// Scalars: `bool`, executable integers, fieldless enums, and refinements of those.
     pub fn is_scalar(&self, program: &Program) -> bool {
-        matches!(self.base(program), Ty::Bool | Ty::Int(_) | Ty::Enum(_))
+        matches!(self.base(program), Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::Enum(_))
     }
 
     /// `kotowari/01-language.md` §3.1 and, for the 0.2 types, §8.3. The heap, cell and task
     /// types are never Copy.
     pub fn is_copy(&self, program: &Program) -> bool {
         match self {
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Refined(_) => true,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::Refined(_) => true,
             Ty::Enum(id) => match program.ty(*id) {
                 // A function value owns its environment, even when all targets
                 // happen to be captureless. Other enums follow their payloads.
@@ -416,6 +428,8 @@ impl fmt::Display for TyDisplay<'_> {
             Ty::Slice(t) => write!(f, "[{}]", t.display(p)),
             Ty::Option(t) => write!(f, "Option<{}>", t.display(p)),
             Ty::Struct(id) | Ty::Enum(id) | Ty::Refined(id) => write!(f, "{}", p.ty(*id).name().name),
+            Ty::BigInt => write!(f, "BigInt"),
+            Ty::BigUint => write!(f, "BigUint"),
             Ty::MathInt => write!(f, "int"),
             Ty::MathNat => write!(f, "nat"),
             Ty::Seq(t) => write!(f, "Seq<{}>", t.display(p)),

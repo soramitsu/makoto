@@ -76,7 +76,7 @@ def pilots(root, runs):
               delayed, len(missed(trial, False)))
 
 
-def stopping(root, runs, misses=MISSES, *, name="target", repeats=16):
+def stopping(root, runs, misses=MISSES, *, name="target", repeats=16, budget=1024):
     """A negative count identifies an exhausted budget in the direct API check."""
     file = path(root, name)
     pairs = {key: {} for key in misses}
@@ -88,8 +88,10 @@ def stopping(root, runs, misses=MISSES, *, name="target", repeats=16):
             old, new = (run[key] for run in runs)
             threshold = (float(old["f0"]) + float(old["fopt"])) / 2
             ceiling = 1024 * 2**48 + math.floor(threshold * 2**48)
+            hit = int(new["n50"])
             if (n in pairs[key] or min(a, b) <= 0 or int(row["ceiling"]) != ceiling
-                    or int(row["previous_calls"]) != -1024 or int(row["current_calls"]) != int(new["n50"])):
+                    or int(row["previous_calls"]) != -budget
+                    or int(row["current_calls"]) != (hit if hit <= budget else -budget)):
                 raise ValueError(f"invalid target trial on {key}")
             pairs[key][n] = row["first"], a, b
     print("Actual return D / instance / median ms previous and current / ratio / faster pairs")

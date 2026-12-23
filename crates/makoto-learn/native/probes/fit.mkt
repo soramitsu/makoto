@@ -1,0 +1,183 @@
+// Enumerate the byte values belonging to each coordinate of this cell.
+// All coordinates, including those used to form the cell, remain eligible.
+#[derive(Copy)]
+struct Levels { count: usize, values: [u8; 256] }
+
+fn level_value(levels: &Levels, rank: usize) -> u8 {
+    if rank >= 256 { return 0; }
+    levels.values[rank]
+}
+
+fn level_set(axis: &Axis, group: usize) -> Levels {
+    let mut levels = Levels { count: 0, values: [0; 256] };
+    for x in 0usize..256 {
+        if (axis.group[x] as usize) != group { continue; }
+        let k = levels.count;
+        if k >= 256 { break; }
+        levels.values[k] = x as% u8;
+        levels.count = k +% 1;
+    }
+    levels
+}
+
+// Measure two differences for a whole subset in two calls. A column's
+// eight-bit tag is an address in the sorted read list. It has nothing
+// to do with the value of that column or the output representation.
+#[derive(Copy)]
+struct Shift { one: u32, two: u32 }
+
+fn tag(j: usize) -> usize { (173usize *% j +% 91) % 256 }
+
+fn together(choices: &[Levels; READ_COUNT], book: &mut Ledger,
+            mask: usize, wanted: usize, base: u32) -> Shift {
+    let mut first = [0u8; READ_COUNT];
+    let mut second = [0u8; READ_COUNT];
+    for j in 0usize..READ_COUNT {
+        let active = (tag(j) & mask) == wanted && choices[j].count >= 2;
+        first[j] = if active { choices[j].values[1] } else { choices[j].values[0] };
+        second[j] = if active && choices[j].count >= 3 { choices[j].values[2] } else { first[j] };
+    }
+    let one = ask(&mut book, &first);
+    let two = ask(&mut book, &second);
+    Shift { one: one -% base, two: two -% base }
+}
+
+// A lone nonzero effect gives either the entire shift or zero on each
+// subset. A different shift separates two or more contributing fields.
+// Resolve both sides, reusing the difference for the complement.
+// Charge every visited group against one global linear allowance.
+fn resolve(choices: &[Levels; READ_COUNT], report: &mut Report, piece: &mut Piece,
+           mask: usize, wanted: usize, total: Shift, depth: usize) -> bool
+    decreases depth
+{
+    if depth == 0 || report.nodes >= 4 *% READ_COUNT { return false; }
+    report.nodes = report.nodes +% 1;
+    let mut address = wanted;
+    for k in 0usize..8 {
+        let bit = 1usize <<% (k as% u32);
+        if (mask & bit) != 0 { continue; }
+        let next = mask | bit;
+        let high = together(&choices, &mut report.calls, next, wanted | bit, piece.base);
+        if report.calls.exhausted { return false; }
+        if high.one == 0 && high.two == 0 { continue; }
+        if high.one == total.one && high.two == total.two {
+            address = address | bit;
+            continue;
+        }
+        let low = Shift { one: total.one -% high.one, two: total.two -% high.two };
+        let ok = resolve(&choices, &mut report, &mut piece, next, wanted, low, depth - 1);
+        if !ok { return false; }
+        let other = resolve(&choices, &mut report, &mut piece, next, wanted | bit, high, depth - 1);
+        return other;
+    }
+    if total.one == 0 && total.two == 0 { return true; }
+    for j in 0usize..READ_COUNT {
+        if tag(j) == address {
+            if choices[j].count < 2 { return false; }
+            piece.first[j] = total.one;
+            piece.second[j] = total.two -% total.one -% total.one;
+            return true;
+        }
+    }
+    false
+}
+
+fn local_fit(model: &mut Model, report: &mut Report, cell: usize) -> bool {
+    if cell >= model.cells || cell >= REGIONS { return false; }
+    let blank = Levels { count: 0, values: [0; 256] };
+    let mut choices = [blank; READ_COUNT];
+    let mut point = [0u8; READ_COUNT];
+    let mut code = cell;
+    for k in 0usize..READ_COUNT {
+        let j = READ_COUNT -% 1 -% k;
+        if j >= READ_COUNT { return false; }
+        let count = model.axes[j].count;
+        if count == 0 { return false; }
+        let levels = level_set(&model.axes[j], code % count);
+        if levels.count == 0 { return false; }
+        code = code / count;
+        choices[j] = levels;
+        point[j] = levels.values[0];
+    }
+    if code != 0 { return false; }
+    let mut piece = empty_piece();
+    let base = ask(&mut report.calls, &point);
+    piece.base = base;
+    let total = together(&choices, &mut report.calls, 0, 0, base);
+    let decoded = resolve(&choices, &mut report, &mut piece, 0, 0, total, 9);
+    if !decoded { return false; }
+    model.pieces[cell] = piece;
+
+    // Test simultaneous changes. These probes also count as training.
+    for trial in 0usize..2 {
+        for j in 0usize..READ_COUNT {
+            let size = choices[j].count;
+            if size == 0 || size > 256 { return false; }
+            let mut rank = size -% 1;
+            if trial != 0 {
+                rank = (97usize *% j +% 53 *% cell +% 19) % size;
+            }
+            if rank >= 256 { return false; }
+            point[j] = level_value(&choices[j], rank);
+        }
+        let actual = ask(&mut report.calls, &point);
+        if report.calls.exhausted || response(&model, &point) != actual { return false; }
+    }
+    true
+}
+
+// Reuse the stored answers from discovery. No repeat calls are needed.
+fn matches_profile(model: &Model, j: usize, profile: &Profile) -> bool {
+    if j >= READ_COUNT { return false; }
+    for side in 0usize..2 {
+        let mut point = background(side);
+        for x in 0usize..256 {
+            if !profile.full && !pilot(x) { continue; }
+            point[j] = x as% u8;
+            if response(&model, &point) != profile.values[side][x] { return false; }
+        }
+    }
+    true
+}
+
+struct Report {
+    calls: Ledger,
+    discovery: usize,
+    expanded: usize,
+    nodes: usize,
+}
+
+fn new_report() -> Report {
+    Report { calls: Ledger { calls: 0, exhausted: false }, discovery: 0, expanded: 0, nodes: 0 }
+}
+
+// Return zero only on a complete fit. Bound the product before building
+// any joint regions so a large partition cannot start a Cartesian sweep.
+fn fit(model: &mut Model, report: &mut Report) -> u8 {
+    let blank = empty_profile();
+    let mut profiles = [blank; READ_COUNT];
+    model.cells = 1;
+    for j in 0usize..READ_COUNT {
+        let view = measure(&mut report.calls, j);
+        if report.calls.exhausted { return 1; }
+        if view.full { report.expanded = report.expanded +% 1; }
+        let axis = partition(&view);
+        let cells = model.cells;
+        if cells == 0 || axis.count == 0 || axis.count > REGIONS / cells { return 2; }
+        model.axes[j] = axis;
+        model.cells = model.cells *% axis.count;
+        profiles[j] = view;
+    }
+    if model.cells > READ_COUNT { return 2; }
+    report.discovery = report.calls.calls;
+    for c in 0usize..model.cells {
+        let ok = local_fit(&mut model, &mut report, c);
+        if report.calls.exhausted { return 1; }
+        if !ok { return 3; }
+    }
+    for j in 0usize..READ_COUNT {
+        if j >= READ_COUNT { return 4; }
+        if !matches_profile(&model, j, &profiles[j]) { return 4; }
+    }
+    0
+}

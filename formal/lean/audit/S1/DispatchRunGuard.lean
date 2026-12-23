@@ -8,7 +8,7 @@ open Forest (Roots State Delta)
 
 variable {ns : List Nat} {s : Frame} {a : Roots} {src dst r o k limit d : Nat} {y : Int}
 
-private theorem compare_byte (site : Nat) (read : s d = some (.num .u8 y)) (small : limit < 256) :
+theorem compare_byte (site : Nat) (read : s d = some (.num .u8 y)) (small : limit < 256) :
     execute ⟨6,site⟩ s (.bind (d+1) (.binary .lt (.copy d) (.const (.num .u8 limit)))) =
       .ok (setSlot s (d+1) (some (.scalar (.flag (decide (y < limit)))))) := by
   have valid : Ty.u8.Fits limit := by

@@ -1,0 +1,314 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -251,11 +251,8 @@
+             && rest.iter().all(|&v| v == m)
+     });
+     let mut active = Vec::with_capacity(maxes.len());
+-    // For uniform blocks the first permutation can fill the entire
+-    // axis buffer directly. A line search still needs its indices here.
+-    let defer_axes = uniform.is_some_and(|m| m != 0) && maxes.len() >= block::BLOCK;
+     let initial = if let Some(m) = uniform {
+-        if m != 0 && !defer_axes {
++        if m != 0 {
+             active.extend(0..maxes.len());
+         }
+         let weight = (maxes.len() as u128).pow(2);
+@@ -270,19 +267,11 @@
+         );
+         None
+     };
+-    let fixed = !defer_axes && active.is_empty();
++    let fixed = active.is_empty();
+     // For a block search, reuse the active list as the shuffle buffer.
+     // Small boxes retain the original list for their line search.
+-    let count = if defer_axes {
+-        maxes.len()
+-    } else {
+-        active.len()
+-    };
+-    let mut blocks = block::Blocks::new(
+-        &mut active,
+-        count,
+-        uniform.is_some_and(|m| m <= u64::MAX as u128),
+-    );
++    let mut blocks =
++        block::Blocks::new(&mut active, uniform.is_some_and(|m| m <= u64::MAX as u128));
+     let mut local = active
+         .iter()
+         .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -3,7 +3,7 @@
+ use super::{word, Observation, Surrogate, Visited};
+ use std::ops::Range;
+ 
+-pub(super) const BLOCK: usize = 8;
++const BLOCK: usize = 8;
+ const RAY_TRIALS: usize = 256;
+ const ROWS: usize = 64;
+ const SWEEP_ROWS: usize = ROWS * 2;
+@@ -62,7 +62,7 @@
+ // Reuse initial permutations when searches alternate between dimensions.
+ // Twelve slots for up to 1024 axes and one for up to 2048 use at most 28 KiB
+ // of packed indices per thread. No spans, costs or observations are cached.
+-fn first_order(axes: &mut Vec<usize>, dimension: usize, rng: &mut u64) -> bool {
++fn first_order(axes: &mut [usize], rng: &mut u64) -> bool {
+     const SMALL: usize = 12;
+     thread_local! {
+         static ORDERS: std::cell::RefCell<[Vec<u16>; SMALL + 1]> = const {
+@@ -80,48 +80,45 @@
+         }
+         draws
+     };
+-    dimension <= LIMIT
++    axes.len() <= LIMIT
+         && ORDERS
+             .try_with(|slot| {
+                 let mut orders = slot.borrow_mut();
+                 // Keep the twelve most recently used small permutations.
+                 // Check lengths directly so any set of twelve sizes can share
+                 // the cache, regardless of their spacing.
+-                let saved = if dimension <= LIMIT / 2 {
++                let saved = if axes.len() <= LIMIT / 2 {
+                     let small = &mut orders[..SMALL];
+                     let index = small
+                         .iter()
+-                        .position(|v| v.len() == dimension)
++                        .position(|v| v.len() == axes.len())
+                         .unwrap_or(small.len() - 1);
+                     small[..=index].rotate_right(1);
+                     &mut small[0]
+                 } else {
+                     &mut orders[SMALL]
+                 };
+-                if saved.len() == dimension {
+-                    axes.clear();
+-                    axes.extend(saved.iter().map(|&j| usize::from(j)));
+-                } else {
+-                    if axes.is_empty() {
+-                        axes.extend(0..dimension);
++                if saved.len() == axes.len() {
++                    for (axis, &j) in axes.iter_mut().zip(saved.iter()) {
++                        *axis = usize::from(j);
+                     }
++                } else {
+                     // The draws repeat on a cache miss, even as the moduli vary.
+-                    for (i, &draw) in (1..dimension).rev().zip(&DRAWS) {
++                    for (i, &draw) in (1..axes.len()).rev().zip(&DRAWS) {
+                         axes.swap(i, draw as usize % (i + 1));
+                     }
+                     saved.clear();
+-                    saved.reserve_exact(dimension);
++                    saved.reserve_exact(axes.len());
+                     saved.extend(axes.iter().map(|&j| j as u16));
+                 }
+-                *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(dimension as u64 - 1));
++                *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64 - 1));
+             })
+             .is_ok()
+ }
+ 
+ impl Blocks {
+-    // An empty vector with a positive count denotes all axes. Leave
+-    // the buffer empty until the initial order is known in begin().
+-    pub(super) fn new(axes: &mut Vec<usize>, count: usize, uniform_word: bool) -> Option<Self> {
++    pub(super) fn new(axes: &mut Vec<usize>, uniform_word: bool) -> Option<Self> {
++        let count = axes.len();
+         (count >= BLOCK).then(|| Self {
+             axes: std::mem::take(axes),
+             uniform_word,
+@@ -230,18 +227,15 @@
+     #[inline(never)]
+     fn begin(&mut self, best: usize, count: usize, rng: &mut u64, dimension: usize) {
+         let mut first = self.group.end;
+-        if first == self.axes.len() || self.axes.is_empty() {
++        if first == self.axes.len() {
+             // Only the initial permutation of a fully movable box depends
+             // solely on dimension. A duplicate corner can already have
+             // consumed draws, so check the stream as well as the count.
+             if count != 3
+-                || first != dimension
++                || self.axes.len() != dimension
+                 || *rng != super::SEED
+-                || !first_order(&mut self.axes, dimension, rng)
++                || !first_order(&mut self.axes, rng)
+             {
+-                if self.axes.is_empty() {
+-                    self.axes.extend(0..dimension);
+-                }
+                 shuffle(&mut self.axes, rng);
+             }
+             first = 0;
+@@ -864,26 +858,11 @@
+         let resumed = wide && log.len() == Self::RECHECK && initial < log[0].value && {
+             let probe = log[3..3 + BLOCK].iter().map(|p| p.value).min()?;
+             let (early, recent) = window.split_at(Self::WINDOW - (3 + BLOCK + 2));
+-            if gain > peak && !strong_fit {
+-                // A productive corner can hide a rough surface. Require two
+-                // setbacks larger than the entire first window's range
+-                // bound, so one outlier cannot interrupt a good sweep.
+-                let limit = peak.saturating_mul(4);
+-                let low = early.iter().map(|p| p.value).min()?;
+-                early.iter().all(|p| p.value - low <= limit)
+-                    && recent.iter().any(|p| p.value < low)
+-                    && recent
+-                        .iter()
+-                        .filter(|p| p.value.saturating_sub(initial) > limit)
+-                        .nth(1)
+-                        .is_some()
+-            } else {
+-                probe < initial.min(joint)
+-                    && initial - probe == peak
+-                    && early.iter().all(|p| p.value >= probe)
+-                    && early.iter().any(|p| p.value > log[0].value)
+-                    && recent.iter().any(|p| p.value < probe)
+-            }
++            probe < initial.min(joint)
++                && initial - probe == peak
++                && early.iter().all(|p| p.value >= probe)
++                && early.iter().any(|p| p.value > log[0].value)
++                && recent.iter().any(|p| p.value < probe)
+         };
+         // A weak joint fit followed by a useful but incomplete sweep
+         // can stall before the 256-call review. Look for a slowdown
+@@ -1389,19 +1368,6 @@
+         let first_low = low(first);
+         let fit = rows.last()?;
+         if self.batch == 1 {
+-            // Both initial joint trials lost to every anchor, and even
+-            // the fit beating all its probes lost to the midpoint.
+-            // Restart around the recent local winner.
+-            if first_low > fit.value
+-                && fit.value > midpoint
+-                && best >= self.start - n
+-                && best < self.start
+-                && midpoint == low(&log[..3])
+-                && low(&log[3 + BLOCK..5 + BLOCK]) > log[1].value.max(log[2].value)
+-            {
+-                self.center = Center::Measured(best);
+-                return Some(Self::REGROUP);
+-            }
+             // Despite an uphill batch the fit gained less than half
+             // as much as a recent local winner. Return to that point
+             // only after the fit confirmed the initial joint gain.
+@@ -1655,25 +1621,7 @@
+         let first = &log[self.start..self.start + n];
+         let second = &log[last - n..last];
+         let fit = &log[last];
+-        let second_low = second.iter().map(|p| p.value).min()?;
+-        // Despite more than twice the support, the second probes all
+-        // lost to the first probe winner. If their fit recovered only
+-        // partway, return to the much stronger local winner.
+-        if self.preview && best < self.start && fit.value < second_low {
+-            let first_low = first.iter().map(|p| p.value).min()?;
+-            let support = first.iter().filter(|p| p.value < midpoint).count();
+-            let next = second.iter().filter(|p| p.value < midpoint).count();
+-            if support >= 2
+-                && next > 2 * support
+-                && next < n / 2
+-                && first_low > midpoint.midpoint(log[best].value)
+-                && fit.value > first_low
+-            {
+-                self.center = Center::Measured(best);
+-                return Some(Self::DELAYED_REGROUP);
+-            }
+-        }
+-        if fit.value <= second_low {
++        if fit.value <= second.iter().map(|p| p.value).min()? {
+             return None;
+         }
+         let wins = first
+@@ -1774,13 +1722,6 @@
+         let u = log[second].value;
+         let v = log[third].value;
+         let last = log.last()?.value;
+-        // The second fit beat the local winner, then both the fit
+-        // and the best probe fell back. When the fourth fit recovers
+-        // but trails its preview, retain half the move from the preview.
+-        if last < u && u < prior && prior < v && v < b && b < low(&log[third - n..third]) {
+-            self.center = Self::between(&log[best], log.last()?);
+-            return Some(Self::DELAYED_REGROUP);
+-        }
+         if last < b && b < v && v < u && u < prior && u < low(&log[third - n..third]) {
+             self.center = Center::Measured(best);
+             return Some(Directions::Balanced {
+@@ -2301,29 +2242,6 @@
+     ) -> Option<Directions> {
+         const WINDOW: usize = 4;
+         const ROWS: usize = Projection::PROBES + 1;
+-        // A late local record survived two full batches. If both fits
+-        // improved but retained less than an eighth of the local gain,
+-        // recover halfway toward the winner and rebalance the axes.
+-        if self.batch == 2
+-            && (self.start - Self::PROBES..self.start).contains(&best)
+-            && matches!(self.directions, Directions::Random)
+-        {
+-            let midpoint = log[0].value;
+-            let first = log[self.start + Self::PROBES].value;
+-            let second = log[self.start + 2 * ROWS - 1].value;
+-            if first < midpoint
+-                && second < first
+-                && midpoint - second < (midpoint - log[best].value) / 8
+-                && log[self.start..self.start + Self::PROBES]
+-                    .iter()
+-                    .filter(|p| p.value < midpoint)
+-                    .count()
+-                    <= Self::PROBES / 2
+-            {
+-                self.center = Self::between(&log[0], &log[best]);
+-                return Some(Self::RECOVERY_DIRECTIONS);
+-            }
+-        }
+         // With three improving fits, keep the latest center if it
+         // finally beat the first probe winner, while the best probe
+         // itself retreated. All three fits still lost to their probes.
+@@ -2872,24 +2790,6 @@
+                 let a = steps[i] as i64;
+                 let down = if values[i] > 0. { -a } else { a };
+                 pair.copy_from_slice(&[down, -down]);
+-            }
+-            // On smaller spans both a coordinate and a full-span move
+-            // fit in half the positive range. Clip once per column.
+-            if first <= (i64::MAX / 2) as u128 {
+-                let limit = first as i64;
+-                for step in &mut offsets {
+-                    *step = (*step).clamp(-limit, limit);
+-                }
+-                return Some(
+-                    self.center
+-                        .input(model)
+-                        .iter()
+-                        .zip(&self.columns)
+-                        .map(|(&v, &column)| {
+-                            (v as i64 + offsets[column as usize]).clamp(0, limit) as u128
+-                        })
+-                        .collect(),
+-                );
+             }
+             // Flipping the sign bit maps u64 in order onto the entire
+             // i64 range. Signed saturation then clips at the same bounds.
+@@ -3135,23 +3035,13 @@
+                 word(&mut rng);
+             }
+             let mut direct = rng;
+-            let mut deferred_rng = rng;
+             for i in (1..n).rev() {
+                 expected.swap(i, word(&mut direct) as usize % (i + 1));
+             }
+-            let mut blocks = Blocks::new(&mut axes, n, false).unwrap();
++            let mut blocks = Blocks::new(&mut axes, false).unwrap();
+             blocks.begin(0, 3, &mut rng, n + usize::from(fixed));
+             assert_eq!(blocks.axes, expected);
+             assert_eq!(rng, direct);
+-            if !fixed {
+-                // A uniform box can defer loading the identity even if a
+-                // duplicate corner advanced the stream before the first block.
+-                let mut empty = Vec::with_capacity(n);
+-                let mut deferred = Blocks::new(&mut empty, n, true).unwrap();
+-                deferred.begin(0, 3, &mut deferred_rng, n);
+-                assert_eq!(deferred.axes, expected);
+-                assert_eq!(deferred_rng, direct);
+-            }
+         }
+     }
+ }

@@ -10,6 +10,40 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
+# The arbitrary-precision arms of Rvalue::Binary. They match Value::BigInt only
+# and precede the machine arms. The generated model covers machine words, so
+# these arms are compared as text and have no Lean counterpart here.
+BIG_BINARY = """
+    (_, Value::BigInt(x, unsigned), Value::BigInt(y, _)) => {
+        use BinOp::*;
+        let (x, y) = (x.as_ref(), y.as_ref());
+        let n = match op {
+            Lt | Le | Gt | Ge => return Ok(Slot::Val(Value::Bool(compare_big(*op, x, y)))),
+            Add => x + y,
+            Sub => x - y,
+            Mul => x * y,
+            Div | Rem if y.sign() == num_bigint::Sign::NoSign => return Err(Self::fault(fr, s, FaultClass::DivZero)),
+            Div => x / y,
+            Rem => x % y,
+            BitAnd => x & y,
+            BitOr => x | y,
+            BitXor => x ^ y,
+            _ => return internal("invalid arbitrary-precision operator"),
+        };
+        if *unsigned && n.is_negative() {
+            return Err(Self::fault(fr, s, FaultClass::Overflow));
+        }
+        Ok(Value::BigInt(Box::new(n), *unsigned))
+    }
+"""
+BIG_SHIFT = """
+    (BinOp::Shl | BinOp::Shr, Value::BigInt(x, unsigned), Value::Int(k, IntTy::U32)) => {
+        let Ok(k) = u32::try_from(*k) else { return internal("invalid shift count") };
+        let n = if *op == BinOp::Shl { x.as_ref() << k } else { x.as_ref() >> k };
+        Ok(Value::BigInt(Box::new(n), *unsigned))
+    }
+"""
+
 
 def block(source, signature):
     if source.count(signature) != 1:
@@ -52,7 +86,8 @@ def comparison_paths(interp, machine):
         return re.sub(r"\s+", "", text)
 
     # Equality borrows two copied slots. Pointer identity implies value equality
-    # for the derived Eq below. Only narrow integer operands reach arith.
+    # for the derived Eq below. Only narrow integer operands reach arith. A big
+    # integer has no word view (as_big), so the 128-bit fallthrough refuses it.
     machine = re.sub(r"//[^\n]*", "", machine)
     equal = block(machine, "Rvalue::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs } => {")
     binary = block(machine, "Rvalue::Binary { op, lhs, rhs } => {")
@@ -74,6 +109,7 @@ def comparison_paths(interp, machine):
             let a = self.operand(fr, lhs)?;
             let b = self.operand(fr, rhs)?;
             match (op, &a, &b) {
+                BIG_ARMS
                 (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x,_), Value::Int(y,_)) => {
                     Ok(Value::Bool(compare(*op,*x,*y)))
                 }
@@ -91,13 +127,23 @@ def comparison_paths(interp, machine):
             }
         }
     """
+    pattern = pattern.replace("BIG_ARMS", BIG_BINARY + BIG_SHIFT)
     match = re.escape(compact(pattern)).replace("EQ", "(!?equal)").replace("NE", "(!?equal)")
     selected = re.fullmatch(match, compact(equal + binary))
     if not selected:
         raise ValueError("unsupported source operand or binary dispatch")
     value = compact(block(interp, "#[derive(Clone, Debug, PartialEq, Eq)]\npub enum Value {"))
-    if not all(v in value for v in ("Bool(bool),", "Int(i128,IntTy),", "Array(Vec<Value>),")):
+    if not all(v in value for v in ("Bool(bool),", "Int(i128,IntTy),", "Big(Box<BigInt>,IntTy),",
+                                    "BigInt(Box<BigInt>,bool),", "Array(Vec<Value>),")):
         raise ValueError("runtime Boolean, integer or array payload changed")
+    view = "pub fn as_big(&self) -> Option<(BigInt, IntTy)> {"
+    if compact(block(interp, view)) != compact(view + """
+        match self {
+            Value::Int(v, t) => Some((BigInt::from(*v), *t)),
+            Value::Big(v, t) => Some(((**v).clone(), *t)),
+            _ => None,
+        }}"""):
+        raise ValueError("changed word view of an integer value")
     op = block(interp, "pub fn compare(op: BinOp, a: i128, b: i128) -> bool {")
     arms = re.fullmatch(r".*?matchop\{(.*)\}\}", compact(op))[1]
     pairs = [
@@ -200,6 +246,25 @@ def main():
     )
     if wrong_equal == equal:
         raise ValueError("missing equality mutant")
+    # An arbitrary-precision operand must stay out of the machine arms.
+    refused = [
+        (interp, "Value::Big(v, t) => Some(((**v).clone(), *t)),",
+         "Value::Big(v, t) => Some(((**v).clone(), *t)), Value::BigInt(v, _) => Some(((**v).clone(), IntTy::U64)),"),
+        (dispatch, "(_, Value::BigInt(x, unsigned), Value::BigInt(y, _)) => {",
+         "(_, Value::BigInt(x, unsigned), Value::BigInt(y, _)) if !*unsigned => {"),
+        (dispatch, "Ok(Value::BigInt(Box::new(n), *unsigned))\n                    }\n                    (BinOp::Shl",
+         "Ok(Value::int_big(n, IntTy::U64))\n                    }\n                    (BinOp::Shl"),
+        (dispatch, "if *unsigned && n.is_negative() {", "if false {"),
+    ]
+    for origin, old, new in refused:
+        if origin.count(old) != 1:
+            raise ValueError(f"expected unique arbitrary-precision control: {old}")
+        changed = origin.replace(old, new)
+        try:
+            comparison_paths(*((changed, dispatch) if origin is interp else (interp, changed)))
+        except ValueError:
+            continue
+        raise ValueError(f"accepted arbitrary-precision control: {new}")
     text += "\n" + ordered
     text += f"\ndef equalValue (neg same : Bool) : Bool := {equal}\n"
     text += f"\ndef mutatedEquality (neg same : Bool) : Bool := {wrong_equal}\n"
@@ -212,7 +277,8 @@ def main():
     elif path.read_text() != text:
         raise SystemExit("Rust arithmetic changed; regenerate and prove RuntimeWordSource.lean")
     print(
-        "Matched symbolic u64/usize arithmetic paths, binary value dispatch, integer comparison arms and two Rust mutations."
+        "Matched symbolic u64/usize arithmetic paths, binary value dispatch, integer comparison arms and two Rust mutations. "
+        f"Refused {len(refused)} changes to the separate arbitrary-precision arms, which the word model does not cover."
     )
 
 

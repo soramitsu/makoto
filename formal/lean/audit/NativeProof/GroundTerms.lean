@@ -128,4 +128,126 @@ theorem closed (cap : Nat) (x : Expr α) (v : α) (ok : run cap x=some v) : mean
     obtain ⟨x,hx,y,hy,h⟩ := ok
     simpa [meaning,ha _ hx,hb _ hy,Makoto.Seq.concat,Makoto.Seq.push,GroundSource.compare] using Option.some.inj h
 
+/-! The claim of a BigInt or BigUint example is rewritten before the evaluator
+above runs on it. The rewrite can stop below a connective. -/
+
+inductive BigSort where | int | prop
+abbrev BigSort.carrier : BigSort → Type | .int => Int | .prop => Prop
+
+/-- Forms of a closed claim. `connect` covers every operator whose folded
+operands are not two integers, and `other` every form refused by the fold. -/
+inductive Big : BigSort → Type where
+  | int (n : Int) : Big .int
+  | prop (b : Bool) : Big .prop
+  | neg (a : Big .int) : Big .int
+  | not (p : Big .prop) : Big .prop
+  | number (op : BigNumber) (a b : Big .int) : Big .int
+  | relation (op : BigRelation) (a b : Big .int) : Big .prop
+  | connect (f : r.carrier → s.carrier → t.carrier) (a : Big r) (b : Big s) : Big t
+  | branch (p : Big .prop) (a b : Big s) : Big s
+  | other (v : s.carrier) : Big s
+
+open Classical in
+noncomputable def Big.meaning : Big s → s.carrier
+  | .int n => n
+  | .prop b => b=true
+  | .neg a => -a.meaning
+  | .not p => ¬p.meaning
+  | .number op a b => bigArith op a.meaning b.meaning
+  | .relation op a b => bigComparison op a.meaning b.meaning
+  | .connect f a b => f a.meaning b.meaning
+  | .branch p a b => if p.meaning then a.meaning else b.meaning
+  | .other v => v
+
+def Big.literal (n : Int) : Option (Big .int) :=
+  if n.natAbs.log2<bigBits then some (.int n) else none
+
+/-- Ukehi also limits the depth and number of visited terms. Those limits can
+only turn a result into `none`. -/
+def Big.fold : Big s → Option (Big s)
+  | .int n => literal n
+  | .prop b => some (.prop b)
+  | .neg a => do
+    let .int n ← a.fold | none
+    literal (-n)
+  | .not p => do return .not (←p.fold)
+  | .number op a b => do
+    match ←a.fold,←b.fold with
+    | .int x,.int y => (bigNumber op x y).bind literal
+    | a,b => some (.number op a b)
+  | .relation op a b => do
+    match ←a.fold,←b.fold with
+    | .int x,.int y => some (.prop (bigRelation op x y))
+    | a,b => some (.relation op a b)
+  | .connect f a b => do return .connect f (←a.fold) (←b.fold)
+  | .branch p a b => do
+    let .prop test ← p.fold | none
+    if test then a.fold else b.fold
+  | .other _ => none
+
+private theorem literal_meaning {n : Int} {t : Big .int} (ok : Big.literal n=some t) : t.meaning=n := by
+  unfold Big.literal at ok
+  split at ok
+  · cases ok; rfl
+  · contradiction
+
+theorem big_fold (t u : Big s) (ok : t.fold=some u) : u.meaning=t.meaning := by
+  induction t with
+  | int n => exact literal_meaning ok
+  | prop b => cases ok; rfl
+  | neg a ha =>
+    obtain ⟨x,hx,h⟩ := Option.bind_eq_some_iff.mp ok
+    cases x <;> try contradiction
+    rw [literal_meaning h,Big.meaning,←ha _ hx]
+    rfl
+  | not p hp =>
+    obtain ⟨x,hx,h⟩ := Option.bind_eq_some_iff.mp ok
+    cases h
+    simp only [Big.meaning,hp _ hx]
+  | number op a b ha hb =>
+    simp only [Big.fold,bind,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,h⟩ := ok
+    have left := ha _ hx
+    have right := hb _ hy
+    split at h
+    · obtain ⟨v,hv,h⟩ := Option.bind_eq_some_iff.mp h
+      rw [literal_meaning h,Big.meaning,←left,←right]
+      exact (big_arithmetic _ _ _ _ hv).symm
+    · cases h
+      simp only [Big.meaning,left,right]
+  | relation op a b ha hb =>
+    simp only [Big.fold,bind,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,h⟩ := ok
+    have left := ha _ hx
+    have right := hb _ hy
+    split at h
+    · cases h
+      rw [Big.meaning,Big.meaning,←left,←right]
+      exact propext (big_comparison _ _ _)
+    · cases h
+      simp only [Big.meaning,left,right]
+  | connect f a b ha hb =>
+    simp only [Big.fold,bind,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,h⟩ := ok
+    cases h
+    simp only [Big.meaning,ha _ hx,hb _ hy]
+  | branch p a b hp ha hb =>
+    obtain ⟨x,hx,h⟩ := Option.bind_eq_some_iff.mp ok
+    have test := hp _ hx
+    cases x <;> try contradiction
+    rename_i b
+    simp only [Big.meaning] at test
+    cases b <;> simp only [Bool.false_eq_true,↓reduceIte] at h
+    · rw [Big.meaning,if_neg (by rw [←test]; simp)]
+      exact hb _ h
+    · rw [Big.meaning,if_pos (by rw [←test])]
+      exact ha _ h
+  | other v => contradiction
+
+/-- The goal receives the folded claim, or keeps its original claim. -/
+theorem big_claim (t : Big .prop) : ((t.fold).getD t).meaning ↔ t.meaning := by
+  cases h : t.fold with
+  | none => exact Iff.rfl
+  | some u => exact iff_of_eq (big_fold t u h)
+
 end NativeProof.GroundTerms

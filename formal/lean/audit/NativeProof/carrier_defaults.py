@@ -15,7 +15,7 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CarrierDefaultSource.lean"
-SHAPE = "09b632a66e0e0d0e88e8ed183073099e63964ebb890a4c7c7dca91539505e36f"
+SHAPE = "a1b5974243ba688ce97ec2355427f7facb9b720021e3b5362b7dd5e8f61c138d"
 ITEMS = {
     "makoto-core/src/ty.rs": ["Ty"],
     "ukehi/src/names.rs": ["type_component", "field_component", "type_spelling", "argument_spelling",
@@ -134,6 +134,8 @@ def declarations():
             ("Definitions", "Instantiated", "f_flag := false", "f_flag := true"),
             ("Services", "ServiceCheck", "f_tail := (none : Option MakotoPkg.m_sample.T_Node)",
              "f_tail := some ({ f_word := 0, f_tail := none, f_flag := false } : MakotoPkg.m_sample.T_Node)"),
+            ("Services", "ServiceCheck", "f_right := (none : Option MakotoPkg.m_sample.T_Tree)",
+             "f_right := some ({ f_left := none, f_size := 0, f_right := none } : MakotoPkg.m_sample.T_Tree)"),
         ]
         originals = {name: (where / f"{name}.lean").read_text() for name in ("Definitions", "Services")}
         for name, witness, old, new in mutations:
@@ -147,9 +149,9 @@ def declarations():
                                  cwd=where, env=env, capture_output=True, text=True)
             if bad.returncode == 0 or not re.search(rf"{witness}\.lean:\d+:\d+: error", bad.stdout):
                 raise ValueError(f"expected {witness} to reject the changed {name} default: {old}")
-    print("Checked nine rules-1 and five rules-2 production ground defaults and emitted Lean instances, "
-          "including vectors, payload projectors, nested records, a recursive option link, "
-          "fresh absent payloads, three well-typed declaration mutations and rejection of an empty enum.")
+    print("Checked nine rules-1 and six rules-2 production ground defaults and emitted Lean instances, "
+          "including vectors, payload projectors, nested records, big integers, records with one and two "
+          "recursive links, fresh absent payloads, four well-typed declaration mutations and rejection of an empty enum.")
 
 
 def check_shapes(src):
@@ -236,7 +238,7 @@ def check_shapes(src):
         ("let Ty::Box(child) = el.as_ref()", "let Ty::Shared(child) = el.as_ref()"),
         ("Ty::Struct(base) if *base == id => None", "Ty::Struct(_) => None"),
         ("if r.base != Ty::Struct(id)", "if false"),
-        ("if i != field {", "if false {"),
+        ("if !fields.contains(&i) {", "if false {"),
         ("Ty::Struct(id) if *id == root", "Ty::Struct(id) if false"),
         ("check_predicate(r, s.span)?;", ""),
         ("Some(*rid)", "None"),
@@ -250,6 +252,17 @@ def check_shapes(src):
         ("self.declaration_body(module, name)?", "self.declaration_body(name, module)?"),
         ("Some((&body.params, &body.result, &body.term))", "Some((&[], &body.result, &body.term))"),
         ("termination_by structural x", "termination_by x"),
+        # A record has at most two links, each with its own guard and case.
+        ("if fields.len() > 2 {", "if fields.len() > 3 {"),
+        ("if fields.len() > 1 && predicate.is_some() {", "if false {"),
+        ("if tail.fields.contains(&i) {", "if tail.fields.first() == Some(&i) {"),
+        ("for present in 0usize..(1 << tail.fields.len()) {", "for present in 0usize..2 {"),
+        ("if present & (1 << bit) != 0 {", "if present != 0 {"),
+        # BigInt and BigUint use the unbounded integer carrier and its default.
+        ("Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => Carrier::Int,",
+         "Ty::BigInt | Ty::BigUint => Carrier::Unit, Ty::Int(_) | Ty::MathInt | Ty::MathNat => Carrier::Int,"),
+        ("Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => int(0),",
+         "Ty::BigUint => int(-1), Ty::Int(_) | Ty::BigInt | Ty::MathInt | Ty::MathNat => int(0),"),
     ]
     for old, new in controls:
         if src.count(old) != 1:

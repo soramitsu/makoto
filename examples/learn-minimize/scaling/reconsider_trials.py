@@ -34,19 +34,19 @@ def studies():
     }
 
 
-def initialize(paths):
+def initialize(paths, trials):
     paired.initialize(paths, range(11, 16))
     # Suites are small when restricted to the required (dimension, function) pairs.
     # Reuse a suite for consecutive pairs from the same study in this worker.
-    global active
-    active = None
+    global active, suites
+    active, suites = None, trials
 
 
 def trial(job):
     global active
     name, args = job
     if active != name:
-        ds, fs, ids = studies()[name][:3]
+        ds, fs, ids = suites[name][:3]
         options = ("dimensions: " + ",".join(map(str, ds))
                    + " function_indices: " + ",".join(map(str, fs)))
         benchmark.suite = paired.InstanceSuites(ids, options)
@@ -60,14 +60,32 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("names", nargs="*")
+    parser.add_argument("--study", choices=("reconsider", "range14", "horizon5", "trough7", "bend8", "ridge6"), default="reconsider")
     args = parser.parse_args()
+    if args.study == "range14":
+        import range14
+        trials = range14.studies()
+    elif args.study == "horizon5":
+        import horizon5
+        trials = horizon5.studies()
+    elif args.study == "ridge6":
+        import ridge6
+        trials = ridge6.studies()
+    elif args.study == "bend8":
+        import bend8
+        trials = bend8.studies()
+    elif args.study == "trough7":
+        import trough7
+        trials = trough7.studies()
+    else:
+        trials = studies()
     args.out.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as folder:
         paths = {v: paired.build(Path(folder), v, s) for v, s in
                  (("previous", args.previous), ("current", benchmark.SOURCE.parent))}
-        with ProcessPoolExecutor(args.workers, initializer=initialize, initargs=(paths,)) as pool:
-            for name in args.names or studies():
-                ds, fs, ids, repeat, scaled, cap = studies()[name]
+        with ProcessPoolExecutor(args.workers, initializer=initialize, initargs=(paths, trials)) as pool:
+            for name in args.names or trials:
+                ds, fs, ids, repeat, scaled, cap = trials[name]
                 jobs = [(name, (*k, repeat, scaled, cap))
                         for k in sorted(itertools.product(ds, fs, ids), reverse=True)]
                 with (args.out / (name + ".csv")).open("x", newline="") as file:

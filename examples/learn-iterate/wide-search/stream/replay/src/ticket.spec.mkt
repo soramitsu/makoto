@@ -1,0 +1,108 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+// A rigid transition at row i rules out all orbits of size <= cap
+// with period p if the preceding visit is already on the cycle.
+spec fn excludes(log: Seq<Sample>, cap: int, p: int, i: int) -> bool {
+    0 < p
+        && p <= cap
+        && 0 < i
+        && i < log.len()
+        && cap - p <= i - 1
+        && log[i].first > 0
+        && log[i].first == log[i].last
+        && (log[i].first as int) % p == 0
+        && (log[i - 1].value.hi < log[i].value.lo || log[i].value.hi < log[i - 1].value.lo)
+}
+spec fn fits(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, cap: int) -> bool {
+    wander::explains(log, v, b, m) && m.states <= cap
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    scratch: &mut [usize],
+    fuel: usize,
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && scratch.len() == old(scratch).len()
+    ensures result.status <= 3 && result.tried <= fuel
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states;
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    0,
+    true,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    0,
+    false,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };
+
+// The submitted path can come from any solver. Check it directly,
+// then exclude only the smaller sizes with the caller's budget.
+pub fn verify(
+    log: &[Sample],
+    path: &[Visit],
+    sensor: &[Band],
+    answer: Model,
+    work: &mut [Visit],
+    room: &mut [Band],
+    ids: &mut [usize],
+    fuel: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool
+    ensures work.len() == old(work).len()
+        && room.len() == old(room).len()
+        && ids.len() == old(ids).len()
+    ensures result ==> wander::explains(log, path, sensor, answer)
+    ensures result && wander::explains(log, v, b, m) ==> answer.states <= m.states;
+example verify(
+    [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+    [] => [],
+    [] => [],
+    [] => [],
+    0,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits false;
+example verify(
+    [],
+    [],
+    [],
+    Model { status: 2, states: 1, entry: 0, tried: 0 },
+    [] => [],
+    [] => [],
+    [] => [],
+    0,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids true;

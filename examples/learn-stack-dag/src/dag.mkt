@@ -1,0 +1,145 @@
+fn add(a: u8, b: u8) -> u8
+    ensures result == walk::add(a as int, b as int)
+{
+    let sum = (a as u16) + (b as u16);
+    if sum > 255 { 255u8 } else { sum as u8 }
+}
+
+fn pick(y: &[Score], j: usize, ghost x: Seq<Node>, ghost k: int) -> Score
+    requires x.len() == y.len() && 0 <= k && k <= j && ordered(x, k)
+    requires forall |i in k..x.len()| exact(x, y, i as int)
+    ensures result.supply == walk::value(x, j as int, x.len() - k, true)
+    ensures result.demand == walk::value(x, j as int, x.len() - k, false)
+{
+    if j >= y.len() {
+        return Score { supply: 0, demand: 0 };
+    }
+    proof {
+        assert exact(x, y, j as int);
+        stable(x, k, j as int, x.len() - j, x.len() - k, true);
+        stable(x, k, j as int, x.len() - j, x.len() - k, false);
+    }
+    y[j]
+}
+
+fn fold(x: &[Node], y: &[Score], i: usize) -> Score
+    requires i < x.len() && x.len() == y.len()
+    requires i < x[i].left && i < x[i].right && ordered(x, i + 1)
+    requires forall |j in i + 1..x.len()| exact(x, y, j as int)
+    ensures result.supply == walk::value(x, i as int, x.len() - i, true)
+    ensures result.demand == walk::value(x, i as int, x.len() - i, false)
+{
+    let v = x[i];
+    let l = pick(&y, v.left, x@, i + 1);
+    let r = pick(&y, v.right, x@, i + 1);
+    proof {
+        join(x@, i as int, x.len() - i, true, l.supply as int, r.supply as int);
+        join(x@, i as int, x.len() - i, false, l.demand as int, r.demand as int);
+    }
+    Score {
+        supply: add(add(v.supply, l.supply), r.supply),
+        demand: add(add(v.demand, l.demand), r.demand),
+    }
+}
+
+pub fn fill(x: &[Node], y: &mut [Score]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    let mut k = x.len();
+    while k > 0
+        invariant k <= x.len() && x.len() == y.len()
+        invariant ordered(x, k as int)
+        invariant forall |i in k..x.len()| exact(x, y, i as int)
+        decreases k
+    {
+        let i = k - 1;
+        if x[i].left <= i || x[i].right <= i {
+            proof {
+                if ordered(x, 0) {
+                    assert i < x[i].left && i < x[i].right;
+                }
+            }
+            return false;
+        }
+        let z = fold(&x, &y, i);
+        proof {
+            insert(x@, y@, i as int, z);
+        }
+        y[i] = z;
+        k = i;
+    }
+    true
+}
+fn clear(y: &mut [Score])
+    ensures y.len() == old(y).len()
+    ensures forall |i in 0..y.len()| y[i].supply == 0 && y[i].demand == 0
+{
+    let mut i = 0usize;
+    while i < y.len()
+        invariant i <= y.len()
+        invariant forall |j in 0..i| y[j].supply == 0 && y[j].demand == 0
+        decreases y.len() - i
+    {
+        let z = Score { supply: 0, demand: 0 };
+        proof {
+            zero(y@, i as int, z);
+        }
+        y[i] = z;
+        i = i + 1;
+    }
+}
+
+pub fn predict(x: &[Node], root: usize, y: &mut [Score]) -> Answer {
+    let ok = fill(&x, &mut y);
+    let z = if ok { pick(&y, root, x@, 0) } else { Score { supply: 0, demand: 0 } };
+    clear(&mut y);
+    Answer { valid: ok, supply: z.supply, demand: z.demand }
+}
+// A diamond has two distinct paths to the same leaf, with different
+// lengths. Both contribute, even when one channel has already clipped.
+fn diamond() -> bool {
+    let x = [
+        Node { supply: 1, demand: 255, left: 1, right: 3 },
+        Node { supply: 2, demand: 6, left: 7, right: 2 },
+        Node { supply: 5, demand: 4, left: 3, right: usize::MAX },
+        Node { supply: 19, demand: 7, left: 4, right: 4 },
+    ];
+    let mut y = [Score { supply: 255, demand: 255 }; 4];
+    let ok = fill(&x, &mut y);
+    if !ok || y[0].supply != 46 || y[0].demand != 255 || y[1].demand != 17 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let expected = walk::full(&x, i, 99);
+        if y[i].supply != expected[0] || y[i].demand != expected[1] {
+            return false;
+        }
+        i = i + 1;
+    }
+    let z = predict(&x, usize::MAX, &mut y);
+    z.valid && z.supply == 0 && z.demand == 0 && y[1].supply == 0
+}
+example diamond() admits true;
+
+fn bad() -> bool {
+    let x = [
+        Node { supply: 255, demand: 255, left: 3, right: 3 },
+        Node { supply: 4, demand: 4, left: 0, right: 3 },
+        Node { supply: 9, demand: 7, left: 3, right: 3 },
+    ];
+    let mut y = [Score { supply: 2, demand: 8 }; 3];
+    // Shape rejection clears only the supplied slice.
+    let short = predict(&x, 0, &mut y[0..2]);
+    if short.valid || y[1].demand != 0 || y[2].demand != 8 {
+        return false;
+    }
+    // A disconnected bad edge rejects after writing the valid suffix.
+    let backward = predict(&x, 0, &mut y);
+    !backward.valid && backward.supply == 0 && y[2].supply == 0 && y[2].demand == 0
+}
+example bad() admits true;

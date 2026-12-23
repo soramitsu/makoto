@@ -1,0 +1,145 @@
+fn invalid() -> Report
+    ensures !result.ok
+{
+    Report { ok: false, peak: 0, high: 0, room: 0, low: 0, deficit: 0, worst: 0 }
+}
+fn check(t: &[usize], start: usize, x: Case) -> bool
+    ensures result ==> recorded(t, start as int, x)
+{
+    if start > x.at
+        || x.at >= x.end
+        || x.end > t.len()
+        || x.capacity == usize::MAX
+        || x.peak == usize::MAX
+        || x.reserved > x.capacity
+        || x.occupied > x.capacity - x.reserved
+        || t[start] != 0
+        || t[x.end - 1] != 0
+        || t[x.at] != x.peak {
+        return false;
+    }
+    let mut j = start;
+    while j < x.end
+        invariant start <= j && j <= x.end
+        invariant bounded(t, start as int, j as int, x.peak as int)
+        decreases x.end - j
+    {
+        if t[j] > x.peak {
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn extend(ids: &[usize], c: &[Case], t: &[usize], n: usize, r: Report, ghost query: int) -> Report
+    requires prefix(ids, c, t, n as int, r, query) && n < c.len() && valid(ids, c, t, n as int)
+    ensures result.ok && prefix(ids, c, t, n as int + 1, result, query)
+{
+    let x = c[n];
+    let room = x.capacity - x.reserved - x.occupied;
+    let loss = if x.peak <= room { 0usize } else { x.peak - room };
+    let high = n == 0 || x.peak > r.peak;
+    let low = n == 0 || room < r.room;
+    let worst = n == 0 || loss > r.deficit;
+    let s = Report {
+        ok: true,
+        peak: if high { x.peak } else { r.peak },
+        high: if high { n } else { r.high },
+        room: if low { room } else { r.room },
+        low: if low { n } else { r.low },
+        deficit: if worst { loss } else { r.deficit },
+        worst: if worst { n } else { r.worst },
+    };
+    proof {
+        append(ids@, c@, t@, n as int, r, s, query);
+    }
+    s
+}
+
+pub fn inspect(ids: &[usize], c: &[Case], t: &[usize], ghost query: int) -> Report {
+    if ids.len() != c.len() || c.len() == 0 {
+        return invalid();
+    }
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut r = invalid();
+    while i < c.len()
+        invariant i <= c.len() && start == first(c, i as int)
+        invariant i == 0 || r.ok
+        invariant prefix(ids, c, t, i as int, r, query)
+        invariant 0 <= query && query < i ==> valid(ids, c, t, query)
+        decreases c.len() - i
+    {
+        if c[i].id != ids[i] || !check(&t, start, c[i]) {
+            return invalid();
+        }
+        r = extend(&ids, &c, &t, i, r, query);
+        start = c[i].end;
+        i = i + 1;
+    }
+    if start == t.len() { r } else { invalid() }
+}
+fn correlated(over: bool) -> bool {
+    let ids = [10usize, 11, 12];
+    let peak = if over { 80usize } else { 64usize };
+    let cases = [
+        Case { id: 10, capacity: 256, reserved: 32, occupied: 96, end: 3, at: 1, peak: 112 },
+        Case { id: 11, capacity: 128, reserved: 16, occupied: 96, end: 6, at: 4, peak: 16 },
+        Case { id: 12, capacity: 192, reserved: 32, occupied: 96, end: 9, at: 7, peak: peak },
+    ];
+    let t = [0usize, 112, 0, 0, 16, 0, 0, peak, 0];
+    let r = inspect(&ids, &cases, &t, 0);
+    if !r.ok {
+        return false;
+    }
+    proof {
+        attained(ids@, cases@, t@, r);
+    }
+    r.high == 0
+        && r.peak == 112
+        && r.low == 1
+        && r.room == 16
+        && (if over { r.worst == 2 && r.deficit == 16 } else { r.deficit == 0 })
+}
+example correlated(false) admits true;
+example correlated(true) admits true;
+
+fn bad(code: usize) -> bool {
+    let m = usize::MAX;
+    let ids = [7usize];
+    let cases = [
+        Case {
+            id: if code == 1 { 6usize } else { 7usize },
+            capacity: if code == 2 { m } else { 64usize },
+            reserved: if code == 3 { 65usize } else { 0usize },
+            occupied: if code == 4 { 65usize } else { 64usize },
+            end: if code == 5 { 6usize } else if code == 6 { 3usize } else { 5usize },
+            at: if code == 7 { 5usize } else if code == 8 { 2usize } else { 1usize },
+            peak: if code == 9 { m } else { 16usize },
+        },
+    ];
+    let t = [
+        if code == 10 { 1usize } else { 0usize },
+        16,
+        0,
+        if code == 11 { 32usize } else { 0usize },
+        if code == 12 { 1usize } else { 0usize },
+    ];
+    let r = inspect(&ids, &cases, &t, 0);
+    if code == 0 { r.ok && r.deficit == 16 && r.room == 0 } else { !r.ok }
+}
+fn rejected() -> bool {
+    let mut i = 0usize;
+    while i < 13
+        invariant i <= 13
+        decreases 13 - i
+    {
+        if !bad(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+example rejected() admits true;

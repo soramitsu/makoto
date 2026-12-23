@@ -68,20 +68,22 @@ fn main() {
     unsupported_recursion();
 }
 
-// Heap indirection makes both schemas legal in Core. Neither has the
-// single, optional recursive link required by the rules-2 declaration.
+fn link(target: Ty) -> Ty { Ty::Option(Box::new(Ty::Box(Box::new(target)))) }
+
+// Heap indirection makes these schemas legal in Core. The rules-2 declaration
+// takes one or two optional links, and a refined link only without another one.
 fn unsupported_recursion() {
-    for branching in [false, true] {
+    for shape in 0..3 {
         let mut pb = ProgramBuilder::new("unsupported");
         let id = TypeId(pb.program().types.len() as u32);
-        let child = Ty::Box(Box::new(Ty::Struct(id)));
-        let fields = if branching {
-            let link = Ty::Option(Box::new(child));
-            vec![("left", link.clone()), ("right", link)]
-        } else {
-            vec![("next", child)]
+        let own = Ty::Struct(id);
+        let fields = match shape {
+            0 => vec![("next", Ty::Box(Box::new(own.clone())))],
+            1 => vec![("a", link(own.clone())), ("b", link(own.clone())), ("c", link(own.clone()))],
+            _ => vec![("left", link(own.clone())), ("right", link(Ty::Refined(TypeId(id.0 + 1))))],
         };
         assert_eq!(pb.add_struct("sample", "Node", &fields, false), id);
+        pb.add_refine("sample", "Checked", own, Spec::new(SpecKind::Bool(true), Ty::Bool, Span::DUMMY));
         let program = pb.finish();
         makoto_validate::validate_partial(&program).expect("legal indirect recursion in Core");
         let errors = ukehi::enumerate_with(&program, ukehi::Rules::V2)
@@ -104,6 +106,8 @@ fn services(output: &Path) {
         ("enabled", Ty::Shared(Box::new(Ty::Bool))),
         ("counter", Ty::Atomic(Box::new(Ty::Int(IntTy::U64)))),
         ("lock", Ty::Mutex(Box::new(Ty::Bool))),
+        ("total", Ty::BigInt),
+        ("count", Ty::BigUint),
     ], false);
     pb.add_payload_enum("sample", "Message", &[
         ("Start", vec![Ty::Struct(buffer), word]),
@@ -113,10 +117,13 @@ fn services(output: &Path) {
     // A recursive link between two ordinary fields. Check the concrete
     // carrier independently of the finite, dependency-ordered shape model.
     let node = TypeId(pb.program().types.len() as u32);
-    let tail = Ty::Option(Box::new(Ty::Box(Box::new(Ty::Struct(node)))));
     assert_eq!(pb.add_struct("sample", "Node", &[
-        ("word", Ty::Int(IntTy::U8)), ("tail", tail), ("flag", Ty::Bool),
+        ("word", Ty::Int(IntTy::U8)), ("tail", link(Ty::Struct(node))), ("flag", Ty::Bool),
     ], false), node);
+    let tree = TypeId(pb.program().types.len() as u32);
+    assert_eq!(pb.add_struct("sample", "Tree", &[
+        ("left", link(Ty::Struct(tree))), ("size", Ty::BigUint), ("right", link(Ty::Struct(tree))),
+    ], false), tree);
     let p = pb.finish();
     assert!(ukehi::enumerate(&p).is_err());
     let obs = ukehi::enumerate_with(&p, ukehi::Rules::V2).expect("validated service declarations");
@@ -135,6 +142,8 @@ fn services(output: &Path) {
         ("f_enabled".into(), Carrier::Bool),
         ("f_counter".into(), Carrier::Unit),
         ("f_lock".into(), Carrier::Unit),
+        ("f_total".into(), Carrier::Int),
+        ("f_count".into(), Carrier::Int),
     ];
     assert_eq!(types.fields(&named("Buffer")).unwrap(), fields);
     assert_eq!(types.fields(&named("Pair")).unwrap(), [
@@ -143,6 +152,11 @@ fn services(output: &Path) {
         ("f_word".into(), Carrier::Int),
         ("f_tail".into(), Carrier::Option(Box::new(named("Node")))),
         ("f_flag".into(), Carrier::Bool),
+    ]);
+    assert_eq!(types.fields(&named("Tree")).unwrap(), [
+        ("f_left".into(), Carrier::Option(Box::new(named("Tree")))),
+        ("f_size".into(), Carrier::Int),
+        ("f_right".into(), Carrier::Option(Box::new(named("Tree")))),
     ]);
     // A payload enum cannot enter the ground evaluator's fieldless enum path.
     assert!(types.variants(&named("Message")).is_none());
@@ -153,6 +167,8 @@ fn services(output: &Path) {
         ("f_enabled".into(), Term::BFalse),
         ("f_counter".into(), Term::Unit),
         ("f_lock".into(), Term::Unit),
+        ("f_total".into(), int(0)),
+        ("f_count".into(), int(0)),
     ]);
     let default_pair = Term::StructLit(named("Pair"), vec![
         ("f_0".into(), Term::BFalse),
@@ -163,12 +179,18 @@ fn services(output: &Path) {
         ("f_tail".into(), Term::NoneLit(named("Node"))),
         ("f_flag".into(), Term::BFalse),
     ]);
+    let default_tree = Term::StructLit(named("Tree"), vec![
+        ("f_left".into(), Term::NoneLit(named("Tree"))),
+        ("f_size".into(), int(0)),
+        ("f_right".into(), Term::NoneLit(named("Tree"))),
+    ]);
     for (index, (carrier, wanted)) in [
         (vec_ty.clone(), empty),
         (Carrier::Option(Box::new(vec_ty.clone())), Term::NoneLit(vec_ty)),
         (named("Buffer"), default_buffer),
         (named("Pair"), default_pair),
         (named("Node"), default_node),
+        (named("Tree"), default_tree),
     ].into_iter().enumerate() {
         let original = seq_get(Term::ListLit(carrier, vec![]), int(1));
         let mut goal = Goal {binders:vec![], hyps:vec![], claim:eq(original.clone(), wanted.clone())};
@@ -176,7 +198,7 @@ fn services(output: &Path) {
         // Vector literals are reified records, not named datatype records.
         // When the evaluator stops at equality, check the entire reduced term
         // against the independently specified default before invoking Lean.
-        let expected = if matches!(index, 1 | 4) { Term::True } else { eq(wanted.clone(), wanted.clone()) };
+        let expected = if matches!(index, 1 | 4 | 5) { Term::True } else { eq(wanted.clone(), wanted.clone()) };
         assert_eq!(goal.claim, expected, "service case {index}");
         witnesses.push_str(&format!("theorem service{index} : {} = {} := rfl\n",
             term_text(&original).unwrap(), term_text(&wanted).unwrap()));

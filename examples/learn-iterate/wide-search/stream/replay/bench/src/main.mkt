@@ -1,0 +1,409 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+fn fixed(x: i64) -> Band {
+    Band { lo: x, hi: x }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+fn start() -> Sample {
+    Sample { first: 0, last: 0, value: fixed(0) }
+}
+
+// Zero means no fit when used as an expected size. The return value
+// counts attempts, with usize::MAX reserved for a failed check.
+fn fit(log: &[Sample], cap: usize, want: usize, fuel: usize, shortcut: bool) -> usize {
+    let n = log.len();
+    if n > 18 || cap > 4 {
+        return usize::MAX;
+    }
+    let mut path = [blank(); 18];
+    let mut sensor = [fixed(0); 4];
+    let mut ids = [0usize; 18];
+    let mut m = Model { status: 0, states: 0, entry: 0, tried: 0 };
+    if shortcut {
+        m = ticket::learn(
+            &log,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut ids[0..n],
+            fuel,
+            true,
+            [],
+            [],
+            Model { status: 0, states: 0, entry: 0, tried: 0 },
+        );
+    } else {
+        m = stream::learn(&log, &mut path[0..n], &mut sensor[0..cap], &mut ids[0..n], fuel, true);
+    }
+    if m.tried > fuel {
+        return usize::MAX;
+    }
+    if want == 0 {
+        return if m.status == 1 { m.tried } else { usize::MAX };
+    }
+    if m.states != want || !wander::check(&log, &path[0..n], &sensor[0..cap], m) {
+        return usize::MAX;
+    }
+    m.tried
+}
+
+// A successor table determines a unique run at fixed times. Assign
+// each newly visited state its exact reading and reject conflicts.
+// All initial states can be renamed to zero.
+fn table_fits(log: &[Sample], n: usize, code: usize) -> bool
+    requires 1 <= n && n <= 4 && log.len() == 4
+{
+    let mut next = [0usize; 4];
+    let mut x = code;
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        next[j] = x % n;
+        x = x / n;
+        j = j + 1;
+    }
+    let mut seen = [false; 4];
+    let mut emit = [0i64; 4];
+    let mut state = 0usize;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4 && state < n
+        decreases 4 - i
+    {
+        let mut t = 0usize;
+        while t < log[i].first
+            invariant t <= log[i].first && state < n
+            decreases log[i].first - t
+        {
+            let to = next[state];
+            if to >= n {
+                return false;
+            }
+            state = to;
+            t = t + 1;
+        }
+        let v = log[i].value.lo;
+        if seen[state] && emit[state] != v {
+            return false;
+        }
+        seen[state] = true;
+        emit[state] = v;
+        i = i + 1;
+    }
+    true
+}
+
+fn oracle(log: &[Sample]) -> usize
+    requires log.len() == 4
+{
+    let sizes = [1usize, 4usize, 27usize, 256usize];
+    let mut k = 0usize;
+    while k < 4
+        invariant k <= 4
+        decreases 4 - k
+    {
+        let mut i = 0usize;
+        while i < sizes[k]
+            invariant i <= sizes[k]
+            decreases sizes[k] - i
+        {
+            if table_fits(&log, k + 1, i) {
+                return k + 1;
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// Four binary labels and three independently chosen gaps in 1..=4.
+fn agrees(code: usize) -> bool {
+    let mut log = [start(); 4];
+    let mut bits = code % 16;
+    let mut gaps = code / 16;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let t = if i == 0 { 0usize } else { 1 + gaps % 4 };
+        if i > 0 {
+            gaps = gaps / 4;
+        }
+        log[i] = Sample { first: t, last: t, value: fixed((bits % 2) as i64) };
+        bits = bits / 2;
+        i = i + 1;
+    }
+    let d = oracle(&log);
+    let mut cap = 1usize;
+    while cap <= 4
+        invariant 1 <= cap && cap <= 5
+        decreases 5 - cap
+    {
+        let want = if d <= cap { d } else { 0usize };
+        if fit(&log, cap, want, 4096, false) == usize::MAX
+            || fit(&log, cap, want, 4096, true) == usize::MAX {
+            return false;
+        }
+        cap = cap + 1;
+    }
+    true
+}
+
+example agrees(10) admits true;
+example agrees(1021) admits true;
+fn exhaustive() -> bool {
+    let mut i = 0usize;
+    while i < 1024
+        invariant i <= 1024
+        decreases 1024 - i
+    {
+        if !agrees(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The two rigid final gaps disqualify different possible periods.
+// The fallback widens the last gap, admitting a three-cycle via 4.
+fn prepare(log: &mut [Sample], cap: usize, fallback: bool)
+    requires 6 <= log.len() && log.len() <= 18 && 2 <= cap && cap <= 4
+{
+    let n = log.len();
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && log.len() == n
+        decreases n - i
+    {
+        let mut x = Sample { first: 1, last: usize::MAX, value: Band { lo: 0, hi: 1 } };
+        if i + 3 == n {
+            x = Sample { first: 1, last: usize::MAX, value: fixed(0) };
+        } else if i + 2 == n {
+            let d = if cap == 4 { 4usize } else { 2usize };
+            x = Sample { first: d, last: d, value: fixed(if cap == 2 { 0i64 } else { 1i64 }) };
+        } else if i + 1 == n {
+            if cap == 2 {
+                x = Sample { first: 2, last: 2, value: fixed(1) };
+            } else {
+                x = Sample {
+                    first: 3,
+                    last: if fallback { 4usize } else { 3usize },
+                    value: fixed(0),
+                };
+            }
+        }
+        log[i] = if i == 0 { Sample { first: 0, last: 0, value: x.value } } else { x };
+        i = i + 1;
+    }
+}
+
+fn shortcut() -> bool {
+    let mut log = [start(); 6];
+    let mut cap = 2usize;
+    while cap <= 4
+        invariant 2 <= cap && cap <= 5
+        decreases 5 - cap
+    {
+        prepare(&mut log, cap, false);
+        if fit(&log, cap, 0, 0, true) != 0 {
+            return false;
+        }
+        cap = cap + 1;
+    }
+    prepare(&mut log, 3, true);
+    let steps = fit(&log, 3, 3, 4096, true);
+    steps > 0 && steps != usize::MAX && fit(&log, 3, 3, 4096, false) == steps
+}
+example shortcut() admits true;
+
+// An external witness for the 18-row case. Adding a transient
+// state before the same three-cycle gives a valid oversized fit.
+fn witness(path: &mut [Visit], extra: bool) -> Model
+    requires path.len() == 18
+{
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16 && path.len() == 18
+        decreases 16 - i
+    {
+        let s = if extra && i > 0 { 1 + (i - 1) % 3 } else { i % 3 };
+        path[i] = Visit { state: s, delay: if i == 0 { 0usize } else { 1usize }, saved: fixed(0) };
+        i = i + 1;
+    }
+    path[16] = Visit { state: 2, delay: 2, saved: fixed(0) };
+    path[17] = Visit { state: 1, delay: 2, saved: fixed(0) };
+    let entry = if extra { 1usize } else { 0usize };
+    Model { status: 2, states: 3 + entry, entry: entry, tried: 0 }
+}
+
+fn replay(log: &[Sample], path: &[Visit], sensor: &[Band], m: Model, fuel: usize) -> bool {
+    if log.len() != 18 || m.states == 0 || m.states > 4 {
+        return false;
+    }
+    let mut work = [blank(); 18];
+    let mut room = [fixed(0); 3];
+    let mut ids = [0usize; 18];
+    ticket::verify(
+        &log,
+        &path,
+        &sensor,
+        m,
+        &mut work,
+        &mut room[0..m.states - 1],
+        &mut ids,
+        fuel,
+        [],
+        [],
+        Model { status: 0, states: 0, entry: 0, tried: 0 },
+    )
+}
+
+fn controls(oversized: bool) -> bool {
+    let mut log = [start(); 18];
+    let mut path = [blank(); 18];
+    let sensor = [fixed(0), fixed(1), fixed(0), fixed(0)];
+    prepare(&mut log, 2, false);
+    let ok = witness(&mut path, false);
+    if !wander::check(&log, &path, &sensor[0..3], ok)
+        || !replay(&log, &path, &sensor[0..3], ok, 0) {
+        return false;
+    }
+    path[17] = blank();
+    if replay(&log, &path, &sensor[0..3], ok, 500000) {
+        return false;
+    }
+    if !oversized {
+        return true;
+    }
+    let larger = witness(&mut path, true);
+    wander::check(&log, &path, &sensor, larger) && !replay(&log, &path, &sensor, larger, 500000)
+}
+
+example controls(false) admits true;
+
+// The witness and the input are prebuilt outside the timer. Search
+// and verification both initialize private workspaces on each call.
+fn elapsed(
+    log: &[Sample],
+    cap: usize,
+    want: usize,
+    shortcut: bool,
+    verify: bool,
+    attempts: usize,
+    count: usize,
+) -> i64
+    uses time
+{
+    let mut path = [blank(); 18];
+    let sensor = [fixed(0), fixed(1), fixed(0)];
+    let answer = witness(&mut path, false);
+    let mut i = 0usize;
+    let from = os_steady_ms();
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        if verify {
+            if !replay(&log, &path, &sensor, answer, 0) {
+                return -1;
+            }
+        } else if fit(&log, cap, want, 500000, shortcut) != attempts {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let to = os_steady_ms();
+    if from < 0 || to <= from {
+        return -1;
+    }
+    to - from
+}
+fn number(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+
+fn measure(id: usize, n: usize, cap: usize, want: usize, left: usize, right: usize) -> bool
+    uses io, time
+    requires 6 <= n && n <= 18 && 2 <= cap && cap <= 4
+{
+    let mut log = [start(); 18];
+    let verify = id == 4;
+    prepare(&mut log[0..n], if verify { 2usize } else { cap }, id == 3);
+    let a = fit(&log[0..n], cap, want, 500000, false);
+    let b = if verify { 0usize } else { fit(&log[0..n], cap, want, 500000, true) };
+    if a == usize::MAX || b == usize::MAX || a == 0 || (id < 3 && b != 0) || (id == 3 && b != a) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let mut x = 0i64;
+        let mut y = 0i64;
+        if i % 2 == 0 {
+            x = elapsed(&log[0..n], cap, want, false, false, a, left);
+            y = elapsed(&log[0..n], cap, want, true, verify, b, right);
+        } else {
+            y = elapsed(&log[0..n], cap, want, true, verify, b, right);
+            x = elapsed(&log[0..n], cap, want, false, false, a, left);
+        }
+        if x <= 0 || y <= 0 {
+            return false;
+        }
+        number(id);
+        number(n);
+        number(cap);
+        number(want);
+        number(a);
+        number(b);
+        number(left);
+        number(right);
+        number(i);
+        print_int(x);
+        print_str(" ");
+        print_int(y);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !shortcut() || !controls(true) {
+        return 1;
+    }
+    if !exhaustive() {
+        return 2;
+    }
+    if !measure(0, 18, 2, 0, 8, 262144) {
+        return 3;
+    }
+    if !measure(1, 10, 3, 0, 128, 262144) {
+        return 4;
+    }
+    if !measure(2, 9, 4, 0, 96, 262144) {
+        return 5;
+    }
+    if !measure(3, 8, 3, 3, 16384, 16384) {
+        return 6;
+    }
+    if !measure(4, 18, 3, 3, 8, 65536) {
+        return 7;
+    }
+    0
+}

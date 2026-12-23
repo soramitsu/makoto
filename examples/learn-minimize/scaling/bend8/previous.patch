@@ -1,0 +1,260 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -884,36 +884,28 @@
+         }
+         let mut extend_fit = false;
+         // A narrow first window can hide a rough surface. Recheck a
+-        // productive joint move after a full probe setback. Distinguish
+-        // one isolated win from several measurements confirming one low.
+-        let (reversal, confirmed) = if log.len() == Self::RECHECK
++        // productive joint move if at most one subsequent measurement
++        // beats the first window's low and a full probe setback appears.
++        let reversal = log.len() == Self::RECHECK
+             && dimension <= Self::DELAYED
+             && gain > peak.saturating_mul(2)
+             && !strong_fit
+-        {
+-            let early = &window[..Self::WINDOW - (3 + BLOCK + 2)];
+-            let low = early.iter().map(|p| p.value).min()?;
+-            let high = early.iter().map(|p| p.value).max()?;
+-            let recent = &log[Self::WINDOW..];
+-            if high - low <= peak.saturating_mul(4)
+-                && recent
++            && {
++                let best = log[..Self::WINDOW].iter().map(|p| p.value).min()?;
++                let recent = &log[Self::WINDOW..];
++                recent
+                     .iter()
+                     .any(|p| p.value.saturating_sub(initial) > peak)
+-            {
+-                let best = log[..Self::WINDOW].iter().map(|p| p.value).min()?;
+-                let isolated = recent.iter().filter(|p| p.value < best).nth(1).is_none();
+-                // Ending the first window at its low can make
+-                // several later samples look productive even when only
+-                // one sets a record. Keep half the winning displacement.
+-                let confirmed =
+-                    !isolated && early.last()?.value == best && Self::records(best, recent) == 1;
+-                (isolated || confirmed, confirmed)
+-            } else {
+-                (false, false)
+-            }
+-        } else {
+-            (false, false)
+-        };
++                    && recent.iter().filter(|p| p.value < best).nth(1).is_none()
++                    && {
++                        // Do not retry an earlier projection that exhausted
++                        // its probes on a coarse integer grid.
++                        let early = &window[..Self::WINDOW - (3 + BLOCK + 2)];
++                        let low = early.iter().map(|p| p.value).min()?;
++                        let high = early.iter().map(|p| p.value).max()?;
++                        high - low <= peak.saturating_mul(4)
++                    }
++            };
+         let mut follow_winner = if sparse || reversal {
+             true
+         } else if resumed {
+@@ -1067,10 +1059,9 @@
+             probes: [0; Self::PROBES],
+             // After most of a sweep, retain half the displacement from
+             // the midpoint. Earlier switches have sampled fewer axes.
+-            center: if follow_winner && !confirmed {
++            center: if follow_winner {
+                 Center::Measured(log.iter().enumerate().min_by_key(|(_, p)| p.value)?.0)
+-            } else if confirmed
+-                || resumed
++            } else if resumed
+                 || stalled
+                 || slowing
+                 || (log.len() == Self::RECOVERY && dimension <= Self::DELAYED)
+@@ -1084,7 +1075,7 @@
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+-            directions: if trapped_corner || confirmed {
++            directions: if trapped_corner {
+                 Self::RECOVERY_DIRECTIONS
+             } else if resumed {
+                 Self::LONG_CYCLE
+@@ -1201,34 +1192,15 @@
+             {
+                 self.signs.clear();
+                 let mut drops = [0u64; 2 * Self::PROBES];
+-                // At the box midpoint, every axis has the same two endpoints.
+-                // Sum odd weights per column, then apply the common difference.
+-                if matches!(self.center, Center::Measured(0)) {
+-                    let mid = span.div_ceil(2);
+-                    let high = (mid + step).min(span);
+-                    let low = mid.saturating_sub(step);
+-                    base = u128::from(high) * (spans.len() as u128).pow(2);
+-                    for (j, (&column, choices)) in
+-                        self.columns.iter().zip(&mut self.narrow).enumerate()
+-                    {
+-                        let column = column as usize;
+-                        *choices = [(high << Self::PROBES) | u64::from(Self::SIGNS[column]), low];
+-                        drops[column] += (2 * j + 1) as u64;
+-                    }
+-                    for w in &mut drops {
+-                        *w *= high - low;
+-                    }
+-                } else {
+-                    for (j, ((&v, &column), choices)) in inputs.zip(&mut self.narrow).enumerate() {
+-                        let column = column as usize;
+-                        let x = v as u64;
+-                        let hi = (x + step).min(span);
+-                        let lo = x.saturating_sub(step);
+-                        *choices = [(hi << Self::PROBES) | u64::from(Self::SIGNS[column]), lo];
+-                        let weight = (2 * j + 1) as u64;
+-                        base += u128::from(hi * weight);
+-                        drops[column] += (hi - lo) * weight;
+-                    }
++                for (j, ((&v, &column), choices)) in inputs.zip(&mut self.narrow).enumerate() {
++                    let column = column as usize;
++                    let x = v as u64;
++                    let hi = (x + step).min(span);
++                    let lo = x.saturating_sub(step);
++                    *choices = [(hi << Self::PROBES) | u64::from(Self::SIGNS[column]), lo];
++                    let weight = (2 * j + 1) as u64;
++                    base += u128::from(hi * weight);
++                    drops[column] += (hi - lo) * weight;
+                 }
+                 for (pair, drop) in contributions.iter_mut().zip(drops.chunks_exact(2)) {
+                     pair[0] = u128::from(drop[1]).wrapping_neg();
+@@ -1376,12 +1348,6 @@
+                 && best >= self.start - n
+                 && fit.value > midpoint.midpoint(log[best].value)
+             {
+-                // If the last local trial set a record, the uphill
+-                // probes give little support for leaving it altogether.
+-                if best + 1 == self.start {
+-                    self.center = Self::between(fit, &log[best]);
+-                    return Some(Self::REGROUP);
+-                }
+                 let initial = low(&log[..3]);
+                 let joint = low(&log[3 + BLOCK..5 + BLOCK]);
+                 let gain = initial.saturating_sub(joint);
+@@ -1447,22 +1413,6 @@
+             self.center = Self::between(fit, &log[best]);
+             return Some(recovery);
+         }
+-        // If three entire batches lost to the midpoint while the
+-        // second and third fits set records, the probes alone give
+-        // poor guidance. On a later reversal, keep the measured winner.
+-        if self.batch == 6
+-            && rows.len() == self.batch * width
+-            && first_low > midpoint
+-            && rows[n].value > midpoint
+-            && low(&rows[width..2 * width - 1]) > midpoint
+-            && low(&rows[2 * width..3 * width - 1]) > midpoint
+-            && rows[2 * width - 1].value < prior
+-            && rows[3 * width - 1].value < rows[2 * width - 1].value
+-            && fit.value > rows[5 * width - 1].value
+-        {
+-            self.center = Center::Measured(best);
+-            return Some(Self::DELAYED_REGROUP);
+-        }
+         let deferred = usize::from(self.blend_after.is_some());
+         if first_low <= prior
+             || first_low >= midpoint
+@@ -1500,28 +1450,9 @@
+                 && fit.value - prior < midpoint - first_low)
+                 .then_some(recovery);
+         }
+-        if deferred != 0 {
++        if deferred != 0 || second_low >= first_low {
+             return None;
+         }
+-        // The best probe weakened across two equally sparse
+-        // batches. Trust the fits if the third beat all its probes
+-        // and the preview and fourth fit continued the improvement.
+-        if self.batch == Self::PREVIEW_BATCH + 1
+-            && second_low > first_low
+-            && wins(first) <= 2
+-            && wins(second) == wins(first)
+-            && rows[2 * n].value < prior
+-            && rows[3 * n + 1].value < rows[2 * n].value
+-            && rows[3 * n + 1].value < low(&rows[2 * n + 1..3 * n + 1])
+-            && log[Self::RECHECK - 1].value < rows[3 * n + 1].value
+-            && fit.value < log[Self::RECHECK - 1].value
+-            && best + 1 == log.len()
+-        {
+-            return Some(Self::DELAYED_REGROUP);
+-        }
+-        if second_low >= first_low {
+-            return None;
+-        }
+         let second_fit = rows[2 * n].value;
+         let third = &rows[2 * n + 1..3 * n + 1];
+         let third_low = low(third);
+@@ -1547,24 +1478,6 @@
+             }
+         }
+         if self.batch == Self::PREVIEW_BATCH {
+-            // Support grew after a sparse start. The second probes
+-            // caught the local winner one batch before the fits did.
+-            // Use a longer cycle if support is still sparse and the
+-            // probes lead. Refresh sooner if the probes fall back.
+-            if support < n / 4
+-                && second_low < prior
+-                && second_fit > prior
+-                && third_fit < prior
+-                && wins(second) > support
+-                && wins(third) > wins(second)
+-            {
+-                if wins(third) <= n / 4 && third_low < second_low && third_low < third_fit {
+-                    return Some(Self::LONG_CYCLE);
+-                }
+-                if second_low < third_fit && third_fit < third_low {
+-                    return Some(Self::RECOVERY_DIRECTIONS);
+-                }
+-            }
+             return None;
+         }
+         // Look for improving fits against worsening probe winners
+@@ -2050,26 +1963,6 @@
+                     stride: 0.15,
+                     period: Self::WINDOW,
+                 }
+-            } else {
+-                Self::RECOVERY_DIRECTIONS
+-            };
+-            return;
+-        }
+-        // After frequent early records the last two productive windows
+-        // can differ sharply in gain despite a declining record count.
+-        // Keep half the displacement. When the larger gain came first,
+-        // refresh the signs sooner to break the subsequent stall.
+-        if wins[1] >= few
+-            && wins[3] >= few
+-            && wins[4] >= 2
+-            && wins[4] < wins[3]
+-            && wins[5] == 0
+-            && gains[3].min(gains[4]) < peak / 2
+-            && gains[3].max(gains[4]) > peak
+-        {
+-            self.center = Self::between(&log[0], &log[best]);
+-            self.directions = if gains[4] > peak {
+-                Self::DELAYED_REGROUP
+             } else {
+                 Self::RECOVERY_DIRECTIONS
+             };
+@@ -2678,7 +2571,7 @@
+             self.rows += 1;
+             let x = if self.uniform_word && self.signs.is_empty() {
+                 let bit = 1u64 << row;
+-                let pick = move |[tagged, lo]: [u64; 2]| {
++                let pick = |[tagged, lo]: [u64; 2]| {
+                     if tagged & bit == 0 {
+                         (tagged >> Self::PROBES) as u128
+                     } else {
+@@ -2687,9 +2580,7 @@
+                 };
+                 let (groups, tail) = self.narrow.as_chunks::<8>();
+                 let mut x = Vec::with_capacity(self.narrow.len());
+-                // Capture the row mask by value through both closures
+-                // so the inner loop can keep it in a register.
+-                x.extend(groups.iter().flat_map(move |g| g.map(pick)));
++                x.extend(groups.iter().flat_map(|g| g.map(pick)));
+                 x.extend(tail.iter().copied().map(pick));
+                 x
+             } else if self.uniform_word {

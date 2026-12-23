@@ -1,0 +1,273 @@
+// The provider offers just one type of label, the final whole word.
+// Audit actual byte diversity online, without iterating a byte domain.
+#[derive(Copy)]
+struct Seen { bits: [u64; 4], count: usize }
+
+struct Ledger {
+    calls: usize, grid: usize, search: usize, checks: usize, stopped: bool,
+    a: Seen, b: Seen, y: Seen, payload: [Seen; WIDTH], maximum: usize,
+}
+
+fn empty_ledger() -> Ledger {
+    let none = Seen { bits: [0; 4], count: 0 };
+    Ledger { calls: 0, grid: 0, search: 0, checks: 0, stopped: false,
+             a: none, b: none, y: none, payload: [none; WIDTH], maximum: 0 }
+}
+
+fn include_byte(seen: &mut Seen, raw: u64) -> usize {
+    if raw > 255 { return 256; }
+    let high = (raw / 64) as% usize;
+    if high >= 4 { return 256; }
+    let bit = 1u64 <<% ((raw % 64) as% u32);
+    if seen.bits[high] & bit == 0 {
+        seen.bits[high] = seen.bits[high] | bit;
+        seen.count = seen.count +% 1;
+    }
+    seen.count
+}
+
+fn ask(book: &mut Ledger, row: &[u64; FIELDS]) -> u32 {
+    if book.stopped || book.calls >= MAX_TRAIN_ROWS { book.stopped = true; return 0; }
+    let a = KEY_A;
+    let b = KEY_B;
+    let y = AUX;
+    let mut n = 0usize;
+    if a < FIELDS { n = include_byte(&mut book.a, row[a]); }
+    if b < FIELDS { n = include_byte(&mut book.b, row[b]); }
+    if y < FIELDS { n = include_byte(&mut book.y, row[y]); }
+    for j in 0usize..WIDTH {
+        let col = BASE +% j;
+        if col >= FIELDS { book.stopped = true; return 0; }
+        n = include_byte(&mut book.payload[j], row[col]);
+        if n > book.maximum { book.maximum = n; }
+    }
+    if book.maximum >= 256 || book.a.count >= 256 || book.b.count >= 256 ||
+       book.y.count >= 256 { book.stopped = true; return 0; }
+    book.calls = book.calls +% 1;
+    answer_label(&row)
+}
+
+fn in_array(col: usize) -> bool { col >= BASE && col -% BASE < WIDTH }
+
+// Build a legal object in a given input class. Altering the free bytes
+// never overwrites either key. The selected array element is unknown.
+fn prepare(row: &mut [u64; FIELDS], cell: usize, z: usize, y: usize) {
+    for i in 0usize..WIDTH {
+        let col = BASE +% i;
+        if col < FIELDS { row[col] = z as u64; }
+    }
+    let a = KEY_A;
+    let b = KEY_B;
+    let aux = AUX;
+    if a < FIELDS { row[a] = ((cell / MOD_B) *% DIV_A) as u64; }
+    if b < FIELDS { row[b] = ((cell % MOD_B) *% DIV_B) as u64; }
+    if aux < FIELDS { row[aux] = y as u64; }
+}
+
+fn uniform(book: &mut Ledger, cell: usize, z: usize, y: usize) -> u32 {
+    let mut row = training_row(book.calls);
+    prepare(&mut row, cell, z, y);
+    ask(&mut book, &row)
+}
+
+#[derive(Copy)]
+struct Contrast { lo: usize, hi: usize, y: usize, left: u32, right: u32 }
+
+fn blank_contrast() -> Contrast {
+    Contrast { lo: 0, hi: 0, y: 0, left: 0, right: 0 }
+}
+
+// Convert sampled words to forward differences on both axes in place.
+fn differences(model: &mut Model) {
+    for order in 1usize..5 {
+        for j in 0usize..5 {
+            for rev in 0usize..5 {
+                let i = 4usize -% rev;
+                let k = j *% 5 +% i;
+                if i >= order && i <= DEGREE && k < 25 && k >= 1 {
+                    model.weights[k] = model.weights[k] -% model.weights[k - 1];
+                }
+            }
+        }
+    }
+    // A unary response has only one measured row.
+    if AUX == FIELDS { return; }
+    for order in 1usize..5 {
+        for i in 0usize..5 {
+            for rev in 0usize..5 {
+                let j = 4usize -% rev;
+                let k = j *% 5 +% i;
+                if j >= order && j <= DEGREE && k < 25 && k >= 5 {
+                    model.weights[k] = model.weights[k] -% model.weights[k - 5];
+                }
+            }
+        }
+    }
+}
+
+// A class that selects one of the fixed keys can hide every free-byte
+// change. Try successive input classes until a real contrast is found.
+// The grid covers the polynomial degree, including mixed terms. A guard
+// contributes its own final-answer query even on a constant background.
+fn calibrate(model: &mut Model, book: &mut Ledger) -> Contrast {
+    let mut pair = blank_contrast();
+    let start = coordinate(0, GATE_Z);
+    for cell in 0usize..WIDTH {
+        model.weights = [0; 25];
+        model.jump = 0;
+        for j in 0usize..5 {
+            if j > DEGREE || (AUX == FIELDS && j > 0) { break; }
+            let y = coordinate(j, GATE_Y);
+            let mut first = 0u32;
+            for i in 0usize..5 {
+                if i > DEGREE { break; }
+                let z = coordinate(i, GATE_Z);
+                let value = uniform(&mut book, cell, z, y);
+                if book.stopped { return blank_contrast(); }
+                let k = j *% 5 +% i;
+                if k < 25 { model.weights[k] = value; }
+                if i == 0 { first = value; }
+                if first != value && pair.left == pair.right {
+                    pair = Contrast { lo: start, hi: z, y: y, left: first, right: value };
+                }
+            }
+        }
+        differences(&mut model);
+        if GATE_Z < 256 && GATE_Y < 256 {
+            let hit = uniform(&mut book, cell, GATE_Z, GATE_Y);
+            let miss = uniform(&mut book, cell, start, GATE_Y);
+            if book.stopped { return blank_contrast(); }
+            model.jump = hit -% response(&model, GATE_Z, GATE_Y);
+            if hit != miss {
+                pair = Contrast { lo: start, hi: GATE_Z, y: GATE_Y, left: miss, right: hit };
+            }
+        }
+        if pair.left != pair.right { return pair; }
+    }
+    pair
+}
+
+// Include a second rank even at degree zero. When the first value
+// itself activates the guard, we need a value that switches it off.
+fn key_rank_count(degree: usize) -> usize {
+    if degree == 0 { 2usize } else { degree +% 1 }
+}
+
+// With no change under a uniform intervention the selected byte must
+// be a key inside the array. Ask only if their predicted answers differ.
+// Use max(2,d+1) consecutive ranks per key, plus the equality point.
+// The other key is held fixed, so no product of key ranges is needed.
+fn tied_key(model: &Model, book: &mut Ledger, cell: usize) -> usize {
+    let a = KEY_A;
+    let b = KEY_B;
+    if !in_array(a) && !in_array(b) { return WIDTH; }
+    if !in_array(b) { return a -% BASE; }
+    if !in_array(a) { return b -% BASE; }
+    if a >= FIELDS || b >= FIELDS { return WIDTH; }
+    for side in 0usize..2 {
+        let col = if side == 0 { a } else { b };
+        let div = if side == 0 { DIV_A } else { DIV_B };
+        let modulus = if side == 0 { MOD_A } else { MOD_B };
+        let group = if side == 0 { cell / MOD_B } else { cell % MOD_B };
+        if col >= FIELDS || div == 0 || modulus == 0 { return WIDTH; }
+        let step = if div == 1 { modulus } else { 1usize };
+        let count = key_rank_count(DEGREE);
+        for i in 0usize..6 {
+            if i > count { break; }
+            let mut value = group *% div +% i *% step;
+            if i == count { value = GATE_Z; }
+            if value > 255 || value / div % modulus != group { continue; }
+            for j in 0usize..6 {
+                let mut y = coordinate(j, GATE_Y);
+                if j > DEGREE { y = GATE_Y; }
+                if y > 255 || (AUX == FIELDS && j != 0) { break; }
+                let mut row = training_row(book.calls);
+                prepare(&mut row, cell, 0, y);
+                row[col] = value as u64;
+                let left = response(&model, row[a] as% usize, y);
+                let right = response(&model, row[b] as% usize, y);
+                if left != right {
+                    let word = ask(&mut book, &row);
+                    if word == left { return a -% BASE; }
+                    if word == right { return b -% BASE; }
+                    return WIDTH;
+                }
+                if j > DEGREE { break; }
+            }
+        }
+    }
+    // Equivalent responses throughout this class, e.g. when neither
+    // candidate can ever satisfy an exception's equality condition.
+    a -% BASE
+}
+
+// Check a proposed column, then alternate on either side of it.
+// Every accepted column needs a matching final answer. A single pooled
+// allowance covers all classes, even if the guesses are poor.
+fn locate_free(book: &mut Ledger, cell: usize, cursor: usize, pair: Contrast) -> usize {
+    for offset in 0usize..WIDTH {
+        let distance = (offset +% 1) / 2;
+        let delta = if offset % 2 == 0 { distance } else { WIDTH -% distance };
+        let slot = (cursor +% delta) % WIDTH;
+        let col = BASE +% slot;
+        if col >= FIELDS || col == KEY_A || col == KEY_B { continue; }
+        if book.search >= 2 *% WIDTH { return WIDTH; }
+        let mut row = training_row(book.calls);
+        prepare(&mut row, cell, pair.lo, pair.y);
+        row[col] = pair.hi as u64;
+        let answer = ask(&mut book, &row);
+        if book.stopped { return WIDTH; }
+        book.search = book.search +% 1;
+        if answer == pair.right { return slot; }
+        if answer != pair.left { return WIDTH; }
+    }
+    WIDTH
+}
+
+fn fit(model: &mut Model, book: &mut Ledger) -> u8 {
+    if WIDTH < 2 || WIDTH > 128 || BASE >= FIELDS || WIDTH > FIELDS -% BASE ||
+       MOD_A *% MOD_B != WIDTH || DEGREE > 4 || KEY_A >= FIELDS ||
+       KEY_A == KEY_B || KEY_A == AUX || (KEY_B < FIELDS && KEY_B == AUX) ||
+       in_array(AUX) { return 1; }
+    let pair = calibrate(&mut model, &mut book);
+    book.grid = book.calls;
+    if book.stopped { return 2; }
+    if pair.left == pair.right { return 3; }
+    let mut cursor = 0usize;
+    let mut previous = 0usize;
+    for cell in 0usize..WIDTH {
+        let low = uniform(&mut book, cell, pair.lo, pair.y);
+        let high = uniform(&mut book, cell, pair.hi, pair.y);
+        if book.stopped { return 2; }
+        let mut slot = WIDTH;
+        if low == high {
+            slot = tied_key(&model, &mut book, cell);
+        } else if low == pair.left && high == pair.right {
+            slot = locate_free(&mut book, cell, cursor, pair);
+        }
+        if book.stopped { return 2; }
+        if slot >= WIDTH { return 4; }
+        model.slots[cell] = slot;
+        // Use the last observed spacing only to order the next search.
+        // Inference uses individual learned entries, with no stride rule.
+        let spacing = if cell == 0 { 1usize } else { (slot +% WIDTH -% previous) % WIDTH };
+        cursor = (slot +% spacing) % WIDTH;
+        previous = slot;
+    }
+    // Check an independent background with distinct payload values.
+    for cell in 0usize..WIDTH {
+        let mut row = training_row(book.calls);
+        prepare(&mut row, cell, 0, (37 *% cell +% 71) % 251);
+        for j in 0usize..WIDTH {
+            let col = BASE +% j;
+            if col < FIELDS && col != KEY_A && col != KEY_B {
+                row[col] = ((73 *% j +% 97 *% cell +% 51) % 251) as u64;
+            }
+        }
+        let word = ask(&mut book, &row);
+        if book.stopped { return 2; }
+        book.checks = book.checks +% 1;
+        if predict(&model, &row) != word { return 5; }
+    }
+    0
+}

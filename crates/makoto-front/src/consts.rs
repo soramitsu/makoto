@@ -13,7 +13,7 @@ mod functions;
 
 use crate::codes;
 use crate::env::{Ctx, Def, Env, Lazy};
-use crate::types::{int_ty, Pos};
+use crate::types::{arithmetic_operand, int_ty, operator_note, Pos};
 use makoto_base::{Diagnostic, Span};
 use makoto_core::{BoundId, IntTy, MachineOp, Spec, SpecBinOp, SpecKind, SpecPattern, Ty, TypeId};
 use makoto_syntax::ast::{self, BinaryOp, CastKind, ExprKind, IntBound, PatternKind, UnaryOp};
@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum CValue {
     Unit,
     Bool(bool),
-    /// A machine integer (its type is the type the value is used at).
+    /// An executable integer (its type is the type the value is used at).
     Int(BigInt),
     Variant(u32),
     Struct(Vec<CValue>),
@@ -150,6 +150,10 @@ pub(crate) fn bit_not(t: IntTy, a: &BigInt) -> BigInt {
     from_bits(t, &(x ^ mask))
 }
 
+/// One short constant expression such as `1 << 4_000_000_000` could otherwise occupy half a
+/// gigabyte while the compiler runs. The bound applies to compile-time evaluation only.
+const MAX_CONST_SHIFT_BITS: u64 = 1 << 26;
+
 /// Evaluator of constant expressions for one constant (or array length).
 pub(crate) struct ConstEval<'e, 'a> {
     pub env: &'e mut Env<'a>,
@@ -272,7 +276,7 @@ impl<'a> Env<'a> {
             }
             Ty::Unit => Spec::new(SpecKind::Unit, Ty::Unit, span),
             Ty::Bool => Spec::new(SpecKind::Bool(matches!(v, CValue::Bool(true))), Ty::Bool, span),
-            Ty::Int(_) => {
+            Ty::Int(_) | Ty::BigInt | Ty::BigUint => {
                 let n = match v {
                     CValue::Int(n) => n.to_string(),
                     _ => "0".into(),
@@ -430,7 +434,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
     fn synth(&mut self, e: &ast::Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::ByteString(s) => Some(Ty::byte_array(s.bytes.len() as u32)),
-            ExprKind::Int(l) => l.suffix.map(|s| Ty::Int(int_ty(s))),
+            ExprKind::Int(l) => l.suffix.map(crate::types::suffix_ty),
             ExprKind::Bool(_) => Some(Ty::Bool),
             ExprKind::Unit => Some(Ty::Unit),
             ExprKind::Paren(x) => self.synth(x),
@@ -571,22 +575,8 @@ impl<'e, 'a> ConstEval<'e, 'a> {
     }
 
     fn int_literal(&mut self, l: &ast::IntLit, negative: bool, expected: Option<&Ty>, span: Span) -> R<(Ty, CValue)> {
-        let t = match l.suffix {
-            Some(s) => int_ty(s),
-            None => match expected.map(|t| self.env.strip(t)) {
-                Some(Ty::Int(t)) => t,
-                _ => IntTy::I32,
-            },
-        };
-        let mut v: BigInt = l.value.parse().map_err(|_| ())?;
-        if negative {
-            v = -v;
-        }
-        if !in_range(t, &v) {
-            self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{}`", if negative { "-" } else { "" }, l.text, t));
-            return Err(());
-        }
-        Ok((Ty::Int(t), CValue::Int(v)))
+        let (ty, value) = self.env.integer_literal(l, negative, expected, span, false)?;
+        Ok((ty, CValue::Int(value)))
     }
 
     fn eval(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> R<(Ty, CValue)> {
@@ -629,6 +619,12 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 }
                 let (t, v) = self.eval(operand, expected)?;
                 let base = self.env.strip(&t);
+                if base == Ty::BigInt {
+                    return Ok((base, match v {
+                        CValue::Int(n) => CValue::Int(-n),
+                        _ => CValue::Unknown,
+                    }));
+                }
                 let Ty::Int(it) = base else {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_OPERANDS, span, format!("cannot negate a value of type `{ts}`"));
@@ -656,7 +652,8 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 match (&base, v) {
                     (Ty::Bool, CValue::Bool(b)) => Ok((Ty::Bool, CValue::Bool(!b))),
                     (Ty::Int(it), CValue::Int(n)) => Ok((base.clone(), CValue::Int(bit_not(*it, &n)))),
-                    (Ty::Bool | Ty::Int(_), _) => Ok((base, CValue::Unknown)),
+                    (Ty::BigInt, CValue::Int(n)) => Ok((base, CValue::Int(-n - 1))),
+                    (Ty::Bool | Ty::Int(_) | Ty::BigInt, _) => Ok((base, CValue::Unknown)),
                     _ => {
                         let ts = self.env.ty_str(&t);
                         self.err(codes::BAD_OPERANDS, span, format!("cannot apply `!` to a value of type `{ts}`"));
@@ -667,29 +664,29 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             ExprKind::Binary { op, lhs, rhs, .. } => self.binary(*op, lhs, rhs, expected, span),
             ExprKind::Cast { expr, kind, ty, .. } => {
                 let to = self.env.resolve_type(self.cx, ty)?;
-                let Ty::Int(it) = to else {
+                if !matches!(to, Ty::Int(_) | Ty::BigInt | Ty::BigUint) {
                     self.err(codes::BAD_CAST, ty.span, "casts are integer-to-integer only");
                     return Err(());
-                };
-                let (t, v) = self.eval(expr, None)?;
-                if self.env.machine_int(&t).is_none() {
+                }
+                let (t, v) = self.eval(expr, to.is_big().then_some(&to))?;
+                let base = self.env.strip(&t);
+                if !matches!(base, Ty::Int(_) | Ty::BigInt | Ty::BigUint) {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_CAST, expr.span, format!("casts are integer-to-integer only; the operand has type `{ts}`"));
                     return Err(());
                 }
-                match v {
-                    CValue::Int(n) => match kind {
-                        CastKind::AsWrap => Ok((to, CValue::Int(wrap(it, &n)))),
-                        CastKind::As => {
-                            if in_range(it, &n) {
-                                Ok((to, CValue::Int(n)))
-                            } else {
-                                Ok((to, self.domain(span, &format!("value {n} is out of the range of `{it}`"))?))
-                            }
-                        }
-                    },
-                    _ => Ok((to, CValue::Unknown)),
+                if *kind == CastKind::AsWrap && (to.is_big() || base.is_big()) {
+                    self.err(codes::BAD_CAST, span, "wrapping casts require machine integers");
+                    return Err(());
                 }
+                let CValue::Int(n) = v else { return Ok((to, CValue::Unknown)) };
+                let value = match to {
+                    Ty::Int(it) if *kind == CastKind::AsWrap => CValue::Int(wrap(it, &n)),
+                    Ty::Int(it) if !in_range(it, &n) => self.domain(span, &format!("value {n} is out of the range of `{it}`"))?,
+                    Ty::BigUint if n.is_negative() => self.domain(span, "negative value converted to BigUint")?,
+                    _ => CValue::Int(n),
+                };
+                Ok((to, value))
             }
             ExprKind::Array(xs) => {
                 let et = match expected {
@@ -1037,7 +1034,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                     return Err(());
                 }
                 let ordered = !matches!(op, BinaryOp::Eq | BinaryOp::Ne);
-                if ordered && !matches!(sa, Ty::Int(_)) {
+                if ordered && !matches!(sa, Ty::Int(_) | Ty::BigInt | Ty::BigUint) {
                     let x = self.env.ty_str(&ta);
                     self.err(codes::BAD_OPERANDS, span, format!("ordered comparison of non-integers (`{x}`)"));
                     return Err(());
@@ -1066,46 +1063,74 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 Ok((Ty::Bool, CValue::Bool(r)))
             }
             BinaryOp::Shl | BinaryOp::Shr | BinaryOp::ShlWrap => {
-                let hint = expected.map(|t| self.env.strip(t)).filter(|t| matches!(t, Ty::Int(_)));
+                let hint = expected.map(|t| self.env.strip(t)).filter(|t| arithmetic_operand(t, op));
                 let t = self.synth(lhs).or(hint).unwrap_or(Ty::Int(IntTy::I32));
                 let (ta, a) = self.eval(lhs, Some(&t))?;
-                let Ty::Int(it) = self.env.strip(&ta) else {
+                let base = self.env.strip(&ta);
+                if !arithmetic_operand(&base, op) {
                     let x = self.env.ty_str(&ta);
-                    self.err(codes::BAD_OPERANDS, span, format!("cannot shift a value of type `{x}`"));
+                    let note = operator_note(&base, op);
+                    self.err(codes::BAD_OPERANDS, span, format!("cannot shift a value of type `{x}`{note}"));
                     return Err(());
-                };
+                }
                 let b = self.eval_at(rhs, &Ty::Int(IntTy::U32))?;
-                self.int_op(op, it, a, b, span)
+                self.int_op(op, base, a, b, span)
             }
             _ => {
-                let hint = expected.map(|t| self.env.strip(t)).filter(|t| matches!(t, Ty::Int(_)));
+                let hint = expected.map(|t| self.env.strip(t)).filter(|t| arithmetic_operand(t, op));
                 let t = self.synth(lhs).or_else(|| self.synth(rhs)).map(|t| self.env.strip(&t)).or(hint).unwrap_or(Ty::Int(IntTy::I32));
                 let (ta, a) = self.eval(lhs, Some(&t))?;
                 let sa = self.env.strip(&ta);
                 let (tb, b) = self.eval(rhs, Some(&sa))?;
                 let sb = self.env.strip(&tb);
-                let Ty::Int(it) = sa else {
+                if !arithmetic_operand(&sa, op) {
                     let x = self.env.ty_str(&ta);
-                    self.err(codes::BAD_OPERANDS, span, format!("operator `{}` needs machine integer operands, not `{x}`", op.as_str()));
+                    let note = operator_note(&sa, op);
+                    self.err(codes::BAD_OPERANDS, span, format!("operator `{}` is not defined on operands of type `{x}`{note}", op.as_str()));
                     return Err(());
-                };
+                }
                 if sb != sa {
                     let (x, y) = (self.env.ty_str(&ta), self.env.ty_str(&tb));
                     self.err(codes::BAD_OPERANDS, span, format!("operands of `{}` have different types `{x}` and `{y}` (there are no implicit conversions)", op.as_str()));
                     return Err(());
                 }
-                self.int_op(op, it, a, b, span)
+                self.int_op(op, sa, a, b, span)
             }
         }
     }
 
-    fn int_op(&mut self, op: BinaryOp, it: IntTy, a: CValue, b: CValue, span: Span) -> R<(Ty, CValue)> {
-        match (a, b) {
-            (CValue::Int(x), CValue::Int(y)) => match exec_binop(op, it, &x, &y) {
-                Ok(v) => Ok((Ty::Int(it), CValue::Int(v))),
-                Err(why) => Ok((Ty::Int(it), self.domain(span, why)?)),
+    fn int_op(&mut self, op: BinaryOp, ty: Ty, a: CValue, b: CValue, span: Span) -> R<(Ty, CValue)> {
+        let (CValue::Int(x), CValue::Int(y)) = (a, b) else { return Ok((ty, CValue::Unknown)) };
+        let result = match ty {
+            Ty::Int(it) => exec_binop(op, it, &x, &y),
+            Ty::BigInt | Ty::BigUint => match op {
+                BinaryOp::Add => Ok(x + y),
+                BinaryOp::Sub if ty == Ty::BigUint && x < y => Err("BigUint subtraction underflow"),
+                BinaryOp::Sub => Ok(x - y),
+                BinaryOp::Mul => Ok(x * y),
+                BinaryOp::Div | BinaryOp::Rem if y.is_zero() => Err("division by zero"),
+                BinaryOp::Div => Ok(x / y),
+                BinaryOp::Rem => Ok(x % y),
+                BinaryOp::BitAnd => Ok(x & y),
+                BinaryOp::BitOr => Ok(x | y),
+                BinaryOp::BitXor => Ok(x ^ y),
+                BinaryOp::Shl | BinaryOp::Shr => {
+                    let k = u32::try_from(&y).expect("checked u32 shift count");
+                    if op == BinaryOp::Shr {
+                        Ok(x >> k)
+                    } else if !x.is_zero() && x.bits() + u64::from(k) > MAX_CONST_SHIFT_BITS {
+                        Err("a shift result too large to evaluate at compile time")
+                    } else {
+                        Ok(x << k)
+                    }
+                }
+                _ => unreachable!("checked arbitrary-precision operator"),
             },
-            _ => Ok((Ty::Int(it), CValue::Unknown)),
+            _ => unreachable!("checked integer operand"),
+        };
+        match result {
+            Ok(v) => Ok((ty, CValue::Int(v))),
+            Err(why) => Ok((ty, self.domain(span, why)?)),
         }
     }
 }
@@ -1185,8 +1210,8 @@ impl SpecEval<'_, '_> {
             SpecKind::Int(s) => SVal::Int(s.parse().map_err(|_| "bad literal")?),
             SpecKind::Bool(b) => SVal::Bool(*b),
             SpecKind::Unit => SVal::Unit,
-            SpecKind::IntMin(t) => SVal::Int(big(IntTy::min(*t))),
-            SpecKind::IntMax(t) => SVal::Int(big(IntTy::max(*t))),
+            SpecKind::IntMin(t) => SVal::Int(t.min_big()),
+            SpecKind::IntMax(t) => SVal::Int(t.max_big()),
             SpecKind::Lift(x) => self.eval(x)?,
             SpecKind::Coerce(x) => {
                 let v = self.eval(x)?;
@@ -1248,6 +1273,14 @@ impl SpecEval<'_, '_> {
                         }
                     }
                 }
+            }
+            SpecKind::BigBits(op, args) => {
+                let xs: Vec<BigInt> = args.iter().map(|a| self.int(a)).collect::<Result<_, _>>()?;
+                let a = xs.first().ok_or("bitwise operation without operands")?;
+                if *op == MachineOp::Shl && xs.get(1).and_then(ToPrimitive::to_u64).is_none_or(|k| a.bits() + k > MAX_CONST_SHIFT_BITS) {
+                    return Err("a shift result too large to evaluate at compile time".into());
+                }
+                SVal::Int(makoto_core::big_bits(*op, a, xs.get(1)).ok_or("invalid arbitrary-precision bitwise operation")?)
             }
             SpecKind::Machine(op, t, args) => {
                 let xs: Vec<BigInt> = args.iter().map(|a| self.int(a)).collect::<Result<_, _>>()?;

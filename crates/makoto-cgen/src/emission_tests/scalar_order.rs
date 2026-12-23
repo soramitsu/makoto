@@ -56,6 +56,81 @@ fn definition(source: &str) -> (String, String) {
     entries.pop_first().unwrap()
 }
 
+const FLAGGED: &str = r#"
+pub fn compare(a: u8, b: i32, c: u64, x: u8, y: i32, z: u64) -> u8 {
+    if a < x { return 0; }
+    if a > x { return 2; }
+    if b < y { return 0; }
+    if b > y { return 2; }
+    if c < z { return 0; }
+    if c > z { 2 } else { 1 }
+}
+"#;
+
+#[test]
+fn flag_order_accepts_boolean_heads_and_preserves_every_byte_rank() {
+    let (name, code) = definition(FLAGGED);
+    let (short, pair) = definition(
+        &FLAGGED
+            .replace("compare", "short")
+            .replace("b: i32, ", "")
+            .replace("y: i32, ", "")
+            .replace("if b < y { return 0; }", "")
+            .replace("if b > y { return 2; }", ""),
+    );
+    run(
+        "flag-order",
+        &format!(
+            r#"
+        {code}
+        {pair}
+        fn main() {{
+            for a in 0..=255u8 {{ for x in 0..=255u8 {{
+                assert_eq!({name}(a,0,0,x,-1,1).cmp(&1), (a,0,0).cmp(&(x,-1,1)));
+            }} }}
+            let mut ranks = vec![];
+            for a in [false,true] {{ for b in [i32::MIN,-1,0,1,i32::MAX] {{
+                for c in [0,1,1<<63,u64::MAX] {{ ranks.push((a,b,c)); }}
+            }} }}
+            for &(a,b,c) in &ranks {{ for &(x,y,z) in &ranks {{
+                let order = flag_order_{name}(a,b,c,x,y,z);
+                assert_eq!(order, (a,b,c).cmp(&(x,y,z)));
+                assert_eq!(order, {name}(a.into(),b,c,x.into(),y,z).cmp(&1));
+                assert_eq!(flag_order_{short}(a,c,x,z), (a,c).cmp(&(x,z)));
+            }} }}
+        }}
+    "#
+        ),
+    );
+}
+
+#[test]
+fn flag_order_requires_the_complete_lexicographic_chain() {
+    for (from, to) in [
+        ("a < x", "x < a"),
+        ("a > x", "a >= x"),
+        ("a: u8", "a: i8"),
+        ("b < y", "b < b"),
+        ("b > y", "y > b"),
+        ("return 0;", "return 1;"),
+        ("return 2;", "return 0;"),
+        ("c < z", "c <= z"),
+        ("c > z", "z > c"),
+        ("{ 2 }", "{ 0 }"),
+        ("{ 1 }", "{ 2 }"),
+        ("if a < x", "if b == 0 { return 1; } if a < x"),
+    ] {
+        let src = FLAGGED.replace(from, to);
+        let src = if to == "a: i8" {
+            src.replace("x: u8", "x: i8")
+        } else {
+            src
+        };
+        let (_, code) = definition(&src);
+        assert!(!code.contains("pub fn flag_order_"), "{code}");
+    }
+}
+
 #[test]
 fn direct_ordering_agrees_with_the_rank_bias_and_excludes_folded_keys() {
     for (ty, source, bias) in [

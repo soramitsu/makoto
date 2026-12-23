@@ -38,6 +38,98 @@ fn returns(stmt: &Stmt, value: Operand) -> bool {
     stmt.kind == Return { value: Some(value) }
 }
 
+// Two records passed as (flag, keys..., flag, keys...). A bool supplies
+// precisely 0 or 1 for a leading byte. Arbitrary bytes still use the
+// original export, where 1 and 2 need not compare equal.
+pub(super) struct Flagged(Vec<IntTy>);
+
+pub(super) fn flagged(f: &Func, body: &[Stmt]) -> Option<Flagged> {
+    let n = f.params.len();
+    let width = n / 2;
+    // Rust implements tuple ordering through arity twelve.
+    if !(2..=12).contains(&width)
+        || width * 2 != n
+        || f.ret != Ty::Int(IntTy::U8)
+        || body.len() != 2 * n + 1
+        || f.locals.len() != body.len()
+        || f.params
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.local.index() != i || p.mode != ParamMode::Value)
+    {
+        return None;
+    }
+    let byte = |v| int(v, IntTy::U8);
+    let result = LocalId((2 * n) as u32);
+    let mut fields = Vec::with_capacity(width);
+    for i in 0..width {
+        let Ty::Int(t) = f.locals[i].ty else {
+            return None;
+        };
+        if t.is_wide() || (i == 0 && t != IntTy::U8) || f.locals[width + i].ty != Ty::Int(t) {
+            return None;
+        }
+        fields.push(t);
+        let a = Copy(LocalId(i as u32));
+        let b = Copy(LocalId((width + i) as u32));
+        let [lt, low, gt, high] = &body[4 * i..4 * i + 4] else {
+            return None;
+        };
+        let less = LocalId((n + 2 * i) as u32);
+        let more = LocalId(less.0 + 1);
+        let ([ret], []) = arms(low, less)? else {
+            return None;
+        };
+        if binary(lt, BinOp::Lt, a.clone(), b.clone())? != less
+            || !returns(ret, byte(0))
+            || binary(gt, BinOp::Gt, a, b)? != more
+        {
+            return None;
+        }
+        match arms(high, more)? {
+            ([hi], [eq])
+                if i + 1 == width && bind(hi, result, byte(2)) && bind(eq, result, byte(1)) => {}
+            ([hi], []) if i + 1 < width && returns(hi, byte(2)) => {}
+            _ => return None,
+        }
+    }
+    returns(body.last()?, Copy(result)).then_some(Flagged(fields))
+}
+
+impl Flagged {
+    pub(super) fn emit(&self, code: &mut Code, name: &str) {
+        let width = self.0.len();
+        let args = self
+            .0
+            .iter()
+            .cycle()
+            .take(2 * width)
+            .enumerate()
+            .map(|(i, t)| {
+                let ty = if i % width == 0 { "bool" } else { t.name() };
+                format!("v{i}: {ty}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        code.line("#[inline(always)]");
+        code.line("#[allow(dead_code, clippy::too_many_arguments)]");
+        code.begin(&format!(
+            "pub fn flag_order_{name}({args}) -> ::core::cmp::Ordering"
+        ));
+        // Preserve the native tuple comparison, including the short path
+        // for unequal leading flags. Independent comparisons can induce
+        // eager payload loads even when the flags decide the result.
+        let tuple = |start| {
+            (start..start + width)
+                .map(|i| format!("v{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        code.line(format!("({}).cmp(&({}))", tuple(0), tuple(width)));
+        code.end();
+    }
+}
+
 // Reverse only the low half of an unsigned range, leaving the high half
 // unchanged. Check all destinations as well as the exact split and limit.
 fn reversed_half(block: &[Stmt], input: LocalId, base: u32, ty: IntTy) -> Option<LocalId> {

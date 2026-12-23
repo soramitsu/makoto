@@ -1,0 +1,388 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+fn fixed(x: i64) -> Band {
+    Band { lo: x, hi: x }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+fn start() -> Sample {
+    Sample { first: 0, last: 0, value: fixed(0) }
+}
+fn correct(log: &[Sample], path: &[Visit], sensor: &[Band], m: Model, want: usize) -> bool {
+    if want == 0 {
+        return m.status == 1;
+    }
+    m.status == 2 && m.states == want && wander::check(&log, &path, &sensor, m)
+}
+
+// Five-row variant of the independent table oracle from stream/bench.
+// No orbit normalization, representative delays or interval packing.
+fn contains(b: Band, v: i64) -> bool {
+    b.lo <= v && v <= b.hi
+}
+
+fn generates(log: &[Sample], n: usize, table: usize, labels: usize) -> bool
+    requires 1 <= n && n <= 3 && log.len() == 5
+{
+    let mut next = [0usize; 3];
+    let mut emit = [0i64; 3];
+    let mut x = table;
+    let mut y = labels;
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        next[j] = x % n;
+        emit[j] = if y % 2 == 0 { 0i64 } else { 1i64 };
+        x = x / n;
+        y = y / 2;
+        j = j + 1;
+    }
+    if !contains(log[0].value, emit[0]) {
+        return false;
+    }
+    let mut active = [true, false, false];
+    let mut i = 1usize;
+    while i < 5
+        invariant 1 <= i && i <= 5
+        decreases 5 - i
+    {
+        let mut reached = [false; 3];
+        let mut s = 0usize;
+        while s < n
+            invariant s <= n
+            decreases n - s
+        {
+            if active[s] {
+                let mut state = s;
+                let mut t = 0usize;
+                while t < log[i].last
+                    invariant t <= log[i].last && state < n
+                    decreases log[i].last - t
+                {
+                    let to = next[state];
+                    if to >= n {
+                        return false;
+                    }
+                    state = to;
+                    t = t + 1;
+                    if t >= log[i].first && contains(log[i].value, emit[state]) {
+                        reached[state] = true;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if !reached[0] && !reached[1] && !reached[2] {
+            return false;
+        }
+        active[0] = reached[0];
+        active[1] = reached[1];
+        active[2] = reached[2];
+        i = i + 1;
+    }
+    true
+}
+
+fn minimum(log: &[Sample]) -> usize
+    requires log.len() == 5
+{
+    let mut n = 1usize;
+    while n <= 3
+        invariant 1 <= n && n <= 4
+        decreases 4 - n
+    {
+        let tables = if n == 1 { 1usize } else if n == 2 { 4usize } else { 27usize };
+        let labels = if n == 1 { 2usize } else if n == 2 { 4usize } else { 8usize };
+        let mut table = 0usize;
+        while table < tables
+            invariant table <= tables
+            decreases tables - table
+        {
+            let mut bits = 0usize;
+            while bits < labels
+                invariant bits <= labels
+                decreases labels - bits
+            {
+                if generates(&log, n, table, bits) {
+                    return n;
+                }
+                bits = bits + 1;
+            }
+            table = table + 1;
+        }
+        n = n + 1;
+    }
+    0
+}
+
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+
+// For each five-row log and cap, all conclusive decisions must agree
+// with exhaustive transition and label tables. Resolve every unknown
+// separately. Fixed times must never need a fallback.
+fn compare(bands: usize, gaps: usize) -> usize {
+    let mut log = [start(); 5];
+    let mut x = bands;
+    let mut y = gaps;
+    let mut rigid = true;
+    let mut i = 0usize;
+    while i < 5
+        invariant i <= 5
+        decreases 5 - i
+    {
+        let z = if x % 3 == 0 {
+            fixed(0)
+        } else if x % 3 == 1 {
+            fixed(1)
+        } else {
+            Band { lo: 0, hi: 1 }
+        };
+        x = x / 3;
+        let mut lo = 0usize;
+        let mut hi = 0usize;
+        if i > 0 {
+            let kind = y % 3;
+            y = y / 3;
+            lo = if kind == 1 { 2usize } else { 1usize };
+            hi = if kind == 0 { 1usize } else { 2usize };
+            if lo != hi {
+                rigid = false;
+            }
+        }
+        log[i] = Sample { first: lo, last: hi, value: z };
+        i = i + 1;
+    }
+    let best = minimum(&log);
+    let mut cap = 1usize;
+    let mut misses = 0usize;
+    let mut path = [blank(); 5];
+    let mut tab = [fixed(1); 3];
+    let mut mem = [0usize; 15];
+    while cap <= 3
+        invariant 1 <= cap && cap <= 4 && misses < cap
+        decreases 4 - cap
+    {
+        let want = if best <= cap { best } else { 0usize };
+        let m = layer::learn(&log, &mut path, &mut tab[0..cap], &mut mem, true, [], [], none());
+        if m.status == 3 {
+            if rigid {
+                return usize::MAX;
+            }
+            misses = misses + 1;
+            let solved = layer::finish(
+                &log,
+                &mut path,
+                &mut tab[0..cap],
+                &mut mem,
+                4096,
+                [],
+                [],
+                none(),
+            );
+            if !correct(&log, &path, &tab[0..cap], solved, want) {
+                return usize::MAX;
+            }
+        } else if !correct(&log, &path, &tab[0..cap], m, want) {
+            return usize::MAX;
+        }
+        let base = layer::learn(&log, &mut path, &mut tab[0..cap], &mut mem, false, [], [], none());
+        if base.status == 3 {
+            if rigid {
+                return usize::MAX;
+            }
+        } else if !correct(&log, &path, &tab[0..cap], base, want) {
+            return usize::MAX;
+        }
+        cap = cap + 1;
+    }
+    misses
+}
+example compare(3, 0) admits 0;
+example compare(13, 40) admits 0;
+fn all() -> usize {
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < 19683
+        invariant i <= 19683
+        decreases 19683 - i
+    {
+        let q = compare(i % 243, i / 243);
+        if q > 3 || total > usize::MAX - q {
+            return usize::MAX;
+        }
+        total = total + q;
+        i = i + 1;
+    }
+    total
+}
+// An exact calibration prefix fixes the orbit and its emissions.
+// After a masked middle, ask for two zeros in succession (impossible),
+// or for zero then one (an early fit for the reference search).
+fn prepare(log: &mut [Sample], cap: usize, yes: bool)
+    requires 2 <= cap && cap <= 3 && log.len() >= 6
+    ensures log.len() == old(log).len()
+{
+    let n = log.len();
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && log.len() == n
+        decreases n - i
+    {
+        let mut r = Sample {
+            first: 1,
+            last: usize::MAX,
+            value: Band { lo: i64::MIN, hi: i64::MAX },
+        };
+        if i == 0 {
+            r = start();
+        } else if i <= cap {
+            r = Sample { first: 1, last: 1, value: fixed((i % cap) as i64) };
+        } else if i == n - 2 {
+            r = Sample { first: 1, last: usize::MAX, value: fixed(0) };
+        } else if i == n - 1 {
+            r = Sample { first: 1, last: 1, value: fixed(if yes { 1i64 } else { 0i64 }) };
+        }
+        log[i] = r;
+        i = i + 1;
+    }
+}
+fn attempts(log: &[Sample], cap: usize, want: usize, dp: bool) -> usize
+    requires log.len() <= 24 && cap <= 3
+{
+    let mut path = [blank(); 24];
+    let mut tab = [fixed(0); 3];
+    let mut mem = [0usize; 72];
+    let n = log.len();
+    let mut m = Model { status: 0, states: 0, entry: 0, tried: 0 };
+    if dp {
+        m = layer::learn(&log, &mut path[0..n], &mut tab[0..cap], &mut mem, true, [], [], none());
+    } else {
+        m = ticket::learn(
+            &log,
+            &mut path[0..n],
+            &mut tab[0..cap],
+            &mut mem[0..n],
+            1000000,
+            true,
+            [],
+            [],
+            none(),
+        );
+    }
+    if !correct(&log, &path[0..n], &tab[0..cap], m, want) {
+        return usize::MAX;
+    }
+    m.tried
+}
+fn control(yes: bool) -> bool {
+    let mut log = [start(); 8];
+    prepare(&mut log, 2, yes);
+    let want = if yes { 2usize } else { 0usize };
+    attempts(&log, 2, want, false) != usize::MAX && attempts(&log, 2, want, true) != usize::MAX
+}
+example control(true) admits true;
+example control(false) admits true;
+
+// Measure batches of the same number of solves within a batch type.
+// Every repetition checks the decision and validates positive answers.
+fn elapsed(log: &[Sample], cap: usize, want: usize, dp: bool, count: usize, expected: usize) -> i64
+    requires log.len() <= 24 && cap <= 3
+    uses time
+{
+    let begin = os_steady_ms();
+    let mut k = 0usize;
+    while k < count
+        invariant k <= count
+        decreases count - k
+    {
+        if attempts(&log, cap, want, dp) != expected {
+            return -1;
+        }
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+fn num(t: usize)
+    uses io
+{
+    print_uint(t as u64);
+    print_str(" ");
+}
+fn measure(n: usize, cap: usize, yes: bool, left: usize, right: usize) -> bool
+    requires 6 <= n && n <= 24 && 2 <= cap && cap <= 3
+    uses io, time
+{
+    let mut log = [start(); 24];
+    prepare(&mut log[0..n], cap, yes);
+    let want = if yes { cap } else { 0usize };
+    let baseline = attempts(&log[0..n], cap, want, false);
+    let current = attempts(&log[0..n], cap, want, true);
+    if baseline == usize::MAX || current == usize::MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let mut x = 0i64;
+        let mut y = 0i64;
+        if i % 2 == 0 {
+            x = elapsed(&log[0..n], cap, want, false, left, baseline);
+            y = elapsed(&log[0..n], cap, want, true, right, current);
+        } else {
+            y = elapsed(&log[0..n], cap, want, true, right, current);
+            x = elapsed(&log[0..n], cap, want, false, left, baseline);
+        }
+        if x <= 0 || y <= 0 {
+            return false;
+        }
+        num(n);
+        num(cap);
+        num(want);
+        num(i);
+        num(baseline);
+        num(current);
+        num(left);
+        num(right);
+        print_int(x);
+        print_str(" ");
+        print_int(y);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    let misses = all();
+    if misses == usize::MAX {
+        return 1;
+    }
+    print_str("unknown ");
+    print_uint(misses as u64);
+    println();
+    if !measure(19, 2, false, 16, 32768) {
+        return 2;
+    }
+    if !measure(14, 3, false, 64, 32768) {
+        return 3;
+    }
+    if !measure(19, 2, true, 65536, 32768) {
+        return 4;
+    }
+    0
+}

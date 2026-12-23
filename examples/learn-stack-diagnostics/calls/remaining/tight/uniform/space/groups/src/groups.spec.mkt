@@ -1,0 +1,68 @@
+use space::Case;
+use space::Report;
+
+// Cumulative, exclusive ends. Case.end and Case.at are relative
+// to the beginning of their own group's samples.
+#[derive(Copy)]
+pub struct Span {
+    pub id: usize,
+    pub rows: usize,
+    pub samples: usize,
+}
+pub spec fn rows(s: Seq<Span>, i: int) -> int {
+    if 0 < i && i <= s.len() { s[i - 1].rows as int } else { 0 }
+}
+pub spec fn samples(s: Seq<Span>, i: int) -> int {
+    if 0 < i && i <= s.len() { s[i - 1].samples as int } else { 0 }
+}
+pub spec fn matched(
+    expected: Seq<usize>,
+    s: Seq<Span>,
+    ids: Seq<usize>,
+    c: Seq<Case>,
+    t: Seq<usize>,
+    r: Report,
+    g: int,
+    q: int,
+) -> bool {
+    0 <= g
+        && g < s.len()
+        && g < expected.len()
+        && s[g].id == expected[g]
+        && (g > 0 ==> expected[g - 1] < expected[g])
+        && 0 <= rows(s, g)
+        && rows(s, g) < s[g].rows
+        && s[g].rows <= c.len()
+        && s[g].rows <= ids.len()
+        && 0 <= samples(s, g)
+        && samples(s, g) < s[g].samples
+        && s[g].samples <= t.len()
+        && space::exact(
+            ids.subrange(rows(s, g), s[g].rows as int),
+            c.subrange(rows(s, g), s[g].rows as int),
+            t.subrange(samples(s, g), s[g].samples as int),
+            r,
+            q,
+        )
+}
+pub fn inspect(
+    expected: &[usize],
+    spans: &[Span],
+    ids: &[usize],
+    c: &[Case],
+    t: &[usize],
+    out: &mut [Report],
+    ghost group: int,
+    ghost query: int,
+) -> bool
+    ensures out.len() == old(out).len()
+    ensures result
+        ==> spans.len() > 0
+            && spans.len() == expected.len()
+            && spans.len() == out.len()
+            && ids.len() == c.len()
+    ensures result ==> rows(spans, spans.len()) == c.len() && samples(spans, spans.len()) == t.len()
+    ensures result && 0 <= group && group < spans.len()
+        ==> matched(expected, spans, ids, c, t, out[group], group, query);
+example inspect([], [], [], [], [], [] => [], 0, 0) admits false;
+example inspect([5], [], [], [], [], [] => [], 0, 0) forbids true;

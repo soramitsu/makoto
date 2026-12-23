@@ -89,6 +89,38 @@ function to its record encoder and designs balanced training examples.
 It can also learn scalar conversions from paired observations for the
 lexicographic predictor.
 
+[Helpers and indexed reads](paths/README.md) follows local function calls,
+immutable bindings and array subscripts through the record encoder. It
+generates a mixture of structured and pseudorandom examples and learns
+projections for a standalone predictor.
+
+[Periodic byte lookups](routing/README.md) gives each read a distinct
+value and learns which input byte supplies each answer. It uses two
+generated examples per payload to learn the selector and mapping.
+
+[Grouped probes](probes/README.md) learns classes from observed responses
+and measures simultaneous changes to fit a local quadratic model. Each
+coordinate may affect both class membership and the numerical answer.
+
+[Indexed reads](traces/README.md) observes the address during training
+and covers each local byte domain completely. A frozen model combines
+the learned address and response tables, including rare joint effects.
+
+[Learning from final answers](partitions/README.md) extracts input
+groups, a polynomial degree bound and optional equality conditions.
+It learns the routing and joint response from whole-word labels without
+tracing the index or covering entire byte domains.
+
+[Redacted programs](templates/README.md) parses the index and response
+expressions and removes operator identities and literal placements.
+Final answers on generated objects determine a consistent assignment,
+including for mixed keys and nested conditional expressions.
+
+[Lookup synthesis](synthesis/README.md) keeps expression structure and
+literal inventories inside source analysis. A separate solver learns
+response regions and routing programs from the layout and 4N + 192
+final answers on locally generated records.
+
 ## Binding the data source
 
 Include these private source fragments in the module that owns the

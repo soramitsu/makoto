@@ -8,18 +8,23 @@ from unittest.mock import patch
 
 import numpy as np
 
+import bend8
 import continuation
 import crossing
 import fourlate
+import horizon5
 import ninth
 import paired
 import plateau
 import rebound
 import recall
 import reconsider
+import range14
 import rescue
+import ridge6
 import stalls
 import sweep
+import trough7
 import turns
 import twins
 import wide
@@ -74,6 +79,17 @@ class RecorderTests(unittest.TestCase):
                              ("instances:" + group, 16, 640, i))
         self.assertEqual(sparse.get_problem_by_function_dimension_instance(16, 320, 70),
                          ("instances:70,2300", 16, 320, 70))
+
+    def test_long_scattered_instance_lists_are_split_before_calling_coco(self):
+        ids = ridge6.studies()["extension640"][2]
+        self.assertGreater(len(",".join(map(str, ids))), 200)
+        with patch.object(paired.benchmark.cocoex, "Suite", side_effect=lambda _, group, opts: group):
+            selections = paired.InstanceSuites(ids, "function_indices: 16").by_instance
+        self.assertEqual(set(selections), set(ids))
+        for i, group in selections.items():
+            values = group.removeprefix("instances:")
+            self.assertLessEqual(len(values), 160)
+            self.assertIn(str(i), values.split(","))
 
     def test_shared_grid_and_exact_thresholds(self):
         class Objective:
@@ -632,6 +648,126 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(sum(int(r["better_prefixes"]) for r in after.values()), 8_103)
         self.assertEqual(sum(int(r["better_prefixes"]) for r in extended[1].values()), 22_439)
         self.assertEqual(extended[1][640, 16, 20088]["n50"], "1047")
+
+    def test_wide_reviews_recover_all_fourteen_without_delaying_previous_hits(self):
+        with redirect_stdout(io.StringIO()):
+            before, after = range14.audit()
+            extended = range14.extensions(range14.ROOT, (before, after))
+        self.assert_preserved(before, after)
+        self.assert_preserved(*extended)
+        self.assertEqual(len(after), 6_600)
+        changes = {k for k, row in after.items() if int(row["better_prefixes"])}
+        self.assertEqual(changes, range14.MISSES)
+        self.assertEqual(wide.missed(before, False) - wide.missed(after, False), changes)
+        self.assertEqual(wide.missed(after, False), {(640, 16, i) for i in
+                                                   (2806, 2807, 2869, 20328, 20363)})
+        self.assertFalse(wide.missed(after, True))
+        self.assertEqual(sum(int(after[k]["n50"]) for k in changes), 11_379)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in after.values()), 23_667)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in extended[1].values()), 52_339)
+
+    def test_five_recoveries_preserve_previous_hits_and_unseen_results(self):
+        with redirect_stdout(io.StringIO()):
+            before, after = horizon5.audit()
+            extended = range14.extensions(horizon5.ROOT, (before, after), reader=horizon5.read)
+        follow_up = horizon5.read(horizon5.ROOT, "extension-fresh")
+        self.assert_preserved(before, after)
+        self.assert_preserved(*extended)
+        self.assert_preserved(*follow_up)
+        self.assertEqual(len(after), 7_000)
+        changes = {k: int(row["n50"]) for k, row in after.items() if int(row["better_prefixes"])}
+        self.assertEqual(changes, {
+            (640, 16, 2806): 608, (640, 16, 2807): 828, (640, 16, 2869): 877,
+            (640, 16, 20328): 800, (640, 16, 20363): 877,
+        })
+        self.assertEqual(wide.missed(before, False) - wide.missed(after, False), changes.keys())
+        self.assertEqual(wide.missed(after, False), {(640, 16, i) for i in horizon5.FOLLOW_UP})
+        self.assertEqual(wide.missed(after, True), {(640, 16, 20445)})
+        self.assertEqual(wide.missed(follow_up[1], True), {(640, 16, 20445)})
+        self.assertEqual(sum(int(r["calls"]) for r in after.values()), 10_752_000)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in after.values()), 8_487)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in extended[1].values()), 18_727)
+        self.assertFalse(any(int(r["better_prefixes"]) for r in follow_up[1].values()))
+
+    def test_seven_recoveries_keep_both_rejected_pilot_cases_unchanged(self):
+        with redirect_stdout(io.StringIO()):
+            before, after = trough7.audit()
+            extended = range14.extensions(trough7.ROOT, (before, after), reader=trough7.read)
+        self.assert_preserved(before, after)
+        self.assert_preserved(*extended)
+        self.assertEqual(len(after), 7_800)
+        changes = {k: int(row["n50"]) for k, row in after.items() if int(row["better_prefixes"])}
+        self.assertEqual(changes, {
+            (640, 16, 2919): 860, (640, 16, 2956): 642, (640, 16, 2986): 710,
+            (640, 16, 20414): 642, (640, 16, 20433): 778, (640, 16, 20445): 472,
+            (640, 16, 20487): 710,
+        })
+        self.assertEqual(wide.missed(before, False) - wide.missed(after, False), changes.keys())
+        self.assertEqual(wide.missed(before, True) - wide.missed(after, True), {(640, 16, 20445)})
+        self.assertEqual(wide.missed(after, True), {(320, 16, 20670)})
+        self.assertEqual(sum(int(r["calls"]) for r in after.values()), 11_980_800)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in after.values()), 12_606)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in extended[1].values()), 26_942)
+        for instance in (3038, 3056):
+            row = extended[1][640, 16, instance]
+            self.assertEqual((row["calls"], int(row["better_prefixes"])), ("4096", 0))
+        for name in ("extra320", "extra640"):
+            follow_up = trough7.read(trough7.ROOT, name)
+            self.assert_preserved(*follow_up)
+            self.assertFalse(any(int(r["better_prefixes"]) for r in follow_up[1].values()))
+
+    def test_eight_recoveries_and_earlier_window_controls(self):
+        with redirect_stdout(io.StringIO()):
+            before, after = bend8.audit()
+            extended = range14.extensions(bend8.ROOT, (before, after), reader=bend8.read)
+        self.assert_preserved(before, after)
+        self.assert_preserved(*extended)
+        self.assertEqual(len(after), 8_200)
+        self.assertEqual(wide.missed(after, False), {(640, 16, i) for i in bend8.FOLLOW_UP})
+        self.assertEqual(wide.missed(after, True), {(640, 16, 20776)})
+        follow_up = bend8.read(bend8.ROOT, "extra640")
+        self.assert_preserved(*follow_up)
+        self.assertEqual(wide.missed(follow_up[1], True), {(640, 16, 20776)})
+        hits = {key: int(after[key]["n50"]) for key in bend8.MISSES}
+        self.assertEqual(hits, {
+            (320, 16, 20670): 315, (640, 16, 3117): 710, (640, 16, 3134): 693,
+            (640, 16, 3182): 809, (640, 16, 20509): 761, (640, 16, 20527): 812,
+            (640, 16, 20571): 894, (640, 16, 20648): 863,
+        })
+        self.assertEqual(wide.missed(before, False) - wide.missed(after, False), hits.keys())
+        self.assertEqual(wide.missed(before, True) - wide.missed(after, True), {(320, 16, 20670)})
+        self.assertEqual(sum(hits.values()), 5_857)
+        self.assertEqual(sum(int(r["calls"]) for r in after.values()), 12_595_200)
+        self.assertEqual(sum(int(after[k]["better_prefixes"]) for k in hits), 13_343)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in extended[1].values()), 30_751)
+        self.assertEqual(len(extended[1]), 40)
+        for key in ((320, 16, 861), (640, 16, 1830)):
+            self.assertEqual(int(extended[1][key]["better_prefixes"]), 0)
+
+    def test_six_recoveries_and_repeated_corner_setbacks(self):
+        with redirect_stdout(io.StringIO()):
+            before, after = ridge6.audit()
+            extended = range14.extensions(ridge6.ROOT, (before, after), reader=ridge6.read)
+        self.assert_preserved(before, after)
+        self.assert_preserved(*extended)
+        self.assertEqual(len(after), 8_600)
+        self.assertEqual(wide.missed(after, False), {(640, 16, i) for i in ridge6.FOLLOW_UP})
+        self.assertFalse(wide.missed(after, True))
+        self.assert_preserved(*ridge6.read(ridge6.ROOT, "extra640"))
+        hits = {key: int(after[key]["n50"]) for key in ridge6.MISSES}
+        self.assertEqual(hits, {
+            (640, 16, 3202): 826, (640, 16, 3237): 877, (640, 16, 3297): 557,
+            (640, 16, 20763): 659, (640, 16, 20776): 536, (640, 16, 20799): 574,
+        })
+        self.assertEqual(sum(hits.values()), 4_029)
+        self.assertEqual(wide.missed(before, False) - wide.missed(after, False), hits.keys())
+        self.assertEqual(wide.missed(before, True) - wide.missed(after, True), {(640, 16, 20776)})
+        self.assertEqual(sum(int(r["calls"]) for r in after.values()), 13_209_600)
+        self.assertEqual(sum(int(after[k]["better_prefixes"]) for k in hits), 10_561)
+        self.assertEqual(len(extended[1]), 48)
+        self.assertEqual(sum(int(r["better_prefixes"]) for r in extended[1].values()), 22_849)
+        for key in ((640, 16, 2045), (640, 16, 2205), (320, 16, 20670)):
+            self.assertEqual(int(extended[1][key]["better_prefixes"]), 0)
 
     def test_wide_study_controls(self):
         with redirect_stdout(io.StringIO()):

@@ -15,6 +15,41 @@ const SNAPSHOT: &str = "s2_18b_env_snapshot";
 const STREAM: &str = "s2_25_stream_dropped_on_error_path";
 const MAIN: &str = "src/main.mkt";
 
+#[test]
+fn carried_uint_distinguishes_a_carry_from_overflow() {
+    // An ordinary binary with no dependencies or capability grants.
+    let d = package_copy(&acceptance("settlement"), "uint-carry");
+    let path = d.path().join(MAIN);
+    fs::write(
+        &path,
+        r#"use std::uint::U256;
+use std::uint::checked_add;
+use std::uint::from_u128;
+
+fn main() {
+    let one = from_u128(1);
+    let max = U256 { hi: u128::MAX, lo: u128::MAX };
+    let overflow = checked_add(max, one);
+    assert overflow == None;
+    match checked_add(from_u128(u128::MAX), one) {
+        Some(n) => {
+            assert n.hi == 1;
+            assert n.lo == 0;
+        }
+        None => { assert false; }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let run = kamotsu_without_lean(d.path(), &["run"]);
+    assert_eq!(run.code, 0, "{}", run.summary());
+
+    edit(&path, "overflow == None", "overflow != None");
+    let line = line_of(&path, "assert overflow");
+    open_exactly(d.path(), &[open(Item::Is("main"), "assert", MAIN, line)]);
+}
+
 /// Check the real function or lemma before changing one operation or premise.
 /// A failed parse or a different unproved contract cannot pass this control.
 fn check_chain_mutation(
@@ -280,14 +315,24 @@ fn owned_string_examples_and_copy_contracts_replay() {
 
 #[test]
 fn owned_string_release_verifies_and_rebuilds_every_witness() {
-    check_owned_library_release("text", "makoto_text", 206);
+    check_library_release("text", "makoto_text", 206, &["alloc"]);
 }
 
 // Coverage alone cannot catch missing examples on a public method. Build
 // the standalone library so its own specification policy is enforced.
 #[test]
 fn owned_table_release_verifies_and_rebuilds_every_witness() {
-    check_owned_library_release("collections", "makoto_collections", 1617);
+    check_library_release("collections", "makoto_collections", 1617, &["alloc"]);
+}
+
+#[test]
+fn uint_release_verifies_and_rebuilds_every_witness_without_capabilities() {
+    check_library_release("uint", "makoto_uint", 974, &[]);
+}
+
+#[test]
+fn bigint_release_verifies_and_rebuilds_every_witness() {
+    check_library_release("bigint", "makoto_bigint", 194, &["alloc"]);
 }
 
 #[test]
@@ -320,18 +365,20 @@ fn owned_table_examples_distinguish_collisions_and_previous_values() {
     }
 }
 
-fn check_owned_library_release(module: &str, name: &str, expected: usize) {
-    let source = Dir::new("owned-release");
+fn check_library_release(module: &str, name: &str, expected: usize, capabilities: &[&str]) {
+    let source = Dir::new("std-release");
     let pkg = source.path();
     copy_package(&repo().join("std").join(module), pkg);
-    let policy = write_policy(pkg, &["alloc"], None);
+    let policy = write_policy(pkg, capabilities, None);
     let (ofuda, library) = released_and_verified(pkg, name, policy);
-    let denied = kamotsu_without_lean(pkg, &["verify", "--unreviewed", ofuda.to_str().unwrap(), library.to_str().unwrap()]);
-    assert_eq!(denied.code, 1, "{}", denied.summary());
-    assert!(denied.has_error("O0916"), "{}", denied.summary());
+    if !capabilities.is_empty() {
+        let denied = kamotsu_without_lean(pkg, &["verify", "--unreviewed", ofuda.to_str().unwrap(), library.to_str().unwrap()]);
+        assert_eq!(denied.code, 1, "{}", denied.summary());
+        assert!(denied.has_error("O0916"), "{}", denied.summary());
+    }
 
     // Rebuild from sources and the lock alone. No previous release or evidence cache.
-    let clean = Dir::new("owned-locked");
+    let clean = Dir::new("std-locked");
     copy_package(pkg, clean.path());
     let run = kamotsu_without_lean(clean.path(), &["build", "--locked", "--release", "--unreviewed"]);
     assert_eq!(run.code, 0, "{}", run.summary());

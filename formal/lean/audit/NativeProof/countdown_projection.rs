@@ -64,6 +64,7 @@ pub fn agrees()->bool {
         K::If(a.clone(),b.clone(),c.clone()),K::Struct(TypeId(0),vec![call(0),call(1),call(2)]),
         K::SeqLit(vec![call(0),call(1),call(2)]),K::Array(vec![call(0),call(1),call(2)]),
         K::Machine(MachineOp::BitNot,IntTy::U8,vec![call(0),call(1),call(2)]),
+        K::BigBits(MachineOp::BitXor,vec![call(0),call(1),call(2)]),
         K::Call(SpecFnId(2),vec![call(0),call(1)])] {cases.push((node(k),vec![0,1,2]));}
     let mut scoped=binder(8);
     scoped.range=Some(Box::new((call(0),call(1))));

@@ -352,7 +352,7 @@ def main():
         (root / "minimize.rs").write_bytes(original)
         gaps = {}
         for name, rows, path in [
-            ("baseline", baseline, build(root, "baseline", root, files=("minimize.rs",))),
+            ("baseline", baseline, build(root, "baseline", root)),
             ("blocks", blocks, build(root, "blocks", args.previous)),
         ]:
             benchmark.initialize(path)

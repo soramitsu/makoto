@@ -265,7 +265,7 @@ fn stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries() {
                 _ => 200,
             })
         };
-        let bounds = [120; 16];
+        let bounds = [120; 20];
         let run = minimize(&bounds, 14, Some(1), cost).unwrap();
         assert_eq!((run.stop, run.value), (Stop::Target, 1));
         assert_eq!(cost(&run.input), Ok(1));
@@ -277,8 +277,8 @@ fn stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries() {
 
 #[test]
 fn large_local_changes_keep_probes_near_the_incumbent_after_failed_steps() {
-    let run = minimize(&[120; 16], 14, None, |x| {
-        Ok(if x == [60; 16] { 1 } else { 101 })
+    let run = minimize(&[120; 20], 14, None, |x| {
+        Ok(if x == [60; 20] { 1 } else { 101 })
     })
     .unwrap();
     let last = &run.model.observations().last().unwrap().input;
@@ -402,8 +402,8 @@ fn rough_search_keeps_each_measured_coordinate_improvement() {
 #[test]
 fn joint_steps_follow_small_cost_differences_near_the_type_maximum() {
     let target = u128::MAX - 2_000;
-    let center: Vec<u128> = [20, 80].repeat(8);
-    let run = minimize(&[100; 16], 24, Some(target), |x| {
+    let center: Vec<u128> = [20, 80].repeat(10);
+    let run = minimize(&[100; 20], 30, Some(target), |x| {
         let error = x
             .iter()
             .zip(&center)
@@ -505,7 +505,7 @@ fn offset_sweep_reuses_the_corner_only_while_measuring_contrasts() {
 }
 
 #[test]
-fn resuming_the_local_fit_preserves_the_greedy_winner_and_prefix() {
+fn leaving_a_stalled_sweep_preserves_the_greedy_winner_and_prefix() {
     let span = 1u128 << 40;
     let center = span / 2;
     let cost = |x: &[u128]| {
@@ -524,15 +524,10 @@ fn resuming_the_local_fit_preserves_the_greedy_winner_and_prefix() {
     assert_eq!(short.model.observations(), &rows[..256]);
     assert_eq!(long.input, short.input);
     assert_eq!(long.value, 9);
-    // The resumed fit can leave the winning boundary point.
-    assert_eq!(
-        rows[256]
-            .input
-            .iter()
-            .map(|v| v.abs_diff(center))
-            .sum::<u128>(),
-        span / 20
-    );
+    // Once the sweep stops paying, descend from a point elsewhere.
+    let moved = |x: &[u128]| x.iter().filter(|&&v| v != center).count();
+    assert!(rows[3..200].iter().all(|p| moved(&p.input) <= 8));
+    assert_eq!(moved(&rows[256].input), 40);
     assert_eq!(
         rows.iter().map(|p| &p.input).collect::<BTreeSet<_>>().len(),
         300
@@ -587,14 +582,23 @@ fn repeated_fine_probe_abandons_the_incomplete_direction() {
         Ok(u128::MAX - 1000 + penalty as u128)
     })
     .unwrap();
-    // Both radii round to one. A repeated downhill probe must trigger
-    // exploration followed by a fresh local group, with pinned axes intact.
-    let probes = &run.model.observations()[13..];
-    let fresh = probes.iter().position(|p| changed(&p.input) > 1).unwrap();
-    assert!(fresh < 17);
-    let next = &probes[fresh + 1].input;
-    assert_eq!(changed(next), 1);
-    assert!(next.contains(&11));
+    // Both radii round to one, so later groups repeat earlier probes. A
+    // joint step may only follow a complete set of fresh single-axis probes.
+    let axes = |x: &[u128]| -> BTreeSet<_> { (0..80).filter(|&j| x[j] != center[j]).collect() };
+    let rows: Vec<_> = run.model.observations()[3..]
+        .iter()
+        .map(|p| axes(&p.input))
+        .collect();
+    let mut joint = 0;
+    for (i, moved) in rows.iter().enumerate() {
+        if moved.len() > 1 && rows[i - 1].len() == 1 {
+            let probed: BTreeSet<_> = rows[i - 8..i].iter().flatten().copied().collect();
+            assert_eq!((moved.len(), moved), (8, &probed));
+            joint += 1;
+        }
+    }
+    assert!(joint >= 2);
+    assert!(rows.iter().flatten().all(|j| j % 2 == 0));
 }
 
 #[test]
@@ -1096,6 +1100,43 @@ fn strong_initial_step_requires_a_stall_before_midpoint_recovery() {
             .all(|p| p.input.iter().all(|&v| v.abs_diff(span / 2) == radius));
         assert_eq!(balanced, switches);
     }
+}
+
+#[test]
+fn equal_weighted_keys_preserve_distinct_rows_across_wraparound_and_growth() {
+    let mut model = Surrogate {
+        spans: vec![u128::MAX; 2],
+        observations: Vec::new(),
+    };
+    // Start in the last slot at every power of two up to 1024.
+    // Distinct pairs have the same weighted sum modulo 2^128.
+    let key = (0..4096u128)
+        .find(|&k| Visited::bucket(k, 1024) == 1023)
+        .unwrap();
+    let point = |n: u128| {
+        let y = key + n + 1;
+        [key.wrapping_sub(3 * y), y]
+    };
+    let mut seen = Visited::new(1);
+    for n in 0..257 {
+        let x = point(n);
+        assert_eq!(Visited::key(&x), key);
+        assert!(!seen.contains(&model, &x, key));
+        assert!(seen.insert(&model, &x, key));
+        model.observations.push(Observation {
+            input: x.to_vec(),
+            value: 1,
+            index: None,
+        });
+        // Duplicates at half load must leave the observation indices intact.
+        assert!(!seen.insert(&model, &x, key));
+    }
+    for n in (0..257).rev() {
+        let x = point(n);
+        assert!(seen.contains(&model, &x, key));
+        assert!(!seen.insert(&model, &x, key));
+    }
+    assert!(!seen.contains(&model, &point(257), key));
 }
 
 #[test]
@@ -1618,6 +1659,52 @@ fn sparse_reversals_use_the_measured_centers_after_four_batches() {
         &[(65, 990), (97, 992), (113, 995), (131, 989)],
         &[(81, 1000), (113, 992), (131, 979)],
     );
+}
+
+#[test]
+fn sparse_recovery_compares_measured_fits_across_a_deferred_center() {
+    let span = 1u128 << 48;
+    let d = 640;
+    for deferred in [false, true] {
+        let shift = usize::from(deferred);
+        let at = 166 - shift;
+        for (fourth, sixth, regroup) in [
+            (989, 985, true),
+            (988, 985, false), // Ties the fourth-batch preview.
+            (989, 990, false), // No gain over the first probe.
+            (989, 980, false), // Already caught up to the local winner.
+        ] {
+            let mut call = 0;
+            let run = minimize(&vec![span; d], at + 16, None, |_| {
+                call += 1;
+                let value = match call {
+                    1 => 1000,
+                    2..=13 => 1001,
+                    14 => 980,
+                    65 => 990,
+                    66 => 999,
+                    81 => 994,
+                    82 if !deferred => 998,
+                    n if n == 114 - shift => 987,
+                    n if n == 128 - shift => 988,
+                    n if n == 132 - shift => fourth,
+                    n if n == at => sixth,
+                    _ => 1002 + call % 7,
+                };
+                Ok(u128::MAX - 2000 + value as u128)
+            })
+            .unwrap();
+            let rows = run.model.observations();
+            let (radius, decay) = if regroup { (0.045, 4.) } else { (0.035, 2.) };
+            let step = (span as f64 * (radius / (1. + decay * 102. / d as f64))).round() as u128;
+            for (j, &center) in rows[at - 1].input.iter().enumerate() {
+                for row in &rows[at..] {
+                    let x = row.input[j];
+                    assert!(x == center.saturating_sub(step) || x == (center + step).min(span));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2705,6 +2792,863 @@ fn midpoint_probes_use_the_rate_of_records_before_a_delayed_start() {
             if scale != 0.035 {
                 assert_eq!(above, 8);
             }
+        }
+    }
+}
+
+#[test]
+fn rising_records_after_two_flat_windows_keep_half_the_displacement() {
+    for (second, third, fourth, sixth, quarters, radius) in [
+        (0, 0, 0, 4, 2, 0.045),
+        (0, 0, 1, 4, 2, 0.045),
+        (0, 0, 0, 3, 0, 0.035), // The final record counts tied.
+        (1, 0, 0, 4, 0, 0.035), // One record interrupted the stall.
+        (0, 1, 0, 4, 0, 0.035),
+    ] {
+        let run = delayed_windows(&[(second, 1), (third, 1), (fourth, 1), (3, 5), (sixth, 6)]);
+        check_delayed_probes(&run, quarters, radius);
+    }
+}
+
+#[test]
+fn a_shorter_recovery_step_must_leave_room_for_the_second_batch() {
+    let d = 640;
+    for span in [15u128, 1 << 48] {
+        let mut call = 0;
+        let run = minimize(&vec![span; d], 289, None, |_| {
+            call += 1;
+            Ok(match call {
+                1 => 10000,
+                2..=11 => 10100,
+                12 => 9850,
+                13 => 10000,
+                14 => 9700,
+                15..=64 => 9000,
+                65..=128 => 8975,
+                129..=134 => 8975 - 10 * (call - 128),
+                135..=192 => 8915,
+                193..=198 => 8915 - 50 * (call - 192),
+                199..=256 => 8615,
+                _ => 9000 + call,
+            })
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        // On the coarse grid the shorter radius would already round to
+        // zero. The wider schedule keeps both probe directions available.
+        let radius = if span == 15 { 0.045 } else { 0.035 };
+        let step = (span as f64 * (radius / (1. + 4. * 17. / d as f64))).round() as u128;
+        assert!(step > 0);
+        for (j, &center) in rows[272].input.iter().enumerate() {
+            for row in &rows[273..] {
+                let x = row.input[j];
+                assert!(x == center.saturating_sub(step) || x == (center + step).min(span));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lone_early_gain_then_frequent_records_can_extend_the_sign_cycle() {
+    for (second, third, last, radius) in [
+        (1, 3, 4, 0.045),
+        (1, 4, 4, 0.05),
+        (0, 4, 4, 0.035), // No isolated gain.
+        (2, 4, 4, 0.035), // Repeated early gains.
+        (1, 4, 3, 0.035), // Fewer records in the final window.
+    ] {
+        let run = delayed_windows(&[(second, 4), (third, 4), (4, 4), (4, 4), (last, 4)]);
+        check_delayed_probes(&run, 0, radius);
+    }
+}
+
+#[test]
+fn a_smaller_gain_with_sustained_records_then_a_stop_restarts_halfway() {
+    let span = 1u128 << 48;
+    for (second, third, drop, last, switch) in [
+        (4, 4, 3, 0, true),
+        (4, 5, 3, 0, true),
+        (3, 4, 3, 0, false), // Too few records in the second window.
+        (4, 3, 3, 0, false), // Fewer records in the third window.
+        (4, 4, 4, 0, false), // The gains tied.
+        (4, 4, 3, 1, false), // One final record.
+    ] {
+        let mut call = 0u128;
+        let run = minimize(&[span; 545], 272, None, |_| {
+            call += 1;
+            Ok(match call {
+                1 => 1000,
+                2..=11 => 1010,
+                12..=13 => 985,
+                14 => 955,
+                15..=64 => 893,
+                65..=128 => 893 - 4 * (call - 64).min(second),
+                129..=192 => 893 - 4 * second - drop * (call - 128).min(third),
+                193..=256 => 893 - 4 * second - drop * third - last,
+                _ => 1000,
+            })
+        })
+        .unwrap();
+        let probes = &run.model.observations()[256..];
+        let radius = (span as f64 * if switch { 0.035 } else { 0.045 }).round() as u128;
+        for (j, &x) in run.input.iter().enumerate() {
+            let center = if switch {
+                (span / 2).midpoint(x)
+            } else {
+                span / 2
+            };
+            assert!(probes.iter().all(|p| p.input[j].abs_diff(center) == radius));
+        }
+    }
+}
+
+#[test]
+fn a_weak_first_fit_and_a_confirmed_fourth_fit_choose_different_centers() {
+    let span = 1u128 << 48;
+    const D: usize = 576;
+    // The first fit loses narrowly in an entirely uphill batch.
+    // The fourth fit instead confirms progress after two deferred fits.
+    for (at, override_call, cost, regroup) in [
+        (81, 0, 0, true),
+        (81, 2, 1000, false),  // No corner beat the midpoint.
+        (81, 65, 1000, false), // One probe tied the midpoint.
+        (81, 81, 1001, false), // Fit tied the best probe.
+        (131, 0, 0, true),
+        (131, 113, 990, false), // Third fit tied the first probe winner.
+        (131, 131, 980, true),  // Tied the local winner, so retain the wider recovery.
+    ] {
+        let mut call = 0;
+        let run = minimize(&[span; D], at + 16, None, |_| {
+            call += 1;
+            Ok(match call {
+                i if i == override_call => cost,
+                1 => 1000,
+                2 if at == 81 => 999,
+                2..=11 => 1001,
+                12 => 999,
+                14 => 980,
+                65 if at == 81 => 1001,
+                81 if at == 81 => 1002,
+                65 => 990,
+                97 => 984,
+                113 => 988,
+                131 => 975,
+                _ => 1003 + (call % 7) as u128,
+            })
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let batches = if at == 81 { 1 } else { 4 };
+        let decay = if regroup { 4. } else { 2. };
+        let radius = if override_call == 131 { 0.045 } else { 0.035 };
+        let step = (span as f64 * (radius / (1. + decay * (17 * batches) as f64 / D as f64)))
+            .round() as u128;
+        for (j, &latest) in rows[at - 1].input.iter().enumerate() {
+            let center = if regroup && at == 81 {
+                rows[0].input[j].midpoint(rows[13].input[j])
+            } else {
+                latest
+            };
+            for row in &rows[at..] {
+                let x = row.input[j];
+                assert!(
+                    x == center.saturating_sub(step) || x == (center + step).min(span),
+                    "at {at} override {override_call}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_two_sided_reversal_after_uphill_corner_trials_probes_the_midpoint() {
+    // The lower corner costs 970. All eight axes and both fitted steps
+    // are uphill by at most five. A later gain and loss must each beat
+    // the largest axis response, even if the range is below twenty.
+    for (d, axis, joint, low, high, switch) in [
+        (576, 971, 971, 964, 976, true),
+        (512, 971, 971, 964, 976, false),
+        (576, 970, 971, 964, 976, false),
+        (576, 971, 970, 964, 976, false),
+        (576, 971, 971, 965, 976, false),
+        (576, 971, 971, 964, 975, false),
+    ] {
+        let span = 1u128 << 56;
+        let mut call = 0;
+        let result = minimize(&vec![span; d], 80, None, |_| {
+            call += 1;
+            Ok(match call {
+                1 => 1000,
+                2 => 970,
+                3 => 990,
+                4 => axis,
+                5..=11 => 975,
+                12..=13 => joint,
+                34 => low,
+                42 => high,
+                _ => 972,
+            })
+        })
+        .unwrap();
+        let rows = result.model.observations();
+        let step = (span as f64 * 0.045).round() as u128;
+        let balanced = (0..d).all(|j| {
+            [span / 2 - step, span / 2 + step]
+                .iter()
+                .all(|&x| rows[64..].iter().filter(|p| p.input[j] == x).count() == 8)
+        });
+        assert_eq!(balanced, switch, "{d}D {axis} {joint} {low} {high}");
+    }
+}
+
+#[test]
+fn delayed_fits_crossing_the_first_probe_winner_can_regroup_on_a_probe_reversal() {
+    let span = 1u128 << 48;
+    for (second, third, fit, regroup) in [
+        (990, 992, 994, true),
+        (992, 992, 994, false), // Probe winner tied.
+        (990, 992, 992, false), // Latest fit caught its own probe.
+        (990, 992, 995, false), // First probe winner still leads the fits.
+        (970, 992, 994, false), // Second probe beat the local winner.
+    ] {
+        let mut call = 0;
+        let run = minimize(&[span; 576], 451, None, |_| {
+            call += 1;
+            Ok(match call {
+                1 => 1000,
+                2..=11 => 1001,
+                12..=13 => 997,
+                14..=384 => 980 + call % 10,
+                385 => 995,
+                401 => 999,
+                402 => second,
+                418 => 996,
+                419 => third,
+                435 => fit,
+                _ => 1001 + call % 7,
+            })
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let (radius, decay) = if regroup { (0.045, 4.) } else { (0.035, 2.) };
+        let step = (span as f64 * (radius / (1. + decay * 51. / 576.))).round() as u128;
+        for (j, &center) in rows[434].input.iter().enumerate() {
+            for p in &rows[435..] {
+                let x = p.input[j];
+                assert!(x == center.saturating_sub(step) || x == (center + step).min(span));
+            }
+        }
+    }
+}
+
+#[test]
+fn early_reviews_distinguish_reversals_from_new_records() {
+    let span = 1u128 << 48;
+    const D: usize = 576;
+    // The initial local winner is call 54. The first scenario measures
+    // all fits. The others defer the first fit and preview at call 128.
+    for (batch, at, radius, change, cost) in [
+        (1, 81, 0.05, 81, 998),    // Fit tied the early joint winner.
+        (1, 81, 0.05, 81, 990),    // Fit retained exactly half the local gain.
+        (3, 114, 0.04, 114, 1000), // Third center tied the midpoint.
+        (6, 166, 0.04, 127, 965),  // Earlier tie prevents a preview record.
+        (6, 166, 0.04, 129, 965),  // Later tie in the preview batch.
+        (12, 268, 0.04, 268, 970), // Latest fit only tied the record.
+        (16, 336, 0.04, 114, 997), // Third fit did not improve.
+        (16, 336, 0.04, 132, 994), // Fourth fit tied the third fit.
+        (16, 336, 0.04, 335, 959), // Last record came from a probe.
+    ] {
+        for switch in [true, false] {
+            let mut call = 0;
+            let run = minimize(&[span; D], at + 17, None, |_| {
+                call += 1;
+                Ok(match call {
+                    i if !switch && i == change => cost,
+                    1 => 1000,
+                    2..=11 => 1001,
+                    12 => 998,
+                    54 => 980,
+                    81 if batch == 1 => 992,
+                    65 if batch == 6 => 997,
+                    65..=73 if batch == 16 => 995,
+                    65..=66 if batch == 3 || batch == 12 => 995,
+                    81 if batch == 6 => 975,
+                    82 if batch == 6 => 990,
+                    81..=92 if batch == 16 => 985,
+                    81..=82 if batch == 3 || batch == 12 => 990,
+                    97 if batch == 12 => 984,
+                    97 => 997,
+                    98 if batch == 6 => 973,
+                    98 if batch == 12 => 982,
+                    98 => 991,
+                    114 if batch == 3 => 1004,
+                    114 if batch == 6 => 976,
+                    114 if batch == 12 => 987,
+                    114 => 994,
+                    115 => 993,
+                    128 if batch == 6 => 965,
+                    132 if batch == 6 => 970,
+                    132 if batch == 16 => 992,
+                    156 if batch == 6 => 960,
+                    166 if batch == 6 => 975,
+                    149 => 970,
+                    268 if batch == 12 => 960,
+                    319 => 960,
+                    _ => 1003 + (call % 7) as u128,
+                })
+            })
+            .unwrap();
+            let rows = run.model.observations();
+            let (r, decay) = if switch { (radius, 4.) } else { (0.035, 2.) };
+            let step =
+                (span as f64 * r / (1. + decay * (17 * batch) as f64 / D as f64)).round() as u128;
+            for (j, &latest) in rows[at - 1].input.iter().enumerate() {
+                let center = match (switch, batch) {
+                    (true, 1) => rows[53].input[j],
+                    (true, 6) => latest.midpoint(rows[155].input[j]),
+                    _ => latest,
+                };
+                for (i, row) in rows
+                    .iter()
+                    .enumerate()
+                    .skip(at)
+                    .filter(|(i, _)| *i != 127)
+                    .take(16)
+                {
+                    let x = row.input[j];
+                    assert!(
+                        x == center.saturating_sub(step) || x == (center + step).min(span),
+                        "batch {batch} call {i} switch {switch} control {change}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_coordinate_step_preserves_the_word_boundary() {
+    // With 384 axes the slow period is 256. At call 49 the multiplier
+    // is (1 - 0.5 * 48 / 256) / 2 = 29 / 64. Choose spans one floating
+    // point spacing apart so the middle step is exactly 2^64.
+    let middle = (1u128 << 70) / 29;
+    for span in [middle - 8192, middle, middle + 8192] {
+        let center = [span / 2; 384];
+        let run = minimize(&[span; 384], 49, None, |x| {
+            let ends = x.iter().filter(|&&v| v == span || v == 0).count();
+            Ok(if x == center {
+                10
+            } else if ends == 1 {
+                if x.contains(&0) {
+                    20
+                } else {
+                    30
+                }
+            } else {
+                11
+            })
+        })
+        .unwrap();
+        let step = run.model.observations()[48]
+            .input
+            .iter()
+            .map(|v| v.abs_diff(span / 2))
+            .sum::<u128>();
+        let expected = (span as f64 * (29. / 64.)) as u128;
+        assert_eq!(expected.cmp(&(1u128 << 64)), span.cmp(&middle));
+        assert_eq!(step, expected);
+    }
+}
+
+#[test]
+fn several_confirmations_of_one_record_do_not_count_as_continued_progress() {
+    for (end, second, switch) in [
+        (64, 986, true),  // A second measurement confirms the new low.
+        (64, 987, true),  // It only beat the previous window.
+        (64, 985, false), // Two distinct new records.
+        (63, 986, false), // The first window ended off its low.
+        (64, 988, false), // One improvement uses the original winner-only rule.
+    ] {
+        let span = 1u128 << 48;
+        let mut call = 0;
+        let run = minimize(&[span; 320], 144, None, |_| {
+            call += 1;
+            Ok(match call {
+                i if i == end => 988,
+                1 => 1000,
+                4..=11 => 1004,
+                13 => 991,
+                65 => 1005,
+                83 => 986,
+                90 => second,
+                _ => 1001,
+            })
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let step = (span as f64 * 0.045).round() as u128;
+        let balanced = rows[82].input.iter().enumerate().all(|(j, &x)| {
+            let center = x.midpoint(span / 2);
+            [center - step, center + step]
+                .iter()
+                .all(|&v| rows[128..].iter().filter(|p| p.input[j] == v).count() == 8)
+        });
+        assert_eq!(balanced, switch, "window end {end}, second trial {second}");
+    }
+}
+
+#[test]
+fn early_batch_recoveries_respect_probe_fit_and_preview_ties() {
+    const D: usize = 576;
+    let span = 1u128 << 48;
+    // Perturb one observation at a time. The middle three cases with
+    // the skipped fit still spend call 128 on a provisional center.
+    for (batch, at, radius, change, tie) in [
+        (1, 81, 0.035, 81, 990),   // First fit retained half the gain.
+        (3, 114, 0.045, 114, 970), // Third fit tied the second probe winner.
+        (3, 114, 0.035, 114, 966), // Third fit tied its own probe winner.
+        (4, 132, 0.04, 128, 975),  // Preview tied the preceding record.
+        (6, 166, 0.04, 166, 960),  // Last fit tied the fifth.
+    ] {
+        for switch in [true, false] {
+            let mut call = 0;
+            let run = minimize(&[span; D], at + 17, None, |_| {
+                call += 1;
+                Ok(match call {
+                    i if !switch && i == change => tie,
+                    1 => 1000,
+                    2..=11 => 1001,
+                    64 if batch == 1 => 980,
+                    38 if batch != 1 => 980,
+                    81 if batch == 1 => 996,
+                    98 if batch == 6 => 975,
+                    115 if batch == 6 => 970,
+                    149 if batch == 6 => 960,
+                    166 if batch == 6 => 965,
+                    65..=66 if batch == 3 || batch == 4 => 994,
+                    81..=82 if batch == 4 => 995,
+                    97 if batch == 4 => 977,
+                    114 if batch == 4 => 975,
+                    128 if batch == 4 => 972,
+                    132 if batch == 4 => 969,
+                    81..=83 if batch == 3 => 970,
+                    97 if batch == 3 => 985,
+                    98..=101 if batch == 3 && radius == 0.035 => 966,
+                    98..=107 if batch == 3 && radius == 0.045 => 978,
+                    114 if batch == 3 && radius == 0.035 => 969,
+                    114 if batch == 3 => 975,
+                    _ => 1003 + (call % 7) as u128,
+                })
+            })
+            .unwrap();
+            let rows = run.model.observations();
+            let (r, decay) = if switch { (radius, 4.) } else { (0.035, 2.) };
+            let step =
+                (span as f64 * r / (1. + decay * (17 * batch) as f64 / D as f64)).round() as u128;
+            for (j, &latest) in rows[at - 1].input.iter().enumerate() {
+                let center = match (switch, batch) {
+                    (true, 1) => latest.midpoint(rows[63].input[j]),
+                    (true, 6) => rows[148].input[j],
+                    _ => latest,
+                };
+                for (_, row) in rows
+                    .iter()
+                    .enumerate()
+                    .skip(at)
+                    .filter(|(i, _)| *i != 127)
+                    .take(16)
+                {
+                    let x = row.input[j];
+                    assert!(
+                        x == center.saturating_sub(step) || x == (center + step).min(span),
+                        "at {at}, radius {radius}, switch {switch}, change {change} = {tie}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stall_after_uneven_gains_uses_the_order_of_the_last_two_gains() {
+    // P = 10. Four records in window four and two in window five.
+    for (fourth, fifth, last, quarters, radius) in [
+        (4, 11, 0, 2, 0.04),
+        (11, 4, 0, 2, 0.045),
+        (5, 11, 0, 0, 0.035), // Tied P/2.
+        (4, 10, 0, 0, 0.035), // Tied P.
+        (4, 11, 1, 0, 0.035), // Another record in window six.
+    ] {
+        let mut call = 0u128;
+        let run = minimize(&[1 << 48; 545], 400, None, |_| {
+            call += 1;
+            Ok(match call {
+                1 => 2000,
+                2..=11 => 2010,
+                12..=13 => 1978,
+                14..=64 => 1860 + 2 * (call % 25),
+                65..=128 => 1860 - 5 * (call - 64).min(4),
+                129..=192 => 1838,
+                193..=256 => 1838 - fourth + 4 - (call - 192).min(4),
+                257..=320 => 1838 - fourth - fifth + 2 - (call - 256).min(2),
+                321..=384 => 1838 - fourth - fifth - last,
+                _ => 2000,
+            })
+        })
+        .unwrap();
+        check_delayed_probes(&run, quarters, radius);
+    }
+}
+
+#[test]
+fn a_narrow_corner_sweep_needs_repeated_large_setbacks() {
+    let span = 1u128 << 48;
+    // P = 10. A single observation beyond the range bound is insufficient.
+    for (at, cost, switch) in [
+        (126, 1041, true),
+        (126, 1040, false),
+        (80, 1000, false),
+        (12, 990, false), // The joint gain must exceed P.
+        (98, 973, false), // No further progress.
+    ] {
+        let mut call = 0;
+        let run = minimize(&[span; 640], 144, None, |_| {
+            call += 1;
+            Ok(match call {
+                i if i == at => cost,
+                1 => 1100,
+                2 => 1015,
+                3 => 1000,
+                4 => 990,
+                5..=11 => 1004,
+                12 => 985,
+                13 => 995,
+                52 => 973,
+                80 | 126 => 1050,
+                98 => 965,
+                _ => 979 + (call % 13) as u128,
+            })
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let step = (span as f64 * 0.035).round() as u128;
+        let balanced = rows[97].input.iter().enumerate().all(|(j, &x)| {
+            let center = x.midpoint(span / 2);
+            [center - step, center + step]
+                .iter()
+                .all(|&v| rows[128..].iter().filter(|p| p.input[j] == v).count() == 8)
+        });
+        assert_eq!(balanced, switch, "call {at}, cost {cost}");
+    }
+}
+
+#[test]
+fn a_failed_joint_step_and_a_winning_preview_use_different_anchors() {
+    let span = 1u128 << 48;
+    for (at, change, value, switch) in [
+        (81, 81, 1002, true),
+        (81, 81, 1000, false), // Fit tied the midpoint.
+        (81, 65, 1002, false), // Probe tied the fit.
+        (81, 13, 1001, false), // Joint step tied a corner.
+        (132, 132, 962, true),
+        (132, 114, 980, false), // Third fit tied the local winner.
+        (132, 98, 990, false),  // Third probe tied the second batch low.
+        (132, 132, 975, false), // Full fit tied the second fit.
+    ] {
+        let mut call = 0;
+        let run = minimize(&[span; 640], at + 16, None, |_| {
+            call += 1;
+            Ok(match call {
+                i if i == change => value,
+                1 => 1000,
+                2..=11 => 1001,
+                12..=13 => 1004,
+                51 => 980,
+                81 if at == 81 => 1002,
+                65..=67 if at == 132 => 995,
+                81..=84 if at == 132 => 990,
+                97 => 975,
+                98..=106 => 992,
+                114 => 985,
+                128 => 955,
+                132 => 962,
+                _ => 1005 + (call % 7) as u128,
+            })
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let (batch, radius) = if at == 81 { (1, 0.035) } else { (4, 0.04) };
+        let step = (span as f64 * (radius / (1. + 4. * 17. * batch as f64 / 640.))).round() as u128;
+        let balanced = (0..640).all(|j| {
+            let center = if at == 81 {
+                rows[50].input[j]
+            } else {
+                rows[127].input[j].midpoint(rows[131].input[j])
+            };
+            [center.saturating_sub(step), (center + step).min(span)]
+                .iter()
+                .all(|&v| rows[at..].iter().filter(|p| p.input[j] == v).count() == 8)
+        });
+        assert_eq!(balanced, switch, "at {at}, call {change}, cost {value}");
+    }
+}
+
+#[test]
+fn a_weak_second_fit_can_recover_a_surviving_local_winner() {
+    const D: usize = 576;
+    let span = 1u128 << 48;
+    // On the short path the first fit was skipped. The delayed
+    // projection measured both centers before this review.
+    for (at, change, value, switch) in [
+        (97, 97, 988, true),
+        (97, 97, 986, false),  // Fit tied the first probe winner.
+        (97, 97, 990, false),  // Fit tied its own probe winner.
+        (97, 85, 1000, false), // Support only doubled.
+        (97, 65, 980, false),  // First probe retained half the gain.
+        (418, 418, 997, true),
+        (418, 418, 995, false), // Retained an eighth of the local gain.
+        (418, 418, 998, false), // The two fits tied.
+        (418, 393, 993, false), // A majority beat the midpoint.
+        (418, 368, 960, false), // The winner was too early.
+    ] {
+        let mut call = 0;
+        let run = minimize(&[span; D], at + 16, None, |_| {
+            call += 1;
+            Ok(match call {
+                i if i == change => value,
+                1 => 1000,
+                2..=11 => 1001,
+                38 if at == 97 => 960,
+                65..=66 if at == 97 => 986,
+                81..=85 if at == 97 => 990,
+                97 if at == 97 => 988,
+                12..=13 if at == 418 => 997,
+                369 => 960,
+                14..=384 if at == 418 => 980 + (call % 10) as u128,
+                385..=392 => 992,
+                401 => 998,
+                402..=416 => 993,
+                418 => 997,
+                _ => 1001 + (call % 7) as u128,
+            })
+        })
+        .unwrap();
+        let radius = if at == 97 { 0.04 } else { 0.045 };
+        let step = (span as f64 * (radius / (1. + 4. * 34. / D as f64))).round() as u128;
+        let probes = &run.model.observations()[at..];
+        let balanced = run.input.iter().enumerate().all(|(j, &x)| {
+            let center = if at == 97 { x } else { x.midpoint(span / 2) };
+            [center.saturating_sub(step), (center + step).min(span)]
+                .iter()
+                .all(|&v| probes.iter().filter(|p| p.input[j] == v).count() == 8)
+        });
+        assert_eq!(balanced, switch, "at {at}, call {change}, cost {value}");
+    }
+}
+
+#[test]
+fn uniform_fits_match_full_width_steps_across_the_signed_limit() {
+    // One pinned trailing coordinate forces the general arithmetic
+    // without changing the active axes or their shuffle.
+    let limit = (i64::MAX / 2) as u128;
+    for span in [(1 << 48) - 1, limit - 1, limit, limit + 1, u64::MAX as u128] {
+        let mut spans = vec![span; 320];
+        let search = |bounds: &[u128]| {
+            let mut call = 0u128;
+            minimize(bounds, 256, None, |_| {
+                call += 1;
+                Ok(match call {
+                    1 => 1000,
+                    14 => 990,
+                    2..=64 => 1001,
+                    _ => 1002 + (call * 13) % 31,
+                })
+            })
+            .unwrap()
+        };
+        let compact = search(&spans);
+        spans.push(0);
+        let full = search(&spans);
+        assert_eq!((compact.evaluations, full.evaluations), (256, 256));
+        let rows = compact.model.observations();
+        let mid = span.div_ceil(2);
+        let radius = (span as f64 * 0.035).round() as u128;
+        assert!(rows[64].input.iter().all(|&x| x.abs_diff(mid) == radius));
+        for (a, b) in rows.iter().zip(full.model.observations()) {
+            assert_eq!(a.input, b.input[..320], "span {span}");
+            assert_eq!(b.input[320], 0);
+        }
+    }
+}
+
+// A cost with several basins on every axis, wide enough that a local fit
+// started at the midpoint cannot see them.
+fn basins(x: &[u128], span: u128) -> u128 {
+    x.iter()
+        .zip(1..)
+        .map(|(&v, i)| {
+            let near = v.abs_diff(span / 3 + i) + span / 8;
+            near.min(v.abs_diff(span / 11 * 10 - i)) / 64
+        })
+        .sum()
+}
+
+#[test]
+fn axis_searches_find_a_basin_beyond_the_local_probes() {
+    for bits in [16, 64, 120] {
+        let span = 1u128 << bits;
+        let first = basins(&[span / 2; 8], span);
+        let run = minimize(&[span; 8], 256, Some(first / 10), |x| Ok(basins(x, span))).unwrap();
+        assert_eq!(run.stop, Stop::Target, "{bits} bits");
+    }
+}
+
+#[test]
+fn a_small_box_measures_its_axes_before_any_joint_step() {
+    // The midpoint beats both corners.
+    let span = 1u128 << 100;
+    for d in [5, 16] {
+        let calls = 3 + 2 * (d + 1);
+        let run = minimize(&vec![span; d], calls, None, |x| {
+            Ok(x.iter().map(|v| v.abs_diff(span / 20 * 9)).sum())
+        })
+        .unwrap();
+        let rows = run.model.observations();
+        let mut tried = BTreeSet::new();
+        for i in 3..calls {
+            let best = rows[..i].iter().min_by_key(|p| p.value).unwrap();
+            let moved: Vec<_> = (0..d)
+                .filter(|&j| rows[i].input[j] != best.input[j])
+                .collect();
+            assert_eq!(moved.len(), 1);
+            tried.extend(moved);
+        }
+        assert_eq!(tried.len(), d);
+    }
+}
+
+#[test]
+fn a_rotated_valley_is_followed_along_its_floor() {
+    // The sum is steep and the differences are shallow, so every axis step
+    // climbs a wall.
+    let span = 1u128 << 48;
+    let cost = |x: &[u128]| {
+        let gaps = x.iter().zip(1..).map(|(&v, i)| {
+            let center = span / 5 * ((i - 1) % 4 + 1);
+            ((v >> 24) as i128) - (center >> 24) as i128
+        });
+        let wall = gaps.clone().sum::<i128>().unsigned_abs();
+        64 * wall * wall + gaps.map(|v| (v * v) as u128).sum::<u128>()
+    };
+    let first = cost(&[span / 2; 6]);
+    let run = minimize(&[span; 6], 512, Some(first / 100), |x| Ok(cost(x))).unwrap();
+    assert_eq!(run.stop, Stop::Target);
+}
+
+#[test]
+fn a_dead_end_gives_way_to_another_region_and_keeps_the_winner() {
+    // The midpoint is the best input nearby and the cost is flat around it.
+    let span = 1u128 << 32;
+    let cost = |x: &[u128]| {
+        let far = x.iter().map(|v| v.abs_diff(span / 2)).sum::<u128>();
+        Ok(if far < span / 2 {
+            100 + far / span
+        } else {
+            200
+        })
+    };
+    let run = minimize(&[span; 5], 400, None, cost).unwrap();
+    assert_eq!(
+        (run.value, &run.input),
+        (100, &run.model.observations()[0].input)
+    );
+    let away = |x: &[u128]| x.iter().all(|v| v.abs_diff(span / 2) > span / 1000);
+    assert!(run.model.observations()[3..].iter().any(|p| away(&p.input)));
+}
+
+// Cheap deterministic noise, so neither search can predict anything.
+fn noise(x: &[u128]) -> u128 {
+    x.iter().fold(7, |h: u128, &v| {
+        (h ^ v ^ (v >> 64)).wrapping_mul(0x2545_f491_4f6c_dd1d_9e37_79b9) ^ (h >> 61)
+    }) >> 1
+}
+
+#[test]
+fn every_region_search_is_distinct_in_bounds_and_independent_of_the_budget() {
+    let boxes: [&[u128]; 7] = [
+        &[u128::MAX, 1],
+        &[u128::MAX, 0, 255, u64::MAX as u128],
+        &[19, 0, 3, 7, 0, 65_535],
+        &[u128::MAX; 7],
+        &[
+            1000,
+            0,
+            u128::MAX,
+            1 << 90,
+            77,
+            0,
+            3,
+            12_345_678,
+            9,
+            1 << 40,
+        ],
+        &[(1 << 64) + 12_345; 40],
+        &[u128::MAX; 287],
+    ];
+    type Cost = fn(&[u128]) -> u128;
+    let costs: [Cost; 4] = [
+        |_| 5,
+        noise,
+        |x| x.iter().fold(1, |s, &v| s.saturating_add(v / 1024)),
+        |x| 1 + x.iter().map(|&v| u128::from(v % 7 != 3)).sum::<u128>(),
+    ];
+    for bounds in boxes {
+        for cost in costs {
+            let run = |n| minimize(bounds, n, None, |x| Ok(cost(x))).unwrap();
+            let long = run(700);
+            let rows = long.model.observations();
+            let seen: BTreeSet<_> = rows.iter().map(|p| &p.input).collect();
+            assert_eq!((seen.len(), long.evaluations), (rows.len(), rows.len()));
+            assert!(rows.iter().all(|p| {
+                p.input.iter().zip(bounds).all(|(v, m)| v <= m) && p.value == cost(&p.input)
+            }));
+            for n in [1, 3, 4, 17, 60, 131, 333, 699] {
+                let short = run(n);
+                assert_eq!(short.model.observations(), &rows[..n]);
+                let best = rows[..n].iter().min_by_key(|p| p.value).unwrap();
+                assert_eq!((&short.input, short.value), (&best.input, best.value));
+            }
+            // An inclusive ceiling stops on its first measurement.
+            let hit = rows.iter().position(|p| p.value <= long.value).unwrap();
+            let stopped = minimize(bounds, 700, Some(long.value), |x| Ok(cost(x))).unwrap();
+            assert_eq!(stopped.model.observations(), &rows[..=hit]);
+        }
+    }
+}
+
+#[test]
+fn region_searches_exhaust_small_boxes_and_stop_on_any_failed_call() {
+    for bounds in [
+        &[6u128, 5][..],
+        &[2, 0, 3, 4],
+        &[1; 6],
+        &[1, 2, 0, 1, 2, 1, 1],
+    ] {
+        let size = bounds.iter().map(|m| m + 1).product::<u128>() as usize;
+        let run = minimize(bounds, size + 9, None, |x| Ok(1 + noise(x))).unwrap();
+        assert_eq!((run.stop, run.evaluations), (Stop::Exhausted, size));
+        for n in 1..=size {
+            let mut calls = 0;
+            let error = minimize(bounds, size, None, |x| {
+                calls += 1;
+                if calls == n {
+                    Err("stop".into())
+                } else {
+                    Ok(1 + noise(x))
+                }
+            });
+            assert!(error.is_err());
+            assert_eq!(calls, n);
         }
     }
 }

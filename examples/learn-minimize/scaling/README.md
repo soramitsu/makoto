@@ -1,5 +1,114 @@
 # How quickly does Learn reach a target as dimension grows?
 
+To vary **integer width** at fixed dimension, see the
+[8 to 128-bit benchmark](ranges/README.md). It runs six objectives
+on paired shifts, including a ridge, terraces, competing wells and a
+hidden point. With 256 calls Learn now closes 90% of the gap on 2,042 of
+2,496 cases, up from 1,668. Uniform random search does so on 753. The
+dimensional studies below use a 48-bit grid.
+
+**[Learn now leaves local minima on boxes of 2 to 287 axes](regions/README.md)**
+
+On eight new landscapes, run once after the last change, it closed 90%
+of the gap on 1,046 of 1,296 cases by 1,024 calls. The previous solver
+hit 970 and random search 346. [Some searches got worse](regions/README.md#what-got-worse),
+including early calls on smooth costs with 9–16 axes. The search for 288
+or more movable axes is unchanged, so the 320D and 640D results below
+still hold. Their rows at 20–160D describe the previous solver.
+Run `python3 -S landscapes.py` and `python3 -S regions.py` to check the archives.
+
+## Previous study of six recoveries across 8,600 cases
+
+**[Six 640D Weierstrass misses now hit in 536–877 calls](ridge6/README.md)**
+
+[Instance 20776](ridge6/README.md#why-20776-stalled) hit in 536
+calls after missing through 4,096. With a 1,024-call cap the six
+searches used 34.4% fewer calls and [median paired time to
+return](ridge6/README.md#time-to-return) fell 33.2%. All six also
+hit with an 896-call cap. Across 8,600 cases, 8,593 hit by 1,024
+and all hit by the scaled limit. No best cost worsened in 13,209,600
+comparisons. Both versions hit 393 of 400 fresh cases by 1,024.
+
+[Fixed-budget timing](ridge6/README.md#short-budget-timing) was
+mixed. At 640D and 256 calls the pooled native replay was 1.2%
+faster on both runs, but independent libraries across six load orders
+were 0.65% slower overall. Live Weierstrass timing was inconclusive.
+Run `python3 -S ridge6.py` to check the archive or follow the
+[reproduction steps](ridge6/README.md#reproduce).
+
+## Previous study of eight recoveries across 8,200 cases
+
+**[All eight earlier Weierstrass misses now hit in 315–894 calls](bend8/README.md)**
+
+[320D instance 20670](bend8/README.md#why-20670-stalled) hit at
+315 after missing through 4,096. Across the eight cases, stopping
+at the 50% target or 1,024 calls used 28.5% fewer evaluations and
+cut median paired time by 30.3%. Across 8,200 cases, 8,194 hit by
+1,024 and 8,199 by the scaled limit. No best cost worsened in
+12,595,200 comparisons. Both versions hit 394 of 400 fresh cases by
+1,024.
+
+At [640D and 256 calls](bend8/README.md#short-budget-timing),
+native search replay was 3.1% faster and 3.4% faster on repeat.
+With live Weierstrass evaluations the fixed-budget result was
+inconclusive. Run `python3 -S bend8.py` to check the archive or
+follow the [reproduction steps](bend8/README.md#reproduce).
+
+## Previous study of seven recoveries across 7,800 cases
+
+**[All seven earlier 640D Weierstrass misses now hit in 472–860 calls](trough7/README.md)**
+
+[Instance 20445](trough7/README.md#why-20445-stalled) reached the
+50% target in 472 calls after previously missing through 4,096.
+Stopping on success or at 1,024 used 32.8% fewer evaluations and
+reduced median paired time by 29.9% on the seven. Across 7,800
+cases, 7,792 hit by 1,024 and 7,799 by the scaled limit. No best
+cost worsened in 11,980,800 comparisons. Both solvers hit 395 of
+400 held-out cases by 1,024.
+
+At [fixed short budgets](trough7/README.md#short-budget-timing),
+live Weierstrass times were inconclusive. Optimizer replay was 0.7%
+faster at 320D and 64 calls and 0.9% slower at 640D and 256 calls.
+Run `python3 -S trough7.py` to check the archive or follow the
+[reproduction steps](trough7/README.md#reproduce).
+
+## Previous study of five recoveries across 7,000 cases
+
+**[All five earlier 640D Weierstrass misses now hit in 608–877 calls](horizon5/README.md)**
+
+On those five cases, stopping on success or at 1,024 calls used
+22.1% fewer evaluations and reduced median paired time by 19.6%.
+Across 7,000 cases at 320D and 640D, 6,993 reached the target by
+1,024 calls and 6,999 reached it by the scaled limit. Best cost
+never worsened in 10,752,000 comparisons. Both versions had the
+same seven fixed-budget misses in 400 new cases.
+
+The [320D replay at 64 calls](horizon5/README.md#the-64-call-slowdown)
+was 1.8% faster than the previous version and 1.5% faster than the
+one before the slowdown. Live Weierstrass times at 64 calls were
+effectively unchanged. See the [report](horizon5/README.md#reproduce)
+or run `python3 -S horizon5.py` to check the archive.
+
+## Previous study of fourteen recoveries across 6,600 cases
+
+**[All 14 earlier 640D Weierstrass misses now hit in 608–931 calls](range14/README.md)**
+
+Stopping on the target or the 1,024-call limit used 20.6% fewer
+evaluations on those 14 cases. Median paired time to return fell
+18.0%. Across 6,600 cases at 320D and 640D, 6,595 reached the target
+by 1,024 calls and all 6,600 reached it by the scaled limit. Both
+versions hit 395 of 400 new cases within the fixed limit. No best
+cost worsened in 10,137,600 comparisons.
+
+The [640D replay at 256 calls](range14/README.md#the-256-call-slowdown)
+was 3.4% faster than the previous version and 1.3% faster than the
+one before the slowdown. Full Weierstrass timing at 256 calls was
+inconclusive. Fixed 320D replay at 64 calls slowed by 1.0%.
+See the [results and reproduction steps](range14/README.md#reproduce)
+or run `python3 -S range14.py` to check the archive.
+
+## Previous study of six recoveries through instance 2800
+
 **[Six Weierstrass misses now reach the target in 468–962 calls](reconsider/README.md)**
 
 The two previous 640D misses, 2622 and 2631, now hit at 826 and
@@ -632,6 +741,12 @@ mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
+patch -d "$src" -F0 -p1 < regions/previous.patch
+patch -d "$src" -p1 < ridge6/previous.patch
+patch -d "$src" -p1 < bend8/previous.patch
+patch -d "$src" -p1 < trough7/previous.patch
+patch -d "$src" -p1 < horizon5/previous.patch
+patch -d "$src" -p1 < range14/previous.patch
 patch -d "$src" -p1 < reconsider/previous.patch
 patch -d "$src" -p1 < crossing/previous.patch
 patch -d "$src" -p1 < fourlate/previous.patch

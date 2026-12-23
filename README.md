@@ -120,6 +120,18 @@ including termination of the recursive undo history. The standalone
 1,617 and 206 obligations respectively. Their totals overlap with
 the store's.
 
+Makoto 0.2 also includes [`std::uint`](std/uint/README.md) for unsigned
+256-bit arithmetic. Import it with `use std::uint;`. The `uint::U256`
+record supports checked and wrapping arithmetic, division and remainder,
+logical shifts and 32-byte encodings in both byte orders. `uint::mul_div`
+and `uint::mul_div_u256` divide the full product before narrowing.
+
+For integers without a fixed width, use the built-in types `BigInt` and
+`BigUint` with the ordinary operators. They hold every value exactly in
+the interpreter, in native code and in constants, and a contract on them
+is a statement about all integers. [`std::bigint`](std/bigint/README.md)
+adds powers and conversion to and from decimal text.
+
 The other services include [router](examples/0.2/router),
 [amount](examples/0.2/amount) and [sorted](examples/0.2/sorted).
 Linux ARM64 and x86-64 both reproduced the `fees` and `split` releases.
@@ -239,6 +251,7 @@ Core and its evidence. A binary release also records the reproducible native exe
 | [`examples/`](examples/) | The seven acceptance packages, a verified parallel map and a Norito binary that decodes a frame. |
 | [Learning functions](docs/learn.md) | Use `kamotsu learn` to benchmark and verify [integer models](examples/learn-general/README.md), [eight-hop graph networks](examples/learn-deep-graph/README.md), [node and edge features](examples/learn-features/README.md), [vector hidden states](examples/learn-hidden/README.md), [per-node outputs](examples/learn-outputs/README.md), [variable-length graph results](examples/learn-variable-graph/README.md), [stack-safe tree folds](examples/learn-fold/README.md), [vector tree folds](examples/learn-hidden-fold/README.md), [tree outputs](examples/learn-tree-outputs/README.md), [learned output lengths](docs/learn.md#learn-how-many-rows-to-return), [sequence generation](docs/learn.md#generate-a-sequence), [long graph and tree sequences](docs/learn.md#generate-longer-sequences), [learned stopping conditions](docs/learn.md#learn-when-to-stop), [custom predicates](docs/learn.md#learn-or-supply-a-stopping-predicate), [learned stopping functions](docs/learn.md#learn-a-stopping-function), [unseen states](docs/learn.md#learn-a-stop-rule-for-unseen-states), [loop fusion](examples/learn-fusion/README.md), [nested fusion](examples/learn-nested-fusion/README.md), [dependent fusion](examples/learn-dependent-fusion/README.md), [loop-carried dependencies](examples/learn-prefix-fusion/README.md), [verified graph and tree optimizations](docs/learn.md#verify-optimized-models-in-makoto), [loop invariant discovery](docs/learn.md#discover-a-loop-invariant), [multivariate polynomials](docs/learn.md#learn-multivariate-polynomial-invariants), [coupled polynomial invariants](docs/learn.md#learn-two-coupled-loop-states), [boxed-tree allocation](examples/learn-stack-reuse/README.md), [stack-safe traversal, allocation and cleanup](docs/learn.md#choose-a-stack-safe-traversal), [independent tree pruning schedules](docs/learn.md#compare-separate-boxed-tree-visitors), [allocation retries](examples/learn-allocations/README.md), [equivalence proofs](docs/learn.md#prove-equivalence-to-a-teacher), [sequence models](examples/learn-shapes/README.md) and [scalar and lookup functions](examples/learn/README.md). |
 | [Minimizing a function](examples/learn-minimize/README.md) | Find a low-cost input with `kamotsu learn --minimize`. See the [literature review and benchmarks](docs/learn-minimize.md) for full-width integer search and stopping criteria. |
+| [Learning a starting point](examples/learn-warm-start/README.md) | Use `kamotsu learn --warm-start` to seed an existing search loop and time how quickly it reaches each input's threshold. |
 | [Metal backend and tuner](docs/metal.md) | Emit a checked function as Metal, rank launch settings on a Mac and test the fastest candidate against reference output. |
 | `docs/` | The founding outline and the design-review rounds that shaped the specification |
 

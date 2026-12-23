@@ -1,0 +1,79 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -619,7 +619,7 @@
+         let level = (count / period).min(10);
+         let t = (count - level * period).min(period) as f64 / period as f64;
+         let scale = (1. - 0.5 * t) / (2u32 << level) as f64;
+-        step_size(scale * magnitude(max)).min(max / 2).max(1)
++        ((scale * magnitude(max)) as u128).min(max / 2).max(1)
+     } else {
+         (max >> (1 + (count / period).min(10))).max(1)
+     }
+@@ -1126,7 +1126,7 @@
+         let mut base = 0u128;
+         let mut contributions = [[0u128; 2]; Self::PROBES];
+         let first = spans[axes[0]];
+-        let common_step = step_size((magnitude(first) * radius).round());
++        let common_step = (magnitude(first) * radius).round() as u128;
+         let columns = self.columns.as_mut_slice();
+         let width = Self::PROBES - 1;
+         if recovery {
+@@ -1235,7 +1235,7 @@
+                 let step = if span == first {
+                     common_step
+                 } else {
+-                    step_size((magnitude(span) * radius).round())
++                    (magnitude(span) * radius).round() as u128
+                 };
+                 *choices = [x.saturating_add(step).min(span), x.saturating_sub(step)];
+                 // All axes sharing a column choose together. Fold the random
+@@ -2703,7 +2703,7 @@
+         // Keep the shuffled order for the norm above, but write the new
+         // center in one pass over adjacent coordinates. Fixed axes have
+         // span zero so neither direction can move them.
+-        let steps = steps.map(step_size);
++        let steps = steps.map(|s| s as u128);
+         let x = self
+             .center
+             .input(model)
+@@ -2715,11 +2715,9 @@
+                 let amount = if span == first {
+                     steps[idx]
+                 } else {
+-                    step_size(
+-                        (magnitude(span) * stride * values[idx] / norm)
+-                            .abs()
+-                            .round(),
+-                    )
++                    (magnitude(span) * stride * values[idx] / norm)
++                        .abs()
++                        .round() as u128
+                 };
+                 // Descend against the contrast unless the column is
+                 // flipped. Either direction gives the same zero step
+@@ -2794,17 +2792,15 @@
+     if max <= i64::MAX as u128 {
+         return (x as i64).saturating_add(step as i64).clamp(0, max as i64) as u128;
+     }
+-    offset(x, max, step < 0., step_size(step.abs()))
+-}
+-
+-// A word conversion suffices for short steps. Since u64::MAX rounds
+-// to 2^64, keep the boundary itself on the full-width path.
+-fn step_size(amount: f64) -> u128 {
+-    if amount < u64::MAX as f64 {
+-        amount as u64 as u128
++    let rounded = step.abs();
++    // u64::MAX rounds to 2^64. The strict comparison keeps that
++    // boundary on the full-width path.
++    let amount = if rounded < u64::MAX as f64 {
++        rounded as u64 as u128
+     } else {
+-        amount as u128
+-    }
++        rounded as u128
++    };
++    offset(x, max, step < 0., amount)
+ }
+ 
+ fn offset(x: u128, max: u128, negative: bool, amount: u128) -> u128 {

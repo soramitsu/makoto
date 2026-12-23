@@ -8,6 +8,7 @@
 use super::*;
 
 mod alloc_result;
+mod big_integers;
 mod boxed_examples;
 mod collections;
 mod constant_functions;

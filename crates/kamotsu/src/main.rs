@@ -23,23 +23,58 @@ commands:
   why --rebuild <step>               explain a step in this root's latest build
   generate [--check | --inputs-digest]
                                      reproduce declared sources, check them, or print the input pin
+  learn --examples FILE [--as MODULE::FN] [--max-error N] [--out NEW-DIR]
+        [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|radial]
+        [--optimize latency|accuracy|size] [--selection static]
+                                     fit labeled JSON rows [[x,y], ...] or [[[x0,x1],y], ...]
+                                     defaults to model::predict and zero error on supplied rows
+                                     without --as, creates a library unless this package has a
+                                     model module
+                                     quoted and larger integers select exact learning, see below
+  learn --item MODULE::FN [--as MODULE::FN] [--max-error N] [--samples N | --inputs FILE]
+        [--bounds JSON] [--probes N] [--architecture auto|constant|affine|polynomial|piecewise|table]
+        [--optimize accuracy|size] [--out NEW-DIR]
+                                     exact learning for BigInt, BigUint and integers beyond 32 bits
+                                     in a 0.2 package, for --item and --examples
+                                     needs no bounds, refuses any error unless --max-error allows it
+                                     and reports the smallest budget it reached
+  learn --evaluate --item MODULE::FN [--as MODULE::FN [--model DIR] [--max-error N]]
+        (--input JSON-ROW | --inputs FILE)
+                                     run a checked function on new inputs and print exact outputs
+                                     --as compares it with a learned function from this package or
+                                     from the saved package DIR, exit 1 above --max-error
   learn --item MODULE::FN --minimize [--probes N] [--at-most VALUE]
-        [--bounds JSON | --inputs FILE] [--expect-review DIGEST]
+        [--bounds JSON | --inputs FILE] [--guide MODULE::FN] [--save FILE] [--resume FILE]
+        [--expect-review DIGEST]
                                      search for a low measured output in up to N calls (default 64)
-  learn --item MODULE::FN --as MODULE::FN --discover --samples N --max-error 0 [--out NEW-DIR]
+                                     BigInt and BigUint inputs and costs can exceed 128 bits
+                                     quote large JSON coordinates, pass --at-most in plain decimal
+                                     for big integers, null bounds default to the type's endpoints
+                                     --save keeps every measurement, --resume adds up to N calls to
+                                     a saved search, --guide proposes inputs from an approximation
+  learn --inspect FILE               print the measurements and best result of a saved search
+  learn --item MODULE::FN --warm-start [--as MODULE::FN] [--samples N | --inputs FILE]
+        [--probes N] [--architecture NAME] [--max-error N] [--selection native|static] [--out NEW-DIR]
+                                     learn the initial candidate for a threshold while loop
+                                     sample 256 rows by default, fit on a subset and compare
+                                     complete searches on separate inputs by native batch timing
+                                     or static Core steps. Keep the original guard and contract
+  learn --item MODULE::FN [--as MODULE::FN] --discover --samples N --max-error 0 [--out NEW-DIR]
                                      discover a computation graph from observed answers
-  learn --item MODULE::FN --as MODULE::FN --learn-representation --samples N --max-error 0 [--out NEW-DIR]
+  learn --item MODULE::FN [--as MODULE::FN] --learn-representation --samples N --max-error 0 [--out NEW-DIR]
                                      learn numeric coordinates with additional teacher queries
-  learn --item MODULE::FN --as MODULE::FN --induce --samples N --max-error 0 [--out NEW-DIR]
+  learn --item MODULE::FN [--as MODULE::FN] --induce --samples N --max-error 0 [--out NEW-DIR]
                                      learn a Makoto expression from whole values and teacher queries
-  learn --item MODULE::FN --as MODULE::FN --learn-memory --samples N --max-error 0 [--out NEW-DIR]
+  learn --item MODULE::FN [--as MODULE::FN] --learn-memory --samples N --max-error 0 [--out NEW-DIR]
                                      learn a memory model from whole values and teacher queries
-  learn --item MODULE::FN --as MODULE::FN (--max-error N | --keys FILE)
+  learn --item MODULE::FN [--as MODULE::FN] (--max-error N | --keys FILE)
         [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|radial|bit-tree|gnn|fold] [--hops 1..8]
         [--hidden-width auto|1..4] [--output-length learned|sequence|stream|stop|predicate|function|generalize] [--stop-predicate MODULE::FN]
         [--prove-equivalent DOMAIN.json|all|all-success]
         [--samples N | --inputs FILE] [--probes N] [--probe-prior clipped | --probe-prior subunit [--probe-shift X,Y]]
         [--optimize latency|accuracy|size] [--selection native|static] [--out NEW-DIR] [--expect-review DIGEST]
+                                     create MODULE::FN_learned by default, or use --as to
+                                     name a new function or replace a declared body in the copy
                                      fit a model or guarded lookup, benchmark latency,
                                      replay proofs and write a separate package and learn.json
   learn --superoptimize (--semantic | --equivalence lean-full-state) --item MODULE::FN --as MODULE::FN

@@ -1,0 +1,86 @@
+// The only path to a teacher call is ask. The provider builds a
+// complete object from the anonymous coordinates and the serial number.
+struct Ledger { calls: usize, exhausted: bool }
+
+fn ask(book: &mut Ledger, point: &[u8; READ_COUNT]) -> u32 {
+    let i = book.calls;
+    if i >= PROBE_BUDGET { book.exhausted = true; return 0; }
+    book.calls = i +% 1;
+    label(&point, i)
+}
+
+fn background(side: usize) -> [u8; READ_COUNT] {
+    let mut point = [0u8; READ_COUNT];
+    for j in 0usize..READ_COUNT {
+        let offset = j % 128;
+        point[j] = if side == 0 { (128 +% offset) as% u8 } else { (255 -% offset) as% u8 };
+    }
+    point
+}
+
+// The first three points define a possible quadratic. Probe five
+// further positions before deciding whether to measure the entire axis.
+fn pilot(v: usize) -> bool {
+    v <= 3 || v == 63 || v == 127 || v == 191 || v == 255
+}
+
+#[derive(Copy)]
+struct Profile { full: bool, values: [[u32; 256]; 2] }
+
+fn empty_profile() -> Profile {
+    Profile { full: false, values: [[0; 256]; 2] }
+}
+
+fn measure(book: &mut Ledger, j: usize) -> Profile {
+    let mut view = empty_profile();
+    if j >= READ_COUNT { return view; }
+    for side in 0usize..2 {
+        let mut point = background(side);
+        for v in 0usize..256 {
+            if !pilot(v) { continue; }
+            point[j] = v as% u8;
+            let answer = ask(&mut book, &point);
+            view.values[side][v] = answer;
+            if v >= 3 {
+                let a = view.values[side][0];
+                let b = view.values[side][1];
+                let c = view.values[side][2];
+                let delta = change(b -% a, c -% b -% b +% a, v as% u32);
+                if answer != a +% delta { view.full = true; }
+            }
+        }
+    }
+    if view.full && !book.exhausted {
+        for side in 0usize..2 {
+            let mut point = background(side);
+            for v in 0usize..256 {
+                if pilot(v) { continue; }
+                point[j] = v as% u8;
+                let answer = ask(&mut book, &point);
+                view.values[side][v] = answer;
+            }
+        }
+    }
+    view
+}
+
+// Assign the same class only for equality of both observed u32 responses.
+// No ordering, distance or cycle length enters the partition.
+fn partition(view: &Profile) -> Axis {
+    let mut axis = flat_axis();
+    if !view.full { return axis; }
+    axis.count = 0;
+    for v in 0usize..256 {
+        let mut code = axis.count;
+        for k in 0usize..v {
+            if view.values[0][k] == view.values[0][v] &&
+               view.values[1][k] == view.values[1][v] {
+                code = axis.group[k] as usize;
+                break;
+            }
+        }
+        if code == axis.count { axis.count = axis.count +% 1; }
+        axis.group[v] = code as% u8;
+    }
+    axis
+}

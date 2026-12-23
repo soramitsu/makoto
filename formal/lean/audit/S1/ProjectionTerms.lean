@@ -61,6 +61,9 @@ inductive E : Kind → Type where
   | imp (x y : E .prop) : E .prop
   | every (body : E .prop) : E .prop
   | negSucc (n : Nat) : E .int
+  | tdiv (x y : E .int) : E .int
+  | tmod (x y : E .int) : E .int
+  | pnot (x : E .prop) : E .prop
   deriving DecidableEq
 
 structure Env where
@@ -119,6 +122,9 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.or a b => a.eval ρ w ∨ b.eval ρ w
   | _,.imp a b => a.eval ρ w → b.eval ρ w
   | _,.every a => ∀ j, a.eval ρ j
+  | _,.tdiv a b => (a.eval ρ w : Int).tdiv (b.eval ρ w)
+  | _,.tmod a b => (a.eval ρ w : Int).tmod (b.eval ρ w)
+  | _,.pnot a => ¬ a.eval ρ w
 
 abbrev Decl := String × Kind
 
@@ -144,6 +150,8 @@ def E.scoped (bs : List Decl) (inner : Bool) (signed : Bool := false) : {k : Kin
   | _,.splice a b c d =>
     a.scoped bs inner signed && b.scoped bs inner signed && c.scoped bs inner signed && d.scoped bs inner signed
   | _,.every a => !inner && a.scoped bs true signed
+  | _,.tdiv a b | _,.tmod a b => signed && a.scoped bs inner signed && b.scoped bs inner signed
+  | _,.pnot a => a.scoped bs inner signed
 
 structure Row where
   id : String

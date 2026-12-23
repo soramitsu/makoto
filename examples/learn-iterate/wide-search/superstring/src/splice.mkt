@@ -1,0 +1,175 @@
+fn valid(bits: &[Bit]) -> bool
+    ensures result == words(bits)
+{
+    if bits.len() == 0 || !bits[0].head {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bits.len()
+        invariant i <= bits.len()
+        invariant forall |j in 0..i| letter(bits, j as int)
+        decreases bits.len() - i
+    {
+        if bits[i].value != 0 && bits[i].value != 1 {
+            proof {
+                if words(bits@) {
+                    assert letter(bits@, i as int);
+                }
+            }
+            return false;
+        }
+        proof {
+            assert letter(bits@, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn item(bits: &[Bit], k: usize, i: usize) -> Sample {
+    if i <= k + 1 {
+        let t = if i == 0 { 0usize } else { 1usize };
+        let v = if i == 0 || i == k + 1 { Band { lo: 2, hi: 2 } } else { Band { lo: 0, hi: 1 } };
+        return Sample { first: t, last: t, value: v };
+    }
+    let x = bits[i - k - 2];
+    let d = if x.head { k + 1 } else { 1usize };
+    Sample { first: 1, last: d, value: Band { lo: x.value, hi: x.value } }
+}
+
+fn inspect(bits: &[Bit], k: usize, log: &[Sample], i: usize) -> bool
+    requires 0 < k && i < log.len() && log.len() == k as int + 2 + bits.len()
+    ensures result ==> aligned(bits, k as int, log, i as int)
+{
+    let x = item(&bits, k, i);
+    let y = log[i];
+    x.first == y.first && x.last == y.last && x.value.lo == y.value.lo && x.value.hi == y.value.hi
+}
+fn scan(bits: &[Bit], k: usize, log: &[Sample]) -> bool
+    requires words(bits) && 0 < k && log.len() == k as int + 2 + bits.len()
+    ensures result ==> encoded(bits, k as int, log)
+{
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| aligned(bits, k as int, log, j)
+        decreases log.len() - i
+    {
+        if !inspect(&bits, k, &log, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn encode(bits: &[Bit], k: usize, log: &mut [Sample]) -> bool {
+    let n = log.len();
+    if !valid(&bits) || k == 0 || n < k || n - k < 2 || n - k - 2 != bits.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && log.len() == n
+        decreases n - i
+    {
+        let x = item(&bits, k, i);
+        log[i] = x;
+        i = i + 1;
+    }
+    scan(&bits, k, &log)
+}
+pub fn delay(n: usize, s: usize, t: usize) -> usize {
+    proof {
+        reaches(n as int, s as int, t as int);
+    }
+    if s < t { t - s } else { n - s + t }
+}
+
+// The caller supplies k letters at sensor[1..=k].lo and a position
+// in path[k+2+j].state per bit. Complete the missing fields and
+// validate the resulting certificate against the concrete log.
+pub fn realize(log: &[Sample], path: &mut [Visit], sensor: &mut [Band]) -> Model {
+    let n = sensor.len();
+    let len = log.len();
+    let bad = Model { status: 0, states: 0, entry: 0, tried: 0 };
+    if n < 2 || len <= n || len - n < 2 || path.len() != len {
+        return bad;
+    }
+    sensor[0] = Band { lo: 2, hi: 2 };
+    let mut i = 1usize;
+    while i < n
+        invariant 1 <= i && i <= n && sensor.len() == n
+        decreases n - i
+    {
+        let x = sensor[i].lo;
+        sensor[i] = Band { lo: x, hi: x };
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    let mut prev = 0usize;
+    while j < len
+        invariant j <= len && path.len() == len && prev < n
+        decreases len - j
+    {
+        let s = if j < n { j } else if j == n { 0usize } else { path[j].state };
+        if s >= n {
+            return bad;
+        }
+        let d = if j == 0 { 0usize } else { delay(n, prev, s) };
+        path[j] = Visit { state: s, delay: d, saved: Band { lo: 0, hi: 0 } };
+        prev = s;
+        j = j + 1;
+    }
+    let m = Model { status: 2, states: n, entry: 0, tried: 0 };
+    if wander::check(&log, &path, &sensor, m) { m } else { bad }
+}
+// 01, 10 and 1 overlap in 010. The second word starts at the
+// previous position, requiring a positive delay of a full lap.
+fn overlap() -> bool {
+    let bits = [
+        Bit { value: 0, head: true },
+        Bit { value: 1, head: false },
+        Bit { value: 1, head: true },
+        Bit { value: 0, head: false },
+        Bit { value: 1, head: true },
+    ];
+    let z = Band { lo: 0, hi: 0 };
+    let mut log = [Sample { first: 0, last: 0, value: z }; 10];
+    let ok = encode(&bits, 3, &mut log);
+    if !ok || log[4].value.lo != 2 || log[7].last != 4 || log[8].last != 1 {
+        return false;
+    }
+    let mut path = [Visit { state: 0, delay: 0, saved: z }; 10];
+    let mut sensor = [z, z, Band { lo: 1, hi: 1 }, z];
+    path[5] = Visit { state: 1, delay: 0, saved: z };
+    path[6] = Visit { state: 2, delay: 0, saved: z };
+    path[7] = Visit { state: 2, delay: 0, saved: z };
+    path[8] = Visit { state: 3, delay: 0, saved: z };
+    path[9] = Visit { state: 2, delay: 0, saved: z };
+    let m = realize(&log, &mut path, &mut sensor);
+    if m.status != 2 || m.states != 4 || path[7].delay != 4 || path[9].delay != 3 {
+        return false;
+    }
+    proof {
+        decode(bits@, 3, log@, path@, sensor@, m);
+    }
+    path[8] = Visit { state: 1, delay: 0, saved: z };
+    let wrong = realize(&log, &mut path, &mut sensor);
+    wrong.status == 0
+}
+example overlap() admits true;
+
+fn malformed() -> bool {
+    let mut log = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 4];
+    let mut bits = [Bit { value: 1, head: false }];
+    let a = encode(&bits, 1, &mut log);
+    bits[0] = Bit { value: 2, head: true };
+    let b = encode(&bits, 1, &mut log);
+    bits[0] = Bit { value: 1, head: true };
+    let c = encode(&bits, 0, &mut log);
+    let d = encode(&bits, usize::MAX, &mut log);
+    let e = encode(&bits, 1, &mut log[0..3]);
+    !a && !b && !c && !d && !e
+}
+example malformed() admits true;

@@ -16,6 +16,11 @@ pub(super) enum Guidance<'a> {
     Uniform,
     RegionalPilot(&'a RegionModel),
     RegionalTies(&'a RegionModel),
+    Weighted {
+        region: &'a RegionModel,
+        pilot: usize,
+        bonus_eighths: u16,
+    },
 }
 
 /// Rank unmeasured neighbors by their learned chance of an extreme count.
@@ -24,7 +29,17 @@ pub(super) enum Guidance<'a> {
 pub struct LagModel {
     direction: Direction,
     // Each bin's offsets sorted by decreasing worst training-row lift.
-    ranked: [Vec<(i64, isize)>; BINS],
+    pub(super) ranked: [Vec<(i64, isize)>; BINS],
+}
+
+// Fits i64 even for the largest u16 bonus. A source's multiplier is
+// constant for all positive proposals, preserving its sorted offset order.
+pub(super) fn priority(rate: i64, preferred: bool, bonus_eighths: u16) -> i64 {
+    if rate > 0 && preferred {
+        rate * (8 + i64::from(bonus_eighths))
+    } else {
+        rate * 8
+    }
 }
 
 impl LagModel {
@@ -85,15 +100,40 @@ impl LagModel {
         len: usize,
         budget: usize,
         seed: Option<u64>,
+        read: impl FnMut(usize) -> Result<u16, String>,
+    ) -> Result<Report, String> {
+        self.search_with_starts(guidance, len, budget, seed, read, (0, std::iter::empty()))
+    }
+
+    // Fill the remainder of a mixed pilot before following lag proposals.
+    // Starts use the same de-duplication set, meter and heap as follow-ups.
+    pub(super) fn search_with_starts(
+        &self,
+        guidance: Guidance<'_>,
+        len: usize,
+        budget: usize,
+        seed: Option<u64>,
         mut read: impl FnMut(usize) -> Result<u16, String>,
+        (total_pilot, mut starts): (usize, impl Iterator<Item = usize>),
     ) -> Result<Report, String> {
         let cap = budget.min(len);
-        let pilot = cap - cap / 4;
+        let pilot = match guidance {
+            Guidance::Weighted { pilot, .. } => pilot,
+            _ => cap - cap / 4,
+        };
         let mut seen = HashSet::new();
         // Keep only the next proposal from each observation in the heap.
         let mut pending = BinaryHeap::new();
         let proposal = |time: usize, bin: usize, order, i: usize| {
             let (rate, delta) = self.ranked[bin][i];
+            let rate = match guidance {
+                Guidance::Weighted {
+                    region,
+                    bonus_eighths,
+                    ..
+                } => priority(rate, region.prefers(time, len), bonus_eighths),
+                _ => rate,
+            };
             let preferred = match guidance {
                 Guidance::RegionalTies(region) => time
                     .checked_add_signed(delta)
@@ -117,18 +157,25 @@ impl LagModel {
             }
         };
         while seen.len() < cap && result.stop != StopReason::PhysicalLimit {
-            // ±1 ensures an edge from a measured time to an unmeasured one.
-            let (_, _, order, from, bin, i) = pending.pop().expect("unmeasured neighbor");
-            let choices = &self.ranked[bin];
-            if i + 1 < choices.len() {
-                pending.push(proposal(from, bin, order, i + 1));
-            }
-            let Some(time) = from.checked_add_signed(choices[i].1) else {
-                continue;
+            let time = if seen.len() < total_pilot {
+                starts
+                    .find(|&t| t < len && seen.insert(t))
+                    .expect("pilot covers remaining times")
+            } else {
+                // ±1 ensures an edge from a measured time to an unmeasured one.
+                let (_, _, order, from, bin, i) = pending.pop().expect("unmeasured neighbor");
+                let choices = &self.ranked[bin];
+                if i + 1 < choices.len() {
+                    pending.push(proposal(from, bin, order, i + 1));
+                }
+                let Some(time) = from.checked_add_signed(choices[i].1) else {
+                    continue;
+                };
+                if time >= len || !seen.insert(time) {
+                    continue;
+                }
+                time
             };
-            if time >= len || !seen.insert(time) {
-                continue;
-            }
             let count = checked_read(&mut read, time)?;
             result.calls += 1;
             let score = self.direction.score(count);

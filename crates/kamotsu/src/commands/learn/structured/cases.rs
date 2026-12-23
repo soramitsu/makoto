@@ -1,7 +1,9 @@
 //! Compare the checked teacher, the fitted predictions and both emitted
 //! implementations. Timing and proof replay are separate from these tests.
 use super::*;
+use crate::commands::learn::options::Source;
 use crate::commands::learn::{function, replace_body, Fit, Options, WorkDir};
+use makoto_core::QName;
 use std::{fs, path::Path};
 
 fn options(item: &str, target: &str, input: &Path, flags: &[&str]) -> Options {
@@ -25,6 +27,13 @@ fn options(item: &str, target: &str, input: &Path, flags: &[&str]) -> Options {
     .unwrap()
 }
 
+fn teacher_name(options: &Options) -> &QName {
+    let Source::Teacher(name) = &options.source else {
+        unreachable!()
+    };
+    name
+}
+
 fn compare(
     example: &str,
     item: &str,
@@ -35,8 +44,9 @@ fn compare(
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let root = examples.join(format!("learn-{example}"));
     let opts = options(item, target, &root.join(inputs), flags);
-    let functions =
-        |p: &Program| [&opts.item, &opts.target].map(|name| function(p, name, &opts.task).unwrap());
+    let functions = |p: &Program| {
+        [teacher_name(&opts), &opts.target].map(|name| function(p, name, &opts.task).unwrap())
+    };
     let package = crate::load(&root).unwrap();
     let p = package.program();
     let [teacher, preview] = functions(p);
@@ -69,7 +79,7 @@ fn compare(
         let source = replace_body(
             &original,
             &opts.target,
-            &opts.item.name,
+            &teacher_name(&opts).name,
             &fit,
             &[0],
             optimized,
@@ -228,7 +238,7 @@ fn a_flat_match_cannot_hide_rows_assigned_to_the_wrong_input() {
     let package = crate::load(&root).unwrap();
     let p = package.program();
     let [teacher, target] =
-        [&opts.item, &opts.target].map(|name| function(p, name, &opts.task).unwrap());
+        [teacher_name(&opts), &opts.target].map(|name| function(p, name, &opts.task).unwrap());
     let mut fit = Structured::train(p, teacher, target, &opts.task)
         .unwrap()
         .unwrap();

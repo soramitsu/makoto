@@ -1,0 +1,368 @@
+pub fn jump(k: usize, u: usize, v: usize, first: usize, last: usize) -> usize {
+    let q = wander::advance(k, 0, u, first);
+    let d = if q <= v { v - q } else { k - (q - v) };
+    proof {
+        route(k as int, u as int, v as int, first as int, d as int);
+    }
+    if d > last - first {
+        return 0;
+    }
+    first + d
+}
+fn find(log: &[Sample], ids: &[usize], k: usize, i: usize, fast: bool) -> usize
+    requires packing::complete(log, ids, k as int)
+        && i < log.len()
+        && log[i].value.lo <= log[i].value.hi
+    ensures result < k
+        && ids[result] < log.len()
+        && packing::meets(log, ids[result] as int, i as int)
+{
+    let mut l = 0usize;
+    let mut r = k;
+    while l < r
+        invariant l <= r && r <= k
+        invariant gap(log, ids, k as int, i as int, l as int)
+        invariant r < k ==> ids[r] < log.len() && log[i].value.lo <= log[ids[r]].value.hi
+        decreases r - l
+    {
+        let width = r - l;
+        proof {
+            divide(width as int, 2);
+        }
+        let jump = if fast { width / 2 } else { 0usize };
+        let j = l + jump;
+        proof {
+            packing::get(log@, ids@, k as int, j as int);
+        }
+        if log[ids[j]].value.hi < log[i].value.lo {
+            l = j + 1;
+        } else {
+            r = j;
+        }
+    }
+    proof {
+        enough(log@, ids@, k as int, i as int, l as int);
+    }
+    l
+}
+fn sane(x: Sample, i: usize) -> bool
+    ensures result == sample(x, i as int)
+{
+    x.value.lo <= x.value.hi
+        && (if i == 0 { x.first == 0 && x.last == 0 } else { 1 <= x.first && x.first <= x.last })
+}
+fn valid_log(log: &[Sample]) -> bool
+    ensures result == valid(log)
+{
+    if log.len() == 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| sample(log[j], j)
+        decreases log.len() - i
+    {
+        if !sane(log[i], i) {
+            proof {
+                if valid(log@) {
+                    assert sample(log[i], i as int);
+                }
+            }
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| sample(log[j], j) by {
+                if j < i {
+                    assert sample(log[j], j);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+fn emit(log: &[Sample], ids: &[usize], b: &mut [Band], k: usize, root: usize)
+    requires packing::complete(log, ids, k as int) && root < k && k <= b.len()
+    ensures b.len() == old(b).len() && table(log, ids, b, k as int, root as int)
+{
+    let mut i = 0usize;
+    while i < k
+        invariant i <= k && k <= b.len()
+        invariant forall |j in 0..i| labelled(log, ids, b, k as int, root as int, j)
+        invariant forall |j in 0..i| wander::ordered(b, j)
+        decreases k - i
+    {
+        let ix = if i < k - root { i + root } else { i - (k - root) };
+        proof {
+            packing::get(log@, ids@, k as int, ix as int);
+        }
+        let hi = log[ids[ix]].value.hi;
+        let z = Band { lo: hi, hi: hi };
+        proof {
+            assign(log@, ids@, b@, k as int, root as int, i as int, z, ix as int);
+        }
+        b[i] = z;
+        i = i + 1;
+    }
+}
+
+fn trace(
+    log: &[Sample],
+    path: &mut [Visit],
+    b: &[Band],
+    ids: &[usize],
+    m: Model,
+    root: usize,
+    fast: bool,
+) -> usize
+    requires valid(log) && path.len() == log.len()
+    requires packing::complete(log, ids, m.states as int) && m.status == 2 && m.entry == 0
+    requires table(log, ids, b, m.states as int, root as int)
+        && packing::meets(log, ids[root] as int, 0)
+    ensures path.len() == old(path).len() && result < log.len()
+    ensures result == 0 ==> wander::explains(log, path, b, m)
+    ensures result > 0 ==> !wide(log, m.states as int)
+{
+    let k = m.states;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && path.len() == log.len()
+        invariant forall |j in 0..i| wander::row(log, path, b, m, j)
+        decreases log.len() - i
+    {
+        proof {
+            assert sample(log[i], i as int);
+        }
+        let h = if i == 0 { root } else { find(&log, &ids, k, i, fast) };
+        let v = if root <= h { h - root } else { k - (root - h) };
+        proof {
+            ink(log@, ids@, b@, k as int, root as int, i as int, h as int, v as int);
+        }
+        let mut t = 0usize;
+        if i > 0 {
+            proof {
+                assert wander::row(log@, path@, b@, m, i as int - 1);
+            }
+            let u = path[i - 1].state;
+            t = jump(k, u, v, log[i].first, log[i].last);
+            if t == 0 {
+                proof {
+                    narrow(log@, k as int, i as int);
+                }
+                return i;
+            }
+        }
+        let z = Visit { state: v, delay: t, saved: b[v] };
+        proof {
+            record(log@, path@, b@, m, i as int, z);
+        }
+        path[i] = z;
+        i = i + 1;
+    }
+    0
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    ids: &mut [usize],
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if log.len() != path.len() || log.len() != ids.len() || !valid_log(&log) {
+        return Model { status: 0, states: 0, entry: 0, tried: 0 };
+    }
+    let k = packing::bound(&log, &mut ids, fast);
+    proof {
+        assert sample(log[0], 0);
+        if wander::explains(log@, v, b, m) {
+            packing::safe(log@, ids@, k as int, v, b, m);
+        }
+    }
+    let root = find(&log, &ids, k, 0, fast);
+    if k > sensor.len() {
+        return Model { status: 1, states: k, entry: 0, tried: 0 };
+    }
+    emit(&log, &ids, &mut sensor, k, root);
+    let answer = Model { status: 2, states: k, entry: 0, tried: log.len() - 1 };
+    let bad = trace(&log, &mut path, &sensor, &ids, answer, root, fast);
+    if bad > 0 {
+        return Model { status: 3, states: k, entry: 0, tried: bad };
+    }
+    answer
+}
+
+fn trial(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    ids: &mut [usize],
+    fast: bool,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && ids.len() == old(ids).len()
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+{
+    learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut ids,
+        fast,
+        [],
+        [],
+        Model { status: 0, states: 0, entry: 0, tried: 0 },
+    )
+}
+fn rotate(fast: bool) -> bool {
+    let x = Band { lo: 6, hi: 8 };
+    let log = [
+        Sample { first: 0, last: 0, value: x },
+        Sample { first: 1, last: 3, value: Band { lo: 2, hi: 7 } },
+        Sample { first: 2, last: 4, value: Band { lo: -3, hi: 2 } },
+        Sample { first: usize::MAX - 2, last: usize::MAX, value: Band { lo: 9, hi: 10 } },
+    ];
+    let mut path = [Visit { state: usize::MAX, delay: 0, saved: x }; 4];
+    let mut sensor = [x; 3];
+    let mut ids = [usize::MAX; 4];
+    let m = trial(&log, &mut path, &mut sensor, &mut ids, fast);
+    if m.status != 2 || m.states != 3 || m.entry != 0 || m.tried != 3 {
+        return false;
+    }
+    if !wander::check(&log, &path, &sensor, m)
+        || sensor[0].lo != 8
+        || sensor[1].lo != 10
+        || sensor[2].lo != 2 {
+        return false;
+    }
+    if path[0].state != 0
+        || path[1].state != 2
+        || path[1].delay != 2
+        || path[2].delay != 3
+        || path[3].delay != usize::MAX - 1 {
+        return false;
+    }
+    let mut other = [Visit { state: 0, delay: 0, saved: x }; 4];
+    let mut small = [x; 2];
+    let bad = learn(&log, &mut other, &mut small, &mut ids, !fast, path, sensor, m);
+    if bad.status != 1 {
+        return false;
+    }
+    assert small.len() < m.states;
+    bad.states == 3 && bad.tried == 0
+}
+example rotate(false) admits true;
+example rotate(true) admits true;
+
+fn narrow_fit(fast: bool) -> bool {
+    let a = Band { lo: 0, hi: 0 };
+    let b = Band { lo: 1, hi: 1 };
+    let log = [
+        Sample { first: 0, last: 0, value: a },
+        Sample { first: 1, last: 1, value: b },
+        Sample { first: 1, last: 1, value: b },
+    ];
+    let mut path = [Visit { state: 0, delay: 0, saved: a }; 3];
+    let mut sensors = [a; 2];
+    let mut ids = [0usize; 3];
+    let pre = trial(&log[0..2], &mut path[0..2], &mut sensors, &mut ids[0..2], fast);
+    if pre.status != 2 || pre.states != 2 {
+        return false;
+    }
+    let v = [
+        Visit { state: 0, delay: 0, saved: a },
+        Visit { state: 1, delay: 1, saved: a },
+        Visit { state: 1, delay: 1, saved: a },
+    ];
+    let labels = [a, b];
+    let rival = Model { status: 2, states: 2, entry: 1, tried: 0 };
+    if !wander::check(&log, &v, &labels, rival) {
+        return false;
+    }
+    let m = learn(&log, &mut path, &mut sensors, &mut ids, fast, v, labels, rival);
+    if m.status != 3 {
+        return false;
+    }
+    assert m.states <= rival.states;
+    m.states == 2 && m.tried == 2
+}
+example narrow_fit(true) admits true;
+example narrow_fit(false) admits true;
+fn edges(fast: bool) -> bool {
+    let x = Band { lo: i64::MIN, hi: i64::MAX };
+    let lo = Band { lo: i64::MIN, hi: i64::MIN };
+    let hi = Band { lo: i64::MAX, hi: i64::MAX };
+    let mut log = [
+        Sample { first: 0, last: 0, value: hi },
+        Sample { first: usize::MAX - 1, last: usize::MAX, value: lo },
+    ];
+    let mut p = [Visit { state: 1, delay: 1, saved: x }; 2];
+    let mut b = [x; 2];
+    let mut s = [usize::MAX; 2];
+    let pair = trial(&log, &mut p, &mut b, &mut s, fast);
+    if pair.status != 2
+        || pair.states != 2
+        || p[1].delay != usize::MAX
+        || !wander::check(&log, &p, &b, pair) {
+        return false;
+    }
+    log[1] = Sample { first: usize::MAX, last: usize::MAX, value: x };
+    let one = trial(&log, &mut p, &mut b, &mut s, fast);
+    if one.status != 2
+        || one.states != 1
+        || p[1].delay != usize::MAX
+        || !wander::check(&log, &p, &b, one) {
+        return false;
+    }
+    let none = trial(&log, &mut p, &mut b[0..0], &mut s, fast);
+    let row = trial(&log[0..1], &mut p[0..1], &mut b, &mut s[0..1], fast);
+    none.status == 1 && none.states == 1 && row.status == 2 && row.tried == 0
+}
+example edges(true) admits true;
+example edges(false) admits true;
+fn invalid() -> bool {
+    let x = Band { lo: 4, hi: 4 };
+    let mut log = [Sample { first: 0, last: 0, value: x }, Sample { first: 1, last: 1, value: x }];
+    let mut p = [Visit { state: 0, delay: 0, saved: x }; 2];
+    let mut b = [x; 1];
+    let mut s = [0usize; 2];
+    let wrong_ids = trial(&log, &mut p, &mut b, &mut s[0..1], true);
+    let wrong_path = trial(&log, &mut p[0..1], &mut b, &mut s, true);
+    log[1] = Sample { first: 0, last: 1, value: x };
+    let zero = trial(&log, &mut p, &mut b, &mut s, false);
+    log[1] = Sample { first: 2, last: 1, value: x };
+    let timing = trial(&log, &mut p, &mut b, &mut s, false);
+    log[1] = Sample { first: 1, last: 1, value: Band { lo: 1, hi: -1 } };
+    let reading = trial(&log, &mut p, &mut b, &mut s, true);
+    log[0] = Sample { first: 0, last: 1, value: x };
+    let start = trial(&log[0..1], &mut p[0..1], &mut b, &mut s[0..1], false);
+    wrong_ids.status == 0
+        && wrong_path.status == 0
+        && zero.status == 0
+        && timing.status == 0
+        && reading.status == 0
+        && start.status == 0
+}
+example invalid() admits true;
+fn limits() -> bool {
+    let n = usize::MAX;
+    jump(n, n - 1, n - 1, n, n) == n
+        && jump(n, n - 1, 0, 1, n) == 1
+        && jump(n, 0, 0, 1, n) == n
+        && jump(1, 0, 0, n, n) == n
+        && jump(2, 0, 0, n, n) == 0
+        && jump(3, 2, 1, n - 2, n) == n - 1
+}
+example limits() admits true;
+#[test]
+fn singleton_clock() {
+    let t = jump(1, 0, 0, usize::MAX, usize::MAX);
+    assert t > 0;
+    assert t == usize::MAX;
+}

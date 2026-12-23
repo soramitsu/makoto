@@ -23,13 +23,15 @@ pub(crate) enum Outcome {
     Blocked,
 }
 
-/// The console intrinsics of 0.1 and `os_wipe`, executed on their arguments without binding
+/// Selected console operations and `os_wipe`, executed on their arguments without binding
 /// parameters (`print_str` carries a literal, not a typed argument).
-pub(crate) fn is_console_01(i: Intrinsic) -> bool {
+pub(crate) fn is_direct_intrinsic(i: Intrinsic) -> bool {
     matches!(
         i,
         Intrinsic::PrintInt
             | Intrinsic::PrintUint
+            | Intrinsic::PrintBigInt
+            | Intrinsic::PrintBigUint
             | Intrinsic::PrintBool
             | Intrinsic::PrintStr
             | Intrinsic::Println

@@ -1,0 +1,109 @@
+// Total reserved bytes and already occupied bytes are disjoint.
+// Each record points to an attaining sample in its own segment.
+#[derive(Copy)]
+pub struct Case {
+    pub id: usize,
+    pub capacity: usize,
+    pub reserved: usize,
+    pub occupied: usize,
+    pub end: usize,
+    pub at: usize,
+    pub peak: usize,
+}
+
+#[derive(Copy)]
+pub struct Report {
+    pub ok: bool,
+    pub peak: usize,
+    pub high: usize,
+    pub room: usize,
+    pub low: usize,
+    pub deficit: usize,
+    pub worst: usize,
+}
+pub spec fn available(x: Case) -> int {
+    x.capacity as int - x.reserved as int - x.occupied as int
+}
+pub spec fn shortfall(x: Case) -> int {
+    if x.peak <= available(x) { 0 } else { x.peak as int - available(x) }
+}
+spec fn first(c: Seq<Case>, i: int) -> int {
+    if 0 < i && i <= c.len() { c[i - 1].end as int } else { 0 }
+}
+spec fn bounded(t: Seq<usize>, start: int, end: int, peak: int) -> bool
+    decreases end
+{
+    if end <= 0 {
+        true
+    } else if end <= start {
+        true
+    } else if end > t.len() {
+        false
+    } else {
+        t[end - 1] <= peak && bounded(t, start, end - 1, peak)
+    }
+}
+pub spec fn recorded(t: Seq<usize>, start: int, x: Case) -> bool {
+    0 <= start
+        && start <= x.at
+        && x.at < x.end
+        && x.end <= t.len()
+        && x.capacity < usize::MAX
+        && x.peak < usize::MAX
+        && available(x) >= 0
+        && t[start] == 0
+        && t[x.end - 1] == 0
+        && t[x.at] == x.peak
+        && bounded(t, start, x.end as int, x.peak as int)
+}
+spec fn valid(ids: Seq<usize>, c: Seq<Case>, t: Seq<usize>, i: int) -> bool {
+    0 <= i && i < c.len() && i < ids.len() && c[i].id == ids[i] && recorded(t, first(c, i), c[i])
+}
+spec fn covers(x: Case, r: Report) -> bool {
+    x.peak <= r.peak && r.room <= available(x) && shortfall(x) <= r.deficit
+}
+spec fn found(c: Seq<Case>, t: Seq<usize>, i: int) -> bool {
+    0 <= i && i < c.len() && c[i].at < t.len() && t[c[i].at] == c[i].peak
+}
+spec fn prefix(ids: Seq<usize>, c: Seq<Case>, t: Seq<usize>, n: int, r: Report, i: int) -> bool {
+    ids.len() == c.len()
+        && 0 <= n
+        && n <= c.len()
+        && (0 <= i && i < n ==> covers(c[i], r))
+        && (n == 0
+            || (r.high < n
+                && r.low < n
+                && r.worst < n
+                && found(c, t, r.high as int)
+                && found(c, t, r.worst as int)
+                && c[r.high].peak == r.peak
+                && available(c[r.low]) == r.room
+                && shortfall(c[r.worst]) == r.deficit))
+}
+pub spec fn exact(ids: Seq<usize>, c: Seq<Case>, t: Seq<usize>, r: Report, i: int) -> bool {
+    r.ok
+        && c.len() > 0
+        && first(c, c.len()) == t.len()
+        && prefix(ids, c, t, c.len(), r, i)
+        && (0 <= i && i < c.len() ==> valid(ids, c, t, i))
+}
+pub fn inspect(ids: &[usize], c: &[Case], t: &[usize], ghost query: int) -> Report
+    ensures result.ok ==> exact(ids, c, t, result, query);
+example inspect([], [], [], 0) admits Report {
+    ok: false,
+    peak: 0,
+    high: 0,
+    room: 0,
+    low: 0,
+    deficit: 0,
+    worst: 0,
+};
+example inspect([], [], [], 0) forbids Report {
+    ok: true,
+    peak: 0,
+    high: 0,
+    room: 0,
+    low: 0,
+    deficit: 0,
+    worst: 0,
+};

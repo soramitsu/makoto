@@ -1,0 +1,219 @@
+lemma observe(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m) && 0 <= i && i < log.len()
+    ensures i < path.len() && path[i].state < m.states && path[i].state < sensor.len()
+    ensures log[i].value.lo <= sensor[path[i].state].lo
+        && sensor[path[i].state].lo <= log[i].value.hi
+    ensures log[i].first <= path[i].delay && path[i].delay <= log[i].last
+    ensures i == 0 ==> path[i].state == 0
+{
+    assert wander::row(log, path, sensor, m, i);
+    assert path[i].state < m.states;
+    assert path[i].state < sensor.len();
+    assert wander::ordered(sensor, path[i].state as int);
+    wander::reading(log, path, sensor, m, i, sensor[path[i].state].lo as int);
+}
+lemma positive(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires 0 < i && i < log.len() && i < path.len() && wander::row(log, path, sensor, m, i)
+    ensures log[i].first > 0
+{}
+lemma move_row(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m)
+        && 0 < i
+        && i < log.len()
+        && log.len() == path.len()
+    ensures log[i].first > 0
+    ensures path[i].state
+        == wander::target(
+            m.states as int,
+            m.entry as int,
+            path[i - 1].state as int,
+            path[i].delay as int,
+        )
+{
+    assert wander::row(log, path, sensor, m, i);
+    positive(log, path, sensor, m, i);
+    observe(log, path, sensor, m, i - 1);
+    direct(log, path, sensor, m, i);
+    assert motion(path, m, i);
+}
+lemma unsigned(v: usize)
+    ensures 0 <= v
+{}
+lemma direct(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::row(log, path, sensor, m, i) && 0 < i && i < log.len() && i < path.len()
+    requires m.entry < m.states && path[i - 1].state < m.states
+    ensures motion(path, m, i)
+{
+    let n = m.states as int;
+    let a = m.entry as int;
+    let s = path[i - 1].state as int;
+    let t = path[i].delay as int;
+    unsigned(m.entry);
+    unsigned(path[i - 1].state);
+    unsigned(path[i].delay);
+    if t < n - s {
+        assert path[i].state == s + t;
+    } else {
+        assert path[i].state == a + (t - (n - s)) % (n - a);
+    }
+}
+
+lemma normalize(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 < i && i < log.len()
+    ensures log[i].first <= choice(log, v, m, i)
+    ensures choice(log, v, m, i)
+        <= window::stop(
+            m.states as int,
+            m.entry as int,
+            v[i - 1].state as int,
+            log[i].first as int,
+            log[i].last as int,
+        )
+    ensures v[i].state
+        == wander::target(
+            m.states as int,
+            m.entry as int,
+            v[i - 1].state as int,
+            choice(log, v, m, i),
+        )
+{
+    observe(log, v, b, m, i - 1);
+    observe(log, v, b, m, i);
+    move_row(log, v, b, m, i);
+    unsigned(v[i - 1].state);
+    unsigned(m.entry);
+    window::complete(
+        m.states as int,
+        m.entry as int,
+        v[i - 1].state as int,
+        log[i].first as int,
+        log[i].last as int,
+        v[i].delay as int,
+    );
+}
+lemma same(log: Seq<Sample>, x: Seq<Visit>, v: Seq<Visit>, m: Model, u: int, j: int)
+    requires 0 <= j && j < u && u <= x.len() && u <= v.len()
+    requires order(log, x, v, m, u) == 0
+    ensures x[j].state == v[j].state
+    decreases u
+{
+    if j < u - 1 {
+        assert order(log, x, v, m, u - 1) == 0;
+        same(log, x, v, m, u - 1, j);
+    }
+}
+lemma at(x: Seq<Visit>, y: Seq<Visit>, w: Visit, k: int, j: int)
+    requires 0 <= j && j < k && k < x.len() && k < y.len() && y == x.update(k, w)
+    ensures x[j] == y[j]
+{}
+lemma pair(log: Seq<Sample>, x: Seq<Visit>, y: Seq<Visit>, v: Seq<Visit>, m: Model, u: int)
+    requires 0 < u && u <= x.len() && u <= y.len() && u <= v.len()
+    requires x[u - 1].delay == y[u - 1].delay && x[u - 1].state == y[u - 1].state
+    requires order(log, x, v, m, u - 1) == order(log, y, v, m, u - 1)
+    ensures order(log, x, v, m, u) == order(log, y, v, m, u)
+{
+    if order(log, x, v, m, u - 1) != 0 {
+        assert order(log, x, v, m, u) == order(log, x, v, m, u - 1);
+        assert order(log, y, v, m, u) == order(log, y, v, m, u - 1);
+    } else if x[u - 1].delay < choice(log, v, m, u - 1) {
+        assert order(log, x, v, m, u) == -1 && order(log, y, v, m, u) == -1;
+    } else if x[u - 1].delay == choice(log, v, m, u - 1) && x[u - 1].state == v[u - 1].state {
+        assert order(log, x, v, m, u) == 0 && order(log, y, v, m, u) == 0;
+    } else {
+        assert order(log, x, v, m, u) == 1 && order(log, y, v, m, u) == 1;
+    }
+}
+lemma frame(
+    log: Seq<Sample>,
+    x: Seq<Visit>,
+    y: Seq<Visit>,
+    v: Seq<Visit>,
+    m: Model,
+    w: Visit,
+    k: int,
+    u: int,
+)
+    requires 0 <= u && u <= k && k < x.len() && k < y.len() && k <= v.len()
+    requires y == x.update(k, w)
+    ensures order(log, x, v, m, u) == order(log, y, v, m, u)
+    decreases u
+{
+    if u > 0 {
+        frame(log, x, y, v, m, w, k, u - 1);
+        at(x, y, w, k, u - 1);
+        pair(log, x, y, v, m, u);
+        assert x[u - 1].delay == y[u - 1].delay && x[u - 1].state == y[u - 1].state;
+    }
+}
+lemma push(log: Seq<Sample>, x: Seq<Visit>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 <= i && i < log.len() && log.len() == x.len()
+    requires ready(log, x, v, m, i, x[i].delay as int)
+    requires landed(x, m.states as int, m.entry as int, i)
+    ensures order(log, x, v, m, i + 1) <= 0
+{
+    if order(log, x, v, m, i) == 0 && x[i].delay == choice(log, v, m, i) {
+        if i > 0 {
+            same(log, x, v, m, i, i - 1);
+            normalize(log, v, b, m, i);
+        } else {
+            observe(log, v, b, m, 0);
+        }
+        assert x[i].state == v[i].state;
+    }
+}
+lemma blocked(
+    log: Seq<Sample>,
+    x: Seq<Visit>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    j: int,
+)
+    requires wander::explains(log, v, b, m) && log.len() == x.len() && clash(log, x, j, i)
+    requires order(log, x, v, m, i + 1) <= 0
+    ensures order(log, x, v, m, i + 1) < 0
+{
+    if order(log, x, v, m, i + 1) == 0 {
+        same(log, x, v, m, i + 1, j);
+        same(log, x, v, m, i + 1, i);
+        observe(log, v, b, m, j);
+        observe(log, v, b, m, i);
+        assert v[i].state == v[j].state;
+        assert b[v[i].state].lo == b[v[j].state].lo;
+    }
+}
+// If no later sibling exists, the parent prefix must itself be
+// strictly earlier. Otherwise the next sibling is still safe to try.
+lemma retreat(
+    log: Seq<Sample>,
+    x: Seq<Visit>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    end: int,
+)
+    requires wander::explains(log, v, b, m) && 0 <= i && i < log.len() && log.len() == x.len()
+    requires order(log, x, v, m, i + 1) < 0
+    requires i == 0
+        || end
+            == window::stop(
+                m.states as int,
+                m.entry as int,
+                x[i - 1].state as int,
+                log[i].first as int,
+                log[i].last as int,
+            )
+    ensures i > 0 && ready(log, x, v, m, i, x[i].delay as int + 1)
+    ensures x[i].delay >= end ==> order(log, x, v, m, i) < 0
+{
+    if order(log, x, v, m, i) >= 0 {
+        assert order(log, x, v, m, i) == 0;
+        assert x[i].delay < choice(log, v, m, i);
+        unsigned(x[i].delay);
+        assert i > 0;
+        same(log, x, v, m, i, i - 1);
+        normalize(log, v, b, m, i);
+    }
+}

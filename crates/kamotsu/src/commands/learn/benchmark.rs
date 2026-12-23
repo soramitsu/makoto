@@ -114,6 +114,7 @@ pub(super) fn measure(
     teacher: FnId,
     target: FnId,
     cases: &[Case],
+    per_input: bool,
 ) -> Result<Json, String> {
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return Err("native selection requires macOS or Linux with Clang".into());
@@ -133,8 +134,49 @@ pub(super) fn measure(
         makoto_cgen::emit_library(p, makoto_cgen::Mode::Release, &Default::default(), false)
             .map_err(|d| d.render(&makoto_base::SourceMap::new()))?;
     source.push_str(&fixture::generate(p, teacher, target, cases)?);
+    if per_input {
+        source.push_str("\n#define LEARN_PER_INPUT\n");
+    }
     source.push_str(include_str!("benchmark/runner.c"));
-    run_benchmark(source, cases.len())
+    if per_input {
+        search_report(&run_source(&source, &[])?, cases.len())
+    } else {
+        run_benchmark(source, cases.len())
+    }
+}
+
+// One calibrated series per request. The mean of the row medians gives
+// every request equal weight, irrespective of its repetition count.
+fn search_report(bytes: &[u8], rows: usize) -> Result<Json, String> {
+    const INVALID: &str = "invalid per-input native benchmark result";
+    let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
+    let mut times = Vec::new();
+    let mut teacher = 0.0;
+    let mut candidate = 0.0;
+    let mut clang = Json::Null;
+    for batch in text.strip_suffix("\n\n").ok_or(INVALID)?.split("\n\n") {
+        let timing = report(batch.as_bytes(), 1)?;
+        if !clang.is_null() && clang != timing["clang"] {
+            return Err(INVALID.into());
+        }
+        clang = timing["clang"].clone();
+        teacher += timing["teacher_ns"].as_f64().ok_or(INVALID)?;
+        candidate += timing["candidate_ns"].as_f64().ok_or(INVALID)?;
+        times.push(json!({
+            "teacher_ns": timing["teacher_ns"], "candidate_ns": timing["candidate_ns"],
+            "repeats": timing["repeats"], "speedup": timing["speedup"]
+        }));
+    }
+    if times.len() != rows || !(1..=MAX_ROWS).contains(&rows) {
+        return Err(INVALID.into());
+    }
+    Ok(json!({
+        "teacher_ns": teacher / rows as f64, "candidate_ns": candidate / rows as f64,
+        "speedup": teacher / candidate, "rows": rows, "per_input": times,
+        "measurement": "mean-of-input-medians", "pairs": PAIRS, "warmup_pairs": WARMUP_PAIRS,
+        "order": "alternating-teacher-first", "clock": "monotonic", "clang": clang,
+        "flags": FLAGS, "arch": std::env::consts::ARCH, "os": std::env::consts::OS
+    }))
 }
 
 fn run_benchmark(source: String, rows: usize) -> Result<Json, String> {

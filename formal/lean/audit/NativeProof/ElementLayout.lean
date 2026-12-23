@@ -9,8 +9,9 @@ boxed nodes has a finite representation. Aliases retain the pointer niche,
 but an option that uses it cannot offer that niche to a second option.
 
 The model assumes a 64-bit ABI with natural alignments for integer carriers,
-including 16 for the wide carrier. An atomic uses the size and alignment of
-its non-wide integer carrier. The C side computes layouts of the emitted
+including 16 for the wide carrier. BigInt and BigUint share a record of one
+word and one pointer, whose magnitude is stored elsewhere. An atomic uses the
+size and alignment of its non-wide integer carrier. The C side computes layouts of the emitted
 fields. The interpreter side checks each arithmetic operation.
 -/
 namespace NativeProof.ElementLayout
@@ -21,7 +22,7 @@ open WideReserve (Plan nativePlan interpPlan)
 
 inductive Leaf where
   | unit | bool | i8 | i16 | i32 | i64 | i128
-  | box | shared | task | slice | vector
+  | big | box | shared | task | slice | vector
   deriving DecidableEq, Repr
 
 inductive Node (α : Type) where
@@ -54,7 +55,7 @@ def cLeaf : Leaf → Native
   | .i64 | .task => ⟨⟨8, 8⟩, false⟩
   | .i128 => ⟨⟨16, 16⟩, false⟩
   | .box | .shared => ⟨⟨8, 8⟩, true⟩
-  | .slice => ⟨abiRecord [⟨8, 8⟩, ⟨8, 8⟩], false⟩
+  | .big | .slice => ⟨abiRecord [⟨8, 8⟩, ⟨8, 8⟩], false⟩
   | .vector => ⟨abiRecord [⟨8, 8⟩, ⟨8, 8⟩, ⟨8, 8⟩], false⟩
 
 def rustLeaf : Leaf → Checked
@@ -64,7 +65,7 @@ def rustLeaf : Leaf → Checked
   | .i64 | .task => ⟨some ⟨8, 8⟩, false⟩
   | .i128 => ⟨some ⟨16, 16⟩, false⟩
   | .box | .shared => ⟨some ⟨8, 8⟩, true⟩
-  | .slice => ⟨some ⟨16, 8⟩, false⟩
+  | .big | .slice => ⟨some ⟨16, 8⟩, false⟩
   | .vector => ⟨some ⟨24, 8⟩, false⟩
 
 /-- The C union omits empty variants. A fieldless enumeration only has a tag. -/

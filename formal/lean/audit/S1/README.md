@@ -82,6 +82,17 @@ slice endpoints and the resulting byte store.
 signed endpoints for a store and a mixed call.
 [SplitMixRelease.lean](SplitMixRelease.lean) checks six endpoint inputs
 for three loans inside nested countdowns.
+[SignedTreeRelease.lean](SignedTreeRelease.lean) checks signed expressions
+over counters and inputs at arbitrary countdown depth, including
+truncating division and remainder.
+[FrameLoopRelease.lean](FrameLoopRelease.lean) checks a snapshot invariant
+on a writable root. [MultiFrameRelease.lean](MultiFrameRelease.lean)
+tracks two snapshots across nested loops with moving slice bounds.
+[WideMixRelease.lean](WideMixRelease.lean) handles any number of distinct
+roots from three upwards at one call. [ScatterMixRelease.lean](ScatterMixRelease.lean)
+allows disjoint slices of the same array alongside other roots.
+[WovenRelease.lean](WovenRelease.lean) checks two wide call sites with a
+branch on a current byte inside two countdowns.
 [BlendActualRelease.lean](BlendActualRelease.lean) derives execution
 from valid rows for trees with live guards, independent signed
 coefficients and accumulated indices.
@@ -110,7 +121,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 126 original programs
+native releases. Without `--controls`, it observes the 141 original programs
 and skips their source mutations.
 Independent modules are checked by two workers. Use `--jobs 1` to reduce
 peak memory, or up to `--jobs 5` for a faster run. Each worker runs Lean
@@ -208,6 +219,9 @@ theorem uses the injectivity of [CoreBytes](../../../native/windows/CoreBytes.le
 The reader checks the entry and example callee indices, and requires distinct,
 in-bounds parameter slots. A recursive family has a depth budget of 128.
 The reader rejects unknown fields, duplicate keys and noncanonical defaults.
+The syntax has no `BigInt` or `BigUint` types, constants, bitwise operations
+or output records. A package that uses one does not decode, so no theorem
+here applies to it. The [inventory](inventory.py) lists these exclusions.
 The validator still supplies typing, ownership and full scope checks.
 The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
 Lean VM on eight digest-pinned Core files, including the Norito golden.
@@ -1295,6 +1309,74 @@ slots and the other temporaries through call replay. Two [store cases](dual_slic
 and one [mixed case](dual_mix.py) cover 54 rows. Nine edits reopen
 thirteen rows, and five Core mutations test the decoder.
 
+### Signed expression trees at arbitrary countdown depth
+
+[SignedTreeDecode](SignedTreeDecode.lean) follows any finite sequence
+of nested countdowns, each initialized from either of the two caller
+counts. The innermost body can combine any enclosing decremented
+counter, signed input or earlier signed result using checked `i64`
+addition, subtraction, multiplication, division and remainder. An earlier
+expression can feed several later expressions. [SignedTreeFlow](SignedTreeFlow.lean)
+recovers each operation's operands and the six checked conversions to
+`usize` from the decoded statements.
+
+[SignedTreeGoals](SignedTreeGoals.lean) generates each arithmetic check
+before adding its result to the premises. Division and remainder each
+emit a `div_zero` row excluding both a zero divisor and the pair
+`(i64::MIN, -1)`. [SignedTreeDivision](SignedTreeDivision.lean) proves
+the result fits from the operand types and the domain check. Division
+truncates toward zero. A nonzero remainder has the dividend's sign.
+The six endpoint conversions precede the allocation. A grant checks
+three ranges and the helper's three nonempty preconditions.
+[SignedTreeValid](SignedTreeValid.lean)
+proves that row validity is equivalent to safe arithmetic and loans at
+every tuple of counter values and signed inputs admitted by the cuts.
+The converse builds valuations through all enclosing loops and a
+successful allocation. [SignedTreeFinite](SignedTreeFinite.lean) gives
+an exhaustive decision procedure for the small fixture domains.
+[SignedTreeRelease](SignedTreeRelease.lean) relates those rows to
+execution with the decoded helper and allocation plans.
+
+[SignedTreeRun](SignedTreeRun.lean) proves the number of attempts is the
+product of the selected counts. A zero count skips all inner arithmetic.
+The [execution controls](SignedTreeRunControls.lean) check four levels,
+the origins of the copied and boxed bytes, two refused draws and a
+protected byte at every prefix. A failed allocation cannot mask a
+signed overflow or a negative conversion earlier in that iteration.
+
+The [Deep and Products fixtures](signed_tree.py) cover 37 and 46
+obligations respectively. Deep multiplies the outer counter by a
+signed runtime factor across three levels. Products uses four levels
+and computes all six endpoints, including the sum of two products
+of separate counters. Three edits reopen a negative conversion, an
+oversized upper bound and an empty loan. Five Core edits exercise a
+wrapping cast, a stale counter slot, a forward reference, a cast of
+its own destination and an incorrect range alias.
+
+Quotient and NegativeDivisor use a counter to form a positive or
+negative divisor and feed both results into slice indices. Twin gives
+division and remainder independent inputs. These three releases passed
+native verification and reproduced identical locked builds. Their 33,
+32 and 25 rows bring the family to 173 obligations. Setting both
+divisors to zero reopens both domain rows. Using `i64::MIN` and `-1`
+for one operation reopens just its row. Three Core mutations change
+an operator, move an operand or read a future result.
+[Division controls](SignedTreeDivisionControls.lean) cover all four sign
+combinations, the two domain faults and the resulting array contents.
+
+The [native interval rule](../../../../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+uses `makoto-linear/4-signed-ranges/1`. It bounds quotients using the
+four corners of operand intervals when the divisor interval excludes
+zero. It bounds remainders using the dividend's sign and magnitude
+and the largest divisor magnitude. Verification rejected four rehashed
+edits apiece to Quotient's `s15.overflow.1` and NegativeDivisor's
+`s16.overflow.1`. The edits selected the frame or plain profile,
+removed the prepared flag or zeroed the weights. The Rust interval
+derivation remains trusted. For a focused replay run
+`cargo test --release --locked --offline -p kamotsu --lib signed_ranges_for_truncating_division`.
+The SignedTree proof fixes one helper site, three distinct arrays and
+one moved box. Branches between arithmetic steps remain open.
+
 ### Independent endpoints in nested mixed calls
 
 [SplitMixDecode](SplitMixDecode.lean) follows six independently bounded
@@ -1330,9 +1412,9 @@ decoded plans and helper body. For initial counts `i` and `j`, the
 allocation attempts, including refusals that leave all arrays unchanged.
 It traces each output byte to an input cell or a granted box and proves
 that the two owning slots are vacant on return. The proof fixes two
-countdowns, a common counter sum and one helper site. General signed
-expressions evaluated inside each loan and independent counter expressions
-for each endpoint remain open.
+countdowns, a common counter sum and one helper site. The
+[signed tree theorem](SignedTreeRelease.lean) covers the separate
+case of independent counter expressions evaluated inside the loops.
 
 The [Nested and Skipped fixtures](split_mix.py) passed all 66 obligations
 on arrays of lengths 11, 13 and 15. Both native releases passed independent
@@ -1344,6 +1426,90 @@ and one for the negative cast. Five Core edits test wrapping conversion,
 a doubled counter, two reused endpoint operands and a stale range alias.
 [Execution controls](SplitMixControls.lean) check repeated indices,
 mixed grants and refusals, byte origins, faults and empty traversals.
+
+## Preserving a byte across loop cuts
+
+[FrameLoopDecode](FrameLoopDecode.lean) checks one immutable index
+`i + offset` on either writable array. Its `snapshot_flow` theorem
+recovers both operands of the invariant from Core. They read the same
+cell, with `old` applied to the array on the right. Both arrays may change
+elsewhere. [FrameLoopGoals](FrameLoopGoals.lean) emits separate read
+checks at entry, at the cut and after the join. The preservation row
+must reestablish the equality before the next iteration can use it.
+
+[FrameLoopValid](FrameLoopValid.lean) proves an exact criterion. The
+largest index must fit, the initial count must respect the invariant
+limit and the exit threshold must admit every allowed input byte.
+When the invariant permits a positive counter, all three ranges must
+fit and the watched byte must lie outside the mutable range on its
+root. [The converse](FrameLoopRestore.lean) uses all-one replies on
+zero arrays to witness any overlap permitted by the helper contract.
+[Execution](FrameLoopRun.lean) preserves the byte after every prefix
+of attempts, including refused allocations, and clears the owning slots.
+
+The [two fixtures](frame_loop.py) cover 66 obligations. Left watches a
+byte before the first write. Right watches the exclusive end of the
+second write. The full audit with `--controls` above also checks two
+overlaps, a tighter exit threshold and five malformed Core variants.
+Each source edit reopens exactly one row. For a focused native check,
+run `cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_preserve_explicit_loop_frames`.
+The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+uses `makoto-linear/4-frame-reads/1` to relate the joined read to the
+incoming cut read. Verification refused four rehashed changes to
+`main::fill#s1.invariant_preserved.2` using the branch profile, the
+plain profile, a missing prepared flag or zero weights.
+
+This family fixes one countdown with one mixed call on three distinct
+arrays. It requires the explicit snapshot invariant. A fresh array's
+length and byte type alone cannot justify preserving any earlier read.
+
+[LoopCells](LoopCells.lean) also proves an execution property for nested
+calls. It tracks an absolute byte through every prefix of the schedule.
+For Blend it checks all arms and visits at the actual weights, including
+an index change between levels. For SignedTree the premise is exclusion
+from both writable ranges for every admitted counter tuple. A later
+test can refer to the same cell with a different base and offset.
+
+### Two snapshots and moving slices across nested loops
+
+[MultiFrameDecode](MultiFrameDecode.lean) recovers two explicit
+snapshot equalities at each cut, one for each writable array. Both
+countdowns start from `j`. The inner counter resets on each outer
+iteration. After both decrements the three slices use `i + n0 + n1`
+as their base. The two watched addresses remain fixed at independent
+offsets from `i`. [MultiFrameGoals](MultiFrameGoals.lean) orders the
+read checks and invariant rows so the second preservation proof can
+use the first. The inner exit supplies both arrays to the outer
+preservation proof.
+
+[MultiFrameValid](MultiFrameValid.lean) proves an exact safety test.
+When both cut limits `u` and `v` are positive, the counter sum ranges
+from zero through `(u - 1) + (v - 1)`. Each watched byte must precede
+every writable slice on its array or lie at or beyond its largest
+exclusive end. [The converse](MultiFrameRestore.lean) realizes every
+intermediate sum and uses arbitrary equal-length helper replies to
+expose overlaps. The test also checks the counter limits, both
+snapshot bounds, the three ranges and both exit thresholds.
+[Execution](MultiFrameRun.lean) accounts for `j*j` allocation attempts
+and proves both watched bytes unchanged after every prefix.
+
+The [First and Second fixtures](multi_frame.py) swap which snapshot
+precedes the writes. Together they passed 132 obligations and reproduced
+their locked releases byte for byte. Two overlaps at the largest counter
+sum and two tighter exit tests each reopen one row. Eight Core mutations test the two
+invariant pairs, the inner reset and the moving index.
+[MultiFrameControls](MultiFrameControls.lean) checks five executions,
+six offset choices and six combinations of entry and cut limits.
+
+The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+uses `makoto-linear/4-offset-frames/1` for the two inner preservation
+rows in each program. It bounds each splice relative to the watched
+base using premises active on that path. Rust matching and interval
+inference remain trusted. For a focused replay run
+`cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_across_two_changing_counters`.
+For both programs the verifier rejected four rehashed edits to
+`main::fill#s6.invariant_preserved.2` selecting the earlier frame profile,
+selecting the plain profile, removing the prepared flag or zeroing the weights.
 
 ## Signed call trees and correlated reads
 
@@ -1421,6 +1587,89 @@ trusted. The [execution examples](BlendRunExamples.lean)
 also check changed bytes after grants, declined allocations and faults
 at each of the five arithmetic sites.
 
+## Arbitrary numbers of arrays in one mixed call
+
+[WideMixDecode](WideMixDecode.lean) checks a single fallible call with
+`n ≥ 3` distinct byte arrays and one moved box. Every slice starts at
+the runtime index `i` and has its own constant upper endpoint. The
+first loan is shared. On a grant the [helper](WideMixHelper.lean)
+writes the boxed byte into the second slice and copies the first
+slice's initial byte to every remaining slice. [Replay](WideMixReplay.lean)
+uses the decoded calls and helper body. It proves the origin of every
+output byte, preservation of lengths and cleanup of the option and
+box slots. A refusal leaves the caller unchanged.
+
+[WideMixRelease](WideMixRelease.lean) accounts for exactly `4*n`
+obligations, one helper bound, two range checks and one precondition
+per loan. [Validity](WideMixValid.lean) is equivalent to checking
+`limit < end[j] ≤ size[j]` for every root. The converse constructs a
+grant at `i = limit` and satisfies each prefix in order. The
+[four- and seven-root programs](wide_mix.py) passed 44/44 obligations.
+Three source edits each reopen one row. Five Core mutations change a
+root, alias slot, loan mode, box transfer or final store. The four-root
+execution control checks both allocation outcomes and an empty donor
+outside the contract. The proof fixes the common lower operand,
+helper body and formal order.
+
+### Disjoint loans from repeated roots
+
+[ScatterMixDecode](ScatterMixDecode.lean) allows `n ≥ 3` slice arguments
+to name the same array more than once. Each has its own bounded
+runtime start and constant end. [ScatterMixRelease](ScatterMixRelease.lean)
+counts `4*n` rows plus one disjointness check per pair of slices on
+the same root, including the shared donor. The checks follow formal
+argument order. [Validity](ScatterMixValid.lean) requires each largest
+start to be strictly below its end, each end to fit the array, and
+the two widest possible slices of every such pair to be disjoint.
+Touching at an exclusive end is allowed.
+
+[Restoration](ScatterMixRestore.lean) applies all mutable returns to
+the caller, including successive updates of the same array.
+[ScatterMixOrigin](ScatterMixOrigin.lean) identifies the boxed byte,
+the copies from the original shared slice and every unchanged cell.
+[Replay](ScatterMixReplay.lean) clears both owning slots. A refused
+allocation leaves the caller unchanged.
+
+The [four- and seven-loan cases](scatter_mix.py) use three and four
+roots and cover 17 and 32 rows. Three overlap edits each reopen one
+disjointness check. Five malformed Core variants change a root, an
+alias slot, a loan mode, the box transfer or a helper store. Four
+execution checks compare both allocation outcomes on adjacent and
+overlapping slices. On a grant the overlap stops the call before the
+helper runs.
+
+### Two wide calls around a live byte test
+
+[WovenDecode](WovenDecode.lean) checks two nested countdowns and two
+calls on `n ≥ 3` distinct arrays. After decrementing both counters the
+caller computes `k = n0 - n1 + c` in signed arithmetic and converts
+both `k` and the runtime input `c` to `usize`. The first site attempts
+the call at `k`. The [guard](WovenGuard.lean) reads `p1[k]` after
+that attempt, so a grant can change the branch decision. A byte below
+the threshold triggers the second attempt at `c`. Both sites use the
+same constant end for each array.
+
+[WovenOrder](WovenOrder.lean) counts `7*n + 15` rows, with the guard's
+bounds check between the two groups of call obligations.
+[WovenValid](WovenValid.lean) proves that when both limits are positive,
+the least permitted `c` must be at least `v - 1` for inner limit `v`.
+Every end must exceed the largest permitted `c` plus `u - 1` for outer
+limit `u` and fit its array. Those bounds also suffice for both calls.
+[Execution](WovenRun.lean) counts between `i*j` and `2*i*j` allocation
+attempts for starting counts `i` and `j`. The [schedule](WovenSchedule.lean)
+tracks which positions received a granted write and gives the origin
+of every output byte.
+
+The [Four and Five fixtures](woven.py) passed all 43 and 50 rows
+respectively and reproduced their locked releases. In Four,
+lowering the minimum bias to zero allows a negative first index.
+Shortening the fourth slice can make it empty. The edits target the
+first conversion to `usize` and the fourth nonempty-slice precondition.
+Five Core edits change the subtraction, guard root, second index,
+range alias or box transfer. Five execution checks include a grant
+only on the second draw. It writes 99 to `p1[2]`, which suppresses
+the next guarded call even though the next allocation is refused.
+
 ## Archived packets
 
 The packets under `target/services-02` bind the sources at `75826d8b`,
@@ -1444,17 +1693,19 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The nested mixed proof fixes the
-helper body, three distinct arrays per call, the formal modes and one
-moved box per success. The weighted guard proof fixes one allocation
-attempt per innermost iteration. The interleaved and live branch proofs
+trace also need a production bridge. The nested mixed proofs fix the
+helper body, the formal modes and one moved box per success. The
+weighted guard proof fixes one allocation attempt per innermost
+iteration. The interleaved and live branch proofs
 allow many attempts at each depth. The finite guard check may consider
-unreachable indices. At loop cuts the generated facts for written
-arrays only constrain lengths and element types. Further work includes
-carrying unchanged cells through those cuts with justified frame facts,
-using independent signed expressions per loan at arbitrary depths,
-comparisons of computed values, nested places and several disjoint loans on one root
-alongside other roots. Multiple moved owners per call remain open.
+unreachable indices. Further work includes relating reachable indices
+and coefficients to earlier tests, tracking snapshots whose own addresses
+change, and carrying more than two snapshots through nested cuts. Woven
+fixes the two sites, two loop levels and signed expression. Combining
+general signed expression trees with interleaved branches, repeated
+roots and arbitrary call counts remains open. So do comparisons of
+computed values, predicates on other types, nested places, further
+helper bodies, arbitrary formal modes and multiple moved owners per call.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

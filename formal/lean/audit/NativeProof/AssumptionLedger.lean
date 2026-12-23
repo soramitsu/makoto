@@ -134,8 +134,8 @@ def allEntries (ls : List LemmaItem) (fs : List FunctionItem) : List Entry :=
   (takeEdge Source.allLemmas ls).flatMap lemmaEntries ++
   (takeEdge Source.allFunctions fs).flatMap functionEntries
 
-/-- The validator checks required records at fixed positions. It checks
-optional legacy and byte-output records by equality, and host and family
+/-- The validator checks required records at fixed positions. It checks optional
+legacy, byte-output and big-integer output records by equality, and host and family
 records with a shared shape check. Each check rejects an intrinsic body. -/
 def recordOK (f : FunctionItem) := f.otherFieldsMatch && f.body.isNone
 

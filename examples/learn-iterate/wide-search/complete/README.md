@@ -1,5 +1,9 @@
 # Certified joint search over hidden states, sensors and delays
 
+For the same minimum-size guarantee in linear workspace, see
+[streaming search](../stream/README.md). To check an existing positive
+witness and exclude only smaller sizes, see [replay](../stream/replay/README.md).
+
 `refute::learn` gives a minimum-size fit or a checked exclusion of
 every model up to the supplied cap. It uses the original
 [`wander::explains` predicate](../src/wander.spec.mkt) for any rival

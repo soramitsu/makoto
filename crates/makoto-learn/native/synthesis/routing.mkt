@@ -1,0 +1,50 @@
+// Inference uses only raw key bytes and the learned route. A nonzero
+// bit count denotes a projection. Otherwise the code is a program.
+struct Route {
+    bits: usize, sources: [usize; 7], offset: usize, descending: bool,
+    code: usize, steps: usize, parameter: usize,
+}
+
+fn empty_route() -> Route {
+    Route { bits: 0, sources: [0; 7], offset: 0, descending: false,
+            code: 0, steps: 0, parameter: 0 }
+}
+
+fn route_projection(route: &Route, x: usize, y: usize) -> usize {
+    let mut index = 0usize;
+    for i in 0usize..route.bits {
+        if i >= 7 { break; }
+        let source = route.sources[i];
+        let key = if source < 8 { x } else { y };
+        let bit = (key >> ((source % 8) as% u32)) & 1;
+        index = index | (bit <<% (i as% u32));
+    }
+    if route.descending { route.offset -% index } else { route.offset +% index }
+}
+
+// Start at either input. Each instruction combines the accumulator
+// with one of the two raw inputs or a learned immediate. WIDTH denotes
+// an invalid arithmetic operation and can never designate a slot.
+fn route_program(code: usize, steps: usize, parameter: usize, x: usize, y: usize) -> usize {
+    let mut value = if code % 2 == 0 { x } else { y };
+    let mut rest = code / 2;
+    for i in 0usize..steps {
+        let op = rest % 6;
+        let source = (rest / 6) % 3;
+        rest = rest / 18;
+        let arg = if source == 0 { x } else if source == 1 { y } else { parameter };
+        if op == 0 { value = value +% arg; }
+        else if op == 1 { value = value -% arg; }
+        else if op == 2 { value = value *% arg; }
+        else if op == 3 { value = value ^ arg; }
+        else if arg == 0 { return WIDTH; }
+        else if op == 4 { value = value / arg; }
+        else { value = value % arg; }
+    }
+    value % WIDTH
+}
+
+fn route_slot(route: &Route, x: usize, y: usize) -> usize {
+    if route.bits != 0 { return route_projection(&route, x, y) % WIDTH; }
+    route_program(route.code, route.steps, route.parameter, x, y)
+}

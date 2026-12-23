@@ -1,0 +1,234 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn gap(z: Band, first: usize, last: usize) -> Sample {
+    Sample { first: first, last: last, value: z }
+}
+fn hide() -> Sample {
+    gap(Band { lo: i64::MIN, hi: i64::MAX }, 1, usize::MAX)
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+// One marker, two disjoint ranges and a rigid return to the marker.
+// At cap three the cycle has one state for each range. Only one
+// ordering can emit the low range immediately before the high one.
+fn prepare(log: &mut [Sample], first: usize, yes: bool, intervals: bool)
+    requires log.len() >= 7
+    ensures log.len() == old(log).len()
+{
+    let low = if intervals { Band { lo: -4, hi: 0 } } else { Band { lo: 0, hi: 0 } };
+    let high = if intervals { Band { lo: 1, hi: 6 } } else { Band { lo: 1, hi: 1 } };
+    let mark = Band { lo: i64::MAX, hi: i64::MAX };
+    let x = gap(Band { lo: low.lo, hi: high.hi }, 1, 1);
+    let n = log.len();
+    log[0] = gap(mark, 0, 0);
+    log[1] = x;
+    log[2] = x;
+    log[3] = gap(mark, 1, 1);
+    log[4] = gap(low, first, usize::MAX);
+    let mut i = 5usize;
+    while i < n - 2
+        invariant i <= n && n == log.len()
+        decreases n - i
+    {
+        log[i] = hide();
+        i = i + 1;
+    }
+    log[n - 2] = gap(if yes { low } else { high }, 1, usize::MAX);
+    log[n - 1] = gap(high, 1, 1);
+}
+// 0 ticket, 1 probe, 2 bands. Check the expected decision on every
+// timed call. The returned value is the solver's attempt counter.
+fn run(log: &[Sample], mode: usize, expect: u8) -> usize
+    requires log.len() <= 24
+{
+    let mut path = [blank(); 24];
+    let mut tab = [hide().value; 3];
+    let mut mem = [0usize; 72];
+    let mut work = [hide(); 24];
+    let mut ids = [0usize; 24];
+    let n = log.len();
+    let m = if mode == 0 {
+        ticket::learn(
+            &log,
+            &mut path[0..n],
+            &mut tab,
+            &mut mem[0..n],
+            1000000,
+            true,
+            [],
+            [],
+            none(),
+        )
+    } else if mode == 1 {
+        probe::learn(&log, &mut path[0..n], &mut tab, &mut mem, &mut work[0..n], [], [], none())
+    } else {
+        bands::learn(
+            &log,
+            &mut path[0..n],
+            &mut tab,
+            &mut mem,
+            &mut work[0..n],
+            &mut ids[0..n],
+            [],
+            [],
+            none(),
+        )
+    };
+    if m.status != expect {
+        return usize::MAX;
+    }
+    if m.status == 2 && (m.states != 3 || !wander::check(&log, &path[0..n], &tab, m)) {
+        return usize::MAX;
+    }
+    m.tried
+}
+fn check(kind: usize) -> bool {
+    let mut log = [hide(); 14];
+    let g = if kind == 1 { 2usize } else { 1usize };
+    prepare(&mut log, g, kind > 0, false);
+    let status = if kind == 0 { 1u8 } else { 2u8 };
+    let prior = if kind == 2 { 2u8 } else { 3u8 };
+    run(&log, 2, status) != usize::MAX && run(&log, 1, prior) != usize::MAX
+}
+example check(0) admits true;
+example check(1) admits true;
+example check(2) admits true;
+
+fn num(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+// Families with explicit labels and with non-singleton closed ranges.
+// For each starting delay the next three possible ticks cover the
+// whole cycle. No sum of large timestamps is needed.
+fn all() -> bool
+    uses io
+{
+    let mut log = [hide(); 24];
+    let mut code = 0usize;
+    let mut fits = 0usize;
+    let mut misses = 0usize;
+    while code < 1024
+        invariant fits <= code && misses <= code && code <= 1024
+        decreases 1024 - code
+    {
+        let n = 9 + code % 16;
+        let j = (code / 16) % 8;
+        let t = if (code / 128) % 2 == 0 { j + 1 } else { usize::MAX - 32 - j };
+        let yes = code >= 512;
+        let intervals = (code / 256) % 2 == 0;
+        let status = if yes { 2u8 } else { 1u8 };
+        prepare(&mut log[0..n], t, yes, intervals);
+        if run(&log[0..n], 2, status) == usize::MAX {
+            print_str("band failure ");
+            print_uint(code as u64);
+            println();
+            return false;
+        }
+        if run(&log[0..n], 1, status) == usize::MAX {
+            if run(&log[0..n], 1, 3) == usize::MAX {
+                return false;
+            }
+            if yes {
+                fits = fits + 1;
+            } else {
+                misses = misses + 1;
+            }
+        }
+        code = code + 1;
+    }
+    print_str("cases ");
+    num(code);
+    num(fits);
+    print_uint(misses as u64);
+    println();
+    fits > 0 && misses > 0
+}
+fn elapsed(log: &[Sample], mode: usize, count: usize, expect: u8) -> i64
+    requires log.len() <= 24
+    uses time
+{
+    let begin = os_steady_ms();
+    let mut n = 0usize;
+    while n < count
+        invariant n <= count
+        decreases count - n
+    {
+        if run(&log, mode, expect) == usize::MAX {
+            return -1;
+        }
+        n = n + 1;
+    }
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+fn measure(kind: usize, left: usize, right: usize) -> bool
+    uses io, time
+{
+    let mut log = [hide(); 14];
+    let first = if kind == 1 { 2usize } else { 1usize };
+    prepare(&mut log, first, kind > 0, false);
+    let status = if kind == 0 { 1u8 } else { 2u8 };
+    let attempts = run(&log, 0, status);
+    if !check(kind) || attempts == usize::MAX {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < 12
+        invariant j <= 12
+        decreases 12 - j
+    {
+        let mut x = 0i64;
+        let mut y = 0i64;
+        if j % 2 == 0 {
+            x = elapsed(&log, 0, left, status);
+            y = elapsed(&log, 2, right, status);
+        } else {
+            y = elapsed(&log, 2, right, status);
+            x = elapsed(&log, 0, left, status);
+        }
+        if x <= 0 || y <= 0 {
+            return false;
+        }
+        num(kind);
+        num(j);
+        num(attempts);
+        num(left);
+        num(right);
+        print_int(x);
+        print_str(" ");
+        print_int(y);
+        println();
+        j = j + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    if !all() {
+        return 1;
+    }
+    if !measure(0, 32, 8192) {
+        return 2;
+    }
+    if !measure(1, 64, 8192) {
+        return 3;
+    }
+    if !measure(2, 65536, 8192) {
+        return 4;
+    }
+    0
+}

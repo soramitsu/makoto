@@ -1,6 +1,8 @@
 """Check Core constructor names and the heap contract inventory for drift.
 
 The reviewed inventories include families outside the executable Lean models.
+Constructors in EXCLUDED have no counterpart in the Lean syntax either. The
+reader refuses a Core program that uses one.
 Name agreement does not check field types, lowering, or contract meanings.
 """
 
@@ -25,7 +27,8 @@ STATEMENTS = {
 ENUMS = {
     "ParamMode": "Value Ref RefMut Ghost",
     "Effect": "Io Alloc Fs Net Time Rand Env Thread",
-    "Intrinsic": "PrintInt PrintUint PrintBool PrintStr Println ReadByte PrintBytes EprintBytes Host Heap Sync",
+    "Intrinsic": ("PrintInt PrintUint PrintBool PrintStr Println ReadByte PrintBytes EprintBytes Host Heap Sync "
+                 "PrintBigInt PrintBigUint"),
     "StmtKind": " ".join(STATEMENTS),
     "Pattern": "Some None Variant Int Bool Wildcard Bind",
     "Callee": "Fn",
@@ -33,16 +36,16 @@ ENUMS = {
     "UnOp": "Neg Not BitNot",
     "BinOp": "Add Sub Mul AddWrap SubWrap MulWrap Div Rem Shl ShlWrap Shr BitAnd BitOr BitXor Eq Ne Lt Le Gt Ge",
     "Operand": "Copy Move Const",
-    "ConstVal": "Unit Bool Int Bytes",
+    "ConstVal": "Unit Bool Int Bytes BigInt",
     "Proj": "Field Index Deref Variant Range",
     "Arg": "Value Shared Mut Scratch Const",
     "GhostKind": "Assert AssertBy AssertForall Assume Let LemmaCall If Match",
     "Hint": "Auto Arith Bits Compute Unfold",
     "IntTy": "U8 U16 U32 U64 Usize I8 I16 I32 I64 U128 I128",
     "Ty": ("Unit Bool Int Array Slice Option Struct Enum Refined MathInt MathNat Seq "
-           "Box Vec Shared Mutex Atomic Task MathMap MathSet"),
+           "Box Vec Shared Mutex Atomic Task MathMap MathSet BigInt BigUint"),
     "SpecKind": ("Local Bound SelfValue Result Old Int Bool Unit IntMin IntMax Lift Coerce Not Neg "
-                 "Binary Machine Field View SeqLen SeqIndex SeqUpdate SeqSubrange SeqPush SeqConcat "
+                 "Binary Machine BigBits Field View SeqLen SeqIndex SeqUpdate SeqSubrange SeqPush SeqConcat "
                  "SeqEmpty SeqLit Call If Match Let Forall Exists Struct Array Repeat Some None "
                  "Variant MapEmpty MapInsert MapRemove MapGet MapDom SetEmpty SetInsert SetRemove "
                  "SetContains SetLen Tag Capacity"),
@@ -50,6 +53,15 @@ ENUMS = {
     "MachineOp": "Cast CastWrap BitAnd BitOr BitXor BitNot Shl ShlWrap Shr AddWrap SubWrap MulWrap",
     "SpecPattern": "Some None Variant Int Bool Wildcard Bind",
     "HostParam": "Byte Port U32 Word Handle Bytes Buffer U64",
+}
+# S1 models machine words. Its word types are exactly IntTy, so nothing here
+# describes the values, literals, operators or output of BigInt and BigUint.
+# The Controls of Schema.lean check that each encoding is refused.
+EXCLUDED = {
+    "Intrinsic": "PrintBigInt PrintBigUint",
+    "Ty": "BigInt BigUint",
+    "ConstVal": "BigInt",
+    "SpecKind": "BigBits",
 }
 HOST = """Arg Open Read ReadAt Write Sync Close Temporary Mkdir Link Unlink DirNext Sleep SteadyMs
 UnixSeconds Wipe Random Connect TlsVerified TlsConnect TlsPeerDer X25519Public X25519Shared
@@ -133,7 +145,8 @@ def intrinsics(src, spec):
 
 
 def constructors(text, name):
-    body = only(text, rf"^inductive {name}\b[^\n]* where\n(.*?)(?=^\S|\Z)", name)
+    # A declaration ends before the first line indented no deeper than it.
+    _, body = only(text, rf"^( *)inductive {name}\b[^\n]* where\n(.*?)(?=^(?!\1 ) *\S|\Z)", name)
     return re.findall(r"\|\s*(\w+)", re.sub(r"--[^\n]*", "", body))
 
 
@@ -142,8 +155,20 @@ def model_name(name):
     return aliases.get(name, name[0].lower() + name[1:])
 
 
+def syntax(text):
+    """The Lean syntax has every reviewed constructor except the excluded ones."""
+    for family, names in EXCLUDED.items():
+        same("excluded " + family, [v for v in ENUMS[family].split() if v in names.split()], names.split())
+    for family, names in ENUMS.items():
+        if family == "HostParam":  # A signature shape, never serialized.
+            continue
+        out = EXCLUDED.get(family, "").split()
+        same("SchemaSyntax." + family, constructors(text, family), [v for v in names.split() if v not in out])
+    same("SchemaSyntax.HostOp", constructors(text, "HostOp"), HOST.split())
+
+
 def models(files, declared):
-    same("SchemaSyntax.HostOp", constructors(files["SchemaSyntax"], "HostOp"), HOST.split())
+    syntax(files["SchemaSyntax"])
     for file, family, names in (
         ("Instructions", "Rvalue", ENUMS["Rvalue"]), ("Instructions", "Unary", ENUMS["UnOp"]),
         ("Words", "Ty", ENUMS["IntTy"]), ("Words", "Binary", ENUMS["BinOp"]),
@@ -198,6 +223,18 @@ def check(controls: bool = False):
         ("Switch", "| wildcard", "| catchAll", "Switch.Pattern"),
         ("Control", "def Code.switch ", "def Code.switchOther ", "missing statement primitives"),
         ("SchemaSyntax", "| PathStat", "| PathSize", "SchemaSyntax.HostOp"),
+        # An excluded constructor must not enter the syntax unreviewed, and
+        # Core must still declare each one.
+        ("SchemaSyntax", "  | MathInt\n", "  | MathInt\n  | BigInt\n", "SchemaSyntax.Ty"),
+        ("SchemaSyntax", "  | PrintInt\n", "  | PrintInt\n  | PrintBigInt\n", "SchemaSyntax.Intrinsic"),
+        ("SchemaSyntax", "    | View (x0 : Spec)\n", "    | View (x0 : Spec)\n    | BigBits (x0 : MachineOp) (x1 : List Spec)\n",
+         "SchemaSyntax.SpecKind"),
+        ("SchemaSyntax", "  | Bytes (x0 : List Nat)\n", "  | Bytes (x0 : List Nat)\n  | BigInt (value : String) (unsigned : Bool)\n",
+         "SchemaSyntax.ConstVal"),
+        ("ty", "    BigUint,\n", "", "Ty"),
+        ("spec", "    BigBits(MachineOp, Vec<Spec>),\n", "", "SpecKind"),
+        ("exec", "    PrintBigUint,\n", "", "Intrinsic"),
+        ("exec", "    BigInt { value: String, unsigned: bool },\n", "", "ConstVal"),
         ("Host", "| signalWait", "| signalSend", "Host.Record"),
         ("Heap", "| .sharedClone _ => true", "| .sharedClone _ => false", "Heap.declared"),
     ]
@@ -212,7 +249,8 @@ def check(controls: bool = False):
             else:
                 raise ValueError(f"inventory accepted {label} control")
     print(f"S1 inventory checked {len(ENUMS)} Core enums, HostOp, HeapOp and SyncOp, "
-          f"{len(DECLARED.split())}/{len(HEAP.split())} modeled heap contracts"
+          f"{len(DECLARED.split())}/{len(HEAP.split())} modeled heap contracts, "
+          f"{len(' '.join(EXCLUDED.values()).split())} arbitrary-precision constructors outside the model"
           + (f", rejected {len(mutations)} changes" if controls else ""))
 
 

@@ -12,7 +12,7 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CountdownProjectionSource.lean"
-SHAPE = "37d7f5c106cdca9d91d132636652d112dafee68ec36013f1f038370b054ee65f"
+SHAPE = "9177f8fb7e6dc8dc66db70e59d29b066501ea1590a45d5f2b6ce995285ac6b83"
 RUST_NODE = "opaque"
 # Both source and emitted walks pin assess. The linked-fold recognizer has
 # its own tests. Here we check that it is called only after ordinary measure
@@ -141,6 +141,9 @@ def main():
             ("MapGet(m, k) |", "MapGet(k, m) |"),
             ("MapInsert(m, k, v) =>", "MapInsert(m, v, k) =>"),
             ("Variant(..) | Tag(_) | Capacity(_) => return Err", "Variant(..) | Tag(_) | Capacity(_) if false => return Err"),
+            # Bitwise terms without a machine width keep every operand too.
+            ("| Machine(_, _, xs) | BigBits(_, xs) =>", f"| BigBits(_, xs) if xs.is_empty() => {RUST_NODE}(vec![]), Machine(_, _, xs) =>"),
+            ("BigBits(MachineOp, Vec<Spec>),", "BigBits(MachineOp, Vec<Spec>, Box<Spec>),"),
         ]
         for old,new in shapes:
             if s.count(old)!=1: raise ValueError(f"nonunique shape mutation {old}")

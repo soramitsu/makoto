@@ -44,6 +44,8 @@ def fragment(t, names, atom=False):
             result = cat("decide (", child(a), OPS[op], child(b), ")")
         case ["bnot", a]:
             result = cat("!", child(a))
+        case ["not", a]:
+            result = cat("¬", child(a))
         case [op, a, b] if op in OPS:
             result = cat(child(a), OPS[op], child(b))
         case _:

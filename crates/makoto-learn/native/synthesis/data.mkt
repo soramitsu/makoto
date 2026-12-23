@@ -1,0 +1,49 @@
+// Only ordinary observations cross from the provider to training.
+// Every constant-payload example is losslessly summarized by (z,y,word).
+const FLAT_ROWS: usize = 128;
+const ROUTE_ROWS: usize = 4 * WIDTH + 64;
+const ROWS: usize = FLAT_ROWS + ROUTE_ROWS;
+
+#[derive(Copy)]
+struct Point { z: usize, y: usize, word: u32 }
+struct Points { rows: [Point; FLAT_ROWS] }
+
+fn blank_points() -> Points {
+    let none = Point { z: 0, y: 0, word: 0 };
+    Points { rows: [none; FLAT_ROWS] }
+}
+
+#[derive(Copy)]
+struct Pair { left: usize, right: usize, y: usize }
+
+fn contrast(data: &Points) -> Pair {
+    for i in 0usize..FLAT_ROWS {
+        let a = data.rows[i];
+        for j in 0usize..i {
+            if j >= FLAT_ROWS { break; }
+            let b = data.rows[j];
+            if a.y == b.y && a.word != b.word {
+                return Pair { left: a.z, right: b.z, y: a.y };
+            }
+        }
+    }
+    Pair { left: 0, right: 0, y: 0 }
+}
+
+// The seed and the contrast fully determine every varying-payload row.
+// Regenerate it instead of sending a matrix of O(WIDTH^2) payloads.
+fn varied(i: usize, pair: Pair) -> [u64; FIELDS] {
+    let mut row = training_row(FLAT_ROWS +% i);
+    if i % 2 == 0 && pair.left != pair.right {
+        let aux = AUX;
+        if aux < FIELDS { row[aux] = pair.y as u64; }
+        for j in 0usize..WIDTH {
+            let col = BASE +% j;
+            if col < FIELDS && col != KEY_A && col != KEY_B {
+                let z = if row[col] >= 128 { pair.left } else { pair.right };
+                row[col] = z as u64;
+            }
+        }
+    }
+    row
+}

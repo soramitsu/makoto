@@ -42,8 +42,8 @@ fn domain(env: &mut Env, scrut: &Ty, span: Span) -> R<Dom> {
             Ok(Dom::Enum(id, n))
         }
         Ty::Int(t) => Ok(Dom::Int(t)),
-        Ty::MathInt => Ok(Dom::Math { nat: false }),
-        Ty::MathNat => Ok(Dom::Math { nat: true }),
+        Ty::MathInt | Ty::BigInt => Ok(Dom::Math { nat: false }),
+        Ty::MathNat | Ty::BigUint => Ok(Dom::Math { nat: true }),
         other => {
             let s = env.ty_str(&other);
             env.err(
@@ -95,7 +95,7 @@ fn resolve_one(env: &mut Env, cx: Ctx, dom: &Dom, scrut: &Ty, p: &ast::Pattern) 
         }
         (PatternKind::Int { negative, lit }, Dom::Int(t)) => {
             if let Some(sfx) = lit.suffix {
-                if crate::types::int_ty(sfx) != *t {
+                if crate::types::suffix_ty(sfx) != Ty::Int(*t) {
                     return mismatch(env, &format!("a `{}` literal", sfx.as_str()));
                 }
             }
@@ -107,12 +107,15 @@ fn resolve_one(env: &mut Env, cx: Ctx, dom: &Dom, scrut: &Ty, p: &ast::Pattern) 
             Ok(Pat::Int(v))
         }
         (PatternKind::Int { negative, lit }, Dom::Math { nat }) => {
-            if lit.suffix.is_some() {
-                return mismatch(env, "a machine-integer literal");
+            if let Some(sfx) = lit.suffix {
+                if crate::types::suffix_ty(sfx) != env.strip(scrut) {
+                    return mismatch(env, &format!("a `{}` literal", sfx.as_str()));
+                }
             }
             let v = pattern_int(*negative, lit).ok_or(())?;
             if *nat && v < BigInt::from(0) {
-                env.err(codes::LITERAL_RANGE, p.span, format!("pattern `{v}` is not a `nat`"));
+                let s = env.ty_str(scrut);
+                env.err(codes::LITERAL_RANGE, p.span, format!("pattern `{v}` is out of the range of `{s}`"));
                 return Err(());
             }
             Ok(Pat::Int(v))
@@ -280,8 +283,8 @@ impl Pt {
 #[derive(Clone, Debug)]
 pub(crate) enum Shape {
     Bool,
-    /// Integers from `lo` to `hi`.
-    Int(BigInt, BigInt),
+    /// Integers from `lo` to `hi`. A side without an end is unbounded.
+    Int(Option<BigInt>, Option<BigInt>),
     /// One field-type list per variant.
     Variants(Vec<Vec<Ty>>),
     /// One constructor with these field types.
@@ -290,13 +293,16 @@ pub(crate) enum Shape {
     Opaque,
 }
 
+fn within(v: &BigInt, lo: &Option<BigInt>, hi: &Option<BigInt>) -> bool {
+    lo.as_ref().is_none_or(|lo| v >= lo) && hi.as_ref().is_none_or(|hi| v <= hi)
+}
+
 pub(crate) fn shape(env: &mut Env, ty: &Ty) -> Shape {
-    let huge = || BigInt::from(1) << 512u32;
     match env.strip(ty) {
         Ty::Bool => Shape::Bool,
-        Ty::Int(t) => Shape::Int(t.min_big(), t.max_big()),
-        Ty::MathInt => Shape::Int(-huge(), huge()),
-        Ty::MathNat => Shape::Int(BigInt::from(0), huge()),
+        Ty::Int(t) => Shape::Int(Some(t.min_big()), Some(t.max_big())),
+        Ty::MathInt | Ty::BigInt => Shape::Int(None, None),
+        Ty::MathNat | Ty::BigUint => Shape::Int(Some(BigInt::from(0)), None),
         Ty::Option(t) => Shape::Variants(vec![Vec::new(), vec![*t]]),
         Ty::Enum(id) => Shape::Variants(env.enum_variant_infos(id).into_iter().map(|v| v.fields.into_iter().map(|f| f.ty).collect()).collect()),
         Ty::Struct(id) => Shape::Fields(env.struct_fields(id).into_iter().map(|f| f.ty).collect()),
@@ -328,13 +334,13 @@ pub(crate) fn resolve_pt(env: &mut Env, cx: Ctx, ty: &Ty, p: &ast::Pattern, name
         },
         PatternKind::Int { negative, lit } => {
             let Shape::Int(lo, hi) = shape(env, ty) else { return mismatch(env, "an integer literal") };
-            if let (Some(sfx), Ty::Int(t)) = (lit.suffix, &base) {
-                if crate::types::int_ty(sfx) != *t {
+            if let (Some(sfx), Ty::Int(_) | Ty::BigInt | Ty::BigUint) = (lit.suffix, &base) {
+                if crate::types::suffix_ty(sfx) != base {
                     return mismatch(env, &format!("a `{}` literal", sfx.as_str()));
                 }
             }
             let v = pattern_int(*negative, lit).ok_or(())?;
-            if v < lo || v > hi {
+            if !within(&v, &lo, &hi) {
                 let s = env.ty_str(ty);
                 env.err(codes::LITERAL_RANGE, p.span, format!("pattern `{v}` is out of the range of `{s}`"));
                 return Err(());
@@ -346,7 +352,7 @@ pub(crate) fn resolve_pt(env: &mut Env, cx: Ctx, ty: &Ty, p: &ast::Pattern, name
             let a = pattern_int(lo.negative, &lo.lit).ok_or(())?;
             let b = pattern_int(hi.negative, &hi.lit).ok_or(())?;
             for (v, span) in [(&a, lo.span), (&b, hi.span)] {
-                if *v < min || *v > max {
+                if !within(v, &min, &max) {
                     let s = env.ty_str(ty);
                     env.err(codes::LITERAL_RANGE, span, format!("range end `{v}` is out of the range of `{s}`"));
                     return Err(());
@@ -649,7 +655,8 @@ fn expand(rows: &[Vec<Pt>]) -> Vec<Vec<Pt>> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ctor {
     Bool(bool),
-    Range(BigInt, BigInt),
+    /// As in [`Shape::Int`].
+    Range(Option<BigInt>, Option<BigInt>),
     Variant(u32),
     Single,
 }
@@ -664,29 +671,24 @@ pub(crate) fn ctor_tys(sh: &Shape, c: &Ctor) -> Vec<Ty> {
 
 /// The integer segments of `lo..=hi` cut at the ends of the head ranges, so that each segment
 /// lies wholly inside or wholly outside every head.
-fn segments(lo: &BigInt, hi: &BigInt, heads: &[&Pt]) -> Vec<Ctor> {
+fn segments(lo: Option<&BigInt>, hi: Option<&BigInt>, heads: &[&Pt]) -> Vec<Ctor> {
     let mut cuts = BTreeSet::new();
+    let inside = |c: &BigInt| lo.is_none_or(|lo| c > lo) && hi.is_none_or(|hi| c <= hi);
     for h in heads {
         let (a, b) = match h {
             Pt::Int(v) => (v.clone(), v.clone()),
             Pt::Range(a, b) => (a.clone(), b.clone()),
             _ => continue,
         };
-        if a > *lo && a <= *hi {
-            cuts.insert(a);
-        }
-        let b1 = b + 1;
-        if b1 > *lo && b1 <= *hi {
-            cuts.insert(b1);
-        }
+        cuts.extend([a, b + 1].into_iter().filter(inside));
     }
     let mut out = Vec::new();
-    let mut start = lo.clone();
+    let mut start = lo.cloned();
     for c in cuts {
-        out.push(Ctor::Range(start, &c - 1));
-        start = c;
+        out.push(Ctor::Range(start, Some(&c - 1)));
+        start = Some(c);
     }
-    out.push(Ctor::Range(start, hi.clone()));
+    out.push(Ctor::Range(start, hi.cloned()));
     out
 }
 
@@ -694,8 +696,8 @@ fn covers(p: &Pt, c: &Ctor) -> bool {
     match (p, c) {
         (Pt::Wild | Pt::Bind { .. }, _) => true,
         (Pt::Bool(a), Ctor::Bool(b)) => a == b,
-        (Pt::Int(v), Ctor::Range(a, b)) => v <= a && b <= v,
-        (Pt::Range(x, y), Ctor::Range(a, b)) => x <= a && b <= y,
+        (Pt::Int(v), Ctor::Range(Some(a), Some(b))) => v <= a && b <= v,
+        (Pt::Range(x, y), Ctor::Range(Some(a), Some(b))) => x <= a && b <= y,
         (Pt::Variant { index, .. }, Ctor::Variant(k)) => index == k,
         (Pt::Fields(_), Ctor::Single) => true,
         (Pt::Or(alts), c) => alts.iter().any(|a| covers(a, c)),
@@ -708,13 +710,13 @@ fn covers(p: &Pt, c: &Ctor) -> bool {
 pub(crate) fn ctors_for(sh: &Shape, heads: &[&Pt], head: Option<&Pt>) -> Vec<Ctor> {
     match (sh, head) {
         (Shape::Bool, None) => vec![Ctor::Bool(false), Ctor::Bool(true)],
-        (Shape::Int(lo, hi), None) => segments(lo, hi, heads),
+        (Shape::Int(lo, hi), None) => segments(lo.as_ref(), hi.as_ref(), heads),
         (Shape::Variants(vs), None) => (0..vs.len() as u32).map(Ctor::Variant).collect(),
         (Shape::Fields(_), None) => vec![Ctor::Single],
         (Shape::Opaque, None) => Vec::new(),
         (_, Some(Pt::Bool(b))) => vec![Ctor::Bool(*b)],
-        (_, Some(Pt::Int(v))) => vec![Ctor::Range(v.clone(), v.clone())],
-        (_, Some(Pt::Range(a, b))) => segments(a, b, heads),
+        (_, Some(Pt::Int(v))) => vec![Ctor::Range(Some(v.clone()), Some(v.clone()))],
+        (_, Some(Pt::Range(a, b))) => segments(Some(a), Some(b), heads),
         (_, Some(Pt::Variant { index, .. })) => vec![Ctor::Variant(*index)],
         (_, Some(Pt::Fields(_))) => vec![Ctor::Single],
         (_, Some(_)) => Vec::new(),
@@ -810,7 +812,7 @@ fn ctor_text(env: &mut Env, ty: &Ty, c: &Ctor, fields: &[String]) -> String {
     let args = |fs: &[String]| fs.join(", ");
     match (env.strip(ty), c) {
         (_, Ctor::Bool(b)) => b.to_string(),
-        (_, Ctor::Range(a, _)) => a.to_string(),
+        (_, Ctor::Range(a, b)) => a.as_ref().or(b.as_ref()).map_or("_".into(), ToString::to_string),
         (Ty::Option(_), Ctor::Variant(0)) => "None".into(),
         (Ty::Option(_), Ctor::Variant(_)) => format!("Some({})", args(fields)),
         (t @ Ty::Enum(id), Ctor::Variant(k)) => {

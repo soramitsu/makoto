@@ -6,16 +6,18 @@ open MakotoPkg.m_sample
 def sourceTypes : List Declaration := [
   .record 0 "sample::Buffer" [
     ("f_entries",.vector (.machineInt 128)), ("f_backup",.boxed (.vector (.machineInt 128))),
-    ("f_enabled",.shared .boolean), ("f_counter",.atomic (.machineInt 64)), ("f_lock",.mutex .boolean)]]
+    ("f_enabled",.shared .boolean), ("f_counter",.atomic (.machineInt 64)), ("f_lock",.mutex .boolean),
+    ("f_total",.bigInt), ("f_count",.bigUint)]]
 
 def vector : Shape := .vector (.machineInt 128)
 def buffer : Shape := .record "sample::Buffer" (.cons "f_entries" vector
-  (.cons "f_backup" vector (.cons "f_enabled" .boolean (.cons "f_counter" .unit (.cons "f_lock" .unit .nil)))))
+  (.cons "f_backup" vector (.cons "f_enabled" .boolean (.cons "f_counter" .unit (.cons "f_lock" .unit
+  (.cons "f_total" .bigInt (.cons "f_count" .bigUint .nil)))))))
 
 theorem resolved : (qualified sourceTypes (.named 0)).map Subtype.val = some buffer := rfl
 
 def encode (x : T_Buffer) : Value buffer :=
-  (x.f_entries,x.f_backup,x.f_enabled,x.f_counter,x.f_lock,())
+  (x.f_entries,x.f_backup,x.f_enabled,x.f_counter,x.f_lock,x.f_total,x.f_count,())
 
 theorem compatible : encode (default : T_Buffer) =
     (instanceOf buffer (by simp [buffer,vector,valid,validFields])).default := rfl
@@ -72,6 +74,28 @@ theorem nodeInvalidChild : ¬ wf_Node (prepend 7 (prepend 256 default)) := by
   rw [nodeStep, nodeStep, nodeDefault, nodeLeaf]
   decide
 
+theorem treeDefault : (default : T_Tree) =
+    { f_left := none, f_size := 0, f_right := none } := rfl
+
+-- Each optional link has its own case. A BigUint field is nonnegative.
+theorem treeLeaf (n : Int) : wf_Tree ⟨none, n, none⟩ ↔ 0 ≤ n := by rw [wf_Tree]
+theorem treeLeft (l : T_Tree) (n : Int) :
+    wf_Tree ⟨some l, n, none⟩ ↔ wf_Tree l ∧ 0 ≤ n := by rw [wf_Tree]
+theorem treeRight (n : Int) (r : T_Tree) :
+    wf_Tree ⟨none, n, some r⟩ ↔ 0 ≤ n ∧ wf_Tree r := by rw [wf_Tree]
+theorem treeBoth (l : T_Tree) (n : Int) (r : T_Tree) :
+    wf_Tree ⟨some l, n, some r⟩ ↔ wf_Tree l ∧ 0 ≤ n ∧ wf_Tree r := by rw [wf_Tree]
+
+theorem treeValid : wf_Tree ⟨some default, 2, some default⟩ := by
+  rw [treeBoth, treeDefault, treeLeaf]
+  decide
+
+theorem treeInvalidChildren :
+    ¬ wf_Tree ⟨some ⟨none, -1, none⟩, 0, some default⟩ ∧
+    ¬ wf_Tree ⟨some default, 0, some ⟨none, -1, none⟩⟩ := by
+  rw [treeBoth, treeBoth, treeDefault, treeLeaf, treeLeaf]
+  decide
+
 end ServiceFixture
 
 run_cmd
@@ -82,5 +106,8 @@ run_cmd
       `ServiceFixture.nodeFields, `ServiceFixture.nodeNonempty,
       `ServiceFixture.nodeLeaf, `ServiceFixture.nodeStep,
       `ServiceFixture.nodeValid, `ServiceFixture.nodeInvalidChild,
-      `service0, `service1, `service2, `service3, `service4] do
+      `ServiceFixture.treeDefault, `ServiceFixture.treeLeaf, `ServiceFixture.treeLeft,
+      `ServiceFixture.treeRight, `ServiceFixture.treeBoth,
+      `ServiceFixture.treeValid, `ServiceFixture.treeInvalidChildren,
+      `service0, `service1, `service2, `service3, `service4, `service5] do
     checkNativeProofAxioms name

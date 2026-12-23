@@ -51,7 +51,7 @@ pub(crate) fn carrier(p: &Program, t: &Ty, span: Span) -> R<Carrier> {
     Ok(match t {
         Ty::Unit => Carrier::Unit,
         Ty::Bool => Carrier::Bool,
-        Ty::Int(_) | Ty::MathInt | Ty::MathNat => Carrier::Int,
+        Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => Carrier::Int,
         Ty::Refined(id) => carrier(p, &refine_def(p, *id, span)?.base, span)?,
         Ty::Enum(id) | Ty::Struct(id) => named(p, *id, span)?,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Carrier::List(Box::new(carrier(p, e, span)?)),
@@ -205,7 +205,7 @@ pub(crate) fn default_term(p: &Program, t: &Ty, span: Span) -> R<Term> {
     Ok(match t {
         Ty::Unit => Term::Unit,
         Ty::Bool => Term::BFalse,
-        Ty::Int(_) | Ty::MathInt | Ty::MathNat => int(0),
+        Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => int(0),
         Ty::Refined(id) => default_term(p, &refine_def(p, *id, span)?.base, span)?,
         Ty::Enum(id) => guarded(Expanding::Default, *id, span, || {
             let mut args = Vec::new();
@@ -289,7 +289,7 @@ pub(crate) fn pred_claim(p: &Program, q: Pred, v: &Term, span: Span) -> R<Term> 
 pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Term> {
     let w = || Bv::new(format!("w{depth}"));
     Ok(match t {
-        Ty::Unit | Ty::Bool | Ty::MathInt => Term::True,
+        Ty::Unit | Ty::Bool | Ty::BigInt | Ty::MathInt => Term::True,
         Ty::Enum(id) => {
             // [0.2] A1 §11.3: for the active variant, the `wf` of each payload field. Written
             // with the tag and projector helpers, `∧ₖ (tag_E e = k → ∧ᵢ wf(field_E_k_i e))`,
@@ -314,7 +314,7 @@ pub(crate) fn wf(p: &Program, t: &Ty, e: &Term, depth: u32, span: Span) -> R<Ter
             })?
         }
         Ty::Int(it) => conj(vec![le(int(it.min_big()), e.clone()), le(e.clone(), int(it.max_big()))]),
-        Ty::MathNat => le(int(0), e.clone()),
+        Ty::MathNat | Ty::BigUint => le(int(0), e.clone()),
         Ty::Refined(id) => {
             let r = refine_def(p, *id, span)?;
             conj(vec![wf(p, &r.base, e, depth, span)?, pred_claim(p, Pred::Named(*id), e, span)?])
@@ -612,6 +612,85 @@ pub(crate) fn word_value(op: WordOp, t: IntTy, args: &[Term], kc: Option<u32>, s
     })
 }
 
+/// A literal power of two is written out up to this exponent. A larger constant count keeps
+/// the equal term `Makoto.pow2 k`, so a short source literal cannot produce a huge statement.
+const MAX_LITERAL_SHIFT: u32 = 65_536;
+
+/// `2^k` for a rendered u32 shift count.
+fn big_power(k: Term) -> Term {
+    match &k {
+        Term::Int(n) => match u32::try_from(n) {
+            Ok(c) if c <= MAX_LITERAL_SHIFT => int(pow2(c)),
+            _ => app1("Makoto.pow2", k),
+        },
+        _ => app1("Makoto.pow2", k),
+    }
+}
+
+/// `(a * a + b * b + 1).toNat`: a width at which the two's-complement patterns of `a` and
+/// `b` represent both exactly, since `2 ^ (a * a + b * b) > max |a| |b|`. The signed result of
+/// a fixed-width bitwise operation at such a width is the unbounded one.
+pub(crate) fn big_width(a: &Term, b: &Term) -> Term {
+    let square = |x: &Term| infix(Op::Mul, x.clone(), x.clone());
+    Term::Proj(Box::new(infix(Op::Add, infix(Op::Add, square(a), square(b)), int(1))), "toNat".into())
+}
+
+/// The value of a bitwise operation or shift on arbitrary-precision integers (A1 §6.1).
+/// A nonnegative literal mask `2^k - 1` selects the Euclidean remainder modulo `2^k`, also
+/// for a negative operand.
+pub(crate) fn big_bits_value(op: MachineOp, args: &[Term], span: Span) -> R<Term> {
+    let a = args.first().cloned().ok_or_else(|| shape(span, "bitwise operation without operands"))?;
+    let b = || args.get(1).cloned().ok_or_else(|| shape(span, "binary bitwise operation with one operand"));
+    let bits = |f: &'static str, b: Term| app(Term::Const(f), vec![big_width(&a, &b), Term::BTrue, a.clone(), b]);
+    let modulus = |t: &Term| match t {
+        Term::Int(n) if n.sign() == num_bigint::Sign::Plus => Some(n + 1u8).filter(|m| m.magnitude().count_ones() == 1),
+        _ => None,
+    };
+    Ok(match op {
+        MachineOp::BitNot => infix(Op::Sub, Term::Neg(Box::new(a)), int(1)),
+        MachineOp::BitAnd => {
+            let b = b()?;
+            match (modulus(&b), modulus(&a)) {
+                (Some(m), _) => infix(Op::Mod, a, int(m)),
+                (None, Some(m)) => infix(Op::Mod, b, int(m)),
+                _ => bits("Makoto.band", b),
+            }
+        }
+        MachineOp::BitOr => bits("Makoto.bor", b()?),
+        MachineOp::BitXor => bits("Makoto.bxor", b()?),
+        MachineOp::Shl => infix(Op::Mul, a, big_power(b()?)),
+        MachineOp::Shr => infix(Op::Div, a, big_power(b()?)),
+        _ => return Err(shape(span, "arbitrary-precision operation with a machine width")),
+    })
+}
+
+/// Whether [`big_bits_value`] used a bitwise function or a symbolic power. Its other results
+/// are already linear in the operands and a literal.
+pub(crate) fn has_opaque_bits(value: &Term) -> bool {
+    match value {
+        Term::App(f, _) => matches!(f.as_ref(), Term::Const(_)),
+        Term::Infix(_, _, power) => matches!(power.as_ref(), Term::App(..)),
+        _ => false,
+    }
+}
+
+/// Bounds of `d = a op b` that hold for every pair of integers (A1 §6.1). They supplement the
+/// defining equation, whose bitwise function or symbolic power has no linear content.
+pub(crate) fn big_bits_facts(op: MachineOp, a: &Term, b: &Term, d: &Term) -> Vec<Term> {
+    let le = |x: &Term, y: &Term| le(x.clone(), y.clone());
+    let zero = int(0);
+    let nonneg = |x: &Term| le(&zero, x);
+    let sum = infix(Op::Add, a.clone(), b.clone());
+    match op {
+        MachineOp::BitAnd => [a, b].into_iter().map(|x| imp(nonneg(x), and(nonneg(d), le(d, x)))).collect(),
+        MachineOp::BitOr => vec![imp(and(nonneg(a), nonneg(b)), and(and(le(a, d), le(b, d)), le(d, &sum)))],
+        MachineOp::BitXor => vec![imp(and(nonneg(a), nonneg(b)), and(nonneg(d), le(d, &sum)))],
+        MachineOp::Shl => vec![imp(nonneg(a), le(a, d)), imp(le(a, &zero), le(d, a))],
+        MachineOp::Shr => vec![imp(nonneg(a), and(nonneg(d), le(d, a))), imp(lt(a.clone(), zero.clone()), and(le(a, d), lt(d.clone(), zero.clone())))],
+        _ => vec![],
+    }
+}
+
 /// `(min_T : Int) ≤ v ∧ v ≤ (max_T : Int)`
 pub(crate) fn range_claim(v: Term, t: IntTy) -> Term {
     and(le(int(t.min_big()), v.clone()), le(v, int(t.max_big())))
@@ -826,6 +905,10 @@ impl<'a> Rn<'a> {
                         if mode == Mode::Prop { t } else { as_data(t) }
                     }
                 }
+            }
+            SpecKind::BigBits(op, args) => {
+                let xs = args.iter().map(|x| self.data(x)).collect::<R<Vec<_>>>()?;
+                big_bits_value(*op, &xs, span)?
             }
             SpecKind::Machine(op, t, args) => {
                 let mut xs = Vec::new();
@@ -1111,7 +1194,7 @@ impl<'a> Rn<'a> {
                 }
                 Ok(Term::Match(Box::new(st), out))
             }
-            Ty::Int(_) | Ty::MathInt | Ty::Bool => self.match_tree(&st, &s.ty, arms, 0, mode, ty, span),
+            Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::Bool => self.match_tree(&st, &s.ty, arms, 0, mode, ty, span),
             _ => Err(shape(span, "match on a type that cannot be matched")),
         }
     }

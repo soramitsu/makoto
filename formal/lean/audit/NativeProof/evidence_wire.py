@@ -54,7 +54,11 @@ def production_schema():
                  f'const JOINED_READS: &str = "{identity.JOINED_READS}";',
                  f'const BRANCH_READS: &str = "{identity.BRANCH_READS}";',
                  f'const VECTOR_SLICE: &str = "{identity.VECTOR_SLICE}";',
-                 f'const FIELD_SLICE: &str = "{identity.FIELD_SLICE}";'):
+                 f'const FIELD_SLICE: &str = "{identity.FIELD_SLICE}";',
+                 f'const FRAME_READS: &str = "{identity.FRAME_READS}";',
+                 f'const BIG_INTEGERS: &str = "{identity.BIG_INTEGERS}";',
+                 f'const SIGNED_RANGES: &str = "{identity.SIGNED_RANGES}";',
+                 f'const OFFSET_FRAMES: &str = "{identity.OFFSET_FRAMES}";'):
         if module.count(line) != 1:
             raise ValueError(f"production identity or size limit changed: {line}")
     attrs = '#[derive(Clone, Copy, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]'
@@ -99,9 +103,13 @@ def production_schema():
         let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
         let joined_reads = cert.profile == JOINED_READS && version == Version::V4 && cert.prepared;
         let branch_reads = cert.profile == BRANCH_READS && version == Version::V4 && cert.prepared;
+        let frame_reads = cert.profile == FRAME_READS && version == Version::V4 && cert.prepared;
+        let big_integers = cert.profile == BIG_INTEGERS && version == Version::V4 && cert.prepared;
+        let signed_ranges = cert.profile == SIGNED_RANGES && version == Version::V4 && cert.prepared;
+        let offset_frames = cert.profile == OFFSET_FRAMES && version == Version::V4 && cert.prepared;
         if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
             || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && cert.profile != version.profile()) || cert.base != base
+            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && !frame_reads && !signed_ranges && !offset_frames && !big_integers && cert.profile != version.profile()) || cert.base != base
             || cert.id != obligation.id || cert.goal != g.bundle.goal_names[i].digest {
             return Err("native evidence does not match the regenerated profile, base or obligation".into(),);
         }""")
@@ -128,6 +136,15 @@ def production_schema():
             &prepared_goal
         } else if branch_reads {
             prepared_goal = linear4::prepare_branch_reads(&obligation.goal, definitions)?;
+            &prepared_goal
+        } else if frame_reads {
+            prepared_goal = linear4::prepare_frame_reads(&obligation.goal, definitions)?;
+            &prepared_goal
+        } else if signed_ranges {
+            prepared_goal = linear4::prepare_signed_ranges(&obligation.goal, definitions)?;
+            &prepared_goal
+        } else if offset_frames {
+            prepared_goal = linear4::prepare_offset_frames(&obligation.goal, definitions)?;
             &prepared_goal
     """)
     groups = re.findall(r"else if matches!\(\s*cert\.translation,\s*([\w:\s|]+?)\s*\)\s*\{", check)

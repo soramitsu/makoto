@@ -404,7 +404,7 @@ fn function(p: &Program, id: FnId, f: &Func, cases: Option<&makoto_interp::Check
 /// An example (ch. 04 §2.10): the definedness of its expressions, then — with no
 /// hypotheses — the well-formedness of the entry tuple and outcome, each `requires` clause,
 /// and the (negated) conjunction of the `ensures` clauses.
-fn example(p: &Program, x: &Example) -> R<Vec<Draft>> {
+pub(crate) fn example(p: &Program, x: &Example) -> R<Vec<Draft>> {
     let f = p.fns.get(x.callee.index()).ok_or_else(|| shape(x.span, "example of a missing function"))?;
     let mut ex = Exec::new(p, &f.locals, This::Other);
     let mut st = State::new(f.locals.len());

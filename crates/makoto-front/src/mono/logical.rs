@@ -163,7 +163,7 @@ impl Ids {
                 self.spec(b);
                 self.spec(c);
             }
-            Machine(_, _, xs) | SeqLit(xs) | Struct(_, xs) | Array(xs) | Variant(_, _, xs) => {
+            Machine(_, _, xs) | BigBits(_, xs) | SeqLit(xs) | Struct(_, xs) | Array(xs) | Variant(_, _, xs) => {
                 self.specs(xs)
             }
             Call(f, xs) => {

@@ -1,0 +1,78 @@
+lemma join(x: Seq<Node>, i: int, d: int, c: bool, l: int, r: int)
+    requires 0 <= i && i < x.len() && d > 0
+    requires walk::value(x, x[i].left as int, d - 1, c) == l
+    requires walk::value(x, x[i].right as int, d - 1, c) == r
+    ensures walk::value(x, i, d, c)
+        == walk::add(walk::add(if c { x[i].supply as int } else { x[i].demand as int }, l), r)
+{}
+
+// Descending one edge consumes one level and reduces the number
+// of possible remaining nodes by at least one, even across skips.
+lemma stable(x: Seq<Node>, k: int, i: int, a: int, b: int, c: bool)
+    requires 0 <= k && k <= i && ordered(x, k)
+    requires x.len() - i <= a && x.len() - i <= b
+    ensures walk::value(x, i, a, c) == walk::value(x, i, b, c)
+    decreases a
+{
+    if i < x.len() {
+        assert x[i].left > i && x[i].right > i;
+        stable(x, k, x[i].left as int, a - 1, b - 1, c);
+        stable(x, k, x[i].right as int, a - 1, b - 1, c);
+        let l = walk::value(x, x[i].left as int, a - 1, c);
+        let r = walk::value(x, x[i].right as int, a - 1, c);
+        join(x, i, a, c, l, r);
+        join(x, i, b, c, l, r);
+        assert walk::value(x, i, a, c) == walk::value(x, i, b, c);
+    } else {
+        assert walk::value(x, i, a, c) == 0;
+        assert walk::value(x, i, b, c) == 0;
+    }
+}
+
+// Any root can use its cached score for all sufficiently deep calls.
+pub lemma deep(x: Seq<Node>, y: Seq<Score>, i: int, d: int)
+    requires ordered(x, 0) && exact(x, y, i) && d >= x.len() - i
+    ensures y[i].supply == walk::value(x, i, d, true)
+    ensures y[i].demand == walk::value(x, i, d, false)
+{
+    stable(x, 0, i, x.len() - i, d, true);
+    stable(x, 0, i, x.len() - i, d, false);
+}
+lemma insert(x: Seq<Node>, y: Seq<Score>, i: int, z: Score)
+    requires 0 <= i && i < x.len() && x.len() == y.len()
+    requires i < x[i].left && i < x[i].right && ordered(x, i + 1)
+    requires forall |j in i + 1..x.len()| exact(x, y, j)
+    requires z.supply == walk::value(x, i, x.len() - i, true)
+    requires z.demand == walk::value(x, i, x.len() - i, false)
+    ensures ordered(x, i)
+    ensures forall |j in i..x.len()| exact(x, y.update(i, z), j)
+{
+    assert forall |j in i..x.len()| j < x[j].left && j < x[j].right by {
+        if j > i {
+            assert j < x[j].left && j < x[j].right;
+        }
+    };
+    assert forall |j in i..x.len()| exact(x, y.update(i, z), j) by {
+        if j > i {
+            assert exact(x, y, j);
+            assert y.update(i, z)[j] == y[j];
+        } else {
+            assert y.update(i, z)[j] == z;
+        }
+    };
+}
+lemma zero(y: Seq<Score>, i: int, z: Score)
+    requires 0 <= i && i < y.len() && z.supply == 0 && z.demand == 0
+    requires forall |j in 0..i| y[j].supply == 0 && y[j].demand == 0
+    ensures forall |j in 0..i + 1| y.update(i, z)[j].supply == 0 && y.update(i, z)[j].demand == 0
+{
+    assert forall |j in 0..i + 1|
+        y.update(i, z)[j].supply == 0 && y.update(i, z)[j].demand == 0 by {
+        if j < i {
+            assert y.update(i, z)[j] == y[j];
+            assert y[j].supply == 0 && y[j].demand == 0;
+        } else {
+            assert y.update(i, z)[j] == z;
+        }
+    };
+}

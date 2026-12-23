@@ -1,0 +1,258 @@
+pub fn inspect(
+    expected: &[usize],
+    spans: &[Span],
+    ids: &[usize],
+    c: &[Case],
+    t: &[usize],
+    out: &mut [Report],
+    ghost group: int,
+    ghost query: int,
+) -> bool {
+    if spans.len() == 0
+        || expected.len() != spans.len()
+        || out.len() != spans.len()
+        || ids.len() != c.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut a = 0usize;
+    let mut b = 0usize;
+    while i < spans.len()
+        invariant i <= spans.len() && expected.len() == spans.len() && spans.len() == out.len()
+        invariant out.len() == old(out).len()
+        invariant a == rows(spans, i as int) && b == samples(spans, i as int)
+        invariant 0 <= group && group < i
+            ==> matched(expected, spans, ids, c, t, out[group], group, query)
+        decreases spans.len() - i
+    {
+        let x = spans[i];
+        if expected[i] != x.id
+            || (i > 0 && expected[i - 1] >= expected[i])
+            || a >= x.rows
+            || x.rows > c.len()
+            || b >= x.samples
+            || x.samples > t.len() {
+            return false;
+        }
+        let r = portion(
+            &ids,
+            &c,
+            &t,
+            a,
+            x.rows,
+            b,
+            x.samples,
+            &ids[a..x.rows],
+            &c[a..x.rows],
+            &t[b..x.samples],
+            query,
+        );
+        if !r.ok {
+            return false;
+        }
+        proof {
+            assert space::exact(
+                ids@.subrange(a as int, x.rows as int),
+                c@.subrange(a as int, x.rows as int),
+                t@.subrange(b as int, x.samples as int),
+                r,
+                query,
+            );
+            describe(expected@, spans@, ids@, c@, t@, r, i as int, a as int, b as int, query);
+            write(expected@, spans@, ids@, c@, t@, out@, r, i as int, group, query);
+        }
+        out[i] = r;
+        a = x.rows;
+        b = x.samples;
+        i = i + 1;
+    }
+    a == c.len() && b == t.len()
+}
+
+// Bridge the checked borrow ranges and the proof's Seq.subrange
+// values explicitly. The comparisons require no scratch storage.
+fn portion(
+    ids: &[usize],
+    c: &[Case],
+    t: &[usize],
+    lo: usize,
+    hi: usize,
+    a: usize,
+    b: usize,
+    keys: &[usize],
+    cases: &[Case],
+    trace: &[usize],
+    ghost q: int,
+) -> Report
+    requires lo <= hi && hi <= ids.len() && hi <= c.len() && a <= b && b <= t.len()
+    ensures result.ok
+        ==> space::exact(
+            ids@.subrange(lo as int, hi as int),
+            c@.subrange(lo as int, hi as int),
+            t@.subrange(a as int, b as int),
+            result,
+            q,
+        )
+{
+    if !words(&ids, lo, hi, &keys) || !records(&c, lo, hi, &cases) || !words(&t, a, b, &trace) {
+        return Report { ok: false, peak: 0, high: 0, room: 0, low: 0, deficit: 0, worst: 0 };
+    }
+    let r = space::inspect(&keys, &cases, &trace, q);
+    if r.ok {
+        proof {
+            transfer(keys@, cases@, c@.subrange(lo as int, hi as int), trace@, r, q);
+        }
+    }
+    r
+}
+fn words(pool: &[usize], lo: usize, hi: usize, row: &[usize]) -> bool
+    requires lo <= hi && hi <= pool.len()
+    ensures result ==> row@ == pool@.subrange(lo as int, hi as int)
+{
+    if row.len() != hi - lo {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < row.len()
+        invariant j <= row.len() && lo + row.len() == hi
+        invariant forall |k in 0..j| row[k] == pool[lo + k]
+        decreases row.len() - j
+    {
+        if pool[lo + j] != row[j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    proof {
+        words_window(pool@, row@, lo as int, hi as int);
+    }
+    true
+}
+fn records(pool: &[Case], lo: usize, hi: usize, row: &[Case]) -> bool
+    requires lo <= hi && hi <= pool.len()
+    ensures result ==> row.len() == pool@.subrange(lo as int, hi as int).len()
+    ensures result
+        ==> (forall |j in 0..row.len()| row[j] == pool@.subrange(lo as int, hi as int)[j])
+{
+    if row.len() != hi - lo {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < row.len()
+        invariant j <= row.len() && lo + row.len() == hi
+        invariant forall |k in 0..j| row[k] == pool[lo + k]
+        decreases row.len() - j
+    {
+        let x = pool[lo + j];
+        let y = row[j];
+        if x.id != y.id
+            || x.capacity != y.capacity
+            || x.reserved != y.reserved
+            || x.occupied != y.occupied
+            || x.end != y.end
+            || x.at != y.at
+            || x.peak != y.peak {
+            return false;
+        }
+        proof {
+            same(x, y);
+            add(row@, pool@, lo as int, j as int);
+        }
+        j = j + 1;
+    }
+    proof {
+        records_window(pool@, row@, lo as int, hi as int);
+    }
+    true
+}
+// The first group fits even though the largest peak exceeds the
+// smallest room. The second group falls short by 16 bytes.
+fn fixture(code: usize) -> bool {
+    let next = if code == 1 { 5usize } else if code == 2 { 4usize } else { 7usize };
+    let expected = [5usize, next];
+    let spans = [
+        Span { id: 5, rows: 2, samples: 6 },
+        Span {
+            id: if code == 3 { 8usize } else { next },
+            rows: if code == 4 { 2usize } else if code == 5 { 4usize } else { 3usize },
+            samples: if code == 6 { 6usize } else if code == 7 { 10usize } else { 9usize },
+        },
+    ];
+    let ids = [21usize, 22, 23, 24];
+    let c = [
+        Case { id: 21, capacity: 256, reserved: 32, occupied: 128, end: 3, at: 1, peak: 96 },
+        Case { id: 22, capacity: 128, reserved: 16, occupied: 80, end: 6, at: 4, peak: 24 },
+        Case {
+            id: if code == 8 { 24usize } else { 23usize },
+            capacity: 192,
+            reserved: 32,
+            occupied: 96,
+            end: if code == 9 { 9usize } else { 3usize },
+            at: if code == 10 { 7usize } else { 1usize },
+            peak: if code == 11 { 64usize } else { 80usize },
+        },
+        Case { id: 24, capacity: 0, reserved: 0, occupied: 0, end: 4, at: 3, peak: 0 },
+    ];
+    let t = [0usize, 96, 0, 0, 24, 0, 0, 80, 0, 0];
+    let zero = Report { ok: false, peak: 0, high: 0, room: 0, low: 0, deficit: 0, worst: 0 };
+    let mut out = [zero, zero];
+    let n = if code == 12 { 4usize } else { 3usize };
+    let m = if code == 13 { 10usize } else { 9usize };
+    let heads = if code == 14 { 1usize } else { 2usize };
+    let size = if code == 15 { 1usize } else { 2usize };
+    let keys = if code == 16 { 2usize } else { n };
+    let ok = inspect(
+        &expected,
+        &spans[0..heads],
+        &ids[0..keys],
+        &c[0..n],
+        &t[0..m],
+        &mut out[0..size],
+        1,
+        0,
+    );
+    if code != 0 {
+        return !ok;
+    }
+    ok
+        && out[0].ok
+        && out[0].peak == 96
+        && out[0].room == 32
+        && out[0].deficit == 0
+        && out[0].high == 0
+        && out[0].low == 1
+        && out[1].ok
+        && out[1].peak == 80
+        && out[1].room == 64
+        && out[1].deficit == 16
+        && out[1].high == 0
+        && out[1].low == 0
+        && out[1].worst == 0
+}
+fn malformed() -> bool {
+    let mut i = 1usize;
+    while i <= 16
+        invariant 1 <= i && i <= 17
+        decreases 17 - i
+    {
+        if !fixture(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn altered() -> bool {
+    let ids = [14usize];
+    let t = [0usize];
+    let c = [Case { id: 14, capacity: 256, reserved: 16, occupied: 64, end: 1, at: 0, peak: 0 }];
+    let x = [Case { id: 14, capacity: 256, reserved: 16, occupied: 80, end: 1, at: 0, peak: 0 }];
+    let bad = portion(&ids, &c, &t, 0, 1, 0, 1, &ids, &x, &t, 0);
+    !bad.ok
+        && !records(&c, 0, 1, &x[0..0])
+        && !words(&ids, 0, 1, &t)
+        && !words(&ids, 0, 1, &t[0..0])
+}
+example fixture(0) admits true;
+example malformed() admits true;
+example altered() admits true;

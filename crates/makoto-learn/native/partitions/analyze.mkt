@@ -1,0 +1,245 @@
+// Keep the partitions induced by static byte reads and a bound on the
+// response degree. No key combination is evaluated by this analyzer.
+struct Layout {
+    valid: bool,
+    a: usize, b: usize, aux: usize, base: usize, width: usize,
+    div_a: usize, mod_a: usize, div_b: usize, mod_b: usize,
+    gate_z: usize, gate_y: usize, degree: usize,
+}
+
+fn no_layout() -> Layout {
+    Layout { valid: false, a: FIELDS, b: FIELDS, aux: FIELDS, base: 0, width: 0,
+             div_a: 1, mod_a: 1, div_b: 1, mod_b: 1, gate_z: 256, gate_y: 256, degree: 0 }
+}
+
+// The sentinel 256 distinguishes a missing or invalid literal from zero.
+fn byte_literal(s: &[u8], t: ScanToken) -> usize {
+    if t.lo >= t.hi || t.hi > s.len() { return 256; }
+    let mut v = 0usize;
+    for i in t.lo..t.hi {
+        if s[i] < 48 || s[i] > 57 {
+            let suffix = ScanToken { lo: i, hi: t.hi };
+            if i > t.lo && (scan_is(&s, suffix, b"u8") || scan_is(&s, suffix, b"u32") ||
+                            scan_is(&s, suffix, b"usize")) { return v; }
+            return 256;
+        }
+        v = v *% 10 +% ((s[i] -% 48) as usize);
+        if v >= 256 { return 256; }
+    }
+    v
+}
+
+// Only direct member paths with optional literal subscripts. The
+// enclosing dependency walk resolves their columns, following aliases.
+fn after_path(s: &[u8], first: ScanToken) -> ScanToken {
+    let empty = ScanToken { lo: 0, hi: 0 };
+    if first.lo >= s.len() || !scan_ident(s[first.lo]) { return empty; }
+    let mut t = scan_token(&s, first.hi);
+    for step in 0usize..s.len() {
+        if scan_is(&s, t, b".") {
+            let name = scan_token(&s, t.hi);
+            if name.lo >= s.len() || !scan_ident(s[name.lo]) { return empty; }
+            t = scan_token(&s, name.hi);
+        } else if scan_is(&s, t, b"[") {
+            let index = scan_token(&s, t.hi);
+            if numeric_origin(&s, index).kind != LITERAL { return empty; }
+            t = expect_next(&s, scan_token(&s, index.hi), b"]");
+        } else { return t; }
+    }
+    empty
+}
+
+// Every new key byte must first appear as a quotient or remainder.
+// Bindings that combine earlier groups may reorder them arbitrarily.
+// Keep neither those expressions nor their constants.
+fn group_read(s: &[u8], first: ScanToken, stop: ScanToken, column: usize,
+              plan: &mut Layout) -> bool {
+    let path = expect_next(&s, first, b"(");
+    let ty = expect_next(&s, after_path(&s, path), b"as");
+    let close = expect_next(&s, ty, b"usize");
+    let op = expect_next(&s, close, b")");
+    let literal = scan_token(&s, op.hi);
+    let n = byte_literal(&s, literal);
+    if n == 0 || n >= 256 || scan_token(&s, literal.hi).lo != stop.lo { return false; }
+    let mut div = 1usize;
+    let mut size = n;
+    if scan_is(&s, op, b"/") {
+        if n <= 1 { return false; }
+        div = n;
+        size = 255 / n +% 1;
+    } else if !scan_is(&s, op, b"%") { return false; }
+    if plan.a == FIELDS {
+        plan.a = column;
+        plan.div_a = div;
+        plan.mod_a = size;
+    } else if plan.b == FIELDS && plan.a != column {
+        plan.b = column;
+        plan.div_b = div;
+        plan.mod_b = size;
+    } else { return false; }
+    true
+}
+
+fn prefix_groups(s: &[u8], codec: &[u8], view: &Cut, env: &mut TraceEnv,
+                 plan: &mut Layout) -> bool {
+    let param = scan_token(&s, view.parameter.lo);
+    let bound = bind(&mut env, param, origin(OBJECT));
+    if !bound { return false; }
+    let mut pos = view.prefix.lo;
+    for step in 0usize..BINDINGS {
+        if pos == view.prefix.hi {
+            return plan.a == view.a && plan.b == view.b;
+        }
+        let name = expect_next(&s, scan_token(&s, pos), b"let");
+        let first = expect_next(&s, scan_token(&s, name.hi), b"=");
+        if name.hi == 0 || first.hi == 0 { return false; }
+        let scope = Scope { start: 0, end: env.used };
+        env.reads = no_plan();
+        let rhs = walk(&s, &codec, &mut env, scope, first.lo, INITIALIZER, NESTING);
+        if rhs.value.kind == 0 || env.reads.count > 1 { return false; }
+        if env.reads.count == 1 {
+            if FIELDS == 0 { return false; }
+            let ok = group_read(&s, first, rhs.stop, env.reads.fields[0], &mut plan);
+            if !ok { return false; }
+        }
+        let saved = bind(&mut env, name, rhs.value);
+        if !saved { return false; }
+        pos = rhs.stop.hi;
+    }
+    false
+}
+
+#[derive(Copy)]
+struct Terms { z: ScanToken, y: ScanToken }
+
+fn number_token(s: &[u8], t: ScanToken) -> bool {
+    t.lo < t.hi && t.lo < s.len() && s[t.lo] >= 48 && s[t.lo] <= 57
+}
+
+// An optional equality conjunction changes one point of the polynomial.
+// Record only the two comparison values. The branch answers are discarded.
+fn exception_end(s: &[u8], at: usize, names: Terms, plan: &mut Layout) -> usize {
+    if plan.gate_z != 256 || plan.gate_y != 256 { return 0; }
+    let mut name = scan_token(&s, at);
+    for i in 0usize..2 {
+        let eq = expect_next(&s, scan_token(&s, name.hi), b"=");
+        let literal = expect_next(&s, eq, b"=");
+        let v = byte_literal(&s, literal);
+        if v >= 256 { return 0; }
+        if scan_equal(&s, name, &s, names.z) { plan.gate_z = v; }
+        else if scan_equal(&s, name, &s, names.y) { plan.gate_y = v; }
+        else { return 0; }
+        name = scan_token(&s, literal.hi);
+        if i == 0 {
+            let and = expect_next(&s, name, b"&");
+            name = expect_next(&s, and, b"&");
+        }
+    }
+    if plan.gate_z >= 256 || plan.gate_y >= 256 { return 0; }
+    let yes = expect_next(&s, name, b"{");
+    if !number_token(&s, yes) { return 0; }
+    let otherwise = expect_next(&s, scan_token(&s, yes.hi), b"}");
+    let open = expect_next(&s, otherwise, b"else");
+    let no = expect_next(&s, open, b"{");
+    if !number_token(&s, no) { return 0; }
+    let end = scan_token(&s, no.hi);
+    if !scan_is(&s, end, b"}") { return 0; }
+    end.hi
+}
+
+struct Degree { bound: usize, end: usize }
+
+// Degrees add in products and take the maximum across sums. Widening
+// the raw bytes is safe, but casts applied to whole products are excluded.
+fn polynomial(s: &[u8], at: usize, names: Terms, plan: &mut Layout,
+              grouped: bool, depth: usize) -> Degree
+    decreases depth
+{
+    let bad = Degree { bound: 0, end: 0 };
+    if depth == 0 { return bad; }
+    let mut degree = 0usize;
+    let mut term = 0usize;
+    let mut pos = at;
+    for step in 0usize..s.len() {
+        let t = scan_token(&s, pos);
+        pos = t.hi;
+        if scan_is(&s, t, b"(") {
+            let inner = polynomial(&s, pos, names, &mut plan, true, depth - 1);
+            if inner.end == 0 { return bad; }
+            term = term +% inner.bound;
+            pos = inner.end;
+        } else if scan_is(&s, t, b"if") {
+            pos = exception_end(&s, pos, names, &mut plan);
+            if pos == 0 { return bad; }
+        } else if scan_equal(&s, t, &s, names.z) || scan_equal(&s, t, &s, names.y) {
+            term = term +% 1;
+            pos = after_widening(&s, pos);
+            if pos == 0 { return bad; }
+        } else if !number_token(&s, t) { return bad; }
+        if term > 4 { return bad; }
+        let op = scan_token(&s, pos);
+        if !scan_is(&s, op, b"*") {
+            if term > degree { degree = term; }
+            term = 0;
+            if (grouped && scan_is(&s, op, b")")) || (!grouped && scan_is(&s, op, b"}")) {
+                return Degree { bound: degree, end: op.hi };
+            }
+            if !scan_is(&s, op, b"+") && !scan_is(&s, op, b"-") { return bad; }
+        }
+        let wrap = scan_token(&s, op.hi);
+        if !scan_is(&s, wrap, b"%") { return bad; }
+        pos = wrap.hi;
+    }
+    bad
+}
+
+fn analyze_layout(s: &[u8], codec: &[u8], target: &[u8]) -> Layout {
+    let view = cut(&s, &codec, &target);
+    if !view.valid { return no_layout(); }
+    let mut plan = no_layout();
+    plan.aux = view.aux;
+    plan.base = view.base;
+    plan.width = view.width;
+    let empty = ScanToken { lo: 0, hi: 0 };
+    let slot = Binding { name: empty, value: origin(0) };
+    let mut env = TraceEnv {
+        slots: [slot; BINDINGS], used: 0, reads: no_plan(), early_return: false,
+    };
+    let ok = prefix_groups(&s, &codec, &view, &mut env, &mut plan);
+    if !ok { return no_layout(); }
+
+    let mut first = scan_token(&s, view.prefix.hi);
+    if scan_is(&s, first, b"if") {
+        let end = skip_guard(&s, first, view.index, view.width);
+        if end == 0 { return no_layout(); }
+        first = scan_token(&s, end);
+    }
+    if !scan_is(&s, first, b"let") {
+        // The cut already validated that this is the final expression.
+        plan.degree = 1;
+        plan.valid = true;
+        return plan;
+    }
+    let z = scan_token(&s, first.hi);
+    let load = expect_next(&s, scan_token(&s, z.hi), b"=");
+    let site = access_at(&s, &codec, &mut env, load);
+    if site.end == 0 { return no_layout(); }
+    let mut start = expect_next(&s, scan_token(&s, site.end), b";");
+    let mut y = empty;
+    if view.aux < FIELDS {
+        y = expect_next(&s, start, b"let");
+        if y.hi == 0 || scan_equal(&s, z, &s, y) { return no_layout(); }
+        let path = expect_next(&s, scan_token(&s, y.hi), b"=");
+        let mut semi = after_path(&s, path);
+        if scan_is(&s, semi, b"as") {
+            semi = expect_next(&s, scan_token(&s, semi.hi), b"u32");
+        }
+        start = expect_next(&s, semi, b";");
+    }
+    if start.hi == 0 { return no_layout(); }
+    let summary = polynomial(&s, start.lo, Terms { z: z, y: y }, &mut plan, false, NESTING);
+    if summary.end == 0 { return no_layout(); }
+    plan.degree = summary.bound;
+    plan.valid = true;
+    plan
+}

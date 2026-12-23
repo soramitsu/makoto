@@ -75,6 +75,8 @@ fn needs_contract(i: Intrinsic) -> bool {
         Intrinsic::Host(op) => op != HostOp::Wipe,
         Intrinsic::PrintInt
         | Intrinsic::PrintUint
+        | Intrinsic::PrintBigInt
+        | Intrinsic::PrintBigUint
         | Intrinsic::PrintBool
         | Intrinsic::PrintStr
         | Intrinsic::Println

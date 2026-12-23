@@ -1,0 +1,455 @@
+use frontier::Port;
+use frontier::Entry;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+use span::Step;
+
+fn aligned(work: &[usize], heads: usize, first: usize, bad: bool) -> bool {
+    if heads > work.len() {
+        return false;
+    }
+    let mut h = 0usize;
+    while h < heads
+        invariant h <= heads
+        decreases heads - h
+    {
+        let expected = if h < first || (bad && h % 2 == 1) { usize::MAX } else { h - first };
+        if work[h] != expected {
+            return false;
+        }
+        h = h + 1;
+    }
+    true
+}
+
+// Each synthetic case has a separate nonce. The same case always
+// authenticates exactly the same bytes under this public test key.
+fn fixture(
+    b: &mut [u8],
+    auth: &mut [u8],
+    id: &[u8],
+    key: &[u8],
+    mode: usize,
+    tiny: bool,
+    bad: bool,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+) -> bool
+    requires auth.len() == 29 && mode <= 2
+    ensures auth.len() == old(auth).len() && b.len() == old(b).len()
+{
+    let valid = attest::encode(&mut b, &id, 17, &p, &keys, &pick, &a, &w, &t, 0, 48, &bank, &c, &d);
+    if !valid {
+        return false;
+    }
+    let mut nonce = [0u8; 12];
+    nonce[0] = mode as u8;
+    nonce[1] = if tiny { 1u8 } else { 0u8 };
+    nonce[2] = if bad { 1u8 } else { 0u8 };
+    auth[0] = nonce[0];
+    auth[1] = nonce[1];
+    auth[2] = nonce[2];
+    let data = [0u8; 1];
+    let n = os_chacha_seal(&key, &nonce, &b, b.len(), &data, 1, &mut auth[12..29]);
+    n == 17
+}
+// Check both the exact counts and the individual admission decisions.
+fn run(mode: usize, fast: bool, rounds: usize, swap: bool, tiny: bool) -> bool {
+    if mode > 2 {
+        return false;
+    }
+    let n = if tiny { 8usize } else { 512usize };
+    let heads = if tiny { 4usize } else { 256usize };
+    let half = if tiny { 2usize } else { 128usize };
+    let first = if mode == 0 { heads } else if mode == 1 { half } else { 0usize };
+    if heads > 256 || heads == 0 || n > 512 || first > heads {
+        return false;
+    }
+    let u = usize::MAX;
+    let mut p = [Port { owner: 0, slot: 0, kind: 3, depth: 16 }; 512];
+    let mut keys = [0usize; 512];
+    let pick = [u; 512];
+    let a = [Entry { live: 32, via: u }];
+    let w: [Label; 0] = [];
+    let mut t = [Term { head: 0, keep: 48, credit: 8 }; 512];
+    let mut work = [7usize; 512];
+    let mut bank = [Receipt {
+        head: 0,
+        key: 0,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 16,
+        need: 8,
+        peak: 0,
+        first: 0,
+        len: 1,
+    }; 256];
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let h = i % heads;
+        p[i] = Port { owner: 0, slot: i, kind: 3, depth: 16 };
+        keys[i] = h;
+        t[i] = Term { head: h, keep: 48, credit: 8 };
+        if i < heads {
+            bank[i] = Receipt {
+                head: i,
+                key: i,
+                owner: 0,
+                slot: i,
+                kind: 3,
+                depth: 16,
+                need: 8,
+                peak: 0,
+                first: i % 2,
+                len: 1,
+            };
+        }
+        i = i + 1;
+    }
+
+    let c = [
+        Step { kind: 6, arg: 0, bytes: 8 },
+        Step { kind: 6, arg: 0, bytes: if swap { 9usize } else { 8usize } },
+    ];
+    let d = [0usize; 2];
+    let mut bytes = [0u8; 57560];
+    let mut auth = [0u8; 29];
+    let id = [99u8; 64];
+    let key = [101u8; 32];
+    let size = 216 + n * 72 + (heads - first) * 80;
+    if size > bytes.len() {
+        return false;
+    }
+    let ok = fixture(
+        &mut bytes[0..size],
+        &mut auth,
+        &id,
+        &key,
+        mode,
+        tiny,
+        swap,
+        &p[0..n],
+        &keys[0..n],
+        &pick[0..n],
+        &a,
+        &w,
+        &t[0..n],
+        &bank[first..heads],
+        &c,
+        &d,
+    );
+    if !ok {
+        return false;
+    }
+    i = 0;
+    while i < rounds
+        invariant i <= rounds && work.len() == 512
+        decreases rounds - i
+    {
+        let r = attest::assess(
+            &key,
+            &auth,
+            &bytes[0..size],
+            &id,
+            17,
+            &p[0..n],
+            &keys[0..n],
+            &pick[0..n],
+            &a,
+            &w,
+            &t[0..n],
+            0,
+            48,
+            &bank[first..heads],
+            &c,
+            &d,
+            &mut work[0..n],
+            fast,
+        );
+        let bad = swap;
+        let available = heads - first;
+        let good = if bad { available / 2 } else { available };
+        if good > heads || good + good > n {
+            return false;
+        }
+        if !r.ok
+            || r.open != n - good - good
+            || r.covered != good + good
+            || r.groups != heads - good
+            || r.admitted != good {
+            return false;
+        }
+        if !aligned(&work, heads, first, bad) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(mode: usize, fast: bool, rounds: usize, swap: bool) -> i64
+    uses time
+{
+    let start = os_steady_ms();
+    if !run(mode, fast, rounds, swap, false) {
+        return -1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || start > end {
+        return -1;
+    }
+    end - start
+}
+
+fn pairs(mode: usize, slow: usize, quick: usize) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let first = i % 2 == 0;
+        let swap = i % 4 < 2;
+        let a = batch(mode, first, if first { quick } else { slow }, swap);
+        let b = batch(mode, !first, if first { slow } else { quick }, swap);
+        if a < 0 || b < 0 {
+            return false;
+        }
+        print_uint(mode as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(slow as u64);
+        print_str(" ");
+        print_uint(quick as u64);
+        print_str(" ");
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+// Native-only controls. The interpreter cannot execute host crypto.
+// Each variant has a separate public test nonce and a key distinct
+// from the timed fixture's key.
+fn authenticated(mode: u8) -> bool {
+    let u = usize::MAX;
+    let mut p = [
+        Port { owner: 0, slot: 0, kind: 3, depth: 24 },
+        Port { owner: 1, slot: 1, kind: 3, depth: 8 },
+        Port { owner: 0, slot: 4, kind: 3, depth: 32 },
+    ];
+    let mut keys = [4usize, 4, 4];
+    let mut pick = [u, u, 0];
+    let mut a = [Entry { live: 96, via: u }, Entry { live: 8, via: 0 }];
+    let mut w = [Label { rank: u, peak: 48, hop: u, port: u }];
+    let mut t = [Term { head: 0, credit: 0, keep: 0 }; 3];
+    let mut work = [0usize; 3];
+    let known = terms::solve(&p, &keys, &pick, &a, &w, &mut t, &mut work, true);
+    if known != 176 || t[1].head != 0 {
+        return false;
+    }
+    let mut g = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 0,
+        len: 3,
+    };
+    let mut c = [
+        Step { kind: 4, arg: 40, bytes: 48 },
+        Step { kind: 5, arg: 40, bytes: 48 },
+        Step { kind: 6, arg: 0, bytes: 8 },
+    ];
+    let mut d = [0usize, 40, 0];
+    if mode == 2 {
+        c[2] = Step { kind: 6, arg: 0, bytes: 9 };
+    }
+    let mut id = [7u8; 64];
+    let mut msg = [0u8; 592];
+    // 136 + 3*72 + 2*16 + 32 + 80 + 3*32 = 592.
+    let bank = [g];
+    let encoded = attest::encode(
+        &mut msg,
+        &id,
+        12,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        176,
+        &bank,
+        &c,
+        &d,
+    );
+    if !encoded {
+        return false;
+    }
+    let mut key = [11u8; 32];
+    let mut nonce = [0u8; 12];
+    nonce[0] = mode;
+    let mut auth = [0u8; 29];
+    auth[0] = mode;
+    let data = [0u8; 1];
+    let signed = os_chacha_seal(&key, &nonce, &msg, 592, &data, 1, &mut auth[12..29]);
+    if signed != 17 {
+        return false;
+    }
+    let mut epoch = 12usize;
+    let mut room = 176usize;
+    if mode == 3 {
+        key[0] = 10;
+    }
+    if mode == 4 {
+        auth[28] ^= 1u8;
+    }
+    if mode == 5 {
+        id[0] = 9;
+    }
+    if mode == 6 {
+        id[63] = 9;
+    }
+    if mode == 7 {
+        epoch = 13;
+    }
+    if mode == 8 {
+        room = 177;
+    }
+    if mode == 9 {
+        p[1] = Port { owner: 1, slot: 9, kind: 3, depth: 8 };
+    }
+    if mode == 10 {
+        keys[2] = 7;
+    }
+    if mode == 11 {
+        pick[2] = u;
+    }
+    if mode == 12 {
+        t[1] = Term { head: 0, credit: 4, keep: 2 };
+    }
+    if mode == 13 {
+        a[1] = Entry { live: 8, via: 1 };
+    }
+    if mode == 14 {
+        w[0] = Label { rank: u, peak: 48, hop: 0, port: u };
+    }
+    if mode == 15 {
+        g = Receipt {
+            head: 0,
+            key: 4,
+            owner: 0,
+            slot: 0,
+            kind: 3,
+            depth: 24,
+            need: 8,
+            peak: 41,
+            first: 0,
+            len: 3,
+        };
+    }
+    if mode == 16 {
+        c[2] = Step { kind: 6, arg: 0, bytes: 7 };
+    }
+    if mode == 17 {
+        d[1] = u;
+    }
+    if mode == 18 {
+        msg[591] ^= 1u8;
+    }
+    let n = if mode == 19 { 591usize } else { 592usize };
+    let m = if mode == 20 { 28usize } else { 29usize };
+    if m > auth.len() || n > msg.len() {
+        return false;
+    }
+    let current = [g];
+    let r = attest::assess(
+        &key,
+        &auth[0..m],
+        &msg[0..n],
+        &id,
+        epoch,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        room,
+        &current,
+        &c,
+        &d,
+        &mut work,
+        mode % 2 == 0,
+    );
+    if mode < 2 {
+        r.ok && r.open == 0 && r.groups == 0 && r.admitted == 1 && r.covered == 2 && work[0] == 0
+    } else if mode == 2 {
+        r.ok && r.open == 2 && r.groups == 1 && r.admitted == 0 && r.covered == 0
+    } else {
+        !r.ok
+    }
+}
+
+fn unknown_signer() -> bool {
+    let pk = [0u8; 1952];
+    let sig = [0u8; 3309];
+    os_mldsa65_verify(&pk, &sig, b"Makoto.Stack.Providers.v1", b"sample", 6) != 1
+}
+
+fn controls() -> bool {
+    let mut mode = 0u8;
+    while mode <= 20
+        invariant mode <= 21
+        decreases 21 - mode
+    {
+        if !authenticated(mode) {
+            return false;
+        }
+        mode = mode + 1;
+    }
+    unknown_signer()
+}
+example aligned([0, 1, 2, 3], 4, 0, false) admits true;
+example aligned([0, 1, 2, 3], 4, 0, true) admits false;
+example aligned([usize::MAX, usize::MAX, 0, 1], 4, 2, false) admits true;
+example aligned([usize::MAX, usize::MAX, 0, usize::MAX], 4, 2, true) admits true;
+
+fn main() -> u8
+    uses io, time
+{
+    if !controls() {
+        return 3;
+    }
+    if !run(2, true, 2, true, false) || !run(2, false, 2, true, false) {
+        return 1;
+    }
+    if !pairs(0, 256, 256) || !pairs(1, 256, 256) || !pairs(2, 128, 256) {
+        return 2;
+    }
+    0
+}

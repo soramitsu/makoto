@@ -19,7 +19,9 @@ pub(super) struct Observations {
 
 pub(super) struct Measurements {
     pub labels: Vec<Vec<i64>>,
-    pub steps: u64,
+    // Preserve the cost of each execution alongside its label. A warm
+    // start compares the complete searches on the same selection rows.
+    pub steps: Vec<u64>,
     pub probes: Option<Json>,
 }
 
@@ -36,22 +38,17 @@ impl Observations {
         band_prior: Option<BandPrior>,
     ) -> Result<Measurements, String> {
         let Some(budget) = budget else {
-            let (labels, steps) = evaluate(p, id, shape, self)?;
-            return Ok(Measurements {
-                labels,
-                steps,
-                probes: None,
-            });
+            return evaluate(p, id, shape, self);
         };
         let interp = Interpreter::new(p)
             .map_err(|e| e.to_string())?
             .with_contract_checking(false);
-        let mut steps = 0;
+        let mut steps = vec![0; self.rows.len()];
         let measure = |i| {
             let run = interp
                 .run_function(id, &self.arguments(shape, i), &[], &mut std::io::sink())
                 .map_err(|e| e.to_string())?;
-            steps += run.steps;
+            steps[i] = run.steps;
             label(p, id, shape, run, i)
         };
         let (trace, mut report) = if let Some(prior) = band_prior {
@@ -173,7 +170,7 @@ impl Observations {
         }
         Ok(Measurements {
             labels: trace.labels,
-            steps,
+            steps: trace.indices.iter().map(|&i| steps[i]).collect(),
             probes: Some(report),
         })
     }
@@ -342,12 +339,12 @@ pub(super) fn evaluate(
     id: FnId,
     shape: &Shape,
     data: &Observations,
-) -> Result<(Vec<Vec<i64>>, u64), String> {
+) -> Result<Measurements, String> {
     let interp = Interpreter::new(p)
         .map_err(|e| e.to_string())?
         .with_contract_checking(false);
     let mut result = Vec::with_capacity(data.rows.len());
-    let mut steps = 0u64;
+    let mut steps = Vec::with_capacity(data.rows.len());
     for chunk in data.rows.chunks(512) {
         let batch: Vec<_> = chunk
             .iter()
@@ -358,9 +355,13 @@ pub(super) fn evaluate(
             .run_function_batch(id, &batch)
             .map_err(|e| e.to_string())?;
         for run in runs {
-            steps += run.steps;
+            steps.push(run.steps);
             result.push(label(p, id, shape, run, result.len())?);
         }
     }
-    Ok((result, steps))
+    Ok(Measurements {
+        labels: result,
+        steps,
+        probes: None,
+    })
 }

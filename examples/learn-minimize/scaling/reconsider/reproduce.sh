@@ -11,6 +11,12 @@ old="$work/previous"
 mkdir -p "$src/minimize" "$runner/plateau" "$runner/reconsider"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
+patch -d "$src" -F0 -p1 < regions/previous.patch
+patch -d "$src" -F0 -p1 < ridge6/previous.patch
+patch -d "$src" -F0 -p1 < bend8/previous.patch
+patch -d "$src" -F0 -p1 < trough7/previous.patch
+patch -d "$src" -F0 -p1 < horizon5/previous.patch
+patch -d "$src" -F0 -p1 < range14/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -F0 -p1 < reconsider/previous.patch
 cp *.py *.rs "$runner/"

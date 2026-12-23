@@ -1,0 +1,256 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -8,8 +8,6 @@
+ 
+ #[path = "minimize/block.rs"]
+ mod block;
+-#[path = "minimize/regions.rs"]
+-mod regions;
+ 
+ #[cfg(test)]
+ mod tests;
+@@ -254,7 +252,7 @@
+     });
+     let mut active = Vec::with_capacity(maxes.len());
+     // For uniform blocks the first permutation can fill the entire
+-    // axis buffer directly. A single axis still needs its index here.
++    // axis buffer directly. A line search still needs its indices here.
+     let defer_axes = uniform.is_some_and(|m| m != 0) && maxes.len() >= block::BLOCK;
+     let initial = if let Some(m) = uniform {
+         if m != 0 && !defer_axes {
+@@ -274,7 +272,7 @@
+     };
+     let fixed = !defer_axes && active.is_empty();
+     // For a block search, reuse the active list as the shuffle buffer.
+-    // One movable axis retains the list for its line search.
++    // Small boxes retain the original list for their line search.
+     let count = if defer_axes {
+         maxes.len()
+     } else {
+@@ -285,30 +283,29 @@
+         count,
+         uniform.is_some_and(|m| m <= u64::MAX as u128),
+     );
+-    // Wider boxes leave local minima with joint probes across all axes.
+-    let mut regions = (2..block::PROJECTED)
+-        .contains(&count)
+-        .then(regions::Regions::new);
+-    let axis = active.first().copied();
++    let mut local = active
++        .iter()
++        .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
++        .cycle();
+     search(maxes.to_vec(), budget, at_most, |model, best, high| {
+         let n = model.observations.len();
+         if n > 0 && fixed {
+             return Ok(None);
+         }
+-        let candidate = match (n, initial, blocks.as_mut()) {
+-            (0, Some((mid, key, _)), _) => Some((vec![mid; maxes.len()], key)),
+-            (0, None, _) => Some(Visited::point(
++        let candidate = match n {
++            0 if let Some((mid, key, _)) = initial => Some((vec![mid; maxes.len()], key)),
++            0 => Some(Visited::point(
+                 maxes.iter().map(|x| x.div_ceil(2)).collect(),
+             )),
+-            (1, _, _) => Some((vec![0; maxes.len()], 0)),
+-            (2, Some((_, _, key)), _) => Some((maxes.to_vec(), key)),
+-            (2, None, _) => Some(Visited::point(maxes.to_vec())),
+-            (_, _, Some(block)) => match &mut regions {
+-                Some(r) => r.next(block, model, best, &mut rng, &seen),
+-                None => block.next(model, best, &mut rng, &seen),
+-            },
++            1 => Some((vec![0; maxes.len()], 0)),
++            2 if let Some((_, _, key)) = initial => Some((maxes.to_vec(), key)),
++            2 => Some(Visited::point(maxes.to_vec())),
++            _ if let Some(block) = &mut blocks => block.next(model, best, &mut rng, &seen),
+             _ if n.is_multiple_of(8) => None,
+-            _ => axis.and_then(|j| line(model, best, j)).map(Visited::point),
++            _ => local
++                .next()
++                .and_then(|axis| line(model, best, axis))
++                .map(Visited::point),
+         };
+         let input = if let Some((x, _)) = candidate.filter(|(x, key)| seen.insert(model, x, *key)) {
+             x
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -8,8 +8,6 @@
+ const ROWS: usize = 64;
+ const SWEEP_ROWS: usize = ROWS * 2;
+ const MAX_PERIOD: usize = 96;
+-// The projection search takes over from this many movable axes.
+-pub(super) const PROJECTED: usize = 3 * MAX_PERIOD;
+ const DECAY_WINDOW: usize = MAX_PERIOD / 2;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -21,9 +19,21 @@
+     Ray,
+ }
+ 
++// A coordinate sweep can strand the incumbent on a narrow local minimum.
++// Resume the interrupted block fit with its own ordering and random stream.
++struct Resume {
++    axes: Vec<usize>,
++    pass: usize,
++    end: usize,
++    stream: u64,
++    best: usize,
++}
++
+ pub(super) struct Blocks {
+     // The caller has already checked all spans when forming the corners.
+     uniform_word: bool,
++    resume: Option<Resume>,
++    local_best: Option<usize>,
+     slow_decay: Option<bool>,
+     axes: Vec<usize>,
+     group: Range<usize>,
+@@ -112,9 +122,11 @@
+     // An empty vector with a positive count denotes all axes. Leave
+     // the buffer empty until the initial order is known in begin().
+     pub(super) fn new(axes: &mut Vec<usize>, count: usize, uniform_word: bool) -> Option<Self> {
+-        (count > 1).then(|| Self {
++        (count >= BLOCK).then(|| Self {
+             axes: std::mem::take(axes),
+             uniform_word,
++            resume: None,
++            local_best: None,
+             slow_decay: None,
+             group: 0..count,
+             pass: 0,
+@@ -130,36 +142,6 @@
+             ray: Vec::new(),
+             projection: None,
+         })
+-    }
+-
+-    pub(super) fn count(&self) -> usize {
+-        self.axes.len().max(self.group.end)
+-    }
+-
+-    // Every group had its turn at the current scale.
+-    pub(super) fn pass_over(&self) -> bool {
+-        self.start.is_none() && self.pass > 0 && self.group.end == self.axes.len()
+-    }
+-
+-    // Continue from another incumbent. Pass zero returns to coarse probes.
+-    pub(super) fn reopen(&mut self, pass: usize) -> usize {
+-        self.restart();
+-        let old = self.pass;
+-        self.switch(Strategy::Local);
+-        self.pass = pass;
+-        old
+-    }
+-
+-    // The anchor and axis of the last measurement if just one axis changed.
+-    pub(super) fn probed(&self, count: usize, best: usize) -> Option<(usize, usize)> {
+-        let i = (count - 1).checked_sub(self.start?)?;
+-        let anchor = match self.strategy {
+-            Strategy::Local => self.anchor,
+-            Strategy::Coordinate => best,
+-            _ => return None,
+-        };
+-        let j = *self.axes[self.group.clone()].get(i)?;
+-        Some((anchor, j))
+     }
+ 
+     pub(super) fn restart(&mut self) {
+@@ -189,7 +171,7 @@
+ 
+     // Keep the less frequent paths outside the per-probe frame.
+     #[inline(never)]
+-    pub(super) fn review(&mut self, model: &Surrogate, best: usize) {
++    fn review(&mut self, model: &Surrogate, best: usize, rng: u64) {
+         // Try one mixed group. If it failed to improve the anchor, resume
+         // the local search without spending another sweep on this model.
+         if self.strategy == Strategy::Orthogonal {
+@@ -227,6 +209,17 @@
+                 }
+                 Strategy::Coordinate if gain <= self.probe_peak => {
+                     self.strategy = Strategy::Coordinate;
++                    // When the cap binds, even one scale can cover only a small
++                    // fraction of the axes. Keep sweeping the wide box.
++                    if self.axes.len() / 3 < MAX_PERIOD {
++                        self.resume = Some(Resume {
++                            axes: self.axes.clone(),
++                            pass: self.pass,
++                            end: self.group.end,
++                            stream: rng,
++                            best,
++                        });
++                    }
+                 }
+                 _ => {}
+             }
+@@ -266,6 +259,32 @@
+         self.group = first..(first + width).min(self.axes.len());
+         self.anchor = best;
+         self.start = Some(count);
++    }
++
++    // Only the point used to generate proposals is local. The caller keeps
++    // the best measurement over both searches and the shared visited index.
++    fn incumbent(&mut self, log: &[Observation], best: usize, rng: &mut u64) -> usize {
++        if let Some(local) = &mut self.local_best {
++            let last = log.len() - 1;
++            if log[last].value < log[*local].value {
++                *local = last;
++            }
++            return *local;
++        }
++        if let Some(saved) = self
++            .resume
++            .take_if(|_| log.len() >= 16 * (self.axes.len() / 3).max(16))
++        {
++            self.switch(Strategy::Local);
++            self.pass = saved.pass;
++            self.axes = saved.axes;
++            self.group.end = saved.end;
++            *rng = saved.stream;
++            self.local_best = Some(saved.best);
++            self.start = None;
++            return saved.best;
++        }
++        best
+     }
+ 
+     #[inline(never)]
+@@ -338,8 +357,9 @@
+                 return projection.next(model, best, &self.axes, rng, seen);
+             }
+         }
++        let best = self.incumbent(&model.observations, best, rng);
+         if self.start.is_none() {
+-            self.review(model, best);
++            self.review(model, best, *rng);
+             self.begin(best, count, rng, model.spans.len());
+         }
+         let axes = &self.axes[self.group.clone()];
+@@ -2954,7 +2974,7 @@
+ 
+ // Spans and cost differences often fit in one word. Skip the full-width
+ // conversion helper when narrowing is exact.
+-pub(super) fn magnitude(x: u128) -> f64 {
++fn magnitude(x: u128) -> f64 {
+     if x <= u64::MAX as u128 {
+         x as u64 as f64
+     } else {
+@@ -2962,7 +2982,7 @@
+     }
+ }
+ 
+-pub(super) fn delta(x: u128, y: u128) -> f64 {
++fn delta(x: u128, y: u128) -> f64 {
+     // Exact signed subtraction needs just one word when both operands
+     // are nonnegative i64 values, including differences beyond 2^53.
+     if x | y <= i64::MAX as u128 {
+@@ -2976,7 +2996,7 @@
+     }
+ }
+ 
+-pub(super) fn shifted(x: u128, max: u128, step: f64) -> u128 {
++fn shifted(x: u128, max: u128, step: f64) -> u128 {
+     let step = step.round();
+     // Saturating the rounded step to i64 keeps the same clipped
+     // endpoint whenever the entire span fits in a positive i64.

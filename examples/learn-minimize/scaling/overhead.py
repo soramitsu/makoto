@@ -25,21 +25,23 @@ def prepare(root, previous, reverse_layout=False):
             version = "current" if version == "previous" else "previous"
         folder = root / version
         (folder / "minimize").mkdir(parents=True)
-        for name in ("minimize.rs", "minimize/block.rs"):
+        for name in benchmark.sources(src):
             shutil.copyfile(src / name, folder / name)
 
 
 def run(root, previous, out, short_batches=False, vary_dimensions=False,
         collide_dimensions=False, evict_dimensions=False, reverse_layout=False,
-        overflow_dimensions=False):
+        overflow_dimensions=False, single_unit=False, least=1):
     prepare(root, previous, reverse_layout)
     if out is None:
         shutil.copyfile(benchmark.HERE / "check_inputs.rs", root / "check_inputs.rs")
         subprocess.run(["rustc", "--edition=2021", "-O", "check_inputs.rs"], cwd=root, check=True)
-        subprocess.run(["./check_inputs"], cwd=root, check=True)
+        subprocess.run(["./check_inputs", str(least)], cwd=root, check=True)
         return
     shutil.copyfile(benchmark.HERE / "overhead.rs", root / "overhead.rs")
     flags = ["--cfg", "short_batches"] if short_batches else []
+    if single_unit:
+        flags.extend(["-C", "codegen-units=1"])
     if vary_dimensions:
         flags.extend(["--cfg", "vary_dimensions"])
     if collide_dimensions:
@@ -71,6 +73,8 @@ if __name__ == "__main__":
     action.add_argument("--out", type=Path, help="Write native timing trials")
     action.add_argument("--check-inputs", action="store_true",
                         help="Compare proposals on recorded streams across span and cache limits")
+    parser.add_argument("--movable", type=int, default=1,
+                        help="Check only boxes with at least this many movable axes")
     parser.add_argument("--short-batches", action="store_true",
                         help="Alternate after one cycle of sizes instead of ten")
     parser.add_argument("--reverse-layout", action="store_true",
@@ -84,12 +88,14 @@ if __name__ == "__main__":
                             help="Cycle through ten sizes six axes apart to exceed six slots")
     dimensions.add_argument("--overflow-dimensions", action="store_true",
                             help="Cycle through twenty sizes six axes apart to exceed twelve slots")
+    parser.add_argument("--single-unit", action="store_true",
+                        help="Use one Rust code generation unit as a layout control")
     args = parser.parse_args()
     if args.check_inputs and (args.short_batches or args.reverse_layout or args.vary_dimensions
                               or args.collide_dimensions or args.evict_dimensions
-                              or args.overflow_dimensions):
+                              or args.overflow_dimensions or args.single_unit):
         parser.error("timing options require --out")
     with tempfile.TemporaryDirectory() as tmp:
         run(Path(tmp), args.previous, args.out, args.short_batches, args.vary_dimensions,
             args.collide_dimensions, args.evict_dimensions, args.reverse_layout,
-            args.overflow_dimensions)
+            args.overflow_dimensions, args.single_unit, args.movable)

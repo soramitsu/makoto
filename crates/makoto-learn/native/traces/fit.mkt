@@ -1,0 +1,68 @@
+// A representative address assignment for each reachable array position.
+// Key 65536 lies outside both one-byte and two-byte domains.
+const ABSENT_KEY: usize = 65536;
+
+struct Coverage { addresses: usize, answers: usize, checks: usize }
+
+fn set_key(row: &mut [u64; FIELDS], key: usize) {
+    let a = KEY_A;
+    let b = KEY_B;
+    if a < FIELDS { row[a] = (key % 256) as u64; }
+    if b < FIELDS { row[b] = (key / 256) as u64; }
+}
+
+fn fit(model: &mut Model, count: &mut Coverage) -> u8 {
+    if WIDTH == 0 || WIDTH > 256 || BASE >= FIELDS || WIDTH > FIELDS -% BASE ||
+       KEY_A >= FIELDS || KEY_A == KEY_B || KEY_A == AUX ||
+       (KEY_B < FIELDS && KEY_B == AUX) { return 1; }
+    let mut witness = [ABSENT_KEY; 256];
+    let mut free = FIELDS;
+    let mut address_row = training_row(0);
+    // Collect every intermediate label, even when the final responses
+    // would happen to agree for the rest of this particular object.
+    for key in 0usize..ADDRESSES {
+        set_key(&mut address_row, key);
+        let slot = address_label(&address_row);
+        count.addresses = count.addresses +% 1;
+        if slot >= WIDTH || slot >= 256 { return 2; }
+        let high = key / 256;
+        if high >= ADDRESS_ROWS { return 1; }
+        model.addresses[high][key % 256] = slot as% u8;
+        if witness[slot] == ABSENT_KEY { witness[slot] = key; }
+        let col = BASE +% slot;
+        if free == FIELDS && col != KEY_A && col != KEY_B && col != AUX { free = col; }
+    }
+
+    // Hold the address fixed at a reachable independent column. This
+    // constructs real objects for every response input, without patching
+    // the returned byte or asking for impossible combinations.
+    if free >= FIELDS || free < BASE { return 3; }
+    let at = free -% BASE;
+    if at >= 256 || witness[at] >= ADDRESSES { return 3; }
+    let mut value_row = training_row(1);
+    set_key(&mut value_row, witness[at]);
+    let other = AUX;
+    for key in 0usize..ANSWERS {
+        let high = key / 256;
+        if high >= ANSWER_ROWS { return 1; }
+        value_row[free] = (key % 256) as u64;
+        if other < FIELDS { value_row[other] = high as u64; }
+        let value = answer_label(&value_row);
+        count.answers = count.answers +% 1;
+        model.answers[high][key % 256] = value;
+    }
+
+    // Cross-check the assembled model with the unmodified teacher at
+    // each reachable address, including positions overlapping either key.
+    for slot in 0usize..WIDTH {
+        if slot >= 256 { return 1; }
+        let key = witness[slot];
+        if key == ABSENT_KEY { continue; }
+        let mut row = training_row(slot +% 2);
+        set_key(&mut row, key);
+        let answer = answer_label(&row);
+        count.checks = count.checks +% 1;
+        if predict(&model, &row) != answer { return 4; }
+    }
+    0
+}

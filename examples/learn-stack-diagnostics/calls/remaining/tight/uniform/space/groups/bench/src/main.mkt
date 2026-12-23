@@ -1,0 +1,322 @@
+use groups::Span;
+use space::Case;
+use space::Report;
+
+fn empty() -> Report {
+    Report { ok: false, peak: 0, high: 0, room: 0, low: 0, deficit: 0, worst: 0 }
+}
+
+// This partition reproduces only the inventory counts.
+// No real provider behavior is encoded here.
+fn width(g: usize) -> usize {
+    if g < 274 { 5usize } else if g < 602 { 4usize } else { 1usize }
+}
+fn valid(r: Report, g: usize) -> bool {
+    if !r.ok || r.peak != 128 + g % 16 * 16 || r.high != 0 {
+        return false;
+    }
+    if g < 602 {
+        r.room == 32 && r.low == 1 && r.deficit == 16 && r.worst == 2
+    } else {
+        r.room == 512 && r.low == 0 && r.deficit == 0 && r.worst == 0
+    }
+}
+fn all_valid(out: &[Report]) -> bool {
+    let mut g = 0usize;
+    while g < out.len()
+        invariant g <= out.len()
+        decreases out.len() - g
+    {
+        if !valid(out[g], g) {
+            return false;
+        }
+        g = g + 1;
+    }
+    true
+}
+fn boundaries() -> bool {
+    width(273) == 5 && width(274) == 4 && width(601) == 4 && width(602) == 1
+}
+example boundaries() admits true;
+// Equal maxima are insufficient when the attaining case is wrong.
+fn indices() -> bool {
+    let one = Report { ok: true, peak: 288, high: 0, room: 512, low: 0, deficit: 0, worst: 0 };
+    let bad = Report { ok: true, peak: 272, high: 0, room: 32, low: 1, deficit: 16, worst: 1 };
+    valid(one, 602) && !valid(bad, 601)
+}
+example indices() admits true;
+fn fill(
+    expected: &mut [usize],
+    limits: &mut [Span],
+    ids: &mut [usize],
+    c: &mut [Case],
+    t: &mut [usize],
+) -> bool {
+    if expected.len() != limits.len() || ids.len() != c.len() {
+        return false;
+    }
+    let mut g = 0usize;
+    let mut local = 0usize;
+    let mut j = 0usize;
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len() && ids.len() == c.len()
+        invariant j <= t.len() && expected.len() == limits.len()
+        decreases c.len() - i
+    {
+        if g >= limits.len() || local > 4 || t.len() - j < 3 {
+            return false;
+        }
+        let peak = if local == 0 {
+            128 + g % 16 * 16
+        } else if local == 1 {
+            32usize
+        } else {
+            96usize
+        };
+        let room = if local == 1 { 32usize } else if local == 2 { 80usize } else { 512usize };
+        if room > 3968 {
+            return false;
+        }
+        ids[i] = i;
+        c[i] = Case {
+            id: i,
+            capacity: 4096,
+            reserved: 128,
+            occupied: 3968 - room,
+            end: 3 * local + 3,
+            at: 3 * local + 1,
+            peak: peak,
+        };
+        t[j] = 0;
+        t[j + 1] = peak;
+        t[j + 2] = 0;
+        i = i + 1;
+        j = j + 3;
+        local = local + 1;
+        if local == width(g) {
+            expected[g] = g;
+            limits[g] = Span { id: g, rows: i, samples: j };
+            g = g + 1;
+            local = 0;
+        }
+    }
+    g == expected.len() && local == 0 && j == t.len()
+}
+
+// The first group has three different attaining cases. An incorrect
+// second group end must invalidate the entire batch.
+fn boundary(tail: usize) -> bool {
+    let mut expected = [0usize; 2];
+    let mut limits = [Span { id: 0, rows: 0, samples: 0 }; 2];
+    let mut ids = [0usize; 10];
+    let mut c = [Case { id: 0, capacity: 0, reserved: 0, occupied: 0, end: 0, at: 0, peak: 0 }; 10];
+    let mut t = [0usize; 30];
+    let mut out = [empty(); 2];
+    let made = fill(&mut expected, &mut limits, &mut ids, &mut c, &mut t);
+    if !made {
+        return false;
+    }
+    limits[1] = Span { id: 1, rows: 10, samples: tail };
+    let ok = groups::inspect(&expected, &limits, &ids, &c, &t, &mut out, 0, 0);
+    if tail == 30 { ok && all_valid(&out) } else { !ok }
+}
+example boundary(30) admits true;
+example boundary(29) admits true;
+example boundary(31) admits true;
+fn words(n: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut x: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut x, n);
+    if !ok {
+        return x;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n
+        decreases n - i
+    {
+        if x.len() >= n {
+            return x;
+        }
+        vec_push(&mut x, 0usize);
+        i = i + 1;
+    }
+    x
+}
+fn rows(n: usize) -> Vec<Case>
+    uses alloc
+{
+    let mut x: Vec<Case> = vec_new();
+    let ok = vec_try_reserve(&mut x, n);
+    if !ok {
+        return x;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n
+        decreases n - i
+    {
+        if x.len() >= n {
+            return x;
+        }
+        vec_push(
+            &mut x,
+            Case { id: 0, capacity: 0, reserved: 0, occupied: 0, end: 0, at: 0, peak: 0 },
+        );
+        i = i + 1;
+    }
+    x
+}
+fn spans(n: usize) -> Vec<Span>
+    uses alloc
+{
+    let mut x: Vec<Span> = vec_new();
+    let ok = vec_try_reserve(&mut x, n);
+    if !ok {
+        return x;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n
+        decreases n - i
+    {
+        if x.len() >= n {
+            return x;
+        }
+        vec_push(&mut x, Span { id: 0, rows: 0, samples: 0 });
+        i = i + 1;
+    }
+    x
+}
+fn reports(n: usize) -> Vec<Report>
+    uses alloc
+{
+    let mut x: Vec<Report> = vec_new();
+    let ok = vec_try_reserve(&mut x, n);
+    if !ok {
+        return x;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n
+        decreases n - i
+    {
+        if x.len() >= n {
+            return x;
+        }
+        vec_push(&mut x, empty());
+        i = i + 1;
+    }
+    x
+}
+fn measure(
+    expected: &[usize],
+    limits: &[Span],
+    ids: &[usize],
+    c: &[Case],
+    t: &[usize],
+    out: &mut [Report],
+    rounds: usize,
+) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < rounds
+        invariant i <= rounds
+        decreases rounds - i
+    {
+        let ok = groups::inspect(&expected, &limits, &ids, &c, &t, &mut out, 0, 0);
+        if !ok || out.len() != expected.len() || !all_valid(&out) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let stop = os_steady_ms();
+    if start < 0 || stop < start { -1i64 } else { stop - start }
+}
+fn run(
+    expected: &[usize],
+    limits: &[Span],
+    ids: &[usize],
+    c: &[Case],
+    t: &[usize],
+    out: &mut [Report],
+) -> u8
+    uses io, time
+{
+    let rounds = 1024usize;
+    let mut b = 0usize;
+    while b < 4
+        invariant b <= 4
+        decreases 4 - b
+    {
+        let ms = measure(&expected, &limits, &ids, &c, &t, &mut out, rounds);
+        if ms < 0 {
+            return 3;
+        }
+        print_uint(expected.len() as u64);
+        print_str(" ");
+        print_uint(ids.len() as u64);
+        print_str(" ");
+        print_uint(t.len() as u64);
+        print_str(" ");
+        print_uint(rounds as u64);
+        print_str(" ");
+        print_int(ms);
+        println();
+        b = b + 1;
+    }
+    0
+}
+fn main() -> u8
+    uses alloc, io, time
+{
+    if !boundaries() || !indices() || !boundary(30) || !boundary(29) || !boundary(31) {
+        return 4;
+    }
+    let n = 1635usize;
+    let m = 3715usize;
+    let s = 11145usize;
+    let mut expected = words(n);
+    let mut limits = spans(n);
+    let mut ids = words(m);
+    let mut c = rows(m);
+    let mut t = words(s);
+    let mut out = reports(n);
+    if expected.len() != n
+        || limits.len() != n
+        || ids.len() != m
+        || c.len() != m
+        || t.len() != s
+        || out.len() != n {
+        return 1;
+    }
+    let ok = fill(
+        &mut expected[0..n],
+        &mut limits[0..n],
+        &mut ids[0..m],
+        &mut c[0..m],
+        &mut t[0..s],
+    );
+    if !ok
+        || expected.len() != n
+        || limits.len() != n
+        || ids.len() != m
+        || c.len() != m
+        || t.len() != s
+        || out.len() != n {
+        return 2;
+    }
+    let exit_code = run(
+        &expected[0..n],
+        &limits[0..n],
+        &ids[0..m],
+        &c[0..m],
+        &t[0..s],
+        &mut out[0..n],
+    );
+    exit_code
+}

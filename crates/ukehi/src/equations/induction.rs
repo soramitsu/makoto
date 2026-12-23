@@ -30,7 +30,7 @@ impl Properties {
         let result = Bv::new("recResult");
         if !matches!(
             f.ret,
-            Ty::Array(..) | Ty::Int(_) | Ty::MathNat | Ty::Struct(_)
+            Ty::Array(..) | Ty::Int(_) | Ty::BigUint | Ty::MathNat | Ty::Struct(_)
         ) {
             return Ok(());
         }

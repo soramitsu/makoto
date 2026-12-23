@@ -72,6 +72,7 @@ def route : Selector → Route
   | .affine => .establish "affine::establish" "goal, definitions"
   | .arithmeticClasses => .call "congruence::arithmetic::matrices" "goal, definitions"
   | .affineClasses => .call "congruence::arithmetic::affine_classes" "goal, definitions"
+  | .liftedProducts => .call "lifted::matrices" "goal, definitions"
 
 /-- The decomposition `component_goals` applies, or `none` when it refuses the rule. -/
 def decompose : Selector → Option String

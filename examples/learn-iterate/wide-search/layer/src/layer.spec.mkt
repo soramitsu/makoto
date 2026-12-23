@@ -1,0 +1,137 @@
+use wander::Sample;
+use wander::Band;
+use wander::Visit;
+use wander::Model;
+
+// Each rival has a canonical delay at each row, even with an unbounded
+// number of possible laps. Keep its states and sensor unchanged.
+spec fn choice(log: Seq<Sample>, v: Seq<Visit>, m: Model, i: int) -> int {
+    if i <= 0 || i >= log.len() || i >= v.len() {
+        0
+    } else {
+        window::representative(
+            m.states as int,
+            m.entry as int,
+            v[i - 1].state as int,
+            log[i].first as int,
+            v[i].delay as int,
+        )
+    }
+}
+spec fn race(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, n: int, a: int) -> bool {
+    n == m.states && a == m.entry && wander::explains(log, v, b, m)
+}
+spec fn motion(path: Seq<Visit>, m: Model, i: int) -> bool {
+    0 < i
+        && i < path.len()
+        && path[i].state
+            == wander::target(
+                m.states as int,
+                m.entry as int,
+                path[i - 1].state as int,
+                path[i].delay as int,
+            )
+}
+
+spec fn holds(tab: Seq<Band>, b: Seq<Band>, s: int) -> bool {
+    0 <= s && s < tab.len() && s < b.len() && tab[s].lo <= b[s].lo && b[s].lo <= tab[s].hi
+}
+spec fn keeps(tab: Seq<Band>, b: Seq<Band>, n: int) -> bool {
+    0 <= n && n <= tab.len() && n <= b.len() && (forall |j in 0..n| holds(tab, b, j))
+}
+spec fn open_at(tab: Seq<Band>, s: int) -> bool {
+    0 <= s && s < tab.len() && tab[s].lo == i64::MIN && tab[s].hi == i64::MAX
+}
+#[derive(Copy)]
+struct Front {
+    first: usize,
+    many: bool,
+}
+// Relative to the current orbit size, n marks an absent parent.
+spec fn present(mem: Seq<usize>, base: int, n: int, d: int) -> bool {
+    0 <= d && d < n && 0 <= base && base + d < mem.len() && mem[base + d] < n
+}
+spec fn aims(n: int, a: int, s: int, z: Sample, d: int, t: int) -> bool {
+    0 <= d
+        && d < n
+        && z.first <= t
+        && t <= window::stop(n, a, s, z.first as int, z.last as int)
+        && d == wander::target(n, a, s, t)
+}
+// Status 3 covers residual ambiguity or insufficient row storage.
+// No alternative that might fit is treated as an exclusion.
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states;
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    true,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    false,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };
+// Explicitly opt into bounded search when path merging was inconclusive.
+pub fn finish(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    fuel: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states;
+example finish(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    1,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+example finish(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    0,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };

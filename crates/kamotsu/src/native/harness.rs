@@ -271,7 +271,7 @@ pub fn render(v: &Value, out: &mut Vec<u8>) {
         Value::Unit => out.extend_from_slice(b"()"),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Value::Int(x, _) => out.extend_from_slice(x.to_string().as_bytes()),
-        Value::Big(x, _) => out.extend_from_slice(x.to_string().as_bytes()),
+        Value::Big(x, _) | Value::BigInt(x, _) => out.extend_from_slice(x.to_string().as_bytes()),
         Value::Enum(_, k) => out.extend_from_slice(format!("v{k}").as_bytes()),
         Value::Variant(_, k, xs) => {
             out.extend_from_slice(format!("v{k}(").as_bytes());
@@ -345,7 +345,17 @@ impl<'p> Gen<'p> {
 
     fn print(&mut self, out: &mut Vec<Stmt>, which: Intrinsic, arg: Option<Operand>) {
         let args = arg.map(|a| vec![Arg::Value(a)]).unwrap_or_default();
-        out.push(stmt(StmtKind::Call { dst: None, callee: Callee::Fn(b::intrinsic_id(which)), args, ghost_args: Vec::new() }));
+        let id = if matches!(which, Intrinsic::PrintBigInt | Intrinsic::PrintBigUint) {
+            // The two 0.2 printers have optional, program-specific slots.
+            let slot = self.p.fns.iter().chain(&self.records).position(|f| f.intrinsic == Some(which));
+            FnId(slot.unwrap_or_else(|| {
+                self.records.push(b::intrinsic_func(which));
+                self.p.fns.len() + self.records.len() - 1
+            }) as u32)
+        } else {
+            b::intrinsic_id(which)
+        };
+        out.push(stmt(StmtKind::Call { dst: None, callee: Callee::Fn(id), args, ghost_args: Vec::new() }));
     }
 
     fn text(&mut self, out: &mut Vec<Stmt>, s: &str) {
@@ -369,6 +379,7 @@ impl<'p> Gen<'p> {
             (Value::Unit, Ty::Unit) => Rvalue::Use(Operand::Const(ConstVal::Unit)),
             (Value::Bool(x), Ty::Bool) => Rvalue::Use(Operand::Const(ConstVal::Bool(*x))),
             (Value::Int(x, it), Ty::Int(bt)) if it == bt => Rvalue::Use(Operand::Const(ConstVal::int(*x, *it))),
+            (Value::BigInt(x, unsigned), t) if t == &Ty::big(*unsigned) => Rvalue::Use(Operand::Const(ConstVal::big_int(x, *unsigned))),
             // A `u128` of 2^127 or more (the interpreter holds it outside `i128`), as an exact
             // literal: ConstVal carries the decimal text.
             (Value::Big(x, it), Ty::Int(bt)) if it == bt && it.contains_big(x) => Rvalue::Use(b::cint_big(x, *it)),
@@ -447,6 +458,19 @@ impl<'p> Gen<'p> {
                 let l = self.local(Ty::Bool, false);
                 out.push(stmt(StmtKind::Let { dst: l, rv: Rvalue::Load(place) }));
                 self.print(out, Intrinsic::PrintBool, Some(Operand::Copy(l)));
+            }
+            Ty::BigInt | Ty::BigUint => {
+                let l = self.local(t.clone(), false);
+                out.push(stmt(StmtKind::Let { dst: l, rv: Rvalue::Load(place) }));
+                let x = if t == &base {
+                    l
+                } else {
+                    let w = self.local(base.clone(), false);
+                    out.push(stmt(StmtKind::Let { dst: w, rv: Rvalue::Coerce(Operand::Copy(l)) }));
+                    w
+                };
+                let which = if base == Ty::BigUint { Intrinsic::PrintBigUint } else { Intrinsic::PrintBigInt };
+                self.print(out, which, Some(Operand::Copy(x)));
             }
             Ty::Int(it) => {
                 let l = self.local(t.clone(), false);

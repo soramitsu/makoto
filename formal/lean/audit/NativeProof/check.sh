@@ -114,6 +114,7 @@ python3 -B audit/NativeProof/goal_inventory.py --mutations
 python3 -B audit/NativeProof/assumption_ledger.py --mutations --compiled
 python3 -B audit/NativeProof/source_assumptions.py --mutations
 python3 -B audit/NativeProof/carrier_defaults.py --mutations --declarations
+python3 -B audit/NativeProof/ground_source.py --big-proofs
 python3 -B audit/NativeProof/descent_goal.py --mutations
 python3 -B audit/NativeProof/runtime_measure.py --mutations
 python3 -B audit/NativeProof/runtime_refinement.py --mutations

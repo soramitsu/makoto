@@ -1,0 +1,332 @@
+lemma nonnegative(x: usize)
+    ensures 0 <= x
+{}
+lemma read(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 <= i && i < log.len()
+    ensures 0 <= v[i].state && v[i].state < m.states && v[i].state < b.len()
+    ensures log[i].first <= v[i].delay && v[i].delay <= log[i].last
+    ensures i == 0 ==> v[i].state == 0
+    ensures log[i].value.lo <= b[v[i].state].lo && b[v[i].state].lo <= log[i].value.hi
+{
+    assert wander::row(log, v, b, m, i);
+    assert v[i].state < m.states;
+    assert v[i].state < b.len();
+    nonnegative(v[i].state);
+    assert wander::ordered(b, v[i].state as int);
+    wander::reading(log, v, b, m, i, b[v[i].state].lo as int);
+}
+lemma small(x: int, p: int)
+    requires 0 <= x && x < p
+    ensures x % p == x
+{
+    assert 0 <= x % p && x % p < p && (x / p) * p + x % p == x;
+    if x / p > 0 {
+        assert (x / p) * p >= p;
+    }
+    assert x / p == 0;
+}
+lemma unit(n: int, a: int, s: int, t: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && t == 1
+    ensures wander::target(n, a, s, t) == (if s + 1 < n { s + 1 } else { a })
+{
+    if s + 1 == n {
+        small(t - (n - s), n - a);
+    }
+}
+lemma step(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 < i && i < log.len()
+    requires log[i].first == 1 && log[i].last == 1
+    ensures v[i].state
+        == (if v[i - 1].state as int + 1 < m.states {
+            v[i - 1].state as int + 1
+        } else {
+            m.entry as int
+        })
+{
+    read(log, v, b, m, i - 1);
+    read(log, v, b, m, i);
+    nonnegative(m.entry);
+    assert wander::row(log, v, b, m, i);
+    let n = m.states as int;
+    let a = m.entry as int;
+    let s = v[i - 1].state as int;
+    let d = v[i].delay as int;
+    if d < n - s {
+        assert v[i].state == s + d;
+    } else {
+        assert v[i].state == a + (d - (n - s)) % (n - a);
+    }
+    unit(n, a, s, d);
+}
+lemma head(bits: Seq<Bit>, k: int, log: Seq<Sample>, i: int)
+    requires encoded(bits, k, log) && 0 <= i && i <= k + 1
+    ensures header(log[i], k, i)
+{
+    assert aligned(bits, k, log, i);
+}
+lemma at(bits: Seq<Bit>, k: int, log: Seq<Sample>, i: int)
+    requires encoded(bits, k, log) && 0 <= i && i < log.len()
+    ensures aligned(bits, k, log, i)
+{}
+lemma tail(bits: Seq<Bit>, k: int, log: Seq<Sample>, j: int)
+    requires encoded(bits, k, log) && 0 <= j && j < bits.len()
+    ensures request(log[k + 2 + j], k, bits[j]) && binary(bits[j].value as int)
+{
+    at(bits, k, log, k + 2 + j);
+    assert letter(bits, j);
+}
+lemma prefix(
+    bits: Seq<Bit>,
+    k: int,
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+)
+    requires encoded(bits, k, log) && wander::explains(log, v, b, m)
+    requires m.states <= k + 1 && 0 <= i && i < m.states
+    ensures i < b.len() && v[i].state == i
+    ensures i == 0 ==> b[i].lo == 2
+    ensures i > 0 ==> digit(b, i)
+    decreases i
+{
+    head(bits, k, log, i);
+    read(log, v, b, m, i);
+    if i > 0 {
+        prefix(bits, k, log, v, b, m, i - 1);
+        step(log, v, b, m, i);
+    }
+    assert v[i].state == i;
+    assert b[v[i].state].lo == b[i].lo;
+}
+// The first n readings assign the unique marker. Returning to
+// that marker after k+1 unit ticks forces entry zero. An earlier
+// return after n<=k ticks would have emitted a bit at the marker.
+pub lemma cycle(bits: Seq<Bit>, k: int, log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model)
+    requires encoded(bits, k, log) && wander::explains(log, v, b, m) && m.states <= k + 1
+    ensures m.states == k + 1 && m.entry == 0 && b[0].lo == 2
+{
+    nonnegative(m.entry);
+    let n = m.states as int;
+    prefix(bits, k, log, v, b, m, 0);
+    head(bits, k, log, k + 1);
+    read(log, v, b, m, k + 1);
+    let r = v[k + 1].state as int;
+    prefix(bits, k, log, v, b, m, r);
+    assert r == 0;
+    step(log, v, b, m, k + 1);
+    nonnegative(v[k].state);
+    assert m.entry == 0;
+    if n <= k {
+        prefix(bits, k, log, v, b, m, n - 1);
+        head(bits, k, log, n);
+        step(log, v, b, m, n);
+        read(log, v, b, m, n);
+        assert v[n].state == 0;
+        assert b[v[n].state].lo == b[0].lo;
+    }
+}
+lemma locate(
+    bits: Seq<Bit>,
+    k: int,
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    j: int,
+)
+    requires encoded(bits, k, log) && wander::explains(log, v, b, m)
+    requires m.states == k + 1 && m.entry == 0 && b[0].lo == 2 && 0 <= j && j < bits.len()
+    ensures placed(bits, k, v, b, j)
+{
+    let i = k + 2 + j;
+    tail(bits, k, log, j);
+    read(log, v, b, m, i);
+    assert b[v[i].state].lo == bits[j].value;
+    if v[i].state == 0 {
+        assert b[v[i].state].lo == b[0].lo;
+    }
+    if !bits[j].head {
+        assert j > 0;
+        step(log, v, b, m, i);
+        assert v[i].state == v[i - 1].state as int + 1;
+    }
+}
+pub lemma decode(bits: Seq<Bit>, k: int, log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model)
+    requires encoded(bits, k, log) && wander::explains(log, v, b, m) && m.states <= k + 1
+    ensures contains(bits, k, v, b) && m.states == k + 1 && m.entry == 0
+{
+    cycle(bits, k, log, v, b, m);
+    assert forall |i in 1..k + 1| digit(b, i) by {
+        prefix(bits, k, log, v, b, m, i);
+    };
+    assert forall |j in 0..bits.len()| placed(bits, k, v, b, j) by {
+        locate(bits, k, log, v, b, m, j);
+    };
+}
+lemma reaches(n: int, s: int, t: int)
+    requires 0 <= s && s < n && 0 <= t && t < n
+    ensures 1 <= jump(n, s, t) && jump(n, s, t) <= n
+    ensures wander::target(n, 0, s, jump(n, s, t)) == t
+{
+    if s >= t {
+        let d = n - s + t;
+        small(d - (n - s), n);
+        assert wander::target(n, 0, s, d) == t;
+    }
+}
+lemma fixed_at(k: int, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires canonical(k, v, b, m) && 0 <= i && i <= k
+    ensures point(b, i) && wander::ordered(b, i)
+{
+    assert point(b, i);
+}
+lemma time_at(k: int, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires canonical(k, v, b, m) && 0 <= i && i < v.len()
+    ensures tick(v, k, i)
+{}
+lemma has_digit(bits: Seq<Bit>, k: int, v: Seq<Visit>, b: Seq<Band>, i: int)
+    requires contains(bits, k, v, b)
+    requires 1 <= i && i <= k
+    ensures digit(b, i)
+{}
+lemma marker_target(n: int, a: int, p: int, t: int, s: int)
+    requires n >= 2 && a == 0 && 0 <= p && p < n && t == 1
+    requires s == (if p + 1 < n { p + 1 } else { 0 })
+    ensures s == wander::target(n, a, p, t)
+{
+    unit(n, a, p, t);
+}
+lemma connect(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires 0 <= i && i < log.len() && i < v.len() && v[i].state < m.states && v[i].state < b.len()
+    requires wander::inside(log[i].value, b[v[i].state])
+    requires log[i].first <= v[i].delay && v[i].delay <= log[i].last
+    requires i == 0 ==> v[i].state == 0 && log[i].first == 0 && log[i].last == 0
+    requires i > 0
+        ==> log[i].first > 0
+            && v[i].state
+                == wander::target(
+                    m.states as int,
+                    m.entry as int,
+                    v[i - 1].state as int,
+                    v[i].delay as int,
+                )
+    ensures wander::row(log, v, b, m, i)
+{}
+lemma header_state(k: int, v: Seq<Visit>, i: int)
+    requires tick(v, k, i) && 0 <= i && i <= k + 1 && i < v.len()
+    ensures 0 <= v[i].state && v[i].state <= k
+{
+    if i <= k {
+        assert v[i].state == i;
+    } else {
+        assert v[i].state == 0;
+    }
+}
+lemma marker_row(
+    bits: Seq<Bit>,
+    k: int,
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+)
+    requires encoded(bits, k, log) && contains(bits, k, v, b) && canonical(k, v, b, m)
+    requires 0 <= i && i <= k + 1
+    ensures wander::row(log, v, b, m, i)
+{
+    head(bits, k, log, i);
+    time_at(k, v, b, m, i);
+    let s = v[i].state as int;
+    fixed_at(k, v, b, m, s);
+    header_state(k, v, i);
+    if s > 0 {
+        assert 1 <= s;
+        has_digit(bits, k, v, b, s);
+    }
+    assert wander::inside(log[i].value, b[s]);
+    if i > 0 {
+        time_at(k, v, b, m, i - 1);
+        let p = v[i - 1].state as int;
+        assert p == i - 1;
+        marker_target(m.states as int, m.entry as int, p, v[i].delay as int, s);
+        assert s == wander::target(m.states as int, m.entry as int, p, v[i].delay as int);
+    }
+    connect(log, v, b, m, i);
+}
+lemma position(bits: Seq<Bit>, k: int, v: Seq<Visit>, b: Seq<Band>, j: int)
+    requires contains(bits, k, v, b) && 0 <= j && j < bits.len()
+    ensures placed(bits, k, v, b, j)
+{}
+lemma position_at(bits: Seq<Bit>, k: int, v: Seq<Visit>, b: Seq<Band>, i: int)
+    requires contains(bits, k, v, b) && k + 2 <= i && i < v.len()
+    ensures 1 <= v[i].state && v[i].state <= k && v[i].state < b.len()
+    ensures b[v[i].state].lo == bits[i - k - 2].value
+    ensures !bits[i - k - 2].head ==> v[i].state == v[i - 1].state as int + 1
+{
+    let j = i - k - 2;
+    position(bits, k, v, b, j);
+    assert v[k + 2 + j].state == v[i].state;
+    assert v[k + 2 + j - 1].state == v[i - 1].state;
+}
+lemma bit_target(n: int, a: int, p: int, d: int, s: int)
+    requires 0 <= s && s < n && 0 <= p && p < n && a == 0 && d == jump(n, p, s)
+    ensures s == wander::target(n, a, p, d)
+{
+    reaches(n, p, s);
+}
+lemma bit_row(
+    bits: Seq<Bit>,
+    k: int,
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+)
+    requires encoded(bits, k, log) && contains(bits, k, v, b) && canonical(k, v, b, m)
+    requires k + 2 <= i && i < log.len()
+    ensures wander::row(log, v, b, m, i)
+{
+    let j = i - k - 2;
+    position_at(bits, k, v, b, i);
+    tail(bits, k, log, j);
+    time_at(k, v, b, m, i);
+    let s = v[i].state as int;
+    fixed_at(k, v, b, m, s);
+    assert b[s].lo == bits[j].value;
+    assert wander::inside(log[i].value, b[s]);
+    if j > 0 {
+        position_at(bits, k, v, b, i - 1);
+    } else {
+        time_at(k, v, b, m, i - 1);
+    }
+    let p = v[i - 1].state as int;
+    assert 0 <= p && p <= k;
+    reaches(k + 1, p, s);
+    let d = v[i].delay as int;
+    assert d == jump(k + 1, p, s);
+    if !bits[j].head {
+        assert d == 1;
+    }
+    assert log[i].first <= d && d <= log[i].last;
+    bit_target(m.states as int, m.entry as int, p, d, s);
+    connect(log, v, b, m, i);
+}
+pub lemma lift(bits: Seq<Bit>, k: int, log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model)
+    requires encoded(bits, k, log) && contains(bits, k, v, b) && canonical(k, v, b, m)
+    ensures wander::explains(log, v, b, m) && m.states == k + 1
+{
+    assert forall |i in 0..m.states| wander::ordered(b, i) by {
+        fixed_at(k, v, b, m, i);
+    };
+    assert forall |i in 0..log.len()| wander::row(log, v, b, m, i) by {
+        if i <= k + 1 {
+            marker_row(bits, k, log, v, b, m, i);
+        } else {
+            bit_row(bits, k, log, v, b, m, i);
+        }
+    };
+}

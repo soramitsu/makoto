@@ -1,6 +1,6 @@
 //! Inlinable release definitions from the same verified Core as the C library.
 //! Unsupported definitions have no entry. Consumers retain the C exports.
-use super::{Code, bit_width, checked_add, lexicographic, public_functions, public_symbol};
+use super::{bit_width, checked_add, lexicographic, public_functions, public_symbol, stream_prefix, Code};
 use crate::Mode;
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,8 @@ mod predicate;
 mod saturating;
 #[path = "scalar_order.rs"]
 mod scalar_order;
+#[path = "scalar_select.rs"]
+mod scalar_select;
 #[path = "zero_product.rs"]
 mod zero_product;
 
@@ -200,14 +202,21 @@ fn function(
         };
         parameters.push(format!("v{}: {spelling}", p.local.0));
     }
+    let selection = scalar_select::recognize(f, body);
     // Rust callers can branch directly on the comparison. Keep the byte
     // export for callers that consume the numeric tag.
     if let Some(name) = signature.strip_prefix("pub fn ") {
+        if let Some(choice) = &selection {
+            choice.emit_flags(code, name);
+        }
+        if let Some(keys) = scalar_order::flagged(f, body) {
+            keys.emit(code, name);
+        }
         if let Some(decrement) = checked_decrement::recognize(f, body) {
             decrement.emit(code, name);
         }
         if let Some(test) = predicate::comparison(f, body) {
-            let expr = Body(f, pending).expr(test)?;
+            let expr = Body(f, pending, program).expr(test)?;
             code.line("#[inline(always)]");
             code.line("#[allow(dead_code, unused_variables)]");
             code.begin(&format!(
@@ -285,10 +294,14 @@ fn function(
         order.emit_pair(output);
     } else if let Some(table) = bounded_ceil::recognize(f, body) {
         table.emit(output);
+    } else if let Some(d) = bounded_ceil::strict_bound(program, f, body) {
+        output.line(format!("u8::from(v0.saturating_mul({d}) < v1)"));
     } else if let Some(bound) = bounded_product::recognize(program, f, body) {
         bounded_product::emit(output, bound);
     } else if let Some(method) = saturating::recognize(f, body) {
         output.line(format!("v0.{method}(v1)"));
+    } else if let Some(choice) = selection {
+        choice.emit(output);
     } else if let Some([a, b]) = lexicographic::recognize(f, body) {
         // Rust slice order has the same semantics. Ordering has signed discriminants -1, 0 and 1.
         output.line(format!("(v{}.cmp(v{}) as i8 + 1) as u8", a.0, b.0));
@@ -338,7 +351,7 @@ fn function(
         for (i, local) in f.locals.iter().enumerate().skip(f.params.len()) {
             output.line(format!("let mut v{i}: {};", local_type(&local.ty)?));
         }
-        let mut emitter = Body(f, pending);
+        let mut emitter = Body(f, pending, program);
         if let Some((prefix, minimum)) = scalar_order::minimum(f, body) {
             emitter.block(output, prefix)?;
             minimum.emit(output);
@@ -348,7 +361,11 @@ fn function(
     }
     Some(())
 }
-struct Body<'a>(&'a Func, &'a mut BTreeSet<usize>);
+/// A dereference binds less tightly than a method call on it.
+fn receiver(value: String) -> String {
+    if value.starts_with('*') { format!("({value})") } else { value }
+}
+struct Body<'a>(&'a Func, &'a mut BTreeSet<usize>, &'a Program);
 impl Body<'_> {
     fn local(&self, id: LocalId) -> String {
         if self
@@ -435,6 +452,118 @@ impl Body<'_> {
             _ => None,
         }
     }
+    fn sum(&self, sum: &stream_prefix::Sum) -> Option<String> {
+        use stream_prefix::Term;
+        let mut text: Option<String> = None;
+        for (term, k) in &sum.terms {
+            let value = match term {
+                Term::Local(id) => match self.0.locals[id.index()].ty {
+                    Ty::Int(IntTy::Usize) => self.local(*id),
+                    _ => format!("({} as usize)", self.local(*id)),
+                },
+                Term::Length(p) => format!("{}.len()", self.sequence(p)?),
+                Term::Field(_) | Term::Middle(_) => return None,
+            };
+            text = Some(match (*k, text) {
+                (1, None) => value,
+                (1, Some(sum)) => format!("{}.wrapping_add({value})", receiver(sum)),
+                (u64::MAX, Some(sum)) => format!("{}.wrapping_sub({value})", receiver(sum)),
+                (k, None) => format!("{}.wrapping_mul({k})", receiver(value)),
+                (k, Some(sum)) => format!(
+                    "{}.wrapping_add({}.wrapping_mul({k}))",
+                    receiver(sum),
+                    receiver(value)
+                ),
+            });
+        }
+        Some(match (sum.constant, text) {
+            (n, None) => format!("{n}usize"),
+            (0, Some(sum)) => sum,
+            (n, Some(sum)) => format!("{}.wrapping_add({n})", receiver(sum)),
+        })
+    }
+
+    /// Advance the cursors over equal bytes, or return at the first difference.
+    /// A stream that would leave its slice skips nothing and panics where it did before.
+    fn skip_common_prefix(&self, out: &mut Code, plan: &stream_prefix::Plan) -> Option<()> {
+        use stream_prefix::Exit;
+        out.open();
+        for (i, limit) in plan.limits.iter().enumerate() {
+            let (low, high) = (self.sum(&limit.low)?, self.sum(&limit.high)?);
+            let distance = if limit.ordered { "saturating_sub" } else { "wrapping_sub" };
+            let least = if i == 0 { String::new() } else { ".min(shared)".into() };
+            out.line(format!("let shared = {}.{distance}({low}){least};", receiver(high)));
+        }
+        let mut guards = Vec::new();
+        let mut ranges = Vec::new();
+        for stream in &plan.streams {
+            let (start, bytes) = (self.sum(&stream.index)?, self.sequence(&stream.place)?);
+            ranges.push(format!("{bytes}.get({start}..).and_then(|s| s.get(..shared))"));
+        }
+        for (i, (read, step)) in plan.reads.iter().enumerate() {
+            if plan.within(read) {
+                continue;
+            }
+            let (start, len) = (self.sum(&read.index)?, self.sequence(&read.place)?);
+            if *step == 0 {
+                guards.push(format!("{start} < {len}.len()"));
+            } else {
+                out.line(format!("let read{i} = {start};"));
+                guards.push(format!("read{i} <= {len}.len() && shared <= {len}.len() - read{i}"));
+            }
+        }
+        // `ranges` has a value if both streams hold `shared` bytes and each other subscript
+        // of those iterations is in its slice. No limit ends the loop within them. A
+        // difference returns what the loop would return at it. Without one, the loop goes on
+        // after the ranges. If there is no value, none of this runs, and all results and
+        // panics are those of the loop.
+        let both = format!("{}.zip({})", ranges[0], ranges[1]);
+        out.line(if guards.is_empty() {
+            format!("let ranges = {both};")
+        } else {
+            format!("let ranges = if {} {{ {both} }} else {{ None }};", guards.join(" && "))
+        });
+        out.begin("if let Some((a, b)) = ranges");
+        let mut skipped = "shared";
+        match &plan.exit {
+            Exit::Constants([less, greater]) => {
+                let less = self.operand(&Operand::Const(less.clone()))?;
+                let greater = self.operand(&Operand::Const(greater.clone()))?;
+                out.lines(include_str!("stream_first.rs.txt"));
+                out.line("let (x, y, a, b) = first(a, b);");
+                if less == greater {
+                    out.line(format!("if x != y || (!a.is_empty() && a != b) {{ return {less}; }}"));
+                } else {
+                    out.line(format!("if x != y {{ return if x < y {{ {less} }} else {{ {greater} }}; }}"));
+                    out.begin("if !a.is_empty()");
+                    out.line("let order = a.cmp(b);");
+                    out.line(format!("if order.is_ne() {{ return if order.is_lt() {{ {less} }} else {{ {greater} }}; }}"));
+                    out.end();
+                }
+            }
+            Exit::Position(_) | Exit::Resume => {
+                skipped = "skipped";
+                out.lines(include_str!("stream_shared.rs.txt"));
+                out.line("let skipped = shared_prefix(a, b);");
+            }
+        }
+        for (cursor, step) in &plan.cursors {
+            let method = if *step == 1 { "wrapping_add" } else { "wrapping_sub" };
+            let cast = match self.0.locals[cursor.index()].ty {
+                Ty::Int(IntTy::Usize) => "",
+                _ => " as u64",
+            };
+            let cursor = self.local(*cursor);
+            out.line(format!("{cursor} = {cursor}.{method}({skipped}{cast});"));
+        }
+        if let Exit::Position(sum) = &plan.exit {
+            out.line(format!("if skipped < shared {{ return {}; }}", self.sum(sum)?));
+        }
+        out.end();
+        out.end();
+        Some(())
+    }
+
     fn block(&mut self, out: &mut Code, block: &[Stmt]) -> Option<()> {
         use StmtKind::*;
         for stmt in block {
@@ -497,6 +626,9 @@ impl Body<'_> {
                 While {
                     head, cond, body, ..
                 } => {
+                    if let Some(plan) = stream_prefix::analyze(self.2, self.0, head, cond, body) {
+                        self.skip_common_prefix(out, &plan)?;
+                    }
                     out.begin("loop");
                     self.block(out, head)?;
                     out.line(format!("if !{} {{ break; }}", self.operand(cond)?));

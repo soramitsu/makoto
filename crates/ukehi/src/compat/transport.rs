@@ -49,7 +49,7 @@ impl Transport<'_> {
                 }
             }
             (Ty::Unit, Ty::Unit) | (Ty::Bool, Ty::Bool) | (Ty::MathNat, Ty::MathNat)
-            | (Ty::MathInt, Ty::MathInt) => Ok(()),
+            | (Ty::MathInt, Ty::MathInt) | (Ty::BigInt, Ty::BigInt) | (Ty::BigUint, Ty::BigUint) => Ok(()),
             (Ty::Int(x), Ty::Int(y)) if x == y => Ok(()),
             _ => Err(shape(span, "source types have no established cross-version correspondence")),
         }

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,7 +12,10 @@ from byte_reserve import ROOT, section
 HERE = Path(__file__).resolve().parent
 # Review the actual signatures and operations against ByteCopy.lean on changes.
 PINS = {
-    "emitter": "8ab83853441cb5010a591857c9bf4705695895c59544cf102ca326f1a1bead19",
+    # The emitter also counts copied elements that contain a big integer. The
+    # hook returns no statement for any other type.
+    "emitter": "d35f8d748cd4c32a497758cbf47c186b5ace8ad32b0d499d3d4f21e0a134fdf0",
+    "retain hook": "72ca977c5db6bd8f49b8759faeec1e4c2a1c453030b9f3718364bc856e157596",
     "constant source": "9044fbe5675f476fe9068e37f29675d905928abdf52239331f6938e959c49149",
     "interpreter": "5b3d91c8ec27a71d84c6faae261478b210aeae88e004be218cbeb8f5f06e7d75",
     "spec": "541dcf0c64c5c54971480dfb379a425f263361158334d6cdc6282fa33de1a34a",
@@ -26,6 +30,8 @@ def review(process):
     inputs = {
         "sites": "\n".join(sites),
         "emitter": section(emit, "            VecExtendFromSlice => {", "            VecReverse | SliceSwap => {"),
+        "retain hook": section((ROOT / "crates/makoto-cgen/src/drop_glue.rs").read_text(encoding="utf-8"),
+                               "    pub fn keep(", "\n    }\n"),
         # The four store sites still use shared places. Pin the other source
         # path too, including its zero count for an empty array constant.
         "constant source": section(emit, "    fn constant_slice(", "\n    }"),
@@ -37,6 +43,9 @@ def review(process):
     for name, data in inputs.items():
         if hashlib.sha256(data.encode()).hexdigest() != PINS[name]:
             raise ValueError(f"review changed {name} for ByteCopy.lean")
+    # ByteCopy models bytes without a reference count.
+    if re.search(r"\bmk_(big|keep_)", process):
+        raise ValueError("big integer elements are outside ByteCopy.lean")
 
 
 # Keep each bad copy in bounds so a crash cannot masquerade as detection.
@@ -48,9 +57,24 @@ MUTATIONS = (
 )
 
 
+def refuse_retained(process):
+    """Neither side of the length update may count copied elements."""
+    update = "            (v9).len += count;\n"
+    loop = "            for (uint64_t i = 0; i < count; ++i) mk_big_retain((v9).ptr[(v9).len + i]);\n"
+    if process.count(update) != 1:
+        raise ValueError("missing byte copy length update")
+    for changed in (loop + update, update + loop):
+        try:
+            review(process.replace(update, changed))
+        except ValueError:
+            continue
+        raise ValueError("accepted a retained byte copy")
+
+
 def compare(path):
     process = path.read_text(encoding="utf-8")
     review(process)
+    refuse_retained(process)
     with tempfile.TemporaryDirectory(prefix="byte-copy-") as tmp:
         work = Path(tmp)
         shutil.copyfile(HERE / "byte_copy.c", work / "byte_copy.c")

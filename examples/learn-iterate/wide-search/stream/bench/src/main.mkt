@@ -1,0 +1,512 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+use refute::Cell;
+
+fn fixed(x: i64) -> Band {
+    Band { lo: x, hi: x }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+fn start() -> Sample {
+    Sample { first: 0, last: 0, value: fixed(0) }
+}
+fn empty() -> Cell {
+    Cell { n: 0, entry: 0, row: 0, prev: 0, state: 0, delay: 0, right: 0, clash: 0 }
+}
+
+fn correct(log: &[Sample], path: &[Visit], sensor: &[Band], m: Model, want: usize) -> bool {
+    if want == 0 {
+        return m.status == 1;
+    }
+    m.status == 2 && m.states == want && wander::check(&log, &path, &sensor, m)
+}
+
+// The streaming solver receives exactly one path slot and one scratch
+// word per sample, plus one band per allowed state. No cell storage.
+fn streamed(log: &[Sample], cap: usize, want: usize, fuel: usize, fast: bool) -> usize {
+    let n = log.len();
+    if n > 20 || cap > 20 {
+        return usize::MAX;
+    }
+    let mut path = [blank(); 20];
+    let mut sensor = [fixed(0); 20];
+    let mut work = [0usize; 20];
+    let m = stream::learn(&log, &mut path[0..n], &mut sensor[0..cap], &mut work[0..n], fuel, fast);
+    if m.tried > fuel || !correct(&log, &path[0..n], &sensor[0..cap], m, want) {
+        return usize::MAX;
+    }
+    m.tried
+}
+
+// Tape storage is supplied independently. Only a status of three is
+// accepted when a deliberately insufficient allocation is requested.
+fn taped(log: &[Sample], cap: usize, want: usize, z: &mut [Cell], short: bool) -> usize {
+    let n = log.len();
+    if n > 20 || cap > 20 {
+        return usize::MAX;
+    }
+    let mut path = [blank(); 20];
+    let mut sensor = [fixed(0); 20];
+    let mut work = [0usize; 20];
+    let m = refute::learn(
+        &log,
+        &mut path[0..n],
+        &mut sensor[0..cap],
+        &mut work[0..n],
+        &mut z,
+        true,
+    );
+    if short {
+        return if m.status == 3 { 0usize } else { usize::MAX };
+    }
+    if !correct(&log, &path[0..n], &sensor[0..cap], m, want) {
+        return usize::MAX;
+    }
+    m.tried
+}
+
+// The independent oracle uses actual successor and binary emission
+// tables. It propagates the set of reachable states one tick at a time.
+fn contains(b: Band, v: i64) -> bool {
+    b.lo <= v && v <= b.hi
+}
+
+fn generates(log: &[Sample], n: usize, table: usize, labels: usize) -> bool
+    requires 1 <= n && n <= 3 && log.len() == 4
+{
+    let mut next = [0usize; 3];
+    let mut emit = [0i64; 3];
+    let mut x = table;
+    let mut y = labels;
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        next[j] = x % n;
+        emit[j] = if y % 2 == 0 { 0i64 } else { 1i64 };
+        x = x / n;
+        y = y / 2;
+        j = j + 1;
+    }
+    if !contains(log[0].value, emit[0]) {
+        return false;
+    }
+    let mut active = [true, false, false];
+    let mut i = 1usize;
+    while i < 4
+        invariant 1 <= i && i <= 4
+        decreases 4 - i
+    {
+        let mut reached = [false; 3];
+        let mut s = 0usize;
+        while s < n
+            invariant s <= n
+            decreases n - s
+        {
+            if active[s] {
+                let mut state = s;
+                let mut t = 0usize;
+                while t < log[i].last
+                    invariant t <= log[i].last && state < n
+                    decreases log[i].last - t
+                {
+                    let to = next[state];
+                    if to >= n {
+                        return false;
+                    }
+                    state = to;
+                    t = t + 1;
+                    if t >= log[i].first && contains(log[i].value, emit[state]) {
+                        reached[state] = true;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if !reached[0] && !reached[1] && !reached[2] {
+            return false;
+        }
+        active[0] = reached[0];
+        active[1] = reached[1];
+        active[2] = reached[2];
+        i = i + 1;
+    }
+    true
+}
+
+fn minimum(log: &[Sample]) -> usize
+    requires log.len() == 4
+{
+    let mut n = 1usize;
+    while n <= 3
+        invariant 1 <= n && n <= 4
+        decreases 4 - n
+    {
+        let tables = if n == 1 { 1usize } else if n == 2 { 4usize } else { 27usize };
+        let labels = if n == 1 { 2usize } else if n == 2 { 4usize } else { 8usize };
+        let mut table = 0usize;
+        while table < tables
+            invariant table <= tables
+            decreases tables - table
+        {
+            let mut bits = 0usize;
+            while bits < labels
+                invariant bits <= labels
+                decreases labels - bits
+            {
+                if generates(&log, n, table, bits) {
+                    return n;
+                }
+                bits = bits + 1;
+            }
+            table = table + 1;
+        }
+        n = n + 1;
+    }
+    0
+}
+
+// Three reading bands and five independent positive delay windows.
+fn agrees(bands: usize, gaps: usize, z: &mut [Cell]) -> bool {
+    let mut log = [start(); 4];
+    let mut x = bands;
+    let mut y = gaps;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let band = if x % 3 == 0 {
+            fixed(0)
+        } else if x % 3 == 1 {
+            fixed(1)
+        } else {
+            Band { lo: 0, hi: 1 }
+        };
+        x = x / 3;
+        if i == 0 {
+            log[i] = Sample { first: 0, last: 0, value: band };
+        } else {
+            let g = y % 5;
+            y = y / 5;
+            let lo = if g == 1 || g == 3 { 2usize } else { 1usize };
+            let hi = if g == 0 { 1usize } else if g < 3 { 2usize } else { 3usize };
+            log[i] = Sample { first: lo, last: hi, value: band };
+        }
+        i = i + 1;
+    }
+    let d = minimum(&log);
+    // Unit gaps, words 0000, 0101, 0100 and 0001.
+    if gaps == 0
+        && ((bands == 0 && d != 1)
+            || (bands == 30 && d != 2)
+            || (bands == 3 && d != 3)
+            || (bands == 27 && d != 0)) {
+        return false;
+    }
+    let mut cap = 1usize;
+    while cap <= 3
+        invariant 1 <= cap && cap <= 4
+        decreases 4 - cap
+    {
+        let want = if d <= cap { d } else { 0usize };
+        let direct = streamed(&log, cap, want, 4096, false);
+        let fast = streamed(&log, cap, want, 4096, true);
+        let other = taped(&log, cap, want, &mut z, false);
+        if direct == usize::MAX || fast == usize::MAX || other == usize::MAX {
+            return false;
+        }
+        cap = cap + 1;
+    }
+    true
+}
+
+fn exhaustive() -> bool {
+    let mut z = [empty(); 192];
+    let mut code = 0usize;
+    while code < 10125
+        invariant code <= 10125
+        decreases 10125 - code
+    {
+        let ok = agrees(code % 81, code / 81, &mut z);
+        if !ok {
+            return false;
+        }
+        code = code + 1;
+    }
+    true
+}
+
+fn smoke() -> bool {
+    let mut z = [empty(); 192];
+    let ok = agrees(3, 0, &mut z);
+    let many = agrees(27, 124, &mut z);
+    ok && many
+}
+
+example smoke() admits true;
+// Kind 0 isolates the packing bound with nonunit gaps. Kind 1
+// forces a long run of equal emissions before a disjoint reading.
+// Kind 2 branches on independent full-width windows, then forces
+// conflicts using two exact gaps of two ticks.
+fn prepare(log: &mut [Sample], kind: usize)
+    requires 4 <= log.len() && log.len() <= 20
+{
+    let n = log.len();
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && log.len() == n
+        decreases n - i
+    {
+        let mut x = start();
+        if kind == 0 {
+            let v = 4 * (i as i64);
+            x = Sample { first: 2, last: 2, value: Band { lo: v - 1, hi: v + 1 } };
+        } else if kind == 1 {
+            let b = if i + 1 == n { fixed(1) } else { fixed(0) };
+            x = Sample { first: 1, last: 1, value: b };
+        } else if i + 3 < n {
+            x = Sample { first: 1, last: usize::MAX, value: Band { lo: 0, hi: 1 } };
+        } else if i + 3 == n {
+            x = Sample { first: 1, last: usize::MAX, value: fixed(0) };
+        } else {
+            let b = if i + 1 == n { fixed(1) } else { fixed(0) };
+            x = Sample { first: 2, last: 2, value: b };
+        }
+        log[i] = if i == 0 { Sample { first: 0, last: 0, value: x.value } } else { x };
+        i = i + 1;
+    }
+}
+
+fn controls() -> bool {
+    let mut log = [start(); 6];
+    let mut path = [blank(); 6];
+    let mut sensor = [fixed(0); 3];
+    let mut work = [0usize; 6];
+    let mut z = [empty(); 192];
+    prepare(&mut log, 2);
+    let short = taped(&log, 2, 0, &mut z[0..4], true);
+    if short == usize::MAX || streamed(&log, 2, 0, 256, true) == usize::MAX {
+        return false;
+    }
+    let budget = stream::learn(&log, &mut path, &mut sensor, &mut work, 0, false);
+    if budget.status != 3 || budget.tried != 0 {
+        return false;
+    }
+    let ok = stream::learn(&log, &mut path, &mut sensor, &mut work, 512, true);
+    if !correct(&log, &path, &sensor, ok, 3) || ok.tried > 512 {
+        return false;
+    }
+    path[4] = blank();
+    if wander::check(&log, &path, &sensor, ok) {
+        return false;
+    }
+    log[3] = Sample { first: 0, last: 1, value: fixed(0) };
+    let bad = stream::learn(&log, &mut path, &mut sensor, &mut work, 128, true);
+    if bad.status != 0 {
+        return false;
+    }
+    prepare(&mut log, 0);
+    if streamed(&log, 5, 0, 1024, true) == usize::MAX {
+        return false;
+    }
+    prepare(&mut log, 1);
+    streamed(&log, 6, 6, 1024, true) != usize::MAX
+        && streamed(&log, 6, 6, 1024, false) != usize::MAX
+}
+example controls() admits true;
+
+// For n=2 each of the two entries has K levels of binary choices,
+// then two single choices. Both entries fail at the final reading.
+// Total cells are 2*(2^(K+1)-1 + 2*2^K), with K=15 below.
+fn deep(log: &[Sample], a: usize, b: usize, z: &mut [Cell]) -> bool
+    uses io
+{
+    if z.len() < 262142 {
+        return false;
+    }
+    let small = taped(&log, 2, 0, &mut z[0..1024], true);
+    let short = taped(&log, 2, 0, &mut z[0..262141], true);
+    let full = taped(&log, 2, 0, &mut z[0..262142], false);
+    if small == usize::MAX || short == usize::MAX || full != 262142 {
+        return false;
+    }
+    print_str("deep ");
+    print_uint(a as u64);
+    print_str(" ");
+    print_uint(b as u64);
+    print_str(" ");
+    print_uint(full as u64);
+    println();
+    true
+}
+
+fn run(log: &[Sample], cap: usize, want: usize, mode: usize, z: &mut [Cell]) -> usize {
+    if mode == 2 {
+        let cells = taped(&log, cap, want, &mut z, false);
+        return cells;
+    }
+    streamed(&log, cap, want, 500000, mode == 1)
+}
+
+fn elapsed(
+    log: &[Sample],
+    cap: usize,
+    want: usize,
+    mode: usize,
+    z: &mut [Cell],
+    count: usize,
+) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let from = os_steady_ms();
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let rows = run(&log, cap, want, mode, &mut z);
+        if rows == usize::MAX {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let to = os_steady_ms();
+    if from < 0 || to <= from {
+        return -1;
+    }
+    to - from
+}
+
+fn number(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+
+fn measure(kind: usize, n: usize, cap: usize, want: usize, z: &mut [Cell], counts: &[usize]) -> bool
+    uses io, time
+    requires 4 <= n && n <= 20 && counts.len() == 3
+{
+    let mut log = [start(); 20];
+    prepare(&mut log[0..n], kind);
+    let a = run(&log[0..n], cap, want, 0, &mut z);
+    let b = run(&log[0..n], cap, want, 1, &mut z);
+    let c = run(&log[0..n], cap, want, 2, &mut z);
+    if a == usize::MAX || b == usize::MAX || c == usize::MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        // Every permutation of the three methods occurs twice.
+        let mut ms = [0i64; 3];
+        let mut j = 0usize;
+        while j < 3
+            invariant j <= 3
+            decreases 3 - j
+        {
+            let slot = (i % 3 + if i % 2 == 0 { j } else { 3 - j }) % 3;
+            if slot >= 3 {
+                return false;
+            }
+            let d = elapsed(&log[0..n], cap, want, slot, &mut z, counts[slot]);
+            if d <= 0 {
+                return false;
+            }
+            ms[slot] = d;
+            j = j + 1;
+        }
+        if ms[0] <= 0 || ms[1] <= 0 || ms[2] <= 0 {
+            return false;
+        }
+        number(kind);
+        number(n);
+        number(cap);
+        number(want);
+        number(a);
+        number(b);
+        number(c);
+        number(counts[0]);
+        number(counts[1]);
+        number(counts[2]);
+        number(i);
+        print_int(ms[0]);
+        print_str(" ");
+        print_int(ms[1]);
+        print_str(" ");
+        print_int(ms[2]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    if !smoke() || !controls() {
+        return 1;
+    }
+    if !exhaustive() {
+        return 2;
+    }
+    // Complete both deep streaming searches before allocating any tape
+    // for the comparison. The same input is then passed to the tape solver.
+    let mut log = [start(); 18];
+    prepare(&mut log, 2);
+    let basic = streamed(&log, 2, 0, 500000, false);
+    let fast = streamed(&log, 2, 0, 500000, true);
+    if basic == usize::MAX || fast == usize::MAX {
+        return 4;
+    }
+    let mut z: Vec<Cell> = vec_new();
+    let ready = vec_try_reserve(&mut z, 262142);
+    if !ready {
+        return 3;
+    }
+    let mut i = 0usize;
+    while i < 262142
+        invariant i <= 262142 && capacity(z) >= 262142
+        decreases 262142 - i
+    {
+        if z.len() >= 262142 {
+            return 3;
+        }
+        vec_push(&mut z, empty());
+        i = i + 1;
+    }
+    if z.len() != 262142 {
+        return 3;
+    }
+    let big = deep(&log, basic, fast, &mut z[0..262142]);
+    if !big {
+        return 4;
+    }
+    if z.len() < 4096 {
+        return 5;
+    }
+    let counts_a = [1024usize, 32768, 32768];
+    let a = measure(0, 16, 15, 0, &mut z[0..4096], &counts_a);
+    if !a || z.len() < 4096 {
+        return 5;
+    }
+    let counts_b = [512usize, 32768, 512];
+    let b = measure(1, 17, 17, 17, &mut z[0..4096], &counts_b);
+    if !b || z.len() < 4096 {
+        return 6;
+    }
+    let counts_c = [512usize, 1024, 512];
+    let c = measure(2, 11, 3, 3, &mut z[0..4096], &counts_c);
+    if !c {
+        return 7;
+    }
+    0
+}

@@ -3,7 +3,7 @@ use super::dynamic::{self, Emitter, Encoding};
 use super::options::{Sampling, Task};
 use super::shape::Shape;
 use makoto_base::{digest, DigestKind, FileId};
-use makoto_core::{FnId, IntTy, ParamMode, Program, Ty};
+use makoto_core::{FnId, Program, Ty};
 use makoto_learn::{Architecture, Config, Linear, Model, Objective, Sample, Score, Search, Tree};
 use serde_json::{json, Value as Json};
 use std::collections::BTreeSet;
@@ -15,20 +15,73 @@ struct Features {
     emit: Emitter,
 }
 
+type LabeledRows<'a> = (&'a [Vec<i64>], &'a [Vec<i64>]);
+
 pub(super) struct Numeric {
     shape: Shape,
     encoding: Option<Features>,
     data: Observations,
     probes: Option<Json>,
     labels: Vec<Vec<i64>>,
-    steps: u64,
+    teacher_steps: Option<u64>,
     searches: Vec<Search>,
     config: Config,
-    channel: bool,
     exact_contract: bool,
 }
 
 impl Numeric {
+    pub(super) fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    // Reduced features need not identify the original typed argument. Only
+    // complete coordinates can be rendered as arguments in a specification.
+    pub(super) fn observations(&self) -> Option<LabeledRows<'_>> {
+        self.encoding
+            .is_none()
+            .then_some((self.data.rows.as_slice(), self.labels.as_slice()))
+    }
+
+    pub(super) fn from_examples(
+        shape: Shape,
+        rows: Vec<Vec<i64>>,
+        labels: Vec<Vec<i64>>,
+        task: &Task,
+    ) -> Result<Self, String> {
+        let Task::Approx {
+            max_error,
+            architecture,
+            objective,
+            ..
+        } = task
+        else {
+            return Err("labeled examples require a numeric model".into());
+        };
+        let config = Config {
+            max_error: *max_error,
+            architecture: architecture.unwrap_or(Architecture::Auto),
+            objective: *objective,
+        };
+        Self::check_architecture(&shape, config.architecture)?;
+        let searches = Self::search(&shape, &rows, &labels, config)?;
+        Ok(Self {
+            shape,
+            encoding: None,
+            data: Observations {
+                rows,
+                mode: "examples",
+                arguments: None,
+                exhaustive: false,
+            },
+            probes: None,
+            labels,
+            teacher_steps: None,
+            searches,
+            config,
+            exact_contract: false,
+        })
+    }
+
     pub fn train(p: &Program, teacher: FnId, target: FnId, task: &Task) -> Result<Self, String> {
         let Task::Approx {
             max_error,
@@ -78,15 +131,10 @@ impl Numeric {
                 let data = Observations::new(&shape.inputs(), sampling)?;
                 (shape, data, None)
             };
-        let f = p.func(teacher);
-        let channel = f.params.len() == 1
-            && f.params[0].mode == ParamMode::Value
-            && f.locals[f.params[0].local.index()].ty == Ty::Int(IntTy::U16)
-            && f.ret == Ty::Int(IntTy::U8);
         // Preserve the original exhaustive channel command unless a search
         // or a different objective/distribution was explicitly requested.
         let default = if probes.is_none()
-            && channel
+            && shape.is_channel()
             && *objective == Objective::Latency
             && *sampling == Sampling::Exhaustive
         {
@@ -99,22 +147,7 @@ impl Numeric {
             architecture: architecture.unwrap_or(default),
             objective: *objective,
         };
-        if config.architecture == Architecture::Scale && !channel {
-            return Err("scale expects fn(u16) -> u8".into());
-        }
-        let inputs = shape.inputs();
-        if config.architecture == Architecture::Radial {
-            if shape.outputs().len() != 1 {
-                return Err("radial requires a single output".into());
-            }
-            makoto_learn::radial::domain(&inputs)?;
-        }
-        if config.architecture == Architecture::Conic {
-            if shape.outputs().len() != 1 {
-                return Err("conic requires a single output".into());
-            }
-            makoto_learn::conic::domain(&inputs)?;
-        }
+        Self::check_architecture(&shape, config.architecture)?;
         let Measurements {
             labels,
             steps,
@@ -127,12 +160,52 @@ impl Numeric {
             config.architecture,
             *band_prior,
         )?;
+        let searches = Self::search(&shape, &data.rows, &labels, config)?;
+        Ok(Self {
+            shape,
+            encoding,
+            data,
+            probes,
+            labels,
+            teacher_steps: Some(steps.iter().sum()),
+            searches,
+            config,
+            exact_contract: unique_result(p, teacher, target),
+        })
+    }
+
+    fn check_architecture(shape: &Shape, architecture: Architecture) -> Result<(), String> {
+        if architecture == Architecture::Scale && !shape.is_channel() {
+            return Err("scale expects fn(u16) -> u8".into());
+        }
+        if matches!(architecture, Architecture::Radial | Architecture::Conic)
+            && shape.outputs().len() != 1
+        {
+            return Err(format!("{} requires a single output", architecture.name()));
+        }
+        match architecture {
+            Architecture::Radial => makoto_learn::radial::domain(&shape.inputs()),
+            Architecture::Conic => makoto_learn::conic::domain(&shape.inputs()),
+            _ => Ok(()),
+        }
+    }
+
+    fn search(
+        shape: &Shape,
+        rows: &[Vec<i64>],
+        labels: &[Vec<i64>],
+        config: Config,
+    ) -> Result<Vec<Search>, String> {
+        let inputs = shape.inputs();
+        let outputs = shape.outputs();
+        if rows.len() != labels.len() || labels.iter().any(|y| y.len() != outputs.len()) {
+            return Err("expected a complete output for each input row".into());
+        }
         let mut searches = Vec::new();
-        for (i, output) in shape.outputs().into_iter().enumerate() {
-            let rows: Vec<_> = data
-                .rows
+        for (i, output) in outputs.into_iter().enumerate() {
+            let rows: Vec<_> = rows
                 .iter()
-                .zip(&labels)
+                .zip(labels)
                 .map(|(x, y)| Sample {
                     x: x.clone(),
                     y: y[i],
@@ -160,18 +233,7 @@ impl Numeric {
             }
             searches.push(result);
         }
-        Ok(Self {
-            shape,
-            encoding,
-            data,
-            probes,
-            labels,
-            steps,
-            searches,
-            config,
-            channel,
-            exact_contract: unique_result(p, teacher, target),
-        })
+        Ok(searches)
     }
 
     // Explore alternative combinations in increasing sum of rank, bounding
@@ -193,6 +255,34 @@ impl Numeric {
             }
         }
         out
+    }
+
+    // Warm starts have one scalar output. Include the best-fitting model
+    // and a cheap member of each family before spending the remaining
+    // verification budget on larger variants of the same architecture.
+    pub(super) fn seed_ranks(&self) -> Vec<usize> {
+        let search = &self.searches[0];
+        let mut ranks = Vec::new();
+        let mut families = Vec::new();
+        let mut errors = Vec::new();
+        for (rank, candidate) in search.ranked.iter().enumerate() {
+            let trial = &search.trials[candidate.trial];
+            let score = trial.score.expect("ranked model");
+            errors.push((score.total_error, score.max_error, rank));
+            if !families.contains(&trial.architecture) {
+                families.push(trial.architecture);
+                ranks.push(rank);
+            }
+        }
+        errors.sort_unstable();
+        ranks.retain(|&rank| rank != errors[0].2);
+        ranks.insert(0, errors[0].2);
+        for (_, _, rank) in errors {
+            if !ranks.contains(&rank) {
+                ranks.push(rank);
+            }
+        }
+        ranks
     }
 
     // Offer optimized code alongside the regular lowering. Both must
@@ -230,7 +320,7 @@ impl Numeric {
         optimized: bool,
     ) -> Result<String, String> {
         let names: Vec<_> = params.iter().map(|p| p.name.name.as_str()).collect();
-        if self.channel {
+        if self.shape.is_channel() {
             let s = &self.searches[0];
             let c = &s.ranked[choice[0]];
             if s.trials[c.trial].architecture == Architecture::Scale {
@@ -301,8 +391,26 @@ impl Numeric {
             .collect()
     }
 
+    pub(super) fn predict(&self, row: &[i64], choice: &[usize]) -> Result<Vec<i64>, String> {
+        self.shape
+            .outputs()
+            .into_iter()
+            .enumerate()
+            .map(|(i, bounds)| {
+                self.searches[i].ranked[choice[i]]
+                    .model
+                    .predict(row, bounds)
+                    .ok_or_else(|| format!("cannot predict output {i}"))
+            })
+            .collect()
+    }
+
     pub fn validate(&self, p: &Program, target: FnId, choice: &[usize]) -> Result<Json, String> {
-        let (actual, steps) = evaluate(p, target, &self.shape, &self.data)?;
+        let Measurements {
+            labels: actual,
+            steps,
+            ..
+        } = evaluate(p, target, &self.shape, &self.data)?;
         let outputs = self.shape.outputs();
         let (mut exact, mut worst, mut total) = (0usize, 0u64, 0u64);
         for (i, (x, y)) in self.data.rows.iter().zip(&self.labels).enumerate() {
@@ -329,8 +437,14 @@ impl Numeric {
             "inputs":actual.len(), "exact":exact, "max_error":worst, "total_error":total,
             "sampling":self.data.mode, "exhaustive":self.data.exhaustive,
             "rows_digest":digest(DigestKind::Source,&rows),
-            "teacher_steps":self.steps, "candidate_steps":steps
+            "candidate_steps":steps.iter().sum::<u64>()
         });
+        if let Some(steps) = self.teacher_steps {
+            result["teacher_steps"] = json!(steps);
+        } else {
+            let labels = serde_json::to_vec(&self.labels).expect("integer matrix");
+            result["labels_digest"] = json!(digest(DigestKind::Source, &labels));
+        }
         if let Some(features) = &self.encoding {
             result["inputs_digest"] = json!(features.input_digest);
         }

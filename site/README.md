@@ -5,7 +5,7 @@ document root as it is deployed.
 
 | Directory | Serves | Contents |
 | --- | --- | --- |
-| [`makoto-lang.org/`](makoto-lang.org/) | https://makoto-lang.org | Language home page, [tour](makoto-lang.org/learn/), [Makoto for Rust programmers](makoto-lang.org/rust/), [documentation hub](makoto-lang.org/docs/), [installation guide](makoto-lang.org/install/), shell installer and prebuilt toolchains, brand sheet, 404 page, `sitemap.xml`, `robots.txt` and `llms.txt` |
+| [`makoto-lang.org/`](makoto-lang.org/) | https://makoto-lang.org | Language home page, [tour](makoto-lang.org/learn/), [Makoto for Rust programmers](makoto-lang.org/rust/), [Makoto Learn guide](makoto-lang.org/makoto-learn/), [documentation hub](makoto-lang.org/docs/) with an [error guide](makoto-lang.org/docs/errors/) and a [one-page language reference](makoto-lang.org/docs/language/), [installation guide](makoto-lang.org/install/), shell installer and prebuilt toolchains, brand sheet, 404 page, `sitemap.xml`, `robots.txt` and `llms.txt` |
 | [`kamotsu.io/`](kamotsu.io/) | https://kamotsu.io | Kamotsu: quickstart, command reference, manifest, the 76 libraries with search and filters, the planned registry, FAQ, a 404 page, `sitemap.xml`, `robots.txt`, `llms.txt` |
 | [`makoto-lang.com/`](makoto-lang.com/) | https://makoto-lang.com | A permanent redirect to makoto-lang.org, path kept |
 | [`brand/`](brand/) | not deployed | Sources for the marks, share cards and icons |
@@ -182,6 +182,14 @@ its tallest stage, caption and outcome (`min-height` on `.xp-stage`, `.xp-cap` a
 so playing it or choosing another scenario does not move the page. The button group takes its name from
 `data-ctl-label` on the `.xp` (or the heading above it); `data-replay-label`, each output's
 `data-label` (with `code` in backticks) and `data-label-aria` supply the other words.
+
+makoto-lang.org's home page has its own script, `assets/home.js`, with styles at the end of
+`site.css`. It adds slow folds to the banner behind 誠, the "Break it" button on the proof
+card, the 法度 scroll of house rules and the four-call search in the Makoto Learn section. The
+messages and measurements it shows come from real runs. After a compiler change, rerun the
+commands named beside them: `kamotsu check` on the card's `larger` function with `>=` and with
+`<=`, and the commands on the [Makoto Learn guide](makoto-lang.org/makoto-learn/). The page
+reads completely without the script, and with `still` nothing moves.
 
 ## Interface layer
 

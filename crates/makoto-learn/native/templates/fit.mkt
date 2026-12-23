@@ -1,0 +1,255 @@
+// Training sees only a redacted sketch and complete final answers.
+const COMMON: usize = WIDTH + 24;
+const ROWS: usize = 4 * WIDTH + 48;
+const TRIAL_LIMIT: usize = 2000000;
+
+#[derive(Copy)]
+struct Example {
+    x: u64, y: u64, other: u64, payload: [u8; WIDTH], word: u32,
+}
+struct Data { examples: [Example; ROWS] }
+struct Ledger { calls: usize, answers: usize, routes: usize, most: usize }
+
+fn empty_ledger() -> Ledger { Ledger { calls: 0, answers: 0, routes: 0, most: 0 } }
+
+fn empty_data() -> Data {
+    let blank = Example { x: 0, y: 0, other: 0, payload: [0; WIDTH], word: 0 };
+    Data { examples: [blank; ROWS] }
+}
+
+#[derive(Copy)]
+struct Pair { first: u64, second: u64, other: u64 }
+
+// Compare already observed words. A pair is only a probe design aid.
+// Ordinary independent rows are retained even when a contrast is found.
+fn contrast(data: &Data) -> Pair {
+    for i in 0usize..COMMON {
+        if i >= ROWS { break; }
+        let left = data.examples[i];
+        for j in 0usize..i {
+            if j >= ROWS { break; }
+            let right = data.examples[j];
+            if left.other == right.other && left.word != right.word {
+                return Pair { first: left.payload[0] as u64,
+                              second: right.payload[0] as u64, other: left.other };
+            }
+        }
+    }
+    Pair { first: 0, second: 0, other: 0 }
+}
+
+#[derive(Copy)]
+struct Seen { bits: [u64; 4], count: usize }
+
+fn note(seen: &mut Seen, raw: u64, book: &mut Ledger) -> bool {
+    if raw > 255 { return false; }
+    let part = (raw / 64) as% usize;
+    let bit = 1u64 <<% ((raw % 64) as% u32);
+    if part >= 4 { return false; }
+    if (seen.bits[part] & bit) == 0 {
+        seen.bits[part] = seen.bits[part] | bit;
+        seen.count = seen.count +% 1;
+        if seen.count == 256 { return false; }
+        if seen.count > book.most { book.most = seen.count; }
+    }
+    true
+}
+
+// The first rows tie all array elements, including any overlapping keys.
+// This identifies the response without knowing which element supplied it.
+// Exercise literals as ordinary inputs in either role, without knowing
+// which (if any) participate in a comparison.
+fn collect(sketch: &Sketch, data: &mut Data, book: &mut Ledger) -> bool {
+    let a = KEY_A;
+    let b = KEY_B;
+    let aux = AUX;
+    let start = BASE;
+    if a >= FIELDS || start >= FIELDS || WIDTH > FIELDS -% start ||
+       (aux >= start && aux -% start < WIDTH) { return false; }
+    let mut bytes = 0usize;
+    for j in 0usize..sketch.count {
+        if j >= 10 || sketch.pool[j] >= 256 { break; }
+        bytes = bytes +% 1;
+    }
+    let blank = Seen { bits: [0; 4], count: 0 };
+    let mut seen = [blank; WIDTH];
+    let mut first = blank;
+    let mut second = blank;
+    let mut other = blank;
+    let mut pair = Pair { first: 0, second: 0, other: 0 };
+    for i in 0usize..ROWS {
+        let mut row = training_row(i);
+        if i == COMMON { pair = contrast(&data); }
+        if i < COMMON {
+            let mut z = row[start];
+            if bytes != 0 && i < bytes *% bytes {
+                let j = i % bytes;
+                let k = i / bytes;
+                if j >= 10 || k >= 10 { return false; }
+                z = sketch.pool[j];
+                if aux < FIELDS { row[aux] = sketch.pool[k]; }
+            }
+            for j in 0usize..WIDTH {
+                let col = start +% j;
+                if col >= FIELDS { return false; }
+                row[col] = z;
+            }
+        } else if i % 2 == 0 && pair.first != pair.second {
+            if aux < FIELDS { row[aux] = pair.other; }
+            for j in 0usize..WIDTH {
+                let col = start +% j;
+                if col >= FIELDS { return false; }
+                if col != a && col != b {
+                    row[col] = if row[col] >= 128 { pair.first } else { pair.second };
+                }
+            }
+        }
+        let mut sample = data.examples[i];
+        sample.x = row[a];
+        let ok = note(&mut first, row[a], &mut book);
+        if !ok { return false; }
+        if b < FIELDS {
+            sample.y = row[b];
+            let seen_b = note(&mut second, row[b], &mut book);
+            if !seen_b { return false; }
+        }
+        if aux < FIELDS {
+            sample.other = row[aux];
+            let seen_aux = note(&mut other, row[aux], &mut book);
+            if !seen_aux { return false; }
+        }
+        for j in 0usize..WIDTH {
+            let col = start +% j;
+            if col >= FIELDS { return false; }
+            let tracked = note(&mut seen[j], row[col], &mut book);
+            if !tracked { return false; }
+            sample.payload[j] = row[col] as% u8;
+        }
+        sample.word = fetch_label(&row, i);
+        book.calls = book.calls +% 1;
+        data.examples[i] = sample;
+    }
+    true
+}
+
+// Ordered choices without replacement. Decode the rank with variable
+// radices so no list of candidate programs needs to be allocated.
+fn choices(n: usize, used: usize) -> usize {
+    if used > n || n > 10 { return 0; }
+    let mut size = 1usize;
+    for i in 0usize..used { size = size *% (n -% i); }
+    size
+}
+
+fn order(n: usize, used: usize, rank: usize) -> [usize; 10] {
+    let mut ids = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut left = rank;
+    for i in 0usize..used {
+        if i >= n || i >= 10 { break; }
+        let range = n - i;
+        let pos = i +% left % range;
+        if pos >= 10 { break; }
+        let swap = ids[i];
+        ids[i] = ids[pos];
+        ids[pos] = swap;
+        left = left / range;
+    }
+    ids
+}
+
+fn fill_answer(sketch: &Sketch, answer: &mut Program, literals: usize, tests: usize) -> bool {
+    let lut = order(sketch.count, sketch.count, literals);
+    let ops = order(6, sketch.comparisons, tests);
+    for j in 0usize..sketch.answer.used {
+        if j >= CAPACITY { return false; }
+        let mut t = sketch.answer.nodes[j];
+        let k = t.value as% usize;
+        if t.op == LIT {
+            if k >= sketch.count || k >= 10 { return false; }
+            let source = lut[k];
+            if source >= 10 { return false; }
+            t.value = sketch.pool[source];
+        } else if t.op == LT {
+            if k >= sketch.comparisons || k >= 10 { return false; }
+            t.op = LT +% (ops[k] as% u8);
+            t.value = 0;
+        }
+        answer.nodes[j] = t;
+    }
+    answer.root = sketch.answer.root;
+    answer.used = sketch.answer.used;
+    true
+}
+
+fn fill_route(sketch: &Sketch, route: &mut Program, rank: usize) -> bool {
+    let ops = order(8, sketch.routes, rank);
+    for j in 0usize..sketch.route.used {
+        if j >= CAPACITY { return false; }
+        let mut t = sketch.route.nodes[j];
+        if t.op == ADD {
+            let k = t.value as% usize;
+            if k >= sketch.routes || k >= 10 { return false; }
+            t.op = ADD +% (ops[k] as% u8);
+            t.value = 0;
+        }
+        route.nodes[j] = t;
+    }
+    route.root = sketch.route.root;
+    route.used = sketch.route.used;
+    true
+}
+
+fn uniform_match(answer: &Program, data: &Data) -> bool {
+    for i in 0usize..COMMON {
+        if i >= ROWS { return false; }
+        let row = data.examples[i];
+        let out = calculate(&answer, row.payload[0] as u64, row.other, false);
+        if !out.ok || out.value != row.word as u64 { return false; }
+    }
+    true
+}
+
+// These indices are hypotheses evaluated on stored examples. The
+// original function is never queried during candidate search.
+fn joint_match(model: &Model, data: &Data) -> bool {
+    for i in 0usize..ROWS {
+        let j = (i +% COMMON) % ROWS;
+        if j >= ROWS { return false; }
+        let row = data.examples[j];
+        let index = calculate(&model.route, row.x, row.y, true);
+        if !index.ok || index.value >= WIDTH as u64 { return false; }
+        let slot = index.value as% usize;
+        if slot >= WIDTH { return false; }
+        let out = calculate(&model.answer, row.payload[slot] as u64, row.other, false);
+        if !out.ok || out.value != row.word as u64 { return false; }
+    }
+    true
+}
+
+fn fit(sketch: &Sketch, model: &mut Model, book: &mut Ledger) -> u8 {
+    if WIDTH < 2 || WIDTH > 128 || ROWS > MAX_TRAIN_ROWS { return 1; }
+    let nr = choices(8, sketch.routes);
+    let nc = choices(6, sketch.comparisons);
+    let nv = choices(sketch.count, sketch.count);
+    if nr == 0 || nc == 0 || nv == 0 { return 2; }
+    let mut data = empty_data();
+    let ok = collect(&sketch, &mut data, &mut book);
+    if !ok { return 3; }
+    for test in 0usize..nc {
+        for assign in 0usize..nv {
+            if book.answers +% book.routes >= TRIAL_LIMIT { return 4; }
+            book.answers = book.answers +% 1;
+            let ready = fill_answer(&sketch, &mut model.answer, assign, test);
+            if !ready { return 2; }
+            if !uniform_match(&model.answer, &data) { continue; }
+            for route in 0usize..nr {
+                if book.answers +% book.routes >= TRIAL_LIMIT { return 4; }
+                book.routes = book.routes +% 1;
+                let packed = fill_route(&sketch, &mut model.route, route);
+                if !packed { return 2; }
+                if joint_match(&model, &data) { return 0; }
+            }
+        }
+    }
+    5
+}

@@ -25,6 +25,8 @@ fn assigns(facts: &[&Term], guard: &Term, version: &Term) -> bool {
     })
 }
 
+pub(super) type Framed = fn(&[&Term], &Term, &Term, &Term, &Term, &Term) -> bool;
+
 /// If this succeeds, these facts imply get(version, j) = get(old, j).
 /// Each splice uses bounds, width, and disjointness from its own path.
 /// Cyclic aliases and exhausted bounds cannot justify an equation.
@@ -35,6 +37,7 @@ fn preserves(
     j: &Term,
     depth: usize,
     budget: &mut usize,
+    check: Framed,
 ) -> R<bool> {
     *budget = budget.checked_sub(1).ok_or(LIMIT)?;
     if version == old {
@@ -49,15 +52,15 @@ fn preserves(
         .find(|(v, _)| *v == version)
     {
         if matches!(value, Term::Var(_)) {
-            return preserves(facts, value, old, j, depth - 1, budget);
+            return preserves(facts, value, old, j, depth - 1, budget, check);
         }
         let Some([prev, lo, hi, reply]) = applied(value, "Makoto.V2.list_splice") else {
             return Ok(false);
         };
-        if !matches!(prev, Term::Var(_)) || !framed(facts, prev, lo, hi, reply, j) {
+        if !matches!(prev, Term::Var(_)) || !check(facts, prev, lo, hi, reply, j) {
             return Ok(false);
         }
-        return preserves(facts, prev, old, j, depth - 1, budget);
+        return preserves(facts, prev, old, j, depth - 1, budget, check);
     }
     for h in facts {
         let Term::Infix(Op::Or, yes, no) = h else {
@@ -65,8 +68,8 @@ fn preserves(
         };
         if assigns(facts, yes, version) && assigns(facts, no, version) {
             return Ok(
-                preserves(&select(facts, yes)?, version, old, j, depth - 1, budget)?
-                    && preserves(&select(facts, no)?, version, old, j, depth - 1, budget)?,
+                preserves(&select(facts, yes)?, version, old, j, depth - 1, budget, check)?
+                    && preserves(&select(facts, no)?, version, old, j, depth - 1, budget, check)?,
             );
         }
     }
@@ -94,7 +97,7 @@ pub(super) fn normalize(p: &mut Prep) -> R<()> {
         for &old in &earlier {
             if current != old
                 && p.list_carrier(current) == p.list_carrier(old)
-                && preserves(&facts, current, old, j, 32, &mut budget)?
+                && preserves(&facts, current, old, j, 32, &mut budget, framed)?
             {
                 let fact = eq(read.clone(), seq_get(old.clone(), j.clone()));
                 if !derived.contains(&fact) {
@@ -116,4 +119,55 @@ pub(super) fn normalize(p: &mut Prep) -> R<()> {
         p.fact(h, "branch slice read")?;
     }
     Ok(())
+}
+
+/// A loop invariant often compares a read directly to a snapshot. The
+/// goal identifies the requested read but supplies no equations. Recover
+/// its pre-head version from an unconditional invariant and prove the
+/// frame equation from the guarded updates alone.
+pub(super) fn frame(p: &mut Prep) -> R<()> {
+    let fact = frame_equation(p, framed)?;
+    p.fact(fact, "loop frame read")
+}
+
+pub(super) fn frame_equation(p: &Prep, check: Framed) -> R<Term> {
+    let Term::Infix(Op::Eq, left, right) = &p.goal.claim else {
+        return Err("no read equality".into());
+    };
+    let facts = conjuncts(&p.goal);
+    if facts.len() > MAX_FACTS * 3 {
+        return Err(LIMIT.into());
+    }
+    let mut budget = MAX_FACTS * 8;
+    for (read, snapshot) in [(left, right), (right, left)] {
+        let Some([current @ Term::Var(_), j]) = applied(read, "Makoto.Seq.get") else {
+            continue;
+        };
+        if !p.closed(read) || p.list_carrier(current).is_none() {
+            continue;
+        }
+        for h in &facts {
+            let Term::Infix(Op::Eq, a, b) = h else {
+                continue;
+            };
+            let previous = if a == snapshot {
+                b
+            } else if b == snapshot {
+                a
+            } else {
+                continue;
+            };
+            let Some([old @ Term::Var(_), k]) = applied(previous, "Makoto.Seq.get") else {
+                continue;
+            };
+            if j == k
+                && current != old
+                && p.list_carrier(current) == p.list_carrier(old)
+                && preserves(&facts, current, old, j, 32, &mut budget, check)?
+            {
+                return Ok(eq((**read).clone(), (**previous).clone()));
+            }
+        }
+    }
+    Err("no preserved loop read".into())
 }

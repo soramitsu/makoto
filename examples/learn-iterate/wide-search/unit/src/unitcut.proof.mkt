@@ -1,0 +1,323 @@
+lemma row_at(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m) && 0 <= i && i < log.len()
+    ensures i < path.len() && path[i].state < m.states && path[i].state < sensor.len()
+    ensures log[i].first <= path[i].delay && path[i].delay <= log[i].last
+    ensures log[i].value.lo <= sensor[path[i].state].lo
+        && sensor[path[i].state].lo <= log[i].value.hi
+{
+    assert wander::row(log, path, sensor, m, i);
+    assert path[i].state < m.states;
+    assert path[i].state < sensor.len();
+    assert wander::ordered(sensor, path[i].state as int);
+    wander::reading(log, path, sensor, m, i, sensor[path[i].state].lo as int);
+}
+lemma nonnegative(x: usize)
+    ensures 0 <= x
+{}
+lemma next(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m) && 0 < i && one(log, i)
+    ensures i < path.len()
+        && path[i].state
+            == wander::target(m.states as int, m.entry as int, path[i - 1].state as int, 1)
+{
+    row_at(log, path, sensor, m, i);
+    assert wander::row(log, path, sensor, m, i);
+    assert path[i].delay == 1;
+    row_at(log, path, sensor, m, i - 1);
+    direct(log, path, sensor, m, i);
+    assert path[i].state
+        == wander::target(
+            m.states as int,
+            m.entry as int,
+            path[i - 1].state as int,
+            path[i].delay as int,
+        );
+    same_target(m.states as int, m.entry as int, path[i - 1].state as int, path[i].delay as int);
+}
+lemma together(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int, j: int)
+    requires wander::explains(log, path, sensor, m)
+        && 0 <= i
+        && i < log.len()
+        && 0 <= j
+        && j < log.len()
+    requires path[i].state == path[j].state
+    ensures !apart(log, i, j)
+{
+    row_at(log, path, sensor, m, i);
+    row_at(log, path, sensor, m, j);
+    wander::prune(log[i].value, log[j].value, sensor[path[i].state].lo as int);
+}
+lemma tick(log: Seq<Sample>, a: int, b: int, j: int)
+    requires block(log, a, b) && a < j && j < b
+    ensures one(log, j)
+{}
+lemma together_later(
+    log: Seq<Sample>,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    a: int,
+    b: int,
+    p: int,
+    j: int,
+)
+    requires wander::explains(log, path, sensor, m) && block(log, a, b)
+    requires p > 0 && a + p <= j && j + 1 < b && path[j - p].state == path[j].state
+    ensures path[j - p + 1].state == path[j + 1].state
+{
+    tick(log, a, b, j - p + 1);
+    tick(log, a, b, j + 1);
+    next(log, path, sensor, m, j - p + 1);
+    next(log, path, sensor, m, j + 1);
+    assert path[j - p + 1].state
+        == wander::target(m.states as int, m.entry as int, path[j - p].state as int, 1);
+}
+lemma unroll(log: Seq<Sample>, p: int, b: int, n: int)
+    requires n > 0
+    ensures conflict(log, p, b, n) == (apart(log, b - n - p, b - n) || conflict(log, p, b, n - 1))
+{}
+lemma locked(
+    log: Seq<Sample>,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    a: int,
+    b: int,
+    p: int,
+    n: int,
+)
+    requires wander::explains(log, path, sensor, m) && block(log, a, b)
+    requires p > 0 && n > 0 && a + p <= b - n && path[b - n - p].state == path[b - n].state
+    ensures !conflict(log, p, b, n)
+    decreases n
+{
+    unroll(log, p, b, n);
+    together(log, path, sensor, m, b - n - p, b - n);
+    if n > 1 {
+        together_later(log, path, sensor, m, a, b, p, b - n);
+        locked(log, path, sensor, m, a, b, p, n - 1);
+    }
+}
+lemma carry(log: Seq<Sample>, p: int, b: int, n: int, h: int)
+    requires 0 < n && n <= h && conflict(log, p, b, n)
+    ensures conflict(log, p, b, h)
+    decreases h
+{
+    if n < h {
+        carry(log, p, b, n, h - 1);
+        unroll(log, p, b, h);
+    }
+}
+lemma passed(log: Seq<Sample>, a: int, b: int, size: int, u: int, p: int)
+    requires good(log, a, b, size, u) && 1 <= p && p < u
+    ensures passes(log, a, b, size, p)
+{}
+lemma distinct(
+    log: Seq<Sample>,
+    c: Cut,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    i: int,
+    j: int,
+)
+    requires proven(log, c) && wander::explains(log, path, sensor, m)
+    requires 0 <= i && i < j && j < c.size
+    ensures used(path, c.start as int, i) != used(path, c.start as int, j)
+{
+    let a = c.start as int;
+    let b = c.end as int;
+    let n = c.size as int;
+    passed(log, a, b, n, n, j - i);
+    carry(log, j - i, b, b - a - n + 1, b - a - j);
+    if path[a + i].state == path[a + j].state {
+        locked(log, path, sensor, m, a, b, j - i, b - a - j);
+    }
+}
+lemma checked(log: Seq<Sample>, c: Cut, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires proven(log, c) && wander::explains(log, path, sensor, m) && 0 <= i && i < c.size
+    ensures 0 <= used(path, c.start as int, i) && used(path, c.start as int, i) < m.states
+{
+    row_at(log, path, sensor, m, c.start + i);
+    nonnegative(path[c.start + i].state);
+    assert used(path, c.start as int, i) == path[c.start + i].state;
+}
+lemma same_target(n: int, a: int, s: int, t: int)
+    requires t == 1
+    ensures wander::target(n, a, s, t) == wander::target(n, a, s, 1)
+{}
+lemma count_all(log: Seq<Sample>, cut: Cut, path: Seq<Visit>, sensor: Seq<Band>, m: Model, n: int)
+    requires proven(log, cut) && wander::explains(log, path, sensor, m) && 0 <= n && n <= cut.size
+    ensures below(path, cut.start as int, n, 0) == 0
+        && below(path, cut.start as int, n, m.states as int) == n
+    decreases n
+{
+    if n > 0 {
+        count_all(log, cut, path, sensor, m, n - 1);
+        checked(log, cut, path, sensor, m, n - 1);
+    }
+}
+lemma unused(path: Seq<Visit>, a: int, n: int, c: int)
+    requires 0 <= n && (forall |i in 0..n| used(path, a, i) != c)
+    ensures below(path, a, n, c + 1) == below(path, a, n, c)
+    decreases n
+{
+    if n > 0 {
+        unused(path, a, n - 1, c);
+        assert used(path, a, n - 1) != c;
+        if used(path, a, n - 1) < c {} else {
+            assert used(path, a, n - 1) > c;
+        }
+    }
+}
+lemma once(
+    log: Seq<Sample>,
+    cut: Cut,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    n: int,
+    c: int,
+)
+    requires proven(log, cut) && wander::explains(log, path, sensor, m) && 0 <= n && n <= cut.size
+    ensures below(path, cut.start as int, n, c + 1) <= below(path, cut.start as int, n, c) + 1
+    decreases n
+{
+    if n > 0 {
+        if used(path, cut.start as int, n - 1) == c {
+            assert forall |i in 0..n - 1| used(path, cut.start as int, i) != c by {
+                distinct(log, cut, path, sensor, m, i, n - 1);
+            };
+            unused(path, cut.start as int, n - 1, c);
+        } else {
+            once(log, cut, path, sensor, m, n - 1, c);
+            if used(path, cut.start as int, n - 1) < c {} else {
+                assert used(path, cut.start as int, n - 1) > c;
+            }
+        }
+    }
+}
+lemma labels(log: Seq<Sample>, cut: Cut, path: Seq<Visit>, sensor: Seq<Band>, m: Model, c: int)
+    requires proven(log, cut) && wander::explains(log, path, sensor, m) && 0 <= c
+    ensures below(path, cut.start as int, cut.size as int, c)
+        <= below(path, cut.start as int, cut.size as int, 0) + c
+    decreases c
+{
+    if c > 0 {
+        labels(log, cut, path, sensor, m, c - 1);
+        once(log, cut, path, sensor, m, cut.size as int, c - 1);
+    }
+}
+/// Every concrete explanation visits at least cut.size different states.
+pub lemma safe(log: Seq<Sample>, cut: Cut, path: Seq<Visit>, sensor: Seq<Band>, m: Model)
+    requires proven(log, cut) && wander::explains(log, path, sensor, m)
+    ensures cut.size <= m.states
+{
+    count_all(log, cut, path, sensor, m, cut.size as int);
+    labels(log, cut, path, sensor, m, m.states as int);
+}
+lemma direct(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::row(log, path, sensor, m, i) && 0 < i && i < log.len() && i < path.len()
+    requires m.entry < m.states && path[i - 1].state < m.states
+    ensures motion(path, m, i)
+{
+    let n = m.states as int;
+    let a = m.entry as int;
+    let s = path[i - 1].state as int;
+    let t = path[i].delay as int;
+    nonnegative(m.entry);
+    nonnegative(path[i - 1].state);
+    nonnegative(path[i].delay);
+    if t < n - s {
+        assert path[i].state == s + t;
+    } else {
+        assert path[i].state == a + (t - (n - s)) % (n - a);
+    }
+}
+lemma none(log: Seq<Sample>, p: int, b: int, n: int)
+    requires p > 0 && 0 <= n && p + n <= b && b <= log.len()
+    requires forall |j in b - n..b| !apart(log, j - p, j)
+    ensures !conflict(log, p, b, n)
+    decreases n
+{
+    if n > 0 {
+        assert !apart(log, b - n - p, b - n);
+        none(log, p, b, n - 1);
+        unroll(log, p, b, n);
+    }
+}
+lemma extend(log: Seq<Sample>, a: int, b: int, size: int, p: int, t: int, k: int)
+    requires 1 <= p && p < size && size <= b - a && good(log, a, b, size, p)
+    requires limit(log, a, b, p, t) && k <= t && k <= size && p <= k
+    ensures good(log, a, b, k, p + 1)
+{
+    assert forall |q in 1..p + 1| passes(log, a, b, k, q) by {
+        if q < p {
+            passed(log, a, b, size, p, q);
+            carry(log, q, b, b - a - size + 1, b - a - k + 1);
+        } else if t > p {
+            assert q == p;
+            carry(log, p, b, b - a - t + 1, b - a - k + 1);
+        }
+    };
+}
+lemma fixed(log: Seq<Sample>, a: int, b: int, p: int, t: int)
+    requires 0 < p && limit(log, a, b, p, t)
+    ensures !good(log, a, b, t + 1, t + 1)
+{
+    if good(log, a, b, t + 1, t + 1) {
+        passed(log, a, b, t + 1, t + 1, p);
+    }
+}
+lemma narrow(log: Seq<Sample>, a: int, b: int, k: int, p: int)
+    requires 1 <= k && k <= p && good(log, a, b, k, p)
+    ensures good(log, a, b, k, k)
+{
+    assert forall |q in 1..k| passes(log, a, b, k, q) by {
+        passed(log, a, b, k, p, q);
+    };
+}
+lemma use_cut(log: Seq<Sample>, a: int, b: int, c: Cut)
+    requires 0 <= a && a < b && b <= log.len() && block(log, a, b)
+    requires c.start == a && c.end == b && peak(log, a, b, c.size as int)
+    ensures proven(log, c)
+{}
+lemma mask(log: Seq<Sample>, i: int, j: int)
+    requires 0 <= i && i < j && missing(log, j)
+    ensures !apart(log, i, j)
+{}
+lemma skip(log: Seq<Sample>, a: int, b: int, p: int, z: int, h: int)
+    requires 0 <= a
+        && 0 < p
+        && b <= log.len()
+        && trimmed(log, a, b, z)
+        && z <= h
+        && h <= b
+        && a + p <= h
+    ensures !conflict(log, p, b, b - h)
+{
+    assert forall |i in h..b| !apart(log, i - p, i) by {
+        assert missing(log, i);
+        mask(log, i - p, i);
+    };
+    none(log, p, b, b - h);
+}
+/// A larger prefix of the same block cannot satisfy the certificate
+/// if this prefix passes the peak check.
+pub lemma maximum(log: Seq<Sample>, c: Cut, d: Cut)
+    requires peak(log, c.start as int, c.end as int, c.size as int)
+    requires proven(log, d) && c.start == d.start && c.end == d.end
+    ensures d.size <= c.size
+{
+    if d.size > c.size {
+        let a = c.start as int;
+        let b = c.end as int;
+        let n = d.size as int;
+        let k = c.size as int;
+        assert forall |p in 1..k + 1| passes(log, a, b, k + 1, p) by {
+            passed(log, a, b, n, n, p);
+            carry(log, p, b, b - a - n + 1, b - a - k);
+        };
+        assert good(log, a, b, k + 1, k + 1);
+    }
+}

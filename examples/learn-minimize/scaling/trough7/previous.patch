@@ -1,0 +1,267 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -619,7 +619,7 @@
+         let level = (count / period).min(10);
+         let t = (count - level * period).min(period) as f64 / period as f64;
+         let scale = (1. - 0.5 * t) / (2u32 << level) as f64;
+-        step_size(scale * magnitude(max)).min(max / 2).max(1)
++        ((scale * magnitude(max)) as u128).min(max / 2).max(1)
+     } else {
+         (max >> (1 + (count / period).min(10))).max(1)
+     }
+@@ -971,17 +971,7 @@
+         let high = window.iter().map(|p| p.value).max()?;
+         let range = high - low;
+         let isolated = !sparse && range <= peak.saturating_mul(4);
+-        // A corner can appear locally optimal when every axis and joint
+-        // trial is uphill. If later trials both gain and lose more than
+-        // the largest axis response, test joint directions away from it.
+-        let trapped_corner = isolated
+-            && wide
+-            && log.len() == Self::WINDOW
+-            && initial < log[0].value
+-            && initial.saturating_sub(low) > peak
+-            && high.saturating_sub(initial) > peak
+-            && log[3..3 + BLOCK + 2].iter().all(|p| p.value > initial);
+-        if isolated && !trapped_corner {
++        if isolated {
+             // One unusually good axis can mask a rough window. Only
+             // discount it if it still beats both joint trials and every
+             // later measurement, despite setbacks above the midpoint.
+@@ -1010,7 +1000,7 @@
+         let mut stalled = false;
+         let start = if extend_fit {
+             Self::EXTENDED
+-        } else if trapped_corner || follow_winner || resumed || slowing {
++        } else if follow_winner || resumed || slowing {
+             log.len()
+         } else if log.len() == Self::RECOVERY {
+             // The first window may have been too short to reveal the
+@@ -1075,9 +1065,7 @@
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+-            directions: if trapped_corner {
+-                Self::RECOVERY_DIRECTIONS
+-            } else if resumed {
++            directions: if resumed {
+                 Self::LONG_CYCLE
+             } else if sparse {
+                 Directions::Balanced {
+@@ -1126,7 +1114,7 @@
+         let mut base = 0u128;
+         let mut contributions = [[0u128; 2]; Self::PROBES];
+         let first = spans[axes[0]];
+-        let common_step = step_size((magnitude(first) * radius).round());
++        let common_step = (magnitude(first) * radius).round() as u128;
+         let columns = self.columns.as_mut_slice();
+         let width = Self::PROBES - 1;
+         if recovery {
+@@ -1235,7 +1223,7 @@
+                 let step = if span == first {
+                     common_step
+                 } else {
+-                    step_size((magnitude(span) * radius).round())
++                    (magnitude(span) * radius).round() as u128
+                 };
+                 *choices = [x.saturating_add(step).min(span), x.saturating_sub(step)];
+                 // All axes sharing a column choose together. Fold the random
+@@ -1340,30 +1328,6 @@
+         let first_low = low(first);
+         let fit = rows.last()?;
+         if self.batch == 1 {
+-            // Despite an uphill batch the fit gained less than half
+-            // as much as a recent local winner. Return to that point
+-            // only after the fit confirmed the initial joint gain.
+-            if first_low > midpoint
+-                && fit.value < midpoint
+-                && best >= self.start - n
+-                && fit.value > midpoint.midpoint(log[best].value)
+-            {
+-                let initial = low(&log[..3]);
+-                let joint = low(&log[3 + BLOCK..5 + BLOCK]);
+-                let gain = initial.saturating_sub(joint);
+-                if fit.value < joint
+-                    && log[3..3 + BLOCK]
+-                        .iter()
+-                        .all(|p| p.value.abs_diff(initial) < gain)
+-                {
+-                    self.center = Center::Measured(best);
+-                    return Some(Directions::Balanced {
+-                        radius: 0.05,
+-                        stride: 0.125,
+-                        period: Self::WINDOW,
+-                    });
+-                }
+-            }
+             // All probes lost to the midpoint despite a better corner
+             // and a subsequent local record. A fit near the top of this
+             // weak batch supports keeping half the local displacement.
+@@ -1416,7 +1380,7 @@
+         let deferred = usize::from(self.blend_after.is_some());
+         if first_low <= prior
+             || first_low >= midpoint
+-            || rows.len() + deferred + usize::from(self.preview) != self.batch * width
++            || rows.len() + deferred != self.batch * width
+         {
+             return None;
+         }
+@@ -1430,18 +1394,6 @@
+             // center that recovers to within the first gain of the incumbent.
+             let fourth = rows.len() - 2 * width - 1;
+             let preview = fourth - (n - Self::PREVIEW_ROWS) - 1;
+-            // A lone useful probe led to a second-batch record and
+-            // a winning preview. Recover if the sixth fit lost ground.
+-            if deferred == 0
+-                && wins(first) == 1
+-                && second_low < prior
+-                && rows[fourth].value < fit.value
+-                && rows[preview].value < low(&rows[..preview])
+-                && rows[preview].value < low(&rows[preview + 1..=fourth])
+-            {
+-                self.center = Self::between(fit, &log[best]);
+-                return Some(Self::DELAYED_REGROUP);
+-            }
+             return (first_low < second_low
+                 && wins(first) + wins(second) <= n / 2
+                 && rows[fourth].value > rows[fourth - width - 1].value.max(rows[preview].value)
+@@ -1457,47 +1409,12 @@
+         let third = &rows[2 * n + 1..3 * n + 1];
+         let third_low = low(third);
+         let third_fit = rows[3 * n + 1].value;
+-        let support = wins(first);
+-        // After two equally sparse batches the best probe improved
+-        // but still trailed the local winner. Regroup immediately on
+-        // reversal, or keep a strong fit once it sets a new record.
+-        if prior < second_low && support <= 2 && wins(second) == support {
+-            if self.batch == Self::PREVIEW_BATCH
+-                && third_low > second_low
+-                && second_fit < midpoint
+-                && third_fit > midpoint
+-            {
+-                return Some(Self::WIDE_HALF_CYCLE);
+-            }
+-            if self.batch == Self::REVIEW_BATCH
+-                && second_fit < second_low
+-                && third_fit > second_fit
+-                && best + 1 == log.len()
+-            {
+-                return Some(Self::DELAYED_REGROUP);
+-            }
+-        }
+-        if self.batch == Self::PREVIEW_BATCH {
+-            return None;
+-        }
+-        // Look for improving fits against worsening probe winners
+-        // through the preview. Restart if the last record fit stalled.
+-        if self.batch == Self::PROBES
+-            && best + 1 + width == log.len()
+-            && support >= n / 2
+-            && second_low > prior
+-            && third_low > second_low
+-            && third_fit < second_fit
+-            && rows[4 * width - 1].value < third_fit
+-            && low(&rows[3 * width - 1..4 * width - 1]) > third_low
+-        {
+-            return Some(Self::WIDE_HALF_CYCLE);
+-        }
+         if third_low >= second_low || second_fit >= first_low {
+             return None;
+         }
+         // Progressively better probe winners. For an early switch
+         // require the preview and full fit to confirm a third-fit record.
++        let support = wins(first);
+         let switch = if self.batch == 4 {
+             prior < third_low
+                 && prior < second_fit
+@@ -2135,31 +2052,6 @@
+     ) -> Option<Directions> {
+         const WINDOW: usize = 4;
+         const ROWS: usize = Projection::PROBES + 1;
+-        // With three improving fits, keep the latest center if it
+-        // finally beat the first probe winner, while the best probe
+-        // itself retreated. All three fits still lost to their probes.
+-        if self.batch == Self::PREVIEW_BATCH
+-            && best < self.start
+-            && matches!(self.directions, Directions::Random)
+-        {
+-            let fit = |i: usize| log[self.start + i * ROWS + Self::PROBES].value;
+-            let probe = |i: usize| {
+-                let start = self.start + i * ROWS;
+-                log[start..start + Self::PROBES]
+-                    .iter()
+-                    .map(|p| p.value)
+-                    .min()
+-                    .unwrap()
+-            };
+-            if fit(1) < fit(0) && fit(2) < fit(1) {
+-                let first = probe(0);
+-                let third = probe(2);
+-                if probe(1) < third && third < fit(2) && fit(2) < first && first < fit(1) {
+-                    return Some(Self::RECOVERY_DIRECTIONS);
+-                }
+-            }
+-            return None;
+-        }
+         // Four complete batches after a delayed start, the incumbent
+         // can still be far ahead. Require the first three probe winners
+         // to improve in sequence before acting on a reversal.
+@@ -2506,7 +2398,7 @@
+             }
+             if matches!(
+                 self.batch,
+-                1 | 2 | Self::PREVIEW_BATCH | 4 | 6 | Self::REVIEW_BATCH | Self::PROBES
++                1 | 2 | 4 | 6 | Self::REVIEW_BATCH | Self::PROBES
+             ) && matches!(self.directions, Directions::Random)
+             {
+                 if let Some(directions) = self.review_early(log, best) {
+@@ -2703,7 +2595,7 @@
+         // Keep the shuffled order for the norm above, but write the new
+         // center in one pass over adjacent coordinates. Fixed axes have
+         // span zero so neither direction can move them.
+-        let steps = steps.map(step_size);
++        let steps = steps.map(|s| s as u128);
+         let x = self
+             .center
+             .input(model)
+@@ -2715,11 +2607,9 @@
+                 let amount = if span == first {
+                     steps[idx]
+                 } else {
+-                    step_size(
+-                        (magnitude(span) * stride * values[idx] / norm)
+-                            .abs()
+-                            .round(),
+-                    )
++                    (magnitude(span) * stride * values[idx] / norm)
++                        .abs()
++                        .round() as u128
+                 };
+                 // Descend against the contrast unless the column is
+                 // flipped. Either direction gives the same zero step
+@@ -2794,17 +2684,15 @@
+     if max <= i64::MAX as u128 {
+         return (x as i64).saturating_add(step as i64).clamp(0, max as i64) as u128;
+     }
+-    offset(x, max, step < 0., step_size(step.abs()))
+-}
+-
+-// A word conversion suffices for short steps. Since u64::MAX rounds
+-// to 2^64, keep the boundary itself on the full-width path.
+-fn step_size(amount: f64) -> u128 {
+-    if amount < u64::MAX as f64 {
+-        amount as u64 as u128
++    let rounded = step.abs();
++    // u64::MAX rounds to 2^64. The strict comparison keeps that
++    // boundary on the full-width path.
++    let amount = if rounded < u64::MAX as f64 {
++        rounded as u64 as u128
+     } else {
+-        amount as u128
+-    }
++        rounded as u128
++    };
++    offset(x, max, step < 0., amount)
+ }
+ 
+ fn offset(x: u128, max: u128, negative: bool, amount: u128) -> u128 {

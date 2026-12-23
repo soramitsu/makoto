@@ -205,6 +205,9 @@ pub enum Intrinsic {
     Heap(crate::HeapOp),
     /// [0.2] A task, lock or atomic operation (ch. 01 §8.12), one record per instantiation.
     Sync(crate::SyncOp),
+    /// [0.2] Optional `print_bigint(BigInt)` and `print_biguint(BigUint)` console records.
+    PrintBigInt,
+    PrintBigUint,
 }
 
 impl Intrinsic {
@@ -216,7 +219,7 @@ impl Intrinsic {
             Self::Host(op) => Some(op.return_type()),
             Self::ReadByte => Some(Ty::Option(Box::new(Ty::Int(IntTy::U8)))),
             Self::PrintInt | Self::PrintUint | Self::PrintBool | Self::PrintStr | Self::Println => Some(Ty::Unit),
-            Self::PrintBytes | Self::EprintBytes => Some(Ty::Unit),
+            Self::PrintBytes | Self::EprintBytes | Self::PrintBigInt | Self::PrintBigUint => Some(Ty::Unit),
             Self::Heap(_) | Self::Sync(_) => None,
         }
     }
@@ -229,6 +232,8 @@ impl Intrinsic {
         match self {
             Self::PrintInt
             | Self::PrintUint
+            | Self::PrintBigInt
+            | Self::PrintBigUint
             | Self::PrintBool
             | Self::PrintStr
             | Self::Println
@@ -242,10 +247,10 @@ impl Intrinsic {
     }
 
     /// Whether the intrinsic is one of the 0.2 additions: a `Heap` or `Sync` family, a
-    /// console byte operation, or a host operation added in 0.2.
+    /// console byte or big integer operation, or a host operation added in 0.2.
     pub fn is_02(self) -> bool {
         match self {
-            Self::Heap(_) | Self::Sync(_) | Self::PrintBytes | Self::EprintBytes => true,
+            Self::Heap(_) | Self::Sync(_) | Self::PrintBytes | Self::EprintBytes | Self::PrintBigInt | Self::PrintBigUint => true,
             Self::Host(op) => op.is_02(),
             Self::PrintInt | Self::PrintUint | Self::PrintBool | Self::PrintStr | Self::Println | Self::ReadByte => false,
         }
@@ -439,6 +444,8 @@ pub enum Rvalue {
     /// Value-preserving change of refinement on a scalar: the base types of `arg` and `dst`
     /// are equal and their refinements differ. Every refinement predicate that `dst`'s type
     /// has and `arg`'s type does not is a `refinement` obligation here, base to outermost.
+    /// [0.2] Also an explicit integer conversion to BigInt or BigUint. Conversion
+    /// to BigUint requires a nonnegative operand, checked like a refinement.
     /// Weakening (dropping refinements) is also written this way and raises nothing. These
     /// are the only implicit coercions of the surface language, made explicit.
     Coerce(Operand),
@@ -601,9 +608,16 @@ pub enum ConstVal {
     /// A string literal's bytes; only as the argument of [`Intrinsic::PrintStr`]. [0.2] Also
     /// the value of a `[u8; N]` constant in `ConstDef.value` (ch. 03 §6.2, constant loans).
     Bytes(Vec<u8>),
+    /// [0.2] Canonical signed decimal text. BigUint excludes negative values.
+    BigInt { value: String, unsigned: bool },
 }
 
 impl ConstVal {
+    pub fn big_int(value: &BigInt, unsigned: bool) -> ConstVal {
+        debug_assert!(!unsigned || value.sign() != num_bigint::Sign::Minus);
+        ConstVal::BigInt { value: value.to_string(), unsigned }
+    }
+
     pub fn int(value: i128, ty: IntTy) -> ConstVal {
         debug_assert!(ty.contains(value));
         ConstVal::Int { value: value.to_string(), ty }

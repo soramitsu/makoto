@@ -227,6 +227,9 @@ pub(crate) struct Machine<'p> {
     owning_locals: Vec<Option<Box<[usize]>>>,
     /// Evaluated package constants lent by `Arg::Const`.
     consts: BTreeMap<u32, Value>,
+    /// Values of the long decimal constants already used. Conversion from decimal is quadratic
+    /// in the length, and a loop body can use the same constant many times.
+    integers: BTreeMap<String, BigInt>,
     // --- [0.2] the inputs of an execution beyond the console: allocation oracle, world.
     alloc_failure: AllocFailure,
     pub(crate) failure_positions: Option<&'p [u64]>,
@@ -319,7 +322,7 @@ fn switch_matches(pat: &Pattern, v: Value) -> Result<Vec<(LocalId, Value)>, Valu
         (Pattern::Variant(i), v @ (Value::Enum(..) | Value::Variant(..))) if v.tag() == Some(*i) => Ok(Vec::new()),
         (Pattern::Bool(b), Value::Bool(c)) if *b == c => Ok(Vec::new()),
         (Pattern::Int(s), Value::Int(x, _)) if s.parse::<i128>().ok() == Some(x) => Ok(Vec::new()),
-        (Pattern::Int(s), Value::Big(x, _)) if parse_int(s).as_ref() == Some(&*x) => Ok(Vec::new()),
+        (Pattern::Int(s), Value::Big(x, _) | Value::BigInt(x, _)) if parse_int(s).as_ref() == Some(&*x) => Ok(Vec::new()),
         (Pattern::Bind { variant, binds }, v) if v.tag() == Some(*variant) => {
             let payload = match v {
                 Value::Variant(_, _, xs) => xs,
@@ -481,6 +484,7 @@ impl<'p> Machine<'p> {
             mut_entry_needed: BTreeMap::new(),
             owning_locals: Vec::new(),
             consts: BTreeMap::new(),
+            integers: BTreeMap::new(),
             alloc_failure: options.alloc_failure,
             failure_positions: None,
             alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
@@ -882,6 +886,10 @@ impl<'p> Machine<'p> {
             Operand::Const(c) => match c {
                 ConstVal::Unit => Ok(Value::Unit),
                 ConstVal::Bool(b) => Ok(Value::Bool(*b)),
+                ConstVal::BigInt { value, unsigned } => match self.big_constant(value) {
+                    Some(n) if !*unsigned || !n.is_negative() => Ok(Value::BigInt(Box::new(n), *unsigned)),
+                    _ => internal("invalid arbitrary-precision integer"),
+                },
                 ConstVal::Int { .. } => match c.as_int_big() {
                     Some((v, t)) if t.contains_big(&v) => Ok(Value::int_big(v, t)),
                     _ => internal("bad integer constant"),
@@ -889,6 +897,18 @@ impl<'p> Machine<'p> {
                 ConstVal::Bytes(_) => internal("a byte string as an ordinary operand"),
             },
         }
+    }
+
+    fn big_constant(&mut self, decimal: &str) -> Option<BigInt> {
+        if decimal.len() < 80 {
+            return decimal.parse().ok();
+        }
+        if let Some(n) = self.integers.get(decimal) {
+            return Some(n.clone());
+        }
+        let n: BigInt = decimal.parse().ok()?;
+        self.integers.insert(decimal.to_owned(), n.clone());
+        Some(n)
     }
 
     /// Transfer between whole slots without materializing a private aggregate until a write.
@@ -910,6 +930,7 @@ impl<'p> Machine<'p> {
         match o {
             Operand::Copy(l) | Operand::Move(l) => fr.f.locals[l.index()].ty.clone(),
             Operand::Const(ConstVal::Int { ty, .. }) => Ty::Int(*ty),
+            Operand::Const(ConstVal::BigInt { unsigned, .. }) => Ty::big(*unsigned),
             Operand::Const(ConstVal::Bool(_)) => Ty::Bool,
             Operand::Const(_) => Ty::Unit,
         }
@@ -1077,6 +1098,17 @@ impl<'p> Machine<'p> {
                         self.rec.check(cid, s.span, r, true);
                     }
                 }
+                let to = &fr.f.locals[dst.index()].ty;
+                if to.is_big() {
+                    let n = match v {
+                        Value::BigInt(n, _) => n,
+                        v => Box::new(Self::big_of(&v)?.0),
+                    };
+                    if *to == Ty::BigUint && n.is_negative() {
+                        return Err(Self::fault(fr, s, FaultClass::Overflow));
+                    }
+                    return Ok(Slot::Val(Value::BigInt(n, *to == Ty::BigUint)));
+                }
                 Ok(v)
             }
             Rvalue::Unary { op, arg } => {
@@ -1087,6 +1119,7 @@ impl<'p> Machine<'p> {
                         _ => internal("`!` of a non-bool"),
                     },
                     UnOp::Neg => match v {
+                        Value::BigInt(n, false) => Ok(Value::BigInt(Box::new(-*n), false)),
                         Value::Int(a, t) if !t.is_wide() => neg(t, a).map(|r| Value::Int(r, t)).map_err(|c| Self::fault(fr, s, c)),
                         v => {
                             let (a, t) = Self::big_of(&v)?;
@@ -1095,6 +1128,7 @@ impl<'p> Machine<'p> {
                     },
                     UnOp::BitNot => match v {
                         Value::Int(a, t) if !t.is_wide() => Ok(Value::Int(bitnot(t, a), t)),
+                        Value::BigInt(n, false) => Ok(Value::BigInt(Box::new(-*n - 1), false)),
                         v => {
                             let (a, t) = Self::big_of(&v)?;
                             Ok(Value::int_big(bitnot_wide(t, &a), t))
@@ -1118,6 +1152,32 @@ impl<'p> Machine<'p> {
                 let a = self.operand(fr, lhs)?;
                 let b = self.operand(fr, rhs)?;
                 match (op, &a, &b) {
+                    (_, Value::BigInt(x, unsigned), Value::BigInt(y, _)) => {
+                        use BinOp::*;
+                        let (x, y) = (x.as_ref(), y.as_ref());
+                        let n = match op {
+                            Lt | Le | Gt | Ge => return Ok(Slot::Val(Value::Bool(compare_big(*op, x, y)))),
+                            Add => x + y,
+                            Sub => x - y,
+                            Mul => x * y,
+                            Div | Rem if y.sign() == num_bigint::Sign::NoSign => return Err(Self::fault(fr, s, FaultClass::DivZero)),
+                            Div => x / y,
+                            Rem => x % y,
+                            BitAnd => x & y,
+                            BitOr => x | y,
+                            BitXor => x ^ y,
+                            _ => return internal("invalid arbitrary-precision operator"),
+                        };
+                        if *unsigned && n.is_negative() {
+                            return Err(Self::fault(fr, s, FaultClass::Overflow));
+                        }
+                        Ok(Value::BigInt(Box::new(n), *unsigned))
+                    }
+                    (BinOp::Shl | BinOp::Shr, Value::BigInt(x, unsigned), Value::Int(k, IntTy::U32)) => {
+                        let Ok(k) = u32::try_from(*k) else { return internal("invalid shift count") };
+                        let n = if *op == BinOp::Shl { x.as_ref() << k } else { x.as_ref() >> k };
+                        Ok(Value::BigInt(Box::new(n), *unsigned))
+                    }
                     (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Value::Int(x, _), Value::Int(y, _)) => {
                         Ok(Value::Bool(compare(*op, *x, *y)))
                     }
@@ -1136,6 +1196,7 @@ impl<'p> Machine<'p> {
                 }
             }
             Rvalue::Cast { arg, to, wrapping } => match self.operand(fr, arg)? {
+                Value::BigInt(n, _) => cast_big(&n, *to, *wrapping).map(|r| Value::int_big(r, *to)).map_err(|c| Self::fault(fr, s, c)),
                 Value::Int(a, from) if !from.is_wide() && !to.is_wide() => {
                     cast(a, *to, *wrapping).map(|r| Value::Int(r, *to)).map_err(|c| Self::fault(fr, s, c))
                 }
@@ -1598,7 +1659,7 @@ impl<'p> Machine<'p> {
         let Callee::Fn(fid) = callee;
         let Some(target) = p.fns.get(fid.index()) else { return internal("no such callee") };
         if let Some(i) = target.intrinsic {
-            if crate::builtins::is_console_01(i) {
+            if crate::builtins::is_direct_intrinsic(i) {
                 self.intrinsic(fr, dst, i, args)?;
                 return Ok(Step::Next);
             }
@@ -1725,7 +1786,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// The console intrinsics of 0.1 and `os_wipe`, whose arguments are not bound as
+    /// Selected console operations and `os_wipe`, whose arguments are not bound as
     /// parameters (a `print_str` carries its literal).
     fn intrinsic(&mut self, fr: &mut Frame, dst: Option<LocalId>, i: Intrinsic, args: &[Arg]) -> X<()> {
         let bytes: Vec<u8> = match i {
@@ -1758,14 +1819,14 @@ impl<'p> Machine<'p> {
                 [Arg::Value(Operand::Const(ConstVal::Bytes(b)))] => b.clone(),
                 _ => return internal("print_str without a byte string"),
             },
-            Intrinsic::PrintInt | Intrinsic::PrintUint | Intrinsic::PrintBool => {
+            Intrinsic::PrintInt | Intrinsic::PrintUint | Intrinsic::PrintBigInt | Intrinsic::PrintBigUint | Intrinsic::PrintBool => {
                 let v = match args {
                     [Arg::Value(o)] => self.operand(fr, o)?,
                     _ => return internal("a print intrinsic without its argument"),
                 };
                 match v {
                     Value::Int(x, _) => x.to_string().into_bytes(),
-                    Value::Big(x, _) => x.to_string().into_bytes(),
+                    Value::Big(x, _) | Value::BigInt(x, _) => x.to_string().into_bytes(),
                     Value::Bool(b) => (if b { "true" } else { "false" }).as_bytes().to_vec(),
                     _ => return internal("a print intrinsic with a bad argument"),
                 }

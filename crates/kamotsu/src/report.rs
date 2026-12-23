@@ -34,11 +34,12 @@ pub struct Reporter {
     classroom: bool,
     lock: Mutex<()>,
     errors: Mutex<usize>,
+    first_error: Mutex<Option<String>>,
 }
 
 impl Reporter {
     pub fn new(format: Format) -> Reporter {
-        Reporter { format, json_to_stderr: false, quiet: false, classroom: false, lock: Mutex::new(()), errors: Mutex::new(0) }
+        Reporter { format, json_to_stderr: false, quiet: false, classroom: false, lock: Mutex::new(()), errors: Mutex::new(0), first_error: Mutex::new(None) }
     }
 
     /// A reporter that prints nothing (library callers and tests).
@@ -64,6 +65,11 @@ impl Reporter {
     /// The number of error diagnostics reported so far.
     pub fn error_count(&self) -> usize {
         self.errors.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    /// The code and message of the first error, also from a silent reporter.
+    pub(crate) fn first_error(&self) -> Option<String> {
+        self.first_error.lock().ok().and_then(|e| e.clone())
     }
 
     fn write_json(&self, mut v: Value) -> std::io::Result<()> {
@@ -154,6 +160,9 @@ impl Reporter {
         if d.severity == Severity::Error {
             if let Ok(mut n) = self.errors.lock() {
                 *n += 1;
+            }
+            if let Ok(mut first) = self.first_error.lock() {
+                first.get_or_insert_with(|| format!("{}: {}", d.code, d.message));
             }
         }
         match self.format {

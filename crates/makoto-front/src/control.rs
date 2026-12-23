@@ -227,9 +227,9 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             return Err(());
         };
         let (lo_op, t) = self.weaken_op(lo_op, &lt, lo.span);
-        let Ty::Int(_) = t else {
+        let Some(one) = crate::matching::integer_constant(&t, &num_bigint::BigInt::from(1)) else {
             let ts = self.env.ty_str(&t);
-            self.err(codes::BAD_OPERANDS, lo.span, format!("a `for` range needs machine integers, not `{ts}`"));
+            self.err(codes::BAD_OPERANDS, lo.span, format!("a `for` range needs executable integers, not `{ts}`"));
             return Err(());
         };
         let lo_t = self.temp(t.clone(), lo.span);
@@ -313,7 +313,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     this.emit(StmtKind::Let { dst: i, rv: Rvalue::Use(Operand::Copy(c)) }, n.span);
                     this.bind(&n.name, Var::Local(i));
                 }
-                let one = Operand::Const(ConstVal::int(1, match t2 { Ty::Int(it) => it, _ => IntTy::Usize }));
+                let one = one.clone();
                 match more {
                     None => this.advance(c, &t2, one, span),
                     Some(m) => {

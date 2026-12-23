@@ -25,7 +25,10 @@ PINS = {
     "growth sites": "ac858948d4ab48a606bb307e3eac7f8246a9eddb4a2f1eb583623fbb6139e0c1",
     "vector lowering": "f686b268bec096ede9eb754505757b273ec70c59a3cbf7b71e5a88f6552ba908",
     "interpreter": "63572fba50085c0bfbbb353d20f6f604877f7d77d60aa1ad5f6f5048fb905fec",
-    "layout": "1088dc9a0aa5e2215b220f64c8cbb51ecebb6afc6138b17e4aa0ad113f247e0d",
+    # BigInt and BigUint are 16 bytes with alignment 8, a word and a pointer.
+    # layout_cases.py measures the same C type and proves the Lean leaf. The
+    # strides of bytes and of every other element are unchanged.
+    "layout": "537baa845b3d525a940e6742d5b87f3f406e504f76dbc306d31422eb5e0b7965",
     "wide model": "1508e5fbac8c29a7d19d1de57604f860852e4e3a8e246c2fd44db24090a7c31f",
     # Both the position override and the configured policy return one
     # Boolean after the same increment, as required by ByteReserve.interp.

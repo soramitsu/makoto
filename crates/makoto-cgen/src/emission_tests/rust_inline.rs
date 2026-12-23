@@ -154,7 +154,8 @@ fn optimized_inline_rust_matches_scalar_and_slice_oracles() {
     for name in ["decimal", "mix", "rank", "near"] {
         let symbol = format!("{PREFIX}{name}");
         let definition = &bundle.rust_inline[&symbol];
-        assert_eq!(definition.contains(".cmp("), name == "rank", "{definition}");
+        // Other results only skip the common prefix, which orders two ranges.
+        assert_eq!(definition.contains("v0.cmp(v1)"), name == "rank", "{definition}");
         source.push_str(definition);
         source.push_str(&format!("\nuse {symbol} as {name};\n"));
     }

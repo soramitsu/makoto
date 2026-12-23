@@ -61,6 +61,8 @@ pub fn intrinsic_name(i: Intrinsic) -> &'static str {
     match i {
         Intrinsic::PrintInt => "print_int",
         Intrinsic::PrintUint => "print_uint",
+        Intrinsic::PrintBigInt => "print_bigint",
+        Intrinsic::PrintBigUint => "print_biguint",
         Intrinsic::PrintBool => "print_bool",
         Intrinsic::PrintStr => "print_str",
         Intrinsic::Println => "println",
@@ -93,6 +95,8 @@ pub fn intrinsic_func(i: Intrinsic) -> Func {
     let param = match i {
         Intrinsic::PrintInt => Some((ParamMode::Value, Ty::Int(IntTy::I64))),
         Intrinsic::PrintUint => Some((ParamMode::Value, Ty::Int(IntTy::U64))),
+        Intrinsic::PrintBigInt => Some((ParamMode::Value, Ty::BigInt)),
+        Intrinsic::PrintBigUint => Some((ParamMode::Value, Ty::BigUint)),
         Intrinsic::PrintBool => Some((ParamMode::Value, Ty::Bool)),
         Intrinsic::PrintBytes | Intrinsic::EprintBytes => Some((ParamMode::Ref, Ty::Slice(Box::new(Ty::Int(IntTy::U8))))),
         Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte | Intrinsic::Host(_) => None,
@@ -168,6 +172,8 @@ pub fn intrinsic_record(p: &Program, i: Intrinsic, args: &[Ty]) -> Option<Func> 
         }
         Intrinsic::PrintInt
         | Intrinsic::PrintUint
+        | Intrinsic::PrintBigInt
+        | Intrinsic::PrintBigUint
         | Intrinsic::PrintBool
         | Intrinsic::PrintStr
         | Intrinsic::Println
@@ -213,6 +219,8 @@ fn record_parts(i: Intrinsic, args: &[Ty], name_of: &dyn Fn(&str, &[Ty]) -> Stri
         }
         Intrinsic::PrintInt
         | Intrinsic::PrintUint
+        | Intrinsic::PrintBigInt
+        | Intrinsic::PrintBigUint
         | Intrinsic::PrintBool
         | Intrinsic::PrintStr
         | Intrinsic::Println
@@ -992,6 +1000,7 @@ pub fn visit_spec(e: &Spec, visit: &mut dyn FnMut(&Spec)) {
             go(c);
         }
         SpecKind::Machine(_, _, xs)
+        | SpecKind::BigBits(_, xs)
         | SpecKind::SeqLit(xs)
         | SpecKind::Call(_, xs)
         | SpecKind::Struct(_, xs)

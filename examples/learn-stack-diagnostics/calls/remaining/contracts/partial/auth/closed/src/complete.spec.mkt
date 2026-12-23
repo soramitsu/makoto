@@ -1,0 +1,175 @@
+use frontier::Entry;
+use frontier::Port;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+use provision::Report;
+use span::Step;
+
+// 'pick' distinguishes labels established in the original closure
+// from obligations that require an authenticated external receipt.
+pub spec fn protected(
+    x: Port,
+    key: int,
+    h: int,
+    a: Seq<Entry>,
+    room: int,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+    work: Seq<usize>,
+) -> bool {
+    if h < 0 || h >= work.len() || x.owner >= a.len() || work[h] >= bank.len() {
+        false
+    } else {
+        let g = bank[work[h]];
+        g.head == h
+            && g.key == key
+            && provider::sealed(c, d, g)
+            && provider::applies(x, g, a[x.owner].live as int, room)
+    }
+}
+// This only describes supported key and proof sizes. The trusted
+// verification operation must also accept the actual packet.
+pub spec fn format(k: int, n: int) -> bool {
+    (k == 1952 && n == 3309) || (k == 32 && n == 29)
+}
+// The caller must pin the scope, verifying key, epoch and expected
+// inventory externally. Acceptance requires an authenticated packet
+// *and* proof of a stack bound at every originally unpaid use.
+pub fn check(
+    key: &[u8],
+    proof_bytes: &[u8],
+    b: &[u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+    groups: usize,
+    uses_count: usize,
+) -> bool
+    ensures work.len() == old(work).len()
+    ensures result ==> format(key.len(), proof_bytes.len()) && scope.len() == 64
+    ensures result
+        ==> p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+            && c.len() == d.len()
+            && b.len()
+                == 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * c.len()
+    ensures result ==> forall |i in 0..p.len()| attest::site(b, 136 + 72 * i, p[i])
+    ensures result
+        ==> forall |i in 0..p.len()|
+            attest::payment(b, 136 + 72 * i, keys[i] as int, pick[i] as int, t[i])
+    ensures result
+        ==> forall |i in 0..a.len()| attest::incoming(b, 136 + 72 * p.len() + 16 * i, a[i])
+    ensures result
+        ==> forall |i in 0..w.len()|
+            attest::label(b, 136 + 72 * p.len() + 16 * a.len() + 32 * i, w[i])
+    ensures result
+        ==> forall |i in 0..bank.len()|
+            attest::contract(b, 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * i, bank[i])
+    ensures result
+        ==> forall |i in 0..c.len()|
+            attest::instruction(
+                b,
+                136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * i,
+                c[i],
+                d[i] as int,
+            )
+    ensures result ==> known <= room && room < usize::MAX
+    ensures result
+        ==> work.len() == p.len()
+            && p.len() == t.len()
+            && pick.len() == p.len()
+            && keys.len() == p.len()
+            && bank.len() == groups
+            && groups > 0
+            && uses_count >= groups
+    ensures result
+        ==> attest::header(
+            b,
+            scope,
+            epoch as int,
+            known as int,
+            room as int,
+            p.len(),
+            a.len(),
+            w.len(),
+            bank.len(),
+            c.len(),
+        )
+    ensures result
+        ==> provision::count(t, work, t.len(), true, true) == groups
+            && provision::count(t, work, t.len(), false, true) == uses_count
+    ensures result
+        ==> forall |i in 0..p.len()| terms::covered(p, keys, pick, a, w, t, known as int, i as int)
+    ensures result
+        ==> forall |i in 0..p.len()|
+            pick[i] == usize::MAX
+                ==> protected(
+                    p[i],
+                    keys[i] as int,
+                    t[i].head as int,
+                    a,
+                    room as int,
+                    bank,
+                    c,
+                    d,
+                    work,
+                );
+example check(
+    [],
+    [],
+    [],
+    [],
+    0,
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    0,
+    0,
+    [],
+    [],
+    [],
+    [] => [],
+    true,
+    1635,
+    3715,
+) admits false;
+example check(
+    [],
+    [],
+    [],
+    [],
+    0,
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    0,
+    0,
+    [],
+    [],
+    [],
+    [] => [],
+    true,
+    1635,
+    3715,
+) forbids true;

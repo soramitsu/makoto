@@ -1,0 +1,501 @@
+fn missing(status: u8) -> Model
+    ensures result.status == status
+{
+    Model { status: status, states: 0, entry: 0, tried: 0 }
+}
+
+// mark[q] is one past the last observation stored at q. Marks at
+// or below the current run's first index are stale. This avoids
+// clearing the whole period at every uncertain gap.
+fn put(
+    tab: &mut [Band],
+    mark: &mut [usize],
+    start: usize,
+    i: usize,
+    p: usize,
+    q: usize,
+    z: Band,
+    ghost root: int,
+    ghost a: int,
+    ghost b: Seq<Band>,
+    ghost j: int,
+    ghost active: bool,
+) -> bool
+    requires start <= i && i < usize::MAX && q < p && p <= tab.len() && p <= mark.len()
+    requires fresh(mark, p as int, i as int)
+    requires active ==> keeps(tab, mark, start as int, root, a, p as int, b)
+    requires active ==> 0 <= j && j < b.len()
+    requires active ==> j == slot(root, a, p as int, q as int)
+    requires active ==> z.lo <= b[j].lo && b[j].lo <= z.hi
+    ensures tab.len() == old(tab).len() && mark.len() == old(mark).len()
+    ensures fresh(mark, p as int, i as int + 1)
+    ensures active ==> result && keeps(tab, mark, start as int, root, a, p as int, b)
+{
+    let mut w = z;
+    if mark[q] > start {
+        proof {
+            if active {
+                held(tab, mark, start as int, root, a, p as int, b, q as int, j);
+            }
+        }
+        let x = tab[q];
+        w = Band {
+            lo: if z.lo < x.lo { x.lo } else { z.lo },
+            hi: if z.hi > x.hi { x.hi } else { z.hi },
+        };
+    }
+    let t = i + 1;
+    proof {
+        marked(mark@, p as int, i as int, q as int, t);
+        if active {
+            store_at(tab@, mark@, start as int, root, a, p as int, b, q as int, w, t);
+        }
+    }
+    tab[q] = w;
+    mark[q] = t;
+    w.lo <= w.hi
+}
+
+fn clear(mark: &mut [usize], p: usize)
+    requires p <= mark.len()
+    ensures mark.len() == old(mark).len() && fresh(mark, p as int, 0)
+{
+    let mut i = 0usize;
+    while i < p
+        invariant i <= p && mark.len() == old(mark).len()
+        invariant forall |h in 0..i| mark[h] == 0
+        decreases p - i
+    {
+        mark[i] = 0;
+        i = i + 1;
+    }
+    proof {
+        assert forall |h in 0..p| mark[h] <= 0 by {
+            assert mark[h] == 0;
+        };
+    }
+}
+
+// Test one exact run, returning its exclusive end or zero if
+// disjoint observations would have to share a sensor value.
+fn piece(
+    log: &[Sample],
+    tab: &mut [Band],
+    mark: &mut [usize],
+    cap: usize,
+    p: usize,
+    start: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> usize
+    requires p > 0 && p <= cap && cap <= tab.len() && p <= mark.len()
+    requires cap - p <= start && start < log.len()
+    requires fresh(mark, p as int, start as int)
+    ensures tab.len() == old(tab).len() && mark.len() == old(mark).len()
+    ensures result == 0
+        || (start < result && result <= log.len() && fresh(mark, p as int, result as int))
+    ensures result == 0 ==> !rival(log, cap as int, p as int, v, b, m)
+{
+    let mut i = start;
+    let mut q = 0usize;
+    ghost let active = rival(log@, cap as int, p as int, v, b, m);
+    ghost let root = if start < v.len() { v[start].state as int } else { 0 };
+    proof {
+        reset(tab@, mark@, start as int, root, m.entry as int, p as int, b);
+        if active {
+            origin(log@, cap as int, p as int, v, b, m, start as int);
+        }
+    }
+    while i < log.len()
+        invariant start <= i && i <= log.len() && q < p && (i == start ==> q == 0)
+        invariant tab.len() == old(tab).len() && mark.len() == old(mark).len()
+        invariant fresh(mark, p as int, i as int)
+        invariant active ==> keeps(tab, mark, start as int, root, m.entry as int, p as int, b)
+        invariant active && i > start
+            ==> v[i - 1].state == slot(root, m.entry as int, p as int, q as int)
+        decreases log.len() - i
+    {
+        let z = log[i];
+        if i > start {
+            if z.first != z.last {
+                return i;
+            }
+            proof {
+                if active {
+                    tick(log, cap as int, p as int, v, b, m, i as int, root, q as int);
+                }
+            }
+            q = wander::advance(p, 0, q, z.first);
+        }
+        proof {
+            if active {
+                ticket::read(log, v, b, m, i as int);
+                assert v[i].state == slot(root, m.entry as int, p as int, q as int);
+            }
+        }
+        ghost let j = slot(root, m.entry as int, p as int, q as int);
+        let ok = put(
+            &mut tab,
+            &mut mark,
+            start,
+            i,
+            p,
+            q,
+            z.value,
+            root,
+            m.entry as int,
+            b,
+            j,
+            active,
+        );
+        if !ok {
+            return 0;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+// With p cyclic states a rival has at most cap - p transient states.
+// Positive delays put every observation from this row on its cycle.
+fn conflict(
+    log: &[Sample],
+    tab: &mut [Band],
+    mark: &mut [usize],
+    p: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool
+    requires 0 < p && p <= tab.len() && tab.len() <= mark.len() && tab.len() < log.len()
+    ensures tab.len() == old(tab).len() && mark.len() == old(mark).len()
+    ensures result ==> !rival(log, tab.len(), p as int, v, b, m)
+{
+    let cap = tab.len();
+    let mut i = cap - p;
+    clear(&mut mark, p);
+    proof {
+        later(mark, p as int, i as int);
+    }
+    while i < log.len()
+        invariant cap - p <= i && i <= log.len() && tab.len() == cap
+        invariant mark.len() == old(mark).len() && fresh(mark, p as int, i as int)
+        decreases log.len() - i
+    {
+        let next = piece(&log, &mut tab, &mut mark, cap, p, i, v, b, m);
+        if next == 0 {
+            return true;
+        }
+        i = next;
+    }
+    false
+}
+
+pub fn excludes(
+    log: &[Sample],
+    tab: &mut [Band],
+    mark: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool {
+    let cap = tab.len();
+    if cap == 0 || cap >= log.len() || cap > mark.len() {
+        return false;
+    }
+    let mut p = cap;
+    proof {
+        unsigned(m.entry);
+    }
+    while p > 0
+        invariant p <= cap && tab.len() == cap && mark.len() == old(mark).len()
+        invariant wander::explains(log, v, b, m) && m.states <= cap
+            ==> 0 < m.states as int - m.entry && m.states as int - m.entry <= p
+        decreases p
+    {
+        let bad = conflict(&log, &mut tab, &mut mark, p, v, b, m);
+        if !bad {
+            return false;
+        }
+        p = p - 1;
+    }
+    true
+}
+
+fn lower(
+    log: &[Sample],
+    ids: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> usize
+    requires ids.len() == log.len()
+    ensures ids.len() == old(ids).len() && result <= log.len()
+    ensures wander::explains(log, v, b, m) ==> result <= m.states
+{
+    let k = packing::bound(&log, &mut ids, true);
+    proof {
+        if wander::explains(log, v, b, m) {
+            packing::safe(log, ids, k as int, v, b, m);
+        }
+    }
+    k
+}
+
+// Fit the first k readings to the first k consecutive states.
+// Later windows need at most one turn of the cycle. Failing this
+// greedy choice never counts as evidence against another path.
+fn build(log: &[Sample], path: &mut [Visit], sensor: &mut [Band], k: usize, a: usize) -> bool
+    requires a < k && k <= sensor.len() && k <= log.len() && path.len() == log.len()
+    ensures path.len() == old(path).len() && sensor.len() == old(sensor).len()
+{
+    let mut i = 0usize;
+    while i < k
+        invariant i <= k && path.len() == log.len() && sensor.len() == old(sensor).len()
+        decreases k - i
+    {
+        if i > 0 && log[i].first != 1 {
+            return false;
+        }
+        sensor[i] = log[i].value;
+        path[i] = Visit { state: i, delay: log[i].first, saved: log[i].value };
+        i = i + 1;
+    }
+    let mut s = k - 1;
+    while i < log.len()
+        invariant k <= i && i <= log.len() && s < k
+        invariant path.len() == log.len() && sensor.len() == old(sensor).len()
+        decreases log.len() - i
+    {
+        let z = log[i];
+        if z.first == 0 || z.first > z.last {
+            return false;
+        }
+        let end = window::cutoff(k, a, s, z.first, z.last);
+        let mut t = z.first;
+        let mut q = wander::advance(k, a, s, t);
+        while sensor[q].hi < z.value.lo || z.value.hi < sensor[q].lo
+            invariant t <= end && q < k
+            decreases end - t
+        {
+            if t == end {
+                return false;
+            }
+            t = t + 1;
+            q = wander::advance(k, a, s, t);
+        }
+        let u = sensor[q];
+        sensor[q] = Band {
+            lo: if u.lo < z.value.lo { z.value.lo } else { u.lo },
+            hi: if u.hi > z.value.hi { z.value.hi } else { u.hi },
+        };
+        path[i] = Visit { state: q, delay: t, saved: z.value };
+        s = q;
+        i = i + 1;
+    }
+    true
+}
+pub fn attempt(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let x = phase::attempt(&log, &mut path, &mut sensor, &mut mem, v, b, m);
+    let n = log.len();
+    if x.status != 3 || n == 0 || mem.len() < n || path.len() != n {
+        return x;
+    }
+    let ruled = excludes(&log, &mut sensor, &mut mem, v, b, m);
+    if ruled {
+        return missing(1);
+    }
+    let k = lower(&log, &mut mem[0..n], v, b, m);
+    if k < 2 || k > sensor.len() {
+        return x;
+    }
+    // Entry zero was tried by the cycle pass. Check each nonzero
+    // return position, retaining only a validated minimum.
+    let mut a = 1usize;
+    while a < k
+        invariant a <= k && path.len() == n && sensor.len() == old(sensor).len()
+        decreases k - a
+    {
+        if k < n
+            && log[k].first == 1
+            && log[k].last == 1
+            && (log[a].value.hi < log[k].value.lo || log[k].value.hi < log[a].value.lo) {
+            // The first step back from k - 1 must land at a.
+            a = a + 1;
+        } else {
+            let candidate = Model { status: 2, states: k, entry: a, tried: n };
+            let ok = build(&log, &mut path, &mut sensor, k, a);
+            if ok && wander::check(&log, &path, &sensor, candidate) {
+                return candidate;
+            }
+            a = a + 1;
+        }
+    }
+    x
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    inner: &mut [Sample],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if copy.len() != log.len() || inner.len() != log.len() {
+        return missing(0);
+    }
+    let x = attempt(&log, &mut path, &mut sensor, &mut mem, v, b, m);
+    if x.status != 3 {
+        return x;
+    }
+    pairs::learn(&log, &mut path, &mut sensor, &mut mem, &mut copy, &mut inner, v, b, m)
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn point(x: i64, first: usize, last: usize) -> Sample {
+    Sample { first: first, last: last, value: Band { lo: x, hi: x } }
+}
+fn at(s: usize, t: usize) -> Visit {
+    Visit { state: s, delay: t, saved: Band { lo: 0, hi: 0 } }
+}
+
+// Every candidate period fails in a different run. For period three
+// the last two delays sum to 2 * MAX - 3. The program never forms
+// that sum. One more tick instead gives a valid three-cycle.
+fn huge(extra: bool) -> bool {
+    let max = usize::MAX;
+    let all = Band { lo: i64::MIN, hi: i64::MAX };
+    let start = Sample { first: 0, last: 0, value: all };
+    let mask = Sample { first: 1, last: max, value: all };
+    let z = point(0, 1, max);
+    let d = max - 2;
+    let end = if extra { max } else { max - 1 };
+    let log = [
+        start,
+        mask,
+        mask,
+        mask,
+        z,
+        point(1, 1, 1),
+        z,
+        point(1, 2, 2),
+        z,
+        Sample { first: d, last: d, value: all },
+        point(1, end, end),
+    ];
+    let mut mem = [max; 11];
+    let mut sensor = [all; 3];
+    let no = excludes(&log, &mut sensor, &mut mem[0..3], [], [], none());
+    let short = excludes(&log, &mut sensor, &mut mem[0..2], [], [], none());
+    if short {
+        return false;
+    }
+    if extra {
+        let table = [point(0, 1, 1).value, point(1, 1, 1).value, point(1, 1, 1).value];
+        let route = [
+            at(0, 0),
+            at(0, 3),
+            at(0, 3),
+            at(0, 3),
+            at(0, 3),
+            at(1, 1),
+            at(0, 2),
+            at(2, 2),
+            at(0, 1),
+            at(1, d),
+            at(1, max),
+        ];
+        let m = Model { status: 2, states: 3, entry: 0, tried: 0 };
+        !no && wander::check(&log, &route, &table, m)
+    } else {
+        let mut path = [at(0, 0); 11];
+        let r = attempt(&log, &mut path, &mut sensor, &mut mem, [], [], none());
+        no && r.status == 1
+    }
+}
+example huge(false) admits true;
+example huge(true) admits true;
+
+fn transient() -> bool {
+    let a = point(0, 0, 0);
+    let b = point(1, 1, 1);
+    let c = point(2, 1, 1);
+    let log = [a, b, c, b, c, b];
+    let mut path = [at(0, 0); 6];
+    let mut table = [a.value; 3];
+    let mut ids = [usize::MAX; 18];
+    let mut outer = [a; 6];
+    let mut inner = [a; 6];
+    let prior = phase::attempt(&log, &mut path, &mut table, &mut ids, [], [], none());
+    let short = learn(
+        &log,
+        &mut path,
+        &mut table,
+        &mut ids,
+        &mut outer[0..5],
+        &mut inner,
+        [],
+        [],
+        none(),
+    );
+    let fit = learn(&log, &mut path, &mut table, &mut ids, &mut outer, &mut inner, [], [], none());
+    prior.status == 3
+        && short.status == 0
+        && fit.status == 2
+        && fit.states == 3
+        && fit.entry == 1
+        && wander::check(&log, &path, &table, fit)
+}
+example transient() admits true;
+
+// The first observation belongs to a possible transient for period
+// one. Also check that a later uncertain gap resets the run.
+fn reuse() -> bool {
+    let a = point(0, 0, 0);
+    let b = point(1, 1, 1);
+    let mut mem = [usize::MAX; 2];
+    let mut table = [a.value; 2];
+    let tail = [a, b, b];
+    let x = excludes(&tail, &mut table, &mut mem, [], [], none());
+    let broken = [a, b, point(1, 1, 2), point(0, 1, 1)];
+    let y = excludes(&broken, &mut table, &mut mem, [], [], none());
+    let no = [a, b, b, point(0, 1, 1)];
+    let z = excludes(&no, &mut table, &mut mem, [], [], none());
+    !x && !y && z
+}
+example reuse() admits true;
+
+fn late() -> bool {
+    let a = point(0, 0, 0);
+    let log = [
+        a,
+        point(1, 1, 1),
+        point(2, 1, 1),
+        point(3, 1, 1),
+        point(2, 1, 1),
+        point(2, 1, usize::MAX),
+    ];
+    let mut path = [at(0, 0); 6];
+    let mut mem = [0usize; 24];
+    let mut sensor = [a.value; 4];
+    let fit = attempt(&log, &mut path, &mut sensor, &mut mem, [], [], none());
+    fit.status == 2
+        && fit.states == 4
+        && fit.entry == 2
+        && path[5].delay == 2
+        && wander::check(&log, &path, &sensor, fit)
+}
+example late() admits true;

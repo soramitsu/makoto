@@ -388,6 +388,7 @@ def refusals(kernel):
         ("machine", None, "fn leak(i: &crate::Interpreter) -> bool { i.constants.get().is_some() }",
          "another interpreter file reads the cache"),
         ("machine", "layouts: crate::layout::Layouts::default(),", "", "missing layout cache initializer"),
+        ("machine", "integers: BTreeMap::new(),", "", "missing integer constant cache initializer"),
         ("machine", "failure_positions: None,", "failure_positions: Some(&[1]),",
          "a call starts with injected allocation failures"),
         ("api", "explicit_call_depth: false,", "explicit_call_depth: true,", "a changed default depth policy"),

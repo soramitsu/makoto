@@ -401,6 +401,48 @@ fn b(v: bool) -> V {
     V::B(v)
 }
 
+#[test]
+fn biguint_subtraction_requires_nonnegative_difference_before_assuming_its_range() {
+    let mut pb = ProgramBuilder::new("t");
+    let mut f = FnBuilder::new("main", "cost", Ty::BigUint);
+    let x = f.param("x", Ty::BigUint, ParamMode::Value);
+    let result = f.temp(Ty::BigUint);
+    let threshold = (BigInt::from(1) << 256usize) + 7;
+    let sub = bin(BinOp::Sub, copy(x), Operand::Const(ConstVal::big_int(&threshold, true)));
+    pb.add_fn(f.finish(vec![let_(result, sub), ret(copy(result))]));
+    let p = pb.finish();
+    assert!(crate::enumerate(&p).is_err());
+    let obs = crate::enumerate_with(&p, Rules::V2).unwrap();
+    let o = goal(&obs, Class::Overflow, 0);
+    let cx = Cx::new(&p);
+    let check = |x| cx.check(&o.goal, &[("x0_x", V::I(x))]);
+    // No machine upper bound, and at this site no hypothesis about the result.
+    assert_eq!(check(&threshold << 1usize), (true, true));
+    assert_eq!(check(threshold.clone()), (true, true));
+    assert_eq!(check(&threshold - 1), (true, false));
+    assert_eq!(check(BigInt::from(-1)), (false, false));
+    let bundle = statements(&p, &obs);
+    assert!(bundle.goal(&o.id).unwrap().statement.contains(&threshold.to_string()));
+}
+
+#[test]
+fn bigint_coercion_to_biguint_checks_even_beyond_machine_limits() {
+    let mut pb = ProgramBuilder::new("t");
+    let mut f = FnBuilder::new("main", "convert", Ty::BigUint);
+    let x = f.param("x", Ty::BigInt, ParamMode::Value);
+    let result = f.temp(Ty::BigUint);
+    pb.add_fn(f.finish(vec![let_(result, Rvalue::Coerce(copy(x))), ret(copy(result))]));
+    let p = pb.finish();
+    let obs = crate::enumerate_with(&p, Rules::V2).unwrap();
+    let g = &goal(&obs, Class::Overflow, 0).goal;
+    let cx = Cx::new(&p);
+    let check = |x| cx.check(g, &[("x0_x", V::I(x))]);
+    let large = BigInt::from(1) << 512usize;
+    assert_eq!(check(large.clone()), (true, true));
+    assert_eq!(check(-large), (true, false));
+    assert_eq!(check(BigInt::from(0)), (true, true));
+}
+
 // -------------------------------------------------------------------------------------------
 // §9.7 `Break`, `Continue` and the loop exit join
 

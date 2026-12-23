@@ -217,7 +217,10 @@ mod tests {
         assert!(files.iter().all(|p| !p.starts_with('/') && !p.contains("..")));
         assert!(files.contains(&"crates/kamotsu/src/identity.rs"));
         assert!(files.contains(&"formal/lean/Makoto/Prelude.lean"));
-        assert!(!files.iter().any(|p| p.contains("/tests/")));
+        // Integration tests stay out. Unit test modules belong to a crate's `src/`, which is
+        // recorded whole.
+        let in_crate_src = |p: &str| p.starts_with("crates/") && p.split('/').nth(2) == Some("src");
+        assert!(files.iter().all(|p| !p.contains("/tests/") || in_crate_src(p)));
         assert_ne!(proof_library_digest(), build_digest());
         assert_eq!(support()[0].0, "Makoto.Proof.Termination");
     }

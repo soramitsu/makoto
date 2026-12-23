@@ -11,11 +11,10 @@ use crate::consts::CValue;
 use crate::env::Def;
 use crate::patterns::{check_patterns, Pat};
 use crate::spec::SMode;
-use crate::types::{int_ty, Pos};
+use crate::types::{arithmetic_operand, int_ty, operator_note, Pos};
 use makoto_base::Span;
 use makoto_core::*;
 use makoto_syntax::ast::{self, BinaryOp, BorrowKind, CastKind, ExprKind, IntBound, StmtKind as AStmt, UnaryOp};
-use num_bigint::BigInt;
 
 /// A lowered expression: an operand ready to use, or one operation not yet bound to a local
 /// (bound by the consumer: a `let` binds it to its own local, everything else to a temporary).
@@ -191,7 +190,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     pub fn exec_synth(&mut self, e: &ast::Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::ByteString(s) => Some(Ty::byte_array(s.bytes.len() as u32)),
-            ExprKind::Int(l) => l.suffix.map(|s| Ty::Int(int_ty(s))),
+            ExprKind::Int(l) => l.suffix.map(crate::types::suffix_ty),
             ExprKind::Bool(_) => Some(Ty::Bool),
             ExprKind::Unit => Some(Ty::Unit),
             ExprKind::Paren(x) => self.exec_synth(x),
@@ -418,7 +417,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let h = hint.map(|t| self.env.strip(t));
                 let Some((o, t)) = self.exec_operand(operand, h.as_ref())? else { return Ok(None) };
                 let (o, t) = self.weaken_op(o, &t, span);
-                if !matches!(t, Ty::Int(i) if i.signed()) {
+                if t != Ty::BigInt && !matches!(t, Ty::Int(i) if i.signed()) {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_OPERANDS, span, format!("unary `-` is defined on signed integers only, not `{ts}`"));
                     return Err(());
@@ -431,10 +430,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let (o, t) = self.weaken_op(o, &t, span);
                 let op = match t {
                     Ty::Bool => UnOp::Not,
-                    Ty::Int(_) => UnOp::BitNot,
+                    Ty::Int(_) | Ty::BigInt => UnOp::BitNot,
                     _ => {
                         let ts = self.env.ty_str(&t);
-                        self.err(codes::BAD_OPERANDS, span, format!("cannot apply `!` to a value of type `{ts}`"));
+                        let note = if t == Ty::BigUint { " (its complement is negative without a machine width)" } else { "" };
+                        self.err(codes::BAD_OPERANDS, span, format!("cannot apply `!` to a value of type `{ts}`{note}"));
                         return Err(());
                     }
                 };
@@ -443,19 +443,28 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             ExprKind::Binary { op, lhs, rhs, .. } => self.exec_binary(*op, lhs, rhs, hint, span),
             ExprKind::Cast { expr, kind, ty, .. } => {
                 let to = self.env.resolve_type(self.cx, ty)?;
-                let Ty::Int(it) = to else {
+                if !matches!(to, Ty::Int(_) | Ty::BigInt | Ty::BigUint) {
                     let ts = self.env.ty_str(&to);
-                    self.err(codes::BAD_CAST, ty.span, format!("casts are integer-to-integer only; `{ts}` is not a machine integer type"));
+                    self.err(codes::BAD_CAST, ty.span, format!("casts are integer-to-integer only; `{ts}` is not an executable integer type"));
                     return Err(());
-                };
-                let Some((o, t)) = self.exec_operand(expr, None)? else { return Ok(None) };
+                }
+                let Some((o, t)) = self.exec_operand(expr, to.is_big().then_some(&to))? else { return Ok(None) };
                 let (o, t) = self.weaken_op(o, &t, span);
-                if !matches!(t, Ty::Int(_)) {
+                if !matches!(t, Ty::Int(_) | Ty::BigInt | Ty::BigUint) {
                     let ts = self.env.ty_str(&t);
                     self.err(codes::BAD_CAST, expr.span, format!("casts are integer-to-integer only; the operand has type `{ts}`"));
                     return Err(());
                 }
-                Ok(Some(Val { lo: Lo::Rv(Rvalue::Cast { arg: o, to: it, wrapping: *kind == CastKind::AsWrap }), ty: to }))
+                if *kind == CastKind::AsWrap && (to.is_big() || t.is_big()) {
+                    self.err(codes::BAD_CAST, span, "wrapping casts require machine integers");
+                    return Err(());
+                }
+                let rv = match to {
+                    Ty::Int(it) => Rvalue::Cast { arg: o, to: it, wrapping: *kind == CastKind::AsWrap },
+                    _ if to == t => return Ok(op_val(o, to)),
+                    _ => Rvalue::Coerce(o),
+                };
+                Ok(Some(Val { lo: Lo::Rv(rv), ty: to }))
             }
             ExprKind::Array(xs) => self.exec_array(xs, hint, span),
             ExprKind::Repeat { elem, len } => {
@@ -560,23 +569,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn exec_int_lit(&mut self, l: &ast::IntLit, negative: bool, hint: Option<&Ty>, span: Span) -> Ex {
-        let t = match l.suffix {
-            Some(s) => int_ty(s),
-            None => match hint.map(|h| self.env.strip(h)) {
-                Some(Ty::Int(t)) => t,
-                _ => IntTy::I32,
-            },
+        let (ty, value) = self.env.integer_literal(l, negative, hint, span, false)?;
+        let literal = match ty {
+            Ty::Int(t) => ConstVal::int_big(&value, t),
+            _ => ConstVal::big_int(&value, ty == Ty::BigUint),
         };
-        let mut v: BigInt = l.value.parse().map_err(|_| ())?;
-        if negative {
-            v = -v;
-        }
-        if !t.contains_big(&v) {
-            self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{t}`", if negative { "-" } else { "" }, l.text));
-            return Err(());
-        }
-        let value = if v == BigInt::from(0) { "0".to_string() } else { v.to_string() };
-        Ok(op_val(Operand::Const(ConstVal::Int { value, ty: t }), Ty::Int(t)))
+        Ok(op_val(Operand::Const(literal), ty))
     }
 
     fn exec_path(&mut self, p: &ast::Path, hint: Option<&Ty>) -> Ex {
@@ -686,12 +684,13 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             Ty::Unit => leaf(unit_op(), ty),
             Ty::Bool => leaf(Operand::Const(ConstVal::Bool(matches!(v, CValue::Bool(true)))), ty),
-            Ty::Int(t) => {
-                let value = match v {
-                    CValue::Int(n) => n.to_string(),
-                    _ => "0".into(),
+            Ty::Int(_) | Ty::BigInt | Ty::BigUint => {
+                let CValue::Int(n) = v else { unreachable!("checked integer constant") };
+                let literal = match ty {
+                    Ty::Int(t) => ConstVal::int_big(n, *t),
+                    _ => ConstVal::big_int(n, *ty == Ty::BigUint),
                 };
-                leaf(Operand::Const(ConstVal::Int { value, ty: *t }), ty)
+                leaf(Operand::Const(literal), ty)
             }
             Ty::Enum(id) => {
                 let index = match v {
@@ -1044,7 +1043,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let (a, b, t) = if ordered {
                     let (a, t2) = self.weaken_op(a, &t, span);
                     let (b, _) = self.weaken_op(b, &t, span);
-                    if !matches!(t2, Ty::Int(_)) {
+                    if !matches!(t2, Ty::Int(_) | Ty::BigInt | Ty::BigUint) {
                         let x = self.env.ty_str(&t);
                         self.err(codes::BAD_OPERANDS, span, format!("ordered comparison of values of type `{x}` (integers only)"));
                         return Err(());
@@ -1063,7 +1062,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(Some(Val { lo: Lo::Rv(Rvalue::Binary { op: bop, lhs: a, rhs: b }), ty: Ty::Bool }))
             }
             BinaryOp::Shl | BinaryOp::Shr | BinaryOp::ShlWrap => {
-                let h = hint.map(|t| self.env.strip(t)).filter(|t| matches!(t, Ty::Int(_)));
+                let h = hint.map(|t| self.env.strip(t)).filter(|t| arithmetic_operand(t, op));
                 let t = self.exec_synth(lhs).map(|t| self.env.strip(&t)).or(h);
                 let Some((a, ta)) = self.exec_operand(lhs, t.as_ref())? else {
                     self.dead(rhs.span);
@@ -1071,9 +1070,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 };
                 let a = if may_write(rhs) { self.freeze(a, &ta, lhs.span) } else { a };
                 let (a, ta) = self.weaken_op(a, &ta, span);
-                if !matches!(ta, Ty::Int(_)) {
+                if !arithmetic_operand(&ta, op) {
                     let x = self.env.ty_str(&ta);
-                    self.err(codes::BAD_OPERANDS, span, format!("cannot shift a value of type `{x}`"));
+                    let note = operator_note(&ta, op);
+                    self.err(codes::BAD_OPERANDS, span, format!("cannot shift a value of type `{x}`{note}"));
                     return Err(());
                 }
                 let Some((b, tb)) = self.exec_operand(rhs, Some(&Ty::Int(IntTy::U32)))? else { return Ok(None) };
@@ -1087,7 +1087,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(Some(Val { lo: Lo::Rv(Rvalue::Binary { op: bop, lhs: a, rhs: b }), ty: ta }))
             }
             _ => {
-                let h = hint.map(|t| self.env.strip(t)).filter(|t| matches!(t, Ty::Int(_)));
+                let h = hint.map(|t| self.env.strip(t)).filter(|t| arithmetic_operand(t, op));
                 let t = self.exec_synth(lhs).or_else(|| self.exec_synth(rhs)).map(|t| self.env.strip(&t)).or(h);
                 let Some((a, ta)) = self.exec_operand(lhs, t.as_ref())? else {
                     self.dead(rhs.span);
@@ -1097,9 +1097,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let (a, ta) = self.weaken_op(a, &ta, span);
                 let Some((b, tb)) = self.exec_operand(rhs, Some(&ta))? else { return Ok(None) };
                 let (b, tb) = self.weaken_op(b, &tb, span);
-                if !matches!(ta, Ty::Int(_)) {
+                if !arithmetic_operand(&ta, op) {
                     let x = self.env.ty_str(&ta);
-                    self.err(codes::BAD_OPERANDS, span, format!("`{}` needs machine-integer operands, not `{x}`", op.as_str()));
+                    let note = operator_note(&ta, op);
+                    self.err(codes::BAD_OPERANDS, span, format!("`{}` is not defined on operands of type `{x}`{note}", op.as_str()));
                     return Err(());
                 }
                 if ta != tb {
@@ -1586,6 +1587,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             Intrinsic::Host(_) => unreachable!("typed host call"),
             Intrinsic::PrintInt => Some(Ty::Int(IntTy::I64)),
             Intrinsic::PrintUint => Some(Ty::Int(IntTy::U64)),
+            Intrinsic::PrintBigInt => Some(Ty::BigInt),
+            Intrinsic::PrintBigUint => Some(Ty::BigUint),
             Intrinsic::PrintBool => Some(Ty::Bool),
             Intrinsic::PrintStr | Intrinsic::Println | Intrinsic::ReadByte => None,
             // [0.2] Name resolution finds none of these in 0.1 (`intrinsic_by_name`).
@@ -1628,7 +1631,11 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             self.emit(StmtKind::Call { dst: Some(dst), callee: Callee::Fn(fid), args, ghost_args: Vec::new() }, span);
             return Ok(op_val(self.copy_or_move(dst), ty));
         }
-        let fid = makoto_validate::build::intrinsic_id(i);
+        let fid = if matches!(i, Intrinsic::PrintBigInt | Intrinsic::PrintBigUint) {
+            self.env.optional_id(i, span)
+        } else {
+            makoto_validate::build::intrinsic_id(i)
+        };
         self.emit(StmtKind::Call { dst: None, callee: Callee::Fn(fid), args, ghost_args: Vec::new() }, span);
         Ok(op_val(unit_op(), Ty::Unit))
     }
@@ -2098,9 +2105,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 let old = self.temp(pt.clone(), a.place.span);
                 self.emit(StmtKind::Let { dst: old, rv: Rvalue::Load(px.place.clone()) }, a.place.span);
                 let (old_op, base) = self.weaken_op(Operand::Copy(old), &pt, a.place.span);
-                if !matches!(base, Ty::Int(_)) {
+                if !arithmetic_operand(&base, op) {
                     let t = self.env.ty_str(&pt);
-                    self.err(codes::BAD_OPERANDS, a.op_span, format!("`{}` needs a machine-integer place, not `{t}`", a.op.as_str()));
+                    let what = if base.is_big() { "a machine-integer" } else { "an integer" };
+                    self.err(codes::BAD_OPERANDS, a.op_span, format!("`{}` needs {what} place, not `{t}`", a.op.as_str()));
                     return Err(());
                 }
                 let rt = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) { Ty::Int(IntTy::U32) } else { base.clone() };

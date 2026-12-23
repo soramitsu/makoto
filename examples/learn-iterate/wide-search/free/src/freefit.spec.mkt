@@ -1,0 +1,118 @@
+use wander::Sample;
+use wander::Band;
+use wander::Visit;
+use wander::Model;
+spec fn distance(n: int, q: int, v: int) -> int {
+    if q <= v { v - q } else { n - (q - v) }
+}
+pub fn jump(k: usize, u: usize, v: usize, first: usize, last: usize) -> usize
+    requires u < k && v < k && 0 < first && first <= last
+    ensures result == 0 ==> last - first + 1 < k
+    ensures result > 0
+        ==> first <= result
+            && result <= last
+            && result - first < k
+            && wander::target(k as int, 0, u as int, result as int) == v;
+example jump(5, 1, 0, 1, 5) == 4;
+example jump(3, 0, 0, 1, 2) == 0;
+
+spec fn count(ids: Seq<usize>, t: int, c: int) -> int
+    decreases t
+{
+    if t <= 0 { 0 } else { count(ids, t - 1, c) + (if row_id(ids, t - 1) < c { 1 } else { 0 }) }
+}
+spec fn gap(log: Seq<Sample>, ids: Seq<usize>, k: int, i: int, j: int) -> bool {
+    0 <= j
+        && j <= k
+        && k <= ids.len()
+        && 0 <= i
+        && i < log.len()
+        && (j > 0 ==> ids[j - 1] < log.len() && log[ids[j - 1]].value.hi < log[i].value.lo)
+}
+spec fn row_id(ids: Seq<usize>, j: int) -> int {
+    if j < 0 || j >= ids.len() { -1 } else { ids[j] as int }
+}
+pub spec fn sample(x: Sample, i: int) -> bool {
+    x.value.lo <= x.value.hi
+        && (if i == 0 { x.first == 0 && x.last == 0 } else { 1 <= x.first && x.first <= x.last })
+}
+pub spec fn valid(log: Seq<Sample>) -> bool {
+    0 < log.len() && (forall |i in 0..log.len()| sample(log[i], i))
+}
+pub spec fn wide(log: Seq<Sample>, k: int) -> bool {
+    forall |i in 0..log.len()| i == 0 || log[i].last as int - log[i].first + 1 >= k
+}
+spec fn table(log: Seq<Sample>, ids: Seq<usize>, b: Seq<Band>, k: int, root: int) -> bool {
+    0 <= root
+        && root < k
+        && k <= b.len()
+        && (forall |j in 0..k| labelled(log, ids, b, k, root, j))
+        && (forall |j in 0..k| wander::ordered(b, j))
+}
+
+/// For a well-formed input the state count always records a sharp
+/// reading-only bound, even if timing prevents this construction.
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    ids: &mut [usize],
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && ids.len() == old(ids).len()
+    ensures result.status <= 3 && result.tried <= log.len()
+    ensures (result.status > 0)
+        == (valid(log) && log.len() == path.len() && ids.len() == path.len())
+    ensures result.status > 0
+        ==> result.states > 0 && packing::complete(log, ids, result.states as int)
+    ensures result.status > 0 && wander::explains(log, v, b, m) ==> result.states <= m.states
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 3 ==> !wide(log, result.states as int)
+    ensures result.status > 0 ==> ((result.status == 1) == (sensor.len() < result.states));
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    true,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+spec fn value_at(log: Seq<Sample>, ids: Seq<usize>, x: Band, t: int) -> bool {
+    0 <= t && t < ids.len() && ids[t] < log.len() && x.lo == log[ids[t]].value.hi && x.hi == x.lo
+}
+spec fn labelled(
+    log: Seq<Sample>,
+    ids: Seq<usize>,
+    b: Seq<Band>,
+    k: int,
+    root: int,
+    i: int,
+) -> bool {
+    0 <= i
+        && i < k
+        && i < b.len()
+        && (if i < k - root {
+            value_at(log, ids, b[i], i + root)
+        } else {
+            value_at(log, ids, b[i], i - (k - root))
+        })
+}
+example jump(5, 1, 0, 1, 5) != 3;
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    false,
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };

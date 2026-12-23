@@ -1,0 +1,72 @@
+use walk::Node;
+
+#[derive(Copy)]
+pub struct Score {
+    pub supply: u8,
+    pub demand: u8,
+}
+
+// A missing link is any out-of-range index. Every actual child
+// must occur strictly later than its parent.
+pub spec fn ordered(x: Seq<Node>, k: int) -> bool {
+    0 <= k && (forall |i in k..x.len()| i < x[i].left && i < x[i].right)
+}
+pub spec fn exact(x: Seq<Node>, y: Seq<Score>, i: int) -> bool {
+    0 <= i
+        && i < x.len()
+        && i < y.len()
+        && y[i].supply == walk::value(x, i, x.len() - i, true)
+        && y[i].demand == walk::value(x, i, x.len() - i, false)
+}
+
+// Output is defined only on success. No preclear or auxiliary
+// workspace is needed and bad edges never index the buffer.
+pub fn fill(x: &[Node], y: &mut [Score]) -> bool
+    ensures y.len() == old(y).len()
+    ensures result == (y.len() == x.len() && ordered(x, 0))
+    ensures result ==> forall |i in 0..x.len()| exact(x, y, i as int);
+example fill([], [] => []) admits true;
+example fill([], [] => []) forbids false;
+example fill(
+    [
+        Node { supply: 7, demand: 1, left: 1, right: 1 },
+        Node { supply: 140, demand: 2, left: 2, right: usize::MAX },
+    ],
+    [Score { supply: 255, demand: 255 }, Score { supply: 255, demand: 255 }] => [
+        Score { supply: 255, demand: 5 },
+        Score { supply: 140, demand: 2 },
+    ],
+) admits true;
+#[derive(Copy)]
+pub struct Answer {
+    pub valid: bool,
+    pub supply: u8,
+    pub demand: u8,
+}
+
+// Single-root API. All caller-owned output slots are cleared on
+// success or rejection, including malformed links and shape errors.
+pub fn predict(x: &[Node], root: usize, y: &mut [Score]) -> Answer
+    ensures y.len() == old(y).len()
+    ensures forall |i in 0..y.len()| y[i].supply == 0 && y[i].demand == 0
+    ensures result.valid == (y.len() == x.len() && ordered(x, 0))
+    ensures !result.valid ==> result.supply == 0 && result.demand == 0
+    ensures result.valid ==> result.supply == walk::value(x, root as int, x.len(), true)
+    ensures result.valid ==> result.demand == walk::value(x, root as int, x.len(), false);
+example predict(
+    [
+        Node { supply: 1, demand: 8, left: 1, right: 1 },
+        Node { supply: 3, demand: 7, left: 2, right: usize::MAX },
+    ],
+    0,
+    [Score { supply: 1, demand: 2 }, Score { supply: 1, demand: 2 }] => [
+        Score { supply: 0, demand: 0 },
+        Score { supply: 0, demand: 0 },
+    ],
+) admits Answer { valid: true, supply: 7, demand: 22 };
+example predict([], 0, [] => []) forbids Answer { valid: false, supply: 0, demand: 0 };
+example predict(
+    [Node { supply: 255, demand: 255, left: 0, right: usize::MAX }],
+    0,
+    [Score { supply: 1, demand: 2 }] => [Score { supply: 0, demand: 0 }],
+) admits Answer { valid: false, supply: 0, demand: 0 };

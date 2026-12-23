@@ -377,7 +377,7 @@ fn instantiate(icx: &mut ItemCx, e: &Spec, self_expr: &Spec, map: &mut BTreeMap<
                 child(b);
                 child(c);
             }
-            K::Machine(_, _, xs) | K::SeqLit(xs) | K::Call(_, xs) | K::Struct(_, xs)
+            K::Machine(_, _, xs) | K::BigBits(_, xs) | K::SeqLit(xs) | K::Call(_, xs) | K::Struct(_, xs)
             | K::Array(xs) | K::Variant(_, _, xs) => xs.iter_mut().for_each(child),
             K::Let(b, value, body) => {
                 child(value);

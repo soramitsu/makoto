@@ -10,6 +10,7 @@ inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
   | map_cancel | map_updates | record_concat | joined_reads | branch_reads | vector_slice | field_slice
+  | frame_reads | big_integers | signed_ranges | offset_frames
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -21,6 +22,9 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = symbolicModels ∧ flag then some .symbolic
     else if actual = joinedReads ∧ flag then some .joined_reads
     else if actual = branchReads ∧ flag then some .branch_reads
+    else if actual = frameReads ∧ flag then some .frame_reads
+    else if actual = signedRanges ∧ flag then some .signed_ranges
+    else if actual = offsetFrames ∧ flag then some .offset_frames
     else if actual = contiguous ∧ flag then some .halves
     else if actual = guardedPush ∧ flag then some .push
     else if actual = hostEquality ∧ flag then some .host
@@ -40,17 +44,23 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = recordConcat ∧ flag then some .record_concat
     else if actual = vectorSlice ∧ flag then some .vector_slice
     else if actual = fieldSlice ∧ flag then some .field_slice
+    else if actual = bigIntegers ∧ flag then some .big_integers
     else if actual = expected then some (if flag then .prepared else .original)
     else none
   else if expected = profile ∧ actual = expected ∧ !flag then some .original
   else none
 
+-- Each recognized identity is checked against every preparation.
+set_option maxHeartbeats 400000 in
 theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .contracts ↔ p = profile4 ∧ q = finiteContracts ∧ flag = true) ∧
     (select p q flag = some .models ↔ p = profile4 ∧ q = contractModels ∧ flag = true) ∧
     (select p q flag = some .symbolic ↔ p = profile4 ∧ q = symbolicModels ∧ flag = true) ∧
     (select p q flag = some .joined_reads ↔ p = profile4 ∧ q = joinedReads ∧ flag = true) ∧
     (select p q flag = some .branch_reads ↔ p = profile4 ∧ q = branchReads ∧ flag = true) ∧
+    (select p q flag = some .frame_reads ↔ p = profile4 ∧ q = frameReads ∧ flag = true) ∧
+    (select p q flag = some .signed_ranges ↔ p = profile4 ∧ q = signedRanges ∧ flag = true) ∧
+    (select p q flag = some .offset_frames ↔ p = profile4 ∧ q = offsetFrames ∧ flag = true) ∧
     (select p q flag = some .halves ↔ p = profile4 ∧ q = contiguous ∧ flag = true) ∧
     (select p q flag = some .push ↔ p = profile4 ∧ q = guardedPush ∧ flag = true) ∧
     (select p q flag = some .host ↔ p = profile4 ∧ q = hostEquality ∧ flag = true) ∧
@@ -70,6 +80,7 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .record_concat ↔ p = profile4 ∧ q = recordConcat ∧ flag = true) ∧
     (select p q flag = some .vector_slice ↔ p = profile4 ∧ q = vectorSlice ∧ flag = true) ∧
     (select p q flag = some .field_slice ↔ p = profile4 ∧ q = fieldSlice ∧ flag = true) ∧
+    (select p q flag = some .big_integers ↔ p = profile4 ∧ q = bigIntegers ∧ flag = true) ∧
     (select p q flag = some .prepared ↔ p = profile4 ∧ q = profile4 ∧ flag = true) ∧
     (select p q flag = some .original ↔ (p = profile ∨ p = profile4) ∧ q = p ∧ flag = false) := by
   cases flag <;> by_cases rule : p = profile4
@@ -87,6 +98,12 @@ theorem selected (p q : String) (flag : Bool) :
     by_cases joined_reads : q = joinedReads
     · subst q; simp (config := { decide := true })
     by_cases branch_reads : q = branchReads
+    · subst q; simp (config := { decide := true })
+    by_cases frame_reads : q = frameReads
+    · subst q; simp (config := { decide := true })
+    by_cases signed_ranges : q = signedRanges
+    · subst q; simp (config := { decide := true })
+    by_cases offset_frames : q = offsetFrames
     · subst q; simp (config := { decide := true })
     by_cases halves : q = contiguous
     · subst q; simp (config := { decide := true })
@@ -126,6 +143,8 @@ theorem selected (p q : String) (flag : Bool) :
     · subst q; simp (config := { decide := true })
     by_cases field_slice : q = fieldSlice
     · subst q; simp (config := { decide := true })
+    by_cases big_integers : q = bigIntegers
+    · subst q; simp (config := { decide := true })
     simp [select, *]
   · simp [select,rule]
 
@@ -162,6 +181,10 @@ structure Prepare (G : Type) where
   branch_reads : G → Option G
   vector_slice : G → Option G
   field_slice : G → Option G
+  frame_reads : G → Option G
+  big_integers : G → Option G
+  signed_ranges : G → Option G
+  offset_frames : G → Option G
 
 /-- The profile selects the input to preparation. Only the symbolic route
 may use the extra hypotheses of the original, digest-bound obligation. -/
@@ -195,6 +218,10 @@ def prepare (p : Prepare G) (g : G) : Mode → Option G
   | .branch_reads => p.branch_reads g
   | .vector_slice => p.vector_slice g
   | .field_slice => p.field_slice g
+  | .frame_reads => p.frame_reads g
+  | .big_integers => p.big_integers g
+  | .signed_ranges => p.signed_ranges g
+  | .offset_frames => p.offset_frames g
 
 def target (p : Prepare G) (g : G) (m : Mode) : Option G :=
   prepare p (input p g m) m
@@ -247,13 +274,20 @@ theorem conflicting_routes (p : Prepare G) (g : G) (m : Mode)
   have impossible := (c rfl hc).symm.trans (d rfl hm)
   contradiction
 
-/-- Model successful replay. The post-routing checker still compares all
-four fields, canonical bytes, branch counts and arithmetic witnesses. -/
+/-- Whether a certificate multiplies rows, by its translation, a component or a step. -/
+def lifted (c : Cert) : Bool :=
+  c.translation == .liftedProducts || c.parts.contains .liftedProducts ||
+    c.steps.contains (.by .liftedProducts)
+
+/-- Model successful replay. Only the big integer route admits lifted products. The
+post-routing checker still compares all four fields, canonical bytes, branch counts and
+arithmetic witnesses. -/
 def replay (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
     (kernel : Matrix → Weights → Bool) (e : Expected) (g : G) (bytes : Bytes) : Option Unit := do
   let c ← read bytes
   let m ← select e.profile c.profile c.prepared
   authorize e.profile p g m
+  guard (m = .big_integers ∨ lifted c = false)
   let goal ← target p g m
   accept read canonical r kernel {e with profile := c.profile} goal bytes
 
@@ -263,10 +297,11 @@ theorem routed (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
     ∃ c : Cert, ∃ m goal bs, select e.profile c.profile c.prepared = some m ∧ target p g m = some goal ∧
       (e.profile = profile4 → p.contractCases g = true → m = .contracts) ∧
       (e.profile = profile4 → p.contractModels g = true → m = .models) ∧
+      (lifted c = true → m = .big_integers) ∧
       c.base = e.base ∧ c.id = e.id ∧ c.goal = e.goal ∧
       Accepted read canonical r kernel {e with profile := c.profile} goal bytes c bs := by
   simp only [replay, bind, Option.bind_eq_some_iff] at ok
-  obtain ⟨c,decoded,m,route,⟨⟩,guarded,goal,prepared,ok⟩ := ok
+  obtain ⟨c,decoded,m,route,⟨⟩,guarded,⟨⟩,products,goal,prepared,ok⟩ := ok
   obtain ⟨other,bs,checked⟩ := accepted _ _ _ _ _ _ _ ok
   have same : c = other := Option.some.inj (decoded.symm.trans checked.decoded)
   subst other
@@ -274,6 +309,9 @@ theorem routed (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
   have id := congrArg Expected.id checked.identity
   have statement := congrArg Expected.goal checked.identity
   obtain ⟨casesGuard,modelsGuard⟩ := (authorized _ _ _ _).mp guarded
-  exact ⟨c,m,goal,bs,route,prepared,casesGuard,modelsGuard,base,id,statement,checked⟩
+  have only : lifted c = true → m = .big_integers := by
+    intro uses
+    simpa [guard,uses] using products
+  exact ⟨c,m,goal,bs,route,prepared,casesGuard,modelsGuard,only,base,id,statement,checked⟩
 
 end NativeProof.EvidencePreparation

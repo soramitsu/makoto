@@ -10,14 +10,15 @@ pub(super) struct Shape {
     result: Node,
     inputs: Vec<Bounds>,
     outputs: Vec<Bounds>,
+    // The scale special case requires a single by-value u16 parameter.
+    channel: bool,
 }
 
-/// Search uses an unsigned offset from each scalar's minimum. Even the full
-/// i128 and u128 domains have a representable last offset.
+/// A search axis retains its exact type. Only finite machine-only searches
+/// translate to unsigned offsets, including the full u128 domain.
 pub(super) struct SearchShape {
     params: Vec<Node>,
-    // None denotes a boolean, displayed as a numeric coordinate.
-    axes: Vec<Option<IntTy>>,
+    pub(super) axes: Vec<Ty>,
 }
 
 const MAX_SEARCH_INPUTS: usize = 256;
@@ -33,7 +34,7 @@ impl SearchShape {
     pub(super) fn maxes(&self) -> Vec<u128> {
         self.axes
             .iter()
-            .map(|axis| axis.map_or(1, |ty| u128::MAX >> (128 - ty.bits())))
+            .map(|axis| machine_axis(axis).map_or(1, |ty| u128::MAX >> (128 - ty.bits())))
             .collect()
     }
 
@@ -49,7 +50,8 @@ impl SearchShape {
             .iter()
             .zip(row)
             .enumerate()
-            .map(|(i, (&axis, value))| {
+            .map(|(i, (ty, value))| {
+                let axis = machine_axis(ty);
                 offset(axis, value).ok_or_else(|| {
                     let ty = axis.map_or("bool", IntTy::name);
                     format!("coordinate {} needs an exact {ty} value, use decimal strings for large integers", i + 1)
@@ -60,7 +62,7 @@ impl SearchShape {
 
     pub(super) fn arguments(&self, row: &[u128]) -> Vec<Value> {
         assert_eq!(row.len(), self.axes.len());
-        let scalar = |i: usize, axis: Option<IntTy>| match axis {
+        let scalar = |i: usize, axis: &Ty| match machine_axis(axis) {
             None => Value::Bool(row[i] != 0),
             Some(IntTy::U128) => Value::int_big(row[i].into(), IntTy::U128),
             Some(ty) => {
@@ -75,16 +77,38 @@ impl SearchShape {
             .collect()
     }
 
+    pub(super) fn exact_arguments(&self, row: &[num_bigint::BigInt]) -> Vec<Value> {
+        let scalar = |i: usize, ty: &Ty| match ty {
+            Ty::Bool => Value::Bool(row[i] != num_bigint::BigInt::default()),
+            Ty::Int(t) => Value::int_big(row[i].clone(), *t),
+            Ty::BigInt | Ty::BigUint => Value::BigInt(Box::new(row[i].clone()), *ty == Ty::BigUint),
+            _ => unreachable!("validated numeric coordinate"),
+        };
+        self.params
+            .iter()
+            .map(|param| param.value(&scalar))
+            .collect()
+    }
+
     pub(super) fn display(&self, row: &[u128]) -> Vec<String> {
         assert_eq!(row.len(), self.axes.len());
         self.axes
             .iter()
             .zip(row)
-            .map(|(axis, &offset)| match axis {
+            .map(|(axis, &offset)| match machine_axis(axis) {
                 Some(ty) => (ty.min_big() + offset).to_string(),
                 None => offset.to_string(),
             })
             .collect()
+    }
+}
+
+// Source fitting and the fixed-width solver only receive bool and machine integers.
+fn machine_axis(ty: &Ty) -> Option<IntTy> {
+    match ty {
+        Ty::Bool => None,
+        Ty::Int(t) => Some(*t),
+        _ => unreachable!("non-machine coordinate in finite layout"),
     }
 }
 
@@ -116,12 +140,11 @@ fn offset(axis: Option<IntTy>, value: &Json) -> Option<u128> {
 /// original types instead, to keep all 128 bits of each coordinate.
 enum Layout<'a> {
     Fit(&'a mut Vec<Bounds>, usize),
-    Search(&'a mut Vec<Option<IntTy>>),
+    Search(&'a mut Vec<Ty>),
 }
 
 enum Node {
-    Bool(usize),
-    Int(usize, IntTy),
+    Scalar(usize, Ty),
     Array(Vec<Node>),
     Record {
         id: TypeId,
@@ -134,6 +157,55 @@ impl Shape {
     #[cfg(test)]
     fn new(p: &Program, teacher: FnId, target: FnId) -> Result<Self, String> {
         Self::with_inputs(p, teacher, target, None)
+    }
+
+    /// A labeled table declares one scalar parameter per input column. Makoto
+    /// represents a vector result as a fixed array of a single element type.
+    pub(super) fn scalars(
+        inputs: &[Option<IntTy>],
+        outputs: &[Option<IntTy>],
+    ) -> Result<Self, String> {
+        if !(1..=16).contains(&inputs.len()) || !(1..=8).contains(&outputs.len()) {
+            return Err("learning requires 1..=16 inputs and 1..=8 result coordinates".into());
+        }
+        if outputs.iter().any(|&ty| ty != outputs[0]) {
+            return Err("all output columns must have the same type".into());
+        }
+        let channel = inputs == [Some(IntTy::U16)] && outputs == [Some(IntTy::U8)];
+        if inputs
+            .iter()
+            .chain(outputs)
+            .flatten()
+            .any(|ty| ty.bits() > 32)
+        {
+            return Err("expected bool or an 8/16/32-bit integer".into());
+        }
+        let columns = |axes: &[Option<IntTy>]| {
+            let mut bounds = Vec::new();
+            let nodes = axes
+                .iter()
+                .map(|&axis| Node::fit_scalar(&mut bounds, axis))
+                .collect::<Vec<_>>();
+            (nodes, bounds)
+        };
+        let (params, inputs) = columns(inputs);
+        let (mut values, outputs) = columns(outputs);
+        let result = if values.len() == 1 {
+            values.remove(0)
+        } else {
+            Node::Array(values)
+        };
+        Ok(Self {
+            params,
+            result,
+            inputs,
+            outputs,
+            channel,
+        })
+    }
+
+    pub(super) fn is_channel(&self) -> bool {
+        self.channel
     }
 
     pub(super) fn with_inputs(
@@ -163,6 +235,10 @@ impl Shape {
             result,
             inputs: encoded.unwrap_or(inputs),
             outputs,
+            channel: b.params.len() == 1
+                && b.params[0].mode == ParamMode::Value
+                && b.locals[b.params[0].local.index()].ty == Ty::Int(IntTy::U16)
+                && b.ret == Ty::Int(IntTy::U8),
         })
     }
 
@@ -198,7 +274,7 @@ impl Shape {
 
     pub(super) fn arguments(&self, row: &[i64]) -> Vec<Value> {
         assert_eq!(row.len(), self.inputs.len());
-        let scalar = |i: usize, axis: Option<IntTy>| match axis {
+        let scalar = |i: usize, axis: &Ty| match machine_axis(axis) {
             None => Value::Bool(row[i] != 0),
             Some(ty) => Value::int(row[i].into(), ty),
         };
@@ -214,22 +290,81 @@ impl Shape {
         Ok(out)
     }
 
-    pub(super) fn expressions(&self, names: &[&str]) -> Vec<String> {
+    fn input_paths(
+        &self,
+        names: &[&str],
+        scalar: impl Fn(usize, &str, Option<IntTy>) -> String,
+    ) -> Vec<String> {
         assert_eq!(names.len(), self.params.len());
         let mut out = Vec::with_capacity(self.inputs.len());
         for (param, name) in self.params.iter().zip(names) {
-            param.expressions(name, &mut out);
+            param.paths(name, &scalar, &mut out);
         }
         out
     }
 
+    pub(super) fn expressions(&self, names: &[&str]) -> Vec<String> {
+        self.input_paths(names, |_, path, ty| match ty {
+            None => format!("(if {path} {{ 1i64 }} else {{ 0i64 }})"),
+            Some(_) => format!("({path} as i64)"),
+        })
+    }
+
+    pub(super) fn conditions(&self, names: &[&str], row: &[i64]) -> Vec<String> {
+        self.input_paths(names, |i, path, ty| match ty {
+            None if row[i] == 0 => format!("!{path}"),
+            None => path.to_owned(),
+            Some(_) => format!("{path} == {}", row[i]),
+        })
+    }
+
+    pub(super) fn output_paths(&self) -> Vec<String> {
+        let mut paths = Vec::with_capacity(self.outputs.len());
+        self.result
+            .paths("result", &|_, path, _| path.to_owned(), &mut paths);
+        paths
+    }
+
+    pub(super) fn literals(&self, row: &[i64], output: &[i64]) -> (Vec<String>, String) {
+        let literal = |value: i64, ty: Option<IntTy>| match ty {
+            None => (value != 0).to_string(),
+            Some(ty) => format!("{value}{ty}"),
+        };
+        let args = self
+            .params
+            .iter()
+            .map(|param| param.render(&|i, ty| literal(row[i], ty)))
+            .collect();
+        (args, self.result.render(&|i, ty| literal(output[i], ty)))
+    }
+
     pub(super) fn result(&self, leaves: &[String]) -> String {
         assert_eq!(leaves.len(), self.outputs.len());
-        self.result.render(leaves)
+        self.result.render(&|i, ty| match ty {
+            None => format!("({}) != 0", leaves[i]),
+            Some(t) => format!("({}) as {t}", leaves[i]),
+        })
     }
 }
 
 impl Node {
+    fn fit_scalar(bounds: &mut Vec<Bounds>, axis: Option<IntTy>) -> Self {
+        let index = bounds.len();
+        match axis {
+            None => {
+                bounds.push(Bounds { min: 0, max: 1 });
+                Self::Scalar(index, Ty::Bool)
+            }
+            Some(ty) => {
+                bounds.push(Bounds {
+                    min: ty.min() as i64,
+                    max: ty.max() as i64,
+                });
+                Self::Scalar(index, Ty::Int(ty))
+            }
+        }
+    }
+
     fn parameters(p: &Program, id: FnId, layout: &mut Layout<'_>) -> Result<Vec<Self>, String> {
         let f = p.func(id);
         f.params
@@ -265,25 +400,19 @@ impl Node {
             return Err("learning supports up to 32 levels of nesting".into());
         }
         let wide = matches!(layout, Layout::Search(_));
+        match (ty, &mut *layout) {
+            (Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint, Layout::Search(axes)) => {
+                axes.push(ty.clone());
+                return Ok(Self::Scalar(index, ty.clone()));
+            }
+            (Ty::Bool, Layout::Fit(bounds, _)) => return Ok(Self::fit_scalar(bounds, None)),
+            (Ty::Int(t), Layout::Fit(bounds, _)) if t.bits() <= 32 => {
+                return Ok(Self::fit_scalar(bounds, Some(*t)));
+            }
+            _ => {}
+        }
         let mut child = |t: &Ty| Self::read(p, t, module, layout, depth + 1);
         match ty {
-            Ty::Bool => {
-                match layout {
-                    Layout::Fit(bounds, _) => bounds.push(Bounds { min: 0, max: 1 }),
-                    Layout::Search(axes) => axes.push(None),
-                }
-                Ok(Self::Bool(index))
-            }
-            Ty::Int(t) if wide || t.bits() <= 32 => {
-                match layout {
-                    Layout::Fit(bounds, _) => bounds.push(Bounds {
-                        min: (*t).min() as i64,
-                        max: (*t).max() as i64,
-                    }),
-                    Layout::Search(axes) => axes.push(Some(*t)),
-                }
-                Ok(Self::Int(index, *t))
-            }
             Ty::Array(t, n) if *n != 0 => {
                 let items = (0..*n).map(|_| child(t)).collect::<Result<_, _>>()?;
                 Ok(Self::Array(items))
@@ -328,10 +457,9 @@ impl Node {
         }
     }
 
-    fn value(&self, scalar: &impl Fn(usize, Option<IntTy>) -> Value) -> Value {
+    fn value(&self, scalar: &impl Fn(usize, &Ty) -> Value) -> Value {
         match self {
-            Self::Bool(i) => scalar(*i, None),
-            Self::Int(i, t) => scalar(*i, Some(*t)),
+            Self::Scalar(i, t) => scalar(*i, t),
             Self::Array(items) => {
                 Value::Array(items.iter().map(|item| item.value(scalar)).collect())
             }
@@ -347,8 +475,8 @@ impl Node {
 
     fn flatten(&self, v: &Value, out: &mut Vec<i64>) -> Result<(), String> {
         match (self, v) {
-            (Self::Bool(_), Value::Bool(x)) => out.push(i64::from(*x)),
-            (Self::Int(_, t), Value::Int(x, ty)) if t == ty && t.contains(*x) => {
+            (Self::Scalar(_, Ty::Bool), Value::Bool(x)) => out.push(i64::from(*x)),
+            (Self::Scalar(_, Ty::Int(t)), Value::Int(x, ty)) if t == ty && t.contains(*x) => {
                 out.push(*x as i64)
             }
             (Self::Array(items), Value::Array(xs)) if items.len() == xs.len() => {
@@ -368,38 +496,41 @@ impl Node {
         Ok(())
     }
 
-    fn expressions(&self, path: &str, out: &mut Vec<String>) {
+    fn paths(
+        &self,
+        path: &str,
+        scalar: &impl Fn(usize, &str, Option<IntTy>) -> String,
+        out: &mut Vec<String>,
+    ) {
         match self {
-            Self::Bool(_) => out.push(format!("(if {path} {{ 1i64 }} else {{ 0i64 }})")),
-            Self::Int(..) => out.push(format!("({path} as i64)")),
+            Self::Scalar(i, ty) => out.push(scalar(*i, path, machine_axis(ty))),
             Self::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    item.expressions(&format!("{path}[{i}]"), out);
+                    item.paths(&format!("{path}[{i}]"), scalar, out);
                 }
             }
             Self::Record { fields, .. } => {
                 for (name, field) in fields {
-                    field.expressions(&format!("{path}.{name}"), out);
+                    field.paths(&format!("{path}.{name}"), scalar, out);
                 }
             }
         }
     }
 
-    fn render(&self, leaves: &[String]) -> String {
+    fn render(&self, scalar: &impl Fn(usize, Option<IntTy>) -> String) -> String {
         match self {
-            Self::Bool(i) => format!("({}) != 0", leaves[*i]),
-            Self::Int(i, t) => format!("({}) as {t}", leaves[*i]),
+            Self::Scalar(i, t) => scalar(*i, machine_axis(t)),
             Self::Array(items) => {
                 let values = items
                     .iter()
-                    .map(|item| item.render(leaves))
+                    .map(|item| item.render(scalar))
                     .collect::<Vec<_>>();
                 format!("[{}]", values.join(", "))
             }
             Self::Record { name, fields, .. } => {
                 let values = fields
                     .iter()
-                    .map(|(key, field)| format!("{key}: {}", field.render(leaves)))
+                    .map(|(key, field)| format!("{key}: {}", field.render(scalar)))
                     .collect::<Vec<_>>();
                 format!("{name} {{ {} }}", values.join(", "))
             }
@@ -425,6 +556,57 @@ mod tests {
 
     fn id(p: &Program, name: &str) -> FnId {
         FnId(p.fns.iter().position(|f| f.name.name == name).unwrap() as u32)
+    }
+
+    #[test]
+    fn labeled_arrays_replay_every_typed_observation_without_a_teacher() {
+        use super::super::{numeric::Numeric, Options};
+
+        let shape = Shape::scalars(&[None, Some(IntTy::I8)], &[Some(IntTy::I16); 2]).unwrap();
+        let args = "--examples data.json --as main::predict --architecture tree --max-error 0"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let fit = Numeric::from_examples(
+            shape,
+            vec![vec![0, -128], vec![1, -1], vec![0, 0], vec![1, 127]],
+            vec![vec![-128, 0], vec![-1, 1], vec![0, 0], vec![127, 1]],
+            &Options::parse(&args).unwrap().task,
+        )
+        .unwrap();
+        let choice = &fit.choices()[0];
+        let (rows, labels) = fit.observations().unwrap();
+        let first = fit.predict(&rows[0], choice).unwrap();
+        assert_eq!(first, labels[0]);
+        let (args, answer) = fit.shape().literals(&rows[0], &first);
+        assert_eq!(args, ["false", "-128i8"]);
+        assert_eq!(answer, "[-128i16, 0i16]");
+        assert_eq!(
+            fit.shape().conditions(&["flag", "x"], &rows[0]),
+            ["!flag", "x == -128"]
+        );
+        assert_eq!(fit.shape().output_paths(), ["result[0]", "result[1]"]);
+
+        let p = program(
+            "
+            fn predict(flag: bool, x: i8) -> [i16; 2] {
+                [x as i16, if flag { 1i16 } else { 0i16 }]
+            }
+            fn drift(flag: bool, x: i8) -> [i16; 2] {
+                [x as i16, if flag && x < 127 { 1i16 } else { 0i16 }]
+            }
+        ",
+        );
+        let report = fit.validate(&p, id(&p, "predict"), choice).unwrap();
+        assert_eq!(report["exact"], 4);
+        assert_eq!(report["sampling"], "examples");
+        assert_eq!(report["exhaustive"], false);
+        assert!(report.get("teacher_steps").is_none());
+        assert!(report["labels_digest"].is_string());
+        assert!(fit
+            .validate(&p, id(&p, "drift"), choice)
+            .unwrap_err()
+            .contains("row 3, output 1"));
     }
 
     #[test]
@@ -596,6 +778,32 @@ mod tests {
         assert_eq!(shape.outputs(), shape.inputs()[..4]);
         let mut expressions = shape.expressions(&["y", "z"]);
         assert_eq!(expressions.pop().unwrap(), "(z as i64)");
+        let row = [1, -128, 127, u32::MAX.into(), 512];
+        assert_eq!(
+            shape.conditions(&["y", "z"], &row),
+            [
+                "y.active",
+                "y.pair.coords[0] == -128",
+                "y.pair.coords[1] == 127",
+                "y.high == 4294967295",
+                "z == 512"
+            ]
+        );
+        assert_eq!(
+            shape.output_paths(),
+            [
+                "result.active",
+                "result.pair.coords[0]",
+                "result.pair.coords[1]",
+                "result.high"
+            ]
+        );
+        let (args, result) = shape.literals(&row, &row[..4]);
+        assert_eq!(args[0], result);
+        assert_eq!(
+            result,
+            "Data { active: true, pair: Pair { coords: [-128i8, 127i8] }, high: 4294967295u32 }"
+        );
         let reconstructed = shape.result(&expressions);
         let p = program(&declarations.replace("{ y }", &format!("{{ {reconstructed} }}")));
         let interp = Interpreter::new(&p).unwrap();
@@ -623,11 +831,15 @@ mod tests {
             fn positive(x: i8) -> i8 requires x > 0 { x }
             fn scalar(x: u8) -> u8 { x }
             fn shared(x: &u8) -> u8 { x }
+            fn value_channel(x: u16) -> u8 { 0 }
+            fn ref_channel(x: &u16) -> u8 { 0 }
         ",
         );
         let pair = |a, b| Shape::new(&p, id(&p, a), id(&p, b));
         assert!(pair("maximum", "maximum").is_ok());
         assert!(pair("scalar", "shared").is_err());
+        assert!(pair("value_channel", "value_channel").unwrap().is_channel());
+        assert!(!pair("ref_channel", "ref_channel").unwrap().is_channel());
         for name in [
             "too_many",
             "many_outputs",

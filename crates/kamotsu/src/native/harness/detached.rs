@@ -44,11 +44,12 @@ fn plain(p: &Program, v: &Value, fixture: bool) -> bool {
         // A record nested under a linear wrapper must not hide an
         // encoded host ID either. Plain non-linear results are unrestricted.
         Value::Int(n, _) if fixture => (-1..1 << 24).contains(n),
-        Value::Big(..) if fixture => false,
+        Value::Big(..) | Value::BigInt(..) if fixture => false,
         Value::Unit
         | Value::Bool(_)
         | Value::Int(..)
         | Value::Big(..)
+        | Value::BigInt(..)
         | Value::Enum(..)
         | Value::Option(None) => true,
     }

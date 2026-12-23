@@ -10,6 +10,9 @@ use seal::Route;
 use suffix::Job;
 use saturate::Label;
 use terms::Term;
+use provider::Receipt;
+use provision::Report;
+use uniform::Envelope;
 
 fn main() -> u8
     uses env, fs, io, alloc, time
@@ -2703,6 +2706,36 @@ fn terms_run(
     }
     pair_terms(&p, &keys, &pick, &a[0..n], &w, &mut t[0..m], &mut u[0..m], &mut idx, known)
 }
+// One shared promise about every provider can be checked without a
+// per-provider bank. This derives the numerical condition only. No
+// provider promise or deployed stack capacity is assumed here.
+fn envelope(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    paid: usize,
+    ghost need: int,
+    ghost peak: int,
+    ghost room: int,
+) -> Envelope
+    requires tight::certified(p, keys, pick, a, w, t, paid as int)
+    requires paid < usize::MAX
+    ensures result.ok && uniform::summary(pick, t, paid as int, result)
+    ensures 0 <= need && 0 <= peak && 0 <= room && room < usize::MAX
+        ==> uniform::accepts(result, need, peak, room)
+            == uniform::all_fit(p, pick, a, t, paid as int, need, peak, room)
+{
+    let e = uniform::scan(&pick, &t, paid);
+    proof {
+        if 0 <= need && 0 <= peak && 0 <= room && room < usize::MAX {
+            uniform::exact(p, keys, pick, a, w, t, paid as int, e, need, peak, room);
+        }
+    }
+    e
+}
 fn pair_terms(
     p: &[Port],
     keys: &[usize],
@@ -2721,7 +2754,22 @@ fn pair_terms(
     if x == usize::MAX || x != y {
         return false;
     }
-    if !totals_terms(&t, &u, &keys, &pick, known, x) {
+    let checked = review(&p, &keys, &pick, &a, &w, &t, x, &mut idx, 0, 0, 0, 0);
+    if !checked {
+        return false;
+    }
+    let shared = envelope(&p, &keys, &pick, &a, &w, &t, x, 0, 0, 0);
+    let scan = receipts(&p, &keys, &pick, &a, &w, &t, x, &mut idx, false);
+    let indexed = receipts(&p, &keys, &pick, &a, &w, &t, x, &mut idx, true);
+    if !scan.ok
+        || !indexed.ok
+        || scan.open != indexed.open
+        || scan.groups != indexed.groups
+        || scan.covered != indexed.covered
+        || scan.admitted != indexed.admitted {
+        return false;
+    }
+    if !totals_terms(&t, &u, &keys, &pick, known, x, indexed, shared) {
         return false;
     }
     let mut i = 0usize;
@@ -2746,6 +2794,8 @@ fn totals_terms(
     pick: &[usize],
     known: usize,
     paid: usize,
+    checked: Report,
+    shared: Envelope,
 ) -> bool
     uses io
 {
@@ -2758,6 +2808,7 @@ fn totals_terms(
     let mut heads = 0usize;
     let mut unknown = 0usize;
     let mut retained = 0usize;
+    let mut credit = usize::MAX;
     while i < n
         invariant i <= n && active <= i && heads <= i && unknown <= i
         decreases n - i
@@ -2771,6 +2822,9 @@ fn totals_terms(
             active = active + 1;
             if a.head == i {
                 heads = heads + 1;
+                if a.credit < credit {
+                    credit = a.credit;
+                }
                 if a.keep > retained {
                     retained = a.keep;
                 }
@@ -2781,6 +2835,37 @@ fn totals_terms(
         }
         i = i + 1;
     }
+    if checked.covered != 0
+        || checked.admitted != 0
+        || checked.open != active
+        || checked.groups != heads {
+        return false;
+    }
+    if !shared.ok
+        || shared.groups != heads
+        || shared.credit != credit
+        || shared.keep != retained
+        || shared.known != paid {
+        return false;
+    }
+    print_str("uniform ");
+    print_uint(shared.groups as u64);
+    print_str(" ");
+    print_uint(shared.credit as u64);
+    print_str(" ");
+    print_uint(shared.keep as u64);
+    print_str(" ");
+    print_uint(shared.known as u64);
+    println();
+    print_str("providers ");
+    print_uint(checked.groups as u64);
+    print_str(" ");
+    print_uint(checked.admitted as u64);
+    print_str(" ");
+    print_uint(checked.open as u64);
+    print_str(" ");
+    print_uint(checked.covered as u64);
+    println();
     print_str("requirements ");
     print_uint(active as u64);
     print_str(" ");
@@ -2840,3 +2925,148 @@ fn time_terms(
     println();
     total
 }
+// No provider programs accompany this projection. Prove the exact
+// caller constraints at an arbitrary head and test both admission
+// schedules with the largest nonsentinel room. A missing contract
+// must never turn into a zero-cost implementation.
+fn review(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    paid: usize,
+    index: &mut [usize],
+    ghost h: int,
+    ghost need: int,
+    ghost peak: int,
+    ghost room: int,
+) -> bool
+    ensures index.len() == old(index).len()
+    ensures result ==> tight::certified(p, keys, pick, a, w, t, paid as int)
+    ensures result && tight::head(pick, t, h) && peak >= 0
+        ==> tight::allowed(t[h], need, peak, room)
+            == tight::charges(p, pick, a, t, h, need, peak, room)
+{
+    let checked = tight::check(&p, &keys, &pick, &a, &w, &t, paid, &mut index);
+    if !checked {
+        return false;
+    }
+    proof {
+        if tight::head(pick, t, h) && peak >= 0 {
+            tight::exact(p, keys, pick, a, w, t, paid as int, h, need, peak, room);
+        }
+    }
+    let empty: [usize; 0] = [];
+    let bank: [Receipt; 0] = [];
+    let code: [Step; 0] = [];
+    let first = provider::check(
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        paid,
+        usize::MAX - 1,
+        &empty,
+        &bank,
+        &code,
+        &empty,
+        false,
+    );
+    let second = provider::check(
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        paid,
+        usize::MAX - 1,
+        &empty,
+        &bank,
+        &code,
+        &empty,
+        true,
+    );
+    !first && !second
+}
+fn separate_limits() -> bool {
+    let p = [
+        Port { owner: 0, slot: 0, kind: 3, depth: 24 },
+        Port { owner: 1, slot: 0, kind: 3, depth: 8 },
+    ];
+    let keys = [4usize, 4];
+    let pick = [usize::MAX; 2];
+    let a = [Entry { live: 96, via: 0 }, Entry { live: 8, via: 1 }];
+    let w: [Label; 0] = [];
+    let mut t = [Term { head: 0, keep: 120, credit: 8 }, Term { head: 0, keep: 16, credit: 8 }];
+    let mut idx = [usize::MAX; 2];
+    let checked = review(&p, &keys, &pick, &a, &w, &t, 0, &mut idx, 0, 8, 16, 136);
+    if !checked {
+        return false;
+    }
+    let e = envelope(&p, &keys, &pick, &a, &w, &t, 0, 8, 16, 136);
+    if !uniform::fits(e, 8, 16, 136)
+        || uniform::fits(e, 8, 16, 135)
+        || uniform::fits(e, 9, 16, 136) {
+        return false;
+    }
+    t[0] = Term { head: 0, keep: 121, credit: 8 };
+    let padded = review(&p, &keys, &pick, &a, &w, &t, 0, &mut idx, 0, 8, 16, 136);
+    !padded
+}
+example separate_limits() admits true;
+// The fixed input carries no authenticated provider programs.
+// Account for each original use even when full admission fails.
+fn receipts(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    index: &mut [usize],
+    fast: bool,
+) -> Report
+    ensures index.len() == old(index).len()
+    ensures result.ok ==> provision::accounted(t, index, result)
+{
+    let bank: [Receipt; 0] = [];
+    let code: [Step; 0] = [];
+    let depth: [usize; 0] = [];
+    provision::assess(
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        usize::MAX - 1,
+        &bank,
+        &code,
+        &depth,
+        &mut index,
+        fast,
+    )
+}
+fn uncovered(fast: bool) -> bool {
+    let p = [
+        Port { owner: 0, slot: 0, kind: 3, depth: 24 },
+        Port { owner: 1, slot: 0, kind: 3, depth: 8 },
+    ];
+    let keys = [4usize; 2];
+    let pick = [usize::MAX; 2];
+    let a = [Entry { live: 96, via: 0 }, Entry { live: 8, via: 1 }];
+    let w: [Label; 0] = [];
+    let t = [Term { head: 0, keep: 120, credit: 8 }, Term { head: 0, keep: 16, credit: 8 }];
+    let mut idx = [0usize; 2];
+    let r = receipts(&p, &keys, &pick, &a, &w, &t, 0, &mut idx, fast);
+    r.ok && r.groups == 1 && r.open == 2 && r.covered == 0 && r.admitted == 0
+}
+example uncovered(true) admits true;
+example uncovered(false) admits true;

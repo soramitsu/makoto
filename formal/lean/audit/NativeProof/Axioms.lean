@@ -174,6 +174,8 @@ run_cmd
   checkNativeProofAxioms `NativeProof.GoalConnectives.guarded
   checkNativeProofAxioms `NativeProof.WellFormedDomain.machine
   checkNativeProofAxioms `NativeProof.WellFormedDomain.domain
+  checkNativeProofAxioms `NativeProof.WellFormedDomain.big_integers
+  checkNativeProofAxioms `NativeProof.WellFormedDomain.big_slices
   checkNativeProofAxioms `NativeProof.CountdownProjection.projection_exact
   checkNativeProofAxioms `NativeProof.CountdownProjection.whole_input
   checkNativeProofAxioms `NativeProof.CountdownProjection.original_rank
@@ -475,10 +477,12 @@ run_cmd
       `NativeProof.SparseValues.clip, `NativeProof.SparseValues.write_valid, `NativeProof.SparseValues.clip_valid,
       `NativeProof.SparseValues.canonical, `NativeProof.SparseValues.element_guard, `NativeProof.SparseValues.reified,
       `NativeProof.GroundWord.word, `NativeProof.GroundWord.range, `NativeProof.GroundValues.arithmetic,
-      `NativeProof.GroundValues.exponent, `NativeProof.GroundValues.read_correct, `NativeProof.GroundValues.update_correct,
+      `NativeProof.GroundValues.exponent, `NativeProof.GroundValues.big_arithmetic, `NativeProof.GroundValues.big_comparison,
+      `NativeProof.GroundValues.read_correct, `NativeProof.GroundValues.update_correct,
       `NativeProof.GroundValues.slice_correct, `NativeProof.GroundValues.repeated_read, `NativeProof.GroundValues.repeated_slice,
       `NativeProof.GroundValues.representation_injective, `NativeProof.GroundValues.enumeration, `NativeProof.GroundValues.element_domain,
       `NativeProof.GroundValues.option_range, `NativeProof.GroundValues.option_witness, `NativeProof.GroundTerms.closed,
+      `NativeProof.GroundTerms.big_fold, `NativeProof.GroundTerms.big_claim,
       `NativeProof.RawGround.constructor_transfer, `NativeProof.RawGround.reify_host, `NativeProof.RawGround.reify_source,
       `NativeProof.RawGround.compiled_projection, `NativeProof.RawGround.raw_acceptance, `NativeProof.RawGround.lexical_walk,
       `NativeProof.RawGround.inferred_scopes, `NativeProof.RawGround.sorted_raw, `NativeProof.RawGround.closed_proposition,
@@ -559,7 +563,7 @@ run_cmd
     checkNativeProofAxioms n
 
 run_cmd
-  for i in [:77] do
+  for i in [:97] do
     checkNativeProofAxioms (Lean.Name.str `NativeProof.GroundCases ("observed" ++ toString i))
 
 run_cmd

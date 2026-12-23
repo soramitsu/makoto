@@ -123,6 +123,23 @@ pub fn validated_examples() {
     let obs = ukehi::enumerate_with(&checked.program, ukehi::Rules::V2).unwrap();
     assert_eq!(obs.ledger.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["text::hidden#s0"]);
     assert!(!compiler_accepts(obs.ledger));
+    // A called big integer output record is accepted without a body only.
+    for (i, unsigned) in [(Intrinsic::PrintBigInt, false), (Intrinsic::PrintBigUint, true)] {
+        let mut big = build::ProgramBuilder::new("ledger_audit").finish();
+        let record = FnId((big.fns.len() + 1) as u32);
+        let arg = Arg::Value(Operand::Const(ConstVal::BigInt { value: "0".into(), unsigned }));
+        let mut caller = function("shows",vec![
+            statement(StmtKind::Call { dst: None, callee: Callee::Fn(record), args: vec![arg], ghost_args: vec![] }),
+            Stmt { kind: StmtKind::Return {value:None}, site:Site(1), span:Span::DUMMY },
+        ]);
+        caller.effects = vec![Effect::Io];
+        big.fns.push(caller);
+        big.fns.push(build::intrinsic_func(i));
+        let obligations = ukehi::enumerate_with(&big, ukehi::Rules::V2).expect("exact big integer output record");
+        assert!(compiler_accepts(obligations.ledger));
+        big.fns[record.index()].body = Some(vec![inline(0)]);
+        assert!(ukehi::enumerate_with(&big, ukehi::Rules::V2).is_err());
+    }
     let mut required = p.clone();
     required.fns[0].body = Some(vec![inline(0)]);
     assert!(ukehi::enumerate(&required).is_err());

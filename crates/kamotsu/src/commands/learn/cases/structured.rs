@@ -118,7 +118,10 @@ fn attributed_graphs_learn_both_projections_and_reject_misaligned_rows() {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let teacher = function(p, &opts.item, &opts.task).unwrap();
+        let Source::Teacher(name) = &opts.source else {
+            unreachable!()
+        };
+        let teacher = function(p, name, &opts.task).unwrap();
         let target = function(p, &opts.target, &opts.task).unwrap();
         Structured::train(p, teacher, target, &opts.task)
     };

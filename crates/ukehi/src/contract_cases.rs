@@ -61,6 +61,7 @@ fn literal(p: &Program, v: &Value, ty: &Ty, span: Span) -> R<Term> {
             }
         }
         (Ty::Int(_), _) => Term::Int(v.as_big().ok_or_else(err)?.0),
+        (Ty::BigInt | Ty::BigUint, Value::BigInt(n, _)) => Term::Int((**n).clone()),
         (Ty::Array(t, _) | Ty::Slice(t), Value::Array(xs)) => {
             if xs.len() >= 16 && xs.iter().all(|x| x == &xs[0]) {
                 return Ok(app(

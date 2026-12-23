@@ -1,0 +1,196 @@
+use frontier::Port;
+use frontier::Entry;
+use saturate::Label;
+use terms::Term;
+
+/// A residual term at its representative row.
+pub spec fn head(pick: Seq<usize>, out: Seq<Term>, h: int) -> bool {
+    0 <= h && h < out.len() && h < pick.len() && pick[h] == usize::MAX && out[h].head == h
+}
+pub spec fn member(pick: Seq<usize>, out: Seq<Term>, h: int, i: int) -> bool {
+    0 <= i && i < out.len() && i < pick.len() && pick[i] == usize::MAX && out[i].head == h
+}
+pub spec fn realized(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    i: int,
+    low: bool,
+) -> bool {
+    if i < 0 || i >= p.len() || h < 0 || h >= out.len() {
+        false
+    } else {
+        member(pick, out, h, i)
+            && p[i].owner < a.len()
+            && (if low {
+                p[i].depth == out[h].credit
+            } else {
+                a[p[i].owner].live as int + p[i].depth == out[h].keep
+            })
+    }
+}
+spec fn seen(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    n: int,
+    low: bool,
+) -> bool
+    decreases n
+{
+    if n <= 0 {
+        false
+    } else {
+        seen(p, pick, a, out, h, n - 1, low) || realized(p, pick, a, out, h, n - 1, low)
+    }
+}
+pub spec fn attained(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    low: bool,
+) -> bool {
+    forall |h in 0..p.len()| noted(p, pick, a, out, h, low)
+}
+pub spec fn located(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    idx: Seq<usize>,
+    low: bool,
+) -> bool {
+    p.len() == idx.len() && (forall |h in 0..idx.len()| pointed(p, pick, a, out, idx, h, low))
+}
+pub spec fn certified(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+) -> bool {
+    p.len() == keys.len()
+        && p.len() == pick.len()
+        && p.len() == out.len()
+        && (forall |i in 0..p.len()| terms::covered(p, keys, pick, a, w, out, known, i))
+        && attained(p, pick, a, out, true)
+        && attained(p, pick, a, out, false)
+}
+pub spec fn allowed(t: Term, need: int, peak: int, room: int) -> bool {
+    need <= t.credit && t.keep as int + peak <= room
+}
+spec fn charged(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    i: int,
+    need: int,
+    peak: int,
+    room: int,
+) -> bool {
+    if i < 0 || i >= p.len() {
+        false
+    } else {
+        member(pick, out, h, i)
+            ==> p[i].owner < a.len()
+                && need <= p[i].depth
+                && frontier::fits(p[i], a[p[i].owner].live as int, peak, room)
+    }
+}
+pub spec fn charges(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    need: int,
+    peak: int,
+    room: int,
+) -> bool {
+    forall |i in 0..p.len()| charged(p, pick, a, out, h, i, need, peak, room)
+}
+
+/// For each head, store a use realizing its credit (low=true)
+/// or keep (low=false). This checks equality witnesses only.
+pub fn witness(
+    p: &[Port],
+    pick: &[usize],
+    a: &[Entry],
+    out: &[Term],
+    index: &mut [usize],
+    low: bool,
+) -> bool
+    ensures index.len() == old(index).len()
+    ensures result ==> located(p, pick, a, out, index, low) && attained(p, pick, a, out, low);
+example witness([], [], [], [], [] => [], true) admits true;
+example witness([], [], [], [], [0] => [0], false) forbids true;
+
+/// Check coverage first. Reuse the scratch for the two extrema.
+/// On success index retains the keep witnesses.
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+) -> bool
+    ensures index.len() == old(index).len()
+    ensures result
+        ==> known < usize::MAX
+            && certified(p, keys, pick, a, w, out, known as int)
+            && located(p, pick, a, out, index, false);
+example check([], [], [], [], [], [], 0, [] => []) admits true;
+example check([], [1], [], [], [], [], 0, [] => []) forbids true;
+
+/// Repeated-scan reference with the same acceptance obligations.
+pub fn reference(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+) -> bool
+    ensures index.len() == old(index).len()
+    ensures result
+        ==> known < usize::MAX
+            && certified(p, keys, pick, a, w, out, known as int)
+            && located(p, pick, a, out, index, false);
+example reference([], [], [], [], [], [], 0, [] => []) admits true;
+example reference([], [], [], [], [], [], usize::MAX, [] => []) forbids true;
+spec fn noted(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    j: int,
+    low: bool,
+) -> bool {
+    head(pick, out, j) ==> seen(p, pick, a, out, j, p.len(), low)
+}
+spec fn pointed(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    idx: Seq<usize>,
+    j: int,
+    low: bool,
+) -> bool {
+    head(pick, out, j)
+        ==> (0 <= j && j < idx.len() && realized(p, pick, a, out, j, idx[j] as int, low))
+}

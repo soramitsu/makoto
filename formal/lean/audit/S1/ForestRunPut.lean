@@ -9,7 +9,7 @@ open Chain (Ends spanOf)
 open Loans
 
 variable {s out : Frame} {ns : List Nat} {a : Roots} {g : Call} {b : Arg}
-  {dst k slot n : Nat} {x : Int} {v : Value}
+  {dst k slot n : Nat} {layout : Layout} {x : Int} {v : Value}
 
 def Call.changed (g : Call) (k : Nat) (x : Int) (a : Roots) : Roots :=
   fun r => if r = g.a.root then
@@ -37,25 +37,25 @@ private theorem restore_one {xs : List Value} (root : s b.root = some (.array xs
   rw [Range.put_first good lt] at done
   exact done
 
-theorem finish_ok (base : State ns s a) (ok : Checked g s dst k)
+theorem finish_ok (base : State ns s a) (ok : Checked g s dst k layout)
     (ord : g.Bounded ns.length) (fit : g.Fits ns k)
     (retA : out 0 = some (.array ((g.a.view a k).set 0 v)))
     (retC : out 2 = some (.array ((g.c.view a k).set 0 (.num .u8 x))))
     (live : v.allowed .read = true) :
-    Mixed.finish (g.plan dst) s out .unit = some (g.back s a k v x) := by
+    Mixed.finish (g.arranged dst layout) s out .unit = some (g.back s a k v x) := by
   obtain ⟨la,_,lc,_,ac,_⟩ := ord
   have liveA := allowed_all_iff.mpr (Chain.allowed_set (k := 0)
     (allowed_all_iff.mp (Arg.view_live la base k)) live)
   have liveC := allowed_all_iff.mpr (Chain.allowed_set (k := 0) (v := .num .u8 x)
     (allowed_all_iff.mp (Arg.view_live lc base k)) rfl)
-  have available : Mixed.returned (g.plan dst) out = true := by
-    simp [Mixed.returned,Call.plan,readSlot,retA,retC,Value.allowed,liveA,liveC,guard]
+  have available : Mixed.returned (g.arranged dst layout) out = true := by
+    simp [Mixed.returned,Call.arranged,readSlot,retA,retC,Value.allowed,liveA,liveC,guard]
   have p := base.root _ la.1
   have r := base.root _ lc.1
   have first := restore_one (b := g.a) p ok.first fit.1.1
     (by rw [base.len _ la.1]; exact fit.1.2) retA
-  let tail := (g.plan dst).loans.drop 1
-  have back : restore out (g.plan dst).loans s = some (g.back s a k v x) :=
+  let tail := (g.arranged dst layout).loans.drop 1
+  have back : restore out (g.arranged dst layout).loans s = some (g.back s a k v x) :=
     (restore_append tail first).trans
       (restore_one (b := g.c) ((slot_frame s _ ac.symm).trans r)
         ⟨index_preserved (index_ne_array p ok.third.1) ok.third.1 _,
@@ -85,12 +85,12 @@ private theorem back_ok (base : State ns s a) (ord : g.Bounded ns.length)
     exact ⟨base.root _ lt,base.len _ lt,base.typed _ lt⟩
   exact ⟨fun j lt => (each j lt).1,fun j lt => (each j lt).2.1,fun j lt => (each j lt).2.2⟩
 
-theorem invoke_ok (base : State ns s a) (checked : Checked g s dst k)
+theorem invoke_at (base : State ns s a) (checked : Checked g s dst k layout)
     (box : s (dst+1) = some (.box (.num .u8 x))) (far : ns.length ≤ dst)
     (ord : g.Bounded ns.length) (fit : g.Fits ns k) (small : Ty.u8.Fits x) :
-    ∃ t entry out, Chain.invoke (g.plan dst) s = some t ∧
-      Mixed.prepare s (g.plan dst) = some (Mixed.caller s (g.plan dst),entry) ∧
-      Chain.put entry = some out ∧ Mixed.finish (g.plan dst) (Mixed.caller s (g.plan dst)) out .unit =
+    ∃ t entry out, Chain.invoke (g.arranged dst layout) s = some t ∧
+      Mixed.prepare s (g.arranged dst layout) = some (Mixed.caller s (g.arranged dst layout),entry) ∧
+      Chain.put entry = some out ∧ Mixed.finish (g.arranged dst layout) (Mixed.caller s (g.arranged dst layout)) out .unit =
         some t ∧ entry 3 = some (.box (.num .u8 x)) ∧ out 3 = none ∧ out 1 = entry 1 ∧
       State ns t (g.changed k x a) ∧ (∀ j, ns.length ≤ j → j ≠ dst+1 → t j = s j) ∧
       t (dst+1) = none := by
@@ -104,7 +104,7 @@ theorem invoke_ok (base : State ns s a) (checked : Checked g s dst k)
   obtain ⟨o,ran,resA,same,resC,gone⟩ := Chain.put_ok p q r b (Arg.view_live la base k)
     (Arg.view_live lb base k) (Arg.view_live lc base k) (Arg.view_size la base fit.1)
     (Arg.view_size lc base fit.2.2) (Chain.part_first low upper) ((base.typed _ lb.1).live .copy _ found)
-  have caller := base.saved far g
+  have caller := base.saved (layout := layout) far g
   have back := finish_ok caller checked.saved ord fit resA resC
     ((base.typed _ lb.1).live .read _ found)
   have ha := la.1
@@ -114,5 +114,18 @@ theorem invoke_ok (base : State ns s a) (checked : Checked g s dst k)
   · intro j gt off
     rw [Call.back,slot_frame _ _ (by omega),slot_frame _ _ (by omega),saved,if_neg (Ne.symm off)]
   · rw [Call.back,slot_frame _ _ (by omega),slot_frame _ _ (by omega),saved,if_pos rfl]
+
+theorem invoke_ok (base : State ns s a) (checked : Checked g s dst k)
+    (box : s (dst+1) = some (.box (.num .u8 x))) (far : ns.length ≤ dst)
+    (ord : g.Bounded ns.length) (fit : g.Fits ns k) (small : Ty.u8.Fits x) :
+    ∃ t entry out, Chain.invoke (g.plan dst) s = some t ∧
+      Mixed.prepare s (g.plan dst) = some (Mixed.caller s (g.plan dst),entry) ∧
+      Chain.put entry = some out ∧ Mixed.finish (g.plan dst) (Mixed.caller s (g.plan dst)) out .unit =
+        some t ∧ entry 3 = some (.box (.num .u8 x)) ∧ out 3 = none ∧ out 1 = entry 1 ∧
+      State ns t (g.changed k x a) ∧ (∀ j, ns.length ≤ j → j ≠ dst+1 → t j = s j) ∧
+      t (dst+1) = none :=
+  by
+    rw [show g.plan dst = g.arranged dst .padded from rfl]
+    exact invoke_at base checked box far ord fit small
 
 end Makoto.S1.Forest

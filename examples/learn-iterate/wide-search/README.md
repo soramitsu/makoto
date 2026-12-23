@@ -16,11 +16,43 @@ does not recover original names, unreachable states, or the dynamics of
 other starts. A fit is one explanation. Other fits can disagree on the
 next reading.
 
+For a polynomial-time first pass, use [layered search](layer/README.md).
+It includes the [wide-window solver](free/README.md), which proves an
+exact result when each positive window is wide enough to reach every
+learned emission. With mixed windows a merge can lose distinctions.
+[Fixing one gap at a time](layer/split/README.md) can resolve more
+of these cases in polynomial time.
+[`probe::learn`](layer/split/probe/README.md) combines both passes
+with two short searches whose total budget grows linearly with the
+log length. For uncertain gaps wider than the log, use
+[`capped::learn`](layer/split/probe/capped/README.md) with those
+same buffers. It examines at most C delays per gap for C states.
+If C disjoint readings force every state to be used, try
+[`bands::learn`](layer/bands/README.md) to split a noisy reading.
+For logs with several hidden pairs, [`blocks::learn`](layer/blocks/README.md)
+tries a minimum cycle in quadratic time using L scratch indices.
+[`pairs::learn`](layer/split/probe/capped/pairs/README.md) tries
+that construction, the one-gap solver, then a second gap selected
+separately in each branch. Supply a second L-row scratch log.
+When later readings constrain earlier arrivals, [`phase::attempt`](layer/phase/README.md)
+propagates exact-run alignments and computes reachable suffixes
+backward. [`phase::learn`](layer/phase/README.md) retries with
+`pairs::learn` if that cycle construction remains inconclusive.
+When disjoint readings are several fixed delays apart, use
+[`stride::excludes`](layer/stride/README.md) to test all periods
+through the cap in O(L C) time. `stride::learn` also tries a
+transient prefix and falls back to the two-window solver.
+[The superstring reduction](superstring/README.md) explains why a
+general exact polynomial guarantee would imply P = NP.
+
 For a proof that no smaller model fits or that a whole cap is
-infeasible, use [certified joint search](complete/README.md). It
-retains an independently checked record of rejected branches.
-Its [state lower bound](packing/README.md) and [delay reduction](window/README.md)
-are also available as separate native Makoto libraries.
+infeasible, [linear-space joint search](stream/README.md) can
+explore unresolved branches up to a caller-specified budget.
+[Cycle elimination and replay](stream/replay/README.md) can also check
+an existing fit from any solver. The [tape solver](complete/README.md)
+retains individual reasons for rejection. All three support unknown
+delays. The [packing bound](packing/README.md), [unit-gap bound](unit/README.md)
+and [delay reduction](window/README.md) are separate native Makoto libraries.
 
 ## Example
 

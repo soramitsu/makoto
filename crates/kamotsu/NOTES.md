@@ -92,8 +92,10 @@ replay. The producer rebinds a candidate to the current base, obligation ID and 
 goal digest before the normal checker decides whether to accept it. Independent
 verification reads only the supplied evidence and checks its bindings unchanged.
 Writers publish accepted evidence atomically. After writes, Kamotsu reclaims the
-oldest published witnesses above the byte budget, skipping active keys. The default
-budget is 256 MiB and `KAMOTSU_WITNESS_CACHE_BYTES` overrides it.
+oldest published witnesses above the byte budget, skipping active keys. A pass reads
+every entry of the store, so passes start at least an hour apart, and a run never
+waits for one in another process. The store can exceed the budget between passes. The
+default budget is 256 MiB and `KAMOTSU_WITNESS_CACHE_BYTES` overrides it.
 
 Each release stages a fresh generation under `kamotsu/staging/` and authenticates
 any source sidecar. Under the writer lock, Kamotsu compares any existing

@@ -1,0 +1,155 @@
+// A receipt can be used only at its designated head. The second
+// direction uses the per-port promise from check, including aliases.
+pub lemma unique(
+    t: Seq<Term>,
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    index: Seq<usize>,
+    bank: Seq<Receipt>,
+    room: int,
+    i: int,
+    j: int,
+)
+    requires 0 <= i && i < bank.len() && 0 <= j && j < bank.len()
+    requires used(p, keys, pick, t, index, bank[i], i, room)
+        && used(p, keys, pick, t, index, bank[j], j, room)
+    requires bank[i].head == bank[j].head
+    ensures i == j
+{}
+
+pub lemma extract(
+    x: Port,
+    key: int,
+    i: int,
+    h: int,
+    a: Seq<Entry>,
+    index: Seq<usize>,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+    room: int,
+)
+    requires ready(x, key, i, h, a, index, bank, room)
+    requires forall |j in 0..bank.len()| sealed(c, d, bank[j])
+    ensures 0 <= h && h <= i && h < index.len() && index[h] < bank.len() && x.owner < a.len()
+    ensures sealed(c, d, bank[index[h]]) && applies(x, bank[index[h]], a[x.owner].live as int, room)
+    ensures bank[index[h]].head == h && bank[index[h]].key == key
+{
+    let j = index[h] as int;
+    assert 0 <= j && j < bank.len();
+    assert sealed(c, d, bank[j]);
+}
+
+lemma at(c: Seq<Step>, d: Seq<usize>, g: Receipt, i: int)
+    requires sealed(c, d, g) && 0 <= i && i < g.len
+    ensures row(c, d, g, i)
+{}
+lemma last(c: Seq<Step>, d: Seq<usize>, g: Receipt, i: int)
+    requires sealed(c, d, g) && 0 <= i && i < g.len && d[g.first as int + i] < usize::MAX
+    ensures safe(c[g.first as int + i], d[g.first as int + i] as int, g)
+    ensures linked(c, d, g, i)
+{
+    at(c, d, g, i);
+}
+lemma advance(c: Seq<Step>, d: Seq<usize>, g: Receipt, i: int, j: int)
+    requires layout(g, c.len()) && c.len() == d.len() && 0 <= i && i < g.len && 0 <= j
+    requires linked(c, d, g, i)
+    requires span::edge(c[g.first as int + i], i, j)
+    ensures j < g.len
+    ensures d[g.first as int + j]
+        == d[g.first as int + i] as int + span::delta(c[g.first as int + i])
+{
+    let x = c[g.first as int + i];
+    if x.kind == 1 || x.kind == 2 {
+        assert span::delta(x) == 0;
+    }
+}
+lemma travel(c: Seq<Step>, g: Receipt, h: Seq<usize>, n: int, a: int)
+    requires layout(g, c.len()) && 1 <= a && a < n && n <= h.len()
+    requires forall |i in 1..n|
+        h[i - 1] < g.len && span::edge(c[g.first as int + h[i - 1]], h[i - 1] as int, h[i] as int)
+    ensures h[a - 1] < g.len
+        && span::edge(c[g.first as int + h[a - 1]], h[a - 1] as int, h[a] as int)
+{}
+
+lemma progress(c: Seq<Step>, g: Receipt, h: Seq<usize>, sp: Seq<int>, n: int, a: int)
+    requires layout(g, c.len()) && 1 <= a && a < n && n <= h.len() && n <= sp.len()
+    requires forall |i in 1..n|
+        h[i - 1] < g.len && sp[i] == sp[i - 1] + span::delta(c[g.first as int + h[i - 1]])
+    ensures h[a - 1] < g.len && sp[a] == sp[a - 1] + span::delta(c[g.first as int + h[a - 1]])
+{}
+// For any finite execution, the actual depth before its last
+// instruction is the checked label, even after arbitrarily many loops.
+pub lemma prefix(c: Seq<Step>, d: Seq<usize>, g: Receipt, h: Seq<usize>, sp: Seq<int>, n: int)
+    requires sealed(c, d, g) && 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 1..n|
+        h[i - 1] < g.len && span::edge(c[g.first as int + h[i - 1]], h[i - 1] as int, h[i] as int)
+    requires n <= sp.len() && sp[0] == 0
+    requires forall |i in 1..n|
+        h[i - 1] < g.len && sp[i] == sp[i - 1] + span::delta(c[g.first as int + h[i - 1]])
+    ensures h[n - 1] < g.len
+    ensures sp[n - 1] == d[g.first as int + h[n - 1]]
+    ensures safe(c[g.first as int + h[n - 1]], sp[n - 1], g)
+    decreases n
+{
+    let j = h[n - 1] as int;
+    if n > 1 {
+        prefix(c, d, g, h, sp, n - 1);
+        let i = h[n - 2] as int;
+        assert i < g.len;
+        assert safe(c[g.first as int + i], sp[n - 2], g);
+        assert d[g.first as int + i] < usize::MAX;
+        travel(c, g, h, n, n - 1);
+        last(c, d, g, i);
+        advance(c, d, g, i, j);
+        progress(c, g, h, sp, n, n - 1);
+        assert sp[n - 1] == sp[n - 2] + span::delta(c[g.first as int + i]);
+    }
+    assert j < g.len;
+    assert d[g.first as int + j] == sp[n - 1];
+    assert d[g.first as int + j] < usize::MAX;
+    last(c, d, g, j);
+}
+
+// Both adjacent SPs fit. Every modeled access lies in the provider's
+// current reservation or in the credited part of this caller's frame.
+pub lemma compose(x: Port, g: Receipt, live: int, room: int, incoming: int, op: Step, before: int)
+    requires applies(x, g, live, room) && safe(op, before, g)
+    requires 0 <= incoming && incoming <= live
+    ensures 0 <= before && incoming + x.depth + before <= room
+    ensures 0 <= before + span::delta(op) && incoming + x.depth + before + span::delta(op) <= room
+    ensures op.bytes <= x.depth + before || op.bytes <= x.depth + before + span::delta(op)
+    ensures !span::external(op)
+    ensures op.kind == 6 ==> before == 0 && before + span::delta(op) == 0 && frontier::may_return(x)
+{}
+
+// An absent or misaddressed receipt excludes successful admission for
+// each particular unresolved use, even if all other groups are closed.
+pub lemma absent(
+    x: Port,
+    key: int,
+    pick: int,
+    i: int,
+    h: int,
+    a: Seq<Entry>,
+    index: Seq<usize>,
+    bank: Seq<Receipt>,
+    room: int,
+)
+    requires bank.len() == 0 && pick == usize::MAX
+    ensures !proper(x, key, pick, i, h, a, index, bank, room)
+{}
+pub lemma missing(
+    x: Port,
+    key: int,
+    i: int,
+    h: int,
+    a: Seq<Entry>,
+    index: Seq<usize>,
+    bank: Seq<Receipt>,
+    room: int,
+)
+    requires 0 <= h && (h >= index.len() || index[h] >= bank.len() || bank[index[h]].head != h)
+    ensures !ready(x, key, i, h, a, index, bank, room)
+{}

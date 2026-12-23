@@ -2,12 +2,18 @@
 //! checker and interpreter on the published library without its fit report.
 
 mod common;
+#[path = "learn/automatic.rs"]
+mod automatic;
+#[path = "learn/warm_start.rs"]
+mod warm_start;
 #[path = "learn/bit_tree.rs"]
 mod bit_tree;
 #[path = "learn/counts.rs"]
 mod counts;
 #[path = "learn/equivalence_modes.rs"]
 mod equivalence_modes;
+#[path = "learn/exact.rs"]
+mod exact;
 #[path = "learn/feature_graphs.rs"]
 mod feature_graphs;
 #[path = "learn/fold_extra.rs"]

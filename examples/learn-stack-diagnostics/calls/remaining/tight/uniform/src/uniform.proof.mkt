@@ -1,0 +1,132 @@
+lemma skip(pick: Seq<usize>, out: Seq<Term>, i: int, e: Envelope)
+    requires prefix(pick, out, i, e) && i < out.len() && !tight::head(pick, out, i)
+    ensures prefix(pick, out, i + 1, e)
+{
+    assert forall |h in 0..i + 1| covers(pick, out, h, e) by {
+        if h < i {
+            assert covers(pick, out, h, e);
+        } else {
+            assert h == i;
+        }
+    };
+}
+lemma include(pick: Seq<usize>, out: Seq<Term>, i: int, e: Envelope, x: Envelope)
+    requires prefix(pick, out, i, e) && tight::head(pick, out, i)
+    requires x.groups == e.groups as int + 1
+    requires x.credit <= e.credit && x.credit <= out[i].credit && x.keep >= out[i].keep
+    requires x.keep >= e.keep
+    requires (x.low == i && x.credit == out[i].credit)
+        || (e.groups > 0 && x.low == e.low && x.credit == e.credit)
+    requires (x.high == i && x.keep == out[i].keep)
+        || (e.groups > 0 && x.high == e.high && x.keep == e.keep)
+    ensures prefix(pick, out, i + 1, x)
+{
+    assert witness(pick, out, i + 1, x);
+    assert forall |h in 0..i + 1| covers(pick, out, h, x) by {
+        if h < i {
+            assert covers(pick, out, h, e);
+        } else {
+            assert h == i;
+        }
+    };
+}
+lemma cover_at(pick: Seq<usize>, out: Seq<Term>, h: int, e: Envelope)
+    requires 0 <= h && h < out.len() && prefix(pick, out, out.len(), e)
+    ensures covers(pick, out, h, e)
+{
+    assert covers(pick, out, h, e);
+}
+lemma group_at(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    known: int,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires 0 <= h && h < out.len() && all_fit(p, pick, a, out, known, need, peak, room)
+    ensures group(p, pick, a, out, h, need, peak, room)
+{
+    assert group(p, pick, a, out, h, need, peak, room);
+}
+// Use a uniform guarantee at any one head, including every alias.
+// A provider requiring less credit or using less stack is covered too.
+pub lemma apply(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    e: Envelope,
+    h: int,
+    need: int,
+    peak: int,
+    room: int,
+    actual_need: int,
+    actual_peak: int,
+)
+    requires tight::certified(p, keys, pick, a, w, out, known) && summary(pick, out, known, e)
+    requires tight::head(pick, out, h) && accepts(e, need, peak, room)
+    requires 0 <= actual_need && actual_need <= need && 0 <= actual_peak && actual_peak <= peak
+    ensures tight::charges(p, pick, a, out, h, actual_need, actual_peak, room)
+{
+    cover_at(pick, out, h, e);
+    tight::exact(p, keys, pick, a, w, out, known, h, actual_need, actual_peak, room);
+}
+// If every head meets a common charge, that includes the two
+// (possibly different) heads attaining the extrema.
+lemma from_all(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    h: int,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires tight::certified(p, keys, pick, a, w, out, known) && 0 <= peak
+    requires tight::head(pick, out, h) && all_fit(p, pick, a, out, known, need, peak, room)
+    ensures tight::allowed(out[h], need, peak, room)
+{
+    group_at(p, pick, a, out, h, known, need, peak, room);
+    tight::exact(p, keys, pick, a, w, out, known, h, need, peak, room);
+}
+// Exact for one common pair of numerical charges. The charges do
+// not establish the behavior of an external provider.
+pub lemma exact(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    e: Envelope,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires tight::certified(p, keys, pick, a, w, out, known) && summary(pick, out, known, e)
+    requires 0 <= need && 0 <= peak && 0 <= room && room < usize::MAX
+    ensures accepts(e, need, peak, room) == all_fit(p, pick, a, out, known, need, peak, room)
+{
+    if accepts(e, need, peak, room) {
+        assert forall |h in 0..out.len()| group(p, pick, a, out, h, need, peak, room) by {
+            if tight::head(pick, out, h) {
+                apply(p, keys, pick, a, w, out, known, e, h, need, peak, room, need, peak);
+            }
+        };
+    } else if all_fit(p, pick, a, out, known, need, peak, room) && e.groups > 0 {
+        from_all(p, keys, pick, a, w, out, known, e.low as int, need, peak, room);
+        from_all(p, keys, pick, a, w, out, known, e.high as int, need, peak, room);
+    }
+}

@@ -17,7 +17,8 @@ flags, while the Core declarations, the interpreter functions, the initializatio
 to that text requires review of the model. The semantics itself is not
 extracted. Shape controls check that changes no flag recognizes are detected.
 The rules-1 gate rejects 0.2-only nodes, such as payload pattern binders,
-breaks, drops and concurrent operations, outside the modeled semantics.
+breaks, drops, concurrent operations and arbitrary-precision integers, outside
+the modeled semantics. The gate's type and operand checks are pinned with it.
 """
 import argparse
 import hashlib
@@ -39,7 +40,10 @@ ITEMS = {
     'ukehi/src/symex.rs': ['modified_set', 'while_', 'alloc_at', 'alloc'],
     'ukehi/src/names.rs': ['version'],
     'ukehi/src/enumerate.rs': ['enumerate', 'enumerate_with', 'admit'],
-    'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'program', 'args', 'place', 'block', 'stmt'],
+    'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'ty', 'program', 'operand', 'args', 'place',
+                             'block', 'stmt'],
+    # BigInt and BigUint are Copy scalars of the 0.2 carrier set.
+    'makoto-core/src/ty.rs': ['is_02_head', 'mentions_02'],
     'makoto-core/src/exec.rs': ['StmtKind', 'SwitchArm', 'Pattern', 'Rvalue', 'Operand', 'Place', 'Arg',
                                 'GhostKind', 'GhostArm', 'StmtKind::is_02', 'Rvalue::is_02', 'Intrinsic::is_02',
                                 'Proj', 'Proj::is_02'],
@@ -48,19 +52,20 @@ ITEMS = {
                                         'operand', 'mismatch', 'stmt', 'loop_round'],
     # The interpreter now runs blocks on a stack of continuations. Include
     # both operand paths, scratch and shared loans and the commit of writes.
+    # big_constant has no frame argument, so it cannot write a caller slot.
     'makoto-interp/src/exec.rs': ['switch_matches', 'enter', 'run_frames', 'loop_step', 'operand',
                                   'operand_slot', 'slot_value', 'bind_arguments', 'borrow_place', 'project',
                                   'read_place', 'write_place',
-                                  'rvalue', 'stmt', 'bind_args', 'complete_call', 'call', 'intrinsic',
+                                  'rvalue', 'big_constant', 'stmt', 'bind_args', 'complete_call', 'call', 'intrinsic',
                                   'ghost', 'ghost_steps', 'assert_forall'],
-    'makoto-interp/src/builtins.rs': ['is_console_01'],
+    'makoto-interp/src/builtins.rs': ['is_direct_intrinsic'],
     'makoto-interp/src/value.rs': ['Slot', 'Slot::value', 'Slot::take_value', 'Slot::value_mut', 'Slot::snapshot', 'Slot::shared_loan'],
 }
 # The complete modules also cover pointwise mask intersection, propagation
 # of jumps out of nested loops and the ban on loops in compressed folds. A
 # fold descends only through a Variant/Deref projection excluded by rules 1.
 MODULES = ['ukehi/src/symex/initialization.rs', 'makoto-interp/src/exec/fold.rs']
-SHAPE = '0aeff1542194cc1491b3dae8325faeb9e4156cbb03be4899ea56dc6c9fb96332'
+SHAPE = '8a01d55446f9b3ff2212a802d692e99c4eeb883e14121fda221b05a06ab55383'
 
 # The WithLock arm repeats the loan walk. Mutate just the ordinary call
 # arm so its flags keep their original meaning for the rules-1 theorem.
@@ -140,8 +145,8 @@ RULES = [
     # Validation of a loop condition (enumerate.rs, validate.rs).
     ('validated', 'makoto_validate::validate_partial(p)?;', 'let _ = makoto_validate::validate_partial(p);'),
     ('condIsBool', 'self.mismatch(s, "the loop condition", &t, &Ty::Bool);', 'let _ = t;'),
-    ('boolIsCopy', 'Ty::Unit | Ty::Bool | Ty::Int(_) => true,',
-     'Ty::Unit | Ty::Int(_) => true,'),
+    ('boolIsCopy', 'Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,',
+     'Ty::Unit | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,'),
     ('copyMoveRefused', 'if copy {\n                        self.serr(E_EXEC_TYPING, s, format!("`Move` of {name}, whose type is Copy"));',
      'if false {\n                        self.serr(E_EXEC_TYPING, s, format!("`Move` of {name}, whose type is Copy"));'),
 ]
@@ -231,6 +236,13 @@ SHAPE_CONTROLS = [
     # A write to an unrelated slot in the interpreter's `Load`.
     ('            Rvalue::Load(pl) => Self::read_place(fr, pl),',
      '            Rvalue::Load(pl) => { fr.slots[0] = Slot::Uninit; Self::read_place(fr, pl) }'),
+    # Arbitrary-precision types and constants must stay outside rules 1, and an
+    # arbitrary-precision conversion must not write a caller slot.
+    ('            Ty::BigInt | Ty::BigUint => true,\n            Ty::Box(_)', '            Ty::BigInt | Ty::BigUint => false,\n            Ty::Box(_)'),
+    ('Operand::Const(ConstVal::BigInt { .. }) => self.hit(span, "an arbitrary-precision constant"),',
+     'Operand::Const(ConstVal::BigInt { .. }) => {}'),
+    ('return Ok(Slot::Val(Value::BigInt(n, *to == Ty::BigUint)));',
+     'let big = *to == Ty::BigUint; fr.slots[0] = Slot::Uninit; return Ok(Slot::Val(Value::BigInt(n, big)));'),
 ]
 
 

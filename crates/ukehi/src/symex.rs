@@ -383,7 +383,8 @@ impl<'p> Exec<'p> {
                 self.wd(st, env, old, a, key)?;
                 self.wd(st, env, old, b, key)
             }
-            SpecKind::SeqLit(xs) | SpecKind::Array(xs) | SpecKind::Struct(_, xs) => {
+            // A bitwise operation without a machine width is total (02 §5).
+            SpecKind::SeqLit(xs) | SpecKind::Array(xs) | SpecKind::Struct(_, xs) | SpecKind::BigBits(_, xs) => {
                 for x in xs {
                     self.wd(st, env, old, x, key)?;
                 }
@@ -721,6 +722,7 @@ impl<'p> Exec<'p> {
             Operand::Const(ConstVal::Unit) => Ok(Ty::Unit),
             Operand::Const(ConstVal::Bool(_)) => Ok(Ty::Bool),
             Operand::Const(ConstVal::Int { ty, .. }) => Ok(Ty::Int(*ty)),
+            Operand::Const(ConstVal::BigInt { unsigned, .. }) => Ok(Ty::big(*unsigned)),
             Operand::Const(ConstVal::Bytes(_)) => Err(shape(span, "a byte string outside `print_str`")),
         }
     }
@@ -1098,6 +1100,7 @@ impl<'p> Exec<'p> {
         let dty = self.decl(dst, span)?.ty.clone();
         let mut ops: Vec<&Operand> = Vec::new();
         let mut tag_range: Option<usize> = None;
+        let mut bit_facts: Option<(MachineOp, Term, Term)> = None;
         let value = match rv {
             Rvalue::Use(o) => {
                 ops.push(o);
@@ -1108,13 +1111,19 @@ impl<'p> Exec<'p> {
                 let v = self.operand(st, o, span)?;
                 let src = self.operand_ty(o, span)?;
                 let what = format!("`{}` has type `{}`", self.describe_operand(o), pretty::ty(self.p, &dty));
-                self.coerce_obligations(st, &src, &dty, &v, key, span, &what)?;
+                if dty == Ty::BigUint && src.base(self.p) != &Ty::BigUint {
+                    // The only bound of a checked cast to BigUint is zero.
+                    self.raise(st, key, Class::Overflow, span, what, None, le(int(0), v.clone()));
+                } else {
+                    self.coerce_obligations(st, &src, &dty, &v, key, span, &what)?;
+                }
                 v
             }
             Rvalue::Unary { op, arg } => {
                 ops.push(arg);
                 let a = self.operand(st, arg, span)?;
                 match op {
+                    UnOp::Neg if self.operand_ty(arg, span)?.base(self.p) == &Ty::BigInt => Term::Neg(Box::new(a)),
                     UnOp::Neg => {
                         let t = self.int_ty(arg, span)?;
                         let v = Term::Neg(Box::new(a));
@@ -1122,13 +1131,20 @@ impl<'p> Exec<'p> {
                         v
                     }
                     UnOp::Not => Term::BNot(Box::new(a)),
+                    UnOp::BitNot if self.operand_ty(arg, span)?.base(self.p) == &Ty::BigInt => big_bits_value(MachineOp::BitNot, &[a], span)?,
                     UnOp::BitNot => word_value(WordOp::BitNot, self.int_ty(arg, span)?, &[a], None, span)?,
                 }
             }
             Rvalue::Binary { op, lhs, rhs } => {
                 ops.push(lhs);
                 ops.push(rhs);
-                self.binary(st, key, span, *op, lhs, rhs)?
+                let value = self.binary(st, key, span, *op, lhs, rhs)?;
+                if let (Some(m), true) = (big_bit_op(*op), self.operand_ty(lhs, span)?.base(self.p).is_big()) {
+                    if has_opaque_bits(&value) {
+                        bit_facts = Some((m, self.operand(st, lhs, span)?, self.operand(st, rhs, span)?));
+                    }
+                }
+                value
             }
             Rvalue::Cast { arg, to, wrapping } => {
                 ops.push(arg);
@@ -1220,6 +1236,11 @@ impl<'p> Exec<'p> {
         let origin = format!("s{}: `{} = {}`", s.site.0, self.local_name(dst), pretty::rvalue(self.p, self.locals, rv));
         st.fact(eq(d.clone(), value), origin.clone());
         self.wf_fact(st, &dty, &d, &origin, span)?;
+        if let Some((op, a, b)) = bit_facts {
+            for f in big_bits_facts(op, &a, &b, &d) {
+                st.fact(f, origin.clone());
+            }
+        }
         if let Some(k) = tag_range {
             st.fact(and(le(int(0), d.clone()), lt(d, int(k))), origin);
         }
@@ -1238,6 +1259,30 @@ impl<'p> Exec<'p> {
             BinOp::Le => cmp(Op::Le),
             BinOp::Gt => cmp(Op::Gt),
             BinOp::Ge => cmp(Op::Ge),
+            _ if self.operand_ty(lhs, span)?.base(self.p).is_big() => {
+                // These values have the mathematical integer carrier. Nonnegative inputs
+                // are closed under +, *, / and %, but subtraction needs its own premise
+                // before the destination's well-formedness can enter the context.
+                let unsigned = self.operand_ty(lhs, span)?.base(self.p) == &Ty::BigUint;
+                match op {
+                    BinOp::Add => infix(Op::Add, a, b),
+                    BinOp::Mul => infix(Op::Mul, a, b),
+                    BinOp::Sub => {
+                        if unsigned {
+                            self.raise(st, key, Class::Overflow, span, format!("`{shown}` fits in `BigUint`"), None, le(b.clone(), a.clone()));
+                        }
+                        infix(Op::Sub, a, b)
+                    }
+                    BinOp::Div | BinOp::Rem => {
+                        self.raise(st, key, Class::DivZero, span, format!("`{shown}` has a divisor in its domain"), None, ne(b.clone(), int(0)));
+                        quotient_or_remainder(op, !unsigned, a, b)
+                    }
+                    _ => match big_bit_op(op) {
+                        Some(m) => big_bits_value(m, &[a, b], span)?,
+                        None => return Err(shape(span, "invalid arbitrary-precision integer operation")),
+                    },
+                }
+            }
             _ => {
                 let t = self.int_ty(lhs, span)?;
                 match op {
@@ -1264,12 +1309,7 @@ impl<'p> Exec<'p> {
                             ne(b.clone(), int(0))
                         };
                         self.raise(st, key, Class::DivZero, span, format!("`{shown}` has a divisor in its domain"), None, claim);
-                        match (op, t.signed()) {
-                            (BinOp::Div, true) => app(Term::Const("Int.tdiv"), vec![a, b]),
-                            (_, true) => app(Term::Const("Int.tmod"), vec![a, b]),
-                            (BinOp::Div, false) => infix(Op::Div, a, b),
-                            (_, false) => infix(Op::Mod, a, b),
-                        }
+                        quotient_or_remainder(op, t.signed(), a, b)
                     }
                     BinOp::Shl | BinOp::ShlWrap | BinOp::Shr => {
                         self.raise(st, key, Class::Shift, span, format!("shift count of `{shown}` is below {}", t.bits()), None, lt(b.clone(), int(t.bits())));
@@ -2228,13 +2268,38 @@ impl<'p> Exec<'p> {
     }
 }
 
+/// The specification operation of an executable bitwise operator or shift.
+fn big_bit_op(op: BinOp) -> Option<MachineOp> {
+    Some(match op {
+        BinOp::BitAnd => MachineOp::BitAnd,
+        BinOp::BitOr => MachineOp::BitOr,
+        BinOp::BitXor => MachineOp::BitXor,
+        BinOp::Shl => MachineOp::Shl,
+        BinOp::Shr => MachineOp::Shr,
+        _ => return None,
+    })
+}
+
+/// Signed division rounds toward zero. Unsigned inputs with nonzero divisor
+/// use Euclidean division, whose result and remainder coincide with truncation.
+fn quotient_or_remainder(op: BinOp, signed: bool, a: Term, b: Term) -> Term {
+    match (op, signed) {
+        (BinOp::Div, true) => app(Term::Const("Int.tdiv"), vec![a, b]),
+        (_, true) => app(Term::Const("Int.tmod"), vec![a, b]),
+        (BinOp::Div, false) => infix(Op::Div, a, b),
+        (_, false) => infix(Op::Mod, a, b),
+    }
+}
+
 /// A Core constant as a term.
 pub(crate) fn const_term(c: &ConstVal, span: Span) -> R<Term> {
     Ok(match c {
         ConstVal::Unit => Term::Unit,
         ConstVal::Bool(true) => Term::BTrue,
         ConstVal::Bool(false) => Term::BFalse,
-        ConstVal::Int { value, .. } => Term::Int(parse_int(value).ok_or_else(|| shape(span, format!("integer constant `{value}`")))?),
+        ConstVal::Int { value, .. } | ConstVal::BigInt { value, .. } => {
+            Term::Int(parse_int(value).ok_or_else(|| shape(span, format!("integer constant `{value}`")))?)
+        }
         ConstVal::Bytes(_) => return Err(shape(span, "a byte string outside `print_str`")),
     })
 }
@@ -2423,7 +2488,7 @@ pub(crate) fn spec_children(e: &Spec) -> Vec<&Spec> {
         | SpecKind::SetRemove(a, b)
         | SpecKind::SetContains(a, b) => vec![a, b],
         SpecKind::SeqUpdate(a, b, c) | SpecKind::SeqSubrange(a, b, c) | SpecKind::If(a, b, c) | SpecKind::MapInsert(a, b, c) => vec![a, b, c],
-        SpecKind::Machine(_, _, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => xs.iter().collect(),
+        SpecKind::Machine(_, _, xs) | SpecKind::BigBits(_, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => xs.iter().collect(),
         SpecKind::Match(s, arms) => std::iter::once(&**s).chain(arms.iter().map(|a| &a.body)).collect(),
         SpecKind::Let(_, v, b) => vec![v, b],
         SpecKind::Forall(_, b) | SpecKind::Exists(_, b) => vec![b],

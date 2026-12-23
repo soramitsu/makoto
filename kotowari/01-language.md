@@ -823,6 +823,10 @@ ch. 03 §6, and its obligations are in ch. 04 §9.
 - `break continue for impl loop partial trait` become keywords. `move` and `Self` are
   added as keywords. `extern trusted isize char str f32 f64` remain reserved.
 - `u128` and `i128` become type names, with literal suffixes `u128` and `i128`.
+- `BigInt` and `BigUint` are prelude type names and integer literal suffixes.
+  A local type declaration or import shadows the corresponding prelude name.
+  The suffix follows the digits directly, as in `-19BigInt` and `0xffBigUint`.
+  Without a suffix, an integer literal takes its type from context as in §3.
 - A **label** is `'` followed by an identifier, immediately before `loop`, `while` or
   `for` and followed by `:`, or after `break` or `continue`. A `'` in any other position is
   a lifetime and stays unsupported (`E0227`).
@@ -969,6 +973,7 @@ expressions, statements and loop iterations.
 | Type | Values | Copy |
 | --- | --- | --- |
 | `u128`, `i128` | integers in `[0, 2^128)` and `[-2^127, 2^127)` | yes |
+| `BigInt`, `BigUint` | arbitrary-precision signed integers and nonnegative integers, respectively | yes |
 | `(A, B, …)` | tuples of two or more elements; `()` stays the unit type | if every element is Copy |
 | `enum` with payloads | tagged union; each variant has zero or more positional or named fields | with `#[derive(Copy)]` and Copy payloads |
 | `Option<T>` | any executable `T` | if `T` is Copy |
@@ -989,6 +994,52 @@ struct marked `#[linear]`, any type with a linear component, and `Task<T>` are l
 may be any executable type except a slice or reference. An array element type is no longer
 restricted to scalars. Types may be recursive through `Box` or `Vec`. Refinement aliases
 may refine any executable type (ch. 02 §11.4).
+
+#### Arbitrary-precision integers
+
+`BigInt` and `BigUint` are executable scalars with value semantics. Their precision
+grows with the value, subject to available memory. A calculation can cross
+the machine-word boundary without changing types.
+
+```makoto
+const STEP: BigUint = 340282366920938463463374607431768211456;
+fn advance(x: BigUint) -> BigUint { x + STEP }
+```
+
+Operands of the same type support `+`, `-`, `*`, `/`, `%`, their compound
+assignments, equality and ordered comparison. Unary negation requires
+`BigInt`. Division truncates toward zero and a nonzero remainder has the
+dividend's sign. Both division and remainder require a nonzero divisor.
+`BigUint` subtraction requires the left operand to be at least the right one.
+These rules also apply to constants.
+
+Use `as` to convert between a machine integer and either big integer type,
+or between the two big integer types. Every conversion preserves the value
+and requires it to fit the destination. In particular, conversion to
+`BigUint` requires a nonnegative value. There are no implicit conversions.
+
+The bitwise operators `&`, `|` and `^`, the shifts and their compound
+assignments treat each operand as an infinite two's-complement expansion.
+A nonnegative value is preceded by zero bits and a negative value by one
+bits. Both operands of `&`, `|` and `^` have the same big type. A shift
+count is a `u32` of any value.
+
+| Expression | Value |
+| --- | --- |
+| `!a` | `-a - 1`, for `BigInt` only |
+| `a << k` | `a` × 2ᵏ |
+| `a >> k` | `a` / 2ᵏ rounded down, so `-1BigInt >> 1` is `-1` |
+| `a & 0xff` | the remainder of `a` modulo 256, also for a negative `a` |
+
+These operations are total. Only `/` by a power of two and `>>` differ on
+negative values: `-3BigInt / 2` is `-1` and `-3BigInt >> 1` is `-2`.
+A constant expression can produce at most 2²⁶ bits with `<<` (`E0471`). Code
+that runs has no such bound.
+
+Wrapping operators and wrapping casts need a machine width, so they require
+machine integers. `for` ranges and integer patterns accept both big types.
+No finite set of integer and range patterns covers every `BigInt` or
+`BigUint`, so such a `match` needs a final `_` or binding arm.
 
 ### 8.4 Tuples, enums with payloads, `match`, `Result` and `?`
 
@@ -1246,6 +1297,10 @@ The effects of §5.1 marked future become available, except `ffi` and `hw`:
 | `rand` | the OS entropy source |
 | `env` | process arguments and environment variables; [0.2] process attributes and stop signals |
 | `thread` | tasks, locks, atomics |
+
+`print_bigint(x: BigInt)` and `print_biguint(x: BigUint)` write the complete
+minimal decimal representation to standard output, with a minus sign for
+negative values. Use `println()` for a trailing newline.
 
 `print_bytes(b: &[u8])` and `eprint_bytes(b: &[u8])` append `b` to standard output and
 standard error, respectively. The host operations of §6.4 keep their signatures and

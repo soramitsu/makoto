@@ -141,7 +141,7 @@ pub(super) fn operand_ty(locals: &[LocalDecl], o: &Operand) -> Option<Ty> {
         Operand::Const(ConstVal::Unit) => Ty::Unit,
         Operand::Const(ConstVal::Bool(_)) => Ty::Bool,
         Operand::Const(ConstVal::Int { ty, .. }) => Ty::Int(*ty),
-        Operand::Const(ConstVal::Bytes(_)) | Operand::Move(_) => return None,
+        Operand::Const(ConstVal::Bytes(_) | ConstVal::BigInt { .. }) | Operand::Move(_) => return None,
     })
 }
 
@@ -151,7 +151,7 @@ pub(super) fn operand(o: &Operand) -> Option<String> {
         Operand::Const(ConstVal::Unit) => "()".into(),
         Operand::Const(ConstVal::Bool(b)) => b.to_string(),
         Operand::Const(ConstVal::Int { value, ty }) => integer(value, *ty)?,
-        Operand::Const(ConstVal::Bytes(_)) | Operand::Move(_) => return None,
+        Operand::Const(ConstVal::Bytes(_) | ConstVal::BigInt { .. }) | Operand::Move(_) => return None,
     })
 }
 

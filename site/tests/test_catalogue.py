@@ -105,7 +105,7 @@ class Page(HTMLParser):
         if tag == "div" and "catalogue" in cls:
             self.total = a.get("data-total")
         if tag == "li" and "pkg" in cls:
-            self.packages.append({"id": a.get("id", ""), "cat": a.get("data-cat", ""), "name": None, "href": None, "dep": None})
+            self.packages.append({"id": a.get("id", ""), "cat": a.get("data-cat", ""), "name": None, "href": None, "source": None, "dep": None})
         if tag == "section" and "shelf" in cls:
             self.shelves.append(a.get("data-cat", ""))
             self.shelf_heads.append({"cat": a.get("data-cat", ""), "label": "", "blurb": ""})
@@ -114,6 +114,8 @@ class Page(HTMLParser):
         if tag == "a" and self._in("h4") is not None and self._in("li", "pkg") is not None:
             self.packages[-1]["href"] = a.get("href")
             self.packages[-1]["name"] = ""
+        if tag == "a" and "pkg-src" in cls and self._in("li", "pkg") is not None:
+            self.packages[-1]["source"] = a.get("href")
         if tag == "button" and "pkg-copy" in cls:
             self.packages[-1]["dep"] = a.get("data-dep")
         if tag == "a" and "chip" in cls:
@@ -200,6 +202,7 @@ class CatalogueTest(unittest.TestCase):
         for p in self.page.packages:
             self.assertEqual(p["id"], f"lib-{p['name']}")
             self.assertEqual(p["href"], self.readme[p["name"]], f"{p['name']} links to the wrong repository")
+            self.assertEqual(p["source"], self.readme[p["name"]], f"{p['name']} has the wrong source link")
 
     def test_ids_are_unique(self):
         dupes = [i for i, k in Counter(self.page.ids).items() if k > 1]

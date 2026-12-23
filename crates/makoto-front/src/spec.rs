@@ -13,7 +13,7 @@ use crate::codes;
 use crate::consts::CValue;
 use crate::env::Def;
 use crate::patterns::{check_patterns, Pat};
-use crate::types::{int_ty, Pos};
+use crate::types::{arithmetic_operand, int_ty, operator_note, Pos};
 use makoto_base::Span;
 use makoto_core::*;
 use makoto_syntax::ast::{self, BinaryOp, CastKind, ExprKind, IntBound, UnaryOp};
@@ -268,7 +268,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     pub fn spec_synth(&mut self, e: &ast::Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::ByteString(s) | ExprKind::Str(s) => Some(Ty::byte_array(s.bytes.len() as u32)),
-            ExprKind::Int(l) => l.suffix.map(|s| Ty::Int(int_ty(s))),
+            ExprKind::Int(l) => l.suffix.map(crate::types::suffix_ty),
             ExprKind::Bool(_) | ExprKind::Quant(_) | ExprKind::Chain { .. } => Some(Ty::Bool),
             ExprKind::Unit => Some(Ty::Unit),
             ExprKind::Paren(x) | ExprKind::Old(x) => self.spec_synth(x),
@@ -605,6 +605,10 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                         let x = self.spec_at(operand, &Ty::Int(it), m)?;
                         Ok(sp(SpecKind::Machine(MachineOp::BitNot, it, vec![x]), Ty::Int(it), span))
                     }
+                    Some(Ty::BigInt) => {
+                        let x = self.spec_at(operand, &Ty::BigInt, m)?;
+                        Ok(sp(SpecKind::BigBits(MachineOp::BitNot, vec![x]), Ty::BigInt, span))
+                    }
                     _ => {
                         let x = self.spec_bool(operand, m)?;
                         Ok(sp(SpecKind::Not(bx(x)), Ty::Bool, span))
@@ -769,24 +773,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
     }
 
     fn spec_int_lit(&mut self, l: &ast::IntLit, negative: bool, hint: Option<&Ty>, span: Span) -> R<Spec> {
-        let text = if negative { format!("-{}", l.value) } else { l.value.clone() };
-        let v: num_bigint::BigInt = text.parse().map_err(|_| ())?;
-        let ty = match l.suffix {
-            Some(s) => Ty::Int(int_ty(s)),
-            None => match hint.map(|h| self.env.strip(h)) {
-                Some(Ty::Int(t)) => Ty::Int(t),
-                Some(Ty::MathNat) if v >= num_bigint::BigInt::from(0) => Ty::MathNat,
-                _ => Ty::MathInt,
-            },
-        };
-        if let Ty::Int(t) = &ty {
-            if !t.contains_big(&v) {
-                self.err(codes::LITERAL_RANGE, span, format!("literal `{}{}` is out of the range of `{t}`", if negative { "-" } else { "" }, l.text));
-                return Err(());
-            }
-        }
-        let canonical = if v == num_bigint::BigInt::from(0) { "0".to_string() } else { v.to_string() };
-        Ok(sp(SpecKind::Int(canonical), ty, span))
+        let (ty, value) = self.env.integer_literal(l, negative, hint, span, true)?;
+        Ok(sp(SpecKind::Int(value.to_string()), ty, span))
     }
 
     fn field_index(&mut self, id: TypeId, field: &ast::Ident) -> R<(u32, Ty)> {
@@ -1041,10 +1029,18 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(sp(SpecKind::Binary(sop, bx(a), bx(b)), Ty::MathInt, span))
             }
             BinaryOp::Shl | BinaryOp::Shr | BinaryOp::ShlWrap => {
-                let hint_int = hint.map(|h| self.env.strip(h)).filter(|t| matches!(t, Ty::Int(_)));
+                let hint_int = hint.map(|h| self.env.strip(h)).filter(|t| arithmetic_operand(t, op));
                 let t = self.spec_synth(lhs).map(|t| self.env.strip(&t)).or(hint_int);
+                if let Some(big) = t.clone().filter(|t| t.is_big() && arithmetic_operand(t, op)) {
+                    let a = self.spec_at(lhs, &big, m);
+                    let b = self.spec_at(rhs, &Ty::Int(IntTy::U32), m);
+                    let (a, b) = (a?, b?);
+                    let mop = machine_op(op).ok_or(())?;
+                    return Ok(sp(SpecKind::BigBits(mop, vec![a, b]), big, span));
+                }
                 let Some(Ty::Int(it)) = t else {
-                    self.err(codes::BAD_OPERANDS, lhs.span, format!("`{}` needs a machine-integer left operand (its type cannot be inferred here)", op.as_str()));
+                    let note = t.map_or(" (its type cannot be inferred here)", |t| operator_note(&t, op));
+                    self.err(codes::BAD_OPERANDS, lhs.span, format!("`{}` needs an executable integer left operand{note}", op.as_str()));
                     return Err(());
                 };
                 let a = self.spec_at(lhs, &Ty::Int(it), m);
@@ -1054,14 +1050,22 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(sp(SpecKind::Machine(mop, it, vec![a, b]), Ty::Int(it), span))
             }
             _ => {
-                let hint_int = hint.map(|h| self.env.strip(h)).filter(|t| matches!(t, Ty::Int(_)));
+                let hint_int = hint.map(|h| self.env.strip(h)).filter(|t| arithmetic_operand(t, op));
                 let t = self
                     .spec_synth(lhs)
                     .or_else(|| self.spec_synth(rhs))
                     .map(|t| self.env.strip(&t))
                     .or(hint_int);
+                if let Some(big) = t.clone().filter(|t| t.is_big() && arithmetic_operand(t, op)) {
+                    let a = self.spec_at(lhs, &big, m);
+                    let b = self.spec_at(rhs, &big, m);
+                    let (a, b) = (a?, b?);
+                    let mop = machine_op(op).ok_or(())?;
+                    return Ok(sp(SpecKind::BigBits(mop, vec![a, b]), big, span));
+                }
                 let Some(Ty::Int(it)) = t else {
-                    self.err(codes::BAD_OPERANDS, span, format!("`{}` needs machine-integer operands of one type", op.as_str()));
+                    let note = t.map_or("", |t| operator_note(&t, op));
+                    self.err(codes::BAD_OPERANDS, span, format!("`{}` needs executable integer operands of one type{note}", op.as_str()));
                     return Err(());
                 };
                 let a = self.spec_at(lhs, &Ty::Int(it), m);

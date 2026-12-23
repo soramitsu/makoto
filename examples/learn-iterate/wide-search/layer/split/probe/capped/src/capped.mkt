@@ -1,0 +1,352 @@
+fn missed(code: u8) -> Model
+    ensures result.status == code
+{
+    Model { status: code, states: 0, entry: 0, tried: 0 }
+}
+// Copy once per sweep. Each trial writes only the pinned sample.
+fn duplicate(log: &[Sample], copy: &mut [Sample], i: usize)
+    requires i < log.len() && copy.len() == log.len()
+    ensures mirrors(log, copy, i as int)
+{
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len() && copy.len() == log.len()
+        invariant forall |k in 0..j| copy[k] == log[k]
+        decreases log.len() - j
+    {
+        copy[j] = log[j];
+        j = j + 1;
+    }
+    proof {
+        assert forall |k in 0..log.len()| k == i || copy[k] == log[k] by {
+            assert copy[k] == log[k];
+        };
+    }
+}
+
+fn endpoint(first: usize, last: usize, cap: usize) -> usize
+    requires 0 < first && first <= last && cap > 0
+    ensures first <= result && result <= last && result - first < cap
+    ensures result == last || result - first == cap - 1
+{
+    if last - first < cap { last } else { first + (cap - 1) }
+}
+example endpoint(1, usize::MAX, 3) == 3;
+example endpoint(usize::MAX, usize::MAX, 3) == usize::MAX;
+fn extreme() -> bool {
+    endpoint(usize::MAX - 1, usize::MAX, 3) == usize::MAX
+        && endpoint(usize::MAX - 8, usize::MAX, 3) == usize::MAX - 6
+}
+example extreme() admits true;
+
+fn trial(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    i: usize,
+    t: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires i > 0 && i < log.len() && copy.len() == log.len() && t > 0
+    requires mirrors(log, copy, i as int)
+    ensures mirrors(log, copy, i as int)
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+        && copy.len() == old(copy).len()
+    ensures assigned(log, v, b, m, i as int, t as int) && result.status == 1
+        ==> sensor.len() < m.states
+    ensures assigned(log, v, b, m, i as int, t as int) && result.status == 2
+        ==> result.states <= m.states
+    ensures result.status == 2 ==> 0 < result.states && result.states <= sensor.len()
+{
+    let z = Sample { first: t, last: t, value: log[i].value };
+    proof {
+        pin(log@, copy@, i as int, z);
+    }
+    copy[i] = z;
+    proof {
+        if assigned(log, v, b, m, i as int, t as int) {
+            lift(log@, copy@, v, b, m, i as int, t);
+        }
+    }
+    ghost let witness = if i < v.len() {
+        v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved })
+    } else {
+        v
+    };
+    layer::learn(&copy, &mut path, &mut sensor, &mut mem, true, witness, b, m)
+}
+fn sweep(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    i: usize,
+    lower: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires copy.len() == log.len() && 0 < i && i < log.len()
+    requires 0 < log[i].first && log[i].first < log[i].last
+    requires sensor.len() > 0
+    requires wander::explains(log, v, b, m) ==> lower <= m.states
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+        && copy.len() == old(copy).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states
+{
+    let cap = sensor.len();
+    let end = endpoint(log[i].first, log[i].last, cap);
+    duplicate(&log, &mut copy, i);
+    let mut t = log[i].first;
+    let mut k = 0usize;
+    let mut win = t;
+    let mut open = false;
+    proof {
+        if wander::explains(log, v, b, m) {
+            range(log, v, b, m, i as int);
+            assert m.states <= cap ==> key(log, v, m, i as int) <= end;
+        }
+    }
+    while t <= end
+        invariant log[i].first <= t && t <= end && k <= cap && log[i].first <= win && win <= end
+        invariant path.len() == old(path).len()
+            && sensor.len() == cap
+            && mem.len() == old(mem).len()
+            && copy.len() == log.len()
+        invariant mirrors(log, copy, i as int)
+        invariant !open ==> covers(log, v, b, m, i as int, t as int, cap as int, k as int)
+        decreases end - t + 1
+    {
+        let x = trial(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, t, v, b, m);
+        // A branch that meets the global lower bound is already optimal,
+        // even if a different representative could not be resolved.
+        if x.status == 2 && x.states <= lower && wander::check(&log, &path, &sensor, x) {
+            return x;
+        }
+        if x.status != 1 && x.status != 2 {
+            open = true;
+        }
+        let oldsize = k;
+        if x.status == 2 && (k == 0 || x.states < k) {
+            k = x.states;
+            win = t;
+        }
+        proof {
+            if !open {
+                extend(log, v, b, m, i as int, t as int, cap as int, oldsize as int, x, k as int);
+            }
+        }
+        if t == end {
+            if open {
+                return missed(3);
+            }
+            if k == 0 {
+                return missed(1);
+            }
+            // Recreate the winner in the same workspace, then verify
+            // against the unmodified readings and original windows.
+            let y = trial(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, win, v, b, m);
+            if y.status == 2 && y.states == k && wander::check(&log, &path, &sensor, y) {
+                return y;
+            }
+            return missed(3);
+        }
+        t = t + 1;
+    }
+    missed(3)
+}
+fn floor(
+    log: &[Sample],
+    ids: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> usize
+    requires ids.len() == log.len()
+    ensures ids.len() == old(ids).len()
+    ensures wander::explains(log, v, b, m) ==> result <= m.states
+{
+    let k = packing::bound(&log, &mut ids, true);
+    proof {
+        if wander::explains(log, v, b, m) {
+            packing::safe(log, ids, k as int, v, b, m);
+        }
+    }
+    k
+}
+
+fn allowance(n: usize, early: bool) -> usize
+    ensures n <= result && result <= 32 * (n as int)
+    ensures early ==> result <= 2 * (n as int)
+{
+    if early {
+        if n > usize::MAX / 2 { usize::MAX } else { n * 2 }
+    } else if n > usize::MAX / 32 {
+        usize::MAX
+    } else {
+        n * 32
+    }
+}
+example allowance(14, true) == 28;
+example allowance(14, false) == 448;
+example allowance(usize::MAX, false) == usize::MAX;
+example allowance(usize::MAX, true) == usize::MAX;
+
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let n = log.len();
+    if copy.len() != n {
+        return missed(0);
+    }
+    if mem.len() < n {
+        return layer::learn(&log, &mut path, &mut sensor, &mut mem, true, v, b, m);
+    }
+    let x = ticket::learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut mem[0..n],
+        allowance(n, true),
+        true,
+        v,
+        b,
+        m,
+    );
+    if x.status != 3 {
+        return x;
+    }
+    let y = layer::learn(&log, &mut path, &mut sensor, &mut mem, true, v, b, m);
+    if y.status != 3 {
+        return y;
+    }
+    if sensor.len() > 0 && n > 1 {
+        let lower = floor(&log, &mut mem[0..n], v, b, m);
+        let mut i = 1usize;
+        while i < n
+            invariant 0 < i && i <= n && n == log.len() && copy.len() == n
+            invariant path.len() == old(path).len() && sensor.len() == old(sensor).len()
+            invariant mem.len() == old(mem).len()
+            decreases n - i
+        {
+            let z = log[i];
+            if z.first > 0 && z.first < z.last {
+                let r = sweep(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, lower, v, b, m);
+                if r.status != 3 {
+                    return r;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    ticket::learn(&log, &mut path, &mut sensor, &mut mem[0..n], allowance(n, false), false, v, b, m)
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn bit(t: usize, u: usize, c: i64) -> Sample {
+    Sample { first: t, last: u, value: Band { lo: c, hi: c } }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+
+// A marker followed by two binary positions and the same marker
+// forces a three-cycle under cap three. On a 64-bit host MAX is
+// a multiple of three, so MAX-1 is the second bit, like delay 2.
+fn decide(fit: bool, first: usize) -> bool {
+    let mask = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let wide = Sample { first: 1, last: usize::MAX, value: Band { lo: i64::MIN, hi: i64::MAX } };
+    let g = bit(first, usize::MAX, 0);
+    let q = bit(1, usize::MAX, if fit { 0i64 } else { 1i64 });
+    let log = [
+        bit(0, 0, 2),
+        mask,
+        mask,
+        bit(1, 1, 2),
+        g,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        q,
+        bit(1, 1, 1),
+    ];
+    let mut path = [blank(); 14];
+    let mut tab = [mask.value; 3];
+    let mut mem = [0usize; 42];
+    let mut copy = [mask; 14];
+    let r = learn(&log, &mut path, &mut tab, &mut mem, &mut copy, [], [], none());
+    if fit {
+        r.status == 2 && r.states == 3 && wander::check(&log, &path, &tab, r)
+    } else {
+        r.status == 1
+    }
+}
+example decide(true, 1) admits true;
+example decide(false, 1) admits true;
+example decide(true, 2) admits true;
+fn far() -> bool {
+    decide(false, usize::MAX - 7) && decide(true, usize::MAX - 7)
+}
+example far() admits true;
+
+fn space() -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let log = [
+        bit(0, 0, 2),
+        x,
+        x,
+        bit(1, 1, 2),
+        bit(1, usize::MAX, 0),
+        bit(1, usize::MAX, 1),
+        bit(1, 1, 1),
+    ];
+    let mut path = [blank(); 7];
+    let mut tab = [x.value; 3];
+    let mut mem = [0usize; 21];
+    let mut copy = [x; 7];
+    let short = learn(&log, &mut path, &mut tab, &mut mem[0..6], &mut copy, [], [], none());
+    let wrong = learn(&log, &mut path, &mut tab, &mut mem, &mut copy[0..6], [], [], none());
+    let r = learn(&log, &mut path, &mut tab, &mut mem, &mut copy, [], [], none());
+    short.status == 3 && wrong.status == 0 && r.status == 1 && r.tried <= 224
+}
+example space() admits true;
+
+fn replay() -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let log = [bit(0, 0, 2), x, x, bit(1, 1, 2), bit(1, usize::MAX, 0), bit(1, usize::MAX, 1)];
+    let mut path = [blank(); 6];
+    let mut tab = [x.value; 3];
+    let mut mem = [0usize; 18];
+    let mut copy = [x; 6];
+    if log[4].first == 0 || log[4].first >= log[4].last {
+        return false;
+    }
+    // A weak bound forces reconstruction instead of the fast return.
+    let hit = sweep(&log, &mut path, &mut tab, &mut mem, &mut copy, 4, 0, [], [], none());
+    hit.status == 2 && hit.states == 3 && wander::check(&log, &path, &tab, hit)
+}
+example replay() admits true;

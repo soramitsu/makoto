@@ -58,9 +58,16 @@ let map_updates=cert.profile==MAP_UPDATES && version==Version::V4 && cert.prepar
 let record_concat=cert.profile==RECORD_CONCAT && version==Version::V4 && cert.prepared;
 let joined_reads=cert.profile==JOINED_READS && version==Version::V4 && cert.prepared;
 let branch_reads=cert.profile==BRANCH_READS && version==Version::V4 && cert.prepared;
+let frame_reads=cert.profile==FRAME_READS && version==Version::V4 && cert.prepared;
+let big_integers=cert.profile==BIG_INTEGERS && version==Version::V4 && cert.prepared;
+let signed_ranges=cert.profile==SIGNED_RANGES && version==Version::V4 && cert.prepared;
+let offset_frames=cert.profile==OFFSET_FRAMES && version==Version::V4 && cert.prepared;
 if IDENTITY {return Err(FAIL.into(),);}
 if cert.encode()?!=bytes {return Err(FAIL.into());}
 if cert.prepared && version!=Version::V4 {return Err(FAIL.into());}
+let lifted=|t:&Translation|matches!(t,Translation::LiftedProducts);
+if !big_integers && (lifted(&cert.translation) || cert.components.iter().any(lifted)
+ || cert.steps.iter().any(|s|matches!(s,derivation::Step::By(t) if lifted(t)))) {return Err(FAIL.into());}
 let selected=obligation.for_model_proof(symbolic);
 let obligation=selected.as_ref();
 let prepared_goal;
@@ -78,6 +85,15 @@ let goal=if contracts {
  &prepared_goal
 } else if branch_reads {
  prepared_goal=linear4::prepare_branch_reads(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if frame_reads {
+ prepared_goal=linear4::prepare_frame_reads(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if signed_ranges {
+ prepared_goal=linear4::prepare_signed_ranges(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if offset_frames {
+ prepared_goal=linear4::prepare_offset_frames(&obligation.goal,definitions)?;
  &prepared_goal
 } else if halves {
  prepared_goal=linear4::prepare_contiguous(&obligation.goal,definitions)?;
@@ -135,6 +151,9 @@ let goal=if contracts {
  &prepared_goal
 } else if field_slice {
  prepared_goal=linear4::prepare_field_slice(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if big_integers {
+ prepared_goal=linear4::prepare_big_integers(&obligation.goal,definitions)?;
  &prepared_goal
 } else if cert.prepared {
  prepared_goal=linear4::prepare(&obligation.goal,definitions)?;
@@ -257,7 +276,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!joined_reads&&!branch_reads&&!vector_slice&&!field_slice&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!joined_reads&&!branch_reads&&!vector_slice&&!field_slice&&!frame_reads&&!signed_ranges&&!offset_frames&&!big_integers&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     # The first two disjuncts are refusals tied to the regenerated goal,
     # independent of the four fields carried by the certificate.
@@ -303,7 +322,11 @@ def extract(source, derivation):
                       ("JOINED_READS", identity_rules.JOINED_READS),
                       ("BRANCH_READS", identity_rules.BRANCH_READS),
                       ("VECTOR_SLICE", identity_rules.VECTOR_SLICE),
-                      ("FIELD_SLICE", identity_rules.FIELD_SLICE)):
+                      ("FIELD_SLICE", identity_rules.FIELD_SLICE),
+                      ("FRAME_READS", identity_rules.FRAME_READS),
+                      ("BIG_INTEGERS", identity_rules.BIG_INTEGERS),
+                      ("SIGNED_RANGES", identity_rules.SIGNED_RANGES),
+                      ("OFFSET_FRAMES", identity_rules.OFFSET_FRAMES)):
         line = f'const {key}: &str = "{text}";'
         if source.count(line) != 1:
             raise ValueError(f"unexpected {key} profile")
@@ -372,6 +395,10 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def branchReads : String := "{identity_rules.BRANCH_READS}"\n'
     lean += f'def vectorSlice : String := "{identity_rules.VECTOR_SLICE}"\n'
     lean += f'def fieldSlice : String := "{identity_rules.FIELD_SLICE}"\n'
+    lean += f'def frameReads : String := "{identity_rules.FRAME_READS}"\n'
+    lean += f'def bigIntegers : String := "{identity_rules.BIG_INTEGERS}"\n'
+    lean += f'def signedRanges : String := "{identity_rules.SIGNED_RANGES}"\n'
+    lean += f'def offsetFrames : String := "{identity_rules.OFFSET_FRAMES}"\n'
     lean += f'def guardedData : String := "{identity_rules.GUARDED_DATA}"\n'
     lean += f'def closedConstructor : String := "{identity_rules.CLOSED_CONSTRUCTOR}"\n'
 
@@ -582,7 +609,10 @@ def payloads(names, tags, profile):
     for name in names:
         if name not in {"Tree","Pruned"} and name not in tags:
             label=snake(name)
-            if name not in {"Direct","Expanded","Thin"}:
+            # Lifted products belong to one prepared identity. See services_cases.
+            if name == "LiftedProducts":
+                add("select-"+label, trace="", translation=label)
+            elif name not in {"Direct","Expanded","Thin"}:
                 add("select-"+label, trace=f"leaf(17,{label})", translation=label)
     for field,wrong in [("id","another"),("base",initial["goal"]),("goal",initial["base"]),("profile","other")]:
         add("wrong-"+field,trace="",**{field:wrong})
@@ -653,10 +683,14 @@ def services_cases(names, tags):
               ("map_cancel", identity_rules.MAP_CANCEL, 1517),
               ("map_updates", identity_rules.MAP_UPDATES, 1617),
               ("record_concat", identity_rules.RECORD_CONCAT, 1717),
-              ("joined_reads", identity_rules.JOINED_READS, 2517),
-              ("branch_reads", identity_rules.BRANCH_READS, 2617),
-              ("vector_slice", identity_rules.VECTOR_SLICE, 2317),
-              ("field_slice", identity_rules.FIELD_SLICE, 2417)]
+              ("joined_reads", identity_rules.JOINED_READS, 2317),
+              ("branch_reads", identity_rules.BRANCH_READS, 2417),
+              ("frame_reads", identity_rules.FRAME_READS, 2517),
+              ("big_integers", identity_rules.BIG_INTEGERS, 2617),
+              ("signed_ranges", identity_rules.SIGNED_RANGES, 2717),
+              ("offset_frames", identity_rules.OFFSET_FRAMES, 2817),
+              ("vector_slice", identity_rules.VECTOR_SLICE, 2917),
+              ("field_slice", identity_rules.FIELD_SLICE, 3017)]
     for key, profile, goal in routes:
         route = dict(profile=profile, prepared=True)
         # The synthetic symbolic goal is 2121 before erasure and 21
@@ -691,6 +725,21 @@ def services_cases(names, tags):
         legacy = identity_rules.PROFILE if key == "prepare" else profile
         data = identity_rules.canonical(dict(doc, profile=legacy, prepared=True, weights=[[goal]]))
         cases["v3-"+("prepared" if key == "prepare" else key)] = (data, "rejected", "")
+    # Only the big integer identity admits lifted products, as a translation,
+    # a component or a proof step. Every other route refuses before preparing.
+    lifted = [("", dict(translation="lifted_products")),
+              ("-part", dict(translation="components", components=["direct", "lifted_products"])),
+              ("-step", dict(translation="tree", steps=["intro", {"by": "lifted_products"}]))]
+    for form, change in lifted:
+        for key, profile, goal in routes:
+            if key == "big_integers":
+                continue
+            weights = [[goal+1], [goal+2]] if form == "-part" else [[goal+3 if form == "-step" else goal]]
+            add("lifted-"+key+form, profile=profile, prepared=True, weights=weights, **change)
+        add("lifted-raw"+form, weights=[[18], [19]] if form == "-part" else [[20 if form == "-step" else 17]], **change)
+    big = dict(profile=identity_rules.BIG_INTEGERS, prepared=True)
+    add("lifted", "big_integers(17);leaf(2617,lifted_products);kernel(2617,[2617])", True, **big,
+        weights=[[2617]], translation="lifted_products")
     # Both ordinary identities and the other contract profile must be refused
     # even with valid weights for the selected route. The synthetic goal 20
     # exercises the fail-closed case where both input predicates hold.
@@ -825,6 +874,25 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_field_slice(&obligation.goal, definitions)?", "obligation.goal", "v4-field_slice-unprepared-weight"),
         ("linear4::prepare_field_slice(&obligation.goal, definitions)?", "linear4::prepare_vector_slice(&obligation.goal)?", "v4-field_slice-with-vector_slice"),
         ("linear4::prepare_vector_slice(&obligation.goal)?", "linear4::prepare_field_slice(&obligation.goal, definitions)?", "v4-vector_slice-with-field_slice"),
+        ("FRAME_READS && version == Version::V4 && cert.prepared", "FRAME_READS && version == Version::V4", "v4-frame_reads-no-flag"),
+        ("SIGNED_RANGES && version == Version::V4 && cert.prepared", "SIGNED_RANGES && version == Version::V4", "v4-signed_ranges-no-flag"),
+        ("OFFSET_FRAMES && version == Version::V4 && cert.prepared", "OFFSET_FRAMES && version == Version::V4", "v4-offset_frames-no-flag"),
+        ("linear4::prepare_frame_reads(&obligation.goal, definitions)?", "obligation.goal", "v4-frame_reads-unprepared-weight"),
+        ("linear4::prepare_signed_ranges(&obligation.goal, definitions)?", "obligation.goal", "v4-signed_ranges-unprepared-weight"),
+        ("linear4::prepare_offset_frames(&obligation.goal, definitions)?", "obligation.goal", "v4-offset_frames-unprepared-weight"),
+        ("linear4::prepare_frame_reads(", "linear4::prepare_branch_reads(", "v4-frame_reads-with-branch_reads"),
+        ("linear4::prepare_signed_ranges(", "linear4::prepare_frame_reads(", "v4-signed_ranges-with-frame_reads"),
+        ("linear4::prepare_offset_frames(", "linear4::prepare_signed_ranges(", "v4-offset_frames-with-signed_ranges"),
+        ("linear4::prepare_branch_reads(", "linear4::prepare_frame_reads(", "v4-branch_reads-with-frame_reads"),
+        ("lifted(&cert.translation)", "false", "v4-lifted-prepare"),
+        ("lifted(&cert.translation)", "false", "v4-lifted-raw"),
+        ("cert.components.iter().any(lifted)", "false", "v4-lifted-contiguous-part"),
+        ("matches!(s, derivation::Step::By(t) if lifted(t))", "false && matches!(s, derivation::Step::By(t) if lifted(t))", "v4-lifted-record_concat-step"),
+        ("BIG_INTEGERS && version == Version::V4 && cert.prepared", "BIG_INTEGERS && version == Version::V4", "v4-big_integers-no-flag"),
+        ("linear4::prepare_big_integers(&obligation.goal, definitions)?", "obligation.goal", "v4-big_integers-unprepared-weight"),
+        ("linear4::prepare_big_integers(", "linear4::prepare_record_concat(", "v4-big_integers-with-record_concat"),
+        ("linear4::prepare_frame_reads(", "linear4::prepare_signed_ranges(", "v4-frame_reads-with-signed_ranges"),
+        ("linear4::prepare_signed_ranges(", "linear4::prepare_offset_frames(", "v4-signed_ranges-with-offset_frames"),
         ("linear4::prepare_records(&obligation.goal, definitions)?", "obligation.goal", "v4-records-unprepared-weight"),
         ("linear4::prepare_collections(&obligation.goal, definitions)?", "obligation.goal", "v4-finite-unprepared-weight"),
         ("linear4::prepare_records(", "linear4::prepare_constructor(", "v4-records-with-constructor"),
@@ -844,7 +912,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && !frame_reads && !signed_ranges && !offset_frames && !big_integers && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),

@@ -211,10 +211,20 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    for a [store](../formal/lean/audit/S1/dual_slice.py) and a
    [mixed call](../formal/lean/audit/S1/dual_mix.py) add 54 goals
    and thirteen false rows in nine edits. The [per-loan cases](../formal/lean/audit/S1/split_mix.py)
-   add 66 goals and seven false rows in three edits. Across all 125 fixtures, 127 source
-   variants pass independent verification and locked rebuilds.
-   The release gate refuses 227 other variants. Source diagnostics
-   for invalid loans and moves are counted separately.
+   add 66 goals and seven false rows in three edits. The [snapshot cases](../formal/lean/audit/S1/frame_loop.py),
+   [Deep and Products](../formal/lean/audit/S1/signed_tree.py)
+   and [wider calls](../formal/lean/audit/S1/wide_mix.py) add 66, 83
+   and 44 goals respectively, with one false row in each of nine
+   source edits. The [signed range and nested snapshot fixtures](#signed-ranges-and-loop-frames-at-bounded-offsets)
+   add 222 goals across five releases and eight false rows in seven
+   source edits. The [repeated roots](../formal/lean/audit/S1/scatter_mix.py)
+   and [wide nested calls](../formal/lean/audit/S1/woven.py) add 142 goals
+   and five false rows across five edits. Across all 140 fixtures,
+   142 source variants pass independent verification and identical
+   locked rebuilds. The release gate refuses 248 invalid variants.
+   See the [task list](native-proof-tasks.md) for the
+   full inventory. Source diagnostics for invalid loans and moves are
+   counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -420,6 +430,26 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    independent signed offsets and three distinct array lengths at one
    helper site under two countdowns. It fixes a common counter sum
    and checks all casts before either loop.
+   [FrameLoop](../formal/lean/audit/S1/FrameLoopRelease.lean) checks the
+   explicit snapshot invariant at entry, preservation and exit. It
+   covers an unchanged cell on either writable root of one mixed call.
+   [MultiFrame](../formal/lean/audit/S1/MultiFrameRelease.lean) checks
+   two simultaneous snapshot invariants across two nested loop cuts.
+   [SignedTree](../formal/lean/audit/S1/SignedTreeRelease.lean) covers
+   arbitrary countdown depth at one site with six independently computed
+   endpoints. Its checked operators are addition, subtraction,
+   multiplication, truncating division, remainder and casts.
+   [LoopCells](../formal/lean/audit/S1/LoopCells.lean)
+   proves prefix preservation under exclusion from the writable ranges.
+   That execution property alone cannot add an invariant to a generated
+   row. [WideMix](../formal/lean/audit/S1/WideMixRelease.lean) covers
+   arbitrary arity with one shared source followed by distinct exclusive
+   roots, a common lower index and individual constant upper bounds.
+   [ScatterMix](../formal/lean/audit/S1/ScatterMixRelease.lean) handles
+   same-root disjointness and independent runtime lower bounds at one site.
+   [Woven](../formal/lean/audit/S1/WovenRelease.lean) covers two wide
+   calls on distinct roots in nested loops. The second call depends on
+   a byte read after the first attempt.
    A general proof of the Rust generator remains open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
@@ -623,8 +653,10 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
 `makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
 `makoto-linear/4-record-concat/1`, `makoto-linear/4-joined-reads/1`,
-`makoto-linear/4-branch-reads/1`, `makoto-linear/4-vector-slice/1` and
-`makoto-linear/4-field-slice/1`
+`makoto-linear/4-branch-reads/1`, `makoto-linear/4-vector-slice/1`,
+`makoto-linear/4-field-slice/1`, `makoto-linear/4-frame-reads/1`,
+`makoto-linear/4-signed-ranges/1`, `makoto-linear/4-offset-frames/1` and
+`makoto-linear/4-big-integers/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
@@ -643,7 +675,8 @@ length facts. Their extraction from arbitrary Rust goals remains trusted.
 The [routing proof](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
 characterizes the allowed profile and flag pairs. It preserves the original
 base, ID and digest while directing the arithmetic check to the selected
-goal. The [rules-2 identity proof](../formal/lean/audit/NativeProof/ServiceReceipt.lean)
+goal. It also shows that accepted evidence using `lifted_products`, as its
+translation, a component or a step, has the big integer identity. The [rules-2 identity proof](../formal/lean/audit/NativeProof/ServiceReceipt.lean)
 ties this route to the statement at the specified inventory position.
 The goal preparation functions and the branch generator are inputs to the
 model. A proof that the selected goal implies the original claim still
@@ -676,6 +709,127 @@ release bytes. Four independent changes selected the joined-read profile,
 selected plain version 4, removed the preparation flag or zeroed the
 weights. The verifier rejected each rehashed certificate with `K0402`
 at the same obligation.
+
+For loop frame reads the claim selects a closed read and a snapshot.
+The matcher requires an earlier equality to the same snapshot at the
+same index and reconstructs the path using only premises. The
+[preservation proof](../formal/lean/audit/S1/FrameLoopRows.lean) checks
+both outcomes of the splice. The two readers agreed on 988 controls
+and accepted all 33 certificates in the Left release, including five
+prepared certificates. Selecting the branch-read profile or plain
+version 4, removing the flag and zeroing weights each led to `K0402`
+at `main::fill#s1.invariant_preserved.2` after rehashing. The matcher
+remains trusted. Entry and preservation are separate obligations.
+
+## Integers of any size
+
+`makoto-linear/4-big-integers/1` enlarges the trusted translation by the
+[preparation](../crates/kamotsu/src/native_proof/linear4/big_integers.rs), its
+[exact evaluator](../crates/kamotsu/src/native_proof/linear4/exact.rs) and the
+[lifted rows](../crates/kamotsu/src/native_proof/lifted.rs). `num-bigint` becomes
+trusted for closed arithmetic, as it already was for literals. The embedded
+checker, its audited Core digest and the matrices of all other evidence are
+unchanged. The [simplex search](../crates/kamotsu/src/native_proof/simplex.rs)
+is untrusted.
+
+[BigIntegers.lean](../formal/lean/audit/NativeProof/BigIntegers.lean) proves the
+facts that the preparation adds: both kinds of quotient and remainder, negative
+and zero divisors, powers of two, distribution over a conditional, corner bounds,
+products and squares. It also proves that every signed width containing both
+operands gives a bitwise operation the same value. The statements about the
+constants are closed comparisons, which the verifier evaluates before it adds
+them. Lean does not check the Rust code that applies these facts.
+
+The [semantic tests](../crates/kamotsu/src/native_proof/replay_tests/big_integers.rs)
+evaluate random goals and their preparations with a separate evaluator. Under
+the canonical assignment the added premises hold and the truth of the goal is
+preserved. A second test does the same for the lifted rows of each branch. These
+are tests of the translator. They accept no proposition.
+
+## Signed ranges and loop frames at bounded offsets
+
+The [signed interval lemmas](../formal/lean/audit/S1/SignedTreeIntervals.lean)
+prove both enclosures used by `makoto-linear/4-signed-ranges/1`. Given
+bounds on both operands and a divisor interval excluding zero, the four
+corner quotients enclose every quotient truncated toward zero. The
+remainder has the dividend's sign or is zero. Its magnitude is at most
+the dividend's magnitude and strictly less than the divisor's.
+[SignedTreeDivision](../formal/lean/audit/S1/SignedTreeDivision.lean)
+derives signed 64-bit result bounds from the operand types and the
+`div_zero` check. Both instructions reject the operand pair `(MIN, −1)`
+even though its mathematical remainder is zero. [The execution proof](../formal/lean/audit/S1/SignedTreeDivisionControls.lean)
+checks the exact fault site and proves that arithmetic and all six
+endpoint casts succeed exactly when their checks pass.
+
+For `makoto-linear/4-offset-frames/1`, the watched cell stays at a fixed
+offset from the input index while the splice moves with both loop
+counters. [MultiFrameCells](../formal/lean/audit/S1/MultiFrameCells.lean)
+derives exclusion from the actual endpoint equations and proves both
+reads unchanged for arbitrary length-preserving replies and refused
+allocations. The two [snapshot fixtures](../formal/lean/audit/S1/multi_frame.py)
+place the watched cells before and at or beyond the end of the possible
+writes, reversing the roles of the destination roots between fixtures.
+Both use the new profile for `main::fill#s6.invariant_preserved.2` and
+`main::fill#s6.invariant_preserved.3`.
+
+Both profiles trust the [Rust interval pass](../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+to extract the applicable premises, follow assignments and compute the
+bounds with checked arithmetic. The frame proof also trusts the
+[path matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+to keep facts local to the selected branch. Signed assignments get
+96 visits per right-hand side and frame checks get 48 per endpoint.
+Each context permits at most 288 conjuncts.
+The [replay rules](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+specify the remaining limits. The Lean results cover the interval
+formulas and decoded programs. General correctness of Rust goal
+preparation and the source-to-Core translation remains open.
+
+Frozen Kamotsu `5a141fb9…8e6530e3` built, independently verified and
+reproduced all six releases byte for byte under their locks, with empty
+assumption ledgers. The [typed readers](../formal/lean/audit/NativeProof/evidence_read.py)
+agreed on 1,112 controls and accepted all 249 released certificates.
+The prepared count includes the two new identities and ordinary prepared
+version 4 evidence.
+
+| Input | Certificates | Prepared | Signed ranges | Offset frames |
+| --- | ---: | ---: | ---: | ---: |
+| Single loop, `−7 ≤ x ≤ −5`, divisor 2 | 27 | 6 | 4 | 0 |
+| Quotient, divisors 2 and 3 | 33 | 6 | 4 | 0 |
+| NegativeDivisor, divisors −2 and −1 | 32 | 5 | 3 | 0 |
+| Twin, independent operand pairs | 25 | 3 | 0 | 0 |
+| First, offsets 0 and 11 | 66 | 7 | 0 | 2 |
+| Second, offsets 9 and 0 | 66 | 7 | 0 | 2 |
+| **Total** | **249** | **34** | **11** | **4** |
+
+The single-loop probe is additional to the [signed endpoint fixtures](../formal/lean/audit/S1/signed_tree.py).
+It adds six to each of the quotient and remainder to obtain separate
+lower endpoints. The third lower endpoint is the decremented counter.
+All three upper endpoints are ten. The two nested quotient fixtures
+compute their divisor from the decremented outer counter.
+
+For each of the five releases using a new identity, four independent
+changes replaced it with `makoto-linear/4-frame-reads/1` or plain
+`makoto-linear/4`, removed the preparation flag or zeroed the weights.
+After recomputing the evidence address the verifier rejected all 20
+changes with `K0402` at the edited obligation. The signed inputs targeted
+`main::fill#s8.overflow.1`, `main::fill#s15.overflow.1` and
+`main::fill#s16.overflow.1` respectively. Both snapshot inputs targeted
+`main::fill#s6.invariant_preserved.2`. These verification checks are
+separate from acceptance of the original bytes by the typed readers.
+
+After integrating the arbitrary-precision profile, the typed readers
+agreed on 1,260 controls. The Rust dispatch audit exercised 1,248 inputs
+and 114 mutations. Lean matched 188 independent encodings. The
+[selection theorem](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
+checks the new identities alongside the arbitrary-precision identity.
+Only the latter permits lifted products.
+
+Source edits exercise the domain and frame checks before release.
+Setting both Twin divisors to zero leaves two `div_zero` goals open.
+Separate edits exercise each instruction on `(MIN, −1)`. Moving a
+snapshot onto the copied byte or the boxed byte breaks one preservation
+goal per edit. Tightening the two exit contracts independently breaks
+one postcondition each.
 
 ## Deterministic service results
 

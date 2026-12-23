@@ -929,6 +929,8 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
         // [0.2] The 128-bit typedefs and the atomic operations, in the order
         // `translation_unit_with` emits them, each in the same slot.
         rest = rest.strip_prefix(crate::int128::PRELUDE).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::bigint::SHARED).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::bigint::PRELUDE).unwrap_or(rest);
         rest = rest.strip_prefix(crate::tasks::ATOMIC_PRELUDE).unwrap_or(rest);
         rest = rest.strip_prefix(crate::emit::CLEAR_REGISTERS_GUARD).unwrap_or(rest);
         rest = rest.strip_prefix('\n').unwrap_or(rest);

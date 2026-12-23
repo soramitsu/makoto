@@ -1,0 +1,416 @@
+fn meets(x: Band, y: Band) -> bool {
+    x.lo <= x.hi && y.lo <= y.hi && x.lo <= y.hi && y.lo <= x.hi
+}
+
+fn intersect(x: Band, y: Band) -> Band {
+    Band { lo: if x.lo < y.lo { y.lo } else { x.lo }, hi: if x.hi < y.hi { x.hi } else { y.hi } }
+}
+
+// Can this position emit the reading and still reach the suffix?
+// An offset equal to the period denotes an unreachable suffix.
+fn viable(value: Band, sensor: &[Band], q: usize, k: usize, mem: &[usize], next: usize) -> bool
+    requires q < k && k <= sensor.len() && next <= mem.len()
+{
+    meets(value, sensor[q]) && (next == mem.len() || (q < mem.len() - next && mem[next + q] < k))
+}
+
+// Moving the source back one position moves the earliest destination
+// back one position. Either that destination works immediately or
+// the next viable one is one tick further away than before.
+fn layer(row: Sample, sensor: &[Band], k: usize, mem: &mut [usize], next: usize) -> bool
+    requires 0 < k && k <= sensor.len() && k <= next && next <= mem.len()
+    ensures mem.len() == old(mem).len()
+{
+    if row.first > row.last {
+        return false;
+    }
+    let first = wander::advance(k, 0, k - 1, row.first);
+    let mut q = first;
+    let mut distance = 0usize;
+    while !viable(row.value, &sensor, q, k, &mem, next)
+        invariant q < k && distance < k
+        decreases k - distance
+    {
+        if distance + 1 == k {
+            return false;
+        }
+        distance = distance + 1;
+        q = if q + 1 == k { 0usize } else { q + 1 };
+    }
+    let mut s = k;
+    q = first;
+    let base = next - k;
+    while s > 0
+        invariant s <= k && q < k && distance <= k && mem.len() == old(mem).len()
+        decreases s
+    {
+        s = s - 1;
+        mem[base + s] = if distance <= row.last - row.first { distance } else { k };
+        if s > 0 {
+            q = if q == 0 { k - 1 } else { q - 1 };
+            if viable(row.value, &sensor, q, k, &mem, next) {
+                distance = 0;
+            } else if distance < k {
+                distance = distance + 1;
+            }
+        }
+    }
+    true
+}
+
+fn reconstruct(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    k: usize,
+    mem: &mut [usize],
+) -> bool
+    requires 0 < k && k <= sensor.len() && 0 < log.len() && path.len() == log.len()
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+{
+    let mut next = mem.len();
+    let mut i = log.len();
+    while i > 1
+        invariant i <= log.len() && mem.len() == old(mem).len() && next <= mem.len()
+        decreases i
+    {
+        if next < k {
+            return false;
+        }
+        i = i - 1;
+        let ok = layer(log[i], &sensor, k, &mut mem, next);
+        if !ok {
+            return false;
+        }
+        next = next - k;
+    }
+    let mut q = 0usize;
+    path[0] = Visit { state: 0, delay: 0, saved: log[0].value };
+    sensor[0] = intersect(sensor[0], log[0].value);
+    i = 1;
+    while i < log.len()
+        invariant i <= log.len() && q < k && next <= mem.len()
+        invariant path.len() == log.len() && sensor.len() == old(sensor).len()
+        decreases log.len() - i
+    {
+        if k > mem.len() - next {
+            return false;
+        }
+        let d = mem[next + q];
+        let z = log[i];
+        if d >= k || z.first > z.last || d > z.last - z.first {
+            return false;
+        }
+        let t = z.first + d;
+        q = wander::advance(k, 0, q, t);
+        if !meets(z.value, sensor[q]) {
+            return false;
+        }
+        sensor[q] = intersect(sensor[q], z.value);
+        path[i] = Visit { state: q, delay: t, saved: z.value };
+        next = next + k;
+        i = i + 1;
+    }
+    true
+}
+// A run begins just after an uncertain gap. Its internal delays
+// are exact, including delays longer than a complete revolution.
+fn run(
+    log: &[Sample],
+    sensor: &mut [Band],
+    k: usize,
+    start: usize,
+    end: usize,
+    at: usize,
+    apply: bool,
+) -> u8
+    requires 0 < k && k <= sensor.len() && at < k && start < end && end <= log.len()
+    ensures sensor.len() == old(sensor).len()
+{
+    let mut i = start;
+    let mut q = at;
+    let mut status = 1u8;
+    while i < end
+        invariant start <= i && i <= end && q < k && sensor.len() == old(sensor).len()
+        decreases end - i
+    {
+        let z = log[i];
+        if i != start {
+            q = wander::advance(k, 0, q, z.first);
+        }
+        let old_band = sensor[q];
+        if !meets(old_band, z.value) {
+            return 0;
+        }
+        if apply {
+            let a = intersect(old_band, z.value);
+            if a.lo != old_band.lo || a.hi != old_band.hi {
+                sensor[q] = a;
+                status = 2;
+            }
+        }
+        i = i + 1;
+    }
+    status
+}
+
+// An exact run with only one compatible rotation narrows the emission
+// bands for later runs. A narrowing can resolve earlier ambiguities.
+fn align(log: &[Sample], sensor: &mut [Band], k: usize) -> bool
+    requires 0 < k && k <= sensor.len()
+    ensures sensor.len() == old(sensor).len()
+{
+    let mut h = 0usize;
+    while h < k
+        invariant h <= k && sensor.len() == old(sensor).len()
+        decreases k - h
+    {
+        sensor[h] = Band { lo: i64::MIN, hi: i64::MAX };
+        h = h + 1;
+    }
+    let mut left = log.len();
+    while left > 0
+        invariant sensor.len() == old(sensor).len()
+        decreases left
+    {
+        let mut start = 0usize;
+        let mut changed = false;
+        while start < log.len()
+            invariant start <= log.len() && sensor.len() == old(sensor).len()
+            decreases log.len() - start
+        {
+            let mut end = start + 1;
+            while end < log.len() && log[end].first == log[end].last
+                invariant start < end && end <= log.len()
+                decreases log.len() - end
+            {
+                end = end + 1;
+            }
+            let mut choice = 0usize;
+            if start > 0 {
+                choice = k;
+                let mut s = 0usize;
+                while s < k
+                    invariant s <= k && choice <= k && sensor.len() == old(sensor).len()
+                    decreases k - s
+                {
+                    let ok = run(&log, &mut sensor, k, start, end, s, false);
+                    if ok != 0 && choice < k {
+                        choice = k;
+                        s = k;
+                    } else {
+                        if ok != 0 {
+                            choice = s;
+                        }
+                        s = s + 1;
+                    }
+                }
+            }
+            if choice < k {
+                let taken = run(&log, &mut sensor, k, start, end, choice, true);
+                if taken == 0 {
+                    return false;
+                }
+                if taken == 2 {
+                    changed = true;
+                }
+            }
+            start = end;
+        }
+        if !changed {
+            return true;
+        }
+        left = left - 1;
+    }
+    true
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn missing(status: u8) -> Model
+    ensures result.status == status
+{
+    Model { status: status, states: 0, entry: 0, tried: 0 }
+}
+pub fn attempt(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let n = log.len();
+    if n == 0 || n != path.len() {
+        return missing(0);
+    }
+    if mem.len() < n {
+        return missing(3);
+    }
+    let x = blocks::learn(&log, &mut path, &mut sensor, &mut mem[0..n], v, b, m);
+    let k = x.states;
+    if x.status != 3 || k == 0 || k > sensor.len() {
+        return x;
+    }
+    // Try the cycle left by the greedy pass, even if that pass lost
+    // the correct phase. Its table is a proposal until check succeeds.
+    let hit = Model { status: 2, states: k, entry: 0, tried: n };
+    let ready = reconstruct(&log, &mut path, &mut sensor, k, &mut mem);
+    if ready && wander::check(&log, &path, &sensor, hit) {
+        return hit;
+    }
+    let built = align(&log, &mut sensor, k);
+    if !built {
+        return x;
+    }
+    let ok = reconstruct(&log, &mut path, &mut sensor, k, &mut mem);
+    if ok && wander::check(&log, &path, &sensor, hit) { hit } else { x }
+}
+
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    inner: &mut [Sample],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if copy.len() != log.len() || inner.len() != log.len() {
+        return missing(0);
+    }
+    let x = attempt(&log, &mut path, &mut sensor, &mut mem, v, b, m);
+    if x.status != 3 {
+        return x;
+    }
+    pairs::learn(&log, &mut path, &mut sensor, &mut mem, &mut copy, &mut inner, v, b, m)
+}
+// The four non-marker positions admit any permutation. An exact
+// suffix determines their order, and its first step forces the
+// preceding masked arrival back onto the marker.
+fn sample(x: i64, first: usize, last: usize) -> Sample {
+    Sample { first: first, last: last, value: Band { lo: x, hi: x } }
+}
+fn blank() -> Visit {
+    Visit { state: usize::MAX, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+fn permutation() -> bool {
+    let cell = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 3 } };
+    let mask = Sample { first: 1, last: usize::MAX, value: Band { lo: i64::MIN, hi: i64::MAX } };
+    let log = [
+        sample(4, 0, 0),
+        cell,
+        cell,
+        cell,
+        cell,
+        sample(4, 1, 1),
+        sample(2, 2, usize::MAX),
+        sample(0, 1, usize::MAX),
+        sample(3, 2, usize::MAX),
+        mask,
+        mask,
+        mask,
+        sample(3, 1, 1),
+        sample(1, 1, 1),
+        sample(0, 1, 1),
+        sample(2, 1, 1),
+    ];
+    let mut path = [blank(); 16];
+    let mut sensor = [cell.value; 5];
+    let mut mem = [usize::MAX; 75];
+    let prior = blocks::learn(&log, &mut path, &mut sensor, &mut mem[0..16], [], [], none());
+    let short = attempt(&log, &mut path, &mut sensor, &mut mem[0..74], [], [], none());
+    let fit = attempt(&log, &mut path, &mut sensor, &mut mem, [], [], none());
+    prior.status == 3
+        && short.status == 3
+        && fit.status == 2
+        && fit.states == 5
+        && path[11].state == 0
+        && sensor[1].lo == 3
+        && sensor[4].lo == 2
+        && wander::check(&log, &path, &sensor, fit)
+}
+example permutation() admits true;
+
+fn distances() -> bool {
+    let off = Band { lo: 0, hi: 0 };
+    let sensor = [off, Band { lo: 1, hi: 1 }, off, off];
+    let mut mem = [usize::MAX; 4];
+    let a = layer(sample(1, usize::MAX - 3, usize::MAX), &sensor, 4, &mut mem, 4);
+    if !a || mem[0] != 1 || mem[1] != 0 || mem[2] != 3 || mem[3] != 2 {
+        return false;
+    }
+    let b = layer(sample(1, usize::MAX, usize::MAX), &sensor, 4, &mut mem, 4);
+    let good = b && mem[0] == 4 && mem[1] == 4 && mem[2] == 0 && mem[3] == 4;
+    let c = layer(sample(2, 1, usize::MAX), &sensor, 4, &mut mem, 4);
+    let d = layer(sample(0, 3, 2), &sensor, 4, &mut mem, 4);
+    good && !c && !d
+}
+example distances() admits true;
+
+// The log begins with a transient. A failed cycle attempt cannot
+// exclude the two-state orbit with entry one.
+fn tail() -> bool {
+    let a = sample(2, 0, 0);
+    let x = sample(1, 1, 1);
+    let log = [a, x, x];
+    let mut path = [blank(); 3];
+    let mut sensor = [a.value; 2];
+    let mut mem = [0usize; 6];
+    let mut outer = [a; 3];
+    let mut inner = [a; 3];
+    let c = attempt(&log, &mut path, &mut sensor, &mut mem, [], [], none());
+    let y = learn(&log, &mut path, &mut sensor, &mut mem, &mut outer, &mut inner, [], [], none());
+    c.status == 3
+        && y.status == 2
+        && y.entry == 1
+        && y.states == 2
+        && wander::check(&log, &path, &sensor, y)
+}
+example tail() admits true;
+
+fn shapes() -> bool {
+    let a = sample(0, 0, 0);
+    let log = [a, sample(1, 1, usize::MAX)];
+    let mut path = [blank(); 2];
+    let mut sensor = [a.value; 2];
+    let mut mem = [0usize; 4];
+    let mut outer = [a; 2];
+    let mut inner = [a; 2];
+    let x = attempt(&log, &mut path, &mut sensor, &mut mem[0..1], [], [], none());
+    let y = learn(
+        &log,
+        &mut path,
+        &mut sensor[0..1],
+        &mut mem,
+        &mut outer,
+        &mut inner,
+        [],
+        [],
+        none(),
+    );
+    let z = learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut mem,
+        &mut outer,
+        &mut inner[0..1],
+        [],
+        [],
+        none(),
+    );
+    let r = learn(&log, &mut path, &mut sensor, &mut mem, &mut outer, &mut inner, [], [], none());
+    x.status == 3
+        && y.status == 1
+        && z.status == 0
+        && r.status == 2
+        && r.states == 2
+        && wander::check(&log, &path, &sensor, r)
+}
+example shapes() admits true;

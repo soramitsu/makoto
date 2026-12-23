@@ -8,6 +8,7 @@ pub mod bit_tree;
 pub mod conic;
 pub mod discover;
 mod emit;
+pub mod exact;
 pub mod extrema;
 pub mod feature_graph;
 pub mod fold;
@@ -20,7 +21,6 @@ pub mod induction;
 mod interventions;
 pub mod length;
 pub mod memory;
-pub mod minimize;
 pub mod oblique;
 pub mod radial;
 mod regression;
@@ -35,6 +35,35 @@ pub use general::{
     Search, Trial,
 };
 pub use tree::Tree;
+
+// The scaling studies compile minimize.rs alone with rustc and patch its exact
+// text. Attach the search that needs num-bigint here instead of in that file.
+#[path = "."]
+mod machine {
+    pub mod minimize;
+
+    pub(crate) const fn word(state: &mut u64) -> u128 {
+        minimize::word(state)
+    }
+}
+
+pub mod minimize {
+    //! Budgeted black-box minimization on integer boxes and finite feature pools.
+    //! For machine integers, coordinates and costs are offsets from their type minima.
+    //! Use [`big`] for unbounded coordinates or costs, in their original units.
+    //! In the machine-integer API,
+    //! a full-width axis has maximum offset u128::MAX, not a representable length.
+    //! Models choose queries. Only measured values can win or stop the search.
+
+    // Reserve space for short runs without trusting an unbounded user budget.
+    const INITIAL_CAPACITY: usize = 256;
+    const SEED: u64 = 0x6d616b6f746f;
+
+    pub mod big;
+
+    pub use crate::machine::minimize::*;
+    pub(crate) use crate::machine::word;
+}
 
 // Inclusive positive u32 divisors d for which low <= floor(x / d) <= high.
 // A reversed interval is empty. Widen before adding one at the u32 boundary.

@@ -73,8 +73,12 @@ and produces an Ofuda.
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
-| `kamotsu learn --item M::F --as M::G (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--hidden-width auto\|N] [--samples N \| --inputs FILE] [--probes N] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, check the new body against the sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
-| `kamotsu learn --item M::F --minimize [--probes N] [--at-most VALUE] [--bounds JSON \| --inputs FILE]` | search for a low measured integer result and report the best observed input. A missed threshold returns status 1 with the incumbent. See [input domains and limits](../examples/learn-minimize/README.md). | yes |
+| `kamotsu learn --examples FILE [--as M::G] [--max-error N] [--architecture FAMILY] [--optimize OBJECTIVE] [--out DIR]` | fit labeled JSON rows, generate a checked library or use a named target, and compare the emitted function against every row ([table format](../docs/learn.md#learn-from-input-and-output-examples)) | yes |
+| `kamotsu learn --item M::F [--as M::G] (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--hidden-width auto\|N] [--samples N \| --inputs FILE] [--probes N] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, generate a function or replace a named body, check its sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
+| `kamotsu learn --item M::F [--as M::G] [--max-error N] [--samples N \| --inputs FILE] [--bounds JSON] [--probes N] [--out DIR]` | in a 0.2 package, learn a function over `BigInt`, `BigUint` or integers beyond 32 bits. Without `--max-error`, only a model with zero error on every checked row is accepted ([exact learning](../docs/learn.md#learn-with-integers-of-any-size)) | yes |
+| `kamotsu learn --evaluate --item M::F [--as M::G [--model DIR] [--max-error N]] (--input ROW \| --inputs FILE)` | print the exact outputs of a function on new inputs, or compare it with a learned function. An error above `--max-error` returns status 1 | yes |
+| `kamotsu learn --item M::F --minimize [--probes N] [--at-most VALUE] [--bounds JSON \| --inputs FILE] [--guide M::G] [--save FILE] [--resume FILE]` | search for a low measured integer result and report the best observed input. A missed threshold returns status 1 with the incumbent. `--guide` names an approximation that may propose inputs. See [input domains and limits](../examples/learn-minimize/README.md) | yes |
+| `kamotsu learn --inspect FILE` | print the measurements and the best result of a saved search | yes |
 | `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
@@ -93,6 +97,34 @@ and produces an Ofuda.
 | `kamotsu audit --index FILE [--expect-index DIGEST]` | also check every locked source for registry yanks and advisories | yes |
 | `kamotsu repair`, `kamotsu prove --search` | run an Omoikane/Naobi provider | future |
 | `kamotsu add`, `publish`, `doc`, `new --lib` | registry, Fumi, library scaffolding | future |
+
+**Arbitrary-precision minimization (0.2).** `learn --minimize` accepts
+`BigInt` and `BigUint` coordinates and a single integer result, including
+either big type. Fixed arrays and Copy records can combine big and machine
+integers. When any coordinate or the result uses a big type, each `null`
+endpoint in `--bounds` takes the corresponding type limit. Missing limits
+leave the range open. Quote large decimal coordinates in JSON bounds and
+`--inputs` rows. The plain decimal `--at-most` threshold is compared exactly
+against measured outputs. A finite budget can miss the global minimum. The
+report claims a global minimum only if every input was measured or no value
+of the return type is lower.
+
+The interpreter measures the original objective at every probe. Native
+executables use the runtime of §11.6. `--save` writes the measured inputs and
+costs as decimal strings under `makoto.learn.observations.v1`. `--resume`
+rejects a file whose function, types or rows do not match, measures the best
+saved input again and stops if the cost differs. A guide only proposes
+inputs. Its outputs never enter the result.
+
+**Exact learning (0.2).** `learn --item` and `learn --examples` also accept
+`BigInt`, `BigUint` and quoted integers. Samples, coefficients, errors and
+the serialized model stay exact integers or rationals. The generated function
+passes the ordinary checks of its package. `learn.json` keeps the largest
+error on the checked rows apart from a bound for all inputs, which it reports
+as proved only after the checker has replayed that proof. Measured and
+evaluated functions must be total and pure. They can be private and need no
+contract. The neural, tree and superoptimizing modes keep the integer widths
+of their own sections.
 
 Component binaries usable on their own: `makotoc` (`check`, `emit-core`, `emit-c`,
 `obligations`, `run` on a package) and `saniwa` (`check <base> <goal-id> <evidence>`, where
@@ -840,6 +872,14 @@ entry. Recursive and effectful functions are omitted. A recognized unsigned
 byte comparison also provides `ordering_SYMBOL`, which returns Rust's
 `core::cmp::Ordering` directly. The original entry returns its usual rank
 in 0 through 2. Checked mode has no inline output.
+
+A loop that compares two byte streams inside the borrowed slices can skip
+their common prefix, as in a release C library (§7.1). The skip uses slice
+ranges that it has checked against the lengths. For an order or an equality,
+it compares up to 16 bytes of both ranges as one number. The slice comparison
+of the standard library compares all later bytes. Any other subscript of a
+skipped iteration is checked first as well. If one of them would leave its
+slice, nothing is skipped, and the original loop panics at the same subscript.
 
 The inline emitter also recognizes the length of a common byte prefix.
 Both shared slices must be scanned from zero with the same unit-step
@@ -2091,6 +2131,35 @@ The emitter is kept small enough to inspect, and obeys:
   the first and last bytes cover that span. Any overlap has already compared equal before
   the second read. An empty span needs no data pointer. Checked builds and
   standalone executables retain the source loop.
+- **Byte ranges.** A release library can skip the common prefix of two byte
+  streams before the loop that compares them. The streams can be ranges of one
+  buffer, or of slices, arrays and vectors in local values and struct fields.
+  The [analysis](../crates/makoto-cgen/src/stream_prefix.rs) evaluates one
+  iteration for two equal bytes. That iteration may only move each cursor by one.
+  It must test at least one limit. Each test besides the one of the two bytes must
+  compare values of an unsigned 64-bit type whose distance falls by one per
+  iteration. The analysis follows such values modulo 2^64, as release arithmetic
+  computes them.
+  It stops following a value that changes to another type, and starts again only
+  when a narrower unsigned value widens to 64 bits. A loop whose limit is computed
+  in `BigInt`, `BigUint`, a signed or a 128-bit type is therefore not rewritten.
+  Neither is a loop whose iteration for equal bytes divides or shifts a `BigInt` or
+  `BigUint` or takes its remainder, even with a constant right operand. The loop can
+  still do so after a difference.
+  Both compared subscripts must advance by one. Every other subscript of the
+  iteration must advance by one or stay fixed. A division or shift needs a
+  constant right operand that cannot fault. The analysis then evaluates a smaller
+  and a larger left byte. Neither may continue the loop. The smallest distance to
+  a limit at the entry gives the number of bytes to compare. The comparison runs
+  only if every subscript that it passes over lies within its sequence. If a smaller
+  and a larger left byte return different constants, `memcmp` orders the two ranges.
+  Equality and the position of a difference read whole words inside them.
+  If a difference returns constants or the position, and has no other effect,
+  subscript or possible fault, the function returns immediately. Otherwise the
+  cursors move to the first difference. They also do so in a function that
+  releases big integers at its exit. The original loop always follows. It
+  runs the remaining iterations, including those of a range that leaves its
+  sequence. Checked builds and standalone executables retain the source loop.
 - **Checked signed addition.** Release libraries recognize a complete Core
   helper taking two same-width signed values and a mutable output. For a
   positive second operand `b`, the helper rejects `a > MAX - b`. For a
@@ -2149,6 +2218,27 @@ The emitter is kept small enough to inspect, and obeys:
   preserves the cursor. A failing comparison selects the original ordered loop,
   including its per-access checks. Array offsets computed inside the loop keep their
   original evaluation order.
+- **Cursor bounds.** Release C can also check a subscript once at the entry when its
+  check depends on the data of earlier iterations. The
+  [analysis](../crates/makoto-cgen/src/cursor_bounds.rs) follows each path through an
+  iteration without nested loops and applies to borrowed slices. The middle of a halved
+  search interval stays below the end of the interval, so the first end has to fit the
+  slice. The subscript can add a fixed offset and scale the middle by a constant. A cursor
+  that advances by at most one, and on no path further than the cursors in the loop head
+  together, stays within the distance from those cursors to their limits. That distance
+  at the entry has to fit behind the cursor. This covers a filter that appends each
+  element at most once, and a merge or intersection. A failing condition selects the
+  original loop with its per-access checks. A subscript or limit that reads a scalar
+  through a reference never qualifies, because a foreign caller could make the reference
+  overlap a stored element. Other cursors keep their checks, which the
+  processor predicts. An entry test would slow short loops.
+- **Loops in 0.2 programs.** The loop forms above depend on the statements and types of
+  the loop itself. A loop with only 0.1 statements and values compiles in the same way
+  if another part of the program uses a 0.2 construct. Loops that contain `break`,
+  `continue`, wide integers, tuples, payload enums or subslices keep the 0.2 lowering,
+  apart from the skip of a common byte prefix. Automatic parallelization and bulk
+  kernels apply to 0.1 programs only. In a 0.2 program the C compiler can still
+  vectorize the guarded form of a pointwise map.
 - **Automatic parallelization.** A pointwise map reads only its own input elements and
   loop-invariant scalars and writes a distinct output element. The native back end
   recognizes such loops in Core. Contiguous fills of at least 512 bytes can use a
@@ -2666,11 +2756,35 @@ loan rules). Layout, all trusted (ch. 00 §4):
 | `Atomic<T>` | `_Atomic` of `T`'s integer carrier |
 | `Task<T>` | runtime handle `uint64_t` |
 | function-type enum | the enum layout; dispatch is a `switch` |
+| `BigInt`, `BigUint` | `struct { int64_t small; struct mk_big_value *p; }`; see *Arbitrary-precision integers* |
 
 - **Drop glue.** One `static` drop function per affine type with heap storage, called at
   each Core `Drop` and inside intrinsics that discard values. It releases recursively.
   Shared reference counts are decremented with `seq_cst`, and the payload is released at
   zero.
+- **Arbitrary-precision integers.** [`bigint.h`](../crates/makoto-cgen/src/bigint.h) is
+  part of the emitted unit, and only of a unit that uses `BigInt` or `BigUint`. A value that
+  fits in `int64_t` is stored inline with a null `p` and never allocates. Any other value has
+  its sign in `small` and an immutable, counted magnitude of little-endian 64-bit limbs in
+  `p`. The representation is canonical, so equality and zero tests need no normalization.
+  - *Ownership.* Core has no `Drop` for these Copy scalars. The emitter keeps one count for
+    each C slot that stores one: a store retains the new value and releases the old one, a
+    by-value argument is borrowed, a result belongs to the caller, and the single exit of a
+    function releases its locals. Values inside affine containers are released by the
+    container's drop glue. A magnitude is therefore freed when the last slot that holds it is
+    overwritten or leaves its function. A loop keeps only its live values.
+  - *Threads.* Counts are `_Atomic` when the program has the `thread` effect, or in a
+    library. Otherwise they are plain. A big constant is a static object with count zero,
+    which nothing writes.
+  - *Algorithms.* Schoolbook multiplication, then Karatsuba from 24 limbs. Knuth's algorithm
+    D with a precomputed reciprocal, then Burnikel–Ziegler recursion from 32 limbs. Decimal
+    output is quadratic in the number of digits.
+  - *Failure.* When an allocation fails or a size exceeds the address space, the process
+    writes `arbitrary-precision integer allocation failed` to standard error and exits with
+    a failure status. This is resource exhaustion, like a stack overflow, and not a fault of
+    ch. 03. Division by zero and a negative `BigUint` are checked faults (103 and 102).
+  - The runtime is trusted with the back end. It uses `malloc`, `free` and the `memcpy`
+    family from the C library and no arbitrary-precision library.
 - **Checks.** Checked builds keep `VariantCheck` (status 106) and `RangeCheck` (status
   101) guards. Release builds erase them after proof replay, like bounds checks.
 - **Instances.** Every monomorphised function is an ordinary `static` C function with an
@@ -2812,11 +2926,22 @@ incremental route for calling proved kernels from existing native programs (D-19
   value or by loan, and slices. Results may additionally own heap values (`Vec`, `String`,
   `Box`, and enums and structs containing them). Heap-typed parameters are refused,
   because a foreign caller cannot build a Makoto heap value with the right allocator and
-  invariants. Inputs arrive as slices.
+  invariants. This includes a slice whose elements own heap storage, such as
+  `&[Vec<u8>]`. Inputs arrive as slices of plain values.
 - **New layouts in the header.** The layouts of §11.6, named in the same namespace:
   `makoto_<pkg>_vec_<T>`, `makoto_<pkg>_box_<T>`, `makoto_<pkg>_e<k>` for payload enums
   (tag and union), and `unsigned __int128` / `__int128`, which match Rust's `u128` and
   `i128` on the three host targets from rustc 1.77.
+- **Arbitrary-precision integers.** `BigInt` and `BigUint` may appear in any exported
+  parameter or result, also inside arrays, tuples and Copy records. The header declares
+  their carrier as `makoto_<pkg>_big` with four functions: `makoto_<pkg>_big_import(limbs,
+  n, negative)` builds a value from little-endian 64-bit limbs, `makoto_<pkg>_big_export(x,
+  limbs, room)` stores the low limbs of the magnitude and returns their full number,
+  `makoto_<pkg>_big_share(x)` makes another owned copy and `makoto_<pkg>_big_discard(x)`
+  ends one. The carrier owns one count. A function borrows its by-value arguments, updates
+  an exclusive argument in place, and returns results that belong to the caller. Counts are
+  atomic, so any thread can use or release a value. An object with all bytes zero is 0. A
+  `BigUint` argument must not be negative, which is part of the callee's precondition.
 - **Releasing results.** For each heap-owning type in an exported result, the header
   declares `void makoto_<pkg>_drop_<T>(makoto_<pkg>_<T> *)`. These names cannot collide
   with function symbols, which have a digit after the package component, or with type

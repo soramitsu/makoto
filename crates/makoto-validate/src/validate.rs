@@ -372,10 +372,10 @@ impl<'p> V<'p> {
         }
     }
 
-    /// `bool`, a machine integer or a fieldless enum, after refinements.
+    /// `bool`, an executable integer or a fieldless enum, after refinements.
     fn is_scalar(&self, t: &Ty) -> bool {
         match self.strip(t) {
-            Ty::Bool | Ty::Int(_) => true,
+            Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,
             Ty::Enum(id) => self.enum_def(*id).is_some_and(|e| !e.has_payloads()),
             _ => false,
         }
@@ -390,7 +390,7 @@ impl<'p> V<'p> {
 
     fn is_copy_in(&self, t: &Ty, visiting: &mut Vec<TypeId>) -> bool {
         match t {
-            Ty::Unit | Ty::Bool | Ty::Int(_) => true,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,
             Ty::Refined(id) => match self.def(*id) {
                 Some(TypeDef::Refine(r)) if !visiting.contains(id) => {
                     visiting.push(*id);
@@ -476,7 +476,7 @@ impl<'p> V<'p> {
                 r
             }
             // Scalars, and specification types (which no executable value has).
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => false,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => false,
         }
     }
 
@@ -540,7 +540,7 @@ impl<'p> V<'p> {
             false
         };
         match t {
-            Ty::Unit | Ty::Bool | Ty::Int(_) => true,
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint => true,
             Ty::Array(e, n) => {
                 if *n > 65535 {
                     return bad(self, "array length exceeds 65535");
@@ -620,7 +620,7 @@ impl<'p> V<'p> {
             }
             // `Box` and `Vec` hold their content out of line; a slice is never stored.
             Ty::Box(_) | Ty::Vec(_) | Ty::Slice(_) => {}
-            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => {}
+            Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat | Ty::Seq(_) | Ty::MathMap(..) | Ty::MathSet(_) => {}
         }
     }
 
@@ -834,9 +834,9 @@ impl<'p> V<'p> {
                 self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}): the record of an intrinsic that is never called"));
             }
             match i {
-                Intrinsic::PrintBytes | Intrinsic::EprintBytes => {
+                Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::PrintBigInt | Intrinsic::PrintBigUint => {
                     if *f != intrinsic_func(i) {
-                        self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}) is not the exact record of {i:?} (one `Ref` parameter `x: [u8]`, effect io, no contract)"));
+                        self.err(E_INTRINSIC_SCHEMA, f.span, format!("fns[{k}] ({name}) is not the exact record of {i:?} (one parameter, effect io, no contract)"));
                     }
                 }
                 Intrinsic::Host(op) => {
@@ -1011,6 +1011,8 @@ impl<'p> V<'p> {
                     // Not a family (this function is called for `Heap` and `Sync` records only).
                     Intrinsic::PrintInt
                     | Intrinsic::PrintUint
+                    | Intrinsic::PrintBigInt
+                    | Intrinsic::PrintBigUint
                     | Intrinsic::PrintBool
                     | Intrinsic::PrintStr
                     | Intrinsic::Println
@@ -1085,7 +1087,7 @@ impl<'p> V<'p> {
             },
             Ty::Unit => (!matches!(e.kind, SpecKind::Unit)).then(|| "expected `()`".into()),
             Ty::Bool => (!matches!(e.kind, SpecKind::Bool(_))).then(|| "expected a Boolean literal".into()),
-            Ty::Int(_) => (!matches!(e.kind, SpecKind::Int(_))).then(|| "expected an integer literal".into()),
+            Ty::Int(_) | Ty::BigInt | Ty::BigUint => (!matches!(e.kind, SpecKind::Int(_))).then(|| "expected an integer literal".into()),
             Ty::Enum(id) => match (&e.kind, self.enum_def(*id)) {
                 (SpecKind::Variant(_, k, xs), Some(ed)) if ed.has_payloads() && xs.len() == ed.payload(*k).len() => {
                     xs.iter().zip(ed.payload(*k)).find_map(|(x, ft)| self.literal_tree(x, ft))
@@ -1284,7 +1286,9 @@ impl<'p> V<'p> {
             SpecKind::Int(s) => match canonical_decimal(s) {
                 None => self.spec_err(E_SPEC_TYPING, cx, e, format!("`{s}` is not a canonical decimal")),
                 Some(v) => match &e.ty {
-                    Ty::MathInt => {}
+                    Ty::MathInt | Ty::BigInt => {}
+                    Ty::BigUint if v >= BigInt::from(0) => {}
+                    Ty::BigUint => self.spec_err(E_SPEC_TYPING, cx, e, "negative BigUint literal".into()),
                     Ty::MathNat => {
                         if v < BigInt::from(0) {
                             self.spec_err(E_SPEC_TYPING, cx, e, "negative nat literal".into());
@@ -1295,7 +1299,7 @@ impl<'p> V<'p> {
                             self.spec_err(E_SPEC_TYPING, cx, e, format!("literal out of range of {t}"));
                         }
                     }
-                    _ => self.spec_err(E_SPEC_TYPING, cx, e, "an integer literal must have type int, nat or a machine integer type".into()),
+                    _ => self.spec_err(E_SPEC_TYPING, cx, e, "an integer literal must have type int, nat or an executable integer type".into()),
                 },
             },
             SpecKind::Bool(_) => self.expect_ty(cx, e, &Ty::Bool, "boolean literal"),
@@ -1303,10 +1307,10 @@ impl<'p> V<'p> {
             SpecKind::IntMin(t) | SpecKind::IntMax(t) => self.expect_ty(cx, e, &Ty::Int(*t), "MIN/MAX"),
             SpecKind::Lift(x) => {
                 self.spec(cx, x, scope, seen);
-                let ok = matches!(self.strip(&x.ty), Ty::Int(_) | Ty::MathNat);
+                let ok = matches!(self.strip(&x.ty), Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathNat);
                 if !ok {
                     let a = self.ty_s(&x.ty);
-                    self.spec_err(E_SPEC_TYPING, cx, e, format!("lifts a `{a}`; only machine integers, their refinements and nat are lifted"));
+                    self.spec_err(E_SPEC_TYPING, cx, e, format!("lifts a `{a}`; only machine integers, BigInt, BigUint, their refinements and nat are lifted"));
                 }
                 self.expect_ty(cx, e, &Ty::MathInt, "lift");
             }
@@ -1393,6 +1397,27 @@ impl<'p> V<'p> {
                     }
                 }
                 self.expect_ty(cx, e, &Ty::Int(*t), "machine operation");
+            }
+            SpecKind::BigBits(op, args) => {
+                for a in args {
+                    self.spec(cx, a, scope, seen);
+                }
+                let arity = match op {
+                    MachineOp::BitNot => 1,
+                    MachineOp::BitAnd | MachineOp::BitOr | MachineOp::BitXor | MachineOp::Shl | MachineOp::Shr => 2,
+                    _ => 0,
+                };
+                if !e.ty.is_big() || (*op == MachineOp::BitNot && e.ty != Ty::BigInt) {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "arbitrary-precision bitwise operation at another type".into());
+                } else if arity == 0 || args.len() != arity {
+                    self.spec_err(E_SPEC_TYPING, cx, e, "invalid arbitrary-precision bitwise operation".into());
+                } else {
+                    self.expect_ty(cx, &args[0], &e.ty, "bitwise operand");
+                    if arity == 2 {
+                        let shift = matches!(op, MachineOp::Shl | MachineOp::Shr);
+                        self.expect_ty(cx, &args[1], if shift { &Ty::Int(IntTy::U32) } else { &e.ty }, "bitwise operand");
+                    }
+                }
             }
             SpecKind::Field(x, i) => {
                 self.spec(cx, x, scope, seen);
@@ -1744,6 +1769,8 @@ impl<'p> V<'p> {
             Ty::Bool => Dom::Bool,
             Ty::Enum(id) => Dom::Enum(self.enum_def(*id).map(|e| e.variants.len()).unwrap_or(0)),
             Ty::Int(t) => Dom::Int(*t),
+            Ty::BigInt => Dom::Math(false),
+            Ty::BigUint => Dom::Math(true),
             Ty::MathInt if spec => Dom::Math(false),
             Ty::MathNat if spec => Dom::Math(true),
             _ => {
@@ -2848,6 +2875,12 @@ impl<'a, 'p> Body<'a, 'p> {
             Operand::Const(c) => match c {
                 ConstVal::Unit => Some(Ty::Unit),
                 ConstVal::Bool(_) => Some(Ty::Bool),
+                ConstVal::BigInt { value, unsigned } => {
+                    if canonical_decimal(value).is_none() || (*unsigned && value.starts_with('-')) {
+                        self.serr(E_EXEC_TYPING, s, format!("invalid arbitrary-precision constant `{value}`"));
+                    }
+                    Some(Ty::big(*unsigned))
+                }
                 ConstVal::Int { value, ty } => {
                     match canonical_decimal(value) {
                         Some(v) if int_in_range(*ty, &v) => {}
@@ -3166,7 +3199,8 @@ impl<'a, 'p> Body<'a, 'p> {
             Rvalue::Coerce(o) => {
                 // [0.2] Refinements of any base, aggregates included (ch. 02 §11.4).
                 if let Some(t) = self.operand(s, o, st) {
-                    if self.v.strip(&t) != self.v.strip(dst) {
+                    let big_cast = dst.is_big() && (exact_int(&t) || t.is_big());
+                    if !big_cast && self.v.strip(&t) != self.v.strip(dst) {
                         let (a, b) = (self.v.ty_s(&t), self.v.ty_s(dst));
                         self.serr(E_EXEC_TYPING, s, format!("a coercion from `{a}` to `{b}` changes the base type"));
                     } else if t == *dst {
@@ -3178,8 +3212,8 @@ impl<'a, 'p> Body<'a, 'p> {
                 if let Some(t) = self.operand(s, arg, st) {
                     match op {
                         UnOp::Neg => {
-                            if !matches!(t, Ty::Int(i) if i.signed()) {
-                                self.serr(E_EXEC_TYPING, s, "negation of a value that is not a signed machine integer".into());
+                            if t != Ty::BigInt && !matches!(t, Ty::Int(i) if i.signed()) {
+                                self.serr(E_EXEC_TYPING, s, "negation requires a signed machine integer or BigInt".into());
                             }
                             self.mismatch(s, "the result", dst, &t);
                         }
@@ -3188,8 +3222,9 @@ impl<'a, 'p> Body<'a, 'p> {
                             self.mismatch(s, "the result", dst, &Ty::Bool);
                         }
                         UnOp::BitNot => {
-                            if !exact_int(&t) {
-                                self.serr(E_EXEC_TYPING, s, "bitwise complement of a non-integer".into());
+                            // A complement of a nonnegative value is negative without a width.
+                            if !exact_int(&t) && t != Ty::BigInt {
+                                self.serr(E_EXEC_TYPING, s, "bitwise complement of a non-integer or BigUint".into());
                             }
                             self.mismatch(s, "the result", dst, &t);
                         }
@@ -3203,15 +3238,15 @@ impl<'a, 'p> Body<'a, 'p> {
                 use BinOp::*;
                 match op {
                     Add | Sub | Mul | AddWrap | SubWrap | MulWrap | Div | Rem | BitAnd | BitOr | BitXor => {
-                        if !exact_int(&a) {
-                            self.serr(E_EXEC_TYPING, s, "arithmetic on a value that is not a machine integer (refinements are weakened first)".into());
+                        if !exact_int(&a) && !(a.is_big() && !matches!(op, AddWrap | SubWrap | MulWrap)) {
+                            self.serr(E_EXEC_TYPING, s, "invalid arithmetic on this operand type (refinements are weakened first)".into());
                         }
                         self.mismatch(s, "the right operand", &b, &a);
                         self.mismatch(s, "the result", dst, &a);
                     }
                     Shl | ShlWrap | Shr => {
-                        if !exact_int(&a) {
-                            self.serr(E_EXEC_TYPING, s, "shift of a value that is not a machine integer".into());
+                        if !exact_int(&a) && !(a.is_big() && *op != ShlWrap) {
+                            self.serr(E_EXEC_TYPING, s, "shift of a value that is not an integer, or a wrapping shift of a big integer".into());
                         }
                         self.mismatch(s, "the shift amount", &b, &Ty::Int(IntTy::U32));
                         self.mismatch(s, "the result", dst, &a);
@@ -3224,18 +3259,20 @@ impl<'a, 'p> Body<'a, 'p> {
                         self.mismatch(s, "the result", dst, &Ty::Bool);
                     }
                     Lt | Le | Gt | Ge => {
-                        if !exact_int(&a) {
-                            self.serr(E_EXEC_TYPING, s, "ordered comparison of a value that is not a machine integer".into());
+                        if !exact_int(&a) && !a.is_big() {
+                            self.serr(E_EXEC_TYPING, s, "ordered comparison of a value that is not an executable integer".into());
                         }
                         self.mismatch(s, "the right operand", &b, &a);
                         self.mismatch(s, "the result", dst, &Ty::Bool);
                     }
                 }
             }
-            Rvalue::Cast { arg, to, .. } => {
+            Rvalue::Cast { arg, to, wrapping } => {
                 if let Some(t) = self.operand(s, arg, st) {
-                    if !exact_int(&t) {
-                        self.serr(E_EXEC_TYPING, s, "cast of a value that is not a machine integer".into());
+                    if t.is_big() && *wrapping {
+                        self.serr(E_EXEC_TYPING, s, "wrapping cast of an arbitrary-precision integer".into());
+                    } else if !exact_int(&t) && !t.is_big() {
+                        self.serr(E_EXEC_TYPING, s, "cast of a value that is not an executable integer".into());
                     }
                     self.mismatch(s, "the result", dst, &Ty::Int(*to));
                 }
@@ -4397,7 +4434,7 @@ fn collect_children<'e>(e: &'e Spec, out: &mut Vec<&'e Spec>) {
             out.push(b);
             out.push(c);
         }
-        SpecKind::Machine(_, _, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => {
+        SpecKind::Machine(_, _, xs) | SpecKind::BigBits(_, xs) | SpecKind::SeqLit(xs) | SpecKind::Call(_, xs) | SpecKind::Struct(_, xs) | SpecKind::Array(xs) => {
             out.extend(xs.iter())
         }
         SpecKind::Match(s, arms) => {

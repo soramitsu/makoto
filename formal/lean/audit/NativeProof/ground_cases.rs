@@ -2,7 +2,7 @@
 use ukehi::term::{
     and, app, eq, imp, infix, int, le, lt, nat, seq_get, seq_len, term_text, Bv, Carrier, Op, Term,
 };
-use ukehi::{DefinitionBodies, Goal, GoalBinder, Hyp};
+use ukehi::{Class, DefinitionBodies, Goal, GoalBinder, Hyp, Rules};
 
 fn call(name: &'static str, args: Vec<Term>) -> Term {
     app(Term::Const(name), args)
@@ -111,6 +111,116 @@ fn edited_buffers() {
     }
 }
 
+// Contracts of BigInt and BigUint functions and closed examples of them. An
+// exponent of 60 or 120 stands for that many zeros, and 597 for 59 zeros and
+// a 7. The bounded evaluator alone refuses every claim with such a literal.
+// The bodies are never proved here.
+const EXACT: &str = "
+pub fn quotient(x: BigInt, y: BigInt) -> BigInt ensures result == x / y;
+example quotient(-7e60, 3e60) admits -3;
+example quotient(7e60, -3e60) admits -2;
+example quotient(-7e60, -3e60) admits 3;
+example quotient(-7e60, 3e60) admits -2;
+example quotient(1e60, 0) admits 0;
+pub fn remainder(x: BigInt, y: BigInt) -> BigInt ensures result == x % y;
+example remainder(-7e60, 3e60) admits 2e60;
+example remainder(-7e60, -3e60) admits 2e60;
+example remainder(-7e60, 3e60) admits -1e60;
+pub fn sum(x: BigInt, y: BigInt) -> BigUint ensures result == x + y;
+example sum(1e60, 7) admits 1e597;
+example sum(1e60, 7) forbids 1e60;
+pub fn difference(x: BigInt, y: BigInt) -> BigInt ensures result == x - y;
+example difference(-7, 1e60) admits -1e597;
+example difference(-7, 1e60) admits 1e597;
+pub fn product(x: BigInt, y: BigInt) -> BigInt ensures result == x * y;
+example product(1e60, -3e60) admits -3e120;
+pub fn least(x: BigInt, y: BigInt) -> BigInt
+    ensures result <= x && result <= y && (result == x || result == y);
+example least(-1e60, 1e60) admits -1e60;
+example least(-1e60, 1e60) forbids 1e60;
+pub fn between(x: BigInt, y: BigInt) -> BigInt
+    ensures result > x && result >= x && result < y && result != y;
+example between(-1e60, 1e60) admits 0;
+example between(-1e60, 1e60) forbids 1e60;
+pub fn chosen(x: BigInt, y: BigInt) -> BigInt ensures result == if x < y { x } else { y };
+example chosen(-1e60, 1e60) admits -1e60;
+example chosen(1e60, 3) forbids 1e60;
+";
+const BODIES: &str = "
+pub fn quotient(x: BigInt, y: BigInt) -> BigInt { x }
+pub fn remainder(x: BigInt, y: BigInt) -> BigInt { x }
+pub fn sum(x: BigInt, y: BigInt) -> BigUint { 0 }
+pub fn difference(x: BigInt, y: BigInt) -> BigInt { x }
+pub fn product(x: BigInt, y: BigInt) -> BigInt { x }
+pub fn least(x: BigInt, y: BigInt) -> BigInt { x }
+pub fn between(x: BigInt, y: BigInt) -> BigInt { x }
+pub fn chosen(x: BigInt, y: BigInt) -> BigInt { x }
+";
+
+fn example_goals(spec: &str, body: &str) -> (DefinitionBodies, Vec<Goal>) {
+    let zeros = |n| "0".repeat(n);
+    let spec = spec.replace("e120", &zeros(120)).replace("e60", &zeros(60)).replace("e597", &(zeros(59) + "7"));
+    let body = format!("fn main() {{}}\n{body}");
+    let files = [("src/main.mkt", body.as_bytes()), ("src/main.spec.mkt", spec.as_bytes())];
+    let checked = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2, &files,
+        &makoto_front::Options { package: "exact".into(), granted: Some(Default::default()) }, &[],
+    ).unwrap_or_else(|d| panic!("{}", d.render(&makoto_front::source_map(&files))));
+    let goals = ukehi::enumerate_with(&checked.program, Rules::V2).unwrap().list.into_iter()
+        .filter(|o| o.class == Class::Example).map(|o| o.goal).collect();
+    (DefinitionBodies::from_program(&checked.program).unwrap(), goals)
+}
+
+fn computed(defs: &DefinitionBodies, goal: &Goal) -> Term {
+    let mut goal = goal.clone();
+    defs.compute(&mut goal);
+    goal.claim
+}
+
+fn exact_examples() {
+    let (defs, goals) = example_goals(EXACT, BODIES);
+    let mut refused = 0;
+    for goal in goals {
+        let source = term_text(&goal.claim).unwrap();
+        // With a premise, or without the source example, only the bounded
+        // evaluator runs.
+        let bounded = computed(&DefinitionBodies::default(), &goal);
+        let mut open = goal.clone();
+        open.hyps.push(Hyp { term: eq(int(1), int(1)), origin: String::new() });
+        assert_eq!(computed(&defs, &open), bounded, "{source}");
+        if !source.contains(&"0".repeat(59)) {
+            continue;
+        }
+        assert_eq!(bounded, goal.claim, "{source}");
+        let result = computed(&defs, &goal);
+        if result == goal.claim {
+            refused += 1;
+            continue;
+        }
+        assert!(matches!(result, Term::True | Term::False), "{result:?}");
+        println!("example : ({source}) = ({}) := by decide +kernel", term_text(&result).unwrap());
+    }
+    assert_eq!(refused, 1, "only the zero divisor is outside the fold");
+    // A claim about machine words must not reach the exact fold, even beside
+    // a selected example and when its mathematical product leaves i128.
+    let (defs, goals) = example_goals(
+        "pub fn wide(x: u128) -> u128 ensures result * x > 0;
+        example wide(170141183460469231731687303715884105728) admits 3;
+        pub fn same(x: BigInt) -> BigInt ensures result == x;
+        example same(5) admits 5;",
+        "pub fn wide(x: u128) -> u128 { x }
+        pub fn same(x: BigInt) -> BigInt { x }",
+    );
+    let words: Vec<_> = goals.into_iter()
+        .filter(|g| term_text(&g.claim).unwrap().contains("170141183460469231731687303715884105728")).collect();
+    assert_eq!(words.len(), 2, "one range claim and one contract claim");
+    for goal in words {
+        let result = computed(&defs, &goal);
+        assert_eq!(result, computed(&DefinitionBodies::default(), &goal));
+        assert!(!matches!(result, Term::True | Term::False), "{result:?}");
+    }
+}
+
 fn main() {
     edited_buffers();
     for name in ["Makoto.band", "Makoto.bor", "Makoto.bxor"] {
@@ -215,4 +325,5 @@ fn main() {
             assert_eq!(closed(&t), if expected { Term::True } else { Term::False });
         }
     }
+    exact_examples();
 }

@@ -14,16 +14,19 @@
 //! fires only on the exact term shapes Ukehi's rules version 2 emit (ch. 04 §9.3, A1 §11)
 //! and leaves every other term unchanged. A goal without those shapes, products or wide
 //! literals is returned unchanged.
+mod big_integers;
 mod branch_reads;
 mod closed_store;
 mod closed_vector;
 mod constructor;
 mod contiguous;
+mod exact;
 mod field_slice;
 mod finite_collections;
 mod guarded_data;
 mod guarded_push;
 mod host_equality;
+mod intervals;
 mod joined_reads;
 mod list_writes;
 mod map_cancel;
@@ -54,6 +57,24 @@ pub(super) fn prepare(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, |_| Ok(()))
 }
 
+/// Arithmetic on integers of any size, with a few named constants and exact relations.
+pub(super) fn prepare_big_integers(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    big_integers_with_values(goal, definitions).map(|(goal, _)| goal)
+}
+
+/// The prepared goal, with the value that the canonical assignment gives each constant and
+/// quotient, as a term over the binders before it.
+pub(super) fn big_integers_with_values(
+    goal: &Goal,
+    definitions: &DefinitionBodies,
+) -> R<(Goal, Vec<(Term, Term)>)> {
+    let mut prep = Prep::new(big_integers::evaluate(goal, definitions)?, definitions);
+    list_writes::prepare(&mut prep)?;
+    tags::prepare(&mut prep)?;
+    let values = big_integers::normalize(&mut prep)?;
+    Ok((prep.goal, values))
+}
+
 pub(super) fn prepare_contiguous(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, contiguous::normalize)
 }
@@ -72,6 +93,18 @@ pub(super) fn prepare_vector_slice(goal: &Goal) -> R<Goal> {
 
 pub(super) fn prepare_field_slice(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     field_slice::prepare(goal, definitions)
+}
+
+pub(super) fn prepare_frame_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, branch_reads::frame)
+}
+
+pub(super) fn prepare_signed_ranges(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, intervals::signed_ranges)
+}
+
+pub(super) fn prepare_offset_frames(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, intervals::offset_frames)
 }
 
 pub(super) fn prepare_push(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {

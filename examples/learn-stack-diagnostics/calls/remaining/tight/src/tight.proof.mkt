@@ -1,0 +1,150 @@
+lemma show(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    i: int,
+    n: int,
+    low: bool,
+)
+    requires 0 <= i && i < n && realized(p, pick, a, out, h, i, low)
+    ensures seen(p, pick, a, out, h, n, low)
+    decreases n
+{
+    if i < n - 1 {
+        show(p, pick, a, out, h, i, n - 1, low);
+    } else {
+        assert i == n - 1;
+    }
+}
+lemma observed(p: Seq<Port>, pick: Seq<usize>, a: Seq<Entry>, out: Seq<Term>, h: int, low: bool)
+    requires attained(p, pick, a, out, low) && head(pick, out, h) && 0 <= h && h < p.len()
+    ensures seen(p, pick, a, out, h, p.len(), low)
+{
+    assert noted(p, pick, a, out, h, low);
+}
+lemma exact_use(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    i: int,
+    low: bool,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires 0 <= i && i < p.len() && 0 <= h && h < out.len()
+    requires realized(p, pick, a, out, h, i, low) && charges(p, pick, a, out, h, need, peak, room)
+    ensures low ==> need <= out[h].credit
+    ensures !low ==> out[h].keep as int + peak <= room
+{
+    assert charged(p, pick, a, out, h, i, need, peak, room);
+    assert member(pick, out, h, i);
+    assert p[i].owner < a.len();
+    assert frontier::fits(p[i], a[p[i].owner].live as int, peak, room);
+}
+lemma recover(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    n: int,
+    low: bool,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires 0 <= n && n <= p.len() && 0 <= h && h < out.len()
+    requires seen(p, pick, a, out, h, n, low) && charges(p, pick, a, out, h, need, peak, room)
+    ensures low ==> need <= out[h].credit
+    ensures !low ==> out[h].keep as int + peak <= room
+    decreases n
+{
+    if n > 0 {
+        if seen(p, pick, a, out, h, n - 1, low) {
+            recover(p, pick, a, out, h, n - 1, low, need, peak, room);
+        } else {
+            exact_use(p, pick, a, out, h, n - 1, low, need, peak, room);
+        }
+    }
+}
+lemma known_row(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    i: int,
+)
+    requires certified(p, keys, pick, a, w, out, known) && 0 <= i && i < p.len()
+    ensures terms::covered(p, keys, pick, a, w, out, known, i)
+    ensures p[i].owner < a.len()
+{
+    assert terms::covered(p, keys, pick, a, w, out, known, i);
+}
+lemma charge(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    h: int,
+    i: int,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires certified(p, keys, pick, a, w, out, known)
+        && 0 <= i
+        && i < p.len()
+        && head(pick, out, h)
+    requires 0 <= peak && allowed(out[h], need, peak, room)
+    ensures charged(p, pick, a, out, h, i, need, peak, room)
+{
+    if member(pick, out, h, i) {
+        known_row(p, keys, pick, a, w, out, known, i);
+        terms::residual(p, keys, pick, a, w, out, known, i, h);
+        natural(a[p[i].owner].live);
+        terms::bound(p[i], a[p[i].owner].live as int, out[h], need, peak, room);
+    }
+}
+lemma natural(x: usize)
+    ensures 0 <= x
+{}
+/// This is an equivalence for a fixed head's numerical constraints.
+/// It supplies no assumptions about actual provider behavior.
+pub lemma exact(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    out: Seq<Term>,
+    known: int,
+    h: int,
+    need: int,
+    peak: int,
+    room: int,
+)
+    requires certified(p, keys, pick, a, w, out, known) && head(pick, out, h) && 0 <= peak
+    ensures allowed(out[h], need, peak, room) == charges(p, pick, a, out, h, need, peak, room)
+{
+    if allowed(out[h], need, peak, room) {
+        assert forall |i in 0..p.len()| charged(p, pick, a, out, h, i, need, peak, room) by {
+            charge(p, keys, pick, a, w, out, known, h, i, need, peak, room);
+        };
+    } else if charges(p, pick, a, out, h, need, peak, room) {
+        observed(p, pick, a, out, h, true);
+        observed(p, pick, a, out, h, false);
+        recover(p, pick, a, out, h, p.len(), true, need, peak, room);
+        recover(p, pick, a, out, h, p.len(), false, need, peak, room);
+    }
+}

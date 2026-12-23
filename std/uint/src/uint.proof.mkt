@@ -1,0 +1,1082 @@
+// Powers of two, up to the radix 2^128 and the modulus 2^256.
+
+lemma pow2_step(n: int)
+    requires 0 <= n
+    ensures pow2(n + 1) == pow2(n) * 2
+{}
+
+lemma pow2_two(n: int)
+    requires 0 <= n
+    ensures pow2(n + 2) == pow2(n) * 4
+{
+    pow2_step(n);
+    pow2_step(n + 1);
+}
+
+lemma pow2_four(n: int)
+    requires 0 <= n
+    ensures pow2(n + 4) == pow2(n) * 16
+{
+    pow2_two(n);
+    pow2_two(n + 2);
+}
+
+lemma pow2_16(n: int)
+    requires 0 <= n
+    ensures pow2(n + 16) == pow2(n) * 65536
+{
+    pow2_four(n);
+    pow2_four(n + 4);
+    pow2_four(n + 8);
+    pow2_four(n + 12);
+}
+
+lemma pow2_64(n: int)
+    requires 0 <= n
+    ensures pow2(n + 64) == pow2(n) * 18446744073709551616
+{
+    pow2_16(n);
+    pow2_16(n + 16);
+    pow2_16(n + 32);
+    pow2_16(n + 48);
+}
+
+lemma pow2_word()
+    ensures pow2(64) == 18446744073709551616
+    ensures pow2(128) == 340282366920938463463374607431768211456
+    ensures pow2(128) == pow2(64) * pow2(64)
+{
+    pow2_64(0);
+    pow2_64(64);
+}
+
+lemma pow2_below(a: int, b: int)
+    requires 0 <= a && a <= b
+    ensures 1 <= pow2(a) && pow2(a) <= pow2(b)
+    decreases b
+{
+    if b > 0 {
+        if a < b {
+            pow2_below(a, b - 1);
+        } else {
+            pow2_below(a - 1, b - 1);
+        }
+    }
+}
+
+lemma pow2_double_word()
+    ensures pow2(256) == pow2(128) * pow2(128)
+{
+    pow2_word();
+    pow2_64(128);
+    pow2_64(192);
+    same_factor(pow2(128), 18446744073709551616, pow2(64));
+    same_factor(pow2(192), 18446744073709551616, pow2(64));
+    same_mul(pow2(192), pow2(128) * pow2(64), pow2(64));
+    square(pow2(128), pow2(64), pow2(128));
+}
+
+// Arithmetic over unbounded integers. The radix stays symbolic (r or m) because
+// the checker splits literals above 2^126, making x * 2^128 nonlinear.
+
+lemma add_mul(x: int, y: int, r: int)
+    ensures (x + y) * r == x * r + y * r
+{}
+
+lemma same_mul(x: int, y: int, r: int)
+    requires x == y
+    ensures x * r == y * r
+{}
+
+lemma same_factor(x: int, r: int, s: int)
+    requires r == s
+    ensures x * r == x * s
+{}
+
+lemma zero_mul(x: int, m: int)
+    requires x == 0
+    ensures x * m == 0
+{}
+
+lemma square(x: int, r: int, m: int)
+    requires m == r * r
+    ensures x * m == x * r * r
+{}
+
+lemma left(a1: int, a0: int, b: int, r: int)
+    ensures (a1 * r + a0) * b == a1 * b * r + a0 * b
+{}
+
+lemma right(a: int, b1: int, b0: int, r: int)
+    ensures a * (b1 * r + b0) == a * b1 * r + a * b0
+{}
+
+lemma product_nonneg(a: int, b: int)
+    requires 0 <= a && 0 <= b
+    ensures 0 <= a * b
+{}
+
+lemma above(gap: int, m: int)
+    requires gap >= 1 && m >= 0
+    ensures gap * m >= m
+{
+    product_nonneg(gap - 1, m);
+}
+
+lemma order(x: int, y: int, u: int, v: int, m: int)
+    requires 0 <= y && 0 <= v && v < m && x > u
+    ensures x * m + y > u * m + v
+{
+    above(x - u, m);
+}
+
+lemma unique(x: int, y: int, u: int, v: int, m: int)
+    requires 0 <= y && y < m
+    requires 0 <= v && v < m
+    requires x * m + y == u * m + v
+    ensures x == u && y == v
+{
+    if x > u {
+        order(x, y, u, v, m);
+    } else if u > x {
+        order(u, v, x, y, m);
+    }
+}
+
+lemma square_above(h: int, m: int)
+    requires 0 <= m && m <= h
+    ensures m * m <= h * m
+{
+    product_nonneg(h - m, m);
+}
+
+lemma radix(h: int, l1: int, l0: int, r: int, m: int)
+    requires m == r * r
+    ensures (h * r + l1) * r + l0 == h * m + (l1 * r + l0)
+{
+    add_mul(h * r, l1, r);
+}
+
+// Two quotient digits: the remainder of the first joins the next word.
+lemma join(q1: int, q0: int, d: int, h: int, r1: int, l: int, r0: int, m: int)
+    requires q1 * d + r1 == h
+    requires q0 * d + r0 == r1 * m + l
+    ensures (q1 * m + q0) * d + r0 == h * m + l
+{
+    left(q1, q0, d, m);
+    add_mul(q1 * d, r1, m);
+    same_mul(q1 * d + r1, h, m);
+}
+
+// Euclidean division.
+
+/// Division rounds down and leaves a remainder in 0..d.
+pub lemma euclid(a: int, d: int)
+    requires 0 < d
+    ensures (a / d) * d + a % d == a
+    ensures 0 <= a % d && a % d < d
+{}
+
+/// A quotient and a remainder in 0..d are determined by the dividend.
+pub lemma euclid_unique(a: int, q: int, d: int, r: int)
+    requires a == q * d + r
+    requires 0 <= r && r < d
+    ensures q == a / d && r == a % d
+{
+    euclid(a, d);
+    unique(q, r, a / d, a % d, d);
+}
+
+// A dividend of at least d*limit has a quotient of at least limit.
+lemma quotient_large(n: int, d: int, limit: int)
+    requires 0 < d && n >= limit * d
+    ensures n / d >= limit
+{
+    euclid(n, d);
+    if n / d < limit {
+        order(limit, 0, n / d, n % d, d);
+    }
+}
+
+lemma quotient_fits(n: int, d: int, limit: int)
+    requires 0 < d && n < limit * d
+    ensures n / d < limit
+{
+    euclid(n, d);
+    if n / d > limit {
+        order(n / d, n % d, limit, 0, d);
+    }
+}
+
+lemma same_quotient(x: int, y: int, d: int)
+    requires x == y && 0 < d
+    ensures x / d == y / d
+{
+    euclid(x, d);
+    euclid_unique(y, x / d, d, x % d);
+}
+
+lemma too_large(h: int, l: int, d: int, m: int)
+    requires 0 < d && d <= h && 0 <= l && 0 <= m
+    ensures (h * m + l) / d >= m
+{
+    product_nonneg(h - d, m);
+    quotient_large(h * m + l, d, m);
+}
+
+// The integer a record represents.
+
+lemma value_whole(x: U256)
+    ensures value(x) == whole(x)
+{
+    if x.hi == 0 {
+        zero_mul(x.hi as int, pow2(128));
+    }
+}
+
+lemma whole_bound(a: U256)
+    ensures 0 <= whole(a) && whole(a) < pow2(128) * pow2(128)
+{
+    pow2_word();
+    product_nonneg(a.hi as int, pow2(128));
+    order(pow2(128), 0, a.hi as int, a.lo as int, pow2(128));
+}
+
+lemma words_bound(h: int, l: int)
+    requires 0 <= h && h <= 340282366920938463463374607431768211455
+    requires 0 <= l && l <= 340282366920938463463374607431768211455
+    ensures 0 <= h * pow2(128) + l && h * pow2(128) + l < pow2(256)
+{
+    pow2_word();
+    pow2_double_word();
+    product_nonneg(h, pow2(128));
+    order(pow2(128), 0, h, l, pow2(128));
+}
+
+/// Every value lies in 0..2^256.
+pub lemma value_bound(a: U256)
+    ensures 0 <= value(a) && value(a) < pow2(256)
+{
+    whole_bound(a);
+    value_whole(a);
+    pow2_double_word();
+}
+
+lemma small_whole(x: U256)
+    requires x.hi == 0
+    ensures whole(x) == x.lo
+{
+    zero_mul(x.hi as int, pow2(128));
+}
+
+lemma less_whole(a: U256, b: U256)
+    ensures less(a, b) == (whole(a) < whole(b))
+{
+    pow2_word();
+    if a.hi < b.hi {
+        order(b.hi as int, b.lo as int, a.hi as int, a.lo as int, pow2(128));
+    } else if b.hi < a.hi {
+        order(a.hi as int, a.lo as int, b.hi as int, b.lo as int, pow2(128));
+    } else {
+        same_mul(a.hi as int, b.hi as int, pow2(128));
+    }
+}
+
+/// lt compares the represented integers.
+pub lemma less_value(a: U256, b: U256)
+    ensures less(a, b) == (value(a) < value(b))
+{
+    less_whole(a, b);
+    value_whole(a);
+    value_whole(b);
+}
+
+// A value below a one-word value fits a word.
+lemma value_fits(r: U256, d: U256)
+    requires value(r) < value(d) && d.hi == 0
+    ensures value(r) == r.lo
+{
+    pow2_word();
+    if r.hi != 0 {
+        above(r.hi as int, pow2(128));
+    }
+}
+
+lemma small_remainder(r: U256, d: U256)
+    requires less(r, d) && d.hi == 0
+    ensures 0 <= whole(r) && whole(r) < whole(d)
+{
+    small_whole(r);
+    small_whole(d);
+}
+
+// Words split into base-2^64 digits, and the exact product of two words.
+
+lemma quotient_small(a: int)
+    requires 0 <= a && a <= 340282366920938463463374607431768211455
+    ensures 0 <= a / 18446744073709551616
+    ensures a / 18446744073709551616 <= 18446744073709551615
+{
+    assert (a / 18446744073709551616) * 18446744073709551616 <= a;
+    if a / 18446744073709551616 >= 18446744073709551616 {
+        assert (a / 18446744073709551616) * 18446744073709551616
+            >= 18446744073709551616 * 18446744073709551616;
+    }
+}
+
+lemma split(a: int)
+    requires 0 <= a && a <= 340282366920938463463374607431768211455
+    ensures hi(a) * 18446744073709551616 + lo(a) == a
+{
+    quotient_small(a);
+}
+
+lemma digit_bounds(a: int)
+    ensures 0 <= lo(a) && lo(a) <= 18446744073709551615
+    ensures 0 <= hi(a) && hi(a) <= 18446744073709551615
+{}
+
+lemma mac_bound(x: int, y: int, z: int)
+    requires 0 <= x && x <= 18446744073709551615
+    requires 0 <= y && y <= 18446744073709551615
+    requires 0 <= z && z <= 18446744073709551615
+    ensures 0 <= x * y + z && x * y + z <= 340282366920938463463374607431768211455
+{}
+
+// (a1*r + a0) * (b1*r + b0) with the two partial cross sums carried separately.
+lemma four_products(a1: int, a0: int, b1: int, b0: int, r: int)
+    ensures (a1 * r + a0) * (b1 * r + b0) == ((a1 * b1) * r + a1 * b0 + a0 * b1) * r + a0 * b0
+{
+    left(a1, a0, b1 * r + b0, r);
+    right(a1, b1, b0, r);
+    right(a0, b1, b0, r);
+    same_mul(a1 * (b1 * r + b0), a1 * b1 * r + a1 * b0, r);
+    add_mul(a1 * b1 * r + a1 * b0, a0 * b1, r);
+}
+
+lemma carry_products(
+    p00: int,
+    p01: int,
+    p10: int,
+    p11: int,
+    h0: int,
+    l0: int,
+    h1: int,
+    l1: int,
+    h2: int,
+    l2: int,
+    r: int,
+)
+    requires p00 == h0 * r + l0
+    requires p01 + h0 == h1 * r + l1
+    requires p10 + l1 == h2 * r + l2
+    ensures (p11 * r + p10 + p01) * r + p00 == ((p11 + h1 + h2) * r + l2) * r + l0
+{
+    add_mul(p11 * r + p10 + p01, h0, r);
+    add_mul(p11 + h1, h2, r);
+    add_mul(p11, h1, r);
+    same_mul(p11 * r + p10 + p01 + h0, (p11 + h1 + h2) * r + l2, r);
+}
+
+lemma product_exact(a: int, b: int)
+    requires 0 <= a && a <= 340282366920938463463374607431768211455
+    requires 0 <= b && b <= 340282366920938463463374607431768211455
+    ensures (hi(a) * hi(b) + hi(cross_lo_hi(a, b)) + hi(cross_hi_lo(a, b))) * pow2(128)
+        + (lo(cross_hi_lo(a, b)) * 18446744073709551616 + lo(lo(a) * lo(b)))
+        == a * b
+{
+    pow2_word();
+    split(a);
+    split(b);
+    digit_bounds(a);
+    digit_bounds(b);
+    mac_bound(lo(a), lo(b), 0);
+    split(lo(a) * lo(b));
+    digit_bounds(lo(a) * lo(b));
+    mac_bound(lo(a), hi(b), hi(lo(a) * lo(b)));
+    split(cross_lo_hi(a, b));
+    digit_bounds(cross_lo_hi(a, b));
+    mac_bound(hi(a), lo(b), lo(cross_lo_hi(a, b)));
+    split(cross_hi_lo(a, b));
+    four_products(hi(a), lo(a), hi(b), lo(b), pow2(64));
+    carry_products(
+        lo(a) * lo(b),
+        lo(a) * hi(b),
+        hi(a) * lo(b),
+        hi(a) * hi(b),
+        hi(lo(a) * lo(b)),
+        lo(lo(a) * lo(b)),
+        hi(cross_lo_hi(a, b)),
+        lo(cross_lo_hi(a, b)),
+        hi(cross_hi_lo(a, b)),
+        lo(cross_hi_lo(a, b)),
+        pow2(64),
+    );
+    radix(
+        hi(a) * hi(b) + hi(cross_lo_hi(a, b)) + hi(cross_hi_lo(a, b)),
+        lo(cross_hi_lo(a, b)),
+        lo(lo(a) * lo(b)),
+        pow2(64),
+        pow2(128),
+    );
+}
+
+/// The digit equations of widening_mul describe the product exactly.
+pub lemma word_product_value(a: u128, b: u128, v: U256)
+    requires v.hi == product_hi(a, b)
+    requires v.lo == product_lo(a, b)
+    ensures value(v) == a * b
+{
+    product_exact(a as int, b as int);
+    value_whole(v);
+}
+
+// Addition, subtraction and multiplication as integers.
+
+lemma top_flag(o: int, m: int)
+    ensures o == 0 ==> o * m * m == 0
+    ensures o == 1 ==> o * m * m == m * m
+{
+    if o == 0 {
+        zero_mul(o, m);
+        zero_mul(o * m, m);
+    }
+    if o == 1 {
+        same_mul(o * m, m, m);
+    }
+}
+
+lemma carried(x: int, c: int)
+    requires if x > u128::MAX { c == 1 } else { c == 0 }
+    ensures sum_mod(x, u128::MAX as int) + c * pow2(128) == x
+{
+    pow2_word();
+    if x > u128::MAX {
+        same_mul(c, 1, pow2(128));
+    } else {
+        zero_mul(c, pow2(128));
+    }
+}
+
+lemma add_halves(ah: int, al: int, bh: int, bl: int, vh: int, vl: int, c: int, o: int, m: int)
+    requires vl + c * m == al + bl
+    requires vh + o * m == ah + bh + c
+    ensures vh * m + vl + o * m * m == (ah * m + al) + (bh * m + bl)
+{
+    same_mul(vh + o * m, ah + bh + c, m);
+}
+
+lemma sum_total(a: U256, b: U256, h: int, l: int)
+    requires l == sum_mod(a.lo + b.lo, u128::MAX as int)
+    requires h == sum_mod(sum_hi(a, b), u128::MAX as int)
+    ensures sum_hi(a, b) <= u128::MAX ==> h * pow2(128) + l == whole(a) + whole(b)
+    ensures sum_hi(a, b) > u128::MAX ==> h * pow2(128) + l + pow2(256) == whole(a) + whole(b)
+{
+    pow2_word();
+    pow2_double_word();
+    let c: int = if a.lo + b.lo > u128::MAX { 1 } else { 0 };
+    let o: int = if sum_hi(a, b) > u128::MAX { 1 } else { 0 };
+    top_flag(o, pow2(128));
+    carried(a.lo + b.lo, c);
+    carried(sum_hi(a, b), o);
+    add_halves(a.hi as int, a.lo as int, b.hi as int, b.lo as int, h, l, c, o, pow2(128));
+}
+
+/// The word equations of the additions describe a + b, less 2^256 on overflow.
+pub lemma sum_value(a: U256, b: U256, v: U256)
+    requires v.lo == sum_mod(a.lo + b.lo, u128::MAX as int)
+    requires v.hi == sum_mod(sum_hi(a, b), u128::MAX as int)
+    ensures sum_hi(a, b) <= u128::MAX ==> value(v) == value(a) + value(b)
+    ensures sum_hi(a, b) > u128::MAX ==> value(v) + pow2(256) == value(a) + value(b)
+{
+    value_whole(a);
+    value_whole(b);
+    value_whole(v);
+    sum_total(a, b, v.hi as int, v.lo as int);
+}
+
+lemma reduced_sum(x: int, y: int, c: int)
+    requires 0 <= x && x <= 340282366920938463463374607431768211455
+    requires 0 <= y && y <= 340282366920938463463374607431768211455
+    requires 0 <= c && c <= 1
+    ensures 0 <= sum_mod(x + y + c, u128::MAX as int)
+    ensures sum_mod(x + y + c, u128::MAX as int) <= 340282366920938463463374607431768211455
+{}
+
+/// An addition overflows exactly when a + b is at least 2^256.
+pub lemma sum_overflow(a: U256, b: U256)
+    ensures (sum_hi(a, b) > u128::MAX) == (value(a) + value(b) >= pow2(256))
+{
+    value_whole(a);
+    value_whole(b);
+    reduced_sum(a.lo as int, b.lo as int, 0);
+    reduced_sum_hi(a, b);
+    sum_total(
+        a,
+        b,
+        sum_mod(sum_hi(a, b), u128::MAX as int),
+        sum_mod(a.lo + b.lo, u128::MAX as int),
+    );
+    words_bound(sum_mod(sum_hi(a, b), u128::MAX as int), sum_mod(a.lo + b.lo, u128::MAX as int));
+}
+
+lemma reduced_sum_hi(a: U256, b: U256)
+    ensures 0 <= sum_mod(sum_hi(a, b), u128::MAX as int)
+    ensures sum_mod(sum_hi(a, b), u128::MAX as int) <= 340282366920938463463374607431768211455
+{
+    reduced_sum(a.hi as int, b.hi as int, if a.lo + b.lo > u128::MAX { 1 } else { 0 });
+}
+
+lemma reduced(th: int, tl: int, dh: int, dl: int, uh: int, ul: int, b: int, w: int, m: int)
+    requires ul == tl - dl + b * m
+    requires uh == th - dh - b + w * m
+    ensures uh * m + ul == (th * m + tl) - (dh * m + dl) + w * m * m
+{
+    same_mul(uh, th - dh - b + w * m, m);
+}
+
+lemma difference_total(a: U256, b: U256, h: int, l: int)
+    requires l == diff_mod(a.lo - b.lo, u128::MAX as int)
+    requires h == diff_mod(diff_hi(a, b), u128::MAX as int)
+    ensures diff_hi(a, b) >= 0 ==> h * pow2(128) + l == whole(a) - whole(b)
+    ensures diff_hi(a, b) < 0 ==> h * pow2(128) + l - pow2(256) == whole(a) - whole(b)
+{
+    pow2_word();
+    pow2_double_word();
+    let c: int = if a.lo < b.lo { 1 } else { 0 };
+    let o: int = if diff_hi(a, b) < 0 { 1 } else { 0 };
+    same_factor(c, pow2(128), 340282366920938463463374607431768211456);
+    same_factor(o, pow2(128), 340282366920938463463374607431768211456);
+    top_flag(o, pow2(128));
+    reduced(a.hi as int, a.lo as int, b.hi as int, b.lo as int, h, l, c, o, pow2(128));
+}
+
+/// The word equations of the subtractions describe a - b, plus 2^256 on underflow.
+pub lemma difference_value(a: U256, b: U256, v: U256)
+    requires v.lo == diff_mod(a.lo - b.lo, u128::MAX as int)
+    requires v.hi == diff_mod(diff_hi(a, b), u128::MAX as int)
+    ensures diff_hi(a, b) >= 0 ==> value(v) == value(a) - value(b)
+    ensures diff_hi(a, b) < 0 ==> value(v) - pow2(256) == value(a) - value(b)
+{
+    value_whole(a);
+    value_whole(b);
+    value_whole(v);
+    difference_total(a, b, v.hi as int, v.lo as int);
+}
+
+/// A subtraction underflows exactly when a is smaller than b.
+pub lemma difference_underflow(a: U256, b: U256)
+    ensures (diff_hi(a, b) < 0) == (value(a) < value(b))
+{
+    let h: int = diff_mod(diff_hi(a, b), u128::MAX as int);
+    let l: int = diff_mod(a.lo - b.lo, u128::MAX as int);
+    value_whole(a);
+    value_whole(b);
+    difference_total(a, b, h, l);
+    words_bound(h, l);
+}
+
+// The high part of the full product, a multiple of 2^256.
+spec fn excess(a: U256, b: U256) -> int {
+    a.hi * b.hi
+        + product_hi(a.hi, b.lo)
+        + product_hi(a.lo, b.hi)
+        + (if partial_sum(a, b) > u128::MAX { 1 } else { 0 })
+        + (if final_sum(a, b) > u128::MAX { 1 } else { 0 })
+}
+
+lemma excess_zero(x: int, y: int, h1: int, h2: int, c1: int, c2: int)
+    requires 0 <= x && 0 <= y && 0 <= h1 && 0 <= h2 && 0 <= c1 && 0 <= c2
+    ensures 0 <= x * y + h1 + h2 + c1 + c2
+    ensures (x == 0 || y == 0) && h1 == 0 && h2 == 0 && c1 == 0 && c2 == 0
+        ==> x * y + h1 + h2 + c1 + c2 == 0
+    ensures !((x == 0 || y == 0) && h1 == 0 && h2 == 0 && c1 == 0 && c2 == 0)
+        ==> x * y + h1 + h2 + c1 + c2 >= 1
+{
+    product_nonneg(x, y);
+    if x == 0 {
+        zero_mul(x, y);
+    }
+    if y == 0 {
+        zero_mul(y, x);
+    }
+    if x >= 1 && y >= 1 {
+        product_nonneg(x - 1, y - 1);
+    }
+}
+
+lemma product_words(a: int, b: int)
+    ensures 0 <= hi(a) * hi(b) + hi(cross_lo_hi(a, b)) + hi(cross_hi_lo(a, b))
+{
+    digit_bounds(a);
+    digit_bounds(b);
+    digit_bounds(cross_lo_hi(a, b));
+    digit_bounds(cross_hi_lo(a, b));
+    product_nonneg(hi(a), hi(b));
+}
+
+lemma excess_value(a: U256, b: U256)
+    ensures !product_overflows(a, b) ==> excess(a, b) == 0
+    ensures product_overflows(a, b) ==> excess(a, b) >= 1
+{
+    product_words(a.lo as int, b.hi as int);
+    product_words(a.hi as int, b.lo as int);
+    excess_zero(
+        a.hi as int,
+        b.hi as int,
+        product_hi(a.hi, b.lo),
+        product_hi(a.lo, b.hi),
+        if partial_sum(a, b) > u128::MAX { 1 } else { 0 },
+        if final_sum(a, b) > u128::MAX { 1 } else { 0 },
+    );
+}
+
+// Collect the partial products of (a*m + b)*(c*m + d) by powers of m.
+lemma partial_products(
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    h0: int,
+    l0: int,
+    h1: int,
+    l1: int,
+    h2: int,
+    l2: int,
+    c1: int,
+    p: int,
+    c2: int,
+    u: int,
+    m: int,
+)
+    requires h0 * m + l0 == b * d
+    requires h1 * m + l1 == a * d
+    requires h2 * m + l2 == b * c
+    requires c1 * m + p == h0 + l1
+    requires c2 * m + u == p + l2
+    ensures (a * m + b) * (c * m + d) == (a * c + h1 + h2 + c1 + c2) * m * m + (u * m + l0)
+{
+    four_products(a, b, c, d, m);
+    add_mul(a * c, h1, m);
+    add_mul(a * c + h1, h2, m);
+    add_mul(a * c + h1 + h2, c1, m);
+    add_mul(a * c + h1 + h2 + c1, c2, m);
+    same_mul((a * c) * m + a * d + b * c + h0, (a * c + h1 + h2 + c1 + c2) * m + u, m);
+    add_mul((a * c) * m + a * d + b * c, h0, m);
+    add_mul((a * c + h1 + h2 + c1 + c2) * m, u, m);
+}
+
+lemma product_total(a: U256, b: U256, c1: int, p: int, c2: int, u: int)
+    requires p + c1 * pow2(128) == product_hi(a.lo, b.lo) + product_lo(a.hi, b.lo)
+    requires u + c2 * pow2(128) == p + product_lo(a.lo, b.hi)
+    ensures whole(a) * whole(b)
+        == (a.hi * b.hi + product_hi(a.hi, b.lo) + product_hi(a.lo, b.hi) + c1 + c2)
+            * pow2(128)
+            * pow2(128)
+            + (u * pow2(128) + product_lo(a.lo, b.lo))
+{
+    product_exact(a.lo as int, b.lo as int);
+    product_exact(a.hi as int, b.lo as int);
+    product_exact(a.lo as int, b.hi as int);
+    partial_products(
+        a.hi as int,
+        a.lo as int,
+        b.hi as int,
+        b.lo as int,
+        product_hi(a.lo, b.lo),
+        product_lo(a.lo, b.lo),
+        product_hi(a.hi, b.lo),
+        product_lo(a.hi, b.lo),
+        product_hi(a.lo, b.hi),
+        product_lo(a.lo, b.hi),
+        c1,
+        p,
+        c2,
+        u,
+        pow2(128),
+    );
+}
+
+lemma excess_split(e: int, v: int, n: int, m: int)
+    requires 0 <= v && v < m * m && 1 <= m
+    requires n == e * m * m + v
+    ensures n == e * (m * m) + v
+    ensures e == 0 ==> v == n
+    ensures e >= 1 ==> n >= m * m
+{
+    square(e, m, m * m);
+    if e == 0 {
+        zero_mul(e, m * m);
+    }
+    if e >= 1 {
+        above(e, m * m);
+    }
+    product_nonneg(m, m);
+}
+
+lemma product_words_total(a: U256, b: U256, h: int, l: int)
+    requires l == product_lo(a.lo, b.lo)
+    requires h == upper_word(a, b)
+    ensures whole(a) * whole(b) == excess(a, b) * pow2(128) * pow2(128) + (h * pow2(128) + l)
+{
+    let c1: int = if partial_sum(a, b) > u128::MAX { 1 } else { 0 };
+    let c2: int = if final_sum(a, b) > u128::MAX { 1 } else { 0 };
+    let p: int = sum_mod(partial_sum(a, b), u128::MAX as int);
+    carried(partial_sum(a, b), c1);
+    carried(final_sum(a, b), c2);
+    product_total(a, b, c1, p, c2, h);
+}
+
+/// The word equations of the multiplications describe a * b, less a multiple of 2^256.
+pub lemma product_value(a: U256, b: U256, v: U256)
+    requires v.lo == product_lo(a.lo, b.lo)
+    requires v.hi == upper_word(a, b)
+    ensures !product_overflows(a, b) ==> value(v) == value(a) * value(b)
+    ensures value(a) * value(b) == excess(a, b) * pow2(256) + value(v)
+{
+    pow2_word();
+    pow2_double_word();
+    value_whole(a);
+    value_whole(b);
+    value_whole(v);
+    whole_bound(v);
+    product_words_total(a, b, v.hi as int, v.lo as int);
+    excess_value(a, b);
+    excess_split(excess(a, b), whole(v), value(a) * value(b), pow2(128));
+}
+
+/// A multiplication overflows exactly when a * b is at least 2^256.
+pub lemma product_overflow(a: U256, b: U256)
+    ensures product_overflows(a, b) == (value(a) * value(b) >= pow2(256))
+{
+    let h: int = upper_word(a, b);
+    let l: int = product_lo(a.lo, b.lo);
+    pow2_word();
+    pow2_double_word();
+    value_whole(a);
+    value_whole(b);
+    product_words_total(a, b, h, l);
+    upper_bound(a, b);
+    words_bound(h, l);
+    excess_value(a, b);
+    excess_split(excess(a, b), h * pow2(128) + l, value(a) * value(b), pow2(128));
+}
+
+lemma product_word_bounds(a: int, b: int)
+    requires 0 <= a && a <= 340282366920938463463374607431768211455
+    requires 0 <= b && b <= 340282366920938463463374607431768211455
+    ensures 0 <= lo(cross_hi_lo(a, b)) * 18446744073709551616 + lo(lo(a) * lo(b))
+    ensures lo(cross_hi_lo(a, b)) * 18446744073709551616 + lo(lo(a) * lo(b))
+        <= 340282366920938463463374607431768211455
+    ensures 0 <= hi(a) * hi(b) + hi(cross_lo_hi(a, b)) + hi(cross_hi_lo(a, b))
+    ensures hi(a) * hi(b) + hi(cross_lo_hi(a, b)) + hi(cross_hi_lo(a, b))
+        <= 340282366920938463463374607431768211455
+{
+    product_words(a, b);
+    digit_bounds(cross_hi_lo(a, b));
+    digit_bounds(cross_lo_hi(a, b));
+    digit_bounds(lo(a) * lo(b));
+    digit_bounds(a);
+    digit_bounds(b);
+    mac_sum_bound(hi(a), hi(b), hi(cross_lo_hi(a, b)), hi(cross_hi_lo(a, b)));
+    digit_pair(lo(cross_hi_lo(a, b)), lo(lo(a) * lo(b)));
+}
+
+lemma digit_pair(h: int, l: int)
+    requires 0 <= h && h <= 18446744073709551615
+    requires 0 <= l && l <= 18446744073709551615
+    ensures 0 <= h * 18446744073709551616 + l
+    ensures h * 18446744073709551616 + l <= 340282366920938463463374607431768211455
+{
+    mac_sum_bound(h, 18446744073709551615, h, l);
+}
+
+lemma mac_sum_bound(x: int, y: int, z: int, w: int)
+    requires 0 <= x && x <= 18446744073709551615
+    requires 0 <= y && y <= 18446744073709551615
+    requires 0 <= z && z <= 18446744073709551615
+    requires 0 <= w && w <= 18446744073709551615
+    ensures x * y + z + w <= 340282366920938463463374607431768211455
+{}
+
+lemma reduced_pair(x: int, y: int, s: int)
+    requires 0 <= x && x <= 340282366920938463463374607431768211455
+    requires 0 <= y && y <= 340282366920938463463374607431768211455
+    requires s == sum_mod(x + y, u128::MAX as int)
+    ensures 0 <= s && s <= 340282366920938463463374607431768211455
+{
+    reduced_sum(x, y, 0);
+}
+
+lemma upper_bound(a: U256, b: U256)
+    ensures 0 <= upper_word(a, b) && upper_word(a, b) <= 340282366920938463463374607431768211455
+    ensures 0 <= product_lo(a.lo, b.lo)
+    ensures product_lo(a.lo, b.lo) <= 340282366920938463463374607431768211455
+{
+    product_word_bounds(a.lo as int, b.lo as int);
+    product_word_bounds(a.hi as int, b.lo as int);
+    product_word_bounds(a.lo as int, b.hi as int);
+    reduced_pair(
+        product_hi(a.lo, b.lo),
+        product_lo(a.hi, b.lo),
+        sum_mod(partial_sum(a, b), u128::MAX as int),
+    );
+    reduced_pair(
+        sum_mod(partial_sum(a, b), u128::MAX as int),
+        product_lo(a.lo, b.hi),
+        upper_word(a, b),
+    );
+}
+
+// One step of binary long division.
+
+lemma doubled(rh: int, rl: int, bit: int, th: int, tl: int, c: int, top: int, m: int)
+    requires tl + c * m == rl + rl + bit
+    requires th + top * m == rh + rh + c
+    ensures (th * m + tl) + top * m * m == (rh * m + rl) + (rh * m + rl) + bit
+{
+    same_mul(th + top * m, rh + rh + c, m);
+}
+
+lemma doubled_value(r: U256, bit: int, c: int, t: U256)
+    requires t.lo + c * 340282366920938463463374607431768211456 == r.lo + r.lo + bit
+    requires t.hi == r.hi + r.hi + c
+    ensures whole(t) == whole(r) + whole(r) + bit
+{
+    pow2_word();
+    doubled(r.hi as int, r.lo as int, bit, t.hi as int, t.lo as int, c, 0, pow2(128));
+}
+
+// The doubled remainder may need one more bit (top). It cancels the borrow
+// out of the subtraction, so both have the same coefficient.
+lemma reduced_value(r: U256, bit: int, c: int, t: U256, top: int, d: U256, b: int, u: U256)
+    requires t.lo + c * 340282366920938463463374607431768211456 == r.lo + r.lo + bit
+    requires t.hi + top * 340282366920938463463374607431768211456 == r.hi + r.hi + c
+    requires u.lo == t.lo - d.lo + b * 340282366920938463463374607431768211456
+    requires u.hi == t.hi - d.hi - b + top * 340282366920938463463374607431768211456
+    ensures whole(u) == whole(r) + whole(r) + bit - whole(d)
+{
+    pow2_word();
+    doubled(r.hi as int, r.lo as int, bit, t.hi as int, t.lo as int, c, top, pow2(128));
+    reduced(
+        t.hi as int,
+        t.lo as int,
+        d.hi as int,
+        d.lo as int,
+        u.hi as int,
+        u.lo as int,
+        b,
+        top,
+        pow2(128),
+    );
+}
+
+// Each step doubles the total held by the quotient, remainder and unread bits.
+
+lemma start(d: int, r: int, m: int, bits: int)
+    ensures 1 * (r * m + bits) == (0 * d + r) * m + bits
+{}
+
+lemma scaled(p: int, x: int, w: int, m: int, bits: int, bit: int, rest: int)
+    requires p * x == w * m + bits
+    requires rest + bit * m == bits + bits
+    ensures p * 2 * x == (w + w + bit) * m + rest
+{}
+
+lemma digit_any(q: int, d: int, r: int, bit: int, next: int, digit: int)
+    requires next + digit * d == r + r + bit
+    ensures (q + q + digit) * d + next == (q * d + r) + (q * d + r) + bit
+{}
+
+lemma advance(
+    k: int,
+    x: int,
+    q: int,
+    d: int,
+    r: int,
+    bits: int,
+    bit: int,
+    digit: int,
+    next: int,
+    twice: int,
+    tail: int,
+)
+    requires 0 <= k
+    requires pow2(k) * x == (q * d + r) * pow2(128) + bits
+    requires digit == 0 || digit == 1
+    requires digit == 0 ==> next == r + r + bit
+    requires digit == 1 ==> next == r + r + bit - d
+    requires tail + bit * 340282366920938463463374607431768211456 == bits + bits
+    requires twice == q + q + digit
+    ensures pow2(k + 1) * x == (twice * d + next) * pow2(128) + tail
+{
+    pow2_word();
+    pow2_step(k);
+    digit_any(q, d, r, bit, next, digit);
+    scaled(pow2(k), x, q * d + r, pow2(128), bits, bit, tail);
+    same_mul(twice * d + next, (q * d + r) + (q * d + r) + bit, pow2(128));
+}
+
+// Division by one digit, by one word and by two words.
+
+// A dividend below the divisor is its own remainder.
+lemma smaller_dividend(a: U256, d: U256)
+    requires less(a, d)
+    ensures value(d) != 0
+    ensures 0 == value(a) / value(d)
+    ensures value(a) == value(a) % value(d)
+{
+    less_value(a, d);
+    value_bound(a);
+    zero_mul(0, value(d));
+    euclid_unique(value(a), 0, value(d), value(a));
+}
+
+// Each half quotient of a one-digit divisor fits a digit.
+lemma digit_fits(r: int, h: int, d: int)
+    requires 0 <= r && r < d
+    requires 0 <= h && h <= 18446744073709551615
+    ensures 0 <= (r * 18446744073709551616 + h) / d
+    ensures (r * 18446744073709551616 + h) / d <= 18446744073709551615
+{
+    euclid(r * 18446744073709551616 + h, d);
+    quotient_fits(r * 18446744073709551616 + h, d, 18446744073709551616);
+    quotient_large(r * 18446744073709551616 + h, d, 0);
+}
+
+lemma digits_joined(q1: int, q0: int, d: int, r: int, r1: int, r0: int, bits: int)
+    requires 0 <= bits && bits <= 340282366920938463463374607431768211455
+    requires q1 * d + r1 == r * 18446744073709551616 + hi(bits)
+    requires q0 * d + r0 == r1 * 18446744073709551616 + lo(bits)
+    ensures (q1 * 18446744073709551616 + q0) * d + r0 == r * pow2(128) + bits
+{
+    pow2_word();
+    split(bits);
+    same_factor(r1, 18446744073709551616, pow2(64));
+    same_factor(r, 18446744073709551616, pow2(64));
+    same_factor(q1, 18446744073709551616, pow2(64));
+    join(q1, q0, d, r * pow2(64) + hi(bits), r1, lo(bits), r0, pow2(64));
+    radix(r, hi(bits), lo(bits), pow2(64), pow2(128));
+}
+
+lemma narrow(d: U256, r: U256, rem: U256, q: int, bits: int)
+    requires d.hi == 0 && r.hi == 0 && rem.hi == 0
+    requires q * d.lo + rem.lo == r.lo * pow2(128) + bits
+    ensures q * whole(d) + whole(rem) == whole(r) * pow2(128) + bits
+{
+    small_whole(d);
+    small_whole(r);
+    small_whole(rem);
+    same_factor(q, whole(d), d.lo as int);
+    same_mul(whole(r), r.lo as int, pow2(128));
+}
+
+lemma top_digit(a: U256, d: U256, q: int, r: int)
+    requires if d.hi == 0 { q * d.lo + r == a.hi } else { q == 0 && r == a.hi }
+    ensures q * whole(d) + r == a.hi
+{
+    if d.hi == 0 {
+        small_whole(d);
+        same_factor(q, whole(d), d.lo as int);
+    } else {
+        zero_mul(q, whole(d));
+    }
+}
+
+lemma long_division(n: int, d: U256, top: int, r1: U256, l: u128, q: U256, r0: U256)
+    requires less(r0, d)
+    requires n == top * pow2(128) + l
+    requires q.hi * whole(d) + whole(r1) == top
+    requires q.lo * whole(d) + whole(r0) == whole(r1) * pow2(128) + l
+    ensures value(d) != 0
+    ensures value(q) == n / value(d)
+    ensures value(r0) == n % value(d)
+{
+    join(q.hi as int, q.lo as int, whole(d), top, whole(r1), l as int, whole(r0), pow2(128));
+    value_whole(d);
+    value_whole(q);
+    value_whole(r0);
+    less_whole(r0, d);
+    whole_bound(r0);
+    euclid_unique(n, whole(q), whole(d), whole(r0));
+}
+
+// A high word at least d puts the quotient at 2^128 or above.
+lemma high_quotient(x: U256, d: int)
+    requires 0 < d && d <= x.hi
+    ensures value(x) / d >= 340282366920938463463374607431768211456
+{
+    pow2_word();
+    value_whole(x);
+    too_large(x.hi as int, x.lo as int, d, pow2(128));
+}
+
+// Products of two-word numbers.
+
+lemma add_words(h: int, l: int, c: int, e: int, c1: int, c2: int, s: int)
+    requires s
+        == l
+            + c
+            + e
+            - c1 * 340282366920938463463374607431768211456
+            - c2 * 340282366920938463463374607431768211456
+    ensures (h + c1 + c2) * pow2(128) + s == h * pow2(128) + l + c + e
+{
+    pow2_word();
+    same_factor(c1, pow2(128), 340282366920938463463374607431768211456);
+    same_factor(c2, pow2(128), 340282366920938463463374607431768211456);
+    add_mul(h + c1, c2, pow2(128));
+    add_mul(h, c1, pow2(128));
+}
+
+// Even with two added words, a product of words is below 2^256.
+lemma corner(a: int, b: int, m: int)
+    requires 0 <= a && a < m && 0 <= b && b < m
+    ensures a * b + (m - 1) + (m - 1) < m * m
+{
+    product_nonneg(m - 1 - a, b);
+    product_nonneg(m - 1, m - 1 - b);
+}
+
+lemma mac_fits(a: int, b: int, c: int, e: int, h: int, l: int, m: int)
+    requires 0 <= a && a < m && 0 <= b && b < m
+    requires c < m && e < m && 0 <= l
+    requires h * m + l == a * b + c + e
+    ensures h < m
+{
+    corner(a, b, m);
+    if h >= m {
+        square_above(h, m);
+    }
+}
+
+lemma wide_product(a: U256, b: U256, p00: U256, p01: U256, p10: U256, p11: U256, low: U256)
+    requires whole(p00) == a.lo * b.lo
+    requires whole(p01) == a.lo * b.hi + p00.hi
+    requires whole(p10) == a.hi * b.lo + p01.lo
+    requires whole(p11) == a.hi * b.hi + p01.hi + p10.hi
+    requires low.hi == p10.lo && low.lo == p00.lo
+    ensures value(p11) * pow2(256) + value(low) == value(a) * value(b)
+{
+    four_products(a.hi as int, a.lo as int, b.hi as int, b.lo as int, pow2(128));
+    carry_products(
+        a.lo * b.lo,
+        a.lo * b.hi,
+        a.hi * b.lo,
+        a.hi * b.hi,
+        p00.hi as int,
+        p00.lo as int,
+        p01.hi as int,
+        p01.lo as int,
+        p10.hi as int,
+        p10.lo as int,
+        pow2(128),
+    );
+    same_mul(whole(p11), a.hi * b.hi + p01.hi + p10.hi, pow2(128));
+    pow2_double_word();
+    radix(whole(p11), p10.lo as int, p00.lo as int, pow2(128), pow2(256));
+    value_whole(a);
+    value_whole(b);
+    value_whole(p11);
+    value_whole(low);
+}

@@ -1,0 +1,80 @@
+// Every input participates on equal terms. A byte can affect both the
+// choice of region and the numerical response within that region.
+const REGIONS: usize = 256;
+
+#[derive(Copy)]
+struct Axis {
+    count: usize,
+    group: [u8; 256],
+}
+
+#[derive(Copy)]
+struct Piece {
+    base: u32,
+    first: [u32; READ_COUNT],
+    second: [u32; READ_COUNT],
+}
+
+struct Model {
+    cells: usize,
+    axes: [Axis; READ_COUNT],
+    pieces: [Piece; REGIONS],
+}
+
+fn flat_axis() -> Axis { Axis { count: 1, group: [0; 256] } }
+
+fn empty_piece() -> Piece {
+    Piece { base: 0, first: [0; READ_COUNT], second: [0; READ_COUNT] }
+}
+
+fn blank_model() -> Model {
+    let axis = flat_axis();
+    let piece = empty_piece();
+    Model { cells: 1, axes: [axis; READ_COUNT], pieces: [piece; REGIONS] }
+}
+
+// Rank within a class in ascending order of the original byte values.
+fn class_rank(axis: &Axis, value: u8) -> u32 {
+    if axis.count == 1 { return value as u32; }
+    let x = value as usize;
+    let mut rank = 0u32;
+    for i in 0usize..x {
+        if axis.group[i] == axis.group[x] { rank = rank +% 1; }
+    }
+    rank
+}
+
+fn change(first: u32, second: u32, rank: u32) -> u32 {
+    let pairs = (rank *% (rank -% 1)) / 2;
+    first *% rank +% second *% pairs
+}
+
+fn response(model: &Model, point: &[u8; READ_COUNT]) -> u32 {
+    let mut cell = 0usize;
+    for j in 0usize..READ_COUNT {
+        let v = point[j] as usize;
+        cell = cell *% model.axes[j].count +% (model.axes[j].group[v] as usize);
+    }
+    if cell >= model.cells || cell >= REGIONS { return 0; }
+    let mut answer = model.pieces[cell].base;
+    for j in 0usize..READ_COUNT {
+        let first = model.pieces[cell].first[j];
+        let second = model.pieces[cell].second[j];
+        if first != 0 || second != 0 {
+            let rank = class_rank(&model.axes[j], point[j]);
+            answer = answer +% change(first, second, rank);
+        }
+    }
+    answer
+}
+
+fn predict(model: &Model, row: &[u64; FIELDS]) -> u32 {
+    let fields = READS;
+    let mut point = [0u8; READ_COUNT];
+    for j in 0usize..READ_COUNT {
+        let f = fields[j];
+        if f >= FIELDS || row[f] > 255 { return 0; }
+        point[j] = row[f] as% u8;
+    }
+    response(&model, &point)
+}

@@ -22,6 +22,29 @@ because the preview contract explicitly allows it.
 The [learning guide](../../docs/learn.md) covers supported types, architecture
 selection, sampling and the contents of the fit report.
 
+## Fit the same calibration two ways
+
+Run these commands from the repository root. The first uses only
+[five input and output pairs](calibration.json). The second runs the
+reference on all 256 byte values. Both generate the line
+`2 * level + 10` and check the emitted code against every observation.
+
+```sh
+cargo build --locked -p kamotsu
+tool="${CARGO_TARGET_DIR:-target}/debug/kamotsu"
+out="$(mktemp -d)"
+"$tool" learn --examples examples/learn-general/calibration.json \
+  --max-error 1 --out "$out/pairs"
+"$tool" --package examples/learn-general learn --item calibration::corrected \
+  --max-error 1 --selection static --out "$out/teacher"
+cat "$out/pairs/src/model.mkt" "$out/teacher/src/calibration.mkt"
+```
+
+Compare the [generated specifications](../../docs/learn.md#what-the-generated-specification-covers).
+`model::predict` has bounds at selected observations.
+`calibration::corrected_learned` has a one-level error bound relative
+to the calibration formula for every input.
+
 ## Inspect a selected architecture
 
 From the repository root, build the tools together using the

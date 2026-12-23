@@ -28,7 +28,8 @@ pub const METHODS: [Method; 7] = [
 ];
 
 /// Two levels per percentile. The best two levels cover the 1% tail
-/// (including cutoff ties) and all codes avoid physical stops at 0/256.
+/// (including cutoff ties). Start on opposite edges of four-count lag bins
+/// so both directions have identical resolution and avoid stops at 0/256.
 fn feature(direction: Direction, sorted: &[f64], value: f64) -> u16 {
     let better = match direction {
         Direction::Min => sorted.partition_point(|&v| v < value),
@@ -36,8 +37,22 @@ fn feature(direction: Direction, sorted: &[f64], value: f64) -> u16 {
     };
     let rank = (200 * better / sorted.len()) as u16;
     match direction {
-        Direction::Min => 1 + rank,
-        Direction::Max => 255 - rank,
+        Direction::Min => 4 + rank,
+        Direction::Max => 251 - rank,
+    }
+}
+
+#[test]
+fn rank_features_preserve_tail_ties_and_reverse_lag_bins() {
+    let sorted: Vec<_> = (0..501).map(|i| (i / 4) as f64).collect();
+    let reversed: Vec<_> = sorted.iter().rev().map(|v| -v).collect();
+    for v in (-1..=126).map(f64::from) {
+        let low = feature(Direction::Min, &sorted, v);
+        let high = feature(Direction::Max, &reversed, -v);
+        assert!(low > 0 && high < 256);
+        assert_eq!(low / 4 + high / 4, 63);
+        assert_eq!(low <= 5, v <= sorted[sorted.len().div_ceil(100) - 1]);
+        assert_eq!(high >= 250, low <= 5);
     }
 }
 

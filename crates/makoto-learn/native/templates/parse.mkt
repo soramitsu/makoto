@@ -1,0 +1,272 @@
+// Translate scalar expressions into register programs. The source walker
+// owns path resolution, alias scopes and the single indexed-read boundary.
+// No target executes here.
+#[derive(Copy)]
+struct InputMap { a: usize, b: usize, x: usize, y: usize, route: bool }
+
+struct Parsed { reg: usize, end: usize }
+fn invalid_term() -> Parsed { Parsed { reg: 0, end: 0 } }
+
+struct Infix { op: u8, level: usize, end: usize }
+
+// Executable precedence from Makoto section 2.1. Multi-character
+// operators appear as a sequence of punctuation tokens in the scanner.
+fn infix(s: &[u8], t: ScanToken) -> Infix {
+    let mut op = 0u8;
+    let mut level = 0usize;
+    let mut end = t.hi;
+    let next = scan_token(&s, end);
+    if scan_is(&s, t, b"+") || scan_is(&s, t, b"-") || scan_is(&s, t, b"*") {
+        level = 11;
+        if scan_is(&s, t, b"+") { op = ADD; }
+        else if scan_is(&s, t, b"-") { op = SUB; }
+        else { op = MUL; level = 12; }
+        if scan_is(&s, next, b"%") { end = next.hi; }
+    } else if scan_is(&s, t, b"/") { op = DIV; level = 12; }
+    else if scan_is(&s, t, b"%") { op = REM; level = 12; }
+    else if scan_is(&s, t, b"^") { op = XOR; level = 8; }
+    else if scan_is(&s, t, b"&") {
+        op = AND;
+        level = 9;
+        if scan_is(&s, next, b"&") { op = BOTH; level = 5; end = next.hi; }
+    } else if scan_is(&s, t, b"|") {
+        op = OR;
+        level = 7;
+        if scan_is(&s, next, b"|") { op = EITHER; level = 4; end = next.hi; }
+    } else if scan_is(&s, t, b"<") {
+        op = LT;
+        level = 6;
+        if scan_is(&s, next, b"=") { op = LE; end = next.hi; }
+    } else if scan_is(&s, t, b">") {
+        op = GT;
+        level = 6;
+        if scan_is(&s, next, b"=") { op = GE; end = next.hi; }
+    } else if scan_is(&s, next, b"=") {
+        if scan_is(&s, t, b"=") { op = EQ; level = 6; end = next.hi; }
+        if scan_is(&s, t, b"!") { op = NE; level = 6; end = next.hi; }
+    }
+    Infix { op: op, level: level, end: end }
+}
+
+fn number_register(s: &[u8], t: ScanToken, prog: &mut Program, route: bool) -> usize {
+    if t.lo >= t.hi || t.hi > s.len() { return 0; }
+    let mut radix = 10u64;
+    let mut start = t.lo;
+    let x = start +% 1;
+    if x < t.hi && s[start] == 48 && s[x] == 120 {
+        start = x +% 1;
+        radix = 16;
+    }
+    let mut word = 0u64;
+    let mut any = false;
+    for i in start..t.hi {
+        let c = s[i];
+        if c == 95 { continue; }
+        let mut digit = 0u64;
+        if c >= 48 && c <= 57 { digit = (c -% 48) as u64; }
+        else if radix == 16 && c >= 65 && c <= 70 { digit = (c -% 55) as u64; }
+        else if radix == 16 && c >= 97 && c <= 102 { digit = (c -% 87) as u64; }
+        else {
+            let label = ScanToken { lo: i, hi: t.hi };
+            if !scan_is(&s, label, b"u8") &&
+               !(route && scan_is(&s, label, b"usize")) &&
+               !(!route && scan_is(&s, label, b"u32")) { return 0; }
+            break;
+        }
+        if radix == 0 || word > (0xffffffffffffffffu64 -% digit) / radix { return 0; }
+        word = word *% radix +% digit;
+        any = true;
+    }
+    if !any || (!route && word > 4294967295) { return 0; }
+    put(&mut prog, LIT, 0, 0, 0, word)
+}
+
+// Scalar bindings store their register in Origin.base. Member paths keep
+// their original object/array origins and must resolve to one input byte.
+fn read_term(s: &[u8], codec: &[u8], env: &mut TraceEnv, inputs: InputMap,
+             name: ScanToken) -> Parsed {
+    let scope = Scope { start: 0, end: env.used };
+    let mut value = lookup(&s, &env, scope, name);
+    if value.kind == SCALAR { return Parsed { reg: value.base, end: name.hi }; }
+    env.reads = no_plan();
+    let mut pos = name.hi;
+    for step in 0usize..s.len() {
+        let sep = scan_token(&s, pos);
+        if !scan_is(&s, sep, b".") { break; }
+        let member = scan_token(&s, sep.hi);
+        value = member_origin(&s, &codec, value, member, &mut env);
+        if value.kind == 0 { return invalid_term(); }
+        pos = member.hi;
+    }
+    if value.kind == ARRAY {
+        let index = expect_next(&s, scan_token(&s, pos), b"[");
+        let close = scan_token(&s, index.hi);
+        let n = numeric_origin(&s, index);
+        if !scan_is(&s, close, b"]") || n.kind != LITERAL { return invalid_term(); }
+        let ok = subscript(&mut env, value, n);
+        if !ok { return invalid_term(); }
+        pos = close.hi;
+    }
+    if FIELDS == 0 || env.reads.count != 1 { return invalid_term(); }
+    let col = env.reads.fields[0];
+    if col == inputs.a { return Parsed { reg: inputs.x, end: pos }; }
+    if col == inputs.b { return Parsed { reg: inputs.y, end: pos }; }
+    invalid_term()
+}
+
+// Precedence climbing. A branch contributes one SELECT fed by both arms,
+// so nested tests, comparisons and arithmetic share a single grammar.
+fn scalar_term(s: &[u8], codec: &[u8], env: &mut TraceEnv, inputs: InputMap,
+               prog: &mut Program, start: usize, minimum: usize, depth: usize) -> Parsed
+    decreases depth
+{
+    if depth == 0 { return invalid_term(); }
+    let t = scan_token(&s, start);
+    if t.lo >= t.hi || t.hi > s.len() { return invalid_term(); }
+    let mut reg = 0usize;
+    let mut pos = t.hi;
+    if scan_is(&s, t, b"(") {
+        let inside = scalar_term(&s, &codec, &mut env, inputs, &mut prog, pos, 1, depth - 1);
+        let close = scan_token(&s, inside.end);
+        if !scan_is(&s, close, b")") { return invalid_term(); }
+        reg = inside.reg;
+        pos = close.hi;
+    } else if scan_is(&s, t, b"if") {
+        let cond = scalar_term(&s, &codec, &mut env, inputs, &mut prog, pos, 1, depth - 1);
+        let open = scan_token(&s, cond.end);
+        if cond.reg == 0 || !scan_is(&s, open, b"{") { return invalid_term(); }
+        let yes = scalar_term(&s, &codec, &mut env, inputs, &mut prog, open.hi, 1, depth - 1);
+        let other = expect_next(&s, scan_token(&s, yes.end), b"}");
+        let begin = expect_next(&s, other, b"else");
+        if yes.reg == 0 || !scan_is(&s, begin, b"{") { return invalid_term(); }
+        let no = scalar_term(&s, &codec, &mut env, inputs, &mut prog, begin.hi, 1, depth - 1);
+        let close = scan_token(&s, no.end);
+        if no.reg == 0 || !scan_is(&s, close, b"}") { return invalid_term(); }
+        reg = put(&mut prog, SELECT, cond.reg, yes.reg, no.reg, 0);
+        pos = close.hi;
+    } else if s[t.lo] >= 48 && s[t.lo] <= 57 {
+        reg = number_register(&s, t, &mut prog, inputs.route);
+    } else {
+        let atom = read_term(&s, &codec, &mut env, inputs, t);
+        reg = atom.reg;
+        pos = atom.end;
+    }
+    if reg == 0 { return invalid_term(); }
+    for step in 0usize..s.len() {
+        let token = scan_token(&s, pos);
+        if scan_is(&s, token, b"as") {
+            let ty = scan_token(&s, token.hi);
+            if inputs.route {
+                if !scan_is(&s, ty, b"usize") { return invalid_term(); }
+            } else if !scan_is(&s, ty, b"u32") { return invalid_term(); }
+            pos = ty.hi;
+            continue;
+        }
+        let op = infix(&s, token);
+        if op.level < minimum { return Parsed { reg: reg, end: pos }; }
+        let rhs = scalar_term(&s, &codec, &mut env, inputs, &mut prog, op.end,
+                              op.level +% 1, depth - 1);
+        if rhs.reg == 0 { return invalid_term(); }
+        reg = put(&mut prog, op.op, reg, rhs.reg, 0, 0);
+        if reg == 0 { return invalid_term(); }
+        pos = rhs.end;
+    }
+    invalid_term()
+}
+
+fn register_origin(reg: usize) -> Origin {
+    let mut value = origin(SCALAR);
+    value.base = reg;
+    value
+}
+
+// Resolve aliases with the same walker used for identifying the cut.
+// Only scalar initializers create registers.
+fn compile_bindings(s: &[u8], codec: &[u8], env: &mut TraceEnv, inputs: InputMap,
+                    prog: &mut Program, start: usize, stop: usize) -> usize {
+    let mut pos = start;
+    for step in 0usize..BINDINGS {
+        if pos == stop { return pos; }
+        let token = scan_token(&s, pos);
+        if !scan_is(&s, token, b"let") { return pos; }
+        let name = scan_token(&s, token.hi);
+        let eq = scan_token(&s, name.hi);
+        if !scan_is(&s, eq, b"=") { return 0; }
+        let scope = Scope { start: 0, end: env.used };
+        let expr = walk(&s, &codec, &mut env, scope, eq.hi, INITIALIZER, NESTING);
+        let mut value = expr.value;
+        if value.kind == 0 { return 0; }
+        if value.kind >= SCALAR {
+            let term = scalar_term(&s, &codec, &mut env, inputs, &mut prog, eq.hi, 1, NESTING);
+            if term.reg == 0 || scan_token(&s, term.end).lo != expr.stop.lo { return 0; }
+            value = register_origin(term.reg);
+        }
+        let ok = bind(&mut env, name, value);
+        if !ok { return 0; }
+        pos = expr.stop.hi;
+    }
+    0
+}
+
+fn input_pair(prog: &mut Program, a: usize, b: usize, route: bool) -> InputMap {
+    let x = put(&mut prog, IN_X, 0, 0, 0, 0);
+    let mut y = 0usize;
+    if b < FIELDS { y = put(&mut prog, IN_Y, 0, 0, 0, 0); }
+    InputMap { a: a, b: b, x: x, y: y, route: route }
+}
+
+fn compile_pair(s: &[u8], codec: &[u8], target: &[u8],
+                route: &mut Program, answer: &mut Program) -> Cut {
+    let view = cut(&s, &codec, &target);
+    if !view.valid { return no_cut(); }
+    let first = scan_token(&s, view.parameter.lo);
+    let blank = Binding { name: ScanToken { lo: 0, hi: 0 }, value: origin(0) };
+    let mut env = TraceEnv {
+        slots: [blank; BINDINGS], used: 0, reads: no_plan(), early_return: false,
+    };
+    let bound = bind(&mut env, first, origin(OBJECT));
+    if !bound { return no_cut(); }
+    let keys = input_pair(&mut route, view.a, view.b, true);
+    let end = compile_bindings(&s, &codec, &mut env, keys, &mut route,
+                               view.prefix.lo, view.prefix.hi);
+    if end == 0 || end != view.prefix.hi { return no_cut(); }
+    let scope = Scope { start: 0, end: env.used };
+    let binding = lookup(&s, &env, scope, view.index);
+    if route.failed || binding.kind != SCALAR || binding.base == 0 { return no_cut(); }
+    route.root = binding.base;
+
+    let args = input_pair(&mut answer, FIELDS, view.aux, false);
+    let mut token = scan_token(&s, end);
+    if scan_is(&s, token, b"if") {
+        let after = skip_guard(&s, token, view.index, view.width);
+        if after == 0 { return no_cut(); }
+        token = scan_token(&s, after);
+    }
+    if !scan_is(&s, token, b"let") {
+        // The cut already established that the read is the entire result.
+        answer.root = args.x;
+        if answer.failed { return no_cut(); }
+        return view;
+    }
+    let value_name = scan_token(&s, token.hi);
+    let load = expect_next(&s, scan_token(&s, value_name.hi), b"=");
+    let site = access_at(&s, &codec, &mut env, load);
+    let semi = scan_token(&s, site.end);
+    if site.end == 0 || !scan_is(&s, semi, b";") { return no_cut(); }
+
+    // Object aliases survive, but the response has its own register space.
+    for j in 0usize..env.used {
+        if j >= BINDINGS { return no_cut(); }
+        if env.slots[j].value.kind >= SCALAR { env.slots[j].value = origin(0); }
+    }
+    let ok = bind(&mut env, value_name, register_origin(args.x));
+    if !ok { return no_cut(); }
+    let tail = compile_bindings(&s, &codec, &mut env, args, &mut answer, semi.hi, s.len());
+    if tail == 0 { return no_cut(); }
+    let out = scalar_term(&s, &codec, &mut env, args, &mut answer, tail, 1, NESTING);
+    if answer.failed || out.reg == 0 || !scan_is(&s, scan_token(&s, out.end), b"}") {
+        return no_cut();
+    }
+    answer.root = out.reg;
+    view
+}

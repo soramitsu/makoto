@@ -1,0 +1,126 @@
+use wander::Band;
+use wander::Sample;
+use wander::Visit;
+use wander::Model;
+
+/// A true head starts a word. Continuations consume adjacent positions.
+#[derive(Copy)]
+pub struct Bit {
+    pub value: i64,
+    pub head: bool,
+}
+
+spec fn binary(x: int) -> bool {
+    x == 0 || x == 1
+}
+spec fn letter(bits: Seq<Bit>, i: int) -> bool {
+    0 <= i && i < bits.len() && binary(bits[i].value as int)
+}
+pub spec fn words(bits: Seq<Bit>) -> bool {
+    0 < bits.len() && bits[0].head && (forall |j in 0..bits.len()| letter(bits, j))
+}
+spec fn header(x: Sample, k: int, i: int) -> bool {
+    let t = if i == 0 { 0 } else { 1 };
+    let marker = i == 0 || i == k + 1;
+    x.first == t
+        && x.last == t
+        && x.value.lo == (if marker { 2 } else { 0 })
+        && x.value.hi == (if marker { 2 } else { 1 })
+}
+spec fn request(x: Sample, k: int, b: Bit) -> bool {
+    x.first == 1
+        && x.last == (if b.head { k + 1 } else { 1 })
+        && x.value.lo == b.value
+        && x.value.hi == b.value
+}
+spec fn correspondence(bits: Seq<Bit>, k: int, x: Sample, i: int) -> bool {
+    if i <= k + 1 {
+        header(x, k, i)
+    } else {
+        i - k - 2 < bits.len() && request(x, k, bits[i - k - 2])
+    }
+}
+spec fn aligned(bits: Seq<Bit>, k: int, log: Seq<Sample>, i: int) -> bool {
+    0 <= i && i < log.len() && correspondence(bits, k, log[i], i)
+}
+pub spec fn encoded(bits: Seq<Bit>, k: int, log: Seq<Sample>) -> bool {
+    words(bits)
+        && k > 0
+        && log.len() == k + 2 + bits.len()
+        && (forall |i in 0..log.len()| aligned(bits, k, log, i))
+}
+pub fn item(bits: &[Bit], k: usize, i: usize) -> Sample
+    requires 0 < k && k as int + 2 <= usize::MAX as int && i < k as int + 2 + bits.len()
+    ensures correspondence(bits, k as int, result, i as int);
+example item([], 1, 0) admits Sample { first: 0, last: 0, value: Band { lo: 2, hi: 2 } };
+example item([], 1, 1) forbids Sample { first: 0, last: 0, value: Band { lo: 2, hi: 2 } };
+pub fn encode(bits: &[Bit], k: usize, log: &mut [Sample]) -> bool
+    ensures log.len() == old(log).len()
+    ensures result ==> encoded(bits, k as int, log);
+example encode([], 1, [] => []) admits false;
+example encode([], 1, [] => []) forbids true;
+// A source certificate uses only the lower endpoints 1..k for the
+// text, and the suffix state numbers for one-based positions.
+// It imposes no timing, transition, marker, or sensor constraints.
+spec fn digit(b: Seq<Band>, i: int) -> bool {
+    0 < i && i < b.len() && binary(b[i].lo as int)
+}
+spec fn placed(bits: Seq<Bit>, k: int, v: Seq<Visit>, b: Seq<Band>, j: int) -> bool {
+    let i = k + 2 + j;
+    if j < 0 || j >= bits.len() || k < 1 || i >= v.len() {
+        false
+    } else {
+        let s = v[i].state as int;
+        1 <= s
+            && s <= k
+            && s < b.len()
+            && b[s].lo == bits[j].value
+            && (bits[j].head || (j > 0 && s == v[i - 1].state as int + 1))
+    }
+}
+pub spec fn contains(bits: Seq<Bit>, k: int, v: Seq<Visit>, b: Seq<Band>) -> bool {
+    words(bits)
+        && 0 < k
+        && v.len() == k + 2 + bits.len()
+        && k < b.len()
+        && (forall |i in 1..k + 1| digit(b, i))
+        && (forall |j in 0..bits.len()| placed(bits, k, v, b, j))
+}
+// Fill unused certificate fields without changing the text or placements.
+spec fn jump(n: int, s: int, t: int) -> int {
+    if s < t { t - s } else { n - s + t }
+}
+spec fn tick(v: Seq<Visit>, k: int, i: int) -> bool {
+    if k < 1 || i < 0 || i >= v.len() {
+        false
+    } else if i <= k + 1 {
+        v[i].state == (if i <= k { i } else { 0 }) && v[i].delay == (if i == 0 { 0 } else { 1 })
+    } else {
+        v[i].delay == jump(k + 1, v[i - 1].state as int, v[i].state as int)
+    }
+}
+spec fn point(b: Seq<Band>, i: int) -> bool {
+    0 <= i && i < b.len() && b[i].lo == b[i].hi && (i == 0 ==> b[i].lo == 2)
+}
+pub spec fn canonical(k: int, v: Seq<Visit>, b: Seq<Band>, m: Model) -> bool {
+    0 < k
+        && m.status == 2
+        && m.states == k + 1
+        && m.entry == 0
+        && k < b.len()
+        && (forall |i in 0..k + 1| point(b, i))
+        && (forall |i in 0..v.len()| tick(v, k, i))
+}
+pub fn delay(n: usize, s: usize, t: usize) -> usize
+    requires s < n && t < n
+    ensures result == jump(n as int, s as int, t as int) && 1 <= result && result <= n
+    ensures wander::target(n as int, 0, s as int, result as int) == t;
+example delay(4, 3, 1) == 2;
+example delay(4, 1, 1) == 4;
+example delay(4, 1, 1) != 0;
+pub fn realize(log: &[Sample], path: &mut [Visit], sensor: &mut [Band]) -> Model
+    ensures path.len() == old(path).len() && sensor.len() == old(sensor).len()
+    ensures result.status == 0
+        || (result.status == 2 && wander::explains(log, path, sensor, result));
+example realize([], [] => [], [] => []) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+example realize([], [] => [], [] => []) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };

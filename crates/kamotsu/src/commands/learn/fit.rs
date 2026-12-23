@@ -5,6 +5,7 @@ use super::bit_tree::Wide;
 use super::numeric::Numeric;
 use super::options::{Sampling, Structure, Task};
 use super::structured::Structured;
+use super::warm_start::WarmStart;
 use makoto_base::{digest, DigestKind};
 use makoto_core::{ClauseOrigin, FnId, IntTy, ParamMode, Program, QName, Ty};
 use makoto_interp::{Interpreter, Outcome, Run, Value};
@@ -27,6 +28,22 @@ pub(super) fn learnable_closure(p: &Program, id: FnId) -> bool {
     makoto_core::pure_call_closure(p, id)
         || (super::rows::Rows::read(p, &p.func(id).ret).is_some()
             && makoto_core::vector_model_digest(p, id).is_some())
+}
+
+/// A function whose results can be observed. Measurement, evaluation and fitting report
+/// what the checked program returned, so they need neither visibility nor a contract. A
+/// statement about unobserved inputs still needs its own proof.
+pub(super) fn measurable(p: &Program, name: &QName) -> Result<FnId, String> {
+    let index = p
+        .fns
+        .iter()
+        .position(|f| f.name == *name)
+        .ok_or_else(|| format!("unknown function `{name}`"))?;
+    let id = FnId(index as u32);
+    if p.func(id).test || !learnable_closure(p, id) {
+        return Err(format!("`{name}` must be total and pure"));
+    }
+    Ok(id)
 }
 
 pub(super) fn teacher(p: &Program, name: &QName) -> Result<FnId, String> {
@@ -78,6 +95,7 @@ pub(super) enum Fit {
     Wide(Box<Wide>),
     Structured(Box<Structured>),
     Numeric(Box<Numeric>),
+    WarmStart(Box<WarmStart>),
     Lookup {
         divisor: u32,
         keys: Vec<u32>,
@@ -184,6 +202,7 @@ impl Fit {
     pub(super) fn choices(&self, native: bool) -> Vec<Vec<usize>> {
         match self {
             Self::Numeric(n) => n.choices(),
+            Self::WarmStart(w) => w.choices(),
             Self::Structured(s) => s.choices(native),
             Self::Wide(_) | Self::Lookup { .. } => vec![vec![]],
         }
@@ -195,11 +214,11 @@ impl Fit {
             _ => None,
         }
     }
-    pub(super) fn helper(&self, choice: &[usize]) -> Option<&str> {
-        if let Self::Structured(s) = self {
-            s.helper(choice[0])
-        } else {
-            None
+    pub(super) fn helper(&self, choice: &[usize]) -> Result<Option<String>, String> {
+        match self {
+            Self::WarmStart(w) => w.helper(choice).map(Some),
+            Self::Structured(s) => Ok(s.helper(choice[0]).map(str::to_owned)),
+            _ => Ok(None),
         }
     }
 
@@ -213,6 +232,7 @@ impl Fit {
         match self {
             Self::Wide(b) => b.body(params),
             Self::Numeric(n) => n.body(params, choice, optimized),
+            Self::WarmStart(w) => Ok(w.body(choice)),
             Self::Structured(s) => Ok(s.body(choice[0], optimized)),
             Self::Lookup { divisor, .. } => Ok(makoto_learn::lookup_body(
                 &params[0].name.name,
@@ -227,6 +247,7 @@ impl Fit {
         match self {
             Self::Wide(b) => b.model(),
             Self::Numeric(n) => n.model(choice),
+            Self::WarmStart(w) => w.model(choice),
             Self::Structured(s) => s.model(choice[0]),
             Self::Lookup {
                 divisor,
@@ -246,6 +267,7 @@ impl Fit {
         let args = match self {
             Self::Wide(_) => return Err("wide records use static selection".into()),
             Self::Numeric(n) => n.benchmark_inputs(),
+            Self::WarmStart(w) => w.benchmark_inputs(),
             Self::Structured(s) => s.benchmark_inputs(),
             Self::Lookup { keys, .. } => {
                 let data = &keys[..keys.len().min(32)];
@@ -283,7 +305,12 @@ impl Fit {
                 })
                 .collect::<Result<Vec<_>, String>>()
         };
-        let reference = execute(teacher)?;
+        // The teacher digest is checked in each new package. Reuse its
+        // potentially expensive original observations for the same rows.
+        let reference = match self {
+            Self::WarmStart(w) => w.benchmark_results(p, teacher),
+            _ => execute(teacher)?,
+        };
         let expected = execute(target)?;
         let cases: Vec<_> = batch
             .into_iter()
@@ -295,7 +322,13 @@ impl Fit {
                 expected_target,
             })
             .collect();
-        benchmark::measure(p, teacher, target, &cases)
+        benchmark::measure(
+            p,
+            teacher,
+            target,
+            &cases,
+            matches!(self, Self::WarmStart(_)),
+        )
     }
 
     pub(super) fn validate(
@@ -308,6 +341,7 @@ impl Fit {
         match self {
             Self::Wide(b) => b.validate(p, teacher, target),
             Self::Numeric(n) => n.validate(p, target, choice),
+            Self::WarmStart(w) => w.validate(p, target, choice),
             Self::Structured(s) => s.validate(p, target, choice[0]),
             Self::Lookup { keys, hits, .. } => {
                 // Keep dynamic quantifiers bounded even for long training tables.

@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 const NUMBERED: &[&str] = &[
     "mk_s", "mk_e", "mk_fn", "mk_reuse_fn", "mk_project_fn", "mk_const", "mk_table", "mk_task",
     "mk_task_entry", "mk_break_s", "mk_continue_s", "mk_a", "mk_bulk_map", "mk_pending_fault_",
-    "mk_pending_copy_", "mk_pending_read_", "mk_resume", "mk_device_", "mk_batch",
+    "mk_pending_copy_", "mk_pending_read_", "mk_resume", "mk_device_", "mk_batch", "mk_integer", "mk_limbs",
 ];
 /// Generated families followed by a word from a fixed list (`mk_bulk_{copy,backcopy,fill}{bits}`).
 const KINDS: &[&str] = &["mk_bulk_"];
 /// Generated families followed by the C name of a type (`mk_vec_{pointee}`, …).
 const TYPED: &[&str] = &[
     "mk_slice_", "mk_opt_", "mk_box_", "mk_vec_", "mk_rc_", "mk_shared_", "mk_mutex_", "mk_atomic_",
-    "mk_drop_", "mk_dropv_",
+    "mk_drop_", "mk_dropv_", "mk_keep_",
 ];
 /// Templates over closed key sets whose results are the fixed names themselves: host
 /// externs `mk_{op}` and `mk_test_{op}`, world tables `mk_world_{steady,unix}`, and the
@@ -62,7 +62,8 @@ fn words(text: &str, rust_string: bool, file: &str, scan: &mut Scan) {
     }
 }
 
-/// The string literals of Rust source outside `#[test]` and `#[cfg(test)]` items, comments skipped.
+/// The string literals of Rust source outside `#[cfg(test)]` and `#[test]` items, comments
+/// skipped. The compiler drops both kinds of item from a build that can emit C.
 fn rust_strings(source: &str) -> Vec<String> {
     #[derive(PartialEq)]
     enum Tok {
@@ -159,22 +160,18 @@ fn rust_strings(source: &str) -> Vec<String> {
             i += 1;
         }
     }
-    // Drop `#[test]` and `#[cfg(test)]` items: their attributes, then up to `;` or the
-    // matching `}`. The value is the length of the attribute that starts at `t`.
-    let word = |w: &str| Tok::Word(w.into());
-    let test_attributes = [
-        vec![Tok::Punct('#'), Tok::Punct('['), word("test"), Tok::Punct(']')],
-        vec![
-            Tok::Punct('#'), Tok::Punct('['), word("cfg"), Tok::Punct('('), word("test"), Tok::Punct(')'),
-            Tok::Punct(']'),
-        ],
-    ];
-    let test_item = |t: &[Tok]| test_attributes.iter().find(|a| t.starts_with(a)).map(Vec::len);
+    // A standalone `#[test]` function can sit next to production code.
+    let test_only = |t: &[Tok]| {
+        use Tok::{Punct, Word};
+        matches!(t, [Punct('#'), Punct('['), Word(attr), Punct(']'), ..] if attr == "test")
+            || matches!(t, [Punct('#'), Punct('['), Word(attr), Punct('('), Word(flag), Punct(')'), Punct(']'), ..]
+                if attr == "cfg" && flag == "test")
+    };
     let mut out = Vec::new();
     let mut k = 0;
     while k < toks.len() {
-        if let Some(length) = test_item(&toks[k..]) {
-            k += length;
+        if test_only(&toks[k..]) {
+            // Skip the attributes, then the item up to `;` or its matching `}`.
             while k + 1 < toks.len() && toks[k] == Tok::Punct('#') && toks[k + 1] == Tok::Punct('[') {
                 let mut depth = 0;
                 loop {
@@ -328,6 +325,19 @@ fn generated_resume_labels_and_metal_functions_are_checked() {
     );
 }
 
+#[test]
+fn standalone_test_does_not_hide_adjacent_production_names() {
+    let source = r#"
+        const BEFORE: &str = "mk_s128";
+        #[test]
+        #[ignore]
+        fn fixture() { if true { check("mk_opt_mk_a2_mk_s0"); } check("mk_s0"); }
+        #[cfg(not(test))]
+        fn emit() -> &'static str { "mk_s256" }
+    "#;
+    assert_eq!(rust_strings(source), ["mk_s128", "mk_s256"]);
+}
+
 /// The scan finds the name that caused compiler fix 6, and ignores test-only strings.
 #[test]
 fn the_old_prelude_name_is_found() {
@@ -352,4 +362,20 @@ fn the_old_prelude_name_is_found() {
     for hidden in ["mk_s7", "mk_a5", "mk_e4"] {
         assert!(!scan.fixed.contains_key(hidden), "{hidden} is not emitted");
     }
+}
+
+/// A `#[test]` function beside emitting code needs no `#[cfg(test)]` module around it.
+/// Only that item is skipped, and only for an attribute that means test builds alone.
+#[test]
+fn a_bare_test_function_hides_only_its_own_strings() {
+    let strings = rust_strings(
+        "const A: &str = \"mk_s1\";\n\
+         #[test]\n#[should_panic(expected = \"mk_s2\")]\nfn t() { if x { f(\"mk_s3\"); } g(\"mk_s4\"); }\n\
+         const B: &str = \"mk_s5\";\n\
+         #[ignore]\n#[test]\nfn u() { h(\"mk_s6\"); }\n\
+         #[cfg(not(test))]\nconst C: &str = \"mk_s7\";\n\
+         #[cfg(any(test, unix))]\nconst D: &str = \"mk_s8\";\n\
+         #[inline]\nfn test() -> &'static str { \"mk_s9\" }\n",
+    );
+    assert_eq!(strings, ["mk_s1", "mk_s5", "mk_s7", "mk_s8", "mk_s9"]);
 }

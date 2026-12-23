@@ -65,6 +65,7 @@ impl Layouts {
         use Layout as L;
         match ty {
             Ty::Unit | Ty::Bool | Ty::Array(_, 0) => Some(L::scalar(1)),
+            Ty::BigInt | Ty::BigUint => Some(L { size: 16, align: 8 }),
             Ty::Int(t) => Some(L::scalar(u64::from(t.bits() / 8))),
             Ty::Array(element, n) => {
                 let elem = self.layout(p, element)?;

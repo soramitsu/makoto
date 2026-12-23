@@ -800,6 +800,12 @@ pub(super) fn replay_cuts(
     Ok(branches)
 }
 
+/// The branches of one goal and the reason for the first omitted hypothesis, if any.
+///
+/// `lifted.rs` reads these rows by column and its soundness depends on two facts here. After
+/// the constant, the columns are exactly the binders of `goal` that a lowered term mentions,
+/// in the order of `goal.binders`. No other value takes a column. An omitted hypothesis can
+/// leave its binders without columns, so it is always reported in the second component.
 fn translate(goal: &Goal, cuts: &mut Cuts<'_>) -> Result<(Vec<Branch>, Option<String>)> {
     if goal.binders.len() > MAX_BINDERS || goal.hyps.len() > MAX_HYPS {
         return Err("native proof limit: binder declarations or hypotheses".into());

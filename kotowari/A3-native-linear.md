@@ -121,8 +121,8 @@ the usual Ofuda rules.
 
 | Member | Required value |
 | --- | --- |
-| `profile` | The string `makoto-linear/3` for Ukehi rules 1, or `makoto-linear/4` for rules 2 (§5) |
-| `prepared` | Only `true` is encoded. This selects regeneration of the §5 preparation under version 4. Omission selects the original goal. |
+| `profile` | `makoto-linear/3` for Ukehi rules 1. For rules 2, use `makoto-linear/4` or an exact prepared certificate identity specified in §5. |
+| `prepared` | Only `true` is encoded. It selects regeneration of the §5 preparation named by the certificate profile. Specialized identities require this field. Omission selects the original goal for a base profile. |
 | `base` | The verifier's regenerated base digest |
 | `id` | The externally selected obligation ID |
 | `goal` | Its regenerated goal digest |
@@ -157,6 +157,7 @@ the evidence and regenerates its branches.
 | `integer_cuts`, `focused_cuts` | Add integer inequalities obtained by adding rows with nonnegative weights and dividing by a positive common divisor of all variable coefficients, rounding the constant down. |
 | `arithmetic_classes` | Propagate equalities and Boolean gates in the counterexample. Generate linear identities and signed Euclidean quotient bounds over the resulting integer classes. Refute each branch, including both strict orders of a selected disequality. |
 | `affine_classes` | Collect opposite inequality rows as integer equations. Reduce by unit pivots and propagate equality of identical affine forms through function applications, then refute every counterexample branch. All coefficient arithmetic is checked. |
+| `lifted_products` | Only under `makoto-linear/4-big-integers/1` (§5). Name every observed integer expression and every monomial of degree two or three over those names, lower, then add products and squares of the rows of each branch. |
 | `affine` | Normalize integer offsets and literal multiples inside observed arguments before applying equality and order congruence. |
 | `finite_range` | Enumerate the integers from zero up to an observed small boundary of a word operation. Replay every individual case and both unbounded tails. |
 | `control` | Propagate Boolean guard assignments before splitting an observed constructor, then replay the resulting guarded obligations. |
@@ -644,9 +645,10 @@ Repeated occurrences share these values. A concrete pair is evaluated with
 checked arithmetic. The verifier can recognize the exact definition
 `if x ≥ 0 then x / y else −((−x) / y)` using Euclidean division. It can also
 use an established sign of the dividend to relate the two kinds of division.
-An implication's sign premise applies only to its consequent. Executable
-division still produces the language's separate domain and overflow
-obligations. The pass permits 16 operand pairs, 32 nodes per operand,
+An implication's sign premise applies only to its consequent. For a signed
+machine word, each executable division or remainder has a `div_zero`
+obligation excluding both a zero divisor and the minimum word paired
+with `−1`. The pass permits 16 operand pairs, 32 nodes per operand,
 32,768 visits and depth 128. [Truncating division](../crates/kamotsu/src/native_proof/truncation.rs) · [Pinned integer lemmas](../formal/lean/Makoto/Proof/Word.lean)
 
 **Integer conditionals.** A nondependent integer `if c then a else b` over
@@ -716,8 +718,8 @@ authorize a release.
 
 `makoto-linear/4` with portfolio `linear-elimination/4` is the native profile for Ukehi
 rules version 2 (D-193). The manifest selects the rule version. A 0.2 package cannot use
-version 3. Search first tries the unchanged goal. The optional second attempt sets
-`prepared` on the evidence. Verification regenerates the original goal from source,
+version 3. Search first tries the unchanged goal. Subsequent preparation attempts
+set `prepared` on the evidence. Verification regenerates the original goal from source,
 compares its digest, checks the profile, then repeats the indicated preparation. Evidence
 supplies no transformed terms or bounds. Version 3 rejects prepared evidence.
 
@@ -727,6 +729,26 @@ expresses literals above `2^126` in magnitude as `q · K + r`, with a shared fre
 `|q| ≤ 512`. This covers the bound `2^128 − 1` and its integer negation step. The
 checker and its audited Core digest are unchanged. Out-of-range arithmetic or an
 exhausted proof budget leaves a goal open.
+
+The executable types `BigInt` and `BigUint` use the `Int` carrier. Only
+`BigUint` adds the condition `0 ≤ x`. Its subtraction and conversion from
+other integer types must establish this lower bound before assuming it for
+the result. Neither type has an upper bound. Both require a nonzero divisor.
+Signed executable division truncates toward zero.
+
+For a closed example with a `BigInt` or `BigUint` argument or result, the
+[`computed` evaluator](../crates/ukehi/src/ground/big_examples.rs) can
+reduce exact integer literals, negation, addition, subtraction, multiplication,
+comparisons and simple conditionals before evaluating the surrounding
+proposition. Specification division and remainder are Euclidean and require
+a nonzero divisor here. The verifier regenerates the original closed claim
+and checks its structural identity before this reduction. It retains the
+original statement and digest. The reduction visits at most 4,096 nodes on
+128 levels and limits each integer magnitude to 65,536 bits. On an unsupported
+term or an exceeded limit, ordinary replay continues on the unmodified claim.
+The limits on symbolic coefficients still apply to this evidence. Closed values
+inside records and lists, truncated division, and contracts with wider
+coefficients use the separate rule for integers of any size below.
 
 For countdown admission the source walk visits all map and set operands
 in order. Self calls in the receiver, key, member or value must decrease
@@ -742,6 +764,120 @@ The following trusted rules apply only to their stated term shapes. Preparation 
 - **Tags and projectors.** `tag(e) = k` facts are integer facts over a fresh variable per
   distinct `tag(e)` term, with `0 ≤ tag < variants`. Projector terms are opaque variables,
   except for the concrete reductions below or explicit equations in the goal.
+- **Integers of any size.** `makoto-linear/4-big-integers/1` requires a
+  prepared version 4 certificate. It applies to a goal with a literal above
+  62 bits, a product of two nonliteral terms, or a division, remainder,
+  power of two or bitwise operation. The preparation unfolds eligible
+  definitions, opens leading implications and universals, and then takes
+  the following steps in order.
+
+  1. *Exact evaluation.* Replace a subterm without variables by its value in
+     the logic. This covers integer arithmetic, Euclidean and truncated
+     division by a nonzero divisor, comparisons, connectives, conditionals,
+     options, projections of record literals, reads and lengths of list
+     literals at an index in range, and calls of admitted declarations that
+     reduce to a value. `pow2 k` is evaluated for `k` below 65,536. A bitwise
+     operation is evaluated only at a width whose range contains both
+     operands. The width of the arbitrary-precision operators,
+     `(a·a + b·b + 1).toNat`, always does. A result above 65,536 bits, 192
+     levels or 262,144 visits leaves the term as it is. That limit admits the
+     product of two 16,384-bit operands. The list and tag rewrites of the
+     ordinary preparation, described under *Lists* and *Tags*, follow.
+  2. *Conditional factors.* Rewrite `x · (if c then a else b)` as
+     `if c then x · a else x · b`, for at most 48 products. A product
+     with a literal of at most 62 bits is left as it is.
+  3. *Powers of two.* For each remaining term `pow2 k` whose variables are all
+     variables of the goal, add `1 ≤ pow2 k` and `0 < k → 2 ≤ pow2 k`. At most
+     eight terms receive these premises, in order of occurrence.
+  4. *Corner bounds.* For a product `x · y` of two integer variables of the
+     goal, where premises state literal bounds `a ≤ x ≤ b` and `c ≤ y ≤ d`,
+     add `min ≤ x · y ≤ max` over the four products `ac`, `ad`, `bc` and `bd`.
+     Only the first eight distinct pairs are considered, and a corner above
+     65,536 bits omits the premise.
+  5. *Quotients.* Name the quotient of a division by a fresh integer `q` when
+     its operands mention only variables of the goal. The remainder becomes
+     `n − d·q`, which holds for every `d`. For `s > 0`, Euclidean division
+     gives `0 ≤ n − s·q < s`, and `0 ≤ q ≤ n` when `0 ≤ n`. Truncated division
+     gives either `0 ≤ n`, `0 ≤ q ≤ n` and `0 ≤ n − s·q < s`, or `n ≤ 0`,
+     `q ≤ 0` and `−s < n − s·q ≤ 0`. Division by a literal `−s` negates the
+     quotient, and division by a literal zero is left as it is. Other literal
+     divisors and powers of two have a known sign. Any other divisor gives one case for `0 < d`, one for `d < 0`, with the same
+     bounds for `−d` and `−q`, and one for `d = 0`, where `q = 0`. A goal may
+     name eight quotients.
+
+     Known signs reduce these cases. The verifier reads them from the premises
+     of the goal, split at conjunctions, and from nowhere else. A premise
+     `k ≤ t`, `k < t`, or its mirror image with a literal `k`, shows `0 ≤ t`
+     when the least value it allows is nonnegative, and also `t ≠ 0` when that
+     value is positive. A premise `t ≠ 0` or `¬(t = 0)` shows `t ≠ 0`. The
+     term `t` must equal the operand syntactically. A premise under a
+     disjunction, an implication or a quantifier shows nothing. `0 ≤ n` leaves
+     only the first alternative of truncation and makes the Euclidean bound
+     on `q` unconditional, `d ≠ 0` removes the case `d = 0`, and
+     `0 ≤ d` removes the case `d < 0`. With `0 ≤ n` and `0 ≤ d`, the quotient
+     itself counts as nonnegative for the quotients named after it.
+  6. *Constants.* Replace each remaining literal above 62 bits by
+     `Σ qᵢ·cᵢ + r` with at most four terms, `|qᵢ| ≤ 2^32` and `|r| < 2^62`.
+     The `cᵢ` are at most twelve fresh integers in increasing order, one for
+     each literal that has no such combination of the smaller ones. A goal
+     may have 64 such literals. For each `cₖ`, add `1 ≤ cₖ` and these premises:
+     - Divide `cₖ` by the smaller constants in turn, the largest first, with
+       quotients capped at `2^32`. A remainder `r` of at most 120 bits gives
+       `cₖ ≤ Σ qᵢ·cᵢ + r` and its converse. A larger one gives
+       `Σ qᵢ·cᵢ + 2^120 ≤ cₖ` and, when no quotient was capped,
+       `cₖ ≤ Σ qᵢ·cᵢ + c₁ − 1`.
+     - With `q` the quotient of `cₖ` by `cₖ₋₁` and at most 32 bits, add
+       `cₖ ≤ (q + 1)·cₖ₋₁`.
+     - For at most eight constants, add both inequalities between `cₖ` and a
+       combination, within the same limits, of smaller constants and products
+       of two of them.
+
+     The verifier computes both sides of each premise from the literals before
+     it adds the premise. A false one is an error.
+
+  The prepared goal is checked with any translation of §3. This identity
+  alone also admits `lifted_products`, as the translation, as a component or
+  as a step of a tree. It extends `abstract`, where quantified propositions
+  stay opaque. A product becomes a polynomial over the named expressions, with
+  at most 32 terms of degree at most three. A factor that is a conditional or
+  a quotient takes a name of its own and an equation with the named
+  expression. So do both factors when their product passes these limits. Each
+  monomial of degree two or three has a column. An omitted premise refuses the
+  translation.
+
+  Each branch then receives consequences of its rows. The original rows come
+  first and are unchanged.
+  - Two opposite rows are an equation. Solve each equation that has a unit
+    coefficient for one name. Every monomial equals its expansion under the
+    solution.
+  - The pairwise products of at most eight names in use also take a column.
+  - Add the square of `x`, `x + y` and `x − y` for each column `x · x` or
+    `x · y`, and of a factor proportional to the other factor of its product.
+  - Add the product of two rows under the solution, and of a square and a row,
+    for at most 8,192 pairs.
+
+  A consequence is omitted when one of its monomials has no column. A branch
+  has at most 64 columns and 224 rows, and all coefficient arithmetic is
+  checked. When the whole goal exceeds a limit, the translation applies to
+  the 32, then 20, then 12 premises closest to the claim. The kernel checks the
+  weights of the complete matrix, and its audited Core is unchanged.
+
+  Soundness follows from one assignment. Take a counterexample to the
+  original goal, give each `cᵢ` its literal and each `q` its quotient. Every
+  premise of the goal holds there. So each rewritten term keeps its value,
+  each added premise is true, and this is a counterexample to the prepared
+  goal. It also satisfies every selection of the premises. In the lifted rows,
+  give each monomial the product of the values of its factors. Every added row
+  is a true equation, a product of nonnegative values or a square. A refutation
+  of every branch therefore proves the original goal. The converse fails:
+  the rows are a fragment of integer arithmetic, and a goal they do not
+  refute stays open. In particular, an operation on two symbolic operands
+  at a symbolic width is an opaque integer, and nothing follows from its
+  operands beyond the stated premises.
+  [Preparation](../crates/kamotsu/src/native_proof/linear4/big_integers.rs),
+  [evaluation](../crates/kamotsu/src/native_proof/linear4/exact.rs),
+  [lifted rows](../crates/kamotsu/src/native_proof/lifted.rs),
+  [arithmetic facts in Lean](../formal/lean/audit/NativeProof/BigIntegers.lean)
 - **Closed constructors.** Evidence tagged `makoto-linear/4-closed-constructor/1`
   requires `prepared = true` and a version 4 package. In the conclusion, reduce
   a tag or active payload field of an explicit constructor using the declarations
@@ -922,6 +1058,70 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   Exhausting a bound rejects this preparation. [The semantic proof](../formal/lean/audit/S1/BlendReadProof.lean)
   checks the steps. The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
   remains trusted to reconstruct them. The certificate supplies no path.
+- **Loop frame reads.** A prepared rules-2 certificate with identity
+  `makoto-linear/4-frame-reads/1` in a `makoto-linear/4` package
+  handles a direct equality between a closed read `get(current,j)` and
+  a snapshot expression. Require an unconditional premise equating
+  `get(previous,j)` to that same expression. Either equality may be
+  reversed. Both lists must be distinct outer variables of the same
+  list carrier, and the indices must be identical. Reconstruct the
+  branch-read proof above from the premises alone, starting at
+  `current` and ending at `previous`. Use the same limits of 288
+  facts per context, 32 steps per path and 768 visits in total.
+  On the first success add only `get(current,j) = get(previous,j)`,
+  then run ordinary version 4 preparation. An exhausted bound or a
+  missing path rejects this preparation. The claim selects the read
+  to prove. It contributes no facts to either branch. The initial
+  equality still needs its own proof on loop entry.
+- **Signed quotient and remainder ranges.** The certificate identity
+  `makoto-linear/4-signed-ranges/1` requires `prepared = true` in a
+  `makoto-linear/4` package. Split the opened hypotheses into at most
+  288 unconditional conjuncts. Select assignments `v = Int.tdiv x y` or
+  `v = Int.tmod x y` to an outer integer variable. All variables in the
+  application must be outer binders. Infer inclusive intervals
+  `l ≤ x ≤ h` and `a ≤ y ≤ b` from these premises. Require `0 < a` or
+  `b < 0` for each selected pair.
+  - For a quotient, bound `v` by the minimum and maximum of the four
+    quotients at `{l,h} × {a,b}`, each truncated toward zero.
+  - For a remainder, set `m = max(|a|,|b|) − 1`. Use
+    `max(min(l,0),−m) ≤ v ≤ min(max(h,0),m)`.
+
+  Infer a literal's singleton interval and propagate intervals through
+  addition and subtraction. Apply the same quotient and remainder rules
+  recursively to operands built from earlier divisions or remainders.
+  For a variable, intersect direct literal
+  bounds `c ≤ v` and `v ≤ d` with any interval derived from the first
+  assignment `v = e`. Require both bounds and a nonempty intersection.
+  The [interval pass](../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+  allows 96 recursive visits for the whole right-hand side of each
+  candidate assignment. Use checked signed 128-bit arithmetic. An
+  unavailable bound, a divisor interval containing zero or a failed
+  corner or absolute value calculation supplies no range for that pair.
+  Compute all ranges from the original conjuncts before adding any of
+  them. Append each pair of bounds as one conjunction and run ordinary
+  version 4 preparation. Require at least one such pair. The shared
+  preparation limit is 96 added facts. The bounds leave the executable
+  division and remainder domain checks in place.
+- **Loop frame reads at bounded offsets.** The certificate identity
+  `makoto-linear/4-offset-frames/1` requires `prepared = true` in a
+  `makoto-linear/4` package. Use the loop frame rule above, with the same
+  snapshot, equal index, list carriers, branch coverage and limits. For
+  every splice, require `0 ≤ lo ≤ hi ≤ len old` and
+  `len reply = hi − lo` in the active path. Match the watched index
+  `j = base + k` with a literal `k`, or use a bare variable as `base`
+  with `k = 0`. Establish either `k < lower(lo − base)` or
+  `upper(hi − base) ≤ k`. Equality at the exclusive upper end is safe.
+
+  To infer these relative bounds, give an exact occurrence of `base`
+  offset zero. Follow the first matching variable assignment. For
+  addition, try carrying the base through the left summand first. If
+  that relative bound is unavailable, try the right summand. For
+  subtraction, only the left operand may carry the base. Bound the
+  other operand absolutely using the signed interval rules above.
+  Allow 48 recursive visits per endpoint, using only facts in this
+  path. Every path must preserve the watched read. Append the first
+  successful frame equation and run ordinary version 4 preparation.
+  The certificate carries neither a choice of path nor an interval.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
 - **Nonempty vector slices.** `makoto-linear/4-vector-slice/1` requires
   a `makoto-linear/4` package and `prepared = true`. Search tries this route

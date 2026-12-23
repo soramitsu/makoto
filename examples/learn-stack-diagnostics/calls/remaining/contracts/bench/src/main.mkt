@@ -1,0 +1,156 @@
+use frontier::Port;
+use frontier::Entry;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+use span::Step;
+
+// 128 uses share 1, 16 or 128 representative contracts. Each
+// contract covers a 64-step loop with a balanced exit. The repeated
+// shape shares immutable storage, never a certificate across heads.
+fn run(groups: usize, fast: bool, rounds: usize, swap: bool) -> bool {
+    if groups == 0 || groups > 128 {
+        return false;
+    }
+    let u = usize::MAX;
+    let mut p = [Port { owner: 0, slot: 0, depth: 24, kind: 3 }; 128];
+    let mut keys = [0usize; 128];
+    let pick = [u; 128];
+    let a = [Entry { live: 96, via: u }];
+    let w: [Label; 0] = [];
+    let mut t = [Term { head: 0, keep: 120, credit: 8 }; 128];
+    let mut index = [u; 128];
+    let mut bank = [Receipt {
+        head: 0,
+        key: 0,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 0,
+        len: 64,
+    }; 128];
+    let mut i = 0usize;
+    while i < 128
+        invariant i <= 128
+        decreases 128 - i
+    {
+        let h = i % groups;
+        p[i] = Port { owner: 0, slot: i, depth: 24, kind: 3 };
+        keys[i] = h;
+        t[i] = Term { head: h, keep: 120, credit: 8 };
+        if i < groups {
+            index[i] = i;
+            bank[i] = Receipt {
+                head: i,
+                key: i,
+                owner: 0,
+                slot: i,
+                kind: 3,
+                depth: 24,
+                need: 8,
+                peak: 40,
+                first: 0,
+                len: 64,
+            };
+        }
+        i = i + 1;
+    }
+    let mut c = [Step { kind: 0, arg: 0, bytes: 48 }; 64];
+    let mut d = [40usize; 64];
+    d[0] = 0;
+    d[63] = 0;
+    c[0] = Step { kind: 4, arg: 40, bytes: 48 };
+    c[61] = Step { kind: 2, arg: 1, bytes: 48 };
+    c[62] = Step { kind: 5, arg: 40, bytes: 48 };
+    let mut k = 0usize;
+    while k < rounds
+        invariant k <= rounds
+        decreases rounds - k
+    {
+        let bad = if swap { k % 16 == 0 } else { k % 16 == 15 };
+        c[63] = Step { kind: 6, arg: 0, bytes: if bad { 9usize } else { 8usize } };
+        let ok = provider::check(
+            &p,
+            &keys,
+            &pick,
+            &a,
+            &w,
+            &t,
+            0,
+            160,
+            &index,
+            &bank[0..groups],
+            &c,
+            &d,
+            fast,
+        );
+        if ok == bad {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+example run(1, true, 2, true) admits true;
+example run(16, false, 2, true) admits true;
+example run(128, true, 2, true) admits true;
+example run(0, true, 2, true) admits false;
+fn batch(groups: usize, fast: bool, rounds: usize, swap: bool) -> i64
+    uses time
+{
+    let start = os_steady_ms();
+    if !run(groups, fast, rounds, swap) {
+        return -1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || start > end {
+        return -1;
+    }
+    end - start
+}
+
+fn pairs(groups: usize, slow: usize, quick: usize) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let first = i % 2 == 0;
+        let swap = i % 4 < 2;
+        let a = batch(groups, first, if first { quick } else { slow }, swap);
+        let b = batch(groups, !first, if first { slow } else { quick }, swap);
+        if a < 0 || b < 0 {
+            return false;
+        }
+        print_uint(groups as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(slow as u64);
+        print_str(" ");
+        print_uint(quick as u64);
+        print_str(" ");
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    if !run(1, true, 16, false) || !run(1, false, 16, true) {
+        return 1;
+    }
+    if !pairs(128, 1024, 1024) || !pairs(16, 1024, 8192) || !pairs(1, 1024, 32768) {
+        return 2;
+    }
+    0
+}

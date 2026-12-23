@@ -26,6 +26,7 @@ MACHINE_INIT = """
         Machine{p,limits,explicit_call_depth:true,check,reduction:None,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
             steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
             memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
+            integers:BTreeMap::new(),
             alloc_failure:options.alloc_failure,failure_positions:None,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
             allocations:0,layouts:crate::layout::Layouts::default(),
             world:options.world.clone(),world_pos:crate::world::Cursor::default(),
@@ -180,6 +181,8 @@ def lift(machine, api, value, kernel):
     exact(value, "fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {", """
         match (strip(p, t), v) {
             (Ty::Unit, Value::Unit) | (Ty::Bool, Value::Bool(_)) => true,
+            (Ty::BigInt, Value::BigInt(_, false)) => true,
+            (Ty::BigUint, Value::BigInt(x, true)) => !x.is_negative(),
             (Ty::Int(it), Value::Int(x, vt)) => it == vt && it.contains(*x),
             (Ty::Int(it), Value::Big(x, vt)) => it == vt && it.contains_big(x) && x.to_i128().is_none(),
             (Ty::Enum(id), Value::Enum(id2, i)) => {
@@ -268,6 +271,7 @@ def main():
                                    "xs.len() == *n as usize"), kernel),
         (machine.replace("reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),"), api, value, kernel),
         (machine.replace("layouts: crate::layout::Layouts::default(),", ""), api, value, kernel),
+        (machine.replace("integers: BTreeMap::new(),", ""), api, value, kernel),
         (machine.replace("failure_positions: None,", ""), api, value, kernel),
         (machine.replace("matches!(v, Value::Struct(..))", "matches!(v, Value::Array(..))"), api, value, kernel),
         (machine, api.replace("machine.explicit_call_depth = self.explicit_call_depth;", ""), value, kernel),
@@ -292,6 +296,11 @@ def main():
             value.replace("it == vt && it.contains(*x)", "it == vt || it.contains(*x)"),
             kernel,
         ),
+        # Neither type has the other's values.
+        (machine, api, value.replace("(Ty::BigInt, Value::BigInt(_, false)) => true,",
+                                     "(Ty::BigInt | Ty::Int(_), Value::BigInt(..)) => true,"), kernel),
+        (machine, api, value.replace("(Ty::BigUint, Value::BigInt(x, true)) => !x.is_negative(),",
+                                     "(Ty::BigUint, Value::BigInt(..)) => true,"), kernel),
     ]
     attempts.append(
         (

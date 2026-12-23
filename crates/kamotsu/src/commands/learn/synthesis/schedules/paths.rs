@@ -3,12 +3,16 @@
 pub(super) mod bridge;
 pub(super) mod crossover;
 pub(super) mod guarded;
+pub(super) mod hinge;
 pub(super) mod inverted;
+pub(super) mod offset;
 pub(super) mod paired;
+pub(super) mod pivot;
 pub(super) mod separate;
 pub(super) mod shared;
 pub(super) mod splice;
 pub(super) mod staged;
+pub(super) mod stride;
 pub(super) mod weave;
 pub(super) mod whole;
 
