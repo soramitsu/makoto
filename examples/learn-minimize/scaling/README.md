@@ -816,7 +816,6 @@ old="$work/retraced"
 mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -F0 -p1 < regions/previous.patch
 patch -d "$old" -p1 < retraced/previous.patch
 python diagnose.py --retraced "$old"
 cp -R "$old" "$work/blended"
@@ -881,7 +880,6 @@ The screen reports the first changed proposal and replays changes through
 mkdir -p "$work/pilot/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$work/pilot/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$work/pilot/minimize/"
-patch -d "$work/pilot" -F0 -p1 < regions/previous.patch
 patch -d "$work/pilot" -p1 < screening-pilot.patch
 python screen.py --previous "$old" --candidate "$work/pilot" --out "$work/screening-pilot.csv"
 ```

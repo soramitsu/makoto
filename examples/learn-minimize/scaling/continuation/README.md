@@ -270,7 +270,6 @@ old="$work/previous"
 mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -F0 -p1 < regions/previous.patch
 patch -d "$old" -p1 < continuation/previous.patch
 python continuation.py --replay "$old"
 ```

@@ -221,7 +221,6 @@ old="$work/previous"
 mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
-patch -d "$old" -F0 -p1 < regions/previous.patch
 patch -d "$old" -p1 < wide/previous.patch
 python wide.py --replay "$old"
 ```
@@ -267,7 +266,6 @@ runner="$pilot/examples/learn-minimize/scaling"
 mkdir -p "$src/minimize" "$runner"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
-patch -d "$src" -F0 -p1 < regions/previous.patch
 patch -d "$src" -p1 < wide/unconditional.patch
 cp paired.py benchmark.py bridge.rs "$runner/"
 python "$runner/paired.py" --previous "$old" --workers 3 --dimensions 640 --functions 16 --scaled --instances $(cat wide/delayed.txt) --out "$work/unconditional.csv"
