@@ -60,22 +60,90 @@ impl Pin {
     }
 }
 
+/// A patch that `libraries/checkout.py` applies to the pinned upstream tree when it
+/// exports a package. `sha256` is the tracked-file digest of the patched tree.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlay {
+    patch: String,
+    patch_sha256: String,
+    sha256: String,
+}
+
+impl Overlay {
+    fn validate(&self, table: &str, name: &str) -> Result<()> {
+        let patch = self.patch.strip_suffix(".patch").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        });
+        if !patch || !hex_id(&self.patch_sha256, 64) || !hex_id(&self.sha256, 64) {
+            return Err(format!("[{table}.{name}] needs a .patch file name, its SHA-256 and the SHA-256 of the patched tree"));
+        }
+        Ok(())
+    }
+}
+
+/// The export tables follow the rules of `libraries/checkout.py`. They are checked so
+/// that a misspelled entry is refused, but only that script applies them. Fetches and
+/// bundles always use the upstream revision and digest in `libraries`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
     libraries: BTreeMap<String, Pin>,
+    #[serde(default)]
+    release: BTreeMap<String, Overlay>,
+    /// Replaces the release patch of the same library in a services export.
+    #[serde(default)]
+    services: BTreeMap<String, Overlay>,
+    /// Digests of complete services exports, by root package.
+    #[serde(default)]
+    linked_services: BTreeMap<String, String>,
 }
 
+impl Catalog {
+    fn validate(&self) -> Result<()> {
+        if self.libraries.is_empty() {
+            return Err("source catalog has no packages".into());
+        }
+        for (name, pin) in &self.libraries {
+            pin.validate(name)?;
+        }
+        let pinned = |table: &str, name: &str| {
+            if self.libraries.contains_key(name) {
+                Ok(())
+            } else {
+                Err(format!("{table} entry {name:?} has no [libraries] pin"))
+            }
+        };
+        for (table, overlays) in [("release", &self.release), ("services", &self.services)] {
+            for (name, overlay) in overlays {
+                pinned(table, name)?;
+                overlay.validate(table, name)?;
+            }
+        }
+        for (name, digest) in &self.linked_services {
+            pinned("linked_services", name)?;
+            if self.release.contains_key(name) || self.services.contains_key(name) {
+                return Err(format!(
+                    "linked_services entry {name} also has a release or services patch"
+                ));
+            }
+            if !hex_id(digest, 64) {
+                return Err(format!("linked_services entry {name} needs a SHA-256"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read the upstream pins. Patches for release and services exports are never applied here.
 pub(crate) fn catalog(path: &Path) -> Result<BTreeMap<String, Pin>> {
     let bytes = regular(path)?.0;
     let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
     let catalog: Catalog = toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
-    if catalog.libraries.is_empty() {
-        return Err("source catalog has no packages".into());
-    }
-    for (name, pin) in &catalog.libraries {
-        pin.validate(name)?;
-    }
+    catalog.validate()?;
     Ok(catalog.libraries)
 }
 
@@ -810,5 +878,87 @@ mod tests {
             .unwrap_err()
             .contains("offline"));
         assert!(fs::read_dir(store).unwrap().next().is_none());
+    }
+
+    fn read_catalog(text: &str) -> Result<BTreeMap<String, Pin>> {
+        let temp = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let path = temp.path().join("sources.toml");
+        fs::write(&path, text).unwrap();
+        catalog(&path)
+    }
+
+    fn library(name: &str) -> String {
+        format!(
+            "[libraries.{name}]\nurl = \"{URL}\"\nrevision = \"{}\"\nsha256 = \"{SHA}\"\n",
+            "1".repeat(40)
+        )
+    }
+
+    fn overlay(table: &str, name: &str) -> String {
+        format!(
+            "[{table}.{name}]\npatch = \"{name}-11111111-proofs.patch\"\npatch_sha256 = \"{}\"\nsha256 = \"{}\"\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        )
+    }
+
+    #[test]
+    fn catalog_accepts_export_tables_and_keeps_the_upstream_pins() {
+        let plain = library("sample") + &library("root");
+        let upstream = read_catalog(&plain).unwrap();
+        assert_eq!(upstream["sample"].revision, "1".repeat(40));
+        assert_eq!(upstream["sample"].sha256, SHA);
+        let linked = format!("[linked_services]\nroot = \"{}\"\n", "c".repeat(64));
+        for tables in [
+            overlay("release", "sample"),
+            overlay("services", "sample"),
+            // A services patch can replace a release patch for the same library.
+            overlay("release", "sample") + &overlay("services", "sample") + &linked,
+        ] {
+            assert_eq!(read_catalog(&(plain.clone() + &tables)).unwrap(), upstream);
+        }
+    }
+
+    #[test]
+    fn catalog_refuses_unknown_or_invalid_export_entries() {
+        let plain = library("sample");
+        let linked = |name: &str, digest: &str| format!("[linked_services]\n{name} = \"{digest}\"\n");
+        for table in ["release", "services"] {
+            let valid = overlay(table, "sample");
+            for (tables, expected) in [
+                (valid.clone() + "patch_sha265 = \"\"\n", "unknown field `patch_sha265`"),
+                (valid.replace("patch_sha256", "patch_sha265"), "unknown field `patch_sha265`"),
+                (format!("[{table}.sample]\npatch = \"a.patch\"\n"), "missing field `patch_sha256`"),
+                (overlay(table, "other"), "\"other\" has no [libraries] pin"),
+                (valid.replace("sample-1", "../sample-1"), "needs a .patch file name"),
+                (valid.replace("sample-11111111-proofs", ""), "needs a .patch file name"),
+                (valid.replace("proofs.patch", "proofs.diff"), "needs a .patch file name"),
+                (valid.replace(&"a".repeat(64), &"A".repeat(64)), "its SHA-256"),
+                (valid.replace(&"b".repeat(64), &"b".repeat(63)), "its SHA-256"),
+                (valid.clone() + &linked("sample", SHA), "also has a release or services patch"),
+            ] {
+                let error = read_catalog(&(plain.clone() + &tables)).unwrap_err();
+                assert!(error.contains(expected), "{tables}\n{error}");
+            }
+        }
+        for (tables, expected) in [
+            (overlay("releases", "sample"), "unknown field `releases`"),
+            (linked("other", SHA), "\"other\" has no [libraries] pin"),
+            (linked("sample", "HEAD"), "needs a SHA-256"),
+        ] {
+            let error = read_catalog(&(plain.clone() + &tables)).unwrap_err();
+            assert!(error.contains(expected), "{tables}\n{error}");
+        }
+        assert!(read_catalog("[libraries]\n").unwrap_err().contains("no packages"));
+    }
+
+    #[test]
+    fn repository_catalog_yields_every_upstream_pin() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/sources.toml");
+        let document: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let expected: BTreeMap<String, Pin> = document["libraries"].clone().try_into().unwrap();
+        assert_eq!(catalog(&path).unwrap(), expected);
+        // The release patch must not displace the digest of the tree Git provides.
+        assert_ne!(document["release"]["sha2"]["sha256"], document["libraries"]["sha2"]["sha256"]);
     }
 }
