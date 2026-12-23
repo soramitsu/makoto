@@ -1,11 +1,9 @@
 /* Bytes of two streams compared a word at a time. Every caller has checked that both
  * streams hold n bytes. A final word can overlap bytes that already compared equal. */
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-#define MK_BIG_WORD(word) (word)
 #define MK_LITTLE_WORD(word) __builtin_bswap64(word)
 #define MK_LITTLE_HALF(word) __builtin_bswap32(word)
 #else
-#define MK_BIG_WORD(word) __builtin_bswap64(word)
 #define MK_LITTLE_WORD(word) (word)
 #define MK_LITTLE_HALF(word) (word)
 #endif
@@ -31,23 +29,10 @@ static inline __attribute__((unused)) uint64_t mk_stream_block(const uint8_t *p,
     for (unsigned k = 0; k < 32; k += 8) different |= mk_stream_word(p + k) ^ mk_stream_word(q + k);
     return different;
 }
-/* Negative, zero or positive, as the first different bytes are ordered. */
+/* Negative, zero or positive, as the first different bytes are ordered. C compares them as
+ * unsigned char, like the source loop, whose elements are u8. */
 static inline __attribute__((unused)) int mk_order_bytes(const uint8_t *a, const uint8_t *b, uint64_t n) {
-    uint64_t x, y;
-    if (n < 8) {
-        x = __builtin_bswap64(mk_stream_tail(a, n));
-        y = __builtin_bswap64(mk_stream_tail(b, n));
-    } else {
-        if (n > 32) return memcmp(a, b, n);
-        for (uint64_t i = 0;; i = n - i > 16 ? i + 8 : n - 8) {
-            x = mk_stream_word(a + i);
-            y = mk_stream_word(b + i);
-            if (x != y || i == n - 8) break;
-        }
-        x = MK_BIG_WORD(x);
-        y = MK_BIG_WORD(y);
-    }
-    return (x > y) - (x < y);
+    return memcmp(a, b, n);
 }
 static inline __attribute__((unused)) int mk_same_bytes(const uint8_t *a, const uint8_t *b, uint64_t n) {
     if (n < 8) return mk_stream_tail(a, n) == mk_stream_tail(b, n);

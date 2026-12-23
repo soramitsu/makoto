@@ -875,7 +875,9 @@ in 0 through 2. Checked mode has no inline output.
 
 A loop that compares two byte streams inside the borrowed slices can skip
 their common prefix, as in a release C library (§7.1). The skip uses slice
-ranges that it has checked against the lengths. Any other subscript of a
+ranges that it has checked against the lengths. For an order or an equality,
+it compares up to 16 bytes of both ranges as one number. The slice comparison
+of the standard library compares all later bytes. Any other subscript of a
 skipped iteration is checked first as well. If one of them would leave its
 slice, nothing is skipped, and the original loop panics at the same subscript.
 
@@ -2149,8 +2151,9 @@ The emitter is kept small enough to inspect, and obeys:
   constant right operand that cannot fault. The analysis then evaluates a smaller
   and a larger left byte. Neither may continue the loop. The smallest distance to
   a limit at the entry gives the number of bytes to compare. The comparison runs
-  only if every subscript that it passes over lies within its sequence. It reads
-  whole words inside the two ranges and uses `memcmp` to order more than 32 bytes.
+  only if every subscript that it passes over lies within its sequence. If a smaller
+  and a larger left byte return different constants, `memcmp` orders the two ranges.
+  Equality and the position of a difference read whole words inside them.
   If a difference returns constants or the position, and has no other effect,
   subscript or possible fault, the function returns immediately. Otherwise the
   cursors move to the first difference. They also do so in a function that

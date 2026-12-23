@@ -494,15 +494,11 @@ impl Body<'_> {
             let least = if i == 0 { String::new() } else { ".min(shared)".into() };
             out.line(format!("let shared = {}.{distance}({low}){least};", receiver(high)));
         }
-        let mut guards = vec!["shared != 0".to_owned()];
-        let mut data = Vec::new();
-        for (name, stream) in ["left", "right"].into_iter().zip(&plan.streams) {
-            out.line(format!("let {name} = {};", self.sum(&stream.index)?));
-            let bytes = self.sequence(&stream.place)?;
-            if !plan.within(stream) {
-                guards.push(format!("{name} <= {bytes}.len() && shared <= {bytes}.len() - {name}"));
-            }
-            data.push(format!("&{bytes}[{name}..{name} + shared]"));
+        let mut guards = Vec::new();
+        let mut ranges = Vec::new();
+        for stream in &plan.streams {
+            let (start, bytes) = (self.sum(&stream.index)?, self.sequence(&stream.place)?);
+            ranges.push(format!("{bytes}.get({start}..).and_then(|s| s.get(..shared))"));
         }
         for (i, (read, step)) in plan.reads.iter().enumerate() {
             if plan.within(read) {
@@ -516,20 +512,33 @@ impl Body<'_> {
                 guards.push(format!("read{i} <= {len}.len() && shared <= {len}.len() - read{i}"));
             }
         }
-        out.begin(&format!("if {}", guards.join(" && ")));
-        out.line(format!("let (a, b) = ({});", data.join(", ")));
+        // `ranges` has a value if both streams hold `shared` bytes and each other subscript
+        // of those iterations is in its slice. No limit ends the loop within them. A
+        // difference returns what the loop would return at it. Without one, the loop goes on
+        // after the ranges. If there is no value, none of this runs, and all results and
+        // panics are those of the loop.
+        let both = format!("{}.zip({})", ranges[0], ranges[1]);
+        out.line(if guards.is_empty() {
+            format!("let ranges = {both};")
+        } else {
+            format!("let ranges = if {} {{ {both} }} else {{ None }};", guards.join(" && "))
+        });
+        out.begin("if let Some((a, b)) = ranges");
         let mut skipped = "shared";
         match &plan.exit {
             Exit::Constants([less, greater]) => {
                 let less = self.operand(&Operand::Const(less.clone()))?;
                 let greater = self.operand(&Operand::Const(greater.clone()))?;
+                out.lines(include_str!("stream_first.rs.txt"));
+                out.line("let (x, y, a, b) = first(a, b);");
                 if less == greater {
-                    out.lines(include_str!("stream_same.rs.txt"));
-                    out.line(format!("if !same(a, b) {{ return {less}; }}"));
+                    out.line(format!("if x != y || (!a.is_empty() && a != b) {{ return {less}; }}"));
                 } else {
-                    out.lines(include_str!("stream_order.rs.txt"));
-                    out.line("let order = order(a, b);");
+                    out.line(format!("if x != y {{ return if x < y {{ {less} }} else {{ {greater} }}; }}"));
+                    out.begin("if !a.is_empty()");
+                    out.line("let order = a.cmp(b);");
                     out.line(format!("if order.is_ne() {{ return if order.is_lt() {{ {less} }} else {{ {greater} }}; }}"));
+                    out.end();
                 }
             }
             Exit::Position(_) | Exit::Resume => {

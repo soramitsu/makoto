@@ -15,6 +15,7 @@ mod lexicographic;
 mod loops;
 mod lowering;
 mod optimizations;
+mod ordered_ranges;
 mod predicate;
 mod reductions;
 mod rust_inline;

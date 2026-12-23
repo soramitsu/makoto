@@ -876,6 +876,10 @@ impl Function<'_, '_> {
         };
         let mut skipped = "shared";
         match exit {
+            // Under the guard, both ranges hold `shared` bytes and no limit ends the loop
+            // within them. A difference returns what the loop would return at it. Without
+            // one, the loop goes on after the ranges. If the guard fails, none of this
+            // runs, and all results and faults are those of the loop.
             Exit::Constants([less, greater]) => {
                 let less = self.operand(&Operand::Const(less.clone()), span)?.1;
                 let greater = self.operand(&Operand::Const(greater.clone()), span)?.1;

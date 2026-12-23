@@ -50,7 +50,7 @@ const SHARED: &str = "
     }
     i";
 
-const POSITIVE: [(&str, &str, &str); 17] = [
+const POSITIVE: [(&str, &str, &str); 18] = [
     ("order", "mk_order_bytes(", ORDER),
     ("position", "mk_shared_bytes(", SHARED),
     (
@@ -206,6 +206,20 @@ const POSITIVE: [(&str, &str, &str); 17] = [
         "let mut i = 0usize;
         while i < m && i < n decreases m - i {
             let z = p[n];
+            if p[a + i] < p[b + i] { return 3; }
+            if p[a + i] > p[b + i] { return 5; }
+            i += 1;
+        }
+        i + 1000",
+    ),
+    // Either read alone can leave the slice. The skip must test both.
+    (
+        "two reads beside the streams",
+        "mk_order_bytes(",
+        "let mut i = 0usize;
+        while i < m && i < n decreases m - i {
+            let y = p[n];
+            let z = p[m + i];
             if p[a + i] < p[b + i] { return 3; }
             if p[a + i] > p[b + i] { return 5; }
             i += 1;
@@ -574,6 +588,18 @@ int main(void) {
     }
 }
 
+/// The same inline Rust, which never takes the skip. The count and the replacement use one
+/// text. Otherwise a change of the emitted code could leave the copy as it was, and the tests
+/// below would compare a function with itself.
+fn without_skip(name: &str, rust: &str) -> String {
+    let skip = "if let Some((a, b)) = ranges {";
+    assert_eq!(rust.matches(skip).count(), 1, "{name}\n{rust}");
+    rust.replace(
+        skip,
+        "if let Some((a, b)) = ranges.filter(|_| usize::MAX == 0) {",
+    )
+}
+
 #[test]
 fn inline_rust_reads_a_limit_through_a_reference() {
     let shapes = [
@@ -626,8 +652,7 @@ fn inline_rust_reads_a_limit_through_a_reference() {
         ));
         let release = library(&p, Mode::Release);
         let rust = &release.rust_inline[PREFIX];
-        assert_eq!(rust.matches("if shared != 0").count(), 1, "{name}\n{rust}");
-        let original = rust.replace("if shared != 0", "if usize::MAX == 0 && shared != 0");
+        let original = without_skip(name, rust);
         modules.push_str(&format!(
             "mod fast{i} {{\n{rust}\n}}\nmod slow{i} {{\n{original}\n}}\n"
         ));
@@ -672,8 +697,7 @@ fn inline_rust_results_and_panics_match_the_original_loop() {
         let Some(rust) = release.rust_inline.get(PREFIX) else {
             continue;
         };
-        assert_eq!(rust.matches("if shared != 0").count(), 1, "{name}\n{rust}");
-        let original = rust.replace("if shared != 0", "if usize::MAX == 0 && shared != 0");
+        let original = without_skip(name, rust);
         modules.push_str(&format!(
             "mod fast{i} {{\n{rust}\n}}\nmod slow{i} {{\n{original}\n}}\n"
         ));
