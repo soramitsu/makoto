@@ -764,22 +764,3 @@ fn a_fine_texture_does_not_hide_a_bowl() {
     .unwrap();
     assert_eq!(run.stop, Stop::Target);
 }
-#[test]
-fn zz_trace() {
-    for d in [2usize, 3, 5] {
-        for (name, divisor) in [("1000", BigInt::from(1000)), ("2^30", pow2(30) + 7u8), ("2^180", pow2(180))] {
-            let mut n = 0;
-            let show = d == 3 && name == "1000";
-            let run = minimize(&vec![(None, None); d], 256, None, Some(&BigInt::ZERO), |x| {
-                n += 1;
-                let y = tilted(x, 200) / &divisor;
-                if show {
-                    let v: Vec<_> = x.iter().enumerate().map(|(j, x)| { let v: BigInt = x - (pow2(200) + 17u8) * if j % 2 == 0 { 1 } else { -1 }; format!("{}{}", if v.is_negative() { "-" } else { "+" }, v.bits()) }).collect();
-                    eprintln!("{n} {} {v:?}", y.bits());
-                }
-                Ok(y)
-            }).unwrap();
-            eprintln!("d {d} divisor {name}: {:?} after {}", run.stop, run.observations.len());
-        }
-    }
-}
