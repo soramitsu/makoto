@@ -231,9 +231,17 @@ mod audit_decoder {
             record(format!("record_concat({g})"));
             Ok(*g + 1700)
         }
+        pub(super) fn prepare_joined_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("joined_reads({g})"));
+            Ok(*g + 2300)
+        }
+        pub(super) fn prepare_branch_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("branch_reads({g})"));
+            Ok(*g + 2400)
+        }
         pub(super) fn prepare_big_integers(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("big_integers({g})"));
-            Ok(*g + 2300)
+            Ok(*g + 2500)
         }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));

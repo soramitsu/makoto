@@ -1017,6 +1017,46 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   The [list theorem and counterexamples](../formal/lean/audit/NativeProof/ContiguousSplice.lean)
   give the equations under these guards. Rust matching remains trusted. Evidence
   carries no alias, endpoint, source term or supplied equality.
+- **Reads after a conditional splice.** A prepared rules-2 certificate
+  `makoto-linear/4-joined-reads/1` in a `makoto-linear/4` package
+  regenerates the opened premises. Require an unconditional disjunction
+  `G ∨ H`. Under `G`, require `written = splice(old,lo,hi,reply)`,
+  `merged = written`, `0 ≤ lo ≤ hi ≤ len old` and `len reply = hi − lo`.
+  Under `H`, require `merged = old`. Each arm uses unconditional conjuncts
+  and conjunctions directly guarded by that arm. For a closed read
+  `get(merged,j)` assigned in an unconditional premise, establish
+  `j < lo` or `hi ≤ j` under `G` by following at most seven variable
+  equalities to additions of integer literals to the same base.
+  Add `get(merged,j) = get(old,j)` and run the ordinary preparation.
+  The matcher allows at most 192 unconditional conjuncts, 288 facts
+  per arm, 768 splice/read pairs and 96 distinct new equalities.
+  [The frame proof](../formal/lean/audit/S1/BlendCells.lean) allows
+  arbitrary reply elements. The Rust recognition of these premises
+  remains trusted. Evidence supplies only the ordinary replay payload.
+- **Reads through nested branches.** The rules-2 profile
+  `makoto-linear/4-branch-reads/1` requires `prepared = true` in a
+  `makoto-linear/4` package. Regenerate the opened premises and require
+  a disjunction among their unconditional conjuncts. Consider closed
+  reads assigned unconditionally to variables. For each `get(current,j)`,
+  try earlier reads of distinct list variables `old` of the same carrier.
+  Trace the current list back to `old` at the fixed index `j` as follows.
+  - Follow a variable equality or a splice assignment. For each splice,
+    check the bounds, reply width and exclusion of `j` in the current
+    context using the same literal-offset test as for a conditional splice.
+  - At a join, require a disjunction `G ∨ H` in this context with an
+    assignment to the requested version under each guard. In each arm,
+    expose one layer of implications with exactly that guard and split
+    conjunctions. Both paths must reach the same earlier list. No arm
+    supplies facts to its sibling.
+
+  Add `get(current,j) = get(old,j)` on success. The earlier read can have
+  a different index. Using congruence to identify the two observations
+  still requires equal indices. Require a new equation and run ordinary
+  version 4 preparation. The bounds are 288 facts per context, 32 steps
+  per path, 768 visits across all candidate pairs and 96 new equations.
+  Exhausting a bound rejects this preparation. [The semantic proof](../formal/lean/audit/S1/BlendReadProof.lean)
+  checks the steps. The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+  remains trusted to reconstruct them. The certificate supplies no path.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
 - **Guarded push.** `makoto-linear/4-guarded-push/1` requires a prepared
   version 4 goal with a guarded sequence push. Project equal vectors to equal

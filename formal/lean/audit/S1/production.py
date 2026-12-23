@@ -16,6 +16,8 @@ import chain_cases
 import control_cases
 import cross_cases
 import dispatch_cases
+import dual_mix
+import dual_slice
 import dynamic_cases
 import extended
 import flow_controls
@@ -31,6 +33,7 @@ import nest_cases
 import projection_cases
 import signed_scale
 import signed_slice
+import split_mix
 import tuple_cases
 import weighted_cases
 
@@ -509,4 +512,7 @@ end {label}
         signed_slice.generate(directory, exe, work, controls, kamotsu)
         dispatch_cases.generate(directory, exe, work, controls, kamotsu)
         blend_cases.generate(directory, exe, work, controls, kamotsu)
+        dual_slice.generate(directory, exe, work, controls, kamotsu)
+        dual_mix.generate(directory, exe, work, controls, kamotsu)
+        split_mix.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

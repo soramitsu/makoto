@@ -44,6 +44,12 @@ statement-free variants of OTHER and the assume-free CONTROLS must pass `check`,
 CONTROLS also with an empty ledger. A specification block may contain an
 immutable `let` statement, as one control does.
 
+PROFILE_CASES checks the 0.1 boundary with the shared 0.2 parser and constant
+evaluator. A const function, a grouped import and a call in a constant
+expression must be refused at the offending construct before the ledger.
+In each ordinary counterpart the same assumption must reach the ledger,
+including in an uncalled function and an untaken branch.
+
 REGRESSIONS covers a front-end defect and its compatibility boundary. An
 `assume` in an index after a diverging base (a temporary or a place rooted at a
 local) or in a repeat length after a diverging element was never lowered, and
@@ -212,6 +218,26 @@ CONTROLS = [
     ('scratch capacity', 'fn f(b: &mut [u8]) {} fn main() uses io { f(&mut scratch_bytes(1usize)); }'),
     ('nested specification let', 'fn main() { ghost let x = { let y = 1; y }; }'),
 ]
+# (label, restricted program, ordinary program, start of diagnostic, code, companion module).
+# E0100 is also a parse error. Check the profile message and its location so
+# that a malformed fixture cannot stand in for a profile rejection.
+IMPORTS = 'pub const A: u8 = 1; pub const B: u8 = 1;'
+IDENTITY_FN = 'fn id(n: usize) -> usize { n }\n'
+PROFILE_CASES = [
+    ('constant functions', 'const fn hidden() { assume true; } fn main() {}',
+     'fn hidden() { assume true; } fn main() {}', 'const', 'UNEXPECTED_TOKEN', None),
+    ('grouped imports', 'mod source; use source::{A}; fn main() { assume A == 1; }',
+     'mod source; use source::A; fn main() { assume A == 1; }', '{A}', 'UNEXPECTED_TOKEN', IMPORTS),
+    ('grouped imports', 'mod source; use source::{A, B}; fn main() { assume A == B; }',
+     'mod source; use source::A; use source::B; fn main() { assume A == B; }',
+     '{A, B}', 'UNEXPECTED_TOKEN', IMPORTS),
+    ('call in a repeat length', IDENTITY_FN + 'fn main() { let x = [0u8; id({ assume true; 2usize })]; }',
+     IDENTITY_FN + 'fn main() { let x = id({ assume true; 2usize }); }', 'id({', 'NOT_CONSTANT', None),
+    ('call in an untaken constant branch',
+     IDENTITY_FN + 'const C: usize = if true { 0usize } else { id({ assume true; 2usize }) };\nfn main() {}',
+     IDENTITY_FN + 'fn main() { let c = if true { 0usize } else { id({ assume true; 2usize }) }; }',
+     'id({', 'NOT_CONSTANT', None),
+]
 # Children after a diverging sibling: (label, program, expected), where expected is None for
 # acceptance with an empty ledger or (code file, code name, text at which the diagnostic starts).
 # To add a site, append its program and expected outcome.
@@ -275,12 +301,14 @@ class Package:
     def __init__(self, compiler, root):
         self.compiler, self.root = compiler, root
 
-    def write(self, text):
+    def write(self, text, companion=None):
         if self.root.exists():
             shutil.rmtree(self.root)
         (self.root/'src').mkdir(parents=True)
         (self.root/'Kamotsu.toml').write_text(MANIFEST)
         (self.root/'src/main.mkt').write_text(text)
+        if companion is not None:
+            (self.root/'src/source.mkt').write_text(companion)
 
     def execute(self, *operation):
         # Lean, Lake and elan are outside the search path and the cache is off.
@@ -342,6 +370,29 @@ def refused_before_ledger(pkg, text, expected):
     if expected not in codes or LEDGER_ENTRY in codes:
         raise ValueError(f'expected a refusal with {expected} before the ledger, found {codes}')
     return codes
+
+
+def profile_controls(pkg):
+    for label, restricted, ordinary, at, name, companion in PROFILE_CASES:
+        pkg.write(restricted, companion)
+        _, messages = pkg.run('check', status=1)
+        errors = [m for m in messages if m['kind'] == 'diagnostic' and m.get('severity') == 'error']
+        profile = name == 'UNEXPECTED_TOKEN'
+        expected = code(name, 'makoto-syntax' if profile else 'makoto-front')
+        line, column = position(restricted, at)
+        if len(errors) != 1 or errors[0]['code'] != expected:
+            raise ValueError(f'{label}: expected only {expected}, found {errors}')
+        loc = errors[0].get('location') or {}
+        if ((loc.get('file'), loc.get('line'), loc.get('column')) != ('src/main.mkt', line, column)
+                or (profile and errors[0]['message'] != f'not supported in 0.1: {label}')):
+            raise ValueError(f'{label}: expected {expected} at {line}:{column}, found {errors}')
+
+        pkg.write(ordinary, companion)
+        ledger = pkg.ledger(1)
+        check_ledger(ledger, sites(ordinary))
+        pkg.refused(ledger)
+        pkg.no_release(ledger)
+    print(f'All {len(PROFILE_CASES)} profile refusals matched and each ordinary counterpart reached the ledger.')
 
 
 def check_ledger(ledger, assumptions, declared=None):
@@ -492,6 +543,8 @@ def main():
                 raise ValueError(f'{label}: the control has a ledger entry')
             pkg.run('check', status=0)
             print(f'{label}: the assume-free control passed')
+
+        profile_controls(pkg)
 
         # The front-end regressions: children after a diverging sibling.
         failed = []

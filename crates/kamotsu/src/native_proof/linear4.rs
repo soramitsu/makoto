@@ -14,6 +14,7 @@
 //! and leaves every other term unchanged. A goal without those shapes, products or wide
 //! literals is returned unchanged.
 mod big_integers;
+mod branch_reads;
 mod closed_store;
 mod closed_vector;
 mod constructor;
@@ -23,6 +24,7 @@ mod finite_collections;
 mod guarded_data;
 mod guarded_push;
 mod host_equality;
+mod joined_reads;
 mod list_writes;
 mod map_cancel;
 mod map_updates;
@@ -71,6 +73,14 @@ pub(super) fn big_integers_with_values(
 
 pub(super) fn prepare_contiguous(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, contiguous::normalize)
+}
+
+pub(super) fn prepare_joined_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, joined_reads::normalize)
+}
+
+pub(super) fn prepare_branch_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, branch_reads::normalize)
 }
 
 pub(super) fn prepare_push(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {

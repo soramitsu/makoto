@@ -337,4 +337,5 @@ fn histogram_reads_in_order_and_rejects_invalid_recordings() {
     );
 }
 
+#[path = "refinement_tests.rs"]
 mod refinement;

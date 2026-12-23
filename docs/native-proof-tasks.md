@@ -187,7 +187,7 @@ describes the trusted translation. The [ARM64 inventory](arm64-qualification-inv
 tracks separate machine-code proofs. This result covers source contracts
 at stage S0 with the trusted back end.
 
-### S1 execution and obligation generation on 2026-12-20
+### S1 execution and obligation generation on 2026-12-22
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -212,6 +212,11 @@ at stage S0 with the trusted back end.
 [interleaved call theorem](../formal/lean/audit/S1/InterleaveRelease.lean),
 [live byte branch theorem](../formal/lean/audit/S1/DispatchRelease.lean),
 [signed call tree theorem](../formal/lean/audit/S1/BlendRelease.lean),
+[nested cut theorem](../formal/lean/audit/S1/BlendNested.lean),
+[execution from valid rows](../formal/lean/audit/S1/BlendActualRelease.lean),
+[independent endpoints](../formal/lean/audit/S1/DualSliceRelease.lean),
+[signed mixed call theorem](../formal/lean/audit/S1/DualMixRelease.lean),
+[per-loan endpoint theorem](../formal/lean/audit/S1/SplitMixRelease.lean),
 [signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
@@ -224,7 +229,9 @@ cargo build --release --locked --offline -p kamotsu
 python3 -B formal/lean/tests/check_tokens.py
 python3 -B formal/lean/audit/S1/check.py --release --kamotsu target/release/kamotsu
 python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
-cargo test --release --locked --offline -p kamotsu --lib joined_lengths_after_repeated_slice_and_box_calls
+cargo test --release --locked --offline -p kamotsu --lib native_proof::replay_tests::linear4
+cargo test --release --locked --offline -p kamotsu --lib native_proof::lower::tests
+python3 -B formal/lean/audit/NativeProof/evidence_read.py
 cargo test --release --locked --offline -p ukehi
 cargo test --release --locked --offline -p kamotsu --test native_proofs
 cargo test --release --locked --offline -p kamotsu --test native_proofs -- --ignored
@@ -236,9 +243,9 @@ either S1 command to run one at a time. The release builds, locked
 rebuilds and combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 2,473 distinct conclusions normally and 2,905 with
-controls. Across 112 fixtures, 114 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 208 invalid variants
+transitive assumptions of 2,791 distinct conclusions normally and 3,277 with
+controls. Across 125 fixtures, 127 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 227 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -246,7 +253,9 @@ Both operand orders passed 8/8 obligations and independent verification of
 ordinary and locked releases. Doubling the first operand left
 `main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
 the limit by one left only the overflow goal open. Neither produced a release.
-The inventory rejected ten constructor and declaration changes. It tracks
+The inventory rejected fourteen constructor and declaration changes,
+including changes to both operator lists and to the macro that emits
+the enums and their `ALL` tables. It tracks
 17 statement and 16 rvalue forms. The allocation model covers 17 heap
 operations of which 11 have declared contracts. Both environment operations
 have separate capture and lookup proofs. The host audit compares all 51
@@ -538,22 +547,68 @@ The [execution proof](../formal/lean/audit/S1/SignedSliceRun.lean)
 establishes the byte stored at `lo`, the unchanged length and preservation
 of every other byte.
 
+The [independent endpoints](../formal/lean/audit/S1/dual_slice.py) cover
+30/30 obligations for two stores. The [mixed call](../formal/lean/audit/S1/dual_mix.py)
+adds 24/24 obligations on three arrays. Nine edits leave thirteen false
+rows, including a product that overflows before the sum cancels it.
+Five malformed Core controls check the decoder. The
+[corner proof](../formal/lean/audit/S1/DualSliceCorners.lean) establishes
+attainable extrema for `start + step * delta` and `finish + stride * shift`
+over six independent signed inputs. [DualMix](../formal/lean/audit/S1/DualMixRelease.lean)
+derives the common window, grant and refusal effects, and cleanup of
+the owning slots from valid rows.
+
+[SplitMix](../formal/lean/audit/S1/SplitMixRelease.lean) uses six independently
+bounded signed offsets, converted before two nested countdowns. Each
+loan has its own lower and upper offset from the sum of the decremented
+counters. The [finite criterion](../formal/lean/audit/S1/SplitMixValid.lean)
+is equivalent to validity, including when either loop cannot run.
+The [two programs](../formal/lean/audit/S1/split_mix.py) passed 66/66
+obligations. Three edits reopen seven rows, covering each empty or
+oversized range and a negative cast on a skipped traversal. Five Core
+edits test the conversions, counter sum, endpoint operands and range alias.
+
 The [signed call trees](../formal/lean/audit/S1/blend_inputs.py) cover
-144/144 obligations across three programs. Twin (56) uses two independent
+461/461 obligations across eleven programs. Twin (56) uses two independent
 `i64` coefficients. It calls the helper, reads the resulting array twice
 and enters a second countdown when the byte is in `[17,20)`. Repeated (61)
 reads one cell on either side of a call that writes two other roots.
 Edge (27) checks arithmetic even when the loop body makes no call.
-Seven edits leave eight false rows covering a changed coefficient bound,
-a slice endpoint, a reachable bad arm, conversions and signed overflow.
+Shift (31) changes the index inside a countdown. At the only possible
+overrun, the two guard addresses coincide. Side and After (37 each)
+read a byte just before the write or at its exclusive upper bound.
+Then (39), Else (39), Both (54), Nested (41) and Near (39) preserve
+a guard across joins that write elsewhere on its root. Fourteen edits
+leave fifteen false rows, including distinct bytes at two addresses and
+an actual change of the tested byte on a granted write.
 The [decoder](../formal/lean/audit/S1/BlendDecode.lean) checks each factor
 slot, cast and data dependency. The [guard proof](../formal/lean/audit/S1/BlendFeasible.lean)
 characterizes the possible outcomes of another comparison of the same
-cell. A possible write invalidates the facts about its root.
-[BlendRelease](../formal/lean/audit/S1/BlendRelease.lean) proves the
-ordered obligations and call effects from the checked intervals, paths
-and length contracts. For a leading loop, [endpoint valuations](../formal/lean/audit/S1/BlendEndpoints.lean)
-also recover the arithmetic bounds directly from valid rows.
+cell. [BlendJoin](../formal/lean/audit/S1/BlendJoin.lean) follows the selected
+root version when both arms preserve that cell. [BlendDerive](../formal/lean/audit/S1/BlendDerive.lean)
+builds valuations from actual inputs, current bytes and allocation
+choices. It derives safety of reached arithmetic, reads and calls from
+valid rows at every depth. All eleven programs use the resulting
+[execution and length theorem](../formal/lean/audit/S1/BlendActualRelease.lean).
+Eight refute both `Safe` and `Apart` while passing the
+[pointwise check](../formal/lean/audit/S1/BlendPath.lean). Only the
+separate [interval equivalence](../formal/lean/audit/S1/BlendNested.lean)
+needs address separation to realize both extrema.
+
+The [joined read rule](../crates/kamotsu/src/native_proof/linear4/joined_reads.rs)
+uses a separate prepared certificate profile, `makoto-linear/4-joined-reads/1`.
+It preserves an observed cell across both a declined allocation and a
+granted nonoverlapping splice. [BlendCells](../formal/lean/audit/S1/BlendCells.lean)
+proves the equation under the matched hypotheses. Rust matching remains
+trusted. The verifier rejected all four rehashed changes to After's
+certificate for `main::fill#s26.bounds.2`. The new
+[branch read rule](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+uses `makoto-linear/4-branch-reads/1`. It requires both arms of each
+disjunction to preserve the read through all intervening joins and
+splices. [ReadPath.sound](../formal/lean/audit/S1/BlendReadProof.lean)
+proves the resulting equation. The verifier refused four rehashed
+certificate changes at Both's `main::fill#s43.bounds.2`. The independent
+typed readers agreed on 929 controls and read all 54 Both certificates.
 
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
@@ -587,10 +642,12 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend the converse from leading loops to
-the entire signed call tree. Account for guard facts across writes to
-disjoint cells of one root and across changes of the index expression.
-Cover independently computed signed upper endpoints in mixed calls,
+**First open proof families.** Supply and justify frame facts at loop
+cuts to preserve unaffected cells of written roots. Make the finite
+guard check account for correlations between reachable indices,
+coefficients and earlier tests. Combine per-loan endpoint arithmetic
+with arbitrary signed call trees, including distinct counter expressions
+and signed arithmetic evaluated in the loop body. Cover
 comparisons of computed values and predicates on other types.
 Extend mixed calls beyond three distinct roots per site.
 Cover same-root disjoint loans with other roots, nested places,
@@ -664,11 +721,16 @@ order. Ten changes to observations failed the comparison. Lean separately
 distinguished an exchanged pair, a dropped declaration and shifted numbers.
 
 The [source check](../formal/lean/audit/NativeProof/source_assumptions.py)
-covers 29 rules across 99 Rust functions, including attribute checking
-and loading carried standard modules. The [ledger check](../formal/lean/audit/NativeProof/assumption_ledger.py)
-also covers register clearing on intrinsic records. Both checks preserve
-the existing rule values. The source check rejected 15 unexpected edits
-and the ledger check rejected 16. All 29 source and 18 ledger rule changes
+covers 29 rules across 115 Rust functions. Five paired controls check
+that the 0.1 compiler refuses constant functions, grouped imports and
+calls in constant expressions. In the ordinary counterpart of each
+program the assumption reaches the ledger.
+The [ledger check](../formal/lean/audit/NativeProof/assumption_ledger.py)
+also covers register clearing on intrinsic records and distinguishes
+the original program from copied and borrowed blocks used for comparison.
+Both checks preserve the existing rule values. The source check rejected
+24 unexpected edits. The ledger check rejected 22 edits and three new
+declarations containing statements. All 29 source and 18 ledger rule changes
 broke their respective Lean proofs. The compiled ledger observer distinguished
 23 altered implementations, including changes to all four fields and entry order.
 
@@ -834,8 +896,8 @@ worked. See the [conditional Lean argument](../formal/lean/audit/NativeProof/Sym
 and [trusted steps](native-proof-soundness.md#pure-contract-models-under-profile-4).
 
 The [0.1 audit](../formal/lean/audit/NativeProof/source_assumptions.py)
-now checks 29 rules across 92 Rust functions. It rejected 11 unrecognized
-source changes. All 29 modeled rule changes failed the Lean check. The
+originally checked 29 rules across 92 Rust functions and rejected 11
+unrecognized source changes. All 29 modeled rule changes failed the Lean check. The
 frontend now rejects an unreachable index after a diverging base and
 checks the constant array length even if the repeated element diverges.
 Seven of the ten regression cases failed before the fix. All ten passed
@@ -5456,7 +5518,11 @@ The [byte-vector proof](../formal/lean/audit/NativeProof/ByteReserve.lean)
 compares the 64-bit process growth calculation with the interpreter's
 checked addition. The [compiled comparison](../formal/lean/audit/NativeProof/byte_reserve.py)
 matched 12,546 small cases and 193 boundary cases and detected five
-altered C helpers. Large synthetic requests never reach the system
+altered C helpers. It also runs the interpreter's allocation counter
+through six reservations. The explicit failure list rejects attempts
+zero and two and allows attempt one despite a conflicting single-failure
+policy. Overflow, a request within capacity and a size refusal leave
+the counter unchanged. Large synthetic requests never reach the system
 allocator. The [read proof](../formal/lean/audit/NativeProof/ReadReserve.lean.inc)
 derives the exact number of allocator calls from the measured lengths.
 For the six-byte demo key, a miss and an empty hit each need one call.

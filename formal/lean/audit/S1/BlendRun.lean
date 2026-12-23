@@ -20,20 +20,23 @@ def Shape.Correct (q : Shape) :=
     Complete q.sizes oracle x q.code dst dst (max i j)
       (q.run oracle) xs s cursor a ∧ Provenance xs oracle cursor x a (effect oracle x xs cursor a)
 
-theorem Shape.correct (bounded : q.Bounded) (safe : q.Safe) : q.Correct := by
+theorem Shape.Guarded.correct (bounded : q.Bounded) (safe : q.Guarded) : q.Correct := by
   intro oracle cursor s a i j x cs base ps small free low pre pre' coeff
   have reads (r d : Nat) :
       (effect oracle x (q.schedule oracle x i j cs cursor a) cursor a r)[d]? =
       (trace oracle (q.schedule oracle x i j cs cursor a) cursor (.cell r d)).get a x :=
     Forest.trace_get (within bounded safe low pre pre' coeff) base.len (.cell r d)
-  refine ⟨Code.run_ok 0 oracle cursor bounded pre pre' coeff small bounded.2.2.2.2.2.1 safe
-    Seen.empty base ps ps.first ⟨low,pre⟩ (by omega) (by omega) (by omega) free,reads,?_,?_⟩
+  refine ⟨Code.run_ok 0 oracle cursor bounded pre pre' coeff small bounded.2.2.2.2.2.1
+    (safe i (Band.mem_points.mpr ⟨low,pre⟩)) Seen.empty base ps ps.first (by omega) (by omega) (by omega) free,reads,?_,?_⟩
   · intro r d off
     rw [reads,Forest.trace_off off]
     rfl
   · intro r d draw src
     obtain ⟨lo,hi,yes⟩ := Forest.trace_box src
     exact ⟨lo,hi,yes,(reads r d).trans (by rw [src]; rfl)⟩
+
+theorem Shape.correct (bounded : q.Bounded) (safe : q.Safe) : q.Correct :=
+  Guarded.correct bounded safe.guarded
 
 def initial (n nf : Nat) (a : Roots) (i : Nat) (x : Int) (j : Nat) (cs : Nat → Int) : Frame :=
   fun d =>

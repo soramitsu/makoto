@@ -142,6 +142,91 @@ EDGE_EDITS = (
      {**COUNT, "x0_c0": -2, "x0_w0": -4, "x0_h0": -2}, {}, (), ("t0_0",)),
 )
 
+def shift(offset=1, threshold=25):
+    # The bad call can overrun only at k = 3. That forces i = 2, so
+    # both tests then read the same cell even though the index changed.
+    bad = ((2, 0, 8), (0, 0, 1), (1, 0, 1))
+    lower = (("if", 0, 0, threshold), (), (bad,))
+    loop = (("loop", "j", 0), 2, (lower,))
+    return fixture(3, (1, 2, 2), ((0, 1),), ((("if", 0, offset, 20), (loop,), ()),), [])
+
+
+def side(pos=0, threshold=25):
+    # A writes p0[i+1..i+3]. Test both neighbors of the half-open range.
+    bad = ((2, 0, 10), (0, 0, 1), (1, 0, 1))
+    lower = (("if", 0, pos, threshold), (), (bad,))
+    return fixture(3, (1, 2, 2), ((0, 1),), ((("if", 0, pos, 20), (A, lower), ()),), [])
+
+
+def joined(pos=0, threshold=25, first=(A,), last=()):
+    # The original byte must still be below 25 whichever arm ran,
+    # including when an allocation within that arm was declined.
+    bad = ((2, 0, 10), (0, 0, 1), (1, 0, 1))
+    lower = (("if", 0, pos, threshold), (), (bad,))
+    fork = (("if", 1, 0, 10), first, last)
+    return fixture(3, (1, 2, 2), ((0, 1),), ((("if", 0, pos, 20), (fork, lower), ()),), [])
+
+
+SHIFT = {"x0_i": 2, "x0_j": 2, "x0_c0": 1,
+         "x0_n0": 2, "x1_n0": 2, "t5_0": 1, "x2_n0": 1,
+         "x0_a0": 2, "x0_d0": 1, "x0_w0": 1, "x0_h0": 3, "x0_k0": 3,
+         **temps(11, 3, 11)}
+SHIFT_EDITS = (
+    ("Offset", *shift(2), list(range(4, 32)), "main::fill#s24.bounds.2",
+     {**SHIFT, **temps(0, 4, 4, BYTE), **temps(6, 3, 3, 25)},
+     {}, ("cr20", "t10_0"), ("t3_0", "t4_0")),
+    ("Threshold", *shift(threshold=17), [7, 8] + list(range(17, 32)), "main::fill#s24.bounds.2",
+     {**SHIFT, **temps(0, 3, 3, BYTE), **temps(6, 3, 3, BYTE)},
+     {}, ("cr20", "t10_0"), ("t3_0", "t4_0")),
+)
+
+SIDE_EDITS = (
+    ("Write", *side(1), list(range(4, 38)), "main::fill#s26.bounds.2",
+     {"x0_i": 1, **temps(0, 2, 2, BYTE), **temps(5, 2, 4, 2, 4, 1, 3, 1, 3, 3, 6, 3, 6),
+      **temps(17, 2, 2, 25), **temps(22, 1, 11)},
+     {"cw16_0": 2, "cw16_1": 3}, ("cr5", "t4_0", "cr22", "t21_0"), ("t3_0",)),
+    ("Read", *side(threshold=17), list(range(23, 38)), "main::fill#s26.bounds.2",
+     {"x0_i": 1, **temps(0, 1, 1, BYTE), **temps(17, 1, 1, BYTE), **temps(22, 1, 11)},
+     {}, ("cr22", "t21_0"), ("t3_0",)),
+)
+
+# The true arm in Overlap receives an arbitrary length-preserving reply.
+# The callee contract leaves these bytes unconstrained. In BothBad the
+# false arm can actually copy byte 25 from the shared source into p0[i].
+THEN_EDITS = (
+    ("Overlap", *joined(1), list(range(4, 40)), "main::fill#s31.bounds.2",
+     {"x0_i": 1, **temps(0, 2, 2, BYTE), **temps(4, 1, 1, 9),
+      **temps(9, 2, 4, 2, 4, 1, 3, 1, 3, 3, 6, 3, 6), **temps(21, 2, 2, 25), **temps(26, 1, 11)},
+     {"cw21_0": 2, "cw21_1": 3}, ("cr10", "t8_0", "cr27", "t25_0"), ("t3_0", "t7_0")),
+    ("Different", *joined(threshold=17), list(range(25, 40)), "main::fill#s31.bounds.2",
+     {"x0_i": 1, **temps(0, 1, 1, BYTE), **temps(4, 1, 1, BYTE),
+      **temps(21, 1, 1, BYTE), **temps(26, 1, 11)}, {}, ("cr27", "t25_0"), ("t3_0",)),
+)
+BOTH_EDITS = (
+    ("BothBad", *joined(last=(((0, 0, 2), A[1], A[2]),)), list(range(23, 55)),
+     "main::fill#s43.bounds.2",
+     {"x0_i": 1, **temps(0, 1, 1, BYTE), **temps(4, 1, 1, 25),
+      **temps(22, 1, 3, 1, 3, 1, 3, 1, 3, 3, 6, 3, 6), **temps(34, 1, 1, 25), **temps(39, 1, 11)},
+     {"cw33_0": 2, "cw33_1": 3}, ("cr22", "t21_0", "cr39", "t38_0"), ("t3_0",)),
+)
+
+# Concrete distinct bytes at the two addresses, or before and after a grant.
+UPDATED = [BYTE, BYTE, 25, BYTE, BYTE, BYTE, BYTE, BYTE]
+COPIED = [BYTE, 25] + [BYTE] * 6
+BOXED = [BYTE] * 3 + [0] + [BYTE] * 6
+ARRAYS = {
+    ("Shift", "Offset"): {"x0_p0": [BYTE, BYTE, BYTE, 25, BYTE, BYTE, BYTE, BYTE]},
+    ("Side", "Write"): {"x0_p1": [BYTE, 25] + [BYTE] * 7, "cw16_0": [25, BYTE],
+                        "x1_p0": UPDATED, "x2_p0": UPDATED, "cw16_1": [0, BYTE, BYTE],
+                        "x1_p2": BOXED, "x2_p2": BOXED},
+    ("Then", "Overlap"): {"x0_p1": [BYTE, 9] + [BYTE] * 7, "cw21_0": [25, BYTE],
+                          "x1_p0": UPDATED, "x2_p0": UPDATED, "x3_p0": UPDATED},
+    ("Both", "BothBad"): {"x0_p1": [BYTE, 25] + [BYTE] * 7, "cw33_0": [25, BYTE],
+                          "x3_p0": COPIED, "x4_p0": COPIED, "x5_p0": COPIED,
+                          "cw33_1": [0, BYTE, BYTE], "x3_p2": BOXED, "x4_p2": BOXED, "x5_p2": BOXED},
+}
+GUARDED = ("Shift", "Side", "After", "Then", "Else", "Both", "Nested", "Near")
+
 CASES = (
     ("Twin", twin(), 56, "ab8aa5e7bdb5a1eee8dc4784ee61354073c559fcb294ac98058f24e5491d1584",
      TWIN_EDITS),
@@ -149,4 +234,18 @@ CASES = (
      REPEATED_EDITS),
     ("Edge", edge(), 27, "3bd6d28170b84b9982431c4c9c35a34436b3e2f52f60b0265b8e92dc46de9f08",
      EDGE_EDITS),
+    ("Shift", shift(), 31, "2a21f97a6d4115265282bf66bc5def0e4a8cdd5c5523448c009b2c44316c7c91",
+     SHIFT_EDITS),
+    ("Side", side(), 37, "f505fdbc17e512b7f67577e493ff3b23fa873072981f098fe9ed00a1c7ce0760",
+     SIDE_EDITS),
+    ("After", side(3), 37, "0be591dd011a69a37356696dbfbd6aa0c18b770bc61c2be64d8022eec6099d15", ()),
+    ("Then", joined(), 39, "ff6db60428f3c19b600a04b696a4ec3cec076124f4a4d68c08a83baf0a85a038",
+     THEN_EDITS),
+    ("Else", joined(first=(), last=(A,)), 39,
+     "ce6bec602d511957351147b17ba4674962c7df281a72c80d0d2bd0e52c2f701a", ()),
+    ("Both", joined(last=(A,)), 54, "ff5e05fb69a11c9b6d1c8df5b97fe96178dfe07bbb47779e03c6c5716088bf13",
+     BOTH_EDITS),
+    ("Nested", joined(first=((("if", 1, 1, 16), (A,), ()),)), 41,
+     "b141da94d1b45991b82e3ac9b3c40f19b6e7c11e892a5154449b4ae5b26bdf67", ()),
+    ("Near", joined(3), 39, "163fb01332268c10f7653810239a4662ae3420bcf80d9d123b5dfe06a586c387", ()),
 )

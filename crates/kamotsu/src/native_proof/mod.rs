@@ -72,6 +72,8 @@ pub(crate) const PROFILE_5: &str = "makoto-linear/5";
 /// Separate certificate interpretation for exact adjacent slice projections.
 /// Only a rules-2 package can request it, always with the prepared flag.
 const CONTIGUOUS: &str = "makoto-linear/4-contiguous/1";
+const JOINED_READS: &str = "makoto-linear/4-joined-reads/1";
+const BRANCH_READS: &str = "makoto-linear/4-branch-reads/1";
 /// Guard-preserving length and constructor-tag projections of premises, rules 2 only.
 const GUARDED_PUSH: &str = "makoto-linear/4-guarded-push/1";
 const HOST_EQUALITY: &str = "makoto-linear/4-host-equality/1";
@@ -629,12 +631,14 @@ fn check(
     let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
     let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
     let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
+    let joined_reads = cert.profile == JOINED_READS && version == Version::V4 && cert.prepared;
+    let branch_reads = cert.profile == BRANCH_READS && version == Version::V4 && cert.prepared;
     let big_integers = cert.profile == BIG_INTEGERS && version == Version::V4 && cert.prepared;
     // A proof using a contract projection must be decoded and checked
     // under its own identity, even when its weight vector is empty.
     if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
         || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !big_integers && cert.profile != version.profile())
+        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !big_integers && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -668,6 +672,12 @@ fn check(
         &prepared_goal
     } else if symbolic {
         prepared_goal = linear4::prepare_symbolic_models(obligation, definitions)?;
+        &prepared_goal
+    } else if joined_reads {
+        prepared_goal = linear4::prepare_joined_reads(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if branch_reads {
+        prepared_goal = linear4::prepare_branch_reads(&obligation.goal, definitions)?;
         &prepared_goal
     } else if halves {
         prepared_goal = linear4::prepare_contiguous(&obligation.goal, definitions)?;
@@ -975,7 +985,7 @@ pub(crate) fn search(
     // candidate goes through the same original-goal replay as verify.
     let mut outcome = equality;
     type Prepare = fn(&ukehi::Goal, &ukehi::DefinitionBodies) -> linear4::R<ukehi::Goal>;
-    let candidates: [(&str, Prepare); 8] = [
+    let candidates: [(&str, Prepare); 10] = [
         (RECORD_SEQUENCES, linear4::prepare_sequences),
         (CLOSED_STORE, linear4::prepare_closed_store),
         (RECORD_PATHS, linear4::prepare_record_paths),
@@ -984,6 +994,8 @@ pub(crate) fn search(
         (MAP_CANCEL, linear4::prepare_map_cancel),
         (MAP_UPDATES, linear4::prepare_map_updates),
         (RECORD_CONCAT, linear4::prepare_record_concat),
+        (JOINED_READS, linear4::prepare_joined_reads),
+        (BRANCH_READS, linear4::prepare_branch_reads),
     ];
     for (profile, prepare) in candidates {
         if let Ok(prepared) = prepare(goal, definitions) {

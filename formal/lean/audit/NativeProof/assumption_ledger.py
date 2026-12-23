@@ -15,11 +15,15 @@ ROOT = HERE.parents[3]
 TARGET = HERE / "AssumptionLedgerSource.lean"
 # Includes complete Rust items. A new nested field, enum constructor, early
 # return, table filter, or later mutation of the collected ledger requires review.
-SHAPE = "ececa6ef2d4c5b6f541b6a2aed9d0c72f839f9e9509678097fbf03a458e7b146"
+SHAPE = "08a83001f4ff55116317d82f94e74df34ccae46617a3c1d1b4885db52b99a2a8"
 ITEMS = {
     "makoto-core/src/exec.rs": ["Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm"],
     "makoto-core/src/lib.rs": ["Program", "Lemma", "is_axiom"],
     "makoto-core/src/contract_model.rs": ["Model", "Function"],
+    "makoto-core/src/contract_model/control.rs": ["ControlRegion"],
+    "makoto-core/src/contract_model/loops.rs": ["Piece"],
+    "makoto-core/src/equivalence/semantic/frame.rs": ["Frame"],
+    "makoto-core/src/equivalence/semantic/loops.rs": ["Loop"],
     "makoto-validate/src/build.rs": ["intrinsic_func", "record_func"],
     "makoto-validate/src/validate.rs": ["validate_partial", "run", "intrinsic_records",
                                         "record_shape", "host_record_02", "family_record"],
@@ -29,6 +33,22 @@ ITEMS = {
     "kamotsu/src/native_proof/closed_test.rs": ["bind"],
     "kamotsu/src/compiler.rs": ["check_ledger"],
     "ukehi/src/names.rs": ["spec_spelling", "encoded_component"],
+}
+# The ledger visits the original Program's Func and Lemma bodies. The
+# contract model copies an executable body (or an empty intrinsic body)
+# and records intrinsic/effect metadata. ControlRegion partitions this
+# copy and Piece clones a loop fragment. Frame and Loop borrow statements
+# during equivalence checking. None is a new source of ledger entries.
+# Pin their complete declarations above and check the file-qualified set
+# separately so a similarly named carrier elsewhere cannot go unnoticed.
+CARRIERS = {
+    "exec.rs": {"Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm", "Block"},
+    "lib.rs": {"Lemma"},
+    "contract_model.rs": {"Function"},
+    "contract_model/control.rs": {"ControlRegion"},
+    "contract_model/loops.rs": {"Piece"},
+    "equivalence/semantic/frame.rs": {"Frame"},
+    "equivalence/semantic/loops.rs": {"Loop"},
 }
 # Count source braces outside of Rust strings and comments.
 TOKENS = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\u\{[\da-fA-F]+\}|\\x[\da-fA-F]{2}|\\.|[^'\\\n])'|[{}]""", re.S)
@@ -95,7 +115,10 @@ def body_carriers(source):
     """Find every named Core declaration with a direct statement/arm child."""
     names = set()
     body_types = r"\b(?:StmtKind|Stmt|Block|GhostKind|GhostStmt|GhostArm|SwitchArm)\b"
-    for m in re.finditer(r"^(?:pub(?:\([^)]*\))? )?(?:struct|enum|type) (\w+)\s*([({=])", source, re.M):
+    # A lifetime parameter must not hide a borrowed statement or block.
+    pattern = (r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|type)\s+"
+               r"(\w+)\s*(?:<[^;{}]*?>\s*)?([({=])")
+    for m in re.finditer(pattern, source, re.M):
         fields = (item(source, m[1]).split("{", 1)[1] if m[2] == "{"
                   else source[m.end():].split(";", 1)[0])
         fields = re.sub(r"//[^\n]*", "", fields)
@@ -104,10 +127,34 @@ def body_carriers(source):
     return names
 
 
+def check_carriers(files):
+    actual = {path: names for path, text in files.items() if (names := body_carriers(text))}
+    if actual != CARRIERS:
+        raise ValueError(f"unrecognized Core body carriers: {actual}")
+
+
+def check_carrier_controls(files):
+    controls = [
+        ("other/control.rs", "pub struct ControlRegion { pub body: Block }"),
+        ("contract_model/loops.rs", "struct More { proof: Vec<GhostStmt> }"),
+        ("equivalence/semantic/frame.rs", "pub(super) struct Borrow<'a>(&'a [Stmt]);"),
+    ]
+    for path, declaration in controls:
+        changed = files.get(path, "") + "\n" + declaration
+        try:
+            check_carriers({**files, path: changed})
+        except ValueError as e:
+            if not str(e).startswith("unrecognized Core body carriers:"):
+                raise
+        else:
+            raise ValueError(f"unreviewed carrier accepted: {path}: {declaration}")
+    print(f"Refused {len(controls)} additional Core body carriers.")
+
+
 def sources():
     parts = []
     for file, names in ITEMS.items():
-        source = (ROOT / "crates" / file).read_text()
+        source = (ROOT / "crates" / file).read_text(encoding="utf-8")
         parts.extend(f"// {file}::{name}\n" + item(source, name) for name in names)
     # run() now delegates construction of the validator. It must keep the
     # original program reference when checking bodyless intrinsic records.
@@ -115,21 +162,14 @@ def sources():
     fn new(p: &'p Program) -> Self {
         Self { p, diags: Vec::new(), scratch_effect: None }
     }"""
-    if (ROOT / "crates/makoto-validate/src/validate.rs").read_text().count(constructor) != 1:
+    if (ROOT / "crates/makoto-validate/src/validate.rs").read_text(encoding="utf-8").count(constructor) != 1:
         raise ValueError("changed validator program binding")
     core = ROOT / "crates/makoto-core/src"
-    # The private model is a serialization of a cloned body. The ledger
-    # scans the original Func including its ghost statements. Qualify names
-    # by file so the model cannot hide a new carrier elsewhere in Core.
-    carriers = {str(path.relative_to(core)): names for path in core.rglob("*.rs")
-                if (names := body_carriers(path.read_text()))}
-    if carriers != {
-        "exec.rs": {"Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm", "Block"},
-        "lib.rs": {"Lemma"},
-        "contract_model.rs": {"Function"},
-    }:
-        raise ValueError(f"unrecognized Core body carriers: {carriers}")
-    declarations = (core / "exec.rs").read_text()
+    files = {path.relative_to(core).as_posix(): path.read_text(encoding="utf-8")
+             for path in core.rglob("*.rs")}
+    check_carriers(files)
+    check_carrier_controls(files)
+    declarations = files["exec.rs"]
     if "pub type Block = Vec<Stmt>;" not in declarations or not re.search(
         r"#\[derive\([^]\n]*\bPartialEq\b[^]\n]*\)\]\npub struct Func \{", declarations
     ):
@@ -157,8 +197,8 @@ def translate(source):
 
 
 def compiled_controls():
-    rust = (ROOT / "crates/ukehi/src/enumerate.rs").read_text()
-    gate = (ROOT / "crates/kamotsu/src/compiler.rs").read_text()
+    rust = (ROOT / "crates/ukehi/src/enumerate.rs").read_text(encoding="utf-8")
+    gate = (ROOT / "crates/kamotsu/src/compiler.rs").read_text(encoding="utf-8")
     base = "#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]\n" + item(rust, "Callable") + "\n"
     base += "\n".join(item(rust, name) for name in ("walk_ghost", "walk_stmts", "ledger"))
     base += "\n" + item(gate, "check_ledger")
@@ -180,7 +220,7 @@ def compiled_controls():
                     libraries[msg["target"]["name"]] = Path(file)
     with tempfile.TemporaryDirectory(prefix="makoto-ledger-observer-") as tmp:
         where = Path(tmp)
-        observer = (HERE / "assumption_ledger.rs").read_text()
+        observer = (HERE / "assumption_ledger.rs").read_text(encoding="utf-8")
         modules = [f"mod variant{i} {{\n" + observer.replace('include!("implementation.rs");', src) + "\n}"
                    for i, src in enumerate([base, *changed])]
         modules += ["fn main() { variant0::validated_examples(); assert!(variant0::observes());",
@@ -205,6 +245,12 @@ def check_shapes(src):
         (guard, "if s.contains('<') {"),
         ('write!(text, "{b:02x}")', 'write!(text, "{b:x}")'),
         ("Ghost(GhostKind),", "Ghost(GhostKind), NewProof(Block),"),
+        ("intrinsic: Option<crate::Intrinsic>,", "intrinsic: Option<crate::Intrinsic>, proof: GhostStmt,"),
+        ("effects: Vec<crate::Effect>,", "effects: Vec<(crate::Effect, Block)>,"),
+        ("pub private: Vec<Ty>,", "pub private: Vec<Ty>, pub alternate: Block,"),
+        ("code: Block,", "code: Block, prior: Vec<GhostStmt>,"),
+        ("pub(super) stack: Vec<&'a [Stmt]>,", "pub(super) stack: Vec<&'a mut [Stmt]>,"),
+        ("stmt: &'a StmtKind,", "stmt: &'a StmtKind, saved: &'a GhostKind,"),
         ("LemmaCall { lemma: LemmaId, args: Vec<Spec> },",
          "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
         ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))"),
@@ -237,8 +283,8 @@ def main():
     src = sources()
     output = translate(src)
     if args.write:
-        TARGET.write_text(output)
-    elif TARGET.read_text() != output:
+        TARGET.write_text(output, encoding="utf-8")
+    elif TARGET.read_text(encoding="utf-8") != output:
         raise ValueError("assumption ledger source projection changed")
     check_shapes(src)
     if args.mutations:

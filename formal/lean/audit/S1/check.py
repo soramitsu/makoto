@@ -16,6 +16,8 @@ import chain_cases
 import control_cases
 import cross_cases
 import dispatch_cases
+import dual_mix
+import dual_slice
 import dynamic_cases
 import extended
 import flow_controls
@@ -32,6 +34,7 @@ import production
 import projection_cases
 import signed_scale
 import signed_slice
+import split_mix
 import tuple_cases
 import weighted_cases
 
@@ -109,9 +112,18 @@ DispatchSufficient DispatchPaint DispatchSkip DispatchReach DispatchNecessary Di
 DispatchDecodeReplay DispatchRunSchedule DispatchRunCountdown DispatchRunGuard DispatchRunBlock
 DispatchRun DispatchRunExamples DispatchRelease
 BlendSyntax BlendFeasible BlendDecodePlans BlendDecode BlendGoals BlendDecodeOrder
-BlendFacts BlendIndex BlendSufficient BlendBounds BlendEndpoints BlendRunCode
-BlendDecodeReplay BlendRunIndex BlendRunSchedule BlendRunCountdown BlendRunBlock BlendRun
-BlendRunExamples BlendRelease""".split()
+BlendFacts BlendPath BlendCells BlendReadProof BlendJoin BlendIndex BlendSufficient BlendBounds BlendEndpoints BlendRunCode
+BlendDecodeReplay BlendRunIndex BlendRunSchedule BlendLive BlendRunCountdown BlendRunBlock BlendRun
+BlendRunExamples BlendRelease
+BlendNestedPaint BlendNestedSkip BlendNestedFork BlendNestedReach BlendNestedCut
+BlendNestedLimits BlendNested
+BlendContext BlendActualCall BlendReply BlendActualFork BlendActualCut BlendDerive BlendActualRelease
+DualSliceSyntax DualSliceCorners DualSliceDecode DualSliceGoals DualSliceRows DualSliceValid
+DualSliceRun DualSliceRelease
+DualMixSyntax DualMixDecode DualMixGoals DualMixRows DualMixValid DualMixRanges DualMixRun
+DualMixReplay DualMixRelease
+SplitMixSyntax SplitMixDecode SplitMixGoals SplitMixRows SplitMixSafe SplitMixValid
+SplitMixRanges SplitMixStep SplitMixRun SplitMixReplay SplitMixRelease SplitMixControls""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -220,6 +232,7 @@ CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cas
 CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES + weighted_cases.NAMES
 CHECKED += signed_scale.NAMES + interleave_cases.NAMES
 CHECKED += signed_slice.NAMES + dispatch_cases.NAMES + blend_cases.NAMES
+CHECKED += dual_slice.NAMES + dual_mix.NAMES + split_mix.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -430,16 +443,61 @@ mem_cuts cuts_nodup Shape.post_roots fits_mono Band.eval allows_of Seen.after al
 allows_iff Controls.thresholds Connected.site Connected.helper step_iff bounded put_body
 projected connected Controls.checked_index Controls.correlated_load Code.next_site Code.order
 Shape.exit_order Shape.order Connected.order Code.writes_eq Connected.cuts_eq entry_info
-Code.lengths known_nil Known.after step_root Code.stable observe Cut.limits Cut.product_eq
+Code.lengths known_nil Known.after step_root Code.stable observe
+Band.mem_points Covers.retain_both Covers.branch Code.Accept.path Shape.Safe.guarded
+ReadPath.disjoint ReadPath.sound Controls.read_nested Controls.read_rejected Code.keeps_of_off
+Code.off_high Cells.join Code.preserves Code.kept Seen.shared Stable.visit Stable.seen
+single_has Code.Path.live Code.run_live
+splice_get joined_get Cells.after outside_iff Cells.call Cells.observe Cut.limits Cut.product_eq
 Cut.sum_eq Cut.total_eq Cut.descend first_ready Cut.decrement Cut.valid Code.sufficient
-Shape.sufficient Band.of_limits Band.fits_iff Cut.checked_probe Cut.fits_of_rows
+Shape.Guarded.sufficient Shape.sufficient Band.of_limits Band.fits_iff Cut.checked_probe Cut.fits_of_rows
 Shape.first_probe Shape.factor_ordered Shape.leading_fits run_put run_site_of replay_fn
 toSigned multiply add prepare_ok Code.Free.of_empty Code.Free.keep seed_mono Seen.empty
 Seen.extend Code.attempted Seen.after_call Seen.after_loop Seen.after_branch Code.within
+absolute Seen.across Seen.visit tour_preserved Shape.Guarded.within Shape.Guarded.correct
 Shape.within Shape.untouched countdown_ok start_ok Params.keep Code.run_ok Shape.correct
 Shape.Correct.initial Controls.correlated Controls.signed_paths Controls.signed_run
 Controls.cast_faults checked leading_step decoded_execution Execution.postconditions
-Execution.untouched Execution.initial released invalid refused""".split()]
+Execution.untouched Execution.initial released invalid refused
+guarded_checked guarded_execution guarded_released
+keep_roots pin_roots Code.apart_of_separate Code.necessary Shape.exit_iff Shape.iff_apart
+Shape.guarded_iff_apart Shape.iff_safe execution_of_apart execution_of_valid released_of_valid
+Controls.nested_valid Controls.nested_rejected Controls.separation Controls.separate_addresses
+Controls.address_converse Controls.address_paths
+Shape.correct_of_valid Shape.posts_of_valid""".split()]
+CHECKED += ["Blend.Actual." + name for name in """
+Space.empty Space.map Space.fill Space.pad arrays_at bytes_ok recorded_array Recorded.lengths
+Plan.seq Reach.after grant Reach.call arg_ok splice_set reply_ok pair_length pair_ok changed_legal
+restored reply_facts Plan.call Reach.guard_bound sample Reach.arm Plan.fork Plan.assoc init_ok
+Reach.entry_bound arrive Plan.exit Reach.step Reach.fits Reach.descend within_append visits derive
+entry_ok first full""".split()]
+CHECKED += ["Blend.Nested." + name for name in """
+image_get image_ok Painted.lengths cells_at Agree.keep Agree.observe Agree.set coeff_ok start_ok
+entry Skip.seq single_skip Inputs.seed_eq seed_small init_ok width model exit_skip sample_ok grows
+pad fork_skip skip_assoc skip first Flexible.one Reach.after Flexible.after Flexible.arm guard_bound
+Reach.cut Flexible.recolor Flexible.exit entry_bound Arrive.step Flexible.probe Both.fits Extended.finish
+choose_lt extremum ordered point_mem Both.descend""".split()]
+CHECKED += ["DualSlice." + name for name in """
+enclosed Shape.corners_safe endpoints attained_extrema Shape.corners_iff projected Shape.single_bounded
+entry_iff scaled_iff low_iff extended_iff high_iff first_iff both_iff ready_iff write_iff conditions
+Shape.necessary Shape.ends Shape.checked_ends Shape.writeback Shape.sufficient Shape.valid_iff
+calculate_ok Shape.correct matches_iff matches_corners checked released refused
+Controls.contents Controls.faults""".split()]
+CHECKED += ["DualMix." + name for name in """
+helper_body projected entry_iff scaled_iff low_iff extended_iff high_iff first_iff both_iff arithmetic_iff
+arithmetic_ok arg_iff bind_arg Shape.necessary Shape.room arg_valid precondition Shape.sufficient
+Shape.valid_iff Shape.corners_iff checkRange_ok ranges_ok attempt_ok Shape.correct run_put replay_eq
+matches_iff matches_safe Connected.order decoded_execution Execution.initial released refused
+Controls.contents Controls.faults""".split()]
+CHECKED += ["SplitMix." + name for name in """
+helper_body projected endpoint_flow entry_iff casts_iff conversions_iff realize_casts outer_info
+inner_info middle_at conversions_at Shape.control_valid arg_iff windows cast_words
+Shape.conversions_valid Window.base_word Shape.sum_ok Window.room Shape.room arg_valid
+precondition Shape.sufficient probe_casts probe_body bind_arg arg_necessary max_rows
+Shape.necessary Shape.valid_iff Offsets.keep add_ok checkRange_ok ranges_ok values_fit
+attempt_ok body_ok schedule_length within converted nested_ok Shape.correct run_put replay_eq
+matches_iff Connected.order decoded_execution Execution.initial released refused
+Controls.contents Controls.origins Controls.faults Controls.unreachable""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -516,12 +574,14 @@ CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS +
 CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS + weighted_cases.CONTROLS
 CONTROLS += signed_scale.CONTROLS + interleave_cases.CONTROLS
 CONTROLS += signed_slice.CONTROLS + dispatch_cases.CONTROLS + blend_cases.CONTROLS
+CONTROLS += dual_slice.CONTROLS + dual_mix.CONTROLS + split_mix.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
 GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES + weighted_cases.MODULES
 GENERATED += signed_scale.MODULES + interleave_cases.MODULES
 GENERATED += signed_slice.MODULES + dispatch_cases.MODULES + blend_cases.MODULES
+GENERATED += dual_slice.MODULES + dual_mix.MODULES + split_mix.MODULES
 
 
 def replay(directory, name):
@@ -609,7 +669,7 @@ def check(directory, args):
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
                "ProjectionControls", "DynamicPairs", "DynamicFrame",
-               "WindowControls", "MixedTrace",
+               "WindowControls", "MixedTrace", "BlendActualRelease", "BlendReadProof", "SplitMixControls",
                *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
