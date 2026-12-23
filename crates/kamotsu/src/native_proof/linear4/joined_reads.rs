@@ -66,8 +66,11 @@ pub(super) fn framed(facts: &[&Term], old: &Term, lo: &Term, hi: &Term, reply: &
     };
     let outside = offset(facts, lo).is_some_and(|(x, n)| x == base && j < n)
         || offset(facts, hi).is_some_and(|(x, n)| x == base && n <= j);
-    outside
-        && facts.contains(&&le(int(0), lo.clone()))
+    outside && splice_ok(facts, old, lo, hi, reply)
+}
+
+pub(super) fn splice_ok(facts: &[&Term], old: &Term, lo: &Term, hi: &Term, reply: &Term) -> bool {
+    facts.contains(&&le(int(0), lo.clone()))
         && facts.contains(&&le(lo.clone(), hi.clone()))
         && facts.contains(&&le(hi.clone(), seq_len(old.clone())))
         && facts.contains(&&eq(

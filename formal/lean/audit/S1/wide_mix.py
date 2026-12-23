@@ -3,16 +3,15 @@
 from chain_cases import generate_cases
 
 
-def fixture(sizes, ends, limit):
-    def mut(j):
-        return "mut " if j else ""
-    n = len(sizes)
+def mut(j):
+    return "mut " if j else ""
+
+
+def helper(n):
     params = ", ".join(f"d{j}: &{mut(j)}[u8]" for j in range(n))
     requires = "\n".join(f"    requires d{j}.len() > 0" for j in range(n))
     stores = "\n".join(f"    d{j}[0] = y;" for j in range(2, n))
-    roots = ", ".join(f"p{j}: &mut [u8; {size}]" for j, size in enumerate(sizes))
-    args = ", ".join(f"&{mut(j)}p{j}[i..{end}]" for j, end in enumerate(ends))
-    src = f"""fn put({params}, z: Box<u8>)
+    return f"""fn put({params}, z: Box<u8>)
 {requires}
 {{
     let y = d0[0];
@@ -20,7 +19,13 @@ def fixture(sizes, ends, limit):
 {stores}
 }}
 
-fn fill({roots}, i: usize, x: u8)
+""".encode()
+
+
+def fixture(sizes, ends, limit):
+    roots = ", ".join(f"p{j}: &mut [u8; {size}]" for j, size in enumerate(sizes))
+    args = ", ".join(f"&{mut(j)}p{j}[i..{end}]" for j, end in enumerate(ends))
+    src = helper(len(sizes)) + f"""fn fill({roots}, i: usize, x: u8)
     uses alloc
     requires i <= {limit}
 {{

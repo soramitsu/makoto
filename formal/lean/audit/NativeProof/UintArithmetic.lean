@@ -5,7 +5,7 @@ Word equations of std/uint/src/uint.spec.mkt, interpreted as whole numbers.
 This is an independent transcription. The public lemmas in uint.proof.mkt state
 the same facts, and native replay checks them without invoking Lean.
 
-The radix is 2^64 for partial products, 2^128 for words and 2^256 for values.
+The radix is 2^64 for limb products, 2^128 for words and 2^256 for values.
 Subtraction uses Int so that negative intermediate results retain their sign.
 -/
 

@@ -378,6 +378,147 @@ fn main() {}
     no_evidence(&bad, &other_defs, i);
 }
 
+fn check_bounded_operation(source: &str, changed: &str, id: &str, profile: &str) {
+    let (g, defs) = generate_02(source);
+    let i = g.obligations.list.iter().position(|o| o.id == id).unwrap();
+    let cert = accepted_under(&g, &defs, i, profile);
+    malformed(&g, &defs, i, &cert);
+    let mut wrong = copy(&cert);
+    wrong.profile = if profile == OFFSET_FRAMES { FRAME_READS } else { OFFSET_FRAMES }.into();
+    rejected(&g, &defs, i, &wrong);
+
+    let (bad, other_defs) = generate_02(changed);
+    assert_eq!(bad.obligations.list[i].id, id);
+    let mut rebound = copy(&cert);
+    rebound.base = base(&bad, &Digest([7; 32]));
+    rebound.goal = bad.bundle.goal_names[i].digest;
+    rejected(&bad, &other_defs, i, &rebound);
+    no_evidence(&bad, &other_defs, i);
+}
+
+#[test]
+fn joined_slice_reads_across_two_changing_counters() {
+    let source = r#"
+fn put(a: &mut [u8], b: &[u8], c: &mut [u8], z: Box<u8>)
+    requires a.len() > 0
+    requires b.len() > 0
+    requires c.len() > 0
+{
+    a[0] = b[0];
+    c[0] = *z;
+}
+
+fn fill(p0: &mut [u8; 14], p1: &mut [u8; 15], p2: &mut [u8; 16], i: usize, x: u8, j: usize)
+    uses alloc
+    requires i <= 3
+    requires j <= 4
+    requires p0[i + 0] < 20
+    requires p2[i + 11] < 30
+    ensures p0[i + 0] < 25
+    ensures p2[i + 11] < 35
+{
+    let mut n0 = j;
+    while n0 > 0
+        invariant n0 <= 4
+        invariant p0[i + 0] == old(p0)[i + 0]
+        invariant p2[i + 11] == old(p2)[i + 11]
+        decreases n0 as int
+    {
+        n0 = n0 - 1;
+        let mut n1 = j;
+        while n1 > 0
+            invariant n1 <= 4
+            invariant p0[i + 0] == old(p0)[i + 0]
+            invariant p2[i + 11] == old(p2)[i + 11]
+            decreases n1 as int
+        {
+            n1 = n1 - 1;
+            let offset = i + n0;
+            let idx = offset + n1;
+            match box_try_new(x) {
+                Some(z) => {
+                    put(&mut p0[idx + 1..idx + 3], &p1[idx + 0..idx + 2], &mut p2[idx + 2..idx + 5], z);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn main() {}
+
+"#;
+    let reversed = source.replace("i + n0", "n0 + i").replace("offset + n1", "n1 + offset");
+    let (g, defs) = generate_02(&reversed);
+    for (row, from, to) in [(2, "idx + 1", "idx + 0"), (3, "i + 11", "i + 10")] {
+        let id = format!("main::fill#s6.invariant_preserved.{row}");
+        let i = g.obligations.list.iter().position(|o| o.id == id).unwrap();
+        accepted_under(&g, &defs, i, OFFSET_FRAMES);
+        check_bounded_operation(source, &source.replace(from, to), &id, OFFSET_FRAMES);
+    }
+}
+
+#[test]
+fn signed_ranges_for_truncating_division() {
+    let source = r#"
+fn put(a: &mut [u8], b: &[u8], c: &mut [u8], z: Box<u8>)
+    requires a.len() > 0
+    requires b.len() > 0
+    requires c.len() > 0
+{
+    a[0] = b[0];
+    c[0] = *z;
+}
+
+fn fill(p0: &mut [u8; 11], p1: &mut [u8; 13], p2: &mut [u8; 15], i: usize, x: u8, j: usize, c0: i64, c1: i64, c2: i64, c3: i64)
+    uses alloc
+    requires i <= 2
+    requires j <= 2
+    requires -7 <= c0
+    requires c0 <= -5
+    requires 2 <= c1
+    requires c1 <= 2
+    requires 6 <= c2
+    requires c2 <= 6
+    requires 10 <= c3
+    requires c3 <= 10
+{
+    let mut n0 = i;
+    while n0 > 0
+        invariant n0 <= 2
+        decreases n0 as int
+    {
+        n0 = n0 - 1;
+        let a0 = n0 as i64;
+        let a1 = c0 / c1;
+        let a2 = c0 % c1;
+        let a3 = a1 + c2;
+        let a4 = a2 + c2;
+        let k0 = a3 as usize;
+        let k1 = c3 as usize;
+        let k2 = a4 as usize;
+        let k3 = c3 as usize;
+        let k4 = a0 as usize;
+        let k5 = c3 as usize;
+        match box_try_new(x) {
+            Some(z) => {
+                put(&mut p0[k0..k1], &p1[k2..k3], &mut p2[k4..k5], z);
+            }
+            None => {}
+        }
+    }
+}
+
+fn main() {}
+"#;
+    let nested = source.replace("let a3 = a1 + c2;", "let q = a1 / c1; let a3 = q + c2;");
+    let bad = nested.replace("6 <= c2", "0 <= c2");
+    check_bounded_operation(&nested, &bad, "main::fill#s11.overflow.1", SIGNED_RANGES);
+    // -7 / 2 truncates to -3. Adding two can leave a negative endpoint.
+    let changed = source.replace("6 <= c2", "2 <= c2");
+    check_bounded_operation(source, &changed, "main::fill#s10.overflow.1", SIGNED_RANGES);
+}
+
 /// A hand-built goal in place of obligation `i` (for shapes the 0.2 front end does not yet
 /// produce): supported, malformed, and the false goal.
 fn exercise_goal(source: &str, goal: ukehi::Goal, false_goal: ukehi::Goal, prepared: bool) {

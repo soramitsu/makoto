@@ -15,6 +15,8 @@ def Op.core (q : Shape) : Op → Schema.Rvalue
   | .add x y => .Binary .Add (.Copy (q.slot x)) (.Copy (q.slot y))
   | .sub x y => .Binary .Sub (.Copy (q.slot x)) (.Copy (q.slot y))
   | .mul x y => .Binary .Mul (.Copy (q.slot x)) (.Copy (q.slot y))
+  | .div x y => .Binary .Div (.Copy (q.slot x)) (.Copy (q.slot y))
+  | .rem x y => .Binary .Rem (.Copy (q.slot x)) (.Copy (q.slot y))
 
 theorem ref_slot (h : reference q i = some j) : i = q.slot j := by
   unfold reference at h

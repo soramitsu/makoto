@@ -64,6 +64,10 @@ def term(t, kinds, inner=False, *, signed=False):
             return "flag", f"(.flag {str(b).lower()})"
         case ["bnot", a]:
             return "flag", f"(.bnot {operand(a, 'flag')})"
+        case ["not", a]:
+            return "prop", f"(.pnot {operand(a, 'prop')})"
+        case ["app", name, [a, b]] if signed and name in ("Int.tdiv", "Int.tmod"):
+            return "int", f"(.{name[4:]} {operand(a, 'int')} {operand(b, 'int')})"
         case ["decide", [str(op), a, b]] if op in COMPARISONS:
             return "flag", f"(.{COMPARISONS[op]} {operand(a, 'int')} {operand(b, 'int')})"
         case ["int", n] if isinstance(n, str) and re.fullmatch(r"0|[1-9][0-9]*", n):

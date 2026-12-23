@@ -24,6 +24,7 @@ mod finite_collections;
 mod guarded_data;
 mod guarded_push;
 mod host_equality;
+mod intervals;
 mod joined_reads;
 mod list_writes;
 mod map_cancel;
@@ -85,6 +86,14 @@ pub(super) fn prepare_branch_reads(goal: &Goal, definitions: &DefinitionBodies) 
 
 pub(super) fn prepare_frame_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, branch_reads::frame)
+}
+
+pub(super) fn prepare_signed_ranges(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, intervals::signed_ranges)
+}
+
+pub(super) fn prepare_offset_frames(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, intervals::offset_frames)
 }
 
 pub(super) fn prepare_push(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {

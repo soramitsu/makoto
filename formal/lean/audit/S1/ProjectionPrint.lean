@@ -50,6 +50,9 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.or a b => wrap atom (a.render bs true ++ " ∨ " ++ b.render bs true)
   | _,.imp a b => wrap atom (a.render bs true ++ " → " ++ b.render bs true)
   | _,.every x => wrap atom ("∀ w0 : Int, " ++ x.render bs false)
+  | _,.tdiv a b => wrap atom ("Int.tdiv " ++ a.render bs true ++ " " ++ b.render bs true)
+  | _,.tmod a b => wrap atom ("Int.tmod " ++ a.render bs true ++ " " ++ b.render bs true)
+  | _,.pnot a => wrap atom ("¬" ++ a.render bs true)
 
 def Kind.render : Kind → String
   | .int => "Int"

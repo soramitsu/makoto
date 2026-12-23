@@ -91,7 +91,8 @@ fn a_loop_that_leaves_a_slice_beside_its_streams_runs_every_iteration() {
         let out = native(&unit, &[], sanitize);
         assert!(
             out.status.success(),
-            "{}",
+            "sanitize={sanitize}, status={}\n{}",
+            out.status,
             String::from_utf8_lossy(&out.stderr)
         );
         let text = String::from_utf8(out.stdout).unwrap();

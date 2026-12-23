@@ -30,7 +30,7 @@ def helperBody (n : Nat) : Option (List Schema.Stmt) → Bool
       u == x && copies n (List.range' 2 (n-2)) tail
   | _ => false
 
-private def signature (n : Nat) (f : Schema.Func) : Bool :=
+def signature (n : Nat) (f : Schema.Func) : Bool :=
   Cross.ordinary "put" f && f.ensures.isEmpty && f.effects.isEmpty && f.decreases.isEmpty &&
   f.requires.length == n && (f.requires.zipIdx.all fun (r,j) => Cross.need j r) &&
   (match f.params.drop n with | [⟨z,.Value⟩] => z == n | _ => false) &&
@@ -50,7 +50,7 @@ private def signature (n : Nat) (f : Schema.Func) : Bool :=
       | _ => false)
   | _ => false
 
-private def root : Schema.LocalDecl × Nat → Option Nat
+def root : Schema.LocalDecl × Nat → Option Nat
   | (⟨.Source name 0,.Array (.Int .U8) m,false,false,_⟩,i) =>
     if name == "p" ++ toString i then some m else none
   | _ => none

@@ -247,6 +247,14 @@ mod audit_decoder {
             record(format!("big_integers({g})"));
             Ok(*g + 2600)
         }
+        pub(super) fn prepare_signed_ranges(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("signed_ranges({g})"));
+            Ok(*g + 2700)
+        }
+        pub(super) fn prepare_offset_frames(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("offset_frames({g})"));
+            Ok(*g + 2800)
+        }
         pub(super) fn prepare_guarded_data(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("data({g})"));
             Ok(*g + 600)

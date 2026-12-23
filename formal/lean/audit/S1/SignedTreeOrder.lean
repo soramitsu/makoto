@@ -27,6 +27,10 @@ def overflowIds (i : Nat) : Nat → List String
   | 0 => []
   | n+1 => siteId i "overflow" :: overflowIds (i+1) n
 
+def opIds (i : Nat) : List Op → List String
+  | [] => []
+  | o::ops => siteId i o.kind :: opIds (i+1) ops
+
 def loopIds (d : Nat) : List Bool → List String
   | [] => []
   | _::bs =>
@@ -47,18 +51,18 @@ theorem cast_order (q : Shape) (j n : Nat) (vs : Vars) (hs : Facts) :
 
 theorem op_order (q : Shape) (i : Nat) (ops : List Op) (vs : Vars) (hs : Facts) :
     ((q.opsBlock i ops).emit vs hs).map Row.id =
-      overflowIds (5*q.loops.length+i) ops.length ++
+      opIds (5*q.loops.length+i) ops ++
       (overflowIds (5*q.loops.length+q.ops.length) 6 ++ callIds (q.site+5,some q.plan)) := by
   induction ops generalizing i vs hs with
   | nil => exact cast_order q 0 6 vs hs
   | cons o ops ih =>
-    simp only [Shape.opsBlock,prepend,List.map_cons,overflowIds,
+    simp only [Shape.opsBlock,prepend,List.map_cons,opIds,
       List.cons_append,ih]
     rfl
 
 theorem nest_order (q : Shape) (d : Nat) (bs : List Bool) (vs : Vars) (hs : Facts) :
     ((q.nest d bs).emit vs hs).map Row.id = loopIds d bs ++
-      (overflowIds (5*q.loops.length) q.ops.length ++
+      (opIds (5*q.loops.length) q.ops ++
         (overflowIds (5*q.loops.length+q.ops.length) 6 ++ callIds (q.site+5,some q.plan))) := by
   induction bs generalizing d vs hs with
   | nil => exact op_order q 0 q.ops vs hs
@@ -67,7 +71,7 @@ theorem nest_order (q : Shape) (d : Nat) (bs : List Bool) (vs : Vars) (hs : Fact
     rfl
 
 def Shape.controlIds (q : Shape) := loopIds 0 q.loops ++
-  overflowIds (5*q.loops.length) q.ops.length ++ overflowIds (5*q.loops.length+q.ops.length) 6
+  opIds (5*q.loops.length) q.ops ++ overflowIds (5*q.loops.length+q.ops.length) 6
 
 theorem Connected.order (link : Connected q p) (seen : Matches q v) :
     v.rows.map Row.id = Forest.helperIds ++ q.controlIds ++

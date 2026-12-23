@@ -29,9 +29,11 @@ import host_table
 import interleave_cases
 import linear_cases
 import multi_cases
+import multi_frame
 import mutable_cases
 import nest_cases
 import projection_cases
+import scatter_mix
 import signed_scale
 import signed_slice
 import signed_tree
@@ -39,6 +41,7 @@ import split_mix
 import tuple_cases
 import weighted_cases
 import wide_mix
+import woven
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -519,6 +522,9 @@ end {label}
         dual_mix.generate(directory, exe, work, controls, kamotsu)
         split_mix.generate(directory, exe, work, controls, kamotsu)
         frame_loop.generate(directory, exe, work, controls, kamotsu)
+        multi_frame.generate(directory, exe, work, controls, kamotsu)
         signed_tree.generate(directory, exe, work, controls, kamotsu)
         wide_mix.generate(directory, exe, work, controls, kamotsu)
+        scatter_mix.generate(directory, exe, work, controls, kamotsu)
+        woven.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

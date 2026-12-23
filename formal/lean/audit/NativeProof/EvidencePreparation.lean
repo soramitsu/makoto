@@ -10,6 +10,7 @@ inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
   | map_cancel | map_updates | record_concat | joined_reads | branch_reads | frame_reads | big_integers
+  | signed_ranges | offset_frames
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -22,6 +23,8 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = joinedReads ∧ flag then some .joined_reads
     else if actual = branchReads ∧ flag then some .branch_reads
     else if actual = frameReads ∧ flag then some .frame_reads
+    else if actual = signedRanges ∧ flag then some .signed_ranges
+    else if actual = offsetFrames ∧ flag then some .offset_frames
     else if actual = contiguous ∧ flag then some .halves
     else if actual = guardedPush ∧ flag then some .push
     else if actual = hostEquality ∧ flag then some .host
@@ -45,6 +48,8 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
   else if expected = profile ∧ actual = expected ∧ !flag then some .original
   else none
 
+-- Each recognized identity is checked against every preparation.
+set_option maxHeartbeats 400000 in
 theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .contracts ↔ p = profile4 ∧ q = finiteContracts ∧ flag = true) ∧
     (select p q flag = some .models ↔ p = profile4 ∧ q = contractModels ∧ flag = true) ∧
@@ -52,6 +57,8 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .joined_reads ↔ p = profile4 ∧ q = joinedReads ∧ flag = true) ∧
     (select p q flag = some .branch_reads ↔ p = profile4 ∧ q = branchReads ∧ flag = true) ∧
     (select p q flag = some .frame_reads ↔ p = profile4 ∧ q = frameReads ∧ flag = true) ∧
+    (select p q flag = some .signed_ranges ↔ p = profile4 ∧ q = signedRanges ∧ flag = true) ∧
+    (select p q flag = some .offset_frames ↔ p = profile4 ∧ q = offsetFrames ∧ flag = true) ∧
     (select p q flag = some .halves ↔ p = profile4 ∧ q = contiguous ∧ flag = true) ∧
     (select p q flag = some .push ↔ p = profile4 ∧ q = guardedPush ∧ flag = true) ∧
     (select p q flag = some .host ↔ p = profile4 ∧ q = hostEquality ∧ flag = true) ∧
@@ -89,6 +96,10 @@ theorem selected (p q : String) (flag : Bool) :
     by_cases branch_reads : q = branchReads
     · subst q; simp (config := { decide := true })
     by_cases frame_reads : q = frameReads
+    · subst q; simp (config := { decide := true })
+    by_cases signed_ranges : q = signedRanges
+    · subst q; simp (config := { decide := true })
+    by_cases offset_frames : q = offsetFrames
     · subst q; simp (config := { decide := true })
     by_cases halves : q = contiguous
     · subst q; simp (config := { decide := true })
@@ -162,6 +173,8 @@ structure Prepare (G : Type) where
   branch_reads : G → Option G
   frame_reads : G → Option G
   big_integers : G → Option G
+  signed_ranges : G → Option G
+  offset_frames : G → Option G
 
 /-- The profile selects the input to preparation. Only the symbolic route
 may use the extra hypotheses of the original, digest-bound obligation. -/
@@ -195,6 +208,8 @@ def prepare (p : Prepare G) (g : G) : Mode → Option G
   | .branch_reads => p.branch_reads g
   | .frame_reads => p.frame_reads g
   | .big_integers => p.big_integers g
+  | .signed_ranges => p.signed_ranges g
+  | .offset_frames => p.offset_frames g
 
 def target (p : Prepare G) (g : G) (m : Mode) : Option G :=
   prepare p (input p g m) m

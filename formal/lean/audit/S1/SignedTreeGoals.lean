@@ -37,6 +37,20 @@ def Op.term (q : Shape) : Op → E .int
   | .add x y => .add (.iv (q.addr x)) (.iv (q.addr y))
   | .sub x y => .sub (.iv (q.addr x)) (.iv (q.addr y))
   | .mul x y => .mul (.iv (q.addr x)) (.iv (q.addr y))
+  | .div x y => .tdiv (.iv (q.addr x)) (.iv (q.addr y))
+  | .rem x y => .tmod (.iv (q.addr x)) (.iv (q.addr y))
+
+def Op.kind : Op → String
+  | .div .. | .rem .. => "div_zero"
+  | _ => "overflow"
+
+def Op.claim (q : Shape) (o : Op) : E .prop :=
+  match o with
+  | .div x y | .rem x y =>
+    .and (.ne (.iv (q.addr y)) (.num 0))
+      (.pnot (.and (.eq (.iv (q.addr x)) (SignedSlice.literal (-9223372036854775808)))
+        (.eq (.iv (q.addr y)) (SignedSlice.literal (-1)))))
+  | _ => signed (o.term q)
 
 def Shape.k (q : Shape) := q.offset+q.ops.length
 
@@ -83,21 +97,22 @@ def Shape.call (q : Shape) : Piece :=
       fun r => if r = 1 then 0 else d+2,q.k+21,q.site+6,2*d+7,1⟩,
     vs,q.returned,q.ranges⟩
 
-def prepend (name : String) (site : Nat) (goal : E .prop) (facts : Facts) (p : Piece) : Piece :=
+def prepend (name : String) (site : Nat) (kind : String) (goal : E .prop) (facts : Facts)
+    (p : Piece) : Piece :=
   let x : Decl := (name,.int)
   ⟨p.next,x::p.vars,facts ++ p.facts,fun vs hs =>
-    row "fill" site "overflow" 1 vs hs goal :: p.emit (vs ++ [x]) (hs ++ facts)⟩
+    row "fill" site kind 1 vs hs goal :: p.emit (vs ++ [x]) (hs ++ facts)⟩
 
 def Shape.casts (q : Shape) (j : Nat) : Nat → Piece
   | 0 => q.call
   | n+1 =>
     let r := q.addr (q.ends.slot j)
-    prepend ("x0_k" ++ toString j) (5*q.loops.length+q.ops.length+j) (word 64 (.iv r))
+    prepend ("x0_k" ++ toString j) (5*q.loops.length+q.ops.length+j) "overflow" (word 64 (.iv r))
       (castTo (q.k+j) r) (q.casts (j+1) n)
 
 def Shape.opsBlock (q : Shape) (i : Nat) : List Op → Piece
   | [] => q.casts 0 6
-  | o::xs => prepend ("x0_a" ++ toString i) (5*q.loops.length+i) (signed (o.term q))
+  | o::xs => prepend ("x0_a" ++ toString i) (5*q.loops.length+i) o.kind (o.claim q)
       (SignedSlice.bind (q.offset+i) (o.term q)) (q.opsBlock (i+1) xs)
 
 def Shape.nest (q : Shape) (d : Nat) : List Bool → Piece
