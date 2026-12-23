@@ -8,6 +8,7 @@
 | Work with `BigInt` or integers beyond 32 bits | [Learn with integers of any size](#learn-with-integers-of-any-size) |
 | Compare a learned function with the original | [Evaluate and compare](#evaluate-and-compare-saved-functions) |
 | Find an input with a low output | [Search for an input](learn-minimize.md) |
+| Speed up a search loop with a target known at call time | [Learn a starting point](#learn-a-starting-point) |
 | Learn over graphs, trees or sequences | [Variable-sized arguments](#train-on-variable-sized-arguments), [graphs](#learn-a-multi-hop-graph-network), [trees](#learn-a-recursive-tree-function), [sequences](#generate-a-sequence) |
 | Find a loop invariant | [Discover a loop invariant](#discover-a-loop-invariant) |
 | Prove that two functions agree | [Compare existing functions](#compare-existing-functions), [prove equivalence](#prove-equivalence-to-a-teacher) |
@@ -132,6 +133,51 @@ compiler can check a forbidden outcome. All modes separately replay
 the emitted code on **every** observation. Supply a predeclared target
 when callers need a specific contract. A review pin on an existing package
 must match both sides, so adding a declaration changes that review.
+
+## Learn a starting point
+
+If `x::y(input, target)` searches until `objective(input, candidate) <= target`
+and returns the candidate, use the [warm-start example](../examples/learn-warm-start/README.md).
+From your package directory, run
+
+```sh
+kamotsu learn --item x::y --warm-start --out learned
+```
+
+Kamotsu runs the original search on up to 256 distinct inputs by default.
+The target is an ordinary argument and can vary on every call. Use
+`--samples N` for a different count or `--inputs calls.json` for representative
+argument rows such as `[[200,30],[200,5],[150,8],[120,40]]`. Use `--probes N`
+to query an adaptive subset of that pool. The budget applies to acquiring
+labels. Proof checks and native timing need additional work.
+
+The output package keeps `x::y` and adds `x::y_learned` with the same signature,
+sealed contract and examples. Use `--as x::fast` to choose another fresh name.
+The generated search calls a private predictor with the original arguments.
+It still tests the real guard. A loose contract can allow the two searches to
+return different satisfactory candidates. State any required bounds or
+tie-breaking rules in the contract. The optional `--max-error N` limits the
+predictor's absolute error against the training answers only.
+
+Use a public, total, pure function without preconditions. Parameters and
+result must be 8-, 16- or 32-bit integers passed by value. The recognizer
+accepts immutable setup followed by a mutable candidate declaration, a
+`while` loop and the returned candidate. The guard compares a scalar expression
+that reads the candidate with a parameter, using `>` or `<` in either order.
+Checked casts around the target are allowed. Early exits, compound stopping
+conditions and returning a separate score are unsupported.
+
+The learner reserves one fifth of the observations, rounded up and capped
+at 256, for choosing among up to 16 rewrites. Every contender must pass
+ordinary proof replay and tests. The default native selection times each
+reserved input separately with Clang on macOS or Linux. It minimizes the
+mean of the per-input median times for the entire search, including the
+predictor. `--selection static` minimizes the total Core interpreter steps
+on the same inputs. A candidate must improve on the original under the
+selected metric. If none does, the command leaves the output path untouched.
+The improvement is measured on the selection set. Individual calls can
+still take longer. See `validation.selection_rows` in `learn.json` for each
+input, both returned candidates, step counts and any native measurements.
 
 ## Learn with integers of any size
 

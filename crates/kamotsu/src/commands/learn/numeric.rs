@@ -167,7 +167,7 @@ impl Numeric {
             data,
             probes,
             labels,
-            teacher_steps: Some(steps),
+            teacher_steps: Some(steps.iter().sum()),
             searches,
             config,
             exact_contract: unique_result(p, teacher, target),
@@ -255,6 +255,34 @@ impl Numeric {
             }
         }
         out
+    }
+
+    // Warm starts have one scalar output. Include the best-fitting model
+    // and a cheap member of each family before spending the remaining
+    // verification budget on larger variants of the same architecture.
+    pub(super) fn seed_ranks(&self) -> Vec<usize> {
+        let search = &self.searches[0];
+        let mut ranks = Vec::new();
+        let mut families = Vec::new();
+        let mut errors = Vec::new();
+        for (rank, candidate) in search.ranked.iter().enumerate() {
+            let trial = &search.trials[candidate.trial];
+            let score = trial.score.expect("ranked model");
+            errors.push((score.total_error, score.max_error, rank));
+            if !families.contains(&trial.architecture) {
+                families.push(trial.architecture);
+                ranks.push(rank);
+            }
+        }
+        errors.sort_unstable();
+        ranks.retain(|&rank| rank != errors[0].2);
+        ranks.insert(0, errors[0].2);
+        for (_, _, rank) in errors {
+            if !ranks.contains(&rank) {
+                ranks.push(rank);
+            }
+        }
+        ranks
     }
 
     // Offer optimized code alongside the regular lowering. Both must
@@ -378,7 +406,11 @@ impl Numeric {
     }
 
     pub fn validate(&self, p: &Program, target: FnId, choice: &[usize]) -> Result<Json, String> {
-        let (actual, steps) = evaluate(p, target, &self.shape, &self.data)?;
+        let Measurements {
+            labels: actual,
+            steps,
+            ..
+        } = evaluate(p, target, &self.shape, &self.data)?;
         let outputs = self.shape.outputs();
         let (mut exact, mut worst, mut total) = (0usize, 0u64, 0u64);
         for (i, (x, y)) in self.data.rows.iter().zip(&self.labels).enumerate() {
@@ -405,7 +437,7 @@ impl Numeric {
             "inputs":actual.len(), "exact":exact, "max_error":worst, "total_error":total,
             "sampling":self.data.mode, "exhaustive":self.data.exhaustive,
             "rows_digest":digest(DigestKind::Source,&rows),
-            "candidate_steps":steps
+            "candidate_steps":steps.iter().sum::<u64>()
         });
         if let Some(steps) = self.teacher_steps {
             result["teacher_steps"] = json!(steps);

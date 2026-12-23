@@ -1,0 +1,80 @@
+diff --git a/src/unicode_ident.mkt b/src/unicode_ident.mkt
+index 2beb400..4dd7a39 100644
+--- a/src/unicode_ident.mkt
++++ b/src/unicode_ident.mkt
+@@ -2,25 +2,16 @@ pub fn unicode_version() -> [u8; 3] {
+     [18u8, 0, 0]
+ }
+ 
+-pub fn is_xid_start(code: u32) -> bool {
+-    (xid_table::properties(code) & 1) != 0
++fn is_scalar(code: u32) -> bool
++    ensures result == (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff))
++{
++    code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+ }
+ 
+-pub fn is_xid_continue(code: u32) -> bool {
+-    (xid_table::properties(code) & 2) != 0
++pub fn is_xid_start(code: u32) -> bool {
++    is_scalar(code) && xid_table::properties(code) % 2 != 0
+ }
+ 
+-#[test]
+-fn identifiers_and_invalid_scalars() {
+-    let version = unicode_version();
+-    let a = is_xid_start(65);
+-    let digit = is_xid_start(48);
+-    let continuation = is_xid_continue(48);
+-    let underscore = is_xid_continue(95);
+-    let cjk = is_xid_start(0x8aa0);
+-    let combining = is_xid_continue(0x301);
+-    let surrogate = is_xid_start(0xd800);
+-    let out = is_xid_continue(u32::MAX);
+-    assert version[0] == 18 && a && !digit && continuation && underscore && cjk && combining;
+-    assert !surrogate && !out;
++pub fn is_xid_continue(code: u32) -> bool {
++    is_scalar(code) && xid_table::properties(code) >= 2
+ }
+diff --git a/src/unicode_ident.spec.mkt b/src/unicode_ident.spec.mkt
+index fabfcd3..4d66c1f 100644
+--- a/src/unicode_ident.spec.mkt
++++ b/src/unicode_ident.spec.mkt
+@@ -1,5 +1,6 @@
+ /// Unicode data version, encoded as major, minor, patch.
+-pub fn unicode_version() -> [u8; 3];
++pub fn unicode_version() -> [u8; 3]
++    ensures result == [18u8, 0, 0];
+ 
+ /// Unicode XID_Start. Non-scalar input returns false.
+ pub fn is_xid_start(code: u32) -> bool
+@@ -8,3 +9,16 @@ pub fn is_xid_start(code: u32) -> bool
+ /// Unicode XID_Continue. Non-scalar input returns false.
+ pub fn is_xid_continue(code: u32) -> bool
+     ensures result ==> code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
++
++example unicode_version() == [18u8, 0, 0];
++example unicode_version() != [17u8, 0, 0];
++example is_xid_start(65) == true;
++example is_xid_start(0x8aa0) == true;
++example is_xid_start(48) == false;
++example is_xid_start(0xd800) == false;
++example is_xid_start(0xd800) != true;
++example is_xid_continue(48) == true;
++example is_xid_continue(95) == true;
++example is_xid_continue(0x301) == true;
++example is_xid_continue(0xffffffff) == false;
++example is_xid_continue(0xffffffff) != true;
+diff --git a/src/xid_table.spec.mkt b/src/xid_table.spec.mkt
+index 99a5b97..a6f04ba 100644
+--- a/src/xid_table.spec.mkt
++++ b/src/xid_table.spec.mkt
+@@ -1,3 +1,8 @@
+ /// Bit zero is XID_Start, bit one is XID_Continue.
+ pub fn properties(code: u32) -> u32
+     ensures result <= 3;
++
++example properties(65) == 3;
++example properties(48) == 2;
++example properties(0xffffffff) == 0;
++example properties(0xffffffff) != 4;

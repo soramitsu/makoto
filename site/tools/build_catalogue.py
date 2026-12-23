@@ -59,11 +59,12 @@ BEGIN_LINE = (
     " and site/kamotsu.io/catalogue.json; edit those files and run the script -->"
 )
 INDENT = "    "
+SOURCE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>'
 # Interface strings: the page's (rendered here) and the script's (passed to catalogue.js).
 STRINGS = (
     "search_label", "search_hint", "all_filter", "count_one", "count_other", "empty",
     "copy_done", "copy_done_said", "copy_selected", "copy_selected_said", "copy_failed", "copy_failed_said",
-    "surface_heading", "manifest_heading", "copy_button", "copy_button_sr", "details_button",
+    "surface_heading", "manifest_heading", "source_link", "source_link_sr", "copy_button", "copy_button_sr", "details_button",
     "details_button_sr", "permalink", "shelf_count_sr", "show_more", "show_more_sr", "categories_nav",
     "filter_group", "copy_note",
 )
@@ -318,6 +319,7 @@ def render_region(packages: list[Package], data: dict) -> str:
             out += [
                 f'        <li class="pkg" id="lib-{p.name}" data-cat="{cid}">',
                 f'          <div class="lib"><h4><a href="{esc(p.url)}">{txt(p.name)}</a></h4><p>{txt(p.description)}</p></div>',
+                f'          <a class="pkg-src" href="{esc(p.url)}">{SOURCE_ICON}{txt(s["source_link"])}<span class="sr">{txt(named(s["source_link_sr"], p.name))}</span></a>',
                 f'          <dl class="pkg-more" id="more-{p.name}">',
                 f'            <dt>{txt(s["surface_heading"])}</dt><dd>{inline_html(p.surface)}</dd>',
                 f'            <dt>{txt(s["manifest_heading"])}</dt><dd><code>{txt(dep)}</code></dd>',

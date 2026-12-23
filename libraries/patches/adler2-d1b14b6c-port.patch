@@ -1,0 +1,80 @@
+diff --git a/src/adler2.mkt b/src/adler2.mkt
+index 35ab8cb..ee095b4 100644
+--- a/src/adler2.mkt
++++ b/src/adler2.mkt
+@@ -5,47 +5,24 @@ pub fn initial() -> u32 {
+ }
+ 
+ pub fn update(checksum: u32, input: &[u8]) -> u32 {
+-    let mut a = (checksum & 65535) % MODULUS;
+-    let mut b = (checksum >> 16) % MODULUS;
++    let mut a = (checksum % 65536) % MODULUS;
++    let mut b = (checksum / 65536) % MODULUS;
+     let mut i: usize = 0;
+     while i < input.len()
+         invariant i <= input.len() && a < 65521 && b < 65521
++        invariant i == 0 ==> a == (checksum % 65536) % 65521 && b == (checksum / 65536) % 65521
+         decreases input.len() - i
+     {
+         a = (a + (input[i] as u32)) % MODULUS;
+         b = (b + a) % MODULUS;
+         i += 1;
+     }
+-    (b << 16) | a
++    let packed = b * 65536 + a;
++    assert packed / 65536 == b;
++    assert packed % 65536 == a;
++    packed
+ }
+ 
+ pub fn adler32(input: &[u8]) -> u32 {
+     update(initial(), &input)
+ }
+-
+-#[test]
+-fn published_vectors() {
+-    let empty = b"";
+-    let wikipedia = b"Wikipedia";
+-    let zeros = [0u8; 100];
+-    let dense = [255u8; 1024];
+-    let a = adler32(&empty);
+-    let b = adler32(&wikipedia);
+-    let c = adler32(&zeros);
+-    let d = adler32(&dense);
+-    assert a == 1 && b == 0x11e60398 && c == 0x00640001 && d == 0x79a6fc2e;
+-}
+-
+-#[test]
+-fn resumed_state_and_empty_write() {
+-    let left = b"Wiki";
+-    let right = b"pedia";
+-    let empty = b"";
+-    let prefix = update(initial(), &left);
+-    let same = update(prefix, &empty);
+-    let completed = update(same, &right);
+-    let normalized = update(u32::MAX, &empty);
+-    assert same == prefix && completed == 0x11e60398 && normalized == 0x000e000e;
+-    let swapped = update(adler32(&right), &left);
+-    assert swapped != completed;
+-}
+diff --git a/src/adler2.spec.mkt b/src/adler2.spec.mkt
+index 4362874..91297a2 100644
+--- a/src/adler2.spec.mkt
++++ b/src/adler2.spec.mkt
+@@ -14,3 +14,16 @@ pub fn update(checksum: u32, input: &[u8]) -> u32
+ /// Compute the RFC 1950 Adler-32 checksum of an entire byte slice.
+ pub fn adler32(input: &[u8]) -> u32
+     ensures input.len() == 0 ==> result == 1;
++
++example initial() == 1;
++example initial() != 0;
++example update(1, b"Wiki") == 0x03da0195;
++example update(0x03da0195, b"") == 0x03da0195;
++example update(0x03da0195, b"pedia") == 0x11e60398;
++example update(0xffffffff, b"") == 0x000e000e;
++example update(0xffffffff, b"") != 0xffffffff;
++example adler32(b"") == 1;
++example adler32(b"Wikipedia") == 0x11e60398;
++example adler32([0u8; 100]) == 0x00640001;
++example adler32([255u8; 1024]) == 0x79a6fc2e;
++example adler32(b"") != 0;

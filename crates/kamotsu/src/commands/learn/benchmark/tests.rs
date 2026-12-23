@@ -41,6 +41,24 @@ fn paired_speedup_is_the_median_of_ratios() {
 }
 
 #[test]
+fn time_to_target_gives_each_input_equal_weight() {
+    let row = |n, teacher, candidate| {
+        format!(
+            "{n} 17 1 2 {}\n",
+            format!("{teacher} {candidate}\n").repeat(PAIRS)
+        )
+    };
+    let data = row(8, 80, 16) + &row(1, 30, 16);
+    let result = search_report(data.as_bytes(), 2).unwrap();
+    assert_eq!(result["teacher_ns"], 20.0);
+    assert_eq!(result["candidate_ns"], 9.0);
+    assert_eq!(result["per_input"][0]["candidate_ns"], 2.0);
+    assert_eq!(result["per_input"][1]["candidate_ns"], 16.0);
+    assert!(search_report(data.as_bytes(), 1).is_err());
+    assert!(search_report(data.trim_end().as_bytes(), 2).is_err());
+}
+
+#[test]
 fn incomplete_or_invalid_timings_fail_closed() {
     let valid = format!("4 17 1 2 {}", "100 100 ".repeat(PAIRS));
     for bad in [
@@ -195,13 +213,13 @@ fn main() {}
             expected_target: zero,
         },
     ];
-    let good = measure(p, id("first"), id("fast"), &cases).unwrap();
+    let good = measure(p, id("first"), id("fast"), &cases, false).unwrap();
     for key in ["teacher_ns", "candidate_ns", "speedup"] {
         let x = good[key].as_f64().unwrap();
         assert!(x.is_finite() && x > 0.0);
     }
     cases[1].expected_target = signed;
-    let error = measure(p, id("first"), id("fast"), &cases).unwrap_err();
+    let error = measure(p, id("first"), id("fast"), &cases, false).unwrap_err();
     assert!(
         error.contains("candidate disagrees with interpreter at benchmark row 1"),
         "{error}"
@@ -271,9 +289,9 @@ fn main() {}
         case(7, Value::Vec(vec![byte(7)], 4)),
     ];
     let bytes = id("bytes");
-    measure(p, bytes, bytes, &plain).unwrap();
+    measure(p, bytes, bytes, &plain, false).unwrap();
     plain[1].expected_teacher = Value::Vec(vec![], 0);
-    assert!(measure(p, bytes, bytes, &plain)
+    assert!(measure(p, bytes, bytes, &plain, false)
         .unwrap_err()
         .contains("teacher disagrees with interpreter at benchmark row 1"));
 

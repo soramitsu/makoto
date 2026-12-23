@@ -90,11 +90,22 @@ static __attribute__((noinline)) uint64_t learn_run(int side, size_t repeats) {
 #define LEARN_STATE_EQUAL(i) 1
 #endif
 
+// A threshold search serves one request at a time. Time repetitions of
+// each row separately, retaining the memory barriers between calls.
+#ifdef LEARN_PER_INPUT
+static size_t learn_index;
+#define LEARN_BEGIN learn_index
+#define LEARN_END (learn_index + 1)
+#else
+#define LEARN_BEGIN 0
+#define LEARN_END LEARN_ROWS
+#endif
+
 #define LEARN_BATCH(name, call)                                            \
 static __attribute__((noinline)) void name(size_t repeats) {               \
     for (size_t r = 0; r < repeats; ++r) {                                 \
         __asm__ __volatile__("" : : "r"(learn_inputs) : "memory");          \
-        for (size_t i = 0; i < LEARN_ROWS; ++i) {                          \
+        for (size_t i = LEARN_BEGIN; i < LEARN_END; ++i) {                 \
             learn_results[i] = (call);                                     \
         }                                                                   \
         __asm__ __volatile__("" : : "r"(learn_results) : "memory");         \
@@ -109,7 +120,7 @@ static uint64_t learn_timed(int side, size_t repeats) {
     if (side == 0) learn_teacher(repeats);
     else learn_candidate(repeats);
     uint64_t elapsed = learn_clock() - start;
-    for (size_t i = 0; i < LEARN_ROWS; ++i) {
+    for (size_t i = LEARN_BEGIN; i < LEARN_END; ++i) {
         if (!learn_equal(learn_results[i], learn_expected[side][i]) ||
             !LEARN_STATE_EQUAL(i)) {
             fprintf(stderr, "%s disagrees with interpreter at benchmark row %zu\n",
@@ -139,6 +150,8 @@ static uint64_t learn_run(int side, size_t repeats) {
 
 #endif
 
+static int learn_measure(void);
+
 static int learn_calibrated(size_t repeats) {
     uint64_t a = learn_run(0, repeats);
     uint64_t b = learn_run(1, repeats);
@@ -163,12 +176,30 @@ int main(void) {
 #endif
     // Bound runtime if code generation or the native environment misbehaves.
     alarm(30);
+#ifdef LEARN_PER_INPUT
+    for (learn_index = 0; learn_index < LEARN_ROWS; ++learn_index) {
+        int status = learn_measure();
+        if (status) return status;
+        putchar('\n');
+    }
+    return 0;
+#else
+    return learn_measure();
+#endif
+}
+
+static int learn_measure(void) {
     // Validate every answer before collecting samples. Calibrate the batch
     // for both functions together. Avoid inflating slow fallback workloads.
     uint64_t ns[LEARN_PAIRS][2];
-    for (size_t repeats = 1; repeats <= LEARN_CAP / LEARN_ROWS; repeats *= 2) {
+#ifdef LEARN_PER_INPUT
+    const size_t limit = LEARN_CAP;
+#else
+    const size_t limit = LEARN_CAP / LEARN_ROWS;
+#endif
+    for (size_t repeats = 1; repeats <= limit; repeats *= 2) {
         // A single preemption can make a sub-tick batch look long enough.
-        if (2 * repeats <= LEARN_CAP / LEARN_ROWS &&
+        if (2 * repeats <= limit &&
             !(learn_calibrated(repeats) && learn_calibrated(repeats))) continue;
         for (int i = 0; i < LEARN_WARMUPS; ++i) {
             (void)learn_run(i % 2, repeats);

@@ -4,6 +4,8 @@
 mod common;
 #[path = "learn/automatic.rs"]
 mod automatic;
+#[path = "learn/warm_start.rs"]
+mod warm_start;
 #[path = "learn/bit_tree.rs"]
 mod bit_tree;
 #[path = "learn/counts.rs"]

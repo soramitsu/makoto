@@ -27,6 +27,7 @@ mod sequence;
 mod shape;
 mod structured;
 mod synthesis;
+mod warm_start;
 
 pub use options::Options;
 
@@ -156,7 +157,18 @@ fn train<'a>(
             {
                 return Err("guarded lookup needs matching requires and ensures clauses".into());
             }
-            let fit = Fit::new(p, id, signature, options)?;
+            let fit = if options.warm_start {
+                if target.is_some() {
+                    return Err(
+                        "--warm-start needs a new function name to copy the search contract".into(),
+                    );
+                }
+                Fit::WarmStart(Box::new(warm_start::WarmStart::train(
+                    p, id, root, options,
+                )?))
+            } else {
+                Fit::new(p, id, signature, options)?
+            };
             let addition = target
                 .is_none()
                 .then(|| generate::from_teacher(root, name, options, &fit))
@@ -370,16 +382,21 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     };
     let mut selected = None;
     let mut best = f64::INFINITY;
+    let mut verified = false;
     for (i, (choice, optimization)) in choices.iter().enumerate() {
-        let report_errors = i + 1 == choices.len() && selected.is_none();
-        let (snapshot, candidate, validation, teacher, target, certificate) = match check(
+        let mut record = json!({"ranks":choice,"optimization":optimization,"accepted":false});
+        if let Fit::WarmStart(w) = &fit {
+            record["strategy"] = json!(w.strategy(choice));
+        }
+        let report_errors = i + 1 == choices.len() && !verified;
+        let (snapshot, candidate, mut validation, teacher, target, certificate) = match check(
             if report_errors { ctx } else { &trial_ctx },
             choice,
             optimization.is_some(),
         ) {
             Ok(checked) => checked,
             Err(FAILURE) if !report_errors => {
-                attempts.push(json!({"ranks":choice,"optimization":optimization,"accepted":false}));
+                attempts.push(record);
                 ctx.reporter
                     .status("Kamotsu", "candidate rejected during verification");
                 continue;
@@ -393,9 +410,14 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
                 return Err(code);
             }
         };
-        let mut record = json!({"ranks":choice,"optimization":optimization,"accepted":true});
+        verified = true;
+        record["accepted"] = json!(true);
+        if options.warm_start {
+            record["teacher_steps"] = validation["teacher_steps"].clone();
+            record["candidate_steps"] = validation["candidate_steps"].clone();
+        }
         let time = if native {
-            let timing = fit
+            let mut timing = fit
                 .measure(
                     candidate.program(),
                     teacher.expect("native selection needs a teacher"),
@@ -416,28 +438,66 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
                     i + 1
                 ),
             );
+            if options.warm_start {
+                let rows = validation["selection_rows"]
+                    .as_array_mut()
+                    .expect("selection rows");
+                let series = timing
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("per_input")
+                    .expect("per-input timing");
+                for (row, measured) in rows.iter_mut().zip(series.as_array().unwrap()) {
+                    row["native"] = measured.clone();
+                }
+            }
             record["native"] = timing;
             time
+        } else if options.warm_start {
+            validation["candidate_steps"]
+                .as_f64()
+                .expect("search steps")
         } else {
             0.0
         };
+        // A verified warm start still has to beat the original search.
+        let improves = !options.warm_start
+            || if native {
+                record["native"]["teacher_ns"]
+                    .as_f64()
+                    .is_some_and(|t| time < t)
+            } else {
+                time < validation["teacher_steps"]
+                    .as_f64()
+                    .expect("baseline steps")
+            };
         attempts.push(record);
-        if time < best {
+        if improves && time < best {
             best = time;
             selected = Some((i, choice, snapshot, candidate, validation, certificate));
         }
-        if !native {
+        if !native && !options.warm_start {
             break;
         }
     }
     let (winner, choice, snapshot, candidate, validation, certificate) =
-        selected.ok_or_else(|| refuse(ctx, "no feasible architecture"))?;
+        selected.ok_or_else(|| {
+            refuse(
+                ctx,
+                if options.warm_start {
+                    "no verified warm start improved the original search on the selection inputs"
+                } else {
+                    "no feasible architecture"
+                },
+            )
+        })?;
     let goals = prove::generate_goals(&candidate).map_err(|d| {
         ctx.diags(&d, &candidate.map);
         super::exit_for(&d)
     })?;
     let model = fit.model(choice);
     let objective = match options.task {
+        _ if options.warm_start => "time-to-target",
         options::Task::Approx { objective, .. } => objective.name(),
         _ => "latency",
     };
@@ -485,6 +545,16 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
                 .unwrap_or_default()
         ));
         match options.task {
+            _ if options.warm_start => {
+                r.text(format!(
+                    "Learned {} seed on {} inputs. Kept the original guard and contract.\n\
+                     Compared full searches on {} separate inputs. Fewer Core steps on {}, more on {}.\n",
+                    model["seed"]["family"].as_str().unwrap_or("numeric"),
+                    validation["seed"]["inputs"],
+                    validation["selection_rows"].as_array().unwrap().len(),
+                    validation["faster"], validation["slower"]
+                ));
+            }
             options::Task::Approx { .. } => {
                 if let Some(probes) = validation.get("probes") {
                     r.text(format!(
@@ -523,7 +593,12 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         if native {
             let timing = &attempts[winner]["native"];
             let speedup = timing["speedup"].as_f64().unwrap_or(0.);
-            r.text(format!("Selected candidate {} at {best:.3} ns per call in batches ({speedup:.2}× relative to teacher, {} cases).\n",winner+1,timing["rows"]));
+            let unit = if options.warm_start {
+                "per call, averaged over input medians"
+            } else {
+                "per call in batches"
+            };
+            r.text(format!("Selected candidate {} at {best:.3} ns {unit} ({speedup:.2}× relative to teacher, {} cases).\n",winner+1,timing["rows"]));
         }
         r.text(format!(
             "Checked package and learn.json written to {}\n",
@@ -566,7 +641,7 @@ fn replace_body(
         .span;
     let body = fit.body(&function.params, teacher, choice, optimized)?;
     source.replace_range(span.lo as usize..span.hi as usize, &body);
-    if let Some(helper) = fit.helper(choice) {
+    if let Some(helper) = fit.helper(choice)? {
         source = format!("{}\n\n{helper}\n", source.trim_end());
     }
     Ok(source)

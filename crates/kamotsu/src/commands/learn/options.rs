@@ -78,6 +78,7 @@ pub struct Options {
     pub(super) learn_representation: bool,
     pub(super) induce: bool,
     pub(super) learn_memory: bool,
+    pub(super) warm_start: bool,
     pub(super) out: Option<PathBuf>,
     // None defers the default until the input representation is known.
     pub(super) native: Option<bool>,
@@ -210,8 +211,16 @@ impl Options {
         let mut stop_predicate = None;
         let mut equivalence = None;
         let mut policy = None;
+        let mut warm_start = false;
         let mut it = args.iter().map(String::as_str);
         while let Some(flag) = it.next() {
+            if flag == "--warm-start" {
+                if warm_start {
+                    return Err("repeated learn option `--warm-start`".into());
+                }
+                warm_start = true;
+                continue;
+            }
             if matches!(
                 flag,
                 "--discover" | "--learn-representation" | "--induce" | "--learn-memory"
@@ -370,6 +379,30 @@ impl Options {
                 _ => return Err(format!("unexpected or repeated learn option `{flag}`")),
             }
         }
+        if warm_start {
+            if item.is_none()
+                || examples.is_some()
+                || keys.is_some()
+                || policy.is_some()
+                || structure != Structure::Auto
+                || output_length.is_some()
+                || hops.is_some()
+                || hidden.is_some()
+                || stop_predicate.is_some()
+                || band_prior.is_some()
+                || equivalence.is_some()
+                || optimize.is_some_and(|o| o != Objective::Latency)
+            {
+                return Err(
+                    "--warm-start requires a numeric --item and optimizes complete search latency"
+                        .into(),
+                );
+            }
+            // A seed may be arbitrarily far from the returned candidate.
+            // The search itself must still meet the original contract.
+            limit.get_or_insert(u32::MAX);
+            sampling.get_or_insert(Sampling::Generated(256));
+        }
         if let Some(offset) = shift {
             let Some(BandPrior::Subunit(ref mut position)) = band_prior else {
                 return Err("--probe-shift requires --probe-prior subunit".into());
@@ -524,6 +557,7 @@ impl Options {
             learn_representation: policy == Some("--learn-representation"),
             induce: policy == Some("--induce"),
             learn_memory: policy == Some("--learn-memory"),
+            warm_start,
             native,
             equivalence,
             out,
@@ -541,6 +575,37 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn warm_start_samples_automatically_and_keeps_a_separate_search_contract() {
+        let defaults = parse("--warm-start --item x::y").unwrap();
+        assert!(defaults.warm_start);
+        assert_eq!(defaults.target, QName::new("x", "y_learned"));
+        assert!(matches!(
+            defaults.task,
+            Task::Approx {
+                sampling: Sampling::Generated(256),
+                max_error: u32::MAX,
+                ..
+            }
+        ));
+        for flags in [
+            "--warm-start",
+            "--optimize size",
+            "--optimize accuracy",
+            "--keys keys.json",
+            "--discover --samples 8 --max-error 0",
+            "--prove-equivalent all --max-error 0",
+            "--architecture bit-tree",
+            "--output-length learned",
+        ] {
+            assert!(
+                parse(&format!("--item x::y --warm-start {flags}")).is_err(),
+                "{flags}"
+            );
+        }
+        assert!(parse("--examples data.json --warm-start").is_err());
     }
 
     #[test]
