@@ -62,7 +62,7 @@ fn words(text: &str, rust_string: bool, file: &str, scan: &mut Scan) {
     }
 }
 
-/// The string literals of Rust source outside `#[cfg(test)]` items, comments skipped.
+/// Rust string literals outside test-only items, comments skipped.
 fn rust_strings(source: &str) -> Vec<String> {
     #[derive(PartialEq)]
     enum Tok {
@@ -159,22 +159,18 @@ fn rust_strings(source: &str) -> Vec<String> {
             i += 1;
         }
     }
-    // Drop `#[cfg(test)]` items: their attributes, then up to `;` or the matching `}`.
-    let cfg_test = |t: &[Tok]| {
-        t.len() >= 7
-            && t[0] == Tok::Punct('#')
-            && t[1] == Tok::Punct('[')
-            && t[2] == Tok::Word("cfg".into())
-            && t[3] == Tok::Punct('(')
-            && t[4] == Tok::Word("test".into())
-            && t[5] == Tok::Punct(')')
-            && t[6] == Tok::Punct(']')
+    // A standalone `#[test]` function can sit next to production code.
+    let test_only = |t: &[Tok]| {
+        use Tok::{Punct, Word};
+        matches!(t, [Punct('#'), Punct('['), Word(attr), Punct(']'), ..] if attr == "test")
+            || matches!(t, [Punct('#'), Punct('['), Word(attr), Punct('('), Word(flag), Punct(')'), Punct(']'), ..]
+                if attr == "cfg" && flag == "test")
     };
     let mut out = Vec::new();
     let mut k = 0;
     while k < toks.len() {
-        if cfg_test(&toks[k..]) {
-            k += 7;
+        if test_only(&toks[k..]) {
+            // Skip the attributes, then the item up to `;` or its matching `}`.
             while k + 1 < toks.len() && toks[k] == Tok::Punct('#') && toks[k + 1] == Tok::Punct('[') {
                 let mut depth = 0;
                 loop {
@@ -319,6 +315,19 @@ fn resume_labels_and_metal_functions_are_numbered() {
     for (name, family) in [("mk_resume3", "mk_resume"), ("mk_device_7", "mk_device_"), ("mk_batch4_7", "mk_batch")] {
         assert_eq!(reachable(name), [format!("{family}{{N}}")]);
     }
+}
+
+#[test]
+fn standalone_test_does_not_hide_adjacent_production_names() {
+    let source = r#"
+        const BEFORE: &str = "mk_s128";
+        #[test]
+        #[ignore]
+        fn fixture() { if true { check("mk_opt_mk_a2_mk_s0"); } check("mk_s0"); }
+        #[cfg(not(test))]
+        fn emit() -> &'static str { "mk_s256" }
+    "#;
+    assert_eq!(rust_strings(source), ["mk_s128", "mk_s256"]);
 }
 
 /// The scan finds the name that caused compiler fix 6, and ignores test-only strings.
