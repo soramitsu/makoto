@@ -359,7 +359,13 @@ rebuild the versions they describe.
 | Source | SHA-256 |
 | --- | --- |
 | Previous `minimize.rs` | `2c512168253487a3ceae30206e1c301daced076b1cc218ab27765de7cf4c5247` |
-| Updated `minimize.rs` | `ce628505b7e86e9b7ad8e92a5f60e34fa47f8c8fe2279363c8b11ecb6b68aa98` |
+| Updated `minimize.rs` | `f4178f8233b4c15825b4fef2baadb0297f013a42b7f49ad8c20e859378486878` |
 | Previous `minimize/block.rs` | `f988c91bc39705ada0d3b723c0f812b6c3456d07e781891d739d7f90c588622c` |
 | Updated `minimize/block.rs` | `2749232f49539573a464c6383d52984770c84344177a096b269644a6b55490f2` |
 | Updated `minimize/regions.rs` | `dc2b79c2cb66e6bb8ee9c740a2684c469cfbc46c7fdf5095c3f66af336c0bd86` |
+
+The archived runs used an earlier text of the updated `minimize.rs`, with
+hash `ce628505b7e86e9b7ad8e92a5f60e34fa47f8c8fe2279363c8b11ecb6b68aa98`.
+It chose the opening points with `if let` match guards, which Rust 1.94
+does not accept. Both texts measure the same points. The previous solver
+uses those guards too, so rebuilding it needs Rust 1.95 or later.
