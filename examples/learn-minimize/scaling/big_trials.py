@@ -80,16 +80,33 @@ def table(rows, by, title, methods):
                                      left, f"{statistics.median(r['ms'] for r in g):.2f}"]) + " |")
 
 
-def compact(rows):
-    print("\nPrevious and current search by family and dimension\n")
-    print("| Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: |")
+def wide(rows, by, title, columns, timed=()):
+    """One row per group and one column for each (level, method) pair."""
+    print(f"\n{title}\n")
+    labels = {"hit_1pct": "99%", "hit_exact": "exact"}
+    heads = [{"bits": "Bits", "dimensions": "Inputs", "family": "Family"}[b] for b in by]
+    heads += [f"{NAMES[m]}, {labels[level]}" for level, m in columns] + [f"{NAMES[m]}, ms" for m in timed]
+    print("| " + " | ".join(heads) + " |")
+    print("| " + " | ".join("---" if h == "Family" else "---:" for h in heads) + " |")
     groups = defaultdict(list)
     for r in rows:
-        groups[r["family"], r["dimensions"], r["method"]].append(r)
-    for family, d in dict.fromkeys((r["family"], r["dimensions"]) for r in rows):
-        cells = [cell(groups[family, d, m], level) for level in ("hit_1pct", "hit_exact") for m in ("lines", "model")]
-        print(f"| {family} | {d} | " + " | ".join(cells) + " |")
+        groups[tuple(r[b] for b in by), r["method"]].append(r)
+    for key in dict.fromkeys(k for k, _ in groups):
+        cells = [cell(groups[key, m], level) for level, m in columns]
+        cells += [f"{statistics.median(r['ms'] for r in groups[key, m]):.2f}" for m in timed]
+        print("| " + " | ".join([*map(str, key), *cells]) + " |")
+
+
+def guides(rows, methods):
+    print("\nGuides by family\n")
+    print("| Family | Threshold | No guide | Displaced | Unrelated | Negated |")
+    print("| --- | --- | ---: | ---: | ---: | ---: |")
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["family"], r["method"]].append(r)
+    for family in dict.fromkeys(f for f, _ in groups):
+        for label, level in (("99%", "hit_1pct"), ("exact", "hit_exact")):
+            print(f"| {family} | {label} | " + " | ".join(cell(groups[family, m], level) for m in methods) + " |")
 
 
 def main():
@@ -102,8 +119,18 @@ def main():
         each = len(rows) // len(methods)
         print(f"\n# {path.name}: {each} instances, {budget} calls each")
         table(bounded, ["family"], "By family", methods)
-        if "lines" in methods:
-            compact(bounded)
+        pairs = [(level, m) for level in ("hit_1pct", "hit_exact") for m in methods]
+        both = [(level, m) for level, m in pairs if m != "random"]
+        if "guided" in methods:
+            guides(bounded, methods)
+        elif "random" in methods:
+            wide(bounded, ["family"], "Every search by family", pairs)
+            wide(bounded, ["family", "dimensions"], "Previous and current search by family and inputs", both)
+            scaling = [("hit_1pct", "random"), *both]
+            wide(bounded, ["bits"], "Scaling with magnitude", scaling, ("lines", "model"))
+            wide(bounded, ["dimensions"], "Scaling with dimension", scaling, ("lines", "model"))
+        elif "lines" in methods:
+            wide(bounded, ["family", "dimensions"], "Previous and current search by family and inputs", both)
         table(bounded, ["family", "dimensions"], "By family and dimension", methods)
         table(bounded, ["bits"], "By magnitude", methods)
         table(bounded, ["dimensions"], "By dimension", methods)

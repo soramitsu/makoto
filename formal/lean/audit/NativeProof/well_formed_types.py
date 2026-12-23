@@ -53,7 +53,8 @@ def read_cases(source):
     visit = body(source,'wf')
     (arms,) = parse(r'letw=\|\|Bv::new\(format!\("w\{depth\}"\)\);Ok\(matcht\{(.*)\}\)',visit)
     # Split at top-level type cases only. A nested Ty::Int test selects the slice bound.
-    keys = ['Unit|Ty::Bool|Ty::MathInt','Enum(id)','Int(it)','MathNat','Refined(id)','Array(el,n)',
+    # BigInt has the case of MathInt and BigUint the case of MathNat.
+    keys = ['Unit|Ty::Bool|Ty::BigInt|Ty::MathInt','Enum(id)','Int(it)','MathNat|Ty::BigUint','Refined(id)','Array(el,n)',
             'Slice(el)','Seq(el)','Option(el)','Struct(id)','Box(el)|Ty::Shared(el)',
             'Mutex(_)|Ty::Atomic(_)|Ty::Task(_)','Vec(el)','MathMap(kt,vt)','MathSet(el)']
     parts = re.split(r'Ty::('+'|'.join(map(re.escape,keys))+r')=>',arms)
@@ -155,7 +156,7 @@ end NativeProof.WellFormedSource
 
 MUTATIONS = [
     ('vec![e.clone(), x.var()]), Term::BTrue', 'vec![e.clone(), x.var()]), Term::BFalse'),
-    ('Ty::MathNat => le(int(0), e.clone())', 'Ty::MathNat => le(int(1), e.clone())'),
+    ('Ty::MathNat | Ty::BigUint => le(int(0), e.clone())', 'Ty::MathNat | Ty::BigUint => le(int(1), e.clone())'),
     ('lt(b.var(), int(*n))], body);', 'le(b.var(), int(*n))], body);'),
     ('else if **el == Ty::Int(IntTy::U8) {', 'else if **el == Ty::Int(IntTy::U16) {'),
     ('65535.into()', '65534.into()'),
@@ -182,15 +183,18 @@ def main():
         for old, new in [
             ('return recursive::struct_wf(p, s, tail, e, depth, span);', 'return Ok(Term::True);'),
             ('recursive::tail(p, *id, s)?', 'None'),
+            ('Ty::MathNat | Ty::BigUint => le(', 'Ty::BigUint => Term::True,\n        Ty::MathNat => le('),
+            ('Ty::Unit | Ty::Bool | Ty::BigInt | Ty::MathInt => Term::True,',
+             'Ty::BigInt => le(e.clone(), int(IntTy::I128.max_big())),\n        Ty::Unit | Ty::Bool | Ty::MathInt => Term::True,'),
         ]:
             if source.count(old) != 1:
-                raise ValueError(f'missing unique recursive dispatch site: {old}')
+                raise ValueError(f'missing unique type dispatch site: {old}')
             try:
                 extract(source.replace(old, new))
             except ValueError:
-                print(f'Recursive field dispatch mutation refused: {old} -> {new}')
+                print(f'Type dispatch mutation refused: {old} -> {new}')
             else:
-                raise ValueError(f'recursive dispatch mutation accepted: {new}')
+                raise ValueError(f'type dispatch mutation accepted: {new}')
         proof = 'WellFormedDomain'
         check_mutations(source,extract,OUTPUT.name,[OUTPUT.stem,proof],[(a,b,proof) for a,b in MUTATIONS])
 

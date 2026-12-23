@@ -158,6 +158,9 @@ theorem uses the injectivity of [CoreBytes](../../../native/windows/CoreBytes.le
 The reader checks the entry and example callee indices, and requires distinct,
 in-bounds parameter slots. A recursive family has a depth budget of 128.
 The reader rejects unknown fields, duplicate keys and noncanonical defaults.
+The syntax has no `BigInt` or `BigUint` types, constants, bitwise operations
+or output records. A package that uses one does not decode, so no theorem
+here applies to it. The [inventory](inventory.py) lists these exclusions.
 The validator still supplies typing, ownership and full scope checks.
 The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
 Lean VM on eight digest-pinned Core files, including the Norito golden.

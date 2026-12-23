@@ -1,4 +1,9 @@
-"""Translate the production interpreter's local stores and bounds statement arms."""
+"""Translate the production interpreter's local stores and bounds statement arms.
+
+The generated model has the values of the embedded checker only. The constant
+arm for arbitrary-precision integers is matched as text, separate from the
+machine constants, and has no counterpart in the model.
+"""
 
 import argparse
 import re
@@ -364,6 +369,10 @@ def translated(source):
             }}
             Operand::Const(c)=>match c{
                 ConstVal::Unit=>Ok(Value::Unit),ConstVal::Bool(b)=>Ok(Value::Bool(*b)),
+                ConstVal::BigInt{value,unsigned}=>match self.big_constant(value){
+                    Some(n) if !*unsigned||!n.is_negative()=>Ok(Value::BigInt(Box::new(n),*unsigned)),
+                    _=>internal("invalid arbitrary-precision integer"),
+                },
                 ConstVal::Int{..}=>match c.as_int_big(){
                     Some((v,t)) if t.contains_big(&v)=>Ok(Value::int_big(v,t)),
                     _=>internal("bad integer constant"),
@@ -371,6 +380,14 @@ def translated(source):
                 ConstVal::Bytes(_)=>internal("a byte string as an ordinary operand"),
             },
         }
+    """)
+    # The cache key is the complete decimal text and a hit equals a new parse.
+    exact(source, "fn big_constant(", """
+        if decimal.len()<80{return decimal.parse().ok();}
+        if let Some(n)=self.integers.get(decimal){return Some(n.clone());}
+        let n:BigInt=decimal.parse().ok()?;
+        self.integers.insert(decimal.to_owned(),n.clone());
+        Some(n)
     """)
     for fragment in [
         """StmtKind::If{cond,then_block,else_block}=>match self.operand(fr,cond)?{
@@ -453,6 +470,8 @@ def main():
         ("matches!(fr.slots.first(), Some(Slot::Borrowed(_)))", "true"),
         ("let depth = frames.len() + folds.depth();", "let depth = folds.depth();"),
         ("Step::Return(v) if folds.depth() != 0", "Step::Return(v) if folds.depth() == 0"),
+        ("Ok(Value::BigInt(Box::new(n), *unsigned)),", "Ok(Value::int_big(n, IntTy::U64)),"),
+        ("self.integers.insert(decimal.to_owned(), n.clone());", "self.integers.insert(String::new(), n.clone());"),
     ]
     for original, wrong in mutants:
         if source.count(original) != 1:

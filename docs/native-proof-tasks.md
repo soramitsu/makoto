@@ -22,10 +22,10 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 ### Arbitrary-precision integers
 
 The [signed and unsigned objectives](../examples/learn-bigint/README.md)
-replayed **14 of 14 obligations** under `makoto-linear/4` on Apple ARM64.
+replayed **18 of 18 obligations** under `makoto-linear/4` on Apple ARM64.
 All four examples agreed with the interpreter in native checked, ASan and
 TSan runs. Independent verification accepted the unreviewed library release.
-A clean locked rebuild reproduced its artifact, lock, Ofuda and all 14
+A clean locked rebuild reproduced its artifact, lock, Ofuda and all 18
 evidence objects byte for byte. The seven acceptance fixtures retained
 317 of 317 goals and the Norito library pinned in `libraries/sources.toml`
 retained 2,804 of 2,804. The goal IDs and statement digests for both

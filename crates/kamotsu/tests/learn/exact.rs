@@ -5,6 +5,7 @@ use num_bigint::BigInt;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn pow2(bits: u32) -> BigInt {
     BigInt::from(2).pow(bits)
@@ -781,6 +782,48 @@ fn the_published_example_data_learns_and_compares() {
     let info = learned(tmp.path(), &["--examples", data.to_str().unwrap()], &out);
     exact(&info["empirical"]["holdout"]);
     proved(&info);
+}
+
+/// Run every command of the example's README and look for the output it shows.
+#[test]
+fn the_bigint_walkthrough_runs_as_written() {
+    let readme = fs::read_to_string(repo().join("examples/learn-bigint/README.md")).unwrap();
+    let blocks = |kind: &str| -> Vec<String> {
+        let open = format!("```{kind}\n");
+        let parts = readme.split(open.as_str()).skip(1);
+        parts
+            .map(|p| p.split("```").next().unwrap().to_string())
+            .collect()
+    };
+    let bin = Path::new(env!("CARGO_BIN_EXE_kamotsu")).parent().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let tmp = Dir::new("bigint-walkthrough");
+    let run = Command::new("sh")
+        .args(["-ec", &blocks("sh").join("\n")])
+        .current_dir(repo())
+        .env("PATH", path)
+        .env("TMPDIR", tmp.path())
+        .env("KAMOTSU_EVIDENCE_CACHE", crate::common::shared_cache())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "{out}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    for line in blocks("text").iter().flat_map(|b| b.lines()) {
+        assert!(out.contains(line.trim_end_matches(" ...")), "{line}\n{out}");
+    }
+    for error in ["error    6963720", "error    6978850"] {
+        assert!(out.contains(error), "{out}");
+    }
+    let calls = "after 3 evaluations (target)";
+    assert_eq!(out.matches(calls).count(), 2, "{out}");
+    assert!(
+        out.contains("after 3 new evaluations and 8 saved (target)"),
+        "{out}"
+    );
 }
 
 /// A function needs no contract to be measured. Statements that would need one stay open.

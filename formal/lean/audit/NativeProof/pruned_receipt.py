@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from mixed_compare_cases import run_ukehi_observer
+from runtime_arithmetic import block
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -18,7 +19,12 @@ def observation(root):
     directory = root / "crates/kamotsu/src/native_proof"
     modules = [f"#[path={json.dumps(str(directory / (m + '.rs')))}] mod {m};"
                for m in ("lower", "lower_prefix", "search", "abstraction", "quantifiers", "context",
-                         "conditionals", "division", "instantiate", "instances", "specialize", "premises")]
+                         "conditionals", "division", "instantiate", "instances", "specialize", "premises",
+                         "lifted", "polynomial")]
+    # The lifted translation calls one function of linear4.
+    variables = block((directory / "linear4.rs").read_text(),
+                      "pub(super) fn variables(t: &Term, out: &mut BTreeSet<Bid>) {")
+    modules += ["mod linear4 {", "use std::collections::BTreeSet;", "use ukehi::term::{Bid, Pat, Term};", variables, "}"]
     # Only case simplification participates in prepare. Later dispatch routines
     # in this module call unrelated selectors.
     cases = (directory / "cases.rs").read_text().split("pub(super) fn control(", 1)[0]

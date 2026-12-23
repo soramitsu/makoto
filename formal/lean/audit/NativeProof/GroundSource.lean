@@ -32,4 +32,23 @@ def compare (op : Compare) (a b : Int) : Bool :=
   | .ge => decide (a ≥ b)
 def power (k : Int) : Option Int :=
   if k.toNat < 2^32 then fits (2^k.toNat) else none
+
+inductive BigNumber where | add | sub | mul | div | mod deriving DecidableEq
+inductive BigRelation where | eq | ne | lt | le | gt | ge deriving DecidableEq
+def bigBits : Nat := 65536
+def bigNumber (op : BigNumber) (a b : Int) : Option Int :=
+  match op with
+  | .add => some (a+b)
+  | .sub => some (a-b)
+  | .mul => some (a*b)
+  | .div => if b=0 then none else some (a/b)
+  | .mod => if b=0 then none else some (a%b)
+def bigRelation (op : BigRelation) (a b : Int) : Bool :=
+  match op with
+  | .eq => decide (a = b)
+  | .ne => decide (a ≠ b)
+  | .lt => decide (a < b)
+  | .le => decide (a ≤ b)
+  | .gt => decide (a > b)
+  | .ge => decide (a ≥ b)
 end NativeProof.GroundSource

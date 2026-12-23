@@ -120,7 +120,10 @@ All arithmetic is exact. No input is ever measured twice.
    other smooth costs. For sharp ridges, minimize the largest of the
    measured tangent planes with an exact linear program. If a point still
    resists, repeat the separation test with some moves reversed. Then
-   displace one coordinate and let the others make up for it.
+   displace one coordinate and let the others make up for it. Rounding or a
+   small remainder term hides the shape from adjacent integers. In that case
+   fit the quadratic to distant points, after one more measurement on each of
+   two axes confirms the curve.
 3. **Explore when the models are finished.** Leap from the best input by a
    distance borrowed from earlier measurements and descend briefly from
    there. Every eighth leap doubles the explored distance, so no plateau
@@ -1181,49 +1184,58 @@ bounds and picks a random scale for open sides. *Previous* is a verbatim
 copy of the arbitrary-precision search that the current one replaced.
 *Current* is the search described above.
 
-There are 5,124 instances with a minimum, 12 for each family, dimension and
+There are 5,796 instances with a minimum, 12 for each family, dimension and
 width. The widths are 8, 64, 128, 256, 1,024, 4,096 and 16,384 bits. Domains
 are open, open on one side or bounded. Each instance hides its minimum and
 adds an unknown floor to the cost. No search receives a threshold.
+`rounded` is a tilted quadratic divided by a constant, as integer code often
+does. `ripples` adds a small remainder term to one.
 
 Each cell gives the share of instances solved, then the median and the 90th
 percentile of the calls needed. `>` means more than 256. "99%" closes 99% of
 the gap between the first cost and the minimum. "Exact" is the minimum.
 
 The policies and constants were tuned on other seeds of the same families,
-so the results say little about other kinds of objectives. An earlier
-held-out set was scored and read before the final version. A failing guide
-test then exposed a defect. A test that moved two coordinates the same way
-took a term like `|x + y|` for two separate ones, and the search stalled
-beside the minimum. The fix was tuned on the tuning seeds. The earlier set
-is now called `seen`. These tables use a third set, scored once.
+so the results say little about other kinds of objectives. Two earlier
+held-out sets were scored and read before the final version. Each exposed a
+defect. A test that moved two coordinates the same way took a term like
+`|x + y|` for two separate ones. Later, a cost divided by a constant hid its
+quadratic shape from differences between adjacent integers. Both fixes were
+tuned on the tuning seeds, and `rounded` and `ripples` were added there. The
+earlier sets are now called `seen` and `seen-too`. These tables use a fourth
+set, scored once.
 
 | Family | Random, 99% | Previous, 99% | Current, 99% | Random, exact | Previous, exact | Current, exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | quadratic | 11%, >, > | 100%, 12, 32 | 100%, 8, 18 | 1%, >, > | 100%, 12, 32 | 100%, 8, 18 |
-| distance | 4%, >, > | 99%, 16, 62 | 100%, 8, 18 | 1%, >, > | 99%, 20, 64 | 100%, 8, 18 |
-| asymmetric | 4%, >, > | 50%, >, > | 100%, 19, 40 | 0%, >, > | 17%, >, > | 100%, 19, 40 |
-| kinks | 6%, >, > | 57%, 149, > | 100%, 30, 72 | 1%, >, > | 12%, >, > | 100%, 37, 89 |
-| waves | 10%, >, > | 98%, 12, 33 | 98%, 9, 33 | 1%, >, > | 12%, >, > | 40%, >, > |
-| rotated | 16%, >, > | 79%, 32, > | 100%, 17, 69 | 0% | 4%, >, > | 100%, 23, 69 |
-| crossed | 0%, >, > | 78%, 77, > | 94%, 52, 216 | 0% | 10%, >, > | 93%, 58, 226 |
-| valley | 8%, >, > | 83%, 36, > | 90%, 44, 236 | 0% | 2%, >, > | 60%, 184, > |
-| parabola | 20%, >, > | 64%, 28, > | 74%, 44, > | 0% | 1%, >, > | 34%, >, > |
-| steps | 12%, >, > | 41%, >, > | 80%, 89, > | 10%, >, > | 40%, >, > | 75%, 95, > |
-| penalty | 5%, >, > | 56%, 184, > | 75%, 115, > | 1%, >, > | 13%, >, > | 64%, 176, > |
-| quartic | 20%, >, > | 89%, 48, > | 100%, 17, 38 | 1%, >, > | 9%, >, > | 100%, 17, 38 |
-| needle | 4%, >, > | 5%, >, > | 1%, >, > | 0%, >, > | 2%, >, > | 1%, >, > |
+| distance | 4%, >, > | 99%, 19, 63 | 100%, 8, 18 | 1%, >, > | 99%, 20, 64 | 100%, 8, 18 |
+| asymmetric | 6%, >, > | 51%, 223, > | 100%, 21, 42 | 1%, >, > | 16%, >, > | 100%, 21, 42 |
+| kinks | 6%, >, > | 57%, 152, > | 100%, 33, 77 | 0%, >, > | 10%, >, > | 100%, 39, 88 |
+| waves | 10%, >, > | 99%, 12, 32 | 98%, 9, 31 | 1%, >, > | 10%, >, > | 39%, >, > |
+| rotated | 18%, >, > | 79%, 28, > | 99%, 16, 50 | 0% | 4%, >, > | 99%, 23, 50 |
+| crossed | 1%, >, > | 75%, 84, > | 91%, 54, 227 | 0%, >, > | 7%, >, > | 91%, 60, 236 |
+| valley | 9%, >, > | 82%, 48, > | 92%, 44, 220 | 0% | 2%, >, > | 63%, 173, > |
+| parabola | 17%, >, > | 63%, 27, > | 72%, 43, > | 0% | 0% | 36%, >, > |
+| steps | 13%, >, > | 40%, >, > | 78%, 95, > | 12%, >, > | 40%, >, > | 73%, 99, > |
+| penalty | 6%, >, > | 57%, 163, > | 75%, 112, > | 1%, >, > | 11%, >, > | 63%, 163, > |
+| quartic | 21%, >, > | 88%, 48, > | 100%, 17, 38 | 1%, >, > | 10%, >, > | 100%, 17, 38 |
+| needle | 4%, >, > | 5%, >, > | 1%, >, > | 0%, >, > | 1%, >, > | 1%, >, > |
+| rounded | 18%, >, > | 82%, 40, > | 95%, 20, 117 | 0%, >, > | 4%, >, > | 84%, 47, > |
+| ripples | 15%, >, > | 82%, 32, > | 95%, 17, 72 | 0% | 1%, >, > | 51%, 144, > |
 
 The current search is not better everywhere.
 
-* The previous search solves more instances of `valley` and `parabola` with
-  eight inputs to 99%, and more one-dimensional needles. It often needs
-  fewer median calls for the 99% level of `rotated`, `crossed`, `valley` and
-  `parabola`, but rarely reaches their exact minimum.
+* With eight inputs the previous search closes 99% of the gap more often for
+  `crossed`, `valley` and `parabola`. It also finds more one-dimensional
+  needles. It often needs fewer median calls for the 99% level of `valley`
+  and `parabola`, but rarely reaches their exact minimum. For `waves` it
+  closes 99% of the gap about as often.
 * Neither search finds a needle beyond one input except by luck.
 * `waves` with eight inputs has thousands of local minima. The current
-  search never found the best one. `parabola`, `valley` and `penalty` with
-  eight inputs reach the exact minimum in 7%, 8% and 11% of instances.
+  search found the best one in 2% of instances. `parabola`, `penalty` and
+  `valley` with eight inputs reach the exact minimum in 4%, 8% and 10%.
+* Roughness hides the exact minimum. `ripples` gets within 1% in 95% of
+  instances and reaches the minimum in 51%.
 
 | Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1232,62 +1244,70 @@ The current search is not better everywhere.
 | quadratic | 3 | 100%, 12, 13 | 100%, 8, 9 | 100%, 12, 13 | 100%, 8, 9 |
 | quadratic | 5 | 100%, 20, 20 | 100%, 12, 13 | 100%, 20, 21 | 100%, 12, 13 |
 | quadratic | 8 | 100%, 32, 32 | 100%, 18, 19 | 100%, 32, 33 | 100%, 18, 19 |
-| distance | 1 | 99%, 4, 6 | 100%, 3, 5 | 99%, 4, 6 | 100%, 4, 5 |
-| distance | 2 | 100%, 8, 16 | 100%, 6, 6 | 100%, 14, 16 | 100%, 6, 6 |
-| distance | 3 | 98%, 12, 24 | 100%, 8, 8 | 98%, 24, 28 | 100%, 8, 8 |
-| distance | 5 | 98%, 28, 41 | 100%, 12, 12 | 98%, 40, 60 | 100%, 12, 12 |
-| distance | 8 | 99%, 58, 64 | 100%, 18, 18 | 99%, 64, 99 | 100%, 18, 18 |
-| asymmetric | 1 | 95%, 8, 48 | 100%, 3, 7 | 51%, 181, > | 100%, 6, 7 |
-| asymmetric | 2 | 76%, 78, > | 100%, 14, 15 | 13%, >, > | 100%, 14, 15 |
-| asymmetric | 3 | 57%, 219, > | 100%, 19, 20 | 11%, >, > | 100%, 19, 20 |
-| asymmetric | 5 | 18%, >, > | 100%, 28, 30 | 8%, >, > | 100%, 28, 30 |
-| asymmetric | 8 | 2%, >, > | 100%, 40, 43 | 0% | 100%, 40, 43 |
-| kinks | 1 | 99%, 10, 25 | 100%, 8, 13 | 33%, >, > | 100%, 12, 15 |
-| kinks | 2 | 95%, 39, 181 | 100%, 21, 27 | 13%, >, > | 100%, 25, 31 |
-| kinks | 3 | 75%, 103, > | 100%, 30, 37 | 13%, >, > | 100%, 37, 43 |
-| kinks | 5 | 13%, >, > | 100%, 48, 57 | 0% | 100%, 57, 68 |
-| kinks | 8 | 1%, >, > | 100%, 72, 86 | 0% | 99%, 88, 108 |
-| waves | 1 | 99%, 4, 7 | 100%, 5, 10 | 35%, >, > | 90%, 40, 233 |
-| waves | 2 | 100%, 8, 27 | 100%, 7, 33 | 11%, >, > | 57%, 229, > |
-| waves | 3 | 100%, 12, 29 | 100%, 9, 32 | 8%, >, > | 39%, >, > |
-| waves | 5 | 99%, 20, 44 | 96%, 13, 51 | 5%, >, > | 12%, >, > |
-| waves | 8 | 93%, 32, 114 | 93%, 19, 90 | 0% | 0% |
-| rotated | 2 | 95%, 4, 8 | 100%, 7, 8 | 14%, >, > | 100%, 8, 18 |
-| rotated | 3 | 81%, 8, > | 100%, 10, 18 | 1%, >, > | 100%, 12, 24 |
-| rotated | 5 | 79%, 81, > | 100%, 23, 40 | 0% | 100%, 23, 40 |
-| rotated | 8 | 60%, 161, > | 100%, 47, 72 | 0% | 100%, 47, 72 |
-| crossed | 2 | 65%, 28, > | 99%, 19, 34 | 14%, >, > | 99%, 22, 47 |
-| crossed | 3 | 81%, 40, > | 99%, 28, 65 | 13%, >, > | 99%, 32, 66 |
-| crossed | 5 | 82%, 76, > | 93%, 95, 235 | 11%, >, > | 90%, 101, 245 |
-| crossed | 8 | 83%, 116, > | 86%, 173, > | 1%, >, > | 83%, 187, > |
-| valley | 2 | 67%, 8, > | 100%, 14, 37 | 4%, >, > | 99%, 73, 126 |
-| valley | 3 | 75%, 20, > | 98%, 24, 98 | 2%, >, > | 87%, 148, > |
-| valley | 5 | 93%, 47, 98 | 94%, 59, 235 | 1%, >, > | 45%, >, > |
-| valley | 8 | 96%, 77, 155 | 70%, 123, > | 1%, >, > | 8%, >, > |
-| parabola | 2 | 61%, 9, > | 99%, 13, 204 | 1%, >, > | 62%, 173, > |
-| parabola | 3 | 64%, 9, > | 71%, 10, > | 1%, >, > | 38%, >, > |
-| parabola | 5 | 67%, 16, > | 68%, 44, > | 0% | 30%, >, > |
-| parabola | 8 | 63%, 32, > | 57%, 114, > | 0% | 7%, >, > |
-| steps | 1 | 46%, >, > | 96%, 14, 22 | 43%, >, > | 96%, 15, 23 |
-| steps | 2 | 43%, >, > | 96%, 55, 120 | 43%, >, > | 96%, 60, 137 |
-| steps | 3 | 43%, >, > | 88%, 83, > | 43%, >, > | 87%, 90, > |
-| steps | 5 | 38%, >, > | 76%, 134, > | 38%, >, > | 63%, 150, > |
-| steps | 8 | 35%, >, > | 45%, >, > | 33%, >, > | 33%, >, > |
-| penalty | 1 | 85%, 17, > | 94%, 11, 80 | 37%, >, > | 94%, 17, 154 |
-| penalty | 2 | 75%, 60, > | 94%, 63, 181 | 14%, >, > | 93%, 92, 216 |
-| penalty | 3 | 62%, 146, > | 87%, 96, > | 10%, >, > | 81%, 146, > |
-| penalty | 5 | 49%, >, > | 67%, 178, > | 5%, >, > | 42%, >, > |
-| penalty | 8 | 10%, >, > | 33%, >, > | 0% | 11%, >, > |
-| quartic | 1 | 52%, 255, > | 100%, 6, 7 | 33%, >, > | 100%, 6, 7 |
-| quartic | 2 | 94%, 35, 195 | 100%, 13, 15 | 10%, >, > | 100%, 13, 15 |
-| quartic | 3 | 100%, 44, 74 | 100%, 17, 19 | 2%, >, > | 100%, 17, 19 |
-| quartic | 5 | 100%, 69, 81 | 100%, 25, 28 | 0% | 100%, 26, 28 |
-| quartic | 8 | 100%, 96, 123 | 100%, 38, 39 | 0% | 100%, 38, 40 |
-| needle | 1 | 27%, >, > | 5%, >, > | 8%, >, > | 5%, >, > |
-| needle | 2 | 0% | 1%, >, > | 0% | 1%, >, > |
+| distance | 1 | 100%, 4, 6 | 100%, 3, 4 | 100%, 4, 6 | 100%, 4, 5 |
+| distance | 2 | 99%, 8, 16 | 100%, 6, 6 | 99%, 14, 16 | 100%, 6, 6 |
+| distance | 3 | 96%, 20, 32 | 100%, 8, 8 | 96%, 24, 35 | 100%, 8, 8 |
+| distance | 5 | 99%, 32, 53 | 100%, 12, 12 | 99%, 40, 59 | 100%, 12, 12 |
+| distance | 8 | 99%, 32, 67 | 100%, 18, 18 | 99%, 64, 101 | 100%, 18, 18 |
+| asymmetric | 1 | 99%, 4, 23 | 100%, 3, 6 | 45%, >, > | 100%, 7, 7 |
+| asymmetric | 2 | 73%, 61, > | 100%, 17, 18 | 13%, >, > | 100%, 17, 18 |
+| asymmetric | 3 | 55%, 186, > | 100%, 21, 25 | 13%, >, > | 100%, 21, 25 |
+| asymmetric | 5 | 25%, >, > | 100%, 30, 42 | 7%, >, > | 100%, 30, 42 |
+| asymmetric | 8 | 2%, >, > | 100%, 42, 45 | 0% | 100%, 42, 45 |
+| kinks | 1 | 99%, 10, 33 | 100%, 8, 12 | 26%, >, > | 100%, 11, 15 |
+| kinks | 2 | 86%, 43, > | 100%, 24, 29 | 13%, >, > | 100%, 27, 36 |
+| kinks | 3 | 71%, 156, > | 100%, 32, 39 | 10%, >, > | 100%, 38, 50 |
+| kinks | 5 | 25%, >, > | 100%, 49, 62 | 0% | 100%, 58, 72 |
+| kinks | 8 | 2%, >, > | 100%, 76, 88 | 0% | 100%, 88, 109 |
+| waves | 1 | 99%, 4, 7 | 100%, 5, 7 | 25%, >, > | 90%, 42, 233 |
+| waves | 2 | 100%, 8, 19 | 100%, 7, 26 | 11%, >, > | 60%, 172, > |
+| waves | 3 | 100%, 12, 24 | 99%, 9, 35 | 10%, >, > | 30%, >, > |
+| waves | 5 | 100%, 20, 53 | 98%, 13, 65 | 6%, >, > | 12%, >, > |
+| waves | 8 | 96%, 32, 74 | 94%, 19, 122 | 0% | 2%, >, > |
+| rotated | 2 | 96%, 5, 8 | 100%, 7, 8 | 15%, >, > | 100%, 8, 17 |
+| rotated | 3 | 85%, 8, > | 98%, 10, 15 | 0% | 98%, 12, 24 |
+| rotated | 5 | 69%, 159, > | 100%, 23, 40 | 0% | 100%, 23, 40 |
+| rotated | 8 | 68%, 152, > | 100%, 47, 72 | 0% | 100%, 47, 72 |
+| crossed | 2 | 58%, 36, > | 100%, 21, 39 | 10%, >, > | 100%, 24, 41 |
+| crossed | 3 | 74%, 43, > | 99%, 30, 73 | 8%, >, > | 99%, 34, 77 |
+| crossed | 5 | 87%, 68, > | 96%, 58, 152 | 7%, >, > | 96%, 60, 171 |
+| crossed | 8 | 81%, 132, > | 70%, 195, > | 1%, >, > | 69%, 204, > |
+| valley | 2 | 65%, 9, > | 99%, 19, 37 | 4%, >, > | 99%, 73, 106 |
+| valley | 3 | 73%, 25, > | 100%, 31, 67 | 5%, >, > | 93%, 139, 239 |
+| valley | 5 | 92%, 56, 116 | 95%, 59, 199 | 0% | 50%, 254, > |
+| valley | 8 | 98%, 64, 125 | 75%, 116, > | 0% | 10%, >, > |
+| parabola | 2 | 61%, 9, > | 98%, 7, 204 | 0% | 83%, 67, > |
+| parabola | 3 | 65%, 9, > | 71%, 9, > | 0% | 30%, >, > |
+| parabola | 5 | 65%, 17, > | 67%, 43, > | 0% | 29%, >, > |
+| parabola | 8 | 61%, 32, > | 52%, 187, > | 0% | 4%, >, > |
+| steps | 1 | 45%, >, > | 95%, 15, 31 | 44%, >, > | 95%, 15, 38 |
+| steps | 2 | 43%, >, > | 98%, 48, 125 | 43%, >, > | 96%, 54, 153 |
+| steps | 3 | 43%, >, > | 87%, 85, > | 43%, >, > | 83%, 86, > |
+| steps | 5 | 36%, >, > | 60%, 177, > | 36%, >, > | 52%, 224, > |
+| steps | 8 | 33%, >, > | 49%, >, > | 33%, >, > | 37%, >, > |
+| penalty | 1 | 81%, 18, > | 100%, 16, 50 | 29%, >, > | 100%, 24, 62 |
+| penalty | 2 | 77%, 53, > | 95%, 55, 177 | 14%, >, > | 94%, 71, 211 |
+| penalty | 3 | 71%, 109, > | 87%, 106, > | 10%, >, > | 79%, 144, > |
+| penalty | 5 | 44%, >, > | 67%, 217, > | 4%, >, > | 33%, >, > |
+| penalty | 8 | 10%, >, > | 25%, >, > | 0% | 8%, >, > |
+| quartic | 1 | 52%, 255, > | 100%, 6, 7 | 35%, >, > | 100%, 6, 7 |
+| quartic | 2 | 95%, 35, 119 | 100%, 13, 16 | 11%, >, > | 100%, 13, 16 |
+| quartic | 3 | 96%, 47, 73 | 100%, 17, 21 | 2%, >, > | 100%, 17, 21 |
+| quartic | 5 | 98%, 68, 81 | 100%, 25, 28 | 0% | 100%, 26, 28 |
+| quartic | 8 | 100%, 96, 120 | 100%, 38, 41 | 0% | 100%, 38, 41 |
+| needle | 1 | 23%, >, > | 5%, >, > | 5%, >, > | 5%, >, > |
+| needle | 2 | 0% | 0% | 0% | 0% |
 | needle | 3 | 0% | 0% | 0% | 0% |
 | needle | 5 | 0% | 0% | 0% | 0% |
 | needle | 8 | 0% | 0% | 0% | 0% |
+| rounded | 2 | 95%, 5, 21 | 100%, 8, 10 | 18%, >, > | 99%, 17, 31 |
+| rounded | 3 | 88%, 13, > | 99%, 11, 20 | 0% | 96%, 25, 141 |
+| rounded | 5 | 80%, 96, > | 94%, 26, 110 | 0% | 75%, 47, > |
+| rounded | 8 | 67%, 159, > | 88%, 50, > | 0% | 65%, 95, > |
+| ripples | 2 | 94%, 5, 12 | 100%, 8, 8 | 5%, >, > | 80%, 17, > |
+| ripples | 3 | 90%, 9, 247 | 99%, 10, 17 | 0% | 56%, 51, > |
+| ripples | 5 | 77%, 73, > | 92%, 26, 175 | 0% | 46%, >, > |
+| ripples | 8 | 64%, 141, > | 90%, 50, 210 | 0% | 24%, >, > |
 
 ### Scaling with magnitude and dimension
 
@@ -1298,52 +1318,53 @@ machine was shared and heavily loaded.
 
 | Bits | Random, 99% | Previous, 99% | Current, 99% | Previous, exact | Current, exact | Previous, ms | Current, ms |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 12%, >, > | 76%, 44, > | 86%, 32, > | 47%, >, > | 78%, 41, > | 0.41 | 0.17 |
-| 64 | 10%, >, > | 69%, 43, > | 85%, 22, > | 27%, >, > | 76%, 39, > | 0.85 | 0.34 |
-| 128 | 9%, >, > | 69%, 40, > | 86%, 22, > | 25%, >, > | 75%, 41, > | 0.97 | 0.51 |
-| 256 | 8%, >, > | 68%, 44, > | 85%, 23, > | 22%, >, > | 74%, 40, > | 1.02 | 0.58 |
-| 1024 | 9%, >, > | 67%, 45, > | 85%, 22, > | 20%, >, > | 74%, 40, > | 2.43 | 1.80 |
-| 4096 | 9%, >, > | 67%, 48, > | 85%, 23, > | 20%, >, > | 73%, 45, > | 99.37 | 47.61 |
-| 16384 | 8%, >, > | 64%, 52, > | 86%, 23, > | 20%, >, > | 72%, 46, > | 841.96 | 590.11 |
+| 8 | 14%, >, > | 75%, 45, > | 87%, 30, > | 40%, >, > | 79%, 42, > | 0.41 | 0.15 |
+| 64 | 11%, >, > | 71%, 40, > | 87%, 22, > | 23%, >, > | 74%, 47, > | 0.81 | 0.36 |
+| 128 | 10%, >, > | 70%, 44, > | 86%, 22, > | 21%, >, > | 73%, 43, > | 0.91 | 0.47 |
+| 256 | 10%, >, > | 69%, 44, > | 86%, 23, > | 20%, >, > | 73%, 47, > | 1.00 | 0.66 |
+| 1024 | 10%, >, > | 70%, 44, > | 86%, 22, > | 18%, >, > | 73%, 47, > | 2.22 | 1.78 |
+| 4096 | 10%, >, > | 68%, 51, > | 86%, 24, > | 18%, >, > | 72%, 47, > | 69.32 | 33.68 |
+| 16384 | 10%, >, > | 67%, 53, > | 85%, 23, > | 17%, >, > | 71%, 47, > | 512.98 | 379.15 |
 
 | Inputs | Random, 99% | Previous, 99% | Current, 99% | Previous, exact | Current, exact | Previous, ms | Current, ms |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 28%, >, > | 78%, 7, > | 88%, 6, > | 49%, >, > | 87%, 8, > | 6.21 | 0.24 |
-| 2 | 13%, >, > | 75%, 21, > | 91%, 14, 171 | 26%, >, > | 85%, 25, > | 2.11 | 0.48 |
-| 3 | 8%, >, > | 72%, 40, > | 88%, 20, > | 23%, >, > | 79%, 38, > | 1.66 | 0.91 |
-| 5 | 2%, >, > | 64%, 76, > | 84%, 41, > | 20%, >, > | 68%, 75, > | 1.10 | 1.87 |
-| 8 | 0%, >, > | 57%, 120, > | 76%, 73, > | 18%, >, > | 57%, 141, > | 1.22 | 3.31 |
+| 1 | 30%, >, > | 78%, 7, > | 89%, 6, > | 45%, >, > | 88%, 8, > | 6.89 | 0.24 |
+| 2 | 16%, >, > | 76%, 14, > | 93%, 13, 98 | 24%, >, > | 87%, 24, > | 2.03 | 0.41 |
+| 3 | 11%, >, > | 74%, 36, > | 89%, 20, > | 20%, >, > | 78%, 38, > | 1.50 | 1.03 |
+| 5 | 3%, >, > | 66%, 77, > | 85%, 39, > | 17%, >, > | 66%, 66, > | 1.22 | 1.86 |
+| 8 | 0%, >, > | 59%, 132, > | 76%, 71, > | 16%, >, > | 55%, 157, > | 1.26 | 3.64 |
 
 ### Costs without a minimum
 
 A cost that falls forever never satisfies the search, so its numbers keep
-growing. A 256-call search then took 0.02 to 1.1 seconds, with a median of
-0.4, mostly for arithmetic with 100,000-bit numbers. The median for 1,024-bit
+growing. A 256-call search then took 0.02 to 0.7 seconds, with a median of
+0.3, mostly for arithmetic with 100,000-bit numbers. The median for 1,024-bit
 instances with a minimum was 2 ms. All 420 of these runs were flagged in
-`unbounded_evidence`. So were 5 of the 5,124 instances that do have a minimum,
-all in `valley` and `parabola`, so treat the flag as a hint. The table shows
+`unbounded_evidence`. So were 13 of the 5,796 instances that do have a minimum,
+in `valley`, `parabola`, `crossed`, `rounded` and `ripples`, so treat the flag
+as a hint. The table shows
 two of seven widths and three of five dimensions.
 
 | Bits | Dimensions | Search | Median bits of the best cost | Flagged | Median ms |
 | ---: | ---: | --- | ---: | ---: | ---: |
-| 64 | 1 | Random | 30522 | 0/12 | 0.5 |
-| 64 | 1 | Previous | 15942 | 0/12 | 19.7 |
-| 64 | 1 | Current | 123941 | 12/12 | 191.8 |
-| 64 | 3 | Random | 31922 | 0/12 | 1.2 |
-| 64 | 3 | Previous | 3930 | 0/12 | 0.6 |
-| 64 | 3 | Current | 98870 | 12/12 | 381.9 |
-| 64 | 8 | Random | 32353 | 0/12 | 4.3 |
-| 64 | 8 | Previous | 1466 | 0/12 | 0.6 |
-| 64 | 8 | Current | 91196 | 12/12 | 670.3 |
-| 16384 | 1 | Random | 30122 | 0/12 | 0.4 |
-| 16384 | 1 | Previous | 20353 | 0/12 | 85.2 |
-| 16384 | 1 | Current | 128745 | 12/12 | 225.1 |
-| 16384 | 3 | Random | 32454 | 0/12 | 21.0 |
-| 16384 | 3 | Previous | 20488 | 0/12 | 21.1 |
-| 16384 | 3 | Current | 103665 | 12/12 | 534.9 |
-| 16384 | 8 | Random | 32476 | 0/12 | 3.9 |
-| 16384 | 8 | Previous | 17791 | 0/12 | 4.0 |
-| 16384 | 8 | Current | 95989 | 12/12 | 476.4 |
+| 64 | 1 | Random | 30827 | 0/12 | 0.5 |
+| 64 | 1 | Previous | 16066 | 0/12 | 7.4 |
+| 64 | 1 | Current | 123941 | 12/12 | 180.2 |
+| 64 | 3 | Random | 31898 | 0/12 | 1.2 |
+| 64 | 3 | Previous | 3846 | 0/12 | 0.7 |
+| 64 | 3 | Current | 98870 | 12/12 | 329.9 |
+| 64 | 8 | Random | 32558 | 0/12 | 10.2 |
+| 64 | 8 | Previous | 1225 | 0/12 | 0.6 |
+| 64 | 8 | Current | 91196 | 12/12 | 519.8 |
+| 16384 | 1 | Random | 31850 | 0/12 | 0.4 |
+| 16384 | 1 | Previous | 28451 | 0/12 | 60.2 |
+| 16384 | 1 | Current | 128746 | 12/12 | 77.0 |
+| 16384 | 3 | Random | 32172 | 0/12 | 1.4 |
+| 16384 | 3 | Previous | 20486 | 0/12 | 3.3 |
+| 16384 | 3 | Current | 103408 | 12/12 | 281.3 |
+| 16384 | 8 | Random | 32383 | 0/12 | 3.4 |
+| 16384 | 8 | Previous | 16390 | 0/12 | 3.8 |
+| 16384 | 8 | Current | 95734 | 12/12 | 516.3 |
 
 ### Whole commands
 
@@ -1353,43 +1374,43 @@ the first row shows alone. Prefer the CPU time, since the machine was busy.
 
 | Objective | Search | Minimum reached | Calls | Widest input, bits | CPU s | Elapsed s | Peak MiB |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| (checks only) | current | - | 1 | 0 | 0.04 | 0.31 | 18 |
-| (checks only) | previous | - | 1 | 0 | 0.05 | 0.55 | 17 |
-| `bowl_64` | current | yes | 4 | 64 | 0.04 | 0.44 | 17 |
-| `bowl_64` | previous | yes | 4 | 64 | 0.04 | 0.48 | 17 |
-| `distance_64` | current | yes | 3 | 64 | 0.04 | 0.35 | 18 |
-| `distance_64` | previous | yes | 10 | 128 | 0.04 | 0.45 | 18 |
-| `steps_64` | current | yes | 18 | 64 | 0.04 | 0.32 | 17 |
-| `steps_64` | previous | yes | 225 | 120 | 0.08 | 1.31 | 18 |
-| `ridge_64` | current | yes | 22 | 69 | 0.05 | 0.56 | 18 |
-| `ridge_64` | previous | no | 256 | 132 | 0.08 | 1.40 | 18 |
-| `bowl_1024` | current | yes | 4 | 1024 | 0.04 | 0.41 | 18 |
-| `bowl_1024` | previous | yes | 4 | 1024 | 0.04 | 0.24 | 18 |
-| `distance_1024` | current | yes | 3 | 1024 | 0.04 | 0.29 | 17 |
-| `distance_1024` | previous | yes | 6 | 1088 | 0.04 | 0.23 | 17 |
-| `steps_1024` | current | yes | 20 | 1024 | 0.04 | 0.26 | 17 |
-| `steps_1024` | previous | no | 256 | 1080 | 0.08 | 0.79 | 18 |
-| `ridge_1024` | current | yes | 22 | 1027 | 0.05 | 0.42 | 17 |
-| `ridge_1024` | previous | no | 256 | 1089 | 0.08 | 0.60 | 18 |
-| `bowl_16384` | current | yes | 4 | 16384 | 0.05 | 0.50 | 18 |
-| `bowl_16384` | previous | yes | 4 | 16384 | 0.05 | 0.36 | 17 |
-| `distance_16384` | current | yes | 3 | 16384 | 0.04 | 0.30 | 17 |
-| `distance_16384` | previous | yes | 6 | 16448 | 0.03 | 0.30 | 17 |
-| `steps_16384` | current | yes | 20 | 16384 | 0.10 | 0.88 | 18 |
-| `steps_16384` | previous | no | 256 | 10616 | 0.14 | 1.78 | 24 |
-| `ridge_16384` | current | yes | 22 | 16389 | 0.06 | 0.57 | 19 |
-| `ridge_16384` | previous | no | 256 | 16449 | 1.29 | 13.70 | 36 |
-| `endless` | current | - | 256 | 102501 | 0.87 | 8.91 | 95 |
-| `endless` | previous | - | 256 | 5824 | 0.11 | 1.65 | 20 |
-| `needle` | current | no | 256 | 24605 | 0.10 | 1.33 | 23 |
-| `needle` | previous | no | 256 | 34 | 0.08 | 1.00 | 18 |
+| (checks only) | current | - | 1 | 0 | 0.04 | 0.10 | 18 |
+| (checks only) | previous | - | 1 | 0 | 0.04 | 0.15 | 17 |
+| `bowl_64` | current | yes | 4 | 64 | 0.04 | 0.20 | 18 |
+| `bowl_64` | previous | yes | 4 | 64 | 0.04 | 0.14 | 17 |
+| `distance_64` | current | yes | 3 | 64 | 0.04 | 0.15 | 18 |
+| `distance_64` | previous | yes | 10 | 128 | 0.04 | 0.18 | 17 |
+| `steps_64` | current | yes | 18 | 64 | 0.04 | 0.12 | 18 |
+| `steps_64` | previous | yes | 225 | 120 | 0.06 | 0.19 | 17 |
+| `ridge_64` | current | yes | 24 | 70 | 0.05 | 0.07 | 18 |
+| `ridge_64` | previous | no | 256 | 132 | 0.06 | 0.47 | 18 |
+| `bowl_1024` | current | yes | 4 | 1024 | 0.04 | 0.14 | 18 |
+| `bowl_1024` | previous | yes | 4 | 1024 | 0.05 | 0.21 | 18 |
+| `distance_1024` | current | yes | 3 | 1024 | 0.04 | 0.08 | 17 |
+| `distance_1024` | previous | yes | 6 | 1088 | 0.04 | 0.07 | 17 |
+| `steps_1024` | current | yes | 20 | 1024 | 0.04 | 0.09 | 18 |
+| `steps_1024` | previous | no | 256 | 1080 | 0.07 | 0.19 | 18 |
+| `ridge_1024` | current | yes | 24 | 1028 | 0.04 | 0.03 | 18 |
+| `ridge_1024` | previous | no | 256 | 1089 | 0.08 | 0.31 | 19 |
+| `bowl_16384` | current | yes | 4 | 16384 | 0.05 | 0.07 | 18 |
+| `bowl_16384` | previous | yes | 4 | 16384 | 0.04 | 0.08 | 17 |
+| `distance_16384` | current | yes | 3 | 16384 | 0.04 | 0.11 | 17 |
+| `distance_16384` | previous | yes | 6 | 16448 | 0.03 | 0.11 | 17 |
+| `steps_16384` | current | yes | 20 | 16384 | 0.10 | 0.41 | 19 |
+| `steps_16384` | previous | no | 256 | 10616 | 0.11 | 0.44 | 24 |
+| `ridge_16384` | current | yes | 24 | 16390 | 0.06 | 0.14 | 19 |
+| `ridge_16384` | previous | no | 256 | 16449 | 1.25 | 8.93 | 36 |
+| `endless` | current | - | 256 | 102501 | 0.89 | 5.41 | 95 |
+| `endless` | previous | - | 256 | 5824 | 0.07 | 0.25 | 20 |
+| `needle` | current | no | 256 | 24605 | 0.09 | 0.35 | 24 |
+| `needle` | previous | no | 256 | 34 | 0.06 | 0.25 | 18 |
 
 ### Guides
 
 A *displaced* guide is the same cost with each input moved by up to 1/64 of
 the largest magnitude. An *unrelated* guide belongs to another instance of the
 family, and a *negated* guide points away from the minimum. These runs use
-1,584 instances of 64 and 1,024 bits. Calls to the guide are not counted.
+1,656 instances of 64 and 1,024 bits. Calls to the guide are not counted.
 
 | Family | Threshold | No guide | Displaced | Unrelated | Negated |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -1397,39 +1418,41 @@ family, and a *negated* guide points away from the minimum. These runs use
 | quadratic | exact | 100%, 8, 18 | 100%, 9, 19 | 100%, 9, 19 | 100%, 8, 18 |
 | distance | 99% | 100%, 8, 18 | 100%, 7, 19 | 100%, 9, 19 | 100%, 8, 18 |
 | distance | exact | 100%, 8, 18 | 100%, 9, 19 | 100%, 9, 19 | 100%, 8, 18 |
-| asymmetric | 99% | 100%, 18, 39 | 100%, 8, 38 | 100%, 20, 40 | 100%, 19, 39 |
-| asymmetric | exact | 100%, 18, 39 | 100%, 20, 40 | 100%, 20, 40 | 100%, 19, 39 |
-| kinks | 99% | 100%, 29, 71 | 100%, 2, 41 | 100%, 30, 74 | 100%, 30, 72 |
-| kinks | exact | 100%, 38, 90 | 99%, 26, 73 | 100%, 38, 90 | 100%, 38, 90 |
+| asymmetric | 99% | 100%, 21, 42 | 100%, 7, 41 | 100%, 22, 43 | 100%, 21, 42 |
+| asymmetric | exact | 100%, 21, 42 | 100%, 21, 43 | 100%, 22, 43 | 100%, 21, 42 |
+| kinks | 99% | 100%, 31, 76 | 100%, 4, 33 | 100%, 30, 75 | 100%, 31, 76 |
+| kinks | exact | 100%, 38, 89 | 100%, 29, 77 | 100%, 39, 87 | 100%, 39, 89 |
 | waves | 99% | 100%, 9, 19 | 100%, 2, 2 | 100%, 10, 20 | 100%, 9, 19 |
-| waves | exact | 40%, >, > | 32%, >, > | 34%, >, > | 35%, >, > |
-| rotated | 99% | 100%, 14, 47 | 100%, 2, 6 | 100%, 15, 48 | 100%, 15, 48 |
-| rotated | exact | 100%, 23, 47 | 100%, 13, 48 | 100%, 24, 48 | 100%, 23, 48 |
-| crossed | 99% | 97%, 52, 193 | 99%, 25, 104 | 97%, 53, 196 | 97%, 53, 193 |
-| crossed | exact | 97%, 58, 202 | 97%, 66, 211 | 97%, 59, 205 | 97%, 59, 202 |
-| valley | 99% | 92%, 54, 235 | 99%, 2, 6 | 90%, 45, > | 92%, 54, 235 |
-| valley | exact | 59%, 193, > | 86%, 86, > | 64%, 176, > | 59%, 194, > |
-| parabola | 99% | 67%, 53, > | 72%, 2, > | 76%, 2, > | 67%, 53, > |
-| parabola | exact | 33%, >, > | 39%, >, > | 35%, >, > | 32%, >, > |
-| steps | 99% | 82%, 106, > | 89%, 2, > | 81%, 85, > | 81%, 106, > |
-| steps | exact | 75%, 109, > | 75%, 16, > | 75%, 100, > | 75%, 110, > |
-| penalty | 99% | 73%, 116, > | 91%, 17, 173 | 73%, 79, > | 74%, 117, > |
-| penalty | exact | 66%, 141, > | 80%, 39, > | 65%, 131, > | 62%, 162, > |
-| quartic | 99% | 100%, 17, 37 | 100%, 2, 2 | 100%, 18, 38 | 100%, 17, 38 |
-| quartic | exact | 100%, 17, 38 | 100%, 18, 39 | 100%, 18, 39 | 100%, 17, 38 |
+| waves | exact | 34%, >, > | 31%, >, > | 31%, >, > | 35%, >, > |
+| rotated | 99% | 100%, 17, 47 | 100%, 2, 5 | 100%, 18, 48 | 100%, 18, 48 |
+| rotated | exact | 100%, 23, 47 | 100%, 13, 48 | 99%, 24, 48 | 100%, 23, 48 |
+| crossed | 99% | 97%, 54, 189 | 100%, 25, 104 | 98%, 55, 190 | 97%, 55, 190 |
+| crossed | exact | 96%, 60, 198 | 99%, 61, 200 | 97%, 61, 199 | 96%, 61, 199 |
+| valley | 99% | 93%, 44, 221 | 100%, 2, 2 | 91%, 45, 237 | 93%, 44, 221 |
+| valley | exact | 65%, 153, > | 86%, 86, > | 66%, 159, > | 65%, 153, > |
+| parabola | 99% | 66%, 44, > | 72%, 2, > | 72%, 2, > | 66%, 45, > |
+| parabola | exact | 33%, >, > | 40%, >, > | 26%, >, > | 32%, >, > |
+| steps | 99% | 79%, 100, > | 95%, 2, 149 | 78%, 93, > | 79%, 100, > |
+| steps | exact | 75%, 103, > | 81%, 13, > | 72%, 104, > | 75%, 103, > |
+| penalty | 99% | 75%, 108, > | 94%, 34, 171 | 78%, 102, > | 72%, 121, > |
+| penalty | exact | 62%, 163, > | 82%, 52, > | 62%, 154, > | 62%, 166, > |
+| quartic | 99% | 100%, 17, 38 | 100%, 2, 2 | 100%, 18, 39 | 100%, 17, 38 |
+| quartic | exact | 100%, 17, 38 | 100%, 18, 38 | 100%, 18, 39 | 100%, 18, 38 |
 | needle | 99% | 0% | 0% | 0% | 0% |
 | needle | exact | 0% | 0% | 0% | 0% |
+| rounded | 99% | 99%, 18, 62 | 100%, 2, 6 | 98%, 19, 132 | 99%, 18, 62 |
+| rounded | exact | 88%, 47, > | 100%, 32, 96 | 85%, 48, > | 88%, 47, > |
+| ripples | 99% | 94%, 15, 117 | 98%, 2, 8 | 93%, 16, 118 | 94%, 16, 117 |
+| ripples | exact | 46%, >, > | 62%, 50, > | 49%, >, > | 45%, >, > |
 
 A close guide helps most when the goal is a good input rather than the exact
-minimum. For exact minima it saves calls on `penalty`, `valley`, `steps` and
-`kinks`. It costs successes on `waves`. With one input, the exact success
-rate falls from 96% to 67%. Unrelated and negated guides change most results
-by a few calls. The worst loss is `penalty` with three inputs, where a
-negated guide lowers the exact success rate from 88% to 71% of 24 instances.
-Part of that is chance. In an earlier version on the tuning instances,
-another random seed alone moved the unguided rate between 67% and 83%. With
-up to 1,024 calls to these cheap guides, the median search took 0.05 to 2
-seconds.
+minimum. For exact minima it saves calls on `valley`, `steps`, `penalty`,
+`rounded`, `ripples` and `kinks`. It costs a few successes on `waves`.
+Unrelated and negated guides change most results by a few calls. The worst
+losses come from unrelated guides, which lower the exact success rate of
+`parabola` with two inputs from 88% to 67% and of `waves` with one input from
+83% to 62% of 24 instances. Part of that is chance. With up to 1,024 calls to
+these cheap guides, the median search took 0.03 to 0.4 seconds.
 
 ### Is it worth fitting a guide?
 
@@ -1445,32 +1468,32 @@ column counts the guides fitted to 16 and to 64 rows.
 
 | Family | Runs | Threshold | Default | Exact | 16 rows, search only | 16 rows, with training | 64 rows, search only | 64 rows, with training | Guides fitted |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| quadratic | 24 | 99% | 100%, 18 | 100%, 7 | 100%, 8 | 100%, 24 | 100%, 7 | 100%, 71 | 24, 11 |
-| quadratic | 24 | exact | 100%, 24 | 100%, 67 | 100%, 62 | 100%, 78 | 100%, 67 | 100%, 131 | 24, 11 |
-| distance | 24 | 99% | 100%, 10 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 2 | 100%, 66 | 24, 22 |
-| distance | 24 | exact | 100%, 10 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 7 | 100%, 71 | 24, 22 |
-| asymmetric | 24 | 99% | 96%, 41 | 100%, 15 | 100%, 15 | 100%, 31 | 100%, 2 | 100%, 66 | 24, 22 |
-| asymmetric | 24 | exact | 46%, > | 100%, 15 | 100%, 16 | 100%, 32 | 100%, 15 | 100%, 79 | 24, 22 |
-| waves | 24 | 99% | 100%, 24 | 100%, 19 | 100%, 16 | 100%, 27 | 100%, 19 | 100%, 82 | 24, 9 |
-| waves | 24 | exact | 67%, 104 | 96%, 41 | 100%, 41 | 96%, 57 | 96%, 37 | 96%, 101 | 24, 9 |
-| steps | 24 | 99% | 100%, 10 | 100%, 29 | 100%, 34 | 100%, 50 | 100%, 2 | 100%, 66 | 23, 22 |
-| steps | 24 | exact | 100%, 10 | 100%, 29 | 100%, 34 | 100%, 50 | 100%, 2 | 100%, 66 | 23, 22 |
-| penalty | 24 | 99% | 100%, 10 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
-| penalty | 24 | exact | 92%, 10 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
-| rotated | 16 | 99% | 100%, 44 | 56%, 97 | 56%, 245 | 44%, > | 69%, 52 | 69%, 103 | 15, 3 |
-| rotated | 16 | exact | 6%, > | 12%, > | 19%, > | 19%, > | 19%, > | 12%, > | 15, 3 |
-| crossed | 16 | 99% | 56%, 143 | 100%, 19 | 100%, 28 | 100%, 44 | 100%, 23 | 100%, 87 | 16, 12 |
-| crossed | 16 | exact | 0%, > | 100%, 22 | 100%, 32 | 100%, 48 | 100%, 32 | 100%, 96 | 16, 12 |
-| parabola | 16 | 99% | 88%, 46 | 69%, 62 | 75%, 48 | 75%, 64 | 62%, 99 | 62%, 163 | 16, 3 |
-| parabola | 16 | exact | 62%, 133 | 75%, 77 | 88%, 61 | 88%, 77 | 69%, 77 | 69%, 141 | 16, 3 |
+| quadratic | 24 | 99% | 100%, 11 | 100%, 7 | 100%, 8 | 100%, 24 | 100%, 7 | 100%, 71 | 24, 11 |
+| quadratic | 24 | exact | 92%, 68 | 100%, 13 | 100%, 13 | 100%, 29 | 100%, 13 | 100%, 77 | 24, 11 |
+| distance | 24 | 99% | 100%, 18 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 2 | 100%, 66 | 24, 22 |
+| distance | 24 | exact | 83%, 22 | 100%, 6 | 100%, 7 | 100%, 23 | 100%, 7 | 100%, 71 | 24, 22 |
+| asymmetric | 24 | 99% | 96%, 40 | 100%, 17 | 100%, 16 | 100%, 32 | 100%, 2 | 100%, 66 | 24, 22 |
+| asymmetric | 24 | exact | 42%, > | 100%, 17 | 100%, 18 | 100%, 34 | 100%, 18 | 100%, 82 | 24, 22 |
+| waves | 24 | 99% | 100%, 11 | 100%, 13 | 100%, 11 | 100%, 27 | 100%, 13 | 100%, 77 | 24, 9 |
+| waves | 24 | exact | 33%, > | 96%, 43 | 100%, 41 | 100%, 57 | 96%, 31 | 96%, 95 | 24, 9 |
+| steps | 24 | 99% | 100%, 19 | 100%, 29 | 100%, 36 | 100%, 52 | 100%, 2 | 100%, 66 | 23, 22 |
+| steps | 24 | exact | 100%, 19 | 100%, 29 | 100%, 36 | 100%, 52 | 100%, 2 | 100%, 66 | 23, 22 |
+| penalty | 24 | 99% | 96%, 26 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
+| penalty | 24 | exact | 67%, 44 | 100%, 6 | 100%, 9 | 100%, 25 | 100%, 9 | 100%, 73 | 24, 17 |
+| rotated | 16 | 99% | 100%, 21 | 100%, 13 | 100%, 15 | 100%, 31 | 100%, 13 | 100%, 77 | 15, 3 |
+| rotated | 16 | exact | 88%, 92 | 100%, 14 | 100%, 15 | 100%, 31 | 100%, 14 | 100%, 78 | 15, 3 |
+| crossed | 16 | 99% | 69%, 101 | 100%, 21 | 100%, 30 | 100%, 46 | 100%, 28 | 100%, 92 | 16, 12 |
+| crossed | 16 | exact | 6%, > | 100%, 24 | 100%, 34 | 100%, 50 | 94%, 34 | 88%, 98 | 16, 12 |
+| parabola | 16 | 99% | 75%, 61 | 75%, 66 | 75%, 46 | 75%, 62 | 69%, 66 | 69%, 130 | 16, 3 |
+| parabola | 16 | exact | 25%, > | 75%, 81 | 81%, 63 | 81%, 79 | 69%, 81 | 69%, 145 | 16, 3 |
 | needle | 24 | 99% | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 24, 24 |
 | needle | 24 | exact | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 0%, > | 24, 24 |
-| all | 216 | 99% | 84%, 23 | 83%, 18 | 84%, 20 | 83%, 35 | 84%, 9 | 84%, 73 | 214, 145 |
-| all | 216 | exact | 61%, 55 | 80%, 31 | 82%, 33 | 81%, 49 | 80%, 27 | 80%, 91 | 214, 145 |
+| all | 216 | 99% | 84%, 26 | 87%, 17 | 87%, 18 | 87%, 34 | 87%, 10 | 87%, 73 | 214, 145 |
+| all | 216 | exact | 55%, 150 | 87%, 18 | 88%, 20 | 88%, 36 | 86%, 18 | 85%, 82 | 214, 145 |
 
-* **With training included, no family needs fewer median calls.** The
-  closest is the exact minimum of `parabola`, with an equal median and 14
-  instead of 12 hits in 16 runs.
+* **With training included, only `parabola` needs fewer median calls**, and
+  only with 16 rows: 62 instead of 66 for the 99% level and 79 instead of 81
+  for the exact minimum, in 16 runs.
 * If the training data already exists, a guide from 64 rows lowers the
   median for the 99% level of `distance`, `asymmetric` and `steps` to 2
   calls. It also does so for the exact minimum of `steps`. A guide from 16
@@ -1480,13 +1503,12 @@ column counts the guides fitted to 16 and to 64 rows.
   not close. The tolerance was 5% of the true cost range, which users rarely
   know. With a looser one the fit can return a constant, which is useless
   as a guide.
-* For machine integers, `--guide` also gives up the default search, which is
-  better on some of these costs. It needs 10 calls for `steps` where the
-  exact search needs 29. It solves every `rotated` instance to 99%, and the
-  exact search only 56%. That cost is rounded, which hides its quadratic
-  shape from exact differences.
-* In this version `learn --item` accepts inputs and outputs of up to 32
-  bits, so fitted guides for `BigInt` objectives were not measured.
+* For machine integers, `--guide` also gives up the default search, which
+  needs 19 calls for `steps` where the exact search needs 29.
+* These instances were also used to read an earlier version, so unlike the
+  tables above they are not a fresh sample. They cover `i16` inputs only. The
+  [walkthrough](../examples/learn-bigint/README.md) fits and uses a guide for
+  one `BigInt` objective.
 
 ### Candidate lists
 
@@ -1496,28 +1518,30 @@ Rows with several features use the same ranking as before.
 
 | Family | Inputs | Previous, 99% | Current, 99% | Previous, exact | Current, exact |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| quadratic | 1 | 100%, 6, 12 | 100%, 4, 4 | 100%, 22, 24 | 100%, 4, 4 |
-| quadratic | 3 | 92%, 34, 62 | 92%, 34, 62 | 79%, 48, > | 79%, 48, > |
-| distance | 1 | 100%, 15, 19 | 100%, 3, 7 | 100%, 19, 27 | 100%, 4, 7 |
-| distance | 3 | 75%, 43, > | 75%, 43, > | 71%, 47, > | 71%, 47, > |
-| asymmetric | 1 | 100%, 14, 22 | 100%, 3, 8 | 100%, 20, 23 | 100%, 3, 8 |
-| asymmetric | 3 | 67%, 48, > | 67%, 48, > | 67%, 50, > | 67%, 50, > |
-| kinks | 1 | 96%, 11, 19 | 100%, 8, 14 | 96%, 20, 27 | 100%, 12, 18 |
-| kinks | 3 | 79%, 43, > | 79%, 43, > | 71%, 51, > | 71%, 51, > |
-| waves | 1 | 100%, 10, 18 | 100%, 6, 6 | 100%, 20, 24 | 100%, 6, 6 |
-| waves | 3 | 100%, 34, 50 | 100%, 34, 50 | 88%, 46, > | 88%, 46, > |
-| rotated | 3 | 96%, 14, 44 | 96%, 14, 44 | 21%, >, > | 21%, >, > |
-| crossed | 3 | 83%, 44, > | 83%, 44, > | 79%, 44, > | 79%, 44, > |
-| valley | 3 | 96%, 32, 62 | 96%, 32, 62 | 54%, 63, > | 54%, 63, > |
-| parabola | 3 | 96%, 10, 24 | 96%, 10, 24 | 12%, >, > | 12%, >, > |
-| steps | 1 | 100%, 11, 19 | 100%, 8, 14 | 100%, 14, 22 | 100%, 8, 14 |
+| quadratic | 1 | 100%, 8, 14 | 100%, 4, 4 | 100%, 19, 24 | 100%, 4, 4 |
+| quadratic | 3 | 100%, 35, 56 | 100%, 35, 56 | 92%, 46, 60 | 92%, 46, 60 |
+| distance | 1 | 100%, 15, 19 | 100%, 3, 7 | 100%, 22, 26 | 100%, 3, 7 |
+| distance | 3 | 79%, 46, > | 79%, 46, > | 71%, 51, > | 71%, 51, > |
+| asymmetric | 1 | 100%, 15, 22 | 100%, 3, 8 | 100%, 22, 26 | 100%, 3, 8 |
+| asymmetric | 3 | 62%, 51, > | 62%, 51, > | 62%, 56, > | 62%, 56, > |
+| kinks | 1 | 100%, 10, 16 | 100%, 7, 14 | 100%, 19, 24 | 100%, 12, 18 |
+| kinks | 3 | 83%, 48, > | 83%, 48, > | 62%, 51, > | 62%, 51, > |
+| waves | 1 | 100%, 7, 16 | 100%, 6, 6 | 100%, 20, 23 | 100%, 6, 6 |
+| waves | 3 | 100%, 34, 48 | 100%, 34, 48 | 100%, 44, 60 | 100%, 44, 60 |
+| rotated | 3 | 96%, 24, 58 | 96%, 24, 58 | 12%, >, > | 12%, >, > |
+| crossed | 3 | 71%, 47, > | 71%, 47, > | 71%, 50, > | 71%, 50, > |
+| valley | 3 | 96%, 18, 56 | 96%, 18, 56 | 67%, 56, > | 67%, 56, > |
+| parabola | 3 | 96%, 19, 32 | 96%, 19, 32 | 12%, >, > | 12%, >, > |
+| steps | 1 | 100%, 11, 20 | 100%, 7, 13 | 100%, 12, 23 | 100%, 7, 13 |
 | steps | 3 | 79%, 46, > | 79%, 46, > | 79%, 46, > | 79%, 46, > |
-| penalty | 1 | 88%, 15, > | 88%, 12, > | 79%, 23, > | 83%, 19, > |
-| penalty | 3 | 42%, >, > | 42%, >, > | 38%, >, > | 38%, >, > |
-| quartic | 1 | 100%, 5, 8 | 100%, 6, 6 | 100%, 20, 24 | 100%, 6, 6 |
-| quartic | 3 | 100%, 12, 28 | 100%, 12, 28 | 92%, 43, 64 | 92%, 43, 64 |
-| needle | 1 | 38%, >, > | 33%, >, > | 38%, >, > | 33%, >, > |
+| penalty | 1 | 92%, 14, 39 | 96%, 11, 50 | 92%, 20, 47 | 88%, 14, > |
+| penalty | 3 | 54%, 56, > | 54%, 56, > | 46%, >, > | 46%, >, > |
+| quartic | 1 | 100%, 3, 12 | 100%, 6, 6 | 100%, 20, 23 | 100%, 6, 6 |
+| quartic | 3 | 100%, 19, 32 | 100%, 19, 32 | 71%, 54, > | 71%, 54, > |
+| needle | 1 | 38%, >, > | 42%, >, > | 38%, >, > | 42%, >, > |
 | needle | 3 | 100%, 1, 1 | 100%, 1, 1 | 100%, 1, 1 | 100%, 1, 1 |
+| rounded | 3 | 92%, 17, 59 | 92%, 17, 59 | 12%, >, > | 12%, >, > |
+| ripples | 3 | 92%, 19, 62 | 92%, 19, 62 | 21%, >, > | 21%, >, > |
 
 ### Reproduce these tables
 

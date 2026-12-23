@@ -34,6 +34,26 @@ def comparison (op : Compare) (a b : Int) : Prop :=
 theorem comparison_correct (op : Compare) (a b : Int) : GroundSource.compare op a b = true ↔ comparison op a b := by
   cases op <;> simp [GroundSource.compare,comparison]
 
+def bigArith : BigNumber → Int → Int → Int
+  | .add,a,b => a+b | .sub,a,b => a-b | .mul,a,b => a*b | .div,a,b => a/b | .mod,a,b => a%b
+
+/-- Folding an arbitrary-precision example uses unbounded integers. It refuses
+a zero divisor and keeps the Euclidean quotient and remainder of the prelude. -/
+theorem big_arithmetic (op : BigNumber) (a b v : Int) (ok : bigNumber op a b=some v) :
+    bigArith op a b=v := by
+  cases op <;> simp only [bigNumber] at ok
+  all_goals first | exact Option.some.inj ok | skip
+  all_goals
+    split at ok
+    · contradiction
+    · exact Option.some.inj ok
+
+def bigComparison : BigRelation → Int → Int → Prop
+  | .eq,a,b => a=b | .ne,a,b => a≠b | .lt,a,b => a<b | .le,a,b => a≤b | .gt,a,b => a>b | .ge,a,b => a≥b
+theorem big_comparison (op : BigRelation) (a b : Int) :
+    bigRelation op a b=true ↔ bigComparison op a b := by
+  cases op <;> simp [bigRelation,bigComparison]
+
 /-- A host conversion to usize can fail for an enormous positive Int.
 If the sequence length fits the host, that index is already out of range. -/
 def hostIndex (capacity : Nat) (i : Int) : Option Nat :=

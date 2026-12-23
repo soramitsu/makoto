@@ -41,7 +41,8 @@ def require(ok, message):
 def corpus():
     cases = ["()", "bool", "usize", "Empty", "Entry", "Node", "Tag", "Mixed", "Payload", "Count",
              "Vec<u8>", "Box<Node>", "Shared<u8>", "Option<Box<Node>>", "Option<Shared<u8>>",
-             "Option<Option<Box<Node>>>", "Option<Option<Shared<u8>>>", "[u128; 0]", "[u8; 65535]"]
+             "Option<Option<Box<Node>>>", "Option<Option<Shared<u8>>>", "[u128; 0]", "[u8; 65535]",
+             "BigInt", "BigUint", "Option<BigInt>", "[BigUint; 3]", "Vec<BigInt>", "Total", "Option<Total>"]
     declarations = [DECLARATIONS]
     for width in (8, 16, 32, 64, 128):
         ty = f"u{width}"
@@ -54,6 +55,8 @@ def corpus():
             cases.extend([name, f"[{name}; 3]", f"Option<{name}>"])
     for t in ("Mixed", "Payload", "Entry", "Node", "Count", "Option<Box<Node>>", "Option<Vec<u8>>"):
         cases.extend([f"Option<{t}>", f"[{t}; 2]", f"Vec<{t}>"])
+    # Last, so that the type indices in controls() stay the same.
+    declarations.append("struct Total { exact: bool, sum: BigInt, count: BigUint }")
     cases = list(dict.fromkeys(cases))
     body = ["fn main() -> u8 uses alloc, io {"]
     for i, t in enumerate(cases):
@@ -153,6 +156,8 @@ def spelling(program, ty):
     """Keep distinctions that disappear at the ABI, including refinements and pointer options."""
     if ty in ("Unit", "Bool"):
         return "()" if ty == "Unit" else "bool"
+    if ty in ("BigInt", "BigUint"):
+        return ty
     (kind, value), = ty.items()
     if kind == "Int":
         return value.lower()
@@ -177,6 +182,8 @@ def c_name(program, ty):
     ty = base(program, ty)
     if ty in ("Unit", "Bool"):
         return "mk_unit" if ty == "Unit" else "uint8_t"
+    if ty in ("BigInt", "BigUint"):
+        return "mk_big"
     (kind, value), = ty.items()
     if kind == "Int":
         bits = INTS[value]
@@ -266,6 +273,8 @@ class Graph:
         self.active.add(key)
         if ty in ("Unit", "Bool"):
             op, children = "leaf", ty.lower()
+        elif ty in ("BigInt", "BigUint"):
+            op, children = "leaf", "big"
         else:
             require(isinstance(ty, dict) and len(ty) == 1, f"invalid type {ty}")
             (kind, value), = ty.items()
@@ -367,7 +376,7 @@ def sources():
     byte_reserve.review("layout", (src / "makoto-interp/src/layout.rs").read_text().partition("#[cfg(test)]")[0])
     for path, start, end, expected in [
         ("makoto-cgen/src/layout.rs", "    fn define(", "    fn scalar_name(",
-         "70d0102eba0823279ba8c8d7ce3d32ee123bb590e542d83835aa598acaff989d"),
+         "5e5f3c44d1d19b0a209866a000bcc6b23b287c2eb3e06cc6498b8b71502f8d7a"),
         ("makoto-core/src/ty.rs", "    pub fn bits(", "\n    }",
          "681777d65c44d2cd792a181baddfb936a0d28ca58af0b5d574d7d5c8718d7928"),
         ("makoto-core/src/ty.rs", "    pub fn base<'a>", "\n    }",
@@ -394,6 +403,7 @@ def controls(work, generated, linked):
          "mk_a1_uint8_t f0; uint8_t f2; uint64_t f1;"),
         ("Option<Option<Box<Node>>>", "uint8_t tag; mk_box_mk_s3 value;",
          "uint8_t tag; mk_box_mk_s3 value; uint8_t extra;"),
+        ("Total", "uint8_t f0; mk_big f1; mk_big f2;", "uint8_t f0; mk_big f1; mk_big f2; uint8_t extra;"),
     ]
     for label, before, after in edits:
         require(release.count(before) == 1, f"review C control for {label}")
@@ -402,6 +412,17 @@ def controls(work, generated, linked):
         i = labels.index(label)
         measured, = c_layouts(work, changed, [names[i]])
         require(measured != observed[i], f"unchanged layout after mutation of {label}")
+    # BigInt and BigUint share one C type. Only the source labels tell them apart.
+    i, j = labels.index("BigInt"), labels.index("BigUint")
+    require(names[i] == names[j] == "mk_big", "review the shared big integer representation")
+    swapped = types.copy()
+    swapped[i], swapped[j] = swapped[j], swapped[i]
+    try:
+        check_labels(program, labels, swapped)
+    except ValueError as exc:
+        require(str(exc).startswith("changed source element"), f"unexpected swap failure {exc}")
+    else:
+        raise ValueError("accepted exchanged big integer elements")
     # Unit and Bool are both one byte. Size and alignment alone cannot detect a swap.
     i, j = labels.index("()"), labels.index("bool")
     require(observed[i] == observed[j] and names[i] != names[j], "review equal-size control")
@@ -443,7 +464,7 @@ def controls(work, generated, linked):
         raise ValueError("expanded a by-value cycle")
     finally:
         fields[-1]["ty"] = saved
-    print("Detected four changed C layouts, two changed growth sites, two equal-size type swaps "
+    print("Detected five changed C layouts, two changed growth sites, three equal-size type swaps "
           "and a by-value cycle.", flush=True)
 
 

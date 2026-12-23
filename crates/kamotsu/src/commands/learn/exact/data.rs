@@ -3,9 +3,8 @@
 use super::layout::{range, type_name, wide};
 use makoto_core::{IntTy, Ty};
 use num_bigint::BigInt;
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::IgnoredAny;
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -20,44 +19,84 @@ pub(super) enum Cell {
     Int { value: BigInt, quoted: bool },
 }
 
-pub(super) type Raw = Box<RawValue>;
+/// The original text of one JSON value, checked when it was read. The parser's
+/// own raw values need a feature that also changes how it reads certificates.
+#[derive(Clone)]
+pub(super) struct Raw(Box<str>);
 
-/// A JSON object without repeated keys.
-struct Object(BTreeMap<String, Raw>);
+impl Raw {
+    fn new(text: &str) -> Result<Self, String> {
+        serde_json::from_str::<IgnoredAny>(text).map_err(|e| e.to_string())?;
+        Ok(Self::part(text))
+    }
 
-impl<'de> Deserialize<'de> for Object {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Entries;
-        impl<'de> Visitor<'de> for Entries {
-            type Value = Object;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Object, A::Error> {
-                let mut all = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, Raw>()? {
-                    if all.insert(key.clone(), value).is_some() {
-                        return Err(serde::de::Error::custom(format!("repeated key `{key}`")));
-                    }
+    fn part(text: &str) -> Self {
+        Self(text.trim_matches([' ', '\t', '\n', '\r']).into())
+    }
+
+    fn get(&self) -> &str {
+        &self.0
+    }
+
+    /// The elements or entries between the outer brackets.
+    fn members(&self) -> Vec<Self> {
+        let inner = Self::part(&self.0[1..self.0.len() - 1]);
+        if inner.0.is_empty() {
+            Vec::new()
+        } else {
+            inner.split(b',')
+        }
+    }
+
+    /// Split at a separator outside strings and nested values.
+    fn split(&self, separator: u8) -> Vec<Self> {
+        let (mut parts, mut start, mut depth) = (Vec::new(), 0, 0);
+        let (mut quoted, mut escaped) = (false, false);
+        for (i, byte) in self.0.bytes().enumerate() {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = !quoted,
+                _ if quoted => {}
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                _ if byte == separator && depth == 0 => {
+                    parts.push(Self::part(&self.0[start..i]));
+                    start = i + 1;
                 }
-                Ok(Object(all))
+                _ => {}
             }
         }
-        d.deserialize_map(Entries)
+        parts.push(Self::part(&self.0[start..]));
+        parts
     }
 }
 
-fn starts(raw: &RawValue, byte: u8) -> bool {
+/// The fields of an object without repeated keys.
+fn fields(raw: &Raw) -> Result<BTreeMap<String, Raw>, String> {
+    let mut all = BTreeMap::new();
+    for entry in raw.members() {
+        let [name, value] = <[Raw; 2]>::try_from(entry.split(b':'))
+            .map_err(|_| "expected an object".to_string())?;
+        let key: String = parse(&name)?;
+        if all.insert(key.clone(), value).is_some() {
+            return Err(format!("repeated key `{key}`"));
+        }
+    }
+    Ok(all)
+}
+
+fn starts(raw: &Raw, byte: u8) -> bool {
     raw.get().as_bytes().first() == Some(&byte)
 }
 
-fn parse<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, String> {
+fn parse<'a, T: Deserialize<'a>>(raw: &'a Raw) -> Result<T, String> {
     serde_json::from_str(raw.get()).map_err(|e| e.to_string())
 }
 
-pub(super) fn items(raw: &RawValue) -> Result<Vec<Raw>, String> {
+pub(super) fn items(raw: &Raw) -> Result<Vec<Raw>, String> {
     if starts(raw, b'[') {
-        parse(raw)
+        Ok(raw.members())
     } else {
         Err("expected an array".into())
     }
@@ -71,7 +110,7 @@ fn shown(text: &str) -> String {
     }
 }
 
-pub(super) fn cell(raw: &RawValue) -> Result<Cell, String> {
+pub(super) fn cell(raw: &Raw) -> Result<Cell, String> {
     let text = raw.get();
     let quoted = starts(raw, b'"');
     let digits = match text {
@@ -101,9 +140,9 @@ pub(super) fn cell(raw: &RawValue) -> Result<Cell, String> {
 }
 
 /// A scalar stands for a row with one coordinate.
-fn cells(raw: &RawValue) -> Result<Vec<Cell>, String> {
+fn cells(raw: &Raw) -> Result<Vec<Cell>, String> {
     if starts(raw, b'[') {
-        items(raw)?.iter().map(|x| cell(x)).collect()
+        items(raw)?.iter().map(cell).collect()
     } else {
         Ok(vec![cell(raw)?])
     }
@@ -111,7 +150,7 @@ fn cells(raw: &RawValue) -> Result<Vec<Cell>, String> {
 
 /// Coordinates for declared types. `0` and `1` also stand for booleans, as in
 /// the other input rows that learn accepts.
-pub(super) fn typed(types: &[Ty], raw: &RawValue) -> Result<Vec<BigInt>, String> {
+pub(super) fn typed(types: &[Ty], raw: &Raw) -> Result<Vec<BigInt>, String> {
     let row = cells(raw)?;
     if row.len() != types.len() {
         return Err(format!(
@@ -152,7 +191,9 @@ fn read(path: &Path, flag: &str) -> Result<Raw, String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(format!("{flag} exceeds 16 MiB"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("invalid {flag} JSON: {e}"))
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string());
+    text.and_then(Raw::new)
+        .map_err(|e| format!("invalid {flag} JSON: {e}"))
 }
 
 /// Distinct input rows for functions with these coordinate types.
@@ -177,14 +218,14 @@ pub(super) fn rows(path: &Path, types: &[Ty]) -> Result<Vec<Vec<BigInt>>, String
 }
 
 pub(super) fn row(text: &str, types: &[Ty]) -> Result<Vec<BigInt>, String> {
-    let raw: Raw = serde_json::from_str(text).map_err(|e| format!("invalid --input JSON: {e}"))?;
+    let raw = Raw::new(text).map_err(|e| format!("invalid --input JSON: {e}"))?;
     typed(types, &raw).map_err(|e| format!("--input: {e}"))
 }
 
 /// One `[min, max]` pair per coordinate. `null` leaves a side open.
 pub(super) fn bounds(text: &str, types: &[Ty]) -> Result<Vec<super::Axis>, String> {
     let expected = || "--bounds expects a JSON array of [min, max] pairs".to_string();
-    let raw: Raw = serde_json::from_str(text).map_err(|_| expected())?;
+    let raw = Raw::new(text).map_err(|_| expected())?;
     let pairs = items(&raw).map_err(|_| expected())?;
     if pairs.len() != types.len() {
         return Err(format!("expected {} pairs in --bounds", types.len()));
@@ -198,7 +239,7 @@ pub(super) fn bounds(text: &str, types: &[Ty]) -> Result<Vec<super::Axis>, Strin
             let [low, high] = pair.as_slice() else {
                 return Err(expected());
             };
-            let end = |raw: &RawValue, default: Option<BigInt>| {
+            let end = |raw: &Raw, default: Option<BigInt>| {
                 if raw.get() == "null" {
                     return Ok(default);
                 }
@@ -248,7 +289,7 @@ fn side(raw: &Raw) -> Result<Vec<Raw>, String> {
 
 fn example(raw: &Raw) -> Result<(Vec<Raw>, Vec<Raw>), String> {
     if starts(raw, b'{') {
-        let Object(mut fields) = parse(raw)?;
+        let mut fields = fields(raw)?;
         let mut take = |names: &[&str]| -> Result<Raw, String> {
             let mut found = names.iter().filter_map(|k| fields.remove(*k));
             match (found.next(), found.next()) {
@@ -292,7 +333,7 @@ impl Table {
             digest: digest(DigestKind::Source, raw.get().as_bytes()).to_string(),
         };
         let rows = if starts(&raw, b'{') {
-            let Object(mut fields) = parse(&raw).map_err(fail)?;
+            let mut fields = fields(&raw).map_err(fail)?;
             let types = |e: String| fail(format!("types must be names such as \"BigInt\": {e}"));
             if let Some(names) = fields.remove("input_types") {
                 table.input_types = Some(parse(&names).map_err(types)?);
@@ -461,7 +502,7 @@ struct Column {
 }
 
 impl Column {
-    fn observe(&mut self, raw: &RawValue) -> Result<BigInt, String> {
+    fn observe(&mut self, raw: &Raw) -> Result<BigInt, String> {
         let cell = cell(raw)?;
         let boolean = matches!(cell, Cell::Bool(_));
         if self.boolean.replace(boolean).is_some_and(|b| b != boolean) {
@@ -508,7 +549,53 @@ mod tests {
     use super::*;
 
     fn raw(text: &str) -> Raw {
-        serde_json::from_str(text).unwrap()
+        Raw::new(text).unwrap()
+    }
+
+    /// Rebuild the parser's own value from the split text.
+    fn rebuilt(raw: &Raw) -> serde_json::Value {
+        match raw.get().as_bytes()[0] {
+            b'[' => items(raw).unwrap().iter().map(rebuilt).collect(),
+            b'{' => {
+                let all = fields(raw).unwrap();
+                all.iter().map(|(k, v)| (k.clone(), rebuilt(v))).collect()
+            }
+            _ => parse(raw).unwrap(),
+        }
+    }
+
+    #[test]
+    fn split_text_agrees_with_the_parser() {
+        for text in [
+            "[]",
+            " { } ",
+            "[ [ ] , { } , [[1], 2] ]",
+            r#"{"a,b": [1, "],:"], "c\\": {"d\"}": null, "\u0065": "\\\""}, "é:": "}"}"#,
+            "\t[true,\r\n false , -7, \"x\"]\n",
+        ] {
+            let expected: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(rebuilt(&raw(text)), expected, "{text}");
+        }
+        for bad in [
+            "", "[1,]", "[1 2]", "{\"a\"}", "[1]]", "[1", "01", "\"\\x\"",
+        ] {
+            assert!(Raw::new(bad).is_err(), "{bad}");
+        }
+        assert!(fields(&raw(r#"{"a": 1, "\u0061": 2}"#)).is_err());
+    }
+
+    /// Certificates are read with the same parser. The `raw_value` and
+    /// `arbitrary_precision` features would give these keys a second meaning.
+    #[test]
+    fn the_shared_parser_has_no_reserved_keys() {
+        for key in [
+            "$serde_json::private::RawValue",
+            "$serde_json::private::Number",
+        ] {
+            let text = format!("{{\"{key}\":\"1\"}}");
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value[key], "1");
+        }
     }
 
     #[test]

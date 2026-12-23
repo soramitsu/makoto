@@ -15,7 +15,7 @@ ROOT = HERE.parents[3]
 TARGET = HERE / "AssumptionLedgerSource.lean"
 # Includes complete Rust items. A new nested field, enum constructor, early
 # return, table filter, or later mutation of the collected ledger requires review.
-SHAPE = "08a83001f4ff55116317d82f94e74df34ccae46617a3c1d1b4885db52b99a2a8"
+SHAPE = "ed63f83448906a0c2933a4db89593beaee580eccdc868ecbb9f380f36e93ab09"
 ITEMS = {
     "makoto-core/src/exec.rs": ["Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm"],
     "makoto-core/src/lib.rs": ["Program", "Lemma", "is_axiom"],
@@ -255,6 +255,11 @@ def check_shapes(src):
          "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
         ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))"),
         ("f.inline_always || f.clear_registers || !f.contract_cases.is_empty()", "f.inline_always || !f.contract_cases.is_empty()"),
+        # Big integer output records carry no clause and are compared exactly.
+        ("Intrinsic::PrintBytes | Intrinsic::EprintBytes | Intrinsic::PrintBigInt | Intrinsic::PrintBigUint => {",
+         "Intrinsic::PrintBigInt | Intrinsic::PrintBigUint => {}\n                Intrinsic::PrintBytes | Intrinsic::EprintBytes => {"),
+        ("Intrinsic::PrintBigUint => Some((ParamMode::Value, Ty::BigUint)),",
+         "Intrinsic::PrintBigUint => Some((ParamMode::Value, Ty::Int(IntTy::U64))),"),
         *ENTRY_CONTROLS,
     ]
     for old, new in controls:

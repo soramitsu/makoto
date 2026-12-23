@@ -59,17 +59,6 @@ pub(super) struct Line {
     width: BigInt,
 }
 
-// How far to go into a wide gap next to the lowest knots. If it dwarfs the gap
-// on the other side, the scale of the minimum is still open. Then halve the
-// exponent instead of the distance.
-fn split(wide: &BigInt, narrow: &BigInt) -> BigInt {
-    if narrow.is_positive() && wide.bits() > narrow.bits() + 16 {
-        BigInt::one() << ((wide.bits() + narrow.bits()) / 2)
-    } else {
-        wide >> 1
-    }
-}
-
 impl Line {
     pub fn new(mut knots: Vec<Knot>) -> Self {
         knots.sort_unstable_by(|a, b| a.t.cmp(&b.t));
@@ -615,7 +604,8 @@ impl Line {
                     self.probing = slope.is_some();
                     let known = |t: &BigInt| self.find(t).is_ok();
                     let aim = aim.as_ref().map(|a| a.t.clone()).filter(|t| !known(t));
-                    slope.or(aim).or_else(|| Some(self.middle(*ends, b)))
+                    let middle = (&self.knots[ends.0].t + &self.knots[ends.1].t) >> 1;
+                    slope.or(aim).or(Some(middle))
                 }
                 _ => None,
             };
@@ -630,20 +620,6 @@ impl Line {
             .find(|t| t >= min && t <= max && self.find(t).is_err())
     }
 
-    // A point inside the gap between two knots, one of which may be the best.
-    fn middle(&self, (i, e): (usize, usize), b: usize) -> BigInt {
-        let [l, h] = [i, e].map(|k| &self.knots[k].t);
-        let width = h - l;
-        let (first, last) = self.plateau(b);
-        if i == last && first > 0 {
-            l + split(&width, &(&self.knots[first].t - &self.knots[first - 1].t))
-        } else if e == first && last + 1 < self.knots.len() {
-            h - split(&width, &(&self.knots[last + 1].t - &self.knots[last].t))
-        } else {
-            (l + h) >> 1
-        }
-    }
-
     // Split the wider gap next to the lowest knots.
     fn halve(&self, b: usize) -> Option<BigInt> {
         let (first, last) = self.plateau(b);
@@ -651,9 +627,9 @@ impl Line {
         let next = (last + 1).min(self.knots.len() - 1);
         let right = &self.knots[next].t - &self.knots[last].t;
         let t = if left > right {
-            &self.knots[first].t - split(&left, &right)
+            &self.knots[first].t - (left >> 1)
         } else {
-            &self.knots[last].t + split(&right, &left)
+            &self.knots[last].t + (right >> 1)
         };
         self.find(&t).is_err().then_some(t)
     }

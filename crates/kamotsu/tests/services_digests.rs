@@ -7,6 +7,9 @@
 //! field in canonical Core) would change a digest, and with it every goal id, lock and
 //! certificate of an existing 0.1 program.
 //!
+//! The `libraries/norito` digest belongs to the revision that `libraries/sources.toml` pins.
+//! The front end at commit d24bec58, which predates the 0.2 lanes, prints it for that revision.
+//!
 //! The test runs today and must keep passing as the 0.2 lanes merge.
 //!
 //! SPEC-QUESTION: `libraries/norito` has affine (non-Copy struct) locals still initialised at
@@ -31,7 +34,7 @@ const GOLDEN: [(&str, &str); 8] = [
     ("examples/codec", "sha256:cf2d7c6d95f0334413195cbc263fe16302907601093a459ea49ab981dffa5f14"),
     ("examples/divrem", "sha256:ac9cc4afc882e4e4e8cc0a3a03a94ef16cc290e63f0e199b86cb42df5262ddf3"),
     ("examples/ledger", "sha256:e3be64a38f354d8a53da8ec4aef573bad1f461b641f4ae280072c4a220bad22c"),
-    ("libraries/norito", "sha256:a0aa3f8f352d27727e5e5afbdad55e25302023a732207da126815bd6f5ca36eb"),
+    ("libraries/norito", "sha256:f578fa16548253868a9e55483144320685cb8c29185eaa7d3a96c55f2ba6c79b"),
 ];
 
 fn digest_of(dir: &str) -> String {

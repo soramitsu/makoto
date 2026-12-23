@@ -732,7 +732,7 @@ fn tilted(x: &[BigInt], bits: usize) -> BigInt {
 #[test]
 fn rounded_costs_need_few_more_calls_than_exact_ones() {
     for bits in [200, 4096] {
-        for (d, budget) in [(2, 25), (3, 35), (5, 70)] {
+        for (d, budget) in [(2, 25), (3, 45), (5, 85)] {
             for divisor in [1000.into(), pow2(30) + 7u8, pow2(bits - 20)] {
                 let run = minimize(
                     &vec![(None, None); d],

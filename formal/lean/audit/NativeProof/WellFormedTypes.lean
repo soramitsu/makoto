@@ -26,6 +26,11 @@ inductive Shape : Type → Type 1 where
   | vector [Inhabited α] (elem : Shape α) : Shape (Makoto.V2.Vec α)
   | payload (active : σ → Bool) (project : σ → α) (elem : Shape α) (rest : Shape σ) : Shape σ
 
+/-- Ukehi gives BigInt the case of MathInt and BigUint the case of MathNat.
+Neither has a machine bound. -/
+abbrev bigInt : Shape Int := .unrestricted Int
+abbrev bigUint : Shape Int := .natural
+
 def isWord {α} (t : Shape α) (w : Word) : Bool := match t with
   | .machine m => decide (m = w)
   | _ => false

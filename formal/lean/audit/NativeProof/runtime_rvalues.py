@@ -6,12 +6,25 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from runtime_arithmetic import block
+from runtime_arithmetic import BIG_BINARY, BIG_SHIFT, block
 from runtime_frames import compact
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 RVALUE_SIGNATURE = "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {"
+# The end of Rvalue::Coerce for an arbitrary-precision destination.
+BIG_COERCE = """
+    if to.is_big() {
+        let n = match v {
+            Value::BigInt(n, _) => n,
+            v => Box::new(Self::big_of(&v)?.0),
+        };
+        if *to == Ty::BigUint && n.is_negative() {
+            return Err(Self::fault(fr, s, FaultClass::Overflow));
+        }
+        return Ok(Slot::Val(Value::BigInt(n, *to == Ty::BigUint)));
+    }
+"""
 
 
 def check_slot_transfers(value, exec_source):
@@ -72,9 +85,17 @@ def check_slot_transfers(value, exec_source):
     function = block(machine, sig)
     dispatch = block(function, "match rv {")
     use = "Rvalue::Use(o) => return self.operand_slot(fr, o),"
+    # The arbitrary-precision arms return early, always a Slot::Val value or an
+    # error. Match each in full. Every other result, including every machine
+    # word, must still leave through the common wrapper.
+    machine_arms = compact(dispatch)
+    for arm in (BIG_COERCE, BIG_BINARY, BIG_SHIFT):
+        if machine_arms.count(compact(arm)) != 1:
+            raise ValueError("unsupported arbitrary-precision rvalue arm")
+        machine_arms = machine_arms.replace(compact(arm), "")
     if (compact(function) != compact(sig + dispatch + ".map(Slot::Val)}")
-            or not compact(dispatch).startswith(compact("match rv {" + use))
-            or len(re.findall(r"\breturn\b", dispatch)) != 1):
+            or not machine_arms.startswith(compact("match rv {" + use))
+            or machine_arms.count("return") != 1):
         raise ValueError("unsupported rvalue slot wrapping or operand dispatch")
 
 
@@ -90,6 +111,8 @@ def paths(value, types, exec_source):
             raise ValueError(f"unsupported source operation {signature}")
         return found.groups()
 
+    # BIG_COERCE must not be entered for a machine destination.
+    arm("pub fn is_big(&self) -> bool {", r"matches!\(self,Ty::BigInt\|Ty::BigUint\)", re.sub(r"//[^\n]*", "", types))
     arith = block(value, "pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, FaultClass> {")
     (operator,) = arm(
         "BinOp::Div | BinOp::Rem => {",
@@ -164,6 +187,8 @@ def main():
         ("Self::Borrowed(v) => Some(v.clone()),", "Self::Borrowed(_) => Some(Value::Unit),", False),
         ("*self = Self::Val((*v).clone());", "*self = Self::Val(Value::Unit);", False),
         ("Rvalue::None => Ok(Value::Option(None)),", "Rvalue::None => return Ok(Slot::Uninit),", True),
+        ("if to.is_big() {", "if to.is_big() || matches!(to, Ty::Int(_)) {", True),
+        ("return Ok(Slot::Val(Value::Bool(compare_big(*op, x, y))))", "return Ok(Slot::Uninit)", True),
     ]
     for original, wrong, in_machine in mutants:
         candidate = machine if in_machine else val
@@ -176,6 +201,15 @@ def main():
         except ValueError:
             continue
         raise ValueError(f"accepted slot transfer mutant: {wrong}")
+    carrier = "matches!(self, Ty::BigInt | Ty::BigUint)"
+    if ty.count(carrier) != 1:
+        raise ValueError("expected unique arbitrary-precision carrier test")
+    try:
+        paths(val, ty.replace(carrier, "matches!(self, Ty::BigInt | Ty::BigUint | Ty::Int(_))"), machine)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("accepted a machine integer as an arbitrary-precision carrier")
     text = """-- Generated from the Rust interpreter by runtime_rvalues.py.
 namespace NativeProof.RuntimeBits
 
@@ -213,7 +247,8 @@ end NativeProof.RuntimeBits
             "runtime division, shift or mask changed; regenerate and verify the proof"
         )
     print(
-        f"Matched arithmetic, aggregates and whole-slot transfers. Lifted a reversed shift and rejected {len(mutants)} slot mutants."
+        f"Matched arithmetic, aggregates and whole-slot transfers. Lifted a reversed shift and rejected {len(mutants)} slot mutants "
+        "and one carrier mutant. Arbitrary-precision arms are matched as text outside the lifted word operations."
     )
 
 

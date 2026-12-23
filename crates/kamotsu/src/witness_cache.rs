@@ -15,7 +15,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,7 +83,7 @@ impl WitnessRun {
 
     pub fn trim_after_writes(&self) {
         if let Some(dir) = &self.directory {
-            if self.goals.values().any(|g| g.stored) {
+            if self.goals.values().any(|g| g.stored) && trim_due(dir, SystemTime::now()) {
                 trim(dir, budget_setting().0);
             }
         }
@@ -313,7 +313,26 @@ pub(crate) fn attempt(
     (result, used)
 }
 
+/// Trimming reads every entry of a store that can hold hundreds of thousands. Writes
+/// within this interval may exceed the budget until the next pass.
+const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Whether the last pass began at least an interval ago. If so, record that one begins now.
+/// An unreadable or future time counts as due.
+fn trim_due(root: &Path, now: SystemTime) -> bool {
+    let marker = root.join(".trimmed");
+    let last = fs::symlink_metadata(&marker).and_then(|m| m.modified());
+    if last.is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age < TRIM_INTERVAL)) {
+        return false;
+    }
+    // Replace the marker instead of following a link to some other file.
+    let _ = fs::remove_file(&marker);
+    let _ = File::create_new(&marker);
+    true
+}
+
 /// Oldest-published objects are reclaimed first. A busy key is skipped until a later pass.
+/// If another process is trimming, there is nothing to wait for.
 fn trim(root: &Path, budget: u64) {
     // Concurrent size scans could each evict more than necessary. This lease covers
     // only collectors. Reading, producing and publishing witnesses use per-key leases.
@@ -324,7 +343,7 @@ fn trim(root: &Path, budget: u64) {
     let Ok(collector) = collector else {
         return;
     };
-    if collector.lock().is_err() {
+    if collector.try_lock().is_err() {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -455,6 +474,29 @@ mod tests {
         assert_eq!(held.read().unwrap(), b"candidate");
         drop(held);
         assert!(reclaimed(&root.join(key.to_hex())));
+    }
+
+    #[test]
+    fn a_pass_neither_repeats_soon_nor_waits_for_another() {
+        let temp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let root = temp.path();
+        let start = SystemTime::now();
+        assert!(trim_due(root, start));
+        assert!(!trim_due(root, start + TRIM_INTERVAL / 2));
+        assert!(trim_due(root, start + TRIM_INTERVAL * 2));
+        // A clock that was set back does not switch trimming off.
+        assert!(trim_due(root, start - TRIM_INTERVAL));
+        #[cfg(unix)]
+        {
+            let slot = Slot::acquire(root, Digest([7; 32])).unwrap();
+            slot.publish(b"kept").unwrap();
+            let evidence = slot.path.join("evidence");
+            drop(slot);
+            let busy = File::open(root).unwrap();
+            busy.lock().unwrap();
+            trim(root, 0);
+            assert!(evidence.exists());
+        }
     }
 
     #[test]

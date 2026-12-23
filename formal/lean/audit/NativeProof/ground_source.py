@@ -1,4 +1,8 @@
-"""Bind Ukehi's concrete scalar operations to the pinned Makoto prelude."""
+"""Bind Ukehi's concrete scalar operations to the pinned Makoto prelude.
+
+The bounded evaluator computes in i128. The claims of BigInt and BigUint examples
+are first folded with exact integers by a separate module, which is lifted here
+too. Its limits only refuse a claim."""
 import argparse
 import json
 import re
@@ -9,10 +13,13 @@ from pathlib import Path
 from evidence_decoder import item, require
 from ground_mutations import compile_probe, mutations
 from ground_shapes import bounded, codec_admission, scalar_terms, selectors, sequences
+from runtime_arithmetic import block
+from source_mutations import check_mutations
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 GROUND = ROOT / "crates/ukehi/src/ground.rs"
+BIG = GROUND.parent / "ground/big_examples.rs"
 
 
 def word_source(source):
@@ -89,8 +96,123 @@ def power (k : Int) : Option Int :=
 '''
 
 
+# BigInt division in Rust truncates. Euclid gives the prelude's operators.
+BIG_NUMBERS = {"x + y":"a+b","x - y":"a-b","x * y":"a*b","x / y":"a.tdiv b","x % y":"a.tmod b",
+               "x.div_euclid(y)":"a/b","x.rem_euclid(y)":"a%b"}
+BIG_RELATIONS = {"==":"=","!=":"≠","<":"<","<=":"≤",">":">",">=":"≥"}
+
+
+def big_source(source):
+    """Lift the fold of closed arbitrary-precision examples.
+
+    Everything outside the unit tests is compared, so another term form,
+    limit or selection rule is refused."""
+    tests = block(source,"#[cfg(test)]\nmod tests {")
+    code = source[:source.index(tests)]
+    if code+tests!=source.rstrip("\n"):
+        raise ValueError("unrecognized code after the big example tests")
+    total = re.findall(r"Op::(Add|Sub|Mul) => Term::Int\((x \S y)\),",code)
+    partial = re.findall(r"Op::(Div|Mod) if !y\.is_zero\(\) => Term::Int\((x \S y|x\.\w+\(y\))\),",code)
+    relations = re.findall(r"Op::(Eq|Ne|Lt|Le|Gt|Ge) => prop\(x (\S+) y\),",code)
+    limit = re.search(r"const MAX_BITS: u64 = ([\d_]+);",code)
+    if ([k for k,_ in [*total,*partial,*relations]]!="Add Sub Mul Div Mod Eq Ne Lt Le Gt Ge".split() or not limit
+            or any(op not in BIG_NUMBERS for _,op in [*total,*partial]) or any(op not in BIG_RELATIONS for _,op in relations)):
+        raise ValueError("unrecognized exact integer dispatch")
+    arms = [f"Op::{k}=>Term::Int({op})," for k,op in total]
+    arms += [f"Op::{k} if !y.is_zero()=>Term::Int({op})," for k,op in partial]
+    arms += [f"Op::{k}=>prop(x {op} y)," for k,op in relations]
+    require(code,'''
+      use crate::term::{Op,Term};use crate::{Class,Goal};use makoto_base::Diagnostic;use makoto_core::Program;
+      use num_traits::{Euclid,Zero};use std::collections::HashSet;
+      #[derive(Clone,Debug,Default)]pub(crate)struct BigExamples(HashSet<Term>);
+      impl BigExamples{
+        pub(crate)fn from_program(p:&Program)->Result<Self,Diagnostic>{
+          let mut claims=HashSet::new();
+          for x in &p.examples{
+            if x.args.iter().any(|a|a.before.ty.is_big())||x.outcome.as_ref().is_some_and(|o|o.ty.is_big()){
+              for d in crate::enumerate::example(p,x)?{
+                if d.class==Class::Example&&d.goal.hyps.is_empty()&&d.goal.binders.is_empty(){
+                  claims.insert(d.goal.claim);}}}}
+          Ok(Self(claims))}
+        pub(crate)fn fold(&self,g:&mut Goal){
+          if self.0.is_empty()||!g.binders.is_empty()||!g.hyps.is_empty()||!self.0.contains(&g.claim){return;}
+          let mut claim=g.claim.clone();
+          if fold(&mut claim,0,&mut 4096).is_some(){g.claim=claim;}}}
+      const MAX_BITS:u64='''+limit[1]+''';
+      fn fold(t:&mut Term,depth:usize,fuel:&mut usize)->Option<()>{
+        if depth>=128{return None;}
+        *fuel=fuel.checked_sub(1)?;
+        let prop=|b|if b{Term::True}else{Term::False};
+        match t{
+          Term::Int(_)|Term::True|Term::False=>{}
+          Term::Not(a)=>fold(a,depth+1,fuel)?,
+          Term::Neg(a)=>{fold(a,depth+1,fuel)?;let Term::Int(n)=a.as_ref()else{return None;};*t=Term::Int(-n);}
+          Term::Infix(op,a,b)=>{
+            fold(a,depth+1,fuel)?;fold(b,depth+1,fuel)?;
+            let(Term::Int(x),Term::Int(y))=(a.as_ref(),b.as_ref())else{return Some(());};
+            *t=match op{'''+"".join(arms)+'''_=>return None,};}
+          Term::Ite(c,a,b)|Term::CIte(_,c,a,b)=>{
+            fold(c,depth+1,fuel)?;
+            let arm=match c.as_ref(){Term::True=>a,Term::False=>b,_=>return None,};
+            fold(arm,depth+1,fuel)?;
+            *t=std::mem::replace(arm.as_mut(),Term::True);}
+          _=>return None,}
+        (!matches!(t,Term::Int(n)if n.bits()>MAX_BITS)).then_some(())}
+    ''')
+    lines = [f"  | .{k.lower()} => some ({BIG_NUMBERS[op]})" for k,op in total]
+    lines += [f"  | .{k.lower()} => if b=0 then none else some ({BIG_NUMBERS[op]})" for k,op in partial]
+    return '''
+inductive BigNumber where | add | sub | mul | div | mod deriving DecidableEq
+inductive BigRelation where | eq | ne | lt | le | gt | ge deriving DecidableEq
+def bigBits : Nat := '''+limit[1].replace("_","")+'''
+def bigNumber (op : BigNumber) (a b : Int) : Option Int :=
+  match op with
+'''+"\n".join(lines)+'''
+def bigRelation (op : BigRelation) (a b : Int) : Bool :=
+  match op with
+'''+"\n".join(f"  | .{k.lower()} => decide (a {BIG_RELATIONS[op]} b)" for k,op in relations)+"\n"
+
+
+# A truncating operator keeps the Rust source well typed. Lean must reject it.
+BIG_MUTATIONS = [
+    ("Term::Int(x.div_euclid(y))","Term::Int(x / y)","GroundValues"),
+    ("Term::Int(x.rem_euclid(y))","Term::Int(x % y)","GroundValues"),
+    ("Term::Int(x - y)","Term::Int(x + y)","GroundValues"),
+    ("prop(x <= y)","prop(x < y)","GroundValues"),
+]
+# These change which claims are folded or what an unknown form means.
+BIG_CONTROLS = [
+    ("Op::Div if !y.is_zero() =>","Op::Div =>"),
+    ("            || !self.0.contains(&g.claim)\n",""),
+    ("            || !g.hyps.is_empty()\n",""),
+    ("a.before.ty.is_big()","!a.before.ty.is_big()"),
+    ("                Term::False => b,","                Term::False => a,"),
+    ("                _ => return None,\n            };\n        }\n        Term::Ite","                _ => Term::True,\n            };\n        }\n        Term::Ite"),
+    ("if n.bits() > MAX_BITS","if n.bits() < MAX_BITS"),
+    ("mod tests {","mod tests {}\nmod other {"),
+]
+
+
+def check_big(source):
+    for old,new in BIG_CONTROLS:
+        if source.count(old)!=1:
+            raise ValueError(f"ambiguous big example control: {old}")
+        try:
+            big_source(source.replace(old,new))
+        except ValueError:
+            continue
+        raise ValueError(f"big example control accepted: {new}")
+    print(f"Refused {len(BIG_CONTROLS)} changes to the selection and fold of big integer examples.")
+
+
+def check_big_proofs(source,generated):
+    prefix,suffix = generated.split(big_source(source))
+    check_mutations(source,lambda s: prefix+big_source(s)+suffix,"GroundSource.lean",
+                    ["GroundSource","GroundWord","GroundValues"],BIG_MUTATIONS)
+
+
 def live_cases(check_mutants):
-    result = subprocess.check_output(["cargo","build","--offline","--locked","-p","ukehi","--message-format=json"],
+    result = subprocess.check_output(["cargo","build","--offline","--locked","-p","ukehi","-p","makoto-front","--message-format=json"],
                                      cwd=ROOT,text=True)
     libraries = {}
     for line in result.splitlines():
@@ -102,7 +224,7 @@ def live_cases(check_mutants):
     deps=libraries["makoto_base"].parent
     with tempfile.TemporaryDirectory(prefix="makoto-ground-cases-") as tmp:
         exe=Path(tmp)/"cases"
-        compile_probe(HERE/"ground_cases.rs", exe, libraries["ukehi"], deps)
+        compile_probe(HERE/"ground_cases.rs", exe, libraries["ukehi"], deps, libraries["makoto_front"])
         expected=subprocess.check_output([exe],text=True)
     if check_mutants:
         mutations(GROUND.parent,HERE,deps,libraries,expected)
@@ -120,6 +242,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--write",action="store_true")
     parser.add_argument("--mutations",action="store_true")
+    parser.add_argument("--big-proofs",action="store_true",help="require Lean to reject changed exact operators")
     args=parser.parse_args()
     source=GROUND.read_text()
     selectors((ROOT/"crates/kamotsu/src/native_proof/mod.rs").read_text(),(GROUND.parent/"unfold.rs").read_text())
@@ -127,8 +250,13 @@ def main():
     codec_admission((GROUND.parent/"ground/context/options.rs").read_text())
     scalar_terms(source)
     bounded(source, (GROUND.parent/"footprint.rs").read_text())
-    generated=word_source(source)+arithmetic_source(source)+"end NativeProof.GroundSource\n"
+    big=BIG.read_text()
+    generated=word_source(source)+arithmetic_source(source)+big_source(big)+"end NativeProof.GroundSource\n"
     update(HERE/"GroundSource.lean",generated,args.write)
+    if args.mutations:
+        check_big(big)
+    if args.big_proofs:
+        check_big_proofs(big,generated)
     cases=live_cases(args.mutations)
     named=[]
     for i,line in enumerate(cases.splitlines()):

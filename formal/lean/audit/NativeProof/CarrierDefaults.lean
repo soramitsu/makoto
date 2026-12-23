@@ -9,7 +9,7 @@ namespace NativeProof.CarrierDefaults
 
 mutual
   inductive Shape where
-    | unit | boolean | machineInt (kind : Nat) | mathInt | mathNat
+    | unit | boolean | machineInt (kind : Nat) | bigInt | bigUint | mathInt | mathNat
     | refined (base : Shape)
     | array (element : Shape) (length : Nat) | slice (element : Shape) | seq (element : Shape)
     | vector (element : Shape) | option (element : Shape)
@@ -21,7 +21,7 @@ end
 mutual
   def Value : Shape → Type
     | .unit => Unit | .boolean => Bool
-    | .machineInt _ | .mathInt | .mathNat => Int
+    | .machineInt _ | .bigInt | .bigUint | .mathInt | .mathNat => Int
     | .refined t => Value t
     | .array t _ | .slice t | .seq t => List (Value t)
     | .vector t => Makoto.V2.Vec (Value t)
@@ -52,7 +52,7 @@ mutual
   def literal : (t : Shape) → Option (Value t)
     | .unit => some ()
     | .boolean => some Source.termBool
-    | .machineInt _ | .mathInt | .mathNat => some Source.termInt
+    | .machineInt _ | .bigInt | .bigUint | .mathInt | .mathNat => some Source.termInt
     | .refined t => literal t
     | .array _ _ | .slice _ | .seq _ => some []
     | .vector _ => some ⟨[],Source.termCapacity⟩
@@ -108,7 +108,8 @@ mutual
     | .refined t, d,r => ground t d r
     | .unit,d,r => checked d r (fun n => some ((),n))
     | .boolean,d,r => checked d r (fun n => some (Source.groundBool,n))
-    | .machineInt _,d,r | .mathInt,d,r | .mathNat,d,r => checked d r (fun n => some (Source.groundInt,n))
+    | .machineInt _,d,r | .bigInt,d,r | .bigUint,d,r | .mathInt,d,r | .mathNat,d,r =>
+      checked d r (fun n => some (Source.groundInt,n))
     | .array _ _,d,r | .slice _,d,r | .seq _,d,r => checked d r (fun n => some ([],n))
     -- ground.rs allocates one record directly with an empty list and a
     -- separate capacity. Neither field recursively consumes the budget.

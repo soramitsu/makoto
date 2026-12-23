@@ -98,4 +98,19 @@ theorem domain (wide : Bool) (t : Shape α) (x : α) : implicitDomain wide t x �
     rw [hi,hr]
     cases active x <;> simp
 
+/-- BigInt takes every integer and BigUint every natural number, including
+those above each machine word. -/
+theorem big_integers (wide : Bool) (n : Int) :
+    implicitDomain wide bigInt n ∧ (implicitDomain wide bigUint n ↔ ∃ k : Nat, n = (k : Int)) ∧
+    ∀ w, (bounds w).2 < n → implicitDomain wide bigUint n ∧ ¬ implicitDomain wide (.machine w) n := by
+  refine ⟨trivial, domain wide bigUint n, fun w h => ⟨?_, fun h' => Int.not_le.mpr h h'.2⟩⟩
+  have pos : 0 ≤ (bounds w).2 := by cases w <;> decide +kernel
+  exact Int.le_trans pos (Int.le_of_lt h)
+
+/-- Slices of either type have the ordinary element limit. -/
+theorem big_slices (xs : List Int) :
+    (implicitDomain false (.slice bigInt) xs ↔ xs.length ≤ 65535) ∧
+    (implicitDomain false (.slice bigUint) xs ↔ xs.length ≤ 65535 ∧ ∀ x ∈ xs, ∃ k : Nat, x = (k : Int)) :=
+  ⟨(domain false (.slice bigInt) xs).trans (and_iff_left fun _ _ => trivial), domain false (.slice bigUint) xs⟩
+
 end NativeProof.WellFormedDomain

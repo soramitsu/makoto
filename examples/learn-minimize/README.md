@@ -42,7 +42,7 @@ to keep a measurement or configuration fixed while changing other fields.
 ## Search beyond 128 bits
 
 In a 0.2 package, use `BigInt` for signed integers or `BigUint` for
-nonnegative integers. [These two functions](../learn-bigint/src/cost.mkt)
+nonnegative integers. [`distance` and `loss`](../learn-bigint/src/cost.mkt)
 use a setpoint just above 2²⁰⁰. Try an unsigned distance with no upper
 bound and a signed loss whose minimum exceeds `u128::MAX`.
 
@@ -87,9 +87,9 @@ options](../../docs/learn-minimize.md#save-inspect-and-resume-a-search).
 
 ## Choose a domain
 
-The objective must be a public, total, pure Makoto function with a sealed
-postcondition, no preconditions, at least one parameter and one executable
-integer result. Its entire package must pass the ordinary compiler and proof
+The objective must be a total, pure Makoto function with no preconditions,
+at least one parameter and one executable integer result. It can be private.
+A public function also needs a sealed postcondition. Its entire package must pass the ordinary compiler and proof
 checks. Functions can branch, combine inputs and use loops. A function
 returning several quantities can expose a scalar cost through a wrapper.
 For example, a wrapper can assign a penalty to an unacceptable configuration.

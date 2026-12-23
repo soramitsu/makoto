@@ -13,6 +13,8 @@ struct Parabola {
     slope: BigInt,
     bend: BigInt,
     den: BigInt,
+    // The other point besides the origin and the most distant one.
+    other: BigInt,
 }
 
 // How a descent with unit differences ended.
@@ -90,8 +92,8 @@ impl Run<'_> {
 
     // No polynomial fits a cost exactly once it has been rounded or carries a
     // fine texture, and unit steps may show nothing else. Fit the quadratic
-    // to distant points instead. First compare the vertex of one axis's
-    // parabola with a measurement, which tells such a curve from a kink. Wait
+    // to distant points instead. First compare the parabolas of two axes with
+    // one more measurement each, which tells such a curve from a kink. Wait
     // longer after each failure. True if this improved the result.
     pub(super) fn bowl(&mut self, from: usize, paths: &[Path]) -> Step<bool> {
         if self.observations.len() < self.doubtful {
@@ -157,28 +159,48 @@ impl Run<'_> {
             (den, slope, bend) = (-den, -slope, -bend);
         }
         let convex = bend.is_positive();
-        Ok(convex.then_some(((t, y), Parabola { slope, bend, den })))
+        Ok(convex.then_some((
+            (t, y),
+            Parabola {
+                slope,
+                bend,
+                den,
+                other: s,
+            },
+        )))
     }
 
     fn fit(&mut self, from: usize, paths: &[Path]) -> Step<bool> {
         let base = self.value(from).clone();
         let mut sides = Vec::with_capacity(paths.len());
         let mut bends = Vec::with_capacity(paths.len());
-        let mut tested = false;
         let knots = paths.iter().flat_map(|p| &p.line.knots);
         let reach = knots.map(|k| k.t.abs()).max().unwrap_or_default();
         for path in paths {
             let Some((side, parabola)) = self.parabola(path, &base, &reach)? else {
                 return Ok(false);
             };
-            if !tested {
-                let Parabola { slope, bend, den } = &parabola;
+            // One axis can agree by accident.
+            if sides.len() < 2 {
+                let Parabola {
+                    slope,
+                    bend,
+                    den,
+                    other,
+                } = &parabola;
                 let (min, max) = self.limits(path);
                 let vertex = curve::round(&-slope, &(bend * 2u8));
-                // Any distant point that the parabola does not use will do.
-                let places = [vertex, &side.0 >> 1u8, -(&side.0 >> 1u8)];
-                let new = |t: &BigInt| min <= *t && *t <= max && path.line.at(t).is_none();
-                let Some(t) = places.into_iter().find(new) else {
+                // A point next to one that the parabola passes through would
+                // agree with any function.
+                let far = &side.0;
+                let apart = |t: &BigInt| {
+                    let nodes = [&BigInt::ZERO, far, other];
+                    let gaps = nodes.map(|n| (t - n).abs() * 8u8);
+                    gaps.iter().all(|gap| *gap >= far.abs())
+                };
+                let places = [vertex, far >> 1u8, -(far >> 1u8), far >> 2u8];
+                let legal = |t: &BigInt| min <= *t && *t <= max && apart(t);
+                let Some(t) = places.into_iter().find(legal) else {
                     return Ok(false);
                 };
                 let rise = curve::round(&((slope + bend * &t) * &t), den);
@@ -187,7 +209,6 @@ impl Run<'_> {
                 if rise.bits() < 5 || error << 8u8 > rise.abs() {
                     return Ok(false);
                 }
-                tested = true;
             }
             sides.push(side);
             bends.push(parabola);
@@ -208,7 +229,13 @@ impl Run<'_> {
                 rows[j][i] = mixed;
             }
         }
-        for (i, Parabola { slope, bend, den }) in bends.iter().enumerate() {
+        for (
+            i,
+            Parabola {
+                slope, bend, den, ..
+            },
+        ) in bends.iter().enumerate()
+        {
             let t = &sides[i].0;
             for x in &mut rows[i] {
                 *x *= den;

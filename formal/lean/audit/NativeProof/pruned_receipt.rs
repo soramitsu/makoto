@@ -34,6 +34,24 @@ fn example(min: i128, double: bool) -> Goal {
     }
 }
 
+/// `prepare` adds no lifted products. These receipts have none to add either,
+/// since the lifted translation refuses a goal without a nonlinear product.
+fn without_products() {
+    let defs = ukehi::DefinitionBodies::default();
+    let lifted = |goal: &Goal| lifted::matrices(goal, &defs).map(|(branches, _)| branches);
+    for (min, double) in [(0, false), (1, false), (0, true)] {
+        assert_eq!(lifted(&example(min, double)).unwrap_err(), "no nonlinear product");
+    }
+    let mut square = example(0, false);
+    let x = square.binders[0].bv.var();
+    square.claim = infix(Op::Ge, infix(Op::Mul, x.clone(), x), int(0));
+    // On an actual product the two translations differ.
+    let refuted = |rows: &[Vec<Vec<i128>>]| rows.iter().all(|b| search::refute(b).is_some());
+    assert!(refuted(&lifted(&square).unwrap()));
+    let prepared = abstraction::prepare(&square, &defs).unwrap();
+    assert!(!refuted(&lower::find_cuts(&prepared).unwrap().1));
+}
+
 fn raw(t: &Term) -> String {
     match t {
         Term::Var(id) => format!("(.var {id})"),
@@ -108,4 +126,5 @@ fn main() {
     assert!(lower::replay_cuts(&accepted, &(1..=129).collect::<Vec<_>>()).is_err());
     let two = lower::replay_cuts(&example(0, true), &[2, 3]).unwrap();
     println!("def twoCuts : List (List (List Int)) := {:?}", two);
+    without_products();
 }

@@ -50,9 +50,11 @@ ITEMS = {
                                     'array_expr', 'check_attrs'],
     # Loading a 0.1 package rejects generic items before the lowering loops
     # can skip a template. It also rules out alternative lowering paths such
-    # as destructuring bindings and pattern conditions.
-    'makoto-syntax/src/profile.rs': ['constructs_beyond_0_1', 'unsupported', 'other', 'item', 'generics',
-                                     'block', 'stmt', 'assert', 'proof_block', 'proof_if', 'expr', 'if_expr', 'attrs'],
+    # as destructuring bindings and pattern conditions. int_suffix refuses
+    # arbitrary-precision literals in expressions and patterns, whose lowering
+    # is outside this model.
+    'makoto-syntax/src/profile.rs': ['constructs_beyond_0_1', 'unsupported', 'other', 'int_suffix', 'item', 'generics',
+                                     'block', 'stmt', 'assert', 'proof_block', 'proof_if', 'expr', 'if_expr', 'pattern', 'attrs'],
     'makoto-front/src/load.rs': ['load'],
     'makoto-front/src/mono.rs': ['collect_generics', 'template', 'lemma_template'],
     'makoto-front/src/proof.rs': ['proof_steps', 'proof_steps_inline', 'proof_step', 'ghost_assert',
@@ -87,7 +89,7 @@ ITEMS = {
                                 'assemble_program', 'finish'],
     'makoto-front/src/intrinsics.rs': ['append'],
 }
-SHAPE = '510b3446ec57d3ce09ec95219792745d82148f164bfe1b8f1f5ac467c3340121'
+SHAPE = '9cd161a7da2c5e7f93aa9f4d40aacb3eb4a51cd4552ed46e53e476055a6244a7'
 
 # (Lean flag, production text, recognized weakening). Each production text must
 # occur exactly once in the bound source.
@@ -228,6 +230,12 @@ SHAPE_CONTROLS = [
     ('fns.extend(parts.fns);', 'fns.extend(parts.fns.into_iter().skip(1));'),
     ('lemmas: parts.lemmas,', 'lemmas: Vec::new(),'),
     ('list.push((&fi.value, Some(fty)));', 'let _ = (&fi.value, Some(fty));'),
+    # Arbitrary-precision literals belong to 0.2. A cast that changes no type
+    # still evaluates its operand exactly once.
+    ('self.other(Unsupported::WideIntegers.code(), span, "arbitrary-precision integer literals")', ''),
+    ('self.int_suffix(t, e.span);', 'let _ = t;'),
+    ('self.int_suffix(t, p.span);', 'let _ = t;'),
+    ('_ if to == t => return Ok(op_val(o, to)),', '_ if to == t => { self.cur.clear(); return Ok(op_val(o, to)) }'),
     # A diverging base must diagnose the next index. The length of a
     # repeated array must be checked even when the element diverges.
     ('self.dead(index.span);\n            return Err(());', 'return Ok(None);'),

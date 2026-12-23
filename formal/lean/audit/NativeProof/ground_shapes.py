@@ -191,5 +191,9 @@ def selectors(native, access):
         self.ground.evaluate_context(goal,&self.datatypes)}''')
     require(item(access,"evaluate_encodings"),'''pub fn evaluate_encodings(&self,goal:&mut Goal)->bool{
         crate::ground::context::reduce_encodings(self,&self.ground,goal,&self.datatypes)}''')
+    # The exact fold sees a goal only before the bounded evaluator, which
+    # still checks the propositions around the folded subterms.
     require(block(access,"pub fn compute(&self, goal: &mut Goal) {"),'''pub fn compute(&self,goal:&mut Goal){
-        self.ground.reduce(goal,&self.datatypes);}''')
+        self.big_examples.fold(goal);self.ground.reduce(goal,&self.datatypes);}''')
+    if access.count("big_examples")!=3 or access.count("big_examples: crate::ground::BigExamples::from_program(p)?,")!=1:
+        raise ValueError("unrecognized selection of arbitrary-precision examples")

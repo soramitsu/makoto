@@ -1626,6 +1626,20 @@ example : readStmt (nested []) = some ⟨.Drop ⟨1,[.Field 0]⟩,3,⟨2,3,11⟩
 example : readStmt (nested [("unknown",.nil)]) = none := by core_refl
 example : readStmt (nested [("local",.nat 1)]) = none := by core_refl
 
+-- Arbitrary-precision integers are outside this syntax and the word model.
+-- Each refusal is paired with the machine form in the same position.
+private def bits (kind : J) : J :=
+  .obj [("kind",kind), ("span",origin), ("ty",machine)]
+private def operands : J := .arr [lit "6", lit "3"]
+
+example : readType (.str "MathInt") = some .MathInt := by core_refl
+example : readType (.str "BigInt") = none := by core_refl
+example : readType (.str "BigUint") = none := by core_refl
+example : readType (.obj [("Vec",.str "BigInt")]) = none := by core_refl
+example : (readSpec (bits (.obj [("Machine",.arr [.str "BitAnd",.str "I128",operands])]))).isSome =
+    true := by core_refl
+example : readSpec (bits (.obj [("BigBits",.arr [.str "BitAnd",operands])])) = none := by core_refl
+
 private def func : Func where
   name := ⟨"pkg","test"⟩
   isPublic := true
@@ -1659,6 +1673,29 @@ example : decode (encode {library func with entry := some 1}) = none := by core_
 example : decode (encode (library {func with locals := []})) = none := by core_refl
 example : decode (encode (library {func with params := func.params ++ func.params})) =
     none := by core_refl
+
+private def put (key : String) (value : J) : J → J
+  | .obj xs => .obj (xs.map fun (k,x) => (k, if k == key then value else x))
+  | j => j
+
+/-- The library above with one field of its function replaced. -/
+private def edited (key : String) (value : J) : Option Program :=
+  decode (put "fns" (.arr [put key value func.json]) (encode (library func)))
+
+private def returned (c : J) : J := .arr [.obj [
+  ("kind",.obj [("Return",.obj [("value",.obj [("Const",c)])])]), ("site",.nat 0), ("span",origin)]]
+
+-- One arbitrary-precision type, constant or output record refuses the program.
+example : (edited "ret" machine).isSome = true := by core_refl
+example : edited "ret" (.str "BigInt") = none := by core_refl
+example : edited "ret" (.str "BigUint") = none := by core_refl
+example : (edited "body" (returned (.obj [("Int",
+    .obj [("ty",.str "I128"),("value",.str "3")])]))).isSome = true := by core_refl
+example : edited "body" (returned (.obj [("BigInt",
+    .obj [("unsigned",.bool false),("value",.str "3")])])) = none := by core_refl
+example : (edited "intrinsic" (.str "PrintInt")).isSome = true := by core_refl
+example : edited "intrinsic" (.str "PrintBigInt") = none := by core_refl
+example : edited "intrinsic" (.str "PrintBigUint") = none := by core_refl
 
 end Controls
 

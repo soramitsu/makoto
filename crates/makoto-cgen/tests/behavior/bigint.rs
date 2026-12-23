@@ -268,6 +268,147 @@ fn values_in_heap_storage_are_released_once() {
     expect_released(source, &format!("{}\n", "true".repeat(11)));
 }
 
+const COMPARISONS: &str = r#"
+        pub fn minus(a: &[u8], b: &[u8], n: usize, k: usize) -> usize {
+            let mut i = 0usize;
+            while i < a.len() && i < b.len() && (i as BigInt) < (n as BigInt) - (k as BigInt) decreases a.len() - i {
+                if a[i] != b[i] { return i; }
+                i += 1;
+            }
+            i
+        }
+        pub fn plus(a: &[u8], b: &[u8], n: usize, k: usize) -> usize {
+            let mut i = 0usize;
+            while i < a.len() && i < b.len() && (i as BigUint) + (k as BigUint) < (n as BigUint) decreases a.len() - i {
+                if a[i] != b[i] { return i; }
+                i += 1;
+            }
+            i
+        }
+        pub fn same(a: &[u32], b: &[u32], seed: BigUint) -> bool {
+            let owned = seed * seed;
+            if a.len() != b.len() { return false; }
+            let mut i = 0usize;
+            while i < a.len() decreases a.len() - i {
+                if a[i] != b[i] { return false; }
+                i += 1;
+            }
+            owned > seed
+        }
+        pub fn first(a: &[u8], b: &[u8], seed: BigInt) -> usize {
+            let owned = seed * seed;
+            let mut i = 0usize;
+            while i < a.len() && i < b.len() decreases a.len() - i {
+                if a[i] != b[i] { return i; }
+                i += 1;
+            }
+            if owned > seed { i } else { 0 }
+        }
+"#;
+
+/// Loops that compare slices invite faster code. It must compute limits in
+/// exact integers, wherever the slices differ, and leave through the release.
+#[test]
+fn comparison_loops_use_exact_limits_and_release_on_every_exit() {
+    let main = r#"
+        fn main() uses io {
+            let bytes = [7u8; 64];
+            let words = [7u32; 64];
+            let max = usize::MAX;
+            print_bool(minus(&bytes, &bytes, 3, 5) == 0);
+            print_bool(minus(&bytes, &bytes, 5, 3) == 2);
+            print_bool(minus(&bytes, &bytes, max, 0) == 64);
+            print_bool(plus(&bytes, &bytes, 3, 5) == 0);
+            print_bool(plus(&bytes, &bytes, max, max) == 0);
+            print_bool(plus(&bytes, &bytes, max, max - 40) == 40);
+            let hi: BigUint = 340282366920938463463374607431768211457;
+            print_bool(same(&words, &words, hi));
+            print_bool(first(&bytes, &bytes, hi as BigInt) == 64);
+            let mut right = true;
+            let mut k = 0usize;
+            while k < 64 decreases 64 - k {
+                let mut b = bytes;
+                let mut w = words;
+                b[k] = 9;
+                w[k] = 9;
+                right = right && !same(&words, &w, hi) && first(&bytes, &b, hi as BigInt) == k;
+                right = right && minus(&bytes, &b, 64, 0) == k && plus(&bytes, &b, 64, 0) == k;
+                k += 1;
+            }
+            print_bool(right);
+        }
+    "#;
+    expect_released(&format!("{COMPARISONS}{main}"), &"true".repeat(9));
+}
+
+/// Libraries in release mode use loop code that programs do not.
+#[test]
+fn library_comparison_loops_use_exact_limits_and_release_on_every_exit() {
+    let p = program(&format!("{COMPARISONS}fn main() {{}}"));
+    let modules = ["main".to_owned()].into_iter().collect();
+    let driver = r#"
+#include "big.h"
+#include <assert.h>
+#include <stdlib.h>
+#undef calloc
+#undef free
+void *calloc(size_t, size_t);
+void free(void *);
+static long live;
+void *counted_calloc(size_t n, size_t size) { ++live; return calloc(n, size); }
+void counted_free(void *p) { live -= p != 0; free(p); }
+#define N(x) makoto_3big_##x
+#define F(x) makoto_3big_4main_##x
+int main(void) {
+    uint8_t a[70], b[70];
+    uint32_t v[70], w[70];
+    const uint64_t limbs[3] = {5, 0, 7};
+    N(big) seed = N(big_import)(limbs, 3, 0);
+    const long before = live;
+    for (size_t n = 0; n <= 70; ++n) {
+        for (size_t k = 0; k <= n; ++k) {
+            for (size_t i = 0; i < 70; ++i) { a[i] = b[i] = 7; v[i] = w[i] = 7; }
+            if (k < n) { b[k] = 9; w[k] = 9; }
+            N(slice_uint8_t) s = {a, n}, t = {b, n};
+            N(slice_uint32_t) x = {v, n}, y = {w, n};
+            assert(F(same)(&x, &y, seed) == (k == n));
+            assert(F(first)(&s, &t, seed) == k);
+            for (size_t cut = 0; cut <= n; cut += 5) {
+                const size_t limit = n - cut < k ? n - cut : k;
+                assert(F(minus)(&s, &t, n, cut) == limit && F(plus)(&s, &t, n, cut) == limit);
+            }
+            // Both limits lie below zero, where 64-bit arithmetic wraps around.
+            assert(F(minus)(&s, &t, 3, 5) == 0 && F(minus)(&s, &t, 0, SIZE_MAX) == 0);
+            assert(F(plus)(&s, &t, 3, 5) == 0 && F(plus)(&s, &t, 1, SIZE_MAX) == 0);
+            assert(live == before);
+        }
+    }
+    N(big_discard)(seed);
+    assert(live == 0);
+    return 0;
+}
+"#;
+    for mode in [Mode::Checked, Mode::Release] {
+        let (unit, header) = makoto_cgen::emit_library_pair(&p, mode, &modules).unwrap();
+        for option in ["-O2", "-fsanitize=address,undefined"] {
+            let dir = Directory::new();
+            fs::write(dir.0.join("big.c"), &unit).unwrap();
+            fs::write(dir.0.join("big.h"), &header).unwrap();
+            fs::write(dir.0.join("driver.c"), driver).unwrap();
+            let counted = ["-Dcalloc=counted_calloc", "-Dfree=counted_free"];
+            let out = Command::new("/usr/bin/clang")
+                .current_dir(&dir.0)
+                .args(["-std=c11", "-Wall", "-Wextra", "-g", option, "big.c", "driver.c", "-o", "driver"])
+                .args(counted)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(dir.0.join("driver")).output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{mode:?} {option}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
 #[test]
 fn patterns_ranges_and_constant_tables_use_exact_values() {
     let source = r#"
