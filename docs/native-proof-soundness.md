@@ -68,9 +68,13 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    for a [store](../formal/lean/audit/S1/dual_slice.py) and a
    [mixed call](../formal/lean/audit/S1/dual_mix.py) add 54 goals
    and thirteen false rows in nine edits. The [per-loan cases](../formal/lean/audit/S1/split_mix.py)
-   add 66 goals and seven false rows in three edits. Across all 125 fixtures, 127 source
+   add 66 goals and seven false rows in three edits. The [snapshot cases](../formal/lean/audit/S1/frame_loop.py),
+   [nested signed expressions](../formal/lean/audit/S1/signed_tree.py)
+   and [wider calls](../formal/lean/audit/S1/wide_mix.py) add 66, 83
+   and 44 goals respectively, with one false row in each of nine
+   source edits. Across all 131 fixtures, 133 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 227 other variants. Source diagnostics
+   The release gate refuses 236 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -277,6 +281,18 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    independent signed offsets and three distinct array lengths at one
    helper site under two countdowns. It fixes a common counter sum
    and checks all casts before either loop.
+   [FrameLoop](../formal/lean/audit/S1/FrameLoopRelease.lean) checks the
+   explicit snapshot invariant at entry, preservation and exit. It
+   covers an unchanged cell on either writable root of one mixed call.
+   [SignedTree](../formal/lean/audit/S1/SignedTreeRelease.lean) covers
+   arbitrary countdown depth at one site with six independently computed
+   endpoints. Its checked operators are addition, subtraction,
+   multiplication and casts. [LoopCells](../formal/lean/audit/S1/LoopCells.lean)
+   proves prefix preservation under exclusion from the writable ranges.
+   That execution property alone cannot add an invariant to a generated
+   row. [WideMix](../formal/lean/audit/S1/WideMixRelease.lean) covers
+   arbitrary arity with one shared source followed by distinct exclusive
+   roots, a common lower index and individual constant upper bounds.
    A general proof of the Rust generator remains open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
@@ -480,7 +496,8 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
 `makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
 `makoto-linear/4-record-concat/1`, `makoto-linear/4-joined-reads/1`,
-`makoto-linear/4-branch-reads/1` and `makoto-linear/4-big-integers/1`
+`makoto-linear/4-branch-reads/1`, `makoto-linear/4-frame-reads/1` and
+`makoto-linear/4-big-integers/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
@@ -521,6 +538,17 @@ release bytes. Four independent changes selected the joined-read profile,
 selected plain version 4, removed the preparation flag or zeroed the
 weights. The verifier rejected each rehashed certificate with `K0402`
 at the same obligation.
+
+For loop frame reads the claim selects a closed read and a snapshot.
+The matcher requires an earlier equality to the same snapshot at the
+same index and reconstructs the path using only premises. The
+[preservation proof](../formal/lean/audit/S1/FrameLoopRows.lean) checks
+both outcomes of the splice. The two readers agreed on 988 controls
+and accepted all 33 certificates in the Left release, including five
+prepared certificates. Selecting the branch-read profile or plain
+version 4, removing the flag and zeroing weights each led to `K0402`
+at `main::fill#s1.invariant_preserved.2` after rehashing. The matcher
+remains trusted. Entry and preservation are separate obligations.
 
 ## Integers of any size
 

@@ -23,6 +23,7 @@ import extended
 import flow_controls
 import flow_terms
 import forest_cases
+import frame_loop
 import grid_cases
 import host_table
 import interleave_cases
@@ -33,9 +34,11 @@ import nest_cases
 import projection_cases
 import signed_scale
 import signed_slice
+import signed_tree
 import split_mix
 import tuple_cases
 import weighted_cases
+import wide_mix
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -515,4 +518,7 @@ end {label}
         dual_slice.generate(directory, exe, work, controls, kamotsu)
         dual_mix.generate(directory, exe, work, controls, kamotsu)
         split_mix.generate(directory, exe, work, controls, kamotsu)
+        frame_loop.generate(directory, exe, work, controls, kamotsu)
+        signed_tree.generate(directory, exe, work, controls, kamotsu)
+        wide_mix.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

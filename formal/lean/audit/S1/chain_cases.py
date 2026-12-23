@@ -125,6 +125,8 @@ theorem correct : ∀ t, CoreBytes.Projected bytes Blend.decode t → t.Correct 
         proof = f"(({family}.Shape.interval_iff program).mpr {proof})"
     validity = (f"{family}.sufficient_release source matched" if family == "Weighted"
                 else f"({family}.matches_iff source matched).mpr")
+    if family == "SignedTree":
+        validity = "(SignedTree.matches_finite source matched).mpr"
     return f"""
 theorem valid : Valid observed.rows :=
   {validity} {proof}

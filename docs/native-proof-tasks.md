@@ -217,6 +217,9 @@ at stage S0 with the trusted back end.
 [independent endpoints](../formal/lean/audit/S1/DualSliceRelease.lean),
 [signed mixed call theorem](../formal/lean/audit/S1/DualMixRelease.lean),
 [per-loan endpoint theorem](../formal/lean/audit/S1/SplitMixRelease.lean),
+[loop frame theorem](../formal/lean/audit/S1/FrameLoopRelease.lean),
+[nested signed expressions](../formal/lean/audit/S1/SignedTreeRelease.lean),
+[arbitrary call arity](../formal/lean/audit/S1/WideMixRelease.lean),
 [signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
@@ -243,9 +246,9 @@ either S1 command to run one at a time. The release builds, locked
 rebuilds and combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 2,791 distinct conclusions normally and 3,277 with
-controls. Across 125 fixtures, 127 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 227 invalid variants
+transitive assumptions of 3,012 distinct conclusions normally and 3,520 with
+controls. Across 131 fixtures, 133 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 236 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -610,6 +613,40 @@ proves the resulting equation. The verifier refused four rehashed
 certificate changes at Both's `main::fill#s43.bounds.2`. The independent
 typed readers agreed on 929 controls and read all 54 Both certificates.
 
+The [loop frame cases](../formal/lean/audit/S1/frame_loop.py) passed
+66/66 obligations. An explicit invariant compares the watched cell
+with the function-entry snapshot. [FrameLoop](../formal/lean/audit/S1/FrameLoopValid.lean)
+proves an exact safety criterion including exclusion from the writable
+range when the counter can be positive. Moving either write onto the
+cell reopens invariant preservation. Tightening the final test reopens
+the postcondition. The new `makoto-linear/4-frame-reads/1` rule proves
+the joined read equals its cut value before using the snapshot premise.
+The independent typed readers agreed on 988 controls and accepted all
+33 Left certificates. The verifier rejected all four rehashed changes to
+`main::fill#s1.invariant_preserved.2`. [LoopCells](../formal/lean/audit/S1/LoopCells.lean)
+also proves that excluded bytes retain their values and comparison
+results after every prefix of a nested Blend or SignedTree schedule.
+
+[SignedTree](../formal/lean/audit/S1/SignedTreeRelease.lean) supports any
+finite depth of countdowns selecting either of two initial counts.
+Every lower and upper endpoint can select its own checked expression
+over counters and signed inputs, including shared intermediate results.
+The [three- and four-level programs](../formal/lean/audit/S1/signed_tree.py)
+passed 83/83 obligations. Negative conversion, overlong range and empty
+loan edits each reopen one row. [Execution](../formal/lean/audit/S1/SignedTreeRun.lean)
+accounts for each attempt, preserves the enclosing counters and tracks
+the origins of all output bytes. The arithmetic fragment has checked
+`i64` addition, subtraction, multiplication and casts.
+
+[WideMix](../formal/lean/audit/S1/WideMixRelease.lean) handles any
+number `n ≥ 3` of distinct array roots at one helper site. The first loan
+is shared, the second receives the box value and each remaining mutable
+loan receives the shared byte. The theorem covers all `4*n` obligations
+and the decoded helper execution. [Four and Seven](../formal/lean/audit/S1/wide_mix.py)
+passed 44/44. Three source edits reopen one row each, including the
+seventh precondition. Each of the three new families also checks five
+malformed Core variants.
+
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
 The earlier search exhausted its branch budget on both. The
@@ -642,14 +679,12 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Supply and justify frame facts at loop
-cuts to preserve unaffected cells of written roots. Make the finite
-guard check account for correlations between reachable indices,
-coefficients and earlier tests. Combine per-loan endpoint arithmetic
-with arbitrary signed call trees, including distinct counter expressions
-and signed arithmetic evaluated in the loop body. Cover
-comparisons of computed values and predicates on other types.
-Extend mixed calls beyond three distinct roots per site.
+**First open proof families.** Carry multiple snapshot invariants through
+nested cuts with changing indices. Make the finite guard check account
+for correlations between reachable indices, coefficients and earlier
+tests. Combine arbitrary arity with nested signed endpoints, repeated
+helper sites and branches interleaved with computation. Cover division,
+remainder, comparisons of computed values and predicates on other types.
 Cover same-root disjoint loans with other roots, nested places,
 additional helper bodies, arbitrary argument orders and multiple moved
 owners per call.

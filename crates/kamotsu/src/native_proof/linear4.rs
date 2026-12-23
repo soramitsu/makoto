@@ -83,6 +83,10 @@ pub(super) fn prepare_branch_reads(goal: &Goal, definitions: &DefinitionBodies) 
     prepare_with(goal, definitions, branch_reads::normalize)
 }
 
+pub(super) fn prepare_frame_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    prepare_with(goal, definitions, branch_reads::frame)
+}
+
 pub(super) fn prepare_push(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     if !goal.binders.iter().any(|b| matches!(b.carrier, Carrier::Vector(_))) {
         return Err("no vector binder".into());
