@@ -226,7 +226,11 @@ pub(super) fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
         "-Wextra",
         "-Werror",
     ]);
-    if sanitize {
+    if sanitize && cfg!(windows) {
+        // The Windows LLVM distributions do not supply the ASan runtime
+        // for both targets. Trap on undefined behavior without a runtime.
+        cc.args(["-fsanitize=undefined", "-fsanitize-trap=all", "-fno-omit-frame-pointer"]);
+    } else if sanitize {
         cc.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]);
     }
     cc.arg("program.c");
