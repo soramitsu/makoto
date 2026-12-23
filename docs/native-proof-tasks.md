@@ -187,7 +187,7 @@ describes the trusted translation. The [ARM64 inventory](arm64-qualification-inv
 tracks separate machine-code proofs. This result covers source contracts
 at stage S0 with the trusted back end.
 
-### S1 execution and obligation generation on 2026-12-22
+### S1 execution and obligation generation on 2026-12-23
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -218,8 +218,12 @@ at stage S0 with the trusted back end.
 [signed mixed call theorem](../formal/lean/audit/S1/DualMixRelease.lean),
 [per-loan endpoint theorem](../formal/lean/audit/S1/SplitMixRelease.lean),
 [loop frame theorem](../formal/lean/audit/S1/FrameLoopRelease.lean),
+[nested snapshot theorem](../formal/lean/audit/S1/MultiFrameRelease.lean),
 [nested signed expressions](../formal/lean/audit/S1/SignedTreeRelease.lean),
+[signed interval bounds](../formal/lean/audit/S1/SignedTreeIntervals.lean),
 [arbitrary call arity](../formal/lean/audit/S1/WideMixRelease.lean),
+[disjoint loans on repeated roots](../formal/lean/audit/S1/ScatterMixRelease.lean),
+[wide calls around a live read](../formal/lean/audit/S1/WovenRelease.lean),
 [signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
@@ -232,7 +236,7 @@ cargo build --release --locked --offline -p kamotsu
 python3 -B formal/lean/tests/check_tokens.py
 python3 -B formal/lean/audit/S1/check.py --release --kamotsu target/release/kamotsu
 python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
-cargo test --release --locked --offline -p kamotsu --lib native_proof::replay_tests::linear4
+cargo test --release --locked --offline -p kamotsu --lib -- native_proof::replay_tests::linear4 native_proof::linear4::intervals
 cargo test --release --locked --offline -p kamotsu --lib native_proof::lower::tests
 python3 -B formal/lean/audit/NativeProof/evidence_read.py
 cargo test --release --locked --offline -p ukehi
@@ -246,9 +250,9 @@ either S1 command to run one at a time. The release builds, locked
 rebuilds and combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 3,012 distinct conclusions normally and 3,520 with
-controls. Across 131 fixtures, 133 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 236 invalid variants
+transitive assumptions of 3,238 distinct conclusions normally and 3,779 with
+controls. Across 140 fixtures, 142 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 248 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -627,6 +631,18 @@ The independent typed readers agreed on 988 controls and accepted all
 also proves that excluded bytes retain their values and comparison
 results after every prefix of a nested Blend or SignedTree schedule.
 
+[MultiFrame](../formal/lean/audit/S1/MultiFrameRelease.lean) preserves
+two explicit snapshots on separate writable arrays through both nested
+cuts. Each inner visit moves the slice base to `i + n0 + n1` after
+decrementing the counters. The [preservation proof](../formal/lean/audit/S1/MultiFrameCells.lean)
+uses the actual range equations on the granting path. The converse
+exhibits a possible write for every overlapping offset. Both watched
+bytes survive every prefix of the `j*j` attempts.
+The [two programs](../formal/lean/audit/S1/multi_frame.py) passed
+132/132 obligations. Moving either snapshot into range or tightening
+either exit contract reopens one row. Eight changed Core programs
+fail decoding.
+
 [SignedTree](../formal/lean/audit/S1/SignedTreeRelease.lean) supports any
 finite depth of countdowns selecting either of two initial counts.
 Every lower and upper endpoint can select its own checked expression
@@ -636,7 +652,13 @@ passed 83/83 obligations. Negative conversion, overlong range and empty
 loan edits each reopen one row. [Execution](../formal/lean/audit/S1/SignedTreeRun.lean)
 accounts for each attempt, preserves the enclosing counters and tracks
 the origins of all output bytes. The arithmetic fragment has checked
-`i64` addition, subtraction, multiplication and casts.
+`i64` addition, subtraction, multiplication, division, remainder and casts.
+The three new division and remainder programs passed 90/90 obligations.
+Their [domain checks](../formal/lean/audit/S1/SignedTreeDivision.lean)
+exclude zero and the pair `(i64::MIN, -1)` for either operator.
+Three source edits expose four false rows. The [profile audit](native-proof-soundness.md#signed-ranges-and-loop-frames-at-bounded-offsets)
+covers both new prepared proof identities, the operand bounds and
+20 rehashed certificate mutations.
 
 [WideMix](../formal/lean/audit/S1/WideMixRelease.lean) handles any
 number `n ≥ 3` of distinct array roots at one helper site. The first loan
@@ -644,8 +666,28 @@ is shared, the second receives the box value and each remaining mutable
 loan receives the shared byte. The theorem covers all `4*n` obligations
 and the decoded helper execution. [Four and Seven](../formal/lean/audit/S1/wide_mix.py)
 passed 44/44. Three source edits reopen one row each, including the
-seventh precondition. Each of the three new families also checks five
-malformed Core variants.
+seventh precondition.
+
+[ScatterMix](../formal/lean/audit/S1/ScatterMixRelease.lean) allows a
+root to occur more than once, including as the shared source. Each
+loan has its own runtime lower bound and constant end. Every pair on
+one root contributes a disjointness check in addition to the `4*n`
+rows. The [four- and seven-loan programs](../formal/lean/audit/S1/scatter_mix.py)
+passed 49/49 obligations. Three overlapping variants each fail one
+disjointness check. The proof accounts for all writes to an array
+and the original byte copied from the shared slice.
+
+[Woven](../formal/lean/audit/S1/WovenRelease.lean) checks two sites on
+`n ≥ 3` distinct roots inside two countdowns. After a first attempt
+at the signed index `k = n0 - n1 + c`, a live read of `p1[k]` selects
+whether to attempt a second call at `c`. The [decoder proof](../formal/lean/audit/S1/WovenFlow.lean)
+recovers both loop bodies, the arithmetic and branch from the caller.
+The [schedule](../formal/lean/audit/S1/WovenSchedule.lean) accounts for
+every byte and between `i*j` and `2*i*j` draws. The
+[four- and five-root programs](../formal/lean/audit/S1/woven.py)
+passed 93/93 obligations. A negative index and an empty fourth slice
+each reopen one row. Both ScatterMix and Woven reject five malformed
+Core programs apiece.
 
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
@@ -679,13 +721,13 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Carry multiple snapshot invariants through
-nested cuts with changing indices. Make the finite guard check account
+**First open proof families.** Carry arbitrary lists of snapshots and
+snapshots whose own addresses change across cuts. Make the finite guard check account
 for correlations between reachable indices, coefficients and earlier
-tests. Combine arbitrary arity with nested signed endpoints, repeated
-helper sites and branches interleaved with computation. Cover division,
-remainder, comparisons of computed values and predicates on other types.
-Cover same-root disjoint loans with other roots, nested places,
+tests. Combine general signed expression trees, repeated roots and
+arbitrary numbers of sites and loop levels in one caller. Woven fixes
+the arithmetic and uses the same per-root ends at both sites.
+Cover comparisons of computed values, predicates on other types, nested places,
 additional helper bodies, arbitrary argument orders and multiple moved
 owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public

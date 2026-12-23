@@ -16,6 +16,8 @@ def Op.rhs (q : Shape) : Op → Rvalue
   | .add x y => .binary .add (.copy (q.slot x)) (.copy (q.slot y))
   | .sub x y => .binary .sub (.copy (q.slot x)) (.copy (q.slot y))
   | .mul x y => .binary .mul (.copy (q.slot x)) (.copy (q.slot y))
+  | .div x y => .binary .div (.copy (q.slot x)) (.copy (q.slot y))
+  | .rem x y => .binary .rem (.copy (q.slot x)) (.copy (q.slot y))
 
 def Shape.compute (q : Shape) : Frame → Nat → List Op → Option Frame
   | s,_,[] => some s
@@ -56,14 +58,49 @@ theorem subtract (site dst : Nat) (a : s k = some (.num .i64 x))
   rw [checked,if_pos (show Ty.i64.Fits (x-y) from fit)]
   rfl
 
+private theorem domain_ok (d : Divisor x y) :
+    ¬ (y = 0 ∨ (Ty.i64.signed = true ∧ x = Ty.i64.min ∧ y = -1)) := by
+  rintro (zero | ⟨_,lo,neg⟩)
+  · exact d.1 zero
+  exact d.2 ⟨lo,neg⟩
+
+theorem divide (site dst : Nat) (a : s k = some (.num .i64 x))
+    (b : s l = some (.num .i64 y)) (d : Divisor x y) :
+    execute ⟨6,site⟩ s (.bind dst (.binary .div (.copy k) (.copy l))) =
+      .ok (put s dst (x.tdiv y)) := by
+  simp only [execute,Makoto.S1.eval,copied a,copied b,need,Bind.bind,Except.bind]
+  change (do
+    let (v,t) ← (do
+      let z ← binary ⟨6,site⟩ .div .i64 x y
+      pure (Value.scalar z,s))
+    pure (setSlot t dst (some v))) = _
+  rw [binary,if_neg (domain_ok d)]
+  rfl
+
+theorem remainder (site dst : Nat) (a : s k = some (.num .i64 x))
+    (b : s l = some (.num .i64 y)) (d : Divisor x y) :
+    execute ⟨6,site⟩ s (.bind dst (.binary .rem (.copy k) (.copy l))) =
+      .ok (put s dst (x.tmod y)) := by
+  simp only [execute,Makoto.S1.eval,copied a,copied b,need,Bind.bind,Except.bind]
+  change (do
+    let (v,t) ← (do
+      let z ← binary ⟨6,site⟩ .rem .i64 x y
+      pure (Value.scalar z,s))
+    pure (setSlot t dst (some v))) = _
+  rw [binary,if_neg (domain_ok d)]
+  rfl
+
 theorem single (site dst : Nat) (ord : o.Good q.loops.length m)
-    (ctrs : Counters q s ns) (live : Live q s m c) (fit : SignedScale.Word (o.value ns c)) :
+    (ctrs : Counters q s ns) (live : Live q s m c)
+    (fit : o.Domain c ∧ SignedScale.Word (o.value ns c)) :
     execute ⟨6,site⟩ s (.bind dst (o.rhs q)) = .ok (put s dst (o.value ns c)) := by
   cases o with
-  | count j => exact Blend.toSigned site dst (ctrs j ord) fit
-  | add x y => exact Blend.add site dst (live x ord.1) (live y ord.2) fit
-  | sub x y => exact subtract site dst (live x ord.1) (live y ord.2) fit
-  | mul x y => exact Blend.multiply site dst (live x ord.1) (live y ord.2) fit
+  | count j => exact Blend.toSigned site dst (ctrs j ord) fit.2
+  | add x y => exact Blend.add site dst (live x ord.1) (live y ord.2) fit.2
+  | sub x y => exact subtract site dst (live x ord.1) (live y ord.2) fit.2
+  | mul x y => exact Blend.multiply site dst (live x ord.1) (live y ord.2) fit.2
+  | div x y => exact divide site dst (live x ord.1) (live y ord.2) fit.1
+  | rem x y => exact remainder site dst (live x ord.1) (live y ord.2) fit.1
 
 theorem slot_before (early : k < q.factors.length+i) : q.slot k < q.start+i := by
   unfold Shape.slot Shape.start Shape.base

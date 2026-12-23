@@ -190,6 +190,8 @@ def joinedReads : String := "makoto-linear/4-joined-reads/1"
 def branchReads : String := "makoto-linear/4-branch-reads/1"
 def frameReads : String := "makoto-linear/4-frame-reads/1"
 def bigIntegers : String := "makoto-linear/4-big-integers/1"
+def signedRanges : String := "makoto-linear/4-signed-ranges/1"
+def offsetFrames : String := "makoto-linear/4-offset-frames/1"
 def guardedData : String := "makoto-linear/4-guarded-data/1"
 def closedConstructor : String := "makoto-linear/4-closed-constructor/1"
 

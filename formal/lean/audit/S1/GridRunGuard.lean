@@ -9,15 +9,21 @@ open Loans
 variable {q : Shape} {s : Frame} {a : Roots} {r n k d i limit : Nat}
   {xs : List Value} {y : Int}
 
-theorem check_index (site : Nat) (slot : s r = some (.array xs)) (typed : Bytes xs)
+theorem check_at (site dst : Nat) (slot : s r = some (.array xs)) (typed : Bytes xs)
     (read : s d = some (.num .usize i)) (inside : i < xs.length) :
-    execute ⟨6,site⟩ s (.bounds (d+1) (.copy d) ⟨r,[]⟩) =
-      .ok (setSlot s (d+1) (some (.num .usize i))) := by
+    execute ⟨6,site⟩ s (.bounds dst (.copy d) ⟨r,[]⟩) =
+      .ok (setSlot s dst (some (.num .usize i))) := by
   have seen : readView s ⟨r,[]⟩ = some ⟨.array xs,some⟩ := by
     simp [readView,view,slot,descend,Value.allowed,allowed_all_iff.mpr (typed.live .read)]
   simp only [execute,Forest.copied read,Bind.bind,Except.bind,need,seen,Value.num,Value.elems]
   rw [if_neg (by omega)]
   rfl
+
+theorem check_index (site : Nat) (slot : s r = some (.array xs)) (typed : Bytes xs)
+    (read : s d = some (.num .usize i)) (inside : i < xs.length) :
+    execute ⟨6,site⟩ s (.bounds (d+1) (.copy d) ⟨r,[]⟩) =
+      .ok (setSlot s (d+1) (some (.num .usize i))) :=
+  check_at site _ slot typed read inside
 
 theorem load_byte (site : Nat) (slot : s r = some (.array xs)) (idx : index s d = some i)
     (hit : xs[i]? = some (.num .u8 y)) :

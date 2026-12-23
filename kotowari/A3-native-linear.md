@@ -121,8 +121,8 @@ the usual Ofuda rules.
 
 | Member | Required value |
 | --- | --- |
-| `profile` | The string `makoto-linear/3` for Ukehi rules 1, or `makoto-linear/4` for rules 2 (§5) |
-| `prepared` | Only `true` is encoded. This selects regeneration of the §5 preparation under version 4. Omission selects the original goal. |
+| `profile` | `makoto-linear/3` for Ukehi rules 1. For rules 2, use `makoto-linear/4` or an exact prepared certificate identity specified in §5. |
+| `prepared` | Only `true` is encoded. It selects regeneration of the §5 preparation named by the certificate profile. Specialized identities require this field. Omission selects the original goal for a base profile. |
 | `base` | The verifier's regenerated base digest |
 | `id` | The externally selected obligation ID |
 | `goal` | Its regenerated goal digest |
@@ -645,9 +645,10 @@ Repeated occurrences share these values. A concrete pair is evaluated with
 checked arithmetic. The verifier can recognize the exact definition
 `if x ≥ 0 then x / y else −((−x) / y)` using Euclidean division. It can also
 use an established sign of the dividend to relate the two kinds of division.
-An implication's sign premise applies only to its consequent. Executable
-division still produces the language's separate domain and overflow
-obligations. The pass permits 16 operand pairs, 32 nodes per operand,
+An implication's sign premise applies only to its consequent. For a signed
+machine word, each executable division or remainder has a `div_zero`
+obligation excluding both a zero divisor and the minimum word paired
+with `−1`. The pass permits 16 operand pairs, 32 nodes per operand,
 32,768 visits and depth 128. [Truncating division](../crates/kamotsu/src/native_proof/truncation.rs) · [Pinned integer lemmas](../formal/lean/Makoto/Proof/Word.lean)
 
 **Integer conditionals.** A nondependent integer `if c then a else b` over
@@ -717,8 +718,8 @@ authorize a release.
 
 `makoto-linear/4` with portfolio `linear-elimination/4` is the native profile for Ukehi
 rules version 2 (D-193). The manifest selects the rule version. A 0.2 package cannot use
-version 3. Search first tries the unchanged goal. The optional second attempt sets
-`prepared` on the evidence. Verification regenerates the original goal from source,
+version 3. Search first tries the unchanged goal. Subsequent preparation attempts
+set `prepared` on the evidence. Verification regenerates the original goal from source,
 compares its digest, checks the profile, then repeats the indicated preparation. Evidence
 supplies no transformed terms or bounds. Version 3 rejects prepared evidence.
 
@@ -1072,6 +1073,55 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   missing path rejects this preparation. The claim selects the read
   to prove. It contributes no facts to either branch. The initial
   equality still needs its own proof on loop entry.
+- **Signed quotient and remainder ranges.** The certificate identity
+  `makoto-linear/4-signed-ranges/1` requires `prepared = true` in a
+  `makoto-linear/4` package. Split the opened hypotheses into at most
+  288 unconditional conjuncts. Select assignments `v = Int.tdiv x y` or
+  `v = Int.tmod x y` to an outer integer variable. All variables in the
+  application must be outer binders. Infer inclusive intervals
+  `l ≤ x ≤ h` and `a ≤ y ≤ b` from these premises. Require `0 < a` or
+  `b < 0` for each selected pair.
+  - For a quotient, bound `v` by the minimum and maximum of the four
+    quotients at `{l,h} × {a,b}`, each truncated toward zero.
+  - For a remainder, set `m = max(|a|,|b|) − 1`. Use
+    `max(min(l,0),−m) ≤ v ≤ min(max(h,0),m)`.
+
+  Infer a literal's singleton interval and propagate intervals through
+  addition and subtraction. Apply the same quotient and remainder rules
+  recursively to operands built from earlier divisions or remainders.
+  For a variable, intersect direct literal
+  bounds `c ≤ v` and `v ≤ d` with any interval derived from the first
+  assignment `v = e`. Require both bounds and a nonempty intersection.
+  The [interval pass](../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+  allows 96 recursive visits for the whole right-hand side of each
+  candidate assignment. Use checked signed 128-bit arithmetic. An
+  unavailable bound, a divisor interval containing zero or a failed
+  corner or absolute value calculation supplies no range for that pair.
+  Compute all ranges from the original conjuncts before adding any of
+  them. Append each pair of bounds as one conjunction and run ordinary
+  version 4 preparation. Require at least one such pair. The shared
+  preparation limit is 96 added facts. The bounds leave the executable
+  division and remainder domain checks in place.
+- **Loop frame reads at bounded offsets.** The certificate identity
+  `makoto-linear/4-offset-frames/1` requires `prepared = true` in a
+  `makoto-linear/4` package. Use the loop frame rule above, with the same
+  snapshot, equal index, list carriers, branch coverage and limits. For
+  every splice, require `0 ≤ lo ≤ hi ≤ len old` and
+  `len reply = hi − lo` in the active path. Match the watched index
+  `j = base + k` with a literal `k`, or use a bare variable as `base`
+  with `k = 0`. Establish either `k < lower(lo − base)` or
+  `upper(hi − base) ≤ k`. Equality at the exclusive upper end is safe.
+
+  To infer these relative bounds, give an exact occurrence of `base`
+  offset zero. Follow the first matching variable assignment. For
+  addition, try carrying the base through the left summand first. If
+  that relative bound is unavailable, try the right summand. For
+  subtraction, only the left operand may carry the base. Bound the
+  other operand absolutely using the signed interval rules above.
+  Allow 48 recursive visits per endpoint, using only facts in this
+  path. Every path must preserve the watched read. Append the first
+  successful frame equation and run ordinary version 4 preparation.
+  The certificate carries neither a choice of path nor an interval.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
 - **Guarded push.** `makoto-linear/4-guarded-push/1` requires a prepared
   version 4 goal with a guarded sequence push. Project equal vectors to equal

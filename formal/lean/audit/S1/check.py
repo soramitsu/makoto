@@ -29,10 +29,12 @@ import inventory
 import linear_cases
 import loan_matrix
 import multi_cases
+import multi_frame
 import mutable_cases
 import nest_cases
 import production
 import projection_cases
+import scatter_mix
 import signed_scale
 import signed_slice
 import signed_tree
@@ -40,6 +42,7 @@ import split_mix
 import tuple_cases
 import weighted_cases
 import wide_mix
+import woven
 
 
 HERE = Path(__file__).resolve().parent
@@ -129,12 +132,22 @@ SplitMixSyntax SplitMixDecode SplitMixGoals SplitMixRows SplitMixSafe SplitMixVa
 SplitMixRanges SplitMixStep SplitMixRun SplitMixReplay SplitMixRelease SplitMixControls
 FrameLoopSyntax FrameLoopDecode FrameLoopGoals FrameLoopRows FrameLoopSufficient FrameLoopProbe
 FrameLoopRestore FrameLoopValid FrameLoopRun FrameLoopReplay FrameLoopRelease FrameLoopControls
-SignedTreeSyntax SignedTreeEval SignedTreeDecode SignedTreeFlow SignedTreeGoals SignedTreeRows SignedTreeArithmetic
+MultiFrameSyntax MultiFrameDecode MultiFrameGoals MultiFrameRows MultiFrameCells
+MultiFrameSufficient MultiFrameProbe MultiFrameRestore MultiFrameValid MultiFrameStep
+MultiFrameRun MultiFrameReplay MultiFrameRelease MultiFrameControls
+SignedTreeSyntax SignedTreeDivision SignedTreeEval SignedTreeDecode SignedTreeFlow SignedTreeGoals SignedTreeRows SignedTreeArithmetic
 SignedTreeCuts SignedTreeValid SignedTreeFinite SignedTreeRunRanges SignedTreeRunStep
-SignedTreeRunSchedule SignedTreeRun SignedTreeOrder SignedTreeReplay SignedTreeRelease
+SignedTreeRunSchedule SignedTreeRun SignedTreeOrder SignedTreeReplay SignedTreeRelease SignedTreeDivisionControls
+SignedTreeIntervals
 LoopCells SignedTreeRunControls
 WideMixSyntax WideMixDecode WideMixGoals WideMixValid WideMixRanges WideMixBorrow WideMixBody
-WideMixHelper WideMixRestore WideMixRun WideMixReplay WideMixRelease""".split()
+WideMixHelper WideMixRestore WideMixRun WideMixReplay WideMixRelease
+ScatterMixLayout ScatterMixBorrow ScatterMixRestore ScatterMixRun
+ScatterMixSyntax ScatterMixDecode ScatterMixGoals ScatterMixValid ScatterMixOrigin
+ScatterMixReplay ScatterMixRelease
+WovenSyntax WovenDecode WovenGoals WovenRows WovenCuts WovenSufficient WovenProbe WovenValid
+WovenAttempt WovenPrepare WovenGuard WovenStep WovenLoop WovenSchedule WovenRun WovenOrder
+WovenReplay WovenFlow WovenRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -245,6 +258,16 @@ CHECKED += signed_scale.NAMES + interleave_cases.NAMES
 CHECKED += signed_slice.NAMES + dispatch_cases.NAMES + blend_cases.NAMES
 CHECKED += dual_slice.NAMES + dual_mix.NAMES + split_mix.NAMES
 CHECKED += frame_loop.NAMES + signed_tree.NAMES + wide_mix.NAMES
+CHECKED += multi_frame.NAMES + scatter_mix.NAMES + woven.NAMES
+CHECKED += ["Grid.check_at", "Dispatch.compare_byte"]
+CHECKED += ["Woven." + name for name in """
+Shape.room Room.small Room.word checked projected Site.rows_iff Site.prior_iff Site.nonempty
+Site.sufficient Site.lengths entry_iff cut_iff body_iff inside calls_valid Shape.sufficient
+head_length step_length step_ok table_ok realize Shape.small Model.probed Model.room
+Shape.necessary Shape.valid_iff Room.bound ranges_ok attempt_ok Room.fits64 prepare_ok test_ok
+Ready.transfer Shape.order body_ok effect_append countdown_ok start_ok tour_bounds schedule_bounds
+tour_all within change_at origin nested_ok Shape.correct site_order Connected.order Matches.count
+decoded_caller replay_eq parsed matches_iff decoded_execution released refused""".split()]
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -519,7 +542,20 @@ args_lay probe_fits reply_ok hit trial_ranges trial_restore trial_back trial_off
 Shape.valid_iff schedule_eq within untouched provenance stable_prefix complete Shape.correct
 run_put replay_eq matches_iff Connected.order decoded_execution Execution.initial released refused
 Controls.changes Controls.boundaries Controls.vacuous""".split()]
+CHECKED += ["MultiFrame." + name for name in """
+helper_body projected snapshot_flow entry_iff input_iff cut_iff head_iff state from_init
+from_reset from_down down_lengths body_iff sum_bounds checked_read old_snap frame_cell preserved
+max_bound sums_valid call_valid declarations_valid cut_valid frames_valid outside_valid
+inside_valid exit_valid Shape.sufficient zero probe_entry old_left old_right probe_init
+probe_outer probe_reset probe_down probe_body args_lay probe_fits trial_ranges trial_restore
+trial_back trial_off apart_of_all room_of_valid posts_of_valid Shape.necessary Shape.valid_iff
+schedule_length reached step_ok nested_ok positions within untouched provenance stable_prefix
+post_of_eq Shape.correct run_put replay_eq matches_iff Connected.order decoded_execution
+Execution.initial released refused Controls.changes Controls.boundaries Controls.cuts""".split()]
 CHECKED += ["SignedTree." + name for name in """
+quotient_word remainder_word Typed.next divide remainder claim_iff Division.domain_fault_iff
+Division.truncation Division.faults Division.contents Division.single_fault Division.compute_iff
+Division.prepare_iff quotient_bounds remainder_bounds
 subtract single slot_before compute_ok indices_ok run_ok helper_body parsed projected ref_slot
 operation_source conversion_source endpoint_flow fits_iff ranges_iff
 require pair_valid ranges_valid granted arg_bound arg_room ranges_necessary value_eq Known.next
@@ -540,6 +576,14 @@ alias_iff Shape.sufficient Shape.index Shape.length Shape.alias_values Shape.beg
 Shape.necessary Shape.valid_iff ranges_ok saved saved_state CheckedAt.saved separated plan_ok
 stable_plan view_read prepare_ok copies_ok run_put restore_all finish_ok Shape.views_ok donor_ok
 invoke_ok checked_slot origin Shape.correct matches_iff Connected.order Matches.count
+decoded_execution released refused""".split()]
+CHECKED += ["ScatterMix." + name for name in """
+saved Layout.saved_state CheckedAt.saved separated plan_ok stable_plan view_read prepare_ok
+Layout.view_preserved restore_all finish_ok distinct_effect Layout.views_ok Layout.donor_ok
+invoke_ok checked_slot pair_iff Shape.bound Shape.layout checked decoded_ranges projected
+entry_iff prefix_iff alias_iff sep_iff valid_iff Shape.within Shape.sufficient Shape.index
+Shape.length Shape.alias_values Shape.begin_probe Shape.probed Shape.necessary Shape.valid_iff
+effect_off effect_hit origin ranges_ok Shape.correct matches_iff Connected.order Matches.count
 decoded_execution released refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
@@ -619,6 +663,7 @@ CONTROLS += signed_scale.CONTROLS + interleave_cases.CONTROLS
 CONTROLS += signed_slice.CONTROLS + dispatch_cases.CONTROLS + blend_cases.CONTROLS
 CONTROLS += dual_slice.CONTROLS + dual_mix.CONTROLS + split_mix.CONTROLS
 CONTROLS += frame_loop.CONTROLS + signed_tree.CONTROLS + wide_mix.CONTROLS
+CONTROLS += multi_frame.CONTROLS + scatter_mix.CONTROLS + woven.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
@@ -627,6 +672,7 @@ GENERATED += signed_scale.MODULES + interleave_cases.MODULES
 GENERATED += signed_slice.MODULES + dispatch_cases.MODULES + blend_cases.MODULES
 GENERATED += dual_slice.MODULES + dual_mix.MODULES + split_mix.MODULES
 GENERATED += frame_loop.MODULES + signed_tree.MODULES + wide_mix.MODULES
+GENERATED += multi_frame.MODULES + scatter_mix.MODULES + woven.MODULES
 
 
 def replay(directory, name):
@@ -715,8 +761,9 @@ def check(directory, args):
                "Binders", "Masks", "ScalarObserved", "Accumulator",
                "ProjectionControls", "DynamicPairs", "DynamicFrame",
                "WindowControls", "MixedTrace", "BlendActualRelease", "BlendReadProof", "SplitMixControls",
-               "FrameLoopControls", "SignedTreeRunControls", "WideMixRelease",
-               *GENERATED,
+               "FrameLoopControls", "MultiFrameControls", "SignedTreeRunControls",
+               "SignedTreeDivisionControls", "SignedTreeIntervals", "WideMixRelease", "ScatterMixRelease",
+               "WovenRelease", *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

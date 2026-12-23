@@ -114,7 +114,7 @@ theorem Prefix.extend (pre : Prefix q ns h d hs) (bound : q.Bounded)
     exact eq
   exact old k (by omega)
 
-theorem nest_necessary (bound : q.Bounded) (cnt : q.Counts ns)
+theorem nest_necessary (bound : q.Bounded) (cnt : q.Counts ns) (input : q.Input h)
     (pos : q.loops.drop d = bs) (length : d+bs.length = q.loops.length)
     (pre : Prefix q ns h d hs) (valid : Valid ((q.nest d bs).emit vs hs)) :
     Checked ns h q.factors.length q.ops ∧ q.Casts (q.results ns h) ∧ Fits q (q.results ns h) := by
@@ -122,7 +122,7 @@ theorem nest_necessary (bound : q.Bounded) (cnt : q.Counts ns)
   | nil =>
     simp only [List.length_nil,Nat.add_zero] at length
     subst d
-    exact ops_necessary (i := 0) bound bound.2.2.2.2.2.2.1
+    exact ops_necessary (i := 0) bound bound.2.2.2.2.2.2.1 (fun j lt => (input j lt).1)
       (pre.map fun _ t => ⟨t.1,t.2.1,t.2.2.1,t.2.2.2.1,t.2.2.2.2.2.1⟩) (Nat.zero_add _) valid
   | cons b bs ih =>
     have inside : d < q.loops.length := by simp only [List.length_cons] at length; omega
@@ -137,7 +137,7 @@ theorem nest_necessary (bound : q.Bounded) (cnt : q.Counts ns)
 
 theorem Shape.necessary (bound : q.Bounded) (valid : Valid q.goals) : q.Safe := by
   intro ns c cnt input
-  exact nest_necessary bound cnt rfl (Nat.zero_add _) (initial q ns input)
+  exact nest_necessary bound cnt input rfl (Nat.zero_add _) (initial q ns input)
     (ArrayCall.valid_append.mp valid).2
 
 theorem Shape.valid_iff (bound : q.Bounded) : Valid q.goals ↔ q.Safe :=

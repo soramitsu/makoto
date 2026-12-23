@@ -69,7 +69,12 @@ theorem computed_eq (ord : Ordered d m xs)
     have eq : o.value ns h = o.value ms g := by
       cases o with
       | count i => exact congrArg Int.ofNat (counters i ord.1)
-      | add x y | sub x y | mul x y => simp only [Op.value,values x ord.1.1,values y ord.1.2]
+      | add x y | sub x y | mul x y | div x y | rem x y =>
+        simp only [Op.value,values x ord.1.1,values y ord.1.2]
+    have dom : o.Domain h ↔ o.Domain g := by
+      cases o with
+      | div x y | rem x y => simp only [Op.Domain,values x ord.1.1,values y ord.1.2]
+      | _ => exact Iff.rfl
     have same : ∀ j < m+1, advance ns h m o j = advance ms g m o j := by
       intro j lt
       unfold advance
@@ -77,7 +82,7 @@ theorem computed_eq (ord : Ordered d m xs)
       · exact eq
       exact values j (by omega)
     obtain ⟨ok,next⟩ := ih ord.2 same
-    simp only [Checked,eval,eq,ok,List.length_cons]
+    simp only [Checked,eval,eq,dom,ok,List.length_cons]
     exact ⟨trivial,fun j lt => next j (by omega)⟩
 
 def Shape.Point (q : Shape) (ns : Nat → Nat) (h : Nat → Int) :=

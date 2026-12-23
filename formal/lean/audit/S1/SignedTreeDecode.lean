@@ -25,6 +25,8 @@ def operation (q : Shape) (stmt : Schema.Stmt) (i : Nat) : Option Op := do
   | .Binary .Add (.Copy x) (.Copy y) => return .add (← reference q x) (← reference q y)
   | .Binary .Sub (.Copy x) (.Copy y) => return .sub (← reference q x) (← reference q y)
   | .Binary .Mul (.Copy x) (.Copy y) => return .mul (← reference q x) (← reference q y)
+  | .Binary .Div (.Copy x) (.Copy y) => return .div (← reference q x) (← reference q y)
+  | .Binary .Rem (.Copy x) (.Copy y) => return .rem (← reference q x) (← reference q y)
   | _ => none
 
 def conversion (q : Shape) (stmt : Schema.Stmt) (i : Nat) : Option Nat := do

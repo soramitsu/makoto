@@ -130,7 +130,7 @@ theorem nest_valid (bound : q.Bounded) (safe : q.Safe)
     obtain ⟨ctx,len,c,ctr,lt⟩ := pre τ h
     have input := ctx.2.2.2.2.2.2.2.2
     have ok := safe c _ (fun j hj => lt j hj hj) input
-    refine ⟨c,_,ctr,?_,len,ok⟩
+    refine ⟨c,_,ctr,?_,len,fun j lt => (input j lt).1,ok⟩
     intro j inside
     change j < q.factors.length at inside
     simp only [Shape.addr,if_pos inside]

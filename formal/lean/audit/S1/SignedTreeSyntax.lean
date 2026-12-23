@@ -14,10 +14,12 @@ inductive Op where
   | add (x y : Nat)
   | sub (x y : Nat)
   | mul (x y : Nat)
+  | div (x y : Nat)
+  | rem (x y : Nat)
 
 def Op.Good (d m : Nat) : Op → Prop
   | .count i => i < d
-  | .add x y | .sub x y | .mul x y => x < m ∧ y < m
+  | .add x y | .sub x y | .mul x y | .div x y | .rem x y => x < m ∧ y < m
 
 instance (d m : Nat) (o : Op) : Decidable (o.Good d m) := by
   cases o <;> simp only [Op.Good] <;> infer_instance
@@ -90,6 +92,17 @@ def Op.value (ns : Nat → Nat) (h : Nat → Int) : Op → Int
   | .add x y => h x + h y
   | .sub x y => h x - h y
   | .mul x y => h x * h y
+  | .div x y => (h x).tdiv (h y)
+  | .rem x y => (h x).tmod (h y)
+
+def Divisor (x y : Int) := y ≠ 0 ∧ ¬ (x = -9223372036854775808 ∧ y = -1)
+
+def Op.Domain (h : Nat → Int) : Op → Prop
+  | .div x y | .rem x y => Divisor (h x) (h y)
+  | _ => True
+
+instance (h : Nat → Int) (o : Op) : Decidable (o.Domain h) := by
+  cases o <;> simp only [Op.Domain, Divisor] <;> infer_instance
 
 def advance (ns : Nat → Nat) (h : Nat → Int) (m : Nat) (o : Op) (i : Nat) :=
   if i = m then o.value ns h else h i
@@ -100,7 +113,8 @@ def eval (ns : Nat → Nat) : (Nat → Int) → Nat → List Op → Nat → Int
 
 def Checked (ns : Nat → Nat) : (Nat → Int) → Nat → List Op → Prop
   | _,_,[] => True
-  | h,m,o::xs => SignedScale.Word (o.value ns h) ∧ Checked ns (advance ns h m o) (m+1) xs
+  | h,m,o::xs => (o.Domain h ∧ SignedScale.Word (o.value ns h)) ∧
+      Checked ns (advance ns h m o) (m+1) xs
 
 def Shape.results (q : Shape) (ns : Nat → Nat) (c : Nat → Int) :=
   eval ns c q.factors.length q.ops

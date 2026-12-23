@@ -1,4 +1,5 @@
 import SignedTreeRows
+import SignedTreeDivision
 
 /-! The row for an operation depends only on preceding assignments.
 In the reverse direction those same assignments can be realized in
@@ -25,8 +26,23 @@ theorem value_eq (ord : o.Good q.loops.length m) (ctx : Known q ρ m h)
     (o.term q).eval ρ 0 = o.value ns h := by
   cases o with
   | count j => exact ctrs j ord
-  | add x y | sub x y | mul x y =>
+  | add x y | sub x y | mul x y | div x y | rem x y =>
     simp only [Op.term,E.eval,Op.value,ctx x ord.1,ctx y ord.2]
+
+theorem claim_iff (ord : o.Good q.loops.length m) (ctx : Known q ρ m h)
+    (ctrs : Counted q ρ q.loops.length ns) (typed : Typed m h) :
+    (o.claim q).eval ρ 0 ↔ o.Domain h ∧ SignedScale.Word (o.value ns h) := by
+  have eq := value_eq ord ctx ctrs
+  cases o with
+  | div x y =>
+    change Divisor (ρ.ints (q.addr x)) (ρ.ints (q.addr y)) ↔ _
+    rw [ctx x ord.1,ctx y ord.2]
+    exact ⟨fun d => ⟨d,quotient_word (typed x ord.1) d⟩,And.left⟩
+  | rem x y =>
+    change Divisor (ρ.ints (q.addr x)) (ρ.ints (q.addr y)) ↔ _
+    rw [ctx x ord.1,ctx y ord.2]
+    exact ⟨fun d => ⟨d,remainder_word (typed y ord.2) d⟩,And.left⟩
+  | _ => simp only [Op.claim,Op.Domain,SignedSlice.signed_iff,true_and,eq]
 
 theorem Known.next (ctx : Known q ρ (q.factors.length+i) h)
     (eq : ρ.ints (q.offset+i) = o.value ns h) :
@@ -81,7 +97,7 @@ theorem casts_valid (b : q.Bounded) (pre : CastReady q j hs)
 def OpsReady (q : Shape) (i : Nat) (xs : List Op) (hs : Facts) :=
   ∀ τ, Holds τ hs → ∃ ns h,
     Counted q τ q.loops.length ns ∧ Known q τ (q.factors.length+i) h ∧ LengthsAt q τ ∧
-    Checked ns h (q.factors.length+i) xs ∧
+    Typed (q.factors.length+i) h ∧ Checked ns h (q.factors.length+i) xs ∧
     q.Casts (eval ns h (q.factors.length+i) xs) ∧ Fits q (eval ns h (q.factors.length+i) xs)
 
 theorem ops_valid (b : q.Bounded) (ord : Ordered q.loops.length (q.factors.length+i) xs)
@@ -93,24 +109,22 @@ theorem ops_valid (b : q.Bounded) (ord : Ordered q.loops.length (q.factors.lengt
     subst i
     apply casts_valid b _ rfl
     intro τ h
-    obtain ⟨_,v,_,cur,arr,_,casts,ok⟩ := pre τ h
+    obtain ⟨_,v,_,cur,arr,_,_,casts,ok⟩ := pre τ h
     exact ⟨v,cur,arr,casts,ok,fun _ lt => by omega⟩
   | cons o xs ih =>
     rw [Ordered] at ord
     rw [Shape.opsBlock,prepend,valid_cons]
     refine ⟨?_,ih ord.2 ?_ (by simp only [List.length_cons] at len; omega)⟩
     · intro τ x
-      obtain ⟨c,v,ctr,cur,_,ok,_⟩ := pre τ x
+      obtain ⟨c,v,ctr,cur,_,typed,ok,_⟩ := pre τ x
       rw [Checked] at ok
-      apply SignedSlice.signed_iff.mpr
-      rw [value_eq ord.1 cur ctr]
-      exact ok.1
+      exact (claim_iff ord.1 cur ctr typed).mpr ok.1
     intro τ x
     obtain ⟨prior,fact⟩ := holds_append.mp x
-    obtain ⟨c,v,ctr,cur,arr,ok,last⟩ := pre τ prior
+    obtain ⟨c,v,ctr,cur,arr,typed,ok,last⟩ := pre τ prior
     rw [Checked] at ok
     exact ⟨c,_,ctr,cur.next ((SignedSlice.bind_iff.mp fact).1.trans (value_eq ord.1 cur ctr)),
-      arr,ok.2,last⟩
+      arr,typed.next ok.1.2,ok.2,last⟩
 
 def CastModel (q : Shape) (h : Nat → Int) (j : Nat) (hs : Facts) :=
   Space (q.k+j) fun τ => Holds τ hs ∧ Known q τ (q.factors.length+q.ops.length) h ∧
@@ -150,6 +164,7 @@ def OpsModel (q : Shape) (ns : Nat → Nat) (h : Nat → Int) (i : Nat) (hs : Fa
     Known q τ (q.factors.length+i) h ∧ LengthsAt q τ ∧ τ.ints 4 = 0
 
 theorem ops_necessary (b : q.Bounded) (ord : Ordered q.loops.length (q.factors.length+i) xs)
+    (typed : Typed (q.factors.length+i) h)
     (pre : OpsModel q ns h i hs) (len : i+xs.length = q.ops.length)
     (valid : Valid ((q.opsBlock i xs).emit vs hs)) :
     Checked ns h (q.factors.length+i) xs ∧
@@ -163,13 +178,11 @@ theorem ops_necessary (b : q.Bounded) (ord : Ordered q.loops.length (q.factors.l
   | cons o xs ih =>
     rw [Ordered] at ord
     rw [Shape.opsBlock,prepend,valid_cons] at valid
-    have fit : SignedScale.Word (o.value ns h) := by
+    have fit : o.Domain h ∧ SignedScale.Word (o.value ns h) := by
       obtain ⟨τ,⟨ctx,ctr,cur,_⟩,_⟩ := pre [] (fun _ => none)
-      have fit := SignedSlice.signed_iff.mp (valid.1 τ ctx)
-      rw [value_eq ord.1 cur ctr] at fit
-      exact fit
+      exact (claim_iff ord.1 cur ctr typed).mp (valid.1 τ ctx)
     have next := ih (i := i+1) (vs := vs ++ [("x0_a" ++ toString i,.int)]) (h := advance ns h (q.factors.length+i) o) ord.2
-      (hs := hs ++ SignedSlice.bind (q.offset+i) (o.term q))
+      (hs := hs ++ SignedSlice.bind (q.offset+i) (o.term q)) (typed.next fit.2)
     suffices step : OpsModel q ns (advance ns h (q.factors.length+i) o) (i+1)
         (hs ++ SignedSlice.bind (q.offset+i) (o.term q)) by
       obtain ⟨tail,last⟩ := next step (by simp only [List.length_cons] at len; omega) valid.2
@@ -178,6 +191,6 @@ theorem ops_necessary (b : q.Bounded) (ord : Ordered q.loops.length (q.factors.l
     rintro τ ⟨⟨prior,ctr,cur,rest,w⟩,slots,_⟩
     have eq := (Multi.fills_cons.mp slots).1.1
     exact ⟨holds_append.mpr ⟨prior,SignedSlice.bind_iff.mpr
-      ⟨eq.trans (value_eq ord.1 cur ctr).symm,eq.symm ▸ fit⟩⟩,ctr,cur.next eq,rest,w⟩
+      ⟨eq.trans (value_eq ord.1 cur ctr).symm,eq.symm ▸ fit.2⟩⟩,ctr,cur.next eq,rest,w⟩
 
 end Makoto.S1.SignedTree
