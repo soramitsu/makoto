@@ -661,6 +661,13 @@ changes with `K0402` at the edited obligation. The signed inputs targeted
 `main::fill#s6.invariant_preserved.2`. These verification checks are
 separate from acceptance of the original bytes by the typed readers.
 
+After integrating the arbitrary-precision profile, the typed readers
+agreed on 1,260 controls. The Rust dispatch audit exercised 1,248 inputs
+and 114 mutations. Lean matched 188 independent encodings. The
+[selection theorem](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
+checks the new identities alongside the arbitrary-precision identity.
+Only the latter permits lifted products.
+
 Source edits exercise the domain and frame checks before release.
 Setting both Twin divisors to zero leaves two `div_zero` goals open.
 Separate edits exercise each instruction on `(MIN, −1)`. Moving a

@@ -48,6 +48,8 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
   else if expected = profile ∧ actual = expected ∧ !flag then some .original
   else none
 
+-- Each recognized identity is checked against every preparation.
+set_option maxHeartbeats 400000 in
 theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .contracts ↔ p = profile4 ∧ q = finiteContracts ∧ flag = true) ∧
     (select p q flag = some .models ↔ p = profile4 ∧ q = contractModels ∧ flag = true) ∧
