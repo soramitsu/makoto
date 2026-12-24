@@ -25,7 +25,20 @@ pub(super) fn open_frames(goal: &Goal) -> Result<Goal, String> {
     open_with_limit(goal, 4096)
 }
 
+/// Whether a premise contains a copy of a quantifier that [`open_frames`] opens.
+pub(super) fn opens_a_copy(goal: &Goal) -> bool {
+    introduce(goal, 4096).is_ok_and(|opened| opened.repeats_identity())
+}
+
 fn open_with_limit(goal: &Goal, max_hyps: usize) -> Result<Goal, String> {
+    let mut opened = introduce(goal, max_hyps)?;
+    if opened.binders.len() > goal.binders.len() {
+        opened.separate_identities();
+    }
+    Ok(opened)
+}
+
+fn introduce(goal: &Goal, max_hyps: usize) -> Result<Goal, String> {
     let mut claim = &goal.claim;
     let mut prefix = Vec::new();
     let mut has_universal = false;
@@ -103,15 +116,11 @@ fn open_with_limit(goal: &Goal, max_hyps: usize) -> Result<Goal, String> {
             _ => unreachable!("only right-introduction nodes enter the prefix"),
         }
     }
-    let mut opened = Goal {
+    Ok(Goal {
         binders,
         hyps,
         claim: claim.clone(),
-    };
-    if has_universal {
-        opened.separate_identities();
-    }
-    Ok(opened)
+    })
 }
 
 #[cfg(test)]

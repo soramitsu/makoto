@@ -314,8 +314,22 @@ struct Search {
     cost: usize,
     steps: Vec<Step>,
     weights: Vec<Vec<u64>>,
+    /// Whether to open a claim whose quantifier also occurs in a premise. The premise can
+    /// prove the closed claim directly, and the opened goal can use up the whole budget.
+    copies: bool,
+    /// Whether the search left such a claim closed.
+    closed: bool,
 }
 impl Search {
+    fn new(steps: Vec<Step>, copies: bool) -> Self {
+        Self {
+            cost: 24,
+            steps,
+            weights: vec![],
+            copies,
+            closed: false,
+        }
+    }
     fn solve(
         &mut self,
         g: &Goal,
@@ -462,6 +476,10 @@ impl Search {
             if self.cost == 0 {
                 break;
             }
+            if !self.copies && matches!(step, Step::Intro) && quantifiers::opens_a_copy(g) {
+                self.closed = true;
+                continue;
+            }
             let Ok(parts) = expand(step, g, defs) else {
                 continue;
             };
@@ -502,11 +520,7 @@ impl Search {
 
 pub(super) fn produce(g: &Goal, defs: &DefinitionBodies) -> Option<(Vec<Step>, Vec<Vec<u64>>)> {
     if g.hyps.len() <= 256 && super::frames::joined_option(g).is_some() {
-        let mut guarded = Search {
-            cost: 24,
-            steps: vec![Step::Guards],
-            weights: Vec::new(),
-        };
+        let mut guarded = Search::new(vec![Step::Guards], false);
         if let Ok(parts) = expand(Step::Guards, g, defs) {
             if let [start] = parts.as_slice() {
                 if guarded.solve(start, defs, 1, &BTreeSet::new(), 0) {
@@ -515,14 +529,15 @@ pub(super) fn produce(g: &Goal, defs: &DefinitionBodies) -> Option<(Vec<Step>, V
             }
         }
     }
-    let mut search = Search {
-        cost: 24,
-        steps: vec![],
-        weights: vec![],
-    };
     let start = normalize(g.clone()).ok()?;
-    if search.solve(&start, defs, 0, &BTreeSet::new(), 0) {
-        return Some((search.steps, search.weights));
+    for copies in [false, true] {
+        let mut search = Search::new(vec![], copies);
+        if search.solve(&start, defs, 0, &BTreeSet::new(), 0) {
+            return Some((search.steps, search.weights));
+        }
+        if !search.closed {
+            break;
+        }
     }
     length_joins::produce(&start, defs)
 }
@@ -530,6 +545,43 @@ pub(super) fn produce(g: &Goal, defs: &DefinitionBodies) -> Option<(Vec<Step>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opening a claim that a premise also contains must not use the first search budget.
+    #[test]
+    fn a_claim_that_a_premise_repeats_is_opened_last() {
+        use ukehi::term::le;
+        let forall = |b: &Bv, body| Term::Forall(b.clone(), Carrier::Int, Box::new(body));
+        let (x, i) = (Bv::new("x"), Bv::new("i"));
+        let all = forall(&i, le(x.var(), i.var()));
+        let goal = |premise| Goal {
+            binders: vec![GoalBinder {
+                bv: x.clone(),
+                carrier: Carrier::Int,
+                source: String::new(),
+            }],
+            hyps: vec![ukehi::Hyp {
+                term: imp(eq(x.var(), int(0)), premise),
+                origin: String::new(),
+            }],
+            claim: all.clone(),
+        };
+        let defs = DefinitionBodies::default();
+        let search = |g: &Goal, copies| {
+            let mut s = Search::new(vec![], copies);
+            let found = s.solve(g, &defs, 0, &BTreeSet::new(), 0);
+            (found, s.closed)
+        };
+        let copied = goal(all.clone());
+        assert!(quantifiers::opens_a_copy(&copied));
+        assert_eq!(search(&copied, false), (false, true));
+        assert_eq!(search(&copied, true), (false, false));
+        assert!(produce(&copied, &defs).is_none());
+        let j = Bv::new("j");
+        let own = goal(forall(&j, le(x.var(), j.var())));
+        assert!(!quantifiers::opens_a_copy(&own));
+        assert_eq!(search(&own, false), (false, false));
+    }
+
     #[test]
     fn left_rules_preserve_all_disjuncts_and_arbitrary_existential_witnesses() {
         use ukehi::term::{infix, le};
