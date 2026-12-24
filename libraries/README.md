@@ -12,9 +12,13 @@ python3 libraries/checkout.py --check
 The [development patch manifest](patches/ports.toml) pins each
 `<name>-<revision prefix>-port.patch` to its full upstream revision and
 patch SHA-256. Run `python3 -B libraries/test_checkout.py` to check these
-pins and the complete patch inventory. These cumulative port diffs are
-development snapshots. Release and services exports continue to use
-the patches and resulting tree digests in [sources.toml](sources.toml).
+pins and the complete patch inventory. The patches add modules, notes and
+comparison files that the library repositories do not have yet.
+
+Release and services exports use the patches and resulting tree digests in
+[sources.toml](sources.toml). Those patches apply to the older commits in
+[export-sources.toml](export-sources.toml), which stay fixed when a library pin
+moves. `checkout.py` fetches both commits into each checkout.
 
 For the Norito release closure, export the pinned objects into a new directory.
 The export reads the three Git revisions even when a linked checkout has local
@@ -159,8 +163,8 @@ python3 -B "$work/sm4/sm4/conformance/compare.py" --kamotsu "$kamotsu" --backend
 ### Exporting a services library
 
 For Makoto 0.2, `--export-services` selects the services patches in
-[`sources.toml`](sources.toml). Each applies to the pinned upstream
-revision and has separate digests for the patch and the resulting tree.
+[`sources.toml`](sources.toml). Each applies to the commit in
+[`export-sources.toml`](export-sources.toml) and has separate digests for the patch and the resulting tree.
 The command refuses a root that still declares the 0.1 toolchain.
 `--export-release` keeps its existing behavior for 0.1 consumers.
 
@@ -342,7 +346,8 @@ python3 -B -c 'from pathlib import Path; from checkout import source_digest; pri
 python3 checkout.py --check
 ```
 
-Update the matching entry in `sources.toml` before running the final check.
+Update the matching entry in `sources.toml` before running the final check. Leave
+`export-sources.toml` alone unless you also rebuild the exports that start from that commit.
 
 Kamotsu 0.1 resolves local source paths. Its generated `Kamotsu.lock` records proof build state. Publishing source on GitHub and certifying a release are separate operations.
 

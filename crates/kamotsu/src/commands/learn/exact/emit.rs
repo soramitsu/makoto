@@ -234,7 +234,7 @@ pub(super) struct Emitter<'a> {
     pub signature: &'a Signature,
     pub target: &'a str,
     pub taken: BTreeSet<String>,
-    paths: Vec<String>,
+    pub(super) paths: Vec<String>,
     helpers: String,
     pub helper_names: Vec<String>,
     quotients: Vec<(BigInt, bool, String)>,

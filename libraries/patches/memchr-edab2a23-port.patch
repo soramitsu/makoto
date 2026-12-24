@@ -1,0 +1,148 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff1e7501ab98822ccddbe17c6d4804fbe3556577
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,142 @@
++# memchr: native-check port notes
++
++Pin `8bd25ab9` (Implement memchr as a Makoto source library). Branch
++`fix/native-check`. Cumulative diff: `../patches/memchr-8bd25ab9-port.patch`.
++No catalog patch existed for this library.
++
++**Contract change (review F5, 2026-12-19).** `find` and `rfind` keep their
++signatures but gain a precondition; callers must prove the needle length:
++
++    old: requires scratch.len() >= needle.len()
++    new: requires needle.len() <= MAX_NEEDLE        // pub const MAX_NEEDLE: usize = 128
++         requires scratch.len() >= needle.len()
++
++No library or `niue-makoto` package depends on `memchr` today (the review
++checked); `conformance/` and `base64/target/probe` use 4-byte and short
++needles. See "Review findings".
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package memchr check` | passed: 420 obligations (makoto-linear/3), 16 functions, 2 spec functions, 14 lemmas, 16 examples (409 before F5) |
++| native | `$K --package memchr test --native` | 18 of 18 in the interpreter; 18 agree natively, 0 disagree, exit 0 |
++| 0.2 root | `$K --package ../REVIEW/protocols/memchr_probe_after build` | 453 obligations (makoto-linear/4), linked |
++| vectors | `python3.12 ../REVIEW/protocols/memchr_probe_after/vectors_oracle.py --kamotsu $K` (after `$K --package memchr/conformance build`) | 256 of 256 rows agree, native and interpreter |
++| 0.2 consumer | `libraries/base64/target/probe` (see `../base64/NOTES.md`) | links and calls `memchr` and `find` |
++
++At the pin, `check` failed with 8 open obligations (the known-answer asserts
++of both tests) and no examples.
++
++## Public API (unchanged signatures)
++
++`memchr`, `memchr2`, `memchr3`, `memrchr`, `memrchr2`, `memrchr3`
++(`(bytes.., data) -> Option<usize>`), `find(data, needle, scratch)` and
++`rfind(data, needle, scratch)` (`-> Option<usize>`, `scratch: &mut [usize]`
++with `scratch.len() >= needle.len()`).
++
++## What changed and why
++
++* Contracts now state the exact result. Byte searches: `Some(k)` means
++  `data[k]` matches and no earlier (forward) or later (reverse) byte matches;
++  `None` means no byte matches. `find`/`rfind`: `Some(k)` means
++  `occurs_at(data, needle, k)` and no earlier/later occurrence; `None` means
++  no occurrence at any offset `0 ..= data.len()`. `occurs_at` is a public
++  spec function. Both also promise `scratch` is unchanged.
++* The KMP implementation was replaced by a direct comparison at each
++  candidate offset (`search_first`, `search_last`, `matches_at`). Proving
++  first/last occurrence for KMP needs failure-function invariants beyond
++  what makoto-linear/3 proves without nested quantifiers; the direct search
++  proves with one-step lemmas. **Cost: worst case `data.len() *
++  needle.len()` comparisons instead of linear.** README updated.
++* `src/memchr.proof.mkt` (new): `agree_step`, per-shape uniqueness lemmas
++  (`first1..3`, `last1..3`, `find_first`, `find_last`, `find_none`,
++  `absent_extend`, `absent_beyond`, `byte_absent`, `not_occurs_in`) used by
++  the tests to pin known answers.
++* 16 examples (one positive and one negative per public function).
++* Tests keep every original known answer; they gained `proof { }` lemma calls.
++
++## Missing compared with Rust memchr 2.8
++
++Iterators, `memmem::Finder` (reusable compiled needles), SIMD acceleration
++and a linear-time substring search.
++
++## Conformance
++
++`conformance/compare.py` (from the pin) compares with Rust `memchr` 2.8.3
++and needs an offline cargo build; not run in this lane (no Rust builds).
++`test --native` exercises all known answers natively.
++
++At the pin and at `a0c2908` the conformance package did not build: an open
++obligation on `n + 1` in `position` (`main::position#s1.overflow.1`). The
++F5 lane guarded it (`n < u64::MAX`, unreachable otherwise; output
++unchanged) and checks the 256 rows against a Python oracle instead of cargo:
++`../REVIEW/protocols/memchr_probe_after/vectors_oracle.py` (bytes.find /
++rfind and byte scans), 256 of 256 rows agree natively and in the
++interpreter.
++
++## Checker limits met (with minimal reproductions)
++
++1. A plain equality hypothesis in the same branch hides the instantiation of
++   a quantified fact. With `h: data[m] == a` and `q: forall j in 0..m:
++   data[j] != a`, the goal `k < m ==> data[k] != a` proves, but the
++   uniqueness goal `forall k ...: data[k] == a ==> k >= m` stays open until
++   the witness is stated as `data[m] >= a && data[m] <= a` or the instance is
++   moved into a helper lemma (`byte_absent`). Same for Boolean atoms such as
++   `occurs_at(..)`: write `occurs_at(..) || m > data.len()`.
++2. `match` postconditions are matched syntactically: a lemma proving
++   `data[k] == a` does not discharge `data[k] == a || data[k] == a`, so the
++   lemmas come in one shape per contract.
++3. makoto-linear/3 assumes every slice length is at most 2^26
++   (`len ≤ 67108864` in the well-formedness facts); a 0.2 root re-proves
++   the package under makoto-linear/4 without that bound. `let mut p: usize
++   = data.len() - needle.len() + 1;` proved in this package but failed in
++   the probe (`memchr::search_last#s9.overflow.1`, "omitted premise:
++   unsupported nested quantifier"). `search_last` now tries the last
++   candidate first and never forms `len - n + 1`. Any 0.1 library should be
++   checked through a 0.2 root before 0.2 services rely on it.
++
++## Decisions for the owner
++
++* Keep the direct search (proved, quadratic worst case, now bounded by
++  `MAX_NEEDLE`) or invest in a proved linear algorithm. Middleware needles
++  are short (`\r\n\r\n`, multipart boundaries up to 70 bytes, 74 with
++  CRLF and dashes), so the bound is 4x to 74x the haystack length; the
++  contract caps it at 128x.
++* The `scratch` parameter is now unused; dropping it changes the public
++  signature, which this lane was told not to do.
++
++## Review findings
++
++### F5 (info): substring search is quadratic — bounded
++
++Finding (`../REVIEW/protocols/REPORT.md`, F5): `find` / `rfind` compare the
++whole needle at every offset, so a long needle makes one call cost
++`data.len() * needle.len()` comparisons (the review measured 62 s for
++1 MiB x 4 KiB under load 370).
++
++Fix: the contract now refuses needles longer than `MAX_NEEDLE` (128):
++`requires needle.len() <= MAX_NEEDLE` on both functions. One call costs at
++most 128 comparisons per haystack byte. A caller with a longer needle must
++check and refuse it before calling (the checker rejects an unchecked call).
++128 covers the middleware needles (multipart delimiters are at most 74
++bytes). A linear algorithm (KMP with the reserved `scratch`, or Two-Way)
++stays open: its failure-function invariants are beyond makoto-linear/3
++without nested quantifiers (see "What changed and why").
++
++Tested (2026-12-19, this Mac, loads 26 to 140):
++- Before (`../REVIEW/protocols/memchr_probe/measure.sh`-style run, load
++  26-43): 1 MiB x 128 = 66/58 ms (find/rfind), 4 MiB x 128 = 297/276 ms,
++  1 MiB x 1 KiB = 544/554 ms, 1 MiB x 4 KiB = 2310/2031 ms.
++- The reviewer's probe source checked against the new contract (a scratch
++  copy, since deleted): refused, open obligations `requires clause 1 of
++  memchr::find` and `... of memchr::rfind`
++  (`../REVIEW/protocols/memchr_probe_after/original-probe-against-new-contract.log`).
++- After, `../REVIEW/protocols/memchr_probe_after/compare.sh` runs the old
++  and new probe binaries back to back (load 118-140, three rounds): before,
++  1 MiB x 4 KiB took 8.3-12.0 s; after, the largest admitted needle costs
++  1 MiB x 128 = 0.23-0.41 s and 4 MiB x 128 = 1.3-2.1 s (linear in the
++  haystack); needles of 1 KiB and 4 KiB are refused before the call.
++  Log: `../REVIEW/protocols/memchr_probe_after/compare.log`.

@@ -1,7 +1,7 @@
 # Linked host callers
 
 These three [services exports](../../README.md#exporting-a-services-library)
-use the Git revisions in the [main catalog](../../sources.toml).
+use the Git revisions in [export-sources.toml](../../export-sources.toml).
 The two direct host callers are
 `iroha` and `iroha_p2p`. The peer depends on `iroha_config`, which also
 has to move to 0.2 so it can link the 0.2 reader and wipe operation.

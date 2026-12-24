@@ -14,7 +14,7 @@ from fixture_cli import lean_environment, rehearsal_flags
 import branch_execution
 import loop_goals
 from runtime_arithmetic import block
-from runtime_frames import check_fold_depth
+from runtime_frames import fold_gate
 import mixed_receipt as mixed
 import receipt_identity as identity
 
@@ -204,7 +204,7 @@ def check_interpreter():
     execute = (root / "exec.rs").read_text()
     # The countdown body has no calls. It cannot enter Step::Descend, so
     # the fold stack must start empty and the normal return arm must run.
-    check_fold_depth((root / "exec/fold.rs").read_text())
+    fold_gate((root / "exec/fold.rs").read_text())
     check_driver(execute)
     for old, new in [
         ("phase: LoopPhase::Top, first: true", "phase: LoopPhase::Head, first: true"),

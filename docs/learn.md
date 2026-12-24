@@ -159,13 +159,47 @@ return different satisfactory candidates. State any required bounds or
 tie-breaking rules in the contract. The optional `--max-error N` limits the
 predictor's absolute error against the training answers only.
 
-Use a public, total, pure function without preconditions. Parameters and
-result must be 8-, 16- or 32-bit integers passed by value. The recognizer
+Use a public, total, pure function without preconditions. Pass integer
+parameters by value and return an integer. The recognizer
 accepts immutable setup followed by a mutable candidate declaration, a
 `while` loop and the returned candidate. The guard compares a scalar expression
 that reads the candidate with a parameter, using `>` or `<` in either order.
 Checked casts around the target are allowed. Early exits, compound stopping
 conditions and returning a separate score are unsupported.
+
+### Wide integers
+
+The [wide search examples](../examples/learn-warm-start-wide/README.md)
+use `u64`, `u128`, `BigInt` and `BigUint`. Makoto spells the 256-bit
+unsigned type [`uint::U256`](../examples/learn-warm-start-u256/src/x.mkt).
+Import it with `use std::uint;` in both files. For a search that stops when
+the score is at most the target, use `while uint::lt(target, score(input, candidate))`.
+The guard can also compare the candidate directly with the target.
+Automatic clamping from simple loop invariants applies to built-in
+ordered integers. A `U256` loop must admit a proposed seed or a checked
+fallback without that clamping.
+
+Use Makoto 0.2 for the full range of models. The wide learner supports
+`--architecture auto`, `affine` and `constant`. It fits with exact integer
+arithmetic, including rational slopes. In a 0.1 package, `u64` predictions
+use simple expressions that can run without `BigInt`. Automatic sampling
+includes type boundaries and values at multiple scales. If the cold search
+would take too long at those extremes, supply realistic calls with
+`--inputs calls.json`. Each argument takes **one** decimal coordinate,
+including a whole `U256`. Quote large numbers to keep JSON tools from
+rounding them. For example, two calls with different targets can be written as
+
+```json
+[["18446744073709551615", "18446744073709551000"],
+ ["18446744073709551615", "18446744073709551123"]]
+```
+
+Wide input values, returned candidates and seed errors in `learn.json`
+are decimal strings. The optional `--max-error` accepts a nonnegative
+decimal integer of any width. Without that option the seed error is
+unrestricted. All candidates must satisfy the original search contract.
+
+### Comparing complete searches
 
 The learner reserves one fifth of the observations, rounded up and capped
 at 256, for choosing among up to 16 rewrites. Every contender must pass

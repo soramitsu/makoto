@@ -52,7 +52,7 @@ and proof-of-possession admission belong to the caller.
 
 ## Rebuild the reference fixtures
 
-Use `conformance` from the [pinned blst source](../../../../sources.toml)
+Use `conformance` from the [pinned blst source](../../../../export-sources.toml)
 at `3a267e71109ef71233c265c1866b9a0476d32690`. The consensus vectors in
 `fixtures.json` come from ethereum/bls12-381-tests v0.1.2,
 `89ff3a86f1a9b89a555495f7535c853cda589320`, under CC0-1.0 as recorded in

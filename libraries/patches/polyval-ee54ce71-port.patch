@@ -1,0 +1,64 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..62f75f49f6734e276918bc308feaac3d9a506487
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,58 @@
++# polyval: porting notes
++
++## Status
++
++`kamotsu --package libraries/polyval check` passes with nothing open: 165 of 165
++obligations (Makoto 0.1, makoto-linear/3). `test --native`: 12 of 12 examples agree
++with the interpreter, and every positive example reports the same observed outcome.
++The changes are committed on the local branch `fix/native-check`; the cumulative
++diff against the pin `f01e4c27` is `patches/polyval-f01e4c27-port.patch`.
++
++## Public API
++
++Unchanged from the pin: `new`, `update`, `update_padded`, `update_padded_range`,
++`finalize`, `mul_x`. New public spec functions for contracts and examples in other
++packages: `le_half`, `le_bytes`, `value`, `is_zero`, `same_key` and `state`, which
++builds a `Polyval` value (its fields stay private).
++
++## What is proved
++
++* `new` returns a zero accumulator holding the key.
++* `update`, `update_padded` and `update_padded_range` never change the key words.
++  `update_padded_range` returns true exactly for a valid half-open range and leaves
++  the state unchanged otherwise.
++* `finalize` returns `value(state)`, the little-endian bytes of the accumulator.
++* `mul_x` equals the shift-and-reduce formula over the two 64-bit halves.
++* Memory and arithmetic safety of every function.
++
++To make these provable, `read_half` and `little_bytes` are now straight-line
++expressions (with `<<%`, which cannot wrap there) instead of loops with variable
++shifts. The arithmetic is unchanged.
++
++## Gaps against the Rust crate
++
++The GF(2^128) multiplication itself has no functional contract, and the examples
++are structural (zero accumulator, unchanged key, invalid ranges, `mul_x` of x^0 and
++x^127). The product is checked only by `aes_gcm`'s conformance run, which compares
++every GCM tag with an independent Python GHASH and with OpenSSL's GMAC. RustCrypto `polyval` 0.7 uses CLMUL/PMULL when
++available; this implementation is bit-serial: 128 masked iterations per block,
++constant time in the data, about 25 to 50 times slower than PMULL.
++
++## Conformance
++
++`conformance/compare.py` compares against RustCrypto `polyval 0.7.3` and needs a
++Rust build, which this lane was not allowed to run, so it was not rerun. GHASH (built
++on this library) is cross-checked against OpenSSL's GMAC through
++`aes_gcm/conformance/compare.py` (see `aes_gcm/NOTES.md`).
++
++## Checker limits met
++
++* A loop over a variable shift count (`x << (8 * i)`) leaves the shift and overflow
++  obligations open; the straight-line form proves. Minimal shape:
++  `while i < 8 { v |= (b[o + i] as u64) << (8 * i); i += 1; }`.
++* A postcondition about a field of a `&mut` struct after a loop needs the field's
++  value copied before the loop and an `invariant` naming it.
++
++## Decisions for the owner
++
++None.

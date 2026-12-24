@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--native", action="store_true", help="compare checked native execution")
     parser.add_argument("--sanitize", action="store_true", help="include native, ASan and TSan on Apple ARM64")
     args = parser.parse_args()
-    pins = checkout.load_sources(LIBRARIES)
+    pins = checkout.load_export_sources(LIBRARIES)
     overlays = checkout.release_patches(HERE, pins)
     with tempfile.TemporaryDirectory(prefix="makoto-fields-") as tmp:
         work = Path(tmp).resolve()

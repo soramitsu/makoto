@@ -25,7 +25,7 @@ ROOT = "iroha_config_base"
 
 def export(destination):
     """Apply study patches only in the disposable source closure."""
-    pins = checkout.load_sources(LIBRARIES)
+    pins = checkout.load_export_sources(LIBRARIES)
     patches = checkout.release_patches(LIBRARIES, pins, services=True)
     revisions = json.loads((HERE / "revisions.json").read_bytes())
     for name, row in revisions.items():

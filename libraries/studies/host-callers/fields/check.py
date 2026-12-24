@@ -173,7 +173,7 @@ def main():
     parser.add_argument("--sanitize", action="store_true", help="also run ASan and TSan on Apple ARM64")
     parser.add_argument("--controls", action="store_true", help="check false edits and corrupt evidence")
     args = parser.parse_args()
-    pins = checkout.load_sources(LIBRARIES)
+    pins = checkout.load_export_sources(LIBRARIES)
     catalog = checkout.release_patches(LIBRARIES, pins)
     trial = checkout.release_patches(STUDY, pins)
     require(not catalog.keys() & trial.keys(), "A trial would replace a catalog patch")

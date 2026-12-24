@@ -56,8 +56,10 @@ commands:
   learn --item MODULE::FN --warm-start [--as MODULE::FN] [--samples N | --inputs FILE]
         [--probes N] [--architecture NAME] [--max-error N] [--selection native|static] [--out NEW-DIR]
                                      learn the initial candidate for a threshold while loop
+                                     supports u64, u128, std::uint::U256, BigInt and BigUint
+                                     wide seeds use auto, affine or constant. Quote large inputs
                                      sample 256 rows by default, fit on a subset and compare
-                                     complete searches on separate inputs by native batch timing
+                                     complete searches on separate inputs by native per-input timing
                                      or static Core steps. Keep the original guard and contract
   learn --item MODULE::FN [--as MODULE::FN] --discover --samples N --max-error 0 [--out NEW-DIR]
                                      discover a computation graph from observed answers

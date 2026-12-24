@@ -1,0 +1,48 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..7296a7c3ce70e0372d7e45674624c269900982e3
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,42 @@
++# zeroize: native-check port notes
++
++Pin `a8cae4a4`. Branch `fix/native-check`. First commit applies
++`../patches/zeroize-a8cae4a4-services.patch` (the services patch, which
++replaces the release patch). Cumulative diff:
++`../patches/zeroize-a8cae4a4-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package zeroize check` | passed: 9 obligations (makoto-linear/4), 3 examples |
++| native | `$K --package zeroize test --native` | 3 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` | wipes a 4-byte array and checks the status and bytes |
++
++At the pin, `check` failed with O0913/O0914 (no examples). The services
++patch makes it a 0.2 package (`makoto = "0.2.0"`, `makoto-linear/4`, no
++capability needed) and adds the examples. This lane added only these notes.
++
++## Public API
++
++`bytes(data: &mut [u8]) -> i64`, ensuring `result == 0` and every byte of
++`data` is 0 afterwards.
++
++## What the wipe guarantees
++
++`bytes` calls the host operation `os_wipe`, whose contract (H6) is that the
++buffer becomes zeros and the result is 0. In C, `makoto-cgen` emits it
++inline as `static int64_t mk_os_wipe(volatile uint8_t *data, uint64_t len)`
++with a byte loop through a `volatile` pointer
++(`crates/makoto-cgen/src/emit.rs`), so the compiler cannot remove the
++stores as dead. It cannot fail, so there is no error to report.
++
++It clears only the slice passed in. Copies made earlier (array values are
++copied by `let b = a`, passed by value or spilled to registers and stack)
++are not cleared, as the README says. Rust `Zeroize` has the same limit.
++
++## Missing compared with Rust zeroize 1.x
++
++`Zeroizing<T>` wrappers, `ZeroizeOnDrop`, derive macros and non-byte types.

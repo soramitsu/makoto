@@ -1,0 +1,480 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeb7948fc3d1e8d24374e4a02e7d157a5b08ed42
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,167 @@
++# sha2: port notes
++
++## Status
++
++SHA-224, SHA-256 (`sha2`) and SHA-384, SHA-512, SHA-512/224, SHA-512/256
++(`sha512`) pass `check` with nothing open and `test --native` on branch
++`fix/native-check` (from pin `234a3df9`), in place and when linked as a path
++dependency of a 0.2 root.
++
++| Check | Command (from the makoto checkout) | Result |
++| --- | --- | --- |
++| Proofs | `target/head-d5d61bd/kamotsu --package libraries/sha2 check` | 700 of 700 obligations (makoto-linear/3), 26 functions, 24 examples |
++| Native | `target/head-d5d61bd/kamotsu --package libraries/sha2 test --native` | 30 agree, 0 disagree |
++| 0.2 probe | `target/head-d5d61bd/kamotsu --package libraries/sha2/target/probe check`, then `test --native` | 1276 of 1276 obligations (makoto-linear/4; sha2, sha1 and hmac re-proved under that profile); 79 agree, 0 disagree |
++| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 2416 of 2416 lines (304 items) match hashlib; interpreter: 2414 lines from 302 of 304 items match, items 302 and 303 (100,000 bytes) exceed the step limit |
++| 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/sha2/conformance/lengths check` | 748 of 748 obligations (makoto-linear/4) |
++| Throughput | see below | checked build, CPU-time median: SHA-256 173, SHA-512 148, HMAC-SHA-256 171 MiB/s; release build: 1008, 148, 948 MiB/s |
++
++## Commits on fix/native-check
++
++1. `7311a7c` applies the catalog's release patch
++   `sha2-234a3df9-examples.patch` (sha256 `ace451ae…`, matching
++   `sources.toml`): the proved examples of `sha2::compress`.
++2. `9602280` makes the SHA-512 specification usable by clients: public
++   `initial(algorithm)`, `initial512()`, `appended(ctx, data)` and
++   `finished(ctx)` (all 64 big-endian bytes of the final chaining value); a
++   new `finalize_full(ctx) -> [u8; 64]` returning those bytes; and an extra
++   postcondition on `new` (`algorithm == Sha512 ==> result == initial512()`).
++   No public executable signature changed.
++
++Cumulative diff: `libraries/patches/sha2-234a3df9-port.patch`.
++
++## Public API
++
++- `sha2`: `new`, `compress`, `update`, `finalize`, `digest`, `digest224`;
++  spec `initial`, `appended`, `finished`.
++- `sha512`: `new(Algorithm)`, `update_prefix`, `update`,
++  `finalize(ctx, out) -> bool` (exact width), `finalize_full(ctx) -> [u8; 64]`,
++  `digest(Algorithm, data, out) -> bool`; spec `initial`, `initial512`,
++  `appended`, `finished`.
++
++## What is proved
++
++Every function equals the FIPS 180-4 specification (message schedule,
++compression, padding with the 64- or 128-bit length, big-endian output).
++`sha512::finalize` and `digest` refuse a wrong output width without writing.
++Examples include the digests of the empty and "abc" messages.
++
++## Using sha2 from a 0.2 root
++
++The probe at `libraries/sha2/target/probe` (scratch; makoto 0.2.0,
++makoto-linear/4, `sha2` and `hmac` as path dependencies) is kept here as a
++test-style example:
++
++```toml
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[dependencies]
++sha2 = { path = "../sha2" }
++hmac = { path = "../hmac" }
++```
++
++```
++use sha512::Algorithm;
++use hmac::HmacSha256;
++
++#[test]
++fn probe_lengths() {
++    let mut out: [u8; 48] = [0u8; 48];
++    let ok = sha512::digest(Algorithm::Sha384, b"abc", &mut out);
++    assert ok;
++    let mut wrong: [u8; 32] = [0u8; 32];
++    let refused = sha512::digest(Algorithm::Sha512, b"abc", &mut wrong);
++    assert !refused;
++}
++
++#[test]
++fn probe_hmac_one_shot_verifies() {
++    let tag = hmac::authenticate(b"key", b"message");
++    let mut mac: HmacSha256 = hmac::new(b"key");
++    hmac::update(&mut mac, b"message");
++    let accepted = hmac::verify(&mac, &tag);
++    assert accepted;
++    let short: [u8; 16] = [0u8; 16];
++    let refused = hmac::verify(&mac, &short);
++    assert !refused;
++}
++
++#[test]
++fn probe_hmac_variants_verify() {
++    let t1 = hmac_sha1::authenticate(b"key", b"message");
++    let mut c1 = hmac_sha1::new(b"key");
++    hmac_sha1::update(&mut c1, b"message");
++    let a1 = hmac_sha1::verify(&c1, &t1);
++    let t512 = hmac_sha512::authenticate(b"key", b"message");
++    let mut c512 = hmac_sha512::new(b"key");
++    hmac_sha512::update(&mut c512, b"message");
++    let a512 = hmac_sha512::verify(&c512, &t512);
++    assert a1 && a512;
++}
++```
++
++Dependency modules are named by their bare module name (`sha512::`, not
++`sha2::sha512::`, which 0.2 refuses with E0224 "nested modules").
++
++## Conformance
++
++`conformance/lengths/` (makoto 0.2.0 root) prints SHA-256, SHA-224, SHA-512,
++SHA-384, SHA-512/224 and SHA-512/256 of every message length 0 through 300,
++SHA-256 and SHA-512 of the same messages streamed in three pieces, the six
++digests of a 4,096-byte message and SHA-256/SHA-512 of 100,000 bytes of "a".
++`conformance/lengths.py` compares every line with Python 3.12 hashlib.
++
++```sh
++target/head-d5d61bd/kamotsu --package libraries/sha2/conformance/lengths check
++/opt/homebrew/bin/python3.12 libraries/sha2/conformance/lengths.py \
++    --kamotsu target/head-d5d61bd/kamotsu
++```
++
++The checked native build runs every item in one process. The interpreter
++stops after 10,000,000 execution steps (fixed in `makoto-interp`; the frozen
++Kamotsu has no option to raise it), so the script passes item ranges on
++standard input and halves a range until it fits; items too large on their
++own are reported as native only.
++
++## Throughput
++
++Measured on 2026-12-18 on an Apple M1 Ultra that was shared with other
++work (load average about 150 during the runs), so wall-clock figures are
++noisy; CPU time (user + system of the child, from `getrusage`) is steadier.
++Each program hashes 512 updates of a 32,768-byte buffer (16 MiB) into one
++context and prints one digest byte (checked against Python). Fifteen
++interleaved runs per binary; medians in MiB/s:
++
++| Build | SHA-256 | SHA-512 | HMAC-SHA-256 |
++| --- | --- | --- | --- |
++| checked (`kamotsu build`, runtime safety checks kept), CPU time | 172.6 | 147.5 | 170.9 |
++| checked, wall clock | 118.9 | 86.5 | 127.5 |
++| release (`kamotsu build --release --unreviewed`, local rehearsal), CPU time | 1007.6 | 148.1 | 947.9 |
++| release, wall clock | 517.3 | 82.9 | 421.1 |
++
++The bench packages were scratch packages under `libraries/sha2/target/bench`
++(makoto 0.2.0 roots depending on `sha2` or `hmac`) and were removed
++afterwards; the timing script ran each binary as a subprocess. A real
++release build requires a signed specification review (O0915); the
++`--unreviewed` rehearsal was used only to measure.
++
++SHA-512 gains nothing from the release build, unlike SHA-256. Its update
++path copies the 128-byte block and keeps a 128-bit byte count; this was not
++investigated further.
++
++## Missing compared with the Rust crate
++
++SHA-512/t for arbitrary t, the `Digest` trait family, and assembly or SHA-NI
++back ends.
++
++## Checker limits hit
++
++See `libraries/hmac/NOTES.md` item 4: a client spec function that passes
++`sha512::initial(Algorithm::Sha512)` (a `match`) into `sha512::appended`
++fails well-formedness, which is why `initial512` exists.
++
++## Decisions for the owner
++
++None.
+diff --git a/conformance/lengths.py b/conformance/lengths.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdc80d6e90ebf5a8b81288e380334d4295913ff5
+--- /dev/null
++++ b/conformance/lengths.py
+@@ -0,0 +1,117 @@
++"""Compare the Makoto SHA-2 functions with Python's hashlib.
++
++Items 0 through 300 are six SHA-2 functions over an n-byte message and
++three-piece streams of it; item 301 is a 4,096-byte message; items 302 and 303
++are 100,000 bytes of "a". The checked native build runs every item at once;
++the interpreter runs short ranges because of its step limit.
++"""
++
++import argparse
++import hashlib
++import subprocess
++import sys
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++PACKAGE = HERE / "lengths"
++BINARY = "sha2_lengths"
++
++
++def message(n: int, length: int) -> bytes:
++    return bytes((j * 31 + n * 7 + 1) % 256 for j in range(length))
++
++
++def line(digest: bytes) -> str:
++    return "".join(f"{b} " for b in digest)
++
++
++def six(data: bytes) -> list[str]:
++    return [
++        line(hashlib.sha256(data).digest()),
++        line(hashlib.sha224(data).digest()),
++        line(hashlib.sha512(data).digest()),
++        line(hashlib.sha384(data).digest()),
++        line(hashlib.new("sha512_224", data).digest()),
++        line(hashlib.new("sha512_256", data).digest()),
++    ]
++
++
++def items() -> list[list[str]]:
++    out = []
++    for n in range(301):
++        data = message(n, n)
++        out.append(six(data) + [line(hashlib.sha256(data).digest()), line(hashlib.sha512(data).digest())])
++    out.append(six(message(301, 4096)))
++    out.append([line(hashlib.sha256(b"a" * 100_000).digest())])
++    out.append([line(hashlib.sha512(b"a" * 100_000).digest())])
++    return out
++
++
++def expected() -> list[str]:
++    return [row for item in items() for row in item]
++
++
++def compare(label: str, actual: list[str], wanted: list[str]) -> bool:
++    if len(actual) != len(wanted):
++        print(f"{label}: {len(actual)} lines, expected {len(wanted)}")
++        return False
++    bad = [i for i, (a, w) in enumerate(zip(actual, wanted)) if a.strip() != w.strip()]
++    if bad:
++        print(f"{label}: {len(bad)} of {len(wanted)} lines differ, first at line {bad[0] + 1}")
++        return False
++    return True
++
++
++def interpreter(kamotsu: Path, all_items: list[list[str]]) -> bool:
++    """Run the interpreter over ranges short enough for its step limit."""
++    first, chunk, lines, skipped = 0, 16, 0, []
++    while first < len(all_items):
++        end = min(first + chunk, len(all_items))
++        request = bytes([first >> 8, first & 255, end >> 8, end & 255])
++        done = subprocess.run([kamotsu, "run"], cwd=PACKAGE, input=request, capture_output=True)
++        if done.returncode != 0:
++            if b"execution steps" in done.stdout + done.stderr:
++                if chunk == 1:
++                    skipped.append(first)
++                    first += 1
++                else:
++                    chunk = max(1, chunk // 2)
++                continue
++            sys.stderr.buffer.write(done.stderr[-4000:])
++            print(f"interpreter: run over items {first}..{end} failed")
++            return False
++        wanted = [row for item in all_items[first:end] for row in item]
++        if not compare(f"interpreter items {first}..{end}", done.stdout.decode().splitlines(), wanted):
++            return False
++        lines += len(wanted)
++        first = end
++    ran = len(all_items) - len(skipped)
++    note = f"; items {skipped} exceed the interpreter step limit and run natively only" if skipped else ""
++    print(f"interpreter: {lines} lines from {ran} of {len(all_items)} items match{note}")
++    return True
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, required=True)
++    parser.add_argument("--backend", choices=("both", "interpreter", "native"), default="both")
++    args = parser.parse_args()
++    kamotsu = args.kamotsu.resolve()
++    all_items = items()
++    wanted = [row for item in all_items for row in item]
++    ok = True
++    if args.backend in ("both", "native"):
++        subprocess.run([kamotsu, "build"], cwd=PACKAGE, check=True, stdout=subprocess.DEVNULL)
++        native = subprocess.run([PACKAGE / "target/debug" / BINARY], cwd=PACKAGE, input=b"", check=True,
++                                stdout=subprocess.PIPE).stdout.decode().splitlines()
++        if compare("native", native, wanted):
++            print(f"native: all {len(wanted)} lines from {len(all_items)} items match")
++        else:
++            ok = False
++    if args.backend in ("both", "interpreter"):
++        ok &= interpreter(kamotsu, all_items)
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/conformance/lengths/Kamotsu.toml b/conformance/lengths/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..8279bfdd43292c4871925b7c0ef23ad66b98db71
+--- /dev/null
++++ b/conformance/lengths/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "sha2_lengths"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++sha2 = { path = "../.." }
+diff --git a/conformance/lengths/src/main.mkt b/conformance/lengths/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..dafcb85b1f2c08405e043efb66a7a8506830a0f7
+--- /dev/null
++++ b/conformance/lengths/src/main.mkt
+@@ -0,0 +1,149 @@
++// Items 0 through 300 print SHA-256, SHA-224, SHA-512, SHA-384, SHA-512/224
++// and SHA-512/256 of an n-byte message, then SHA-256 and SHA-512 of the same
++// message streamed in three pieces. Item 301 prints the six digests of a
++// 4,096-byte message; items 302 and 303 print SHA-256 and SHA-512 of 100,000
++// bytes of "a" in 1,000-byte pieces. lengths.py recomputes every line with
++// Python's hashlib.
++
++use sha512::Algorithm;
++
++fn emit(data: &[u8])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < data.len()
++        invariant i <= data.len()
++        decreases data.len() - i
++    {
++        print_uint(data[i] as u64);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++// Two big-endian bytes from standard input, or the default at end of input.
++fn read_index(default: usize) -> usize
++    uses io
++{
++    match read_byte() {
++        Some(high) => match read_byte() {
++            Some(low) => (high as usize) * 256 + (low as usize),
++            None => default,
++        },
++        None => default,
++    }
++}
++
++const TOTAL: usize = 304;
++
++fn fill(buf: &mut [u8; 4096], n: usize)
++    requires n <= 4096
++{
++    let mut j: usize = 0;
++    while j < 4096
++        invariant j <= 4096 && n <= 4096
++        decreases 4096 - j
++    {
++        buf[j] = ((j * 31 + n * 7 + 1) % 256) as u8;
++        j += 1;
++    }
++}
++
++fn wide(algorithm: Algorithm, data: &[u8], out: &mut [u8])
++    uses io
++{
++    let ok = sha512::digest(algorithm, &data, &mut out);
++    if ok {
++        emit(&out);
++    } else {
++        println();
++    }
++}
++
++fn all(data: &[u8])
++    uses io
++{
++    let d256 = sha2::digest(&data);
++    emit(&d256);
++    let d224 = sha2::digest224(&data);
++    emit(&d224);
++    let mut d512 = [0u8; 64];
++    wide(Algorithm::Sha512, &data, &mut d512);
++    let mut d384 = [0u8; 48];
++    wide(Algorithm::Sha384, &data, &mut d384);
++    let mut d512_224 = [0u8; 28];
++    wide(Algorithm::Sha512_224, &data, &mut d512_224);
++    let mut d512_256 = [0u8; 32];
++    wide(Algorithm::Sha512_256, &data, &mut d512_256);
++}
++
++fn item(n: usize)
++    uses io
++{
++    let mut buf = [0u8; 4096];
++    if n <= 300 {
++        fill(&mut buf, n);
++        all(&buf[0..n]);
++        let a = n / 3;
++        let b = (2 * n) / 3;
++        let mut s256 = sha2::new();
++        sha2::update(&mut s256, &buf[0..a]);
++        sha2::update(&mut s256, &buf[a..b]);
++        sha2::update(&mut s256, &buf[b..n]);
++        let t256 = sha2::finalize(&s256);
++        emit(&t256);
++        let mut s512 = sha512::new(Algorithm::Sha512);
++        sha512::update(&mut s512, &buf[0..a]);
++        sha512::update(&mut s512, &buf[a..b]);
++        sha512::update(&mut s512, &buf[b..n]);
++        let t512 = sha512::finalize_full(&s512);
++        emit(&t512);
++    } else if n == 301 {
++        fill(&mut buf, 301);
++        all(&buf);
++    } else {
++        let piece = [0x61u8; 1000];
++        let mut long256 = sha2::new();
++        let mut long512 = sha512::new(Algorithm::Sha512);
++        let mut k: usize = 0;
++        while k < 100
++            invariant k <= 100
++            decreases 100 - k
++        {
++            if n == 302 {
++                sha2::update(&mut long256, &piece);
++            } else {
++                sha512::update(&mut long512, &piece);
++            }
++            k += 1;
++        }
++        if n == 302 {
++            let l256 = sha2::finalize(&long256);
++            emit(&l256);
++        } else {
++            let l512 = sha512::finalize_full(&long512);
++            emit(&l512);
++        }
++    }
++}
++
++// Standard input may hold two big-endian 16-bit item indices, first and
++// end; without input every item runs. The interpreter's 10,000,000-step
++// limit makes lengths.py run it over short ranges.
++fn main() -> u8
++    uses io
++{
++    let first = read_index(0);
++    let requested = read_index(TOTAL);
++    let end = if requested > TOTAL { TOTAL } else { requested };
++    let mut n = first;
++    while n < end
++        invariant end <= TOTAL
++        decreases end - n
++    {
++        item(n);
++        n += 1;
++    }
++    0
++}

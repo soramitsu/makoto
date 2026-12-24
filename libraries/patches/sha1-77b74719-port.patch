@@ -1,0 +1,230 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d119ba106430609bbe4debd7c15cc761d6934977
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,65 @@
++# sha1: port notes
++
++## Status
++
++Passes `check` with nothing open and `test --native` on branch
++`fix/native-check` (from pin `798407bb`). Links as a path dependency of 0.2
++roots (`conformance/lengths`, and `hmac`'s HMAC-SHA-1 through the hmac
++conformance root).
++
++| Check | Command (from the makoto checkout) | Result |
++| --- | --- | --- |
++| Proofs | `target/head-d5d61bd/kamotsu --package libraries/sha1 check` | 290 of 290 obligations (makoto-linear/3), 12 functions, 8 examples |
++| Native | `target/head-d5d61bd/kamotsu --package libraries/sha1 test --native` | 10 agree, 0 disagree |
++| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 604 of 604 lines (303 items) match hashlib; interpreter: 604 of 604 (all 303 items) match |
++| 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/sha1/conformance/lengths check` | 347 of 347 obligations (makoto-linear/4, sha1 re-proved under that profile) |
++
++## Commits on fix/native-check
++
++1. `6a3ebf8` applies the catalog's release patch `sha1-798407bb-proofs.patch`
++   (sha256 `0bee0ca3…`, as recorded in `sources.toml`): functional contracts
++   `new`, `update`, `finalize`, `digest` against `initial`, `appended`,
++   `finished`, with proved examples.
++2. `23afbc9` adds `pub spec fn byte_count(ctx)` and `pub spec fn
++   message_limit()` so that HMAC-SHA-1 can state SHA-1's length precondition
++   without access to the private `bytes` field.
++
++Cumulative diff: `libraries/patches/sha1-798407bb-port.patch`.
++
++## Public API
++
++`new() -> Sha1`, `update(&mut Sha1, &[u8])`, `finalize(&Sha1) -> [u8; 20]`,
++`digest(&[u8]) -> [u8; 20]`; spec functions `initial`, `appended`,
++`finished`, `byte_count`, `message_limit`.
++
++## What is proved
++
++Each function equals the FIPS 180-4 SHA-1 specification (block absorption,
++padding and big-endian output). `update`, `finalize` and `digest` require the
++message to stay below 2^61 bytes, so the 64-bit bit count cannot wrap.
++
++## Conformance
++
++`conformance/lengths/` (makoto 0.2.0 root) prints SHA-1 of every message
++length 0 through 300, whole and in three streamed pieces, a 4,096-byte
++message and 100,000 bytes of "a"; `conformance/lengths.py` compares each line
++with Python 3.12 `hashlib.sha1` in a checked native build (one process) and
++in the interpreter (short item ranges, because of its 10,000,000-step limit).
++The older `conformance/compare.py` comparison against the locked Rust crates
++is unchanged.
++
++```sh
++target/head-d5d61bd/kamotsu --package libraries/sha1/conformance/lengths check
++/opt/homebrew/bin/python3.12 libraries/sha1/conformance/lengths.py \
++    --kamotsu target/head-d5d61bd/kamotsu
++```
++
++## Missing compared with the Rust crate
++
++Collision detection (`sha1collisiondetection`) and the `Digest` trait
++plumbing. SHA-1 is kept for existing protocol fields only (OCSP byKey,
++WebSocket handshake, HOTP/TOTP).
++
++## Decisions for the owner
++
++None.
+diff --git a/conformance/lengths/Kamotsu.toml b/conformance/lengths/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..309bb30567098f0fcf25b75f36c183ce3dac483d
+--- /dev/null
++++ b/conformance/lengths/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "sha1_lengths"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++sha1 = { path = "../.." }
+diff --git a/conformance/lengths/src/main.mkt b/conformance/lengths/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..50fd2266d3e24ba65e09641f5fcef29c530dbd9f
+--- /dev/null
++++ b/conformance/lengths/src/main.mkt
+@@ -0,0 +1,124 @@
++// Items 0 through 300 print SHA-1 of an n-byte message and of the same
++// message streamed in 37-byte pieces and single bytes; item 301 a 4,096-byte
++// message; item 302 100,000 bytes of "a" in 1,000-byte pieces. lengths.py recomputes every line
++// with Python's hashlib.
++
++fn emit(data: &[u8])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < data.len()
++        invariant i <= data.len()
++        decreases data.len() - i
++    {
++        print_uint(data[i] as u64);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++// Two big-endian bytes from standard input, or the default at end of input.
++fn read_index(default: usize) -> usize
++    uses io
++{
++    match read_byte() {
++        Some(high) => match read_byte() {
++            Some(low) => (high as usize) * 256 + (low as usize),
++            None => default,
++        },
++        None => default,
++    }
++}
++
++const TOTAL: usize = 303;
++
++fn fill(buf: &mut [u8; 4096], n: usize)
++    requires n <= 4096
++{
++    let mut j: usize = 0;
++    while j < 4096
++        invariant j <= 4096 && n <= 4096
++        decreases 4096 - j
++    {
++        buf[j] = ((j * 31 + n * 7 + 1) % 256) as u8;
++        j += 1;
++    }
++}
++
++fn item(n: usize)
++    uses io
++{
++    let mut buf = [0u8; 4096];
++    if n <= 300 {
++        fill(&mut buf, n);
++        let whole = sha1::digest(&buf[0..n]);
++        emit(&whole);
++        // Stream the same message as 37-byte pieces, then single bytes.
++        let mut ctx = sha1::new();
++        let mut j: usize = 0;
++        while j + 37 <= n
++            invariant j <= n && n <= 300 && sha1::byte_count(ctx) == j as int
++            decreases n - j
++        {
++            let mut piece = [0u8; 37];
++            let mut k: usize = 0;
++            while k < 37
++                invariant k <= 37 && j + 37 <= n && n <= 300
++                decreases 37 - k
++            {
++                piece[k] = buf[j + k];
++                k += 1;
++            }
++            sha1::update(&mut ctx, &piece);
++            j += 37;
++        }
++        while j < n
++            invariant j <= n && n <= 300 && sha1::byte_count(ctx) == j as int
++            decreases n - j
++        {
++            let one = [buf[j]; 1];
++            sha1::update(&mut ctx, &one);
++            j += 1;
++        }
++        let streamed = sha1::finalize(&ctx);
++        emit(&streamed);
++    } else if n == 301 {
++        fill(&mut buf, 301);
++        let full = sha1::digest(&buf);
++        emit(&full);
++    } else {
++        let piece = [0x61u8; 1000];
++        let mut long = sha1::new();
++        let mut k: usize = 0;
++        while k < 100
++            invariant k <= 100 && sha1::byte_count(long) == (k * 1000) as int
++            decreases 100 - k
++        {
++            sha1::update(&mut long, &piece);
++            k += 1;
++        }
++        let l = sha1::finalize(&long);
++        emit(&l);
++    }
++}
++
++// Standard input may hold two big-endian 16-bit item indices, first and
++// end; without input every item runs. The interpreter's 10,000,000-step
++// limit makes lengths.py run it over short ranges.
++fn main() -> u8
++    uses io
++{
++    let first = read_index(0);
++    let requested = read_index(TOTAL);
++    let end = if requested > TOTAL { TOTAL } else { requested };
++    let mut n = first;
++    while n < end
++        invariant end <= TOTAL
++        decreases end - n
++    {
++        item(n);
++        n += 1;
++    }
++    0
++}

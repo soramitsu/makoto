@@ -1,0 +1,556 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..4274cb959496ff56c7378862e788f0f4492718dd
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,120 @@
++# sha3: port notes
++
++## Status
++
++Passes `check` with nothing open and `test --native` on branch
++`fix/native-check` (from pin `69bbd96b`, which has no catalog release patch).
++At the pin, `check` left 22 obligations open (the `update` assert, the
++`update_range` loop invariant, `xor_byte` and read-index preconditions, rate
++and finish overflow, and the whole-digest test asserts). It links as a path
++dependency of a 0.2 root: `conformance/lengths` (makoto 0.2.0,
++makoto-linear/4) and `hkdf` use it that way.
++
++| Check | Command (from the makoto checkout) | Result |
++| --- | --- | --- |
++| Proofs | `target/head-d5d61bd/kamotsu --package libraries/sha3 check` | 435 of 435 obligations (makoto-linear/3), 22 functions, 18 examples |
++| Native | `target/head-d5d61bd/kamotsu --package libraries/sha3 test --native` | 22 agree, 0 disagree |
++| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 2416 of 2416 lines (303 items) match; interpreter: 2408 lines from 301 of 303 items match, items 301 (4,096-byte message, seven functions) and 302 (100,000 bytes) exceed the step limit |
++| 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/sha3/conformance/lengths check` | 477 of 477 obligations (makoto-linear/4) |
++
++Commits `550f116` (contracts) and `0ac56c8` (two comparisons rewritten
++without an addition, which makoto-linear/4 could not bound) on
++`fix/native-check`; cumulative diff
++`libraries/patches/sha3-69bbd96b-port.patch`.
++
++## Public API (unchanged signatures)
++
++`new`, `update`, `update_range`, `reader`, `read`, `finalize`, `digest` over
++`Algorithm` (SHA3-224/256/384/512, Keccak-256, SHAKE128, SHAKE256), plus new
++public specification functions for clients: `width_of`, `rate_of`,
++`suffix_of`, `valid`, `valid_reader`, `xored`, `absorbed_run`, `lane_byte`.
++
++## What is proved
++
++- `new` returns the zero sponge; every state reachable through `new`,
++  `update` and `update_range` satisfies `valid` (offset below the rate).
++- `update_range` returns true exactly when the state is valid and
++  `start <= end <= data.len()`; on false the sponge is unchanged.
++- While the absorbed run stays inside the current block (no permutation),
++  `update` and `update_range` are stated functionally: the lanes are
++  `absorbed_run` (byte-wise XOR at the right lane and shift) and the offset
++  advances by the run length.
++- `finalize` returns true exactly for a valid state and an exact digest
++  length (any length for SHAKE); refusal writes nothing. For fixed-width
++  algorithms every output byte equals
++  `lane_byte(keccak::permuted(xored(xored(lanes, offset, suffix), rate - 1, 0x80), 0, 24), i)`,
++  that is the padded final block run through Keccak-f[1600] and read
++  little-endian. Together with the in-block absorb contract this is the full
++  FIPS 202 digest for messages shorter than one rate block.
++- `reader` returns None exactly for fixed-width algorithms or invalid
++  states; `read` writes nothing for an invalid reader or empty output, and an
++  in-block read returns the stated lane bytes.
++
++## What is not proved (dropped contracts)
++
++Absorption across a permutation (`update` of a run that fills a block) and a
++squeeze that crosses a block are only proved safe (bounds, offset below the
++rate), not functional. A recursive block-level absorb specification would
++need either symbolic bit operations or a seq-level XOR specification that the
++native checker does not unfold; see the limits below. Multi-block digests are
++covered by the conformance harness instead. The original whole-digest test
++asserts (NIST vectors) were not provable from these contracts and moved to
++`conformance/`.
++
++## Conformance
++
++`conformance/lengths/` (a makoto 0.2.0 root) prints, for every message length
++0 through 300, SHA3-224/256/384/512, Keccak-256, 200 bytes of SHAKE128
++squeezed in two reads, 64 bytes of SHAKE256 and SHA3-512 absorbed in three
++`update_range` calls; then a 4,096-byte message and 100,000 bytes of "a".
++`conformance/lengths.py` compares with Python 3.12 hashlib; Keccak-256, which
++hashlib lacks, is compared with `conformance/keccak_reference.py`, a plain
++Python sponge that the script first checks against hashlib's SHA3-256 and
++SHAKE128 on the same corpus.
++
++```sh
++target/head-d5d61bd/kamotsu --package libraries/sha3/conformance/lengths check
++/opt/homebrew/bin/python3.12 libraries/sha3/conformance/lengths.py \
++    --kamotsu target/head-d5d61bd/kamotsu
++```
++
++The native build runs every item in one process. The interpreter has a fixed
++limit of 10,000,000 execution steps per run (`makoto-interp` `Limits`, no
++Kamotsu option in the frozen toolchain), so the script feeds the program an
++item range on standard input and halves the range until it fits; items that
++exceed the limit alone are reported as native only.
++
++## Missing compared with the Rust crate
++
++The Rust `sha3` crate also offers cSHAKE, TurboSHAKE, KangarooTwelve and
++`Digest`/`XofReader` trait plumbing. Not ported.
++
++## Checker limits hit
++
++1. Well-formedness of a recursive spec function whose step is a call to
++   another `[u64; 25]`-valued spec function failed with "unsupported
++   conditional expression":
++   ```
++   spec fn run(l: [u64; 25], n: int) -> [u64; 25] requires 0 <= n <= 200 decreases n
++   { if n == 0 { l } else { xored(run(l, n - 1), n - 1, 1) } }
++   ```
++   Inlining the update (`let prev = run(...); prev.update(...)`) passes.
++2. A loop invariant `c ==> lanes == absorbed_run(...)` across a loop body that
++   may call `keccak::f1600` failed with "number of branches"; an invariant
++   over output bytes guarded by a boolean failed with "unsupported sequence
++   operation". Splitting the loop into an in-block loop (functional
++   invariant, no permutation) and a general loop (safety invariant only)
++   passes.
++
++3. Under makoto-linear/4 (which a 0.2 root applies to its dependencies),
++   `if first + out.len() <= rate` and `if ctx.offset + (end - start) < block`
++   left overflow obligations open ("omitted premise: unsupported nested
++   quantifier" and "number of branches") although they pass under
++   makoto-linear/3. `if out.len() <= rate - first` passes under both.
++
++## Decisions for the owner
++
++- Accept the in-block functional contracts plus conformance for multi-block
++  messages, or fund a checker extension (symbolic 64-bit XOR/shift and
++  unfolding of recursive spec functions in invariants) to state absorption
++  across permutations.
+diff --git a/conformance/keccak_reference.py b/conformance/keccak_reference.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffead3340abe7258c2bd4e3d317fcab58335e77f
+--- /dev/null
++++ b/conformance/keccak_reference.py
+@@ -0,0 +1,71 @@
++"""A plain Python Keccak sponge, checked against hashlib before use.
++
++hashlib has SHA-3 and SHAKE but not the original Keccak-256 padding. This
++reference implements the sponge once with a selectable suffix; lengths.py
++first confirms that it reproduces hashlib's SHA3-256 and SHAKE128 on the
++whole corpus and only then uses it for Keccak-256.
++"""
++
++MASK = (1 << 64) - 1
++ROTATIONS = (
++    (0, 36, 3, 41, 18),
++    (1, 44, 10, 45, 2),
++    (62, 6, 43, 15, 61),
++    (28, 55, 25, 21, 56),
++    (27, 20, 39, 8, 14),
++)
++
++
++def _rc_bit(t: int) -> int:
++    r = 1
++    for _ in range(t % 255):
++        r <<= 1
++        if r & 0x100:
++            r ^= 0x171
++    return r & 1
++
++
++ROUND_CONSTANTS = [sum(_rc_bit(j + 7 * i) << ((1 << j) - 1) for j in range(7)) for i in range(24)]
++
++
++def _rol(v: int, n: int) -> int:
++    return ((v << n) | (v >> (64 - n))) & MASK if n else v
++
++
++def keccak_f(lanes: list[int]) -> list[int]:
++    a = list(lanes)
++    for rc in ROUND_CONSTANTS:
++        c = [a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] for x in range(5)]
++        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
++        a = [a[i] ^ d[i % 5] for i in range(25)]
++        b = [0] * 25
++        for x in range(5):
++            for y in range(5):
++                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol(a[x + 5 * y], ROTATIONS[x][y])
++        a = [b[i] ^ ((~b[(i % 5 + 1) % 5 + 5 * (i // 5)] & MASK) & b[(i % 5 + 2) % 5 + 5 * (i // 5)]) for i in range(25)]
++        a[0] ^= rc
++    return a
++
++
++def sponge(data: bytes, rate: int, suffix: int, length: int) -> bytes:
++    padded = bytearray(data)
++    padded.append(suffix)
++    while len(padded) % rate:
++        padded.append(0)
++    padded[-1] ^= 0x80
++    lanes = [0] * 25
++    for start in range(0, len(padded), rate):
++        for i in range(rate // 8):
++            lanes[i] ^= int.from_bytes(padded[start + 8 * i:start + 8 * i + 8], "little")
++        lanes = keccak_f(lanes)
++    out = bytearray()
++    while True:
++        block = b"".join(lane.to_bytes(8, "little") for lane in lanes)[:rate]
++        out += block
++        if len(out) >= length:
++            return bytes(out[:length])
++        lanes = keccak_f(lanes)
++
++
++def keccak256(data: bytes) -> bytes:
++    return sponge(data, 136, 0x01, 32)
+diff --git a/conformance/lengths.py b/conformance/lengths.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f981cc920b319320881c27cfd9cd85de04304ae
+--- /dev/null
++++ b/conformance/lengths.py
+@@ -0,0 +1,129 @@
++"""Compare the Makoto SHA-3 functions with Python's hashlib.
++
++Runs the lengths package in the interpreter and as a checked native build and
++compares every line with hashlib (SHA3-224/256/384/512, SHAKE128, SHAKE256)
++and, for Keccak-256, with keccak_reference.py after that reference has
++reproduced hashlib's SHA3-256 and SHAKE128 on the same corpus.
++"""
++
++import argparse
++import hashlib
++import subprocess
++import sys
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++PACKAGE = HERE / "lengths"
++BINARY = "sha3_lengths"
++sys.path.insert(0, str(HERE))
++import keccak_reference  # noqa: E402
++
++
++def message(n: int, length: int) -> bytes:
++    return bytes((j * 31 + n * 7 + 1) % 256 for j in range(length))
++
++
++def line(digest: bytes) -> str:
++    return "".join(f"{b} " for b in digest)
++
++
++def check_reference(corpus: list[bytes]) -> None:
++    for data in corpus:
++        if keccak_reference.sponge(data, 136, 0x06, 32) != hashlib.sha3_256(data).digest():
++            raise SystemExit("keccak_reference disagrees with hashlib SHA3-256")
++        if keccak_reference.sponge(data, 168, 0x1F, 200) != hashlib.shake_128(data).digest(200):
++            raise SystemExit("keccak_reference disagrees with hashlib SHAKE128")
++    empty = keccak_reference.keccak256(b"").hex()
++    if empty != "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470":
++        raise SystemExit("keccak_reference gives the wrong Keccak-256 of the empty string")
++
++
++def items() -> list[list[str]]:
++    corpus = [message(n, n) for n in range(301)] + [message(301, 4096)]
++    check_reference(corpus)
++
++    def seven(data: bytes) -> list[str]:
++        return [
++            line(hashlib.sha3_224(data).digest()),
++            line(hashlib.sha3_256(data).digest()),
++            line(hashlib.sha3_384(data).digest()),
++            line(hashlib.sha3_512(data).digest()),
++            line(keccak_reference.keccak256(data)),
++            line(hashlib.shake_128(data).digest(200)),
++            line(hashlib.shake_256(data).digest(64)),
++        ]
++
++    out = [seven(corpus[n]) + [line(hashlib.sha3_512(corpus[n]).digest())] for n in range(301)]
++    out.append(seven(corpus[301]))
++    out.append([line(hashlib.sha3_256(b"a" * 100_000).digest())])
++    return out
++
++
++def expected() -> list[str]:
++    return [row for item in items() for row in item]
++
++
++def compare(label: str, actual: list[str], wanted: list[str]) -> bool:
++    if len(actual) != len(wanted):
++        print(f"{label}: {len(actual)} lines, expected {len(wanted)}")
++        return False
++    bad = [i for i, (a, w) in enumerate(zip(actual, wanted)) if a.strip() != w.strip()]
++    if bad:
++        print(f"{label}: {len(bad)} of {len(wanted)} lines differ, first at line {bad[0] + 1}")
++        return False
++    return True
++
++
++def interpreter(kamotsu: Path, all_items: list[list[str]]) -> bool:
++    """Run the interpreter over ranges short enough for its step limit."""
++    first, chunk, lines, skipped = 0, 16, 0, []
++    while first < len(all_items):
++        end = min(first + chunk, len(all_items))
++        request = bytes([first >> 8, first & 255, end >> 8, end & 255])
++        done = subprocess.run([kamotsu, "run"], cwd=PACKAGE, input=request, capture_output=True)
++        if done.returncode != 0:
++            if b"execution steps" in done.stdout + done.stderr:
++                if chunk == 1:
++                    skipped.append(first)
++                    first += 1
++                else:
++                    chunk = max(1, chunk // 2)
++                continue
++            sys.stderr.buffer.write(done.stderr[-4000:])
++            print(f"interpreter: run over items {first}..{end} failed")
++            return False
++        wanted = [row for item in all_items[first:end] for row in item]
++        if not compare(f"interpreter items {first}..{end}", done.stdout.decode().splitlines(), wanted):
++            return False
++        lines += len(wanted)
++        first = end
++    ran = len(all_items) - len(skipped)
++    note = f"; items {skipped} exceed the interpreter step limit and run natively only" if skipped else ""
++    print(f"interpreter: {lines} lines from {ran} of {len(all_items)} items match{note}")
++    return True
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, required=True)
++    parser.add_argument("--backend", choices=("both", "interpreter", "native"), default="both")
++    args = parser.parse_args()
++    kamotsu = args.kamotsu.resolve()
++    all_items = items()
++    wanted = [row for item in all_items for row in item]
++    ok = True
++    if args.backend in ("both", "native"):
++        subprocess.run([kamotsu, "build"], cwd=PACKAGE, check=True, stdout=subprocess.DEVNULL)
++        native = subprocess.run([PACKAGE / "target/debug" / BINARY], cwd=PACKAGE, input=b"", check=True,
++                                stdout=subprocess.PIPE).stdout.decode().splitlines()
++        if compare("native", native, wanted):
++            print(f"native: all {len(wanted)} lines from {len(all_items)} items match")
++        else:
++            ok = False
++    if args.backend in ("both", "interpreter"):
++        ok &= interpreter(kamotsu, all_items)
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/conformance/lengths/Kamotsu.toml b/conformance/lengths/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec25105a1470463920daeefc07c85691fd1f1493
+--- /dev/null
++++ b/conformance/lengths/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "sha3_lengths"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++sha3 = { path = "../.." }
+diff --git a/conformance/lengths/src/main.mkt b/conformance/lengths/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c496b1a11786755daa84792831938dd224dad1f
+--- /dev/null
++++ b/conformance/lengths/src/main.mkt
+@@ -0,0 +1,183 @@
++// Items 0 through 300 print SHA3-224, SHA3-256, SHA3-384, SHA3-512,
++// Keccak-256, 200 bytes of SHAKE128 squeezed in two reads and 64 bytes of
++// SHAKE256 of an n-byte message, then SHA3-512 of the message absorbed in
++// three ranges. Item 301 prints the first seven for a 4,096-byte message and
++// item 302 SHA3-256 of 100,000 bytes of "a". lengths.py recomputes every line.
++
++use sha3::Algorithm;
++
++fn emit(data: &[u8])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < data.len()
++        invariant i <= data.len()
++        decreases data.len() - i
++    {
++        print_uint(data[i] as u64);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++// Two big-endian bytes from standard input, or the default at end of input.
++fn read_index(default: usize) -> usize
++    uses io
++{
++    match read_byte() {
++        Some(high) => match read_byte() {
++            Some(low) => (high as usize) * 256 + (low as usize),
++            None => default,
++        },
++        None => default,
++    }
++}
++
++const TOTAL: usize = 303;
++
++fn fill(buf: &mut [u8; 4096], n: usize)
++    requires n <= 4096
++{
++    let mut j: usize = 0;
++    while j < 4096
++        invariant j <= 4096 && n <= 4096
++        decreases 4096 - j
++    {
++        buf[j] = ((j * 31 + n * 7 + 1) % 256) as u8;
++        j += 1;
++    }
++}
++
++fn fixed(algorithm: Algorithm, data: &[u8], out: &mut [u8])
++    uses io
++{
++    let ok = sha3::digest(algorithm, &data, &mut out);
++    if ok {
++        emit(&out);
++    } else {
++        println();
++    }
++}
++
++fn shake128(data: &[u8])
++    uses io
++{
++    let mut ctx = sha3::new(Algorithm::Shake128);
++    sha3::update(&mut ctx, &data);
++    match sha3::reader(&ctx) {
++        Some(r) => {
++            let mut stream = r;
++            let mut first = [0u8; 100];
++            let mut second = [0u8; 100];
++            sha3::read(&mut stream, &mut first);
++            sha3::read(&mut stream, &mut second);
++            let mut i: usize = 0;
++            while i < 100
++                invariant i <= 100
++                decreases 100 - i
++            {
++                print_uint(first[i] as u64);
++                print_str(" ");
++                i += 1;
++            }
++            emit(&second);
++        }
++        None => {
++            println();
++        }
++    }
++}
++
++fn shake256(data: &[u8])
++    uses io
++{
++    let mut out = [0u8; 64];
++    let ok = sha3::digest(Algorithm::Shake256, &data, &mut out);
++    if ok {
++        emit(&out);
++    } else {
++        println();
++    }
++}
++
++fn all(data: &[u8])
++    uses io
++{
++    let mut d224 = [0u8; 28];
++    fixed(Algorithm::Sha3_224, &data, &mut d224);
++    let mut d256 = [0u8; 32];
++    fixed(Algorithm::Sha3_256, &data, &mut d256);
++    let mut d384 = [0u8; 48];
++    fixed(Algorithm::Sha3_384, &data, &mut d384);
++    let mut d512 = [0u8; 64];
++    fixed(Algorithm::Sha3_512, &data, &mut d512);
++    let mut k256 = [0u8; 32];
++    fixed(Algorithm::Keccak256, &data, &mut k256);
++    shake128(&data);
++    shake256(&data);
++}
++
++fn item(n: usize)
++    uses io
++{
++    let mut buf = [0u8; 4096];
++    if n <= 300 {
++        fill(&mut buf, n);
++        all(&buf[0..n]);
++        let a = n / 3;
++        let b = (2 * n) / 3;
++        let mut ctx = sha3::new(Algorithm::Sha3_512);
++        let r1 = sha3::update_range(&mut ctx, &buf, 0, a);
++        let r2 = sha3::update_range(&mut ctx, &buf, a, b);
++        let r3 = sha3::update_range(&mut ctx, &buf, b, n);
++        let mut s512 = [0u8; 64];
++        let done = sha3::finalize(&ctx, &mut s512);
++        if r1 && r2 && r3 && done {
++            emit(&s512);
++        } else {
++            println();
++        }
++    } else if n == 301 {
++        fill(&mut buf, 301);
++        all(&buf);
++    } else {
++        let piece = [0x61u8; 1000];
++        let mut long = sha3::new(Algorithm::Sha3_256);
++        let mut k: usize = 0;
++        while k < 100
++            invariant k <= 100
++            decreases 100 - k
++        {
++            sha3::update(&mut long, &piece);
++            k += 1;
++        }
++        let mut l256 = [0u8; 32];
++        let done = sha3::finalize(&long, &mut l256);
++        if done {
++            emit(&l256);
++        } else {
++            println();
++        }
++    }
++}
++
++// Standard input may hold two big-endian 16-bit item indices, first and
++// end; without input every item runs. The interpreter's 10,000,000-step
++// limit makes lengths.py run it over short ranges.
++fn main() -> u8
++    uses io
++{
++    let first = read_index(0);
++    let requested = read_index(TOTAL);
++    let end = if requested > TOTAL { TOTAL } else { requested };
++    let mut n = first;
++    while n < end
++        invariant end <= TOTAL
++        decreases end - n
++    {
++        item(n);
++        n += 1;
++    }
++    0
++}

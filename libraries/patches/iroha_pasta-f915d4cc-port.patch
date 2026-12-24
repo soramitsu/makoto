@@ -1,0 +1,2753 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 7628b2167f3a27f30f33aa54493fcd64502bab80..155951a7366d32d32712ff3235fbd27c7b58e869 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -7,7 +7,7 @@ edition = "2027"
+ makoto = "0.1.0"
+ 
+ [library]
+-modules = ["pasta_field", "pallas", "vesta", "rp57_constants", "pasta_poseidon"]
++modules = ["pasta_field", "pallas", "vesta", "rp57_constants", "pasta_poseidon", "pasta_hash"]
+ 
+ [generator]
+ tool = "tools/vesta.wasm"
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfd4fad9861d0bf41f7a73bad696aaaf91821f12
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,275 @@
++# iroha_pasta: lane E notes (Poseidon over Pallas for Kagemusha)
++
++Lane E of the Niue Pay port (started 2026-12-19). Owns `libraries/iroha_pasta`,
++`libraries/iroha_plonk`, `libraries/iroha_core_zk`, `libraries/kaigi_zk`.
++Brief: make iroha_pasta check through a 0.2 root that calls what Kagemusha
++needs, publish that API here for the Kagemusha lane, add known answers and an
++independent Python Poseidon; then the issuer flow's needs from iroha_core_zk.
++
++## API for the Kagemusha packages
++
++Final as of 2026-12-19: the root `conformance/kagemusha` checks clean (see Status).
++
++Dependency line (a 0.1 library linked from a 0.2 package; the whole library is
++re-proved under makoto-linear/4 and meets the strict example policy):
++
++```toml
++iroha_pasta = { path = "<relative path to>/makoto/libraries/iroha_pasta" }
++```
++
++Domain words are `u64::from_le_bytes` of the 8 ASCII bytes of the tag, exactly as
++Rust `domain_v1`. Items are 32-byte little-endian field encodings laid end to end
++in one `&[u8]`.
++
++| Rust (`kagemusha_wallet_v1`, Iroha db4e1e46) | Makoto |
++|---|---|
++| `kagemusha_wallet_signing_message_v1(d, transcript)`, every domain except Request: `P_bytes(d, transcript)` | `pasta_field::fp_to_repr(pasta_hash::fp_hash_packed_bytes(d, &transcript))` |
++| the same for Request (`kgwrqst2`): `poseidon_items_v1(d, request_terms_items)` | `pasta_hash::fp_hash_with_domain_reduced(d, &items)` |
++| `kagemusha_wallet_signed_object_digest_v1(d_obj, m, sig)` = `poseidon_items_v1(d_obj, [m, r_lo, r_hi, s_lo, s_hi])` | `pasta_hash::fp_hash_with_domain_reduced(d_obj, &signed_object_items)` (160 bytes; `kg_digest::signed_object_items` builds them) |
++| certificate set `digest()` = `poseidon_items_v1(kgwcset1, [count, digests in order])` | `pasta_hash::fp_hash_with_domain_reduced(KGWCSET1, &items)` |
++| `kagemusha_wallet_poseidon_v1(d, items)` (strict: an item >= p is refused) | `pasta_hash::fp_hash_with_domain(d, &items)` |
++| `kagemusha_wallet_packed_bytes_v1(b).len()` | `pasta_hash::fp_packed_item_count(b.len())` |
++
++Signatures and contracts (`src/pasta_hash.spec.mkt`):
++
++```
++pub fn fp_hash_with_domain(domain: u64, items: &[u8]) -> Option<[u8; 32]>
++    ensures items.len() % 32 != 0 ==> result == None
++    ensures items.len() == 0 ==> result != None;
++pub fn fp_hash_with_domain_reduced(domain: u64, items: &[u8]) -> Option<[u8; 32]>
++    ensures items.len() % 32 != 0 ==> result == None
++    ensures items.len() % 32 == 0 ==> result != None;
++pub fn fp_packed_item_count(n: usize) -> usize
++    ensures result as int == 1 + (n as int + 30) / 31;
++pub fn fp_hash_packed_bytes(domain: u64, bytes: &[u8]) -> pasta_field::Fp
++    ensures pasta_field::fp_digits(result);
++pub fn pasta_field::fp_to_repr(a: Fp) -> [u8; 32]   // canonical little-endian encoding
++```
++
++`fp_hash_packed_bytes` returns the field element because a `[u8; 32]` result
++would need a contract that excludes some outcome (strict policy, O0914), and the
++canonical bound of an encoding is not provable linearly; `fp_to_repr` gives the
++digest bytes Rust returns. `fp_hash_with_domain_reduced` refuses only a ragged
++length, so for a 160-byte object it is always `Some`.
++
++Domain words used by the time-anchor and certificate paths:
++
++| tag | word (decimal) | hex |
++|---|---|---|
++| `kgwcert1` | 3563598984942937963 | 0x317472656377676b |
++| `kgwcred1` | 3559081147498981227 | 0x316465726377676b |
++| `kgwtanc1` | 3558809495397689195 | 0x31636e617477676b |
++| `kgwrqst2` | 3635657730283759467 | 0x327473717277676b |
++| `kgwocrt1` | 3563598976554329963 | 0x317472636f77676b |
++| `kgwocrd1` | 3559095376926959467 | 0x316472636f77676b |
++| `kgwotim1` | 3561618829127149419 | 0x316d69746f77676b |
++| `kgwcset1` | 3563584751421319019 | 0x317465736377676b |
++
++Certificate-set order: Rust sorts by `certificate_digest()` as `[u8; 32]`, which is
++unsigned byte order from byte 0 (lexicographic), not little-endian integer order.
++
++Replacing the two placeholders in `core_kagemusha/src/ckg_time_anchor.mkt`:
++
++- `pending_iroha_pasta_signing_message(transcript)` becomes
++  `Some(pasta_field::fp_to_repr(pasta_hash::fp_hash_packed_bytes(KGWTANC1, &transcript)))`
++  with `KGWTANC1 = 3558809495397689195`.
++- `pending_iroha_pasta_certificate_digest(certificate)` becomes the strict or reduced
++  object digest of `[m, r_lo, r_hi, s_lo, s_hi]` under `kgwocrt1`, with
++  `m = P_bytes(kgwcert1, certificate transcript)`. Rust uses `poseidon_items_v1`
++  (reduced); for these canonical items the two agree.
++
++Constant time: none of this is constant time (see "Constant time"). Every input
++here is public (transcripts, certificates, signatures, digests).
++
++## Status
++
++- 2026-12-19 10:45: local branch `fix/native-check` created from the pin
++  `e47c60f9`. Added module `pasta_hash` and the 0.2 root `conformance/kagemusha`
++  (also the differential driver).
++- check-4: the front end passed; 55 open obligations (limb arithmetic overflow and
++  bounds in `pasta_field`, `pallas`/`vesta` `scalar_bit`/`word_at`, and every
++  `#[test]` assertion: the whole library is re-proved once a 0.2 root calls it).
++- check-6: every proof closed (511 obligations), then 324 strict-policy refusals
++  (O0913/O0914: no proved positive or negative example for any public function).
++  The policy cannot be lowered by a package (aes/NOTES.md), so every public
++  function now has a contract that excludes an outcome and two examples.
++- check-9 (current): "proof replay accepted all 1117 obligations
++  (makoto-linear/4)", "check passed: 150 functions, 34 spec functions, 0 lemmas,
++  165 examples". compare.py and `test --native` results below.
++
++## Checks (each one command; `P` and `K` as given)
++
++```sh
++P=/Users/takemiyamakoto/soramitsudev/makoto/libraries/iroha_pasta
++K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu
++```
++
++| Check | Command | Result (2026-12-19) |
++|---|---|---|
++| proofs and examples | `XDG_CACHE_HOME=$P/target/xdg-cache $K --package $P/conformance/kagemusha check` | passed: 1117 obligations, 150 functions, 34 spec functions, 165 examples |
++| native | `XDG_CACHE_HOME=$P/target/xdg-cache $K --package $P/conformance/kagemusha test --native` | see "Native" below |
++| differential + known answers | `XDG_CACHE_HOME=$P/target/xdg-cache /opt/homebrew/bin/python3.12 -I $P/conformance/kagemusha/compare.py --kamotsu $K` | see "Conformance" below |
++| model only (no driver) | `/opt/homebrew/bin/python3.12 -I $P/conformance/kagemusha/compare.py --kamotsu /dev/null --model-only` | 948 known-answer records, 0 mismatches; 3750 generated records evaluated |
++| Vesta = Pallas with fields swapped | `XDG_CACHE_HOME=$P/target/xdg-cache $K --package $P generate --check` and `/opt/homebrew/bin/python3.12 -I $P/tools/sync_curves.py --check` | "checked 2 generated sources"; sync_curves exit 0 |
++| RP57 tables = Rust binaries | `/opt/homebrew/bin/python3.12 -I $P/tools/sync_poseidon_tables.py --iroha <dir> --check`, where `<dir>/crates/iroha_pasta/src/poseidon/rp57_{fp,fq}.bin` are `git -C ../iroha show db4e1e46:<that path>` | exit 0 |
++
++compare.py reads Iroha only through `git show db4e1e46:<path>` and never builds
++Rust. `--seed` (default 20261219) and `--count` (default 3000) set the corpus.
++
++### Conformance (compare.py)
++
++What each part rests on:
++
++1. Tables: an independent Python Grain LFSR (`rp57.py`, from the Poseidon paper's
++   parameter generation: field 1, S-box 0, n 255, t 3, R_F 8, R_P 57) produces
++   tables byte-equal to Rust `rp57_fp.bin`/`rp57_fq.bin`, to the `poseidon_constants`
++   of `fixtures/native_prover/kats_v1.json`, and to the Makoto `rp57_constants`
++   words; the binaries' SHA-256 equal `TABLE_SHA256` of `poseidon_kat.rs`.
++2. Python model vs Rust: `rp57.py` (permutation, Rust sponge, domain hash,
++   strict/reduced items, P_bytes packing; field and curve arithmetic on Python
++   integers) against every Poseidon answer found: `crates/iroha_pasta/tests/poseidon_kat.rs`
++   (SEQ, SPECIAL, empty leaf, 256-level empty root), `kats_v1.json`
++   (`kagemusha_v1_poseidon`, `confidential_v3_poseidon` and its 17 empty subtree
++   roots), `fixtures/kagemusha/wallet_v1_vectors.json` (99 `{domain, items, digest}`
++   cases, 15 signing messages incl. kgwcert1 108 B, kgwcred1 468 B, kgwtanc1
++   138 B, packing, 8 large-input digests), and the certificate digest in
++   `niue-core/tests/fixtures/time-anchor-claim-data.json`.
++3. Makoto driver vs both: every known-answer record (948, of which 382 carry a
++   Rust fixture answer and 56 the assertion of a removed `#[test]`) plus a
++   generated corpus (hash ops on ragged, non-canonical and boundary lengths up to
++   8448 bytes, permutations, sponge scripts, field ops on boundaries and random
++   values, Pallas/Vesta decode/encode/add/double/negate/mul/msm_pair/msm/from_xy).
++
++The curve results rest on the Python affine model (textbook chord-and-tangent,
++Tonelli-Shanks), not on Rust output: no Rust group vectors exist at the pin
++outside the old Rust-linked runners.
++
++Result (compare-2, current code): "tables: Grain == Rust .bin == kats_v1
++poseidon_constants == Makoto rp57_constants (fp, fq)", "python model: 948
++known-answer records checked, 0 mismatches", "driver: 4698 records (948
++known-answer, 3750 generated, seed 20261219); 438 lines equal a Rust answer",
++"mismatches: 0". The corpus has 10-32 records of every curve operation per curve
++(op 30/40 subs 0-14).
++
++### Native
++
++test-native-2 (current code): "proof replay accepted all 1117 obligations",
++"165 of 165 tests and examples passed" in the interpreter, all 83 positive
++examples "observed the same outcome" (their stated values are the real outputs),
++and "165 agree with the interpreter, 0 disagree, 0 not run natively".
++
++## Changes on `fix/native-check` (all inside this library)
++
++- `pasta_hash` (new): `fp_hash_with_domain`, `fp_hash_with_domain_reduced`,
++  `fp_packed_item_count`, `fp_hash_packed_bytes`.
++- `pasta_field`: limb reads go through `as% u32` (a no-op: every limb this module
++  stores is below 2^32), so the checked multiply-adds are bounded by type;
++  results pass through `clamp` (also a no-op) so the digit bound is visible;
++  scalar loop invariants; `unpack` requires its 32 bytes. Fast paths that change
++  no result: `from_repr` refuses a top byte above 0x40 before unpacking, `to_repr`
++  and `is_odd` return at once for zero.
++- `pallas` (and the regenerated `vesta`): `scalar_bit` requires `bit < 256`,
++  `word_at` requires its bytes; `msm` iterates over term indices (same order and
++  results; the old byte-offset loop needed nonlinear facts); `decode` refuses a top
++  byte whose low seven bits exceed 0x40 before arithmetic; contracts on `twice`,
++  `thrice`, `times_15`. `inputs_sha256` updated with `generate --inputs-digest`.
++- `pasta_poseidon`: loop invariant on the permutation; reads the tables directly.
++- `rp57_constants`: the tables are now `pub const FP`/`FQ`; the functions `fp(index)`
++  and `fq(index)` are removed (their only caller was `pasta_poseidon`; a public
++  `[u8; 32]` function would need a contract excluding an outcome, which the byte
++  loop cannot give linearly). `tools/sync_poseidon_tables.py` emits the new form.
++- Every public function has a contract and one positive and one negative example;
++  positive examples state the real outputs (Montgomery form for field values).
++- All twelve `#[test]` functions were removed (nine names; the three curve
++  tests are in both `pallas.mkt` and `vesta.mkt`; concrete evaluations are
++  refused as obligations). Each assertion is a record of
++  `conformance/kagemusha/compare.py` (`removed_tests()`, labels below), with
++  the buffers of the original where it matters (msm over exact 32-byte
++  buffers, driver op 30/40 sub 14). Which record replaces which test:
++
++  | removed test (file at e47c60f9) | compare.py records (label suffixes) |
++  |---|---|
++  | `fp_canonical_boundary_and_unit` (pasta_field.mkt) | `fp_canonical_boundary_and_unit` + `modulus refused`, `modulus reduces to zero`, `-1 + 1`, `-1 * -1`, `invert 0`, `invert -1`, `negate one` |
++  | `fq_canonical_boundary_and_unit` (pasta_field.mkt) | the same seven with `fq_` |
++  | `fp_root_signs_and_nonresidue` (pasta_field.mkt) | `fp_root_signs_and_nonresidue` + `even root of 4`, `odd root of 4`, `odd root of 0`, `root of 5` |
++  | `fq_root_signs_and_nonresidue` (pasta_field.mkt) | the same four with `fq_` |
++  | `fp_rust_empty_sponge_and_zero_state` (pasta_poseidon.mkt) | `fp_rust_empty_sponge_and_zero_state sponge`, `... permutation` |
++  | `fq_rust_empty_sponge_and_zero_state` (pasta_poseidon.mkt) | the same two with `fq_` |
++  | `generator_opposites_and_identity` (pallas.mkt; vesta.mkt) | `pallas generator_opposites_and_identity` / `vesta …` + `g + inf`, `inf + (-g)`, `g + (-g)`, `double g`, `g + g`, `equal(2g, g+g)`, `generator` |
++  | `identity_and_disallowed_sign` (pallas.mkt; vesta.mkt) | `<curve> identity_and_disallowed_sign` + `decode zero`, `decode_commitment zero`, `zero x with the sign bit` |
++  | `msm_prefixes_reject_truncation_and_ignore_unused_buffer_capacity` (pallas.mkt; vesta.mkt) | `<curve> msm_prefixes_…` + `empty`, `33 points`, `33 scalars`, `31 bytes`, `one term` |
++
++What the contracts do and do not say: they prove memory and arithmetic safety,
++the 32-bit digit representation of every produced element, zero/identity cases
++and the refusal paths. They do not state field or group correctness; that rests
++on the conformance above.
++
++Not re-run: the older runners `conformance/compare.py`, `conformance/group/`,
++`conformance/poseidon/` need a Rust build of the oracle (not allowed here).
++
++## Constant time
++
++Nothing in this library is constant time. All inputs in the Kagemusha paths are
++public (transcripts, certificates, signatures, digests).
++
++| Function(s) | Why variable time |
++|---|---|
++| field `from_repr` | top-byte fast path; `ge` exits at the first differing limb |
++| `add`, `sub`, `negate`, `from_uniform_bytes` | conditional final subtraction; `ge` early exit; zero branch in `negate` |
++| `mul`, `square`, `from_u64`, `from_raw_reduced`, `to_repr` | Montgomery carry loop runs while a carry is nonzero; conditional subtraction; zero fast path in `to_repr` |
++| `is_zero`, `is_odd` | array comparison; zero fast path |
++| `pow_vartime`, `invert` | square-and-multiply skipping leading zero bits; multiply only on set bits |
++| `sqrt_with_parity` | Tonelli-Shanks loop counts depend on the value |
++| `zero`, `one`, `root_of_unity`, `delta` | constants (no data) |
++| curve `decode`, `decode_commitment` | range fast path, square root, early refusals |
++| `encode`, `coordinates`, `from_xy`, `equal`, `is_identity` | field inversion and comparisons |
++| `add`, `double`, `negate` | branch-free formulas over variable-time field operations |
++| `mul`, `msm_pair`, `msm` | skip leading zero bits, branch on each bit; `msm` stops at the first bad encoding |
++| `permute`, sponge, `pasta_hash` | fixed round structure over variable-time field operations; `fp_hash_with_domain` stops at the first non-canonical item; loop counts follow the (public) length |
++
++## Issuer flow (step 3): sizing before building
++
++Inventory of what `niue-core/src/kagemusha_issuer.rs` calls in
++`iroha_core_zk::kagemusha_wallet_enrollment_v1` at db4e1e46 (read-only reading of
++the Rust; my spot checks: no PLONK/Spartan/Halo2/fastpq use in carrier.rs,
++credential.rs, issuer_worker*.rs, prekey.rs; `spartan_credential.rs` only exports
++size constants and a profile).
++
++- **No zero-knowledge proof verification is on the issuer path**, in process or in
++  the worker. `iroha_plonk` is not needed for the issuer.
++- In process: Norito canonical decoding, P-256 ECDSA (certificates, credential,
++  permit), Ed25519 (account challenge over SHA-256 of a Norito body), SHA-256 role
++  and evidence digests, Poseidon over Fp (`P_bytes` kgwcert1/kgwcred1, object
++  digest kgwocrt1: this library), worker-packet canonical JSON with SHA-256
++  bindings.
++- Platform attestation (KeyMint X.509, App Attest) runs in a separate Python worker
++  over a Unix socket; its replies are not signed (socket custody only), so the
++  issuer checks exact fields, echoed ids and SHA-256 bindings.
++- Rust non-test lines on the path (deduplicated, approximate): codecs and data
++  types ~5,100 (zk carrier/prekey plus data-model identity, permit, policy,
++  custody); AccountId/asset ids up to ~5,000; signature and hash checks ~3,800
++  (Poseidon and field already here); worker protocol and configuration ~1,250
++  (issuer_worker.rs 534, issuer_worker_protocol.rs 463,
++  issuer_worker_configuration.rs 261); Norito canonical and JSON subsets extra.
++  Total about 15,000 Rust lines.
++- Known answers: `fixtures/kagemusha/wallet_v1_vectors.json`,
++  `wallet_enrollment_policy_v1_vectors.json`,
++  `wallet_enrollment_worker_configuration_v1.json`,
++  `wallet_enrollment_worker_exchange_v1.json` (packets and replies). No byte vectors
++  exist for `PreKeyDispatchV1`, `RequestV1`, `ResultV1`, the permit frame or
++  `originals_digest`; they would need a Rust run.
++- Overlap: most of the data-model part (certificates, permit, challenge,
++  credential, digests) is the Kagemusha lane's `libraries/kagemusha`
++  (`kg_certificate`, `kg_permit`, `kg_challenge`, `kg_credential`, `kg_digest`).
++  The part that is iroha_core_zk's own is carrier.rs + prekey.rs (~780) and the
++  three worker files (~1,250).
++
++Not built in this lane yet: the brief asks to size first. The owner or coordinator
++decides whether lane E builds the ~2,000 Rust lines of `iroha_core_zk` enrollment
++code on top of the Kagemusha lane's data model, or the Kagemusha lane takes it.
++
++## Requests for other lanes
++
++- Kagemusha lane: replace `pending_iroha_pasta_signing_message` and
++  `pending_iroha_pasta_certificate_digest` with the calls in "API for the
++  Kagemusha packages", and add the `iroha_pasta` dependency. Not edited here.
+diff --git a/conformance/kagemusha/Kamotsu.toml b/conformance/kagemusha/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..07ee2ba062541df5b803ebdfa552d8e219cb362c
+--- /dev/null
++++ b/conformance/kagemusha/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "pasta_kagemusha"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++iroha_pasta = { path = "../.." }
++
++[capabilities]
++io = true
+diff --git a/conformance/kagemusha/compare.py b/conformance/kagemusha/compare.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cd8ab44e25b307dcaadb353d6c28f7b4a42d779
+--- /dev/null
++++ b/conformance/kagemusha/compare.py
+@@ -0,0 +1,784 @@
++"""Conformance of iroha_pasta's Kagemusha surface (lane E, 2026-12-19).
++
++No Rust build is allowed on this machine. The checks rest on:
++
++  A. Rust data at Iroha db4e1e46, read with `git show` from the shared checkout:
++     crates/iroha_pasta/src/poseidon/rp57_{fp,fq}.bin (the pinned tables),
++     crates/iroha_pasta/tests/poseidon_kat.rs (SEQ, SPECIAL, empty leaf and the
++     256-level empty root, table SHA-256), fixtures/native_prover/kats_v1.json
++     (poseidon_constants, kagemusha_v1_poseidon, confidential_v3_poseidon),
++     fixtures/kagemusha/wallet_v1_vectors.json (every {domain, items, digest_hex}
++     object, the 15 signing messages, the packing and large-input P_bytes cases),
++     and niue-core/tests/fixtures/time-anchor-claim-data.json from niue-payments.
++  B. rp57.py, an independent Python model (Grain constants, permutation, sponge).
++
++Steps (each prints a count; any mismatch exits non-zero):
++  1. Tables: rp57.py's Grain output == the Rust .bin tables == kats_v1.json
++     poseidon_constants == the Makoto src/rp57_constants.mkt words; table
++     SHA-256 == poseidon_kat.rs TABLE_SHA256.
++  2. The Python model reproduces every Rust known answer of A.
++  3. The Makoto driver (this package, native build) is run on every known answer
++     and on a generated corpus; each line must equal both the Rust answer (where
++     one exists) and the Python model.
++
++Run:  python3.12 -I compare.py --kamotsu <kamotsu> [--no-build] [--seed N] [--count N]
++"""
++import argparse
++import hashlib
++import json
++import os
++import random
++import re
++import struct
++import subprocess
++import sys
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++import rp57  # noqa: E402
++
++PIN = "db4e1e461d8eb75c1c3254fb69379a3214be5a95"
++BINARY = HERE / "target/debug/pasta_kagemusha"
++LIB = HERE.parents[1]
++P, Q = rp57.P, rp57.Q
++
++
++def git_show(iroha, path):
++    return subprocess.run(["git", "-C", str(iroha), "show", f"{PIN}:{path}"],
++                          check=True, capture_output=True).stdout
++
++
++class Failures:
++    def __init__(self):
++        self.count = 0
++
++    def check(self, ok, what):
++        if not ok:
++            self.count += 1
++            if self.count <= 40:
++                print("MISMATCH:", what)
++
++
++# ---------------------------------------------------------------------------
++# Driver records
++
++
++DATA_MAX = 8448
++
++
++def record(op, domain, data):
++    assert len(data) <= DATA_MAX
++    return bytes([op]) + struct.pack(">QH", domain, len(data)) + bytes(data)
++
++
++def out_digest(value):
++    return "N" if value is None else "O " + rp57.le32(value).hex()
++
++
++def model(op, domain, data):
++    """Expected driver line for one record, from rp57.py only."""
++    if op == 1:
++        return out_digest(rp57.hash_items_strict(domain, data))
++    if op == 2:
++        return out_digest(rp57.hash_items_reduced(domain, data))
++    if op == 3:
++        return out_digest(rp57.hash_packed_bytes(domain, data))
++    if op == 4:
++        if domain > 10**12:
++            return "N"
++        return f"U {1 + (domain + 30) // 31}"
++    if op in (5, 15):
++        field = "fp" if op == 5 else "fq"
++        prime = rp57.PRIMES[field]
++        if len(data) != 96:
++            return "N"
++        words = rp57.items_of(data)
++        if any(w >= prime for w in words):
++            return "N"
++        return "O " + b"".join(rp57.le32(w) for w in rp57.permute(field, words)).hex()
++    if op in (6, 16):
++        field = "fp" if op == 6 else "fq"
++        prime = rp57.PRIMES[field]
++        sponge = rp57.Sponge(field)
++        out = b""
++        at = 0
++        while at < len(data):
++            if data[at] == 0:
++                v = sponge.squeeze()
++                if len(out) + 32 > DATA_MAX:
++                    return "N"
++                out += rp57.le32(v)
++                at += 1
++            else:
++                if len(data) - at < 33:
++                    return "N"
++                w = int.from_bytes(data[at + 1:at + 33], "little")
++                if w >= prime:
++                    return "N"
++                sponge.update([w])
++                at += 33
++        return "O " + out.hex()
++    if op == 7:
++        if len(data) != 32:
++            return "N"
++        w = int.from_bytes(data, "little")
++        return "N" if w >= P else "O " + rp57.le32(w).hex()
++    if op == 8:
++        if len(data) != 32:
++            return "N"
++        return "O " + rp57.le32(int.from_bytes(data, "little") % P).hex()
++    if op == 9:
++        return "O " + rp57.le32(domain % P).hex()
++    if op == 17:
++        if len(data) != 32:
++            return "N"
++        w = int.from_bytes(data, "little")
++        return "N" if w >= Q else "O " + rp57.le32(w).hex()
++    if op == 18:
++        if len(data) != 32:
++            return "N"
++        return "O " + rp57.le32(int.from_bytes(data, "little") % Q).hex()
++    if op == 19:
++        return "O " + rp57.le32(domain % Q).hex()
++    if op in (10, 20):
++        return field_model(P if op == 10 else Q, Q if op == 10 else P, domain, data)
++    if op in (30, 40):
++        return curve_model("pallas" if op == 30 else "vesta", domain, data)
++    return "N"
++
++
++def word(data, at):
++    """copy32 of the driver: zeros when the slice is too short."""
++    if at > len(data) or len(data) - at < 32:
++        return 0
++    return int.from_bytes(data[at:at + 32], "little")
++
++
++def two_adic(prime):
++    t = prime - 1
++    while t % 2 == 0:
++        t //= 2
++    return t
++
++
++def field_model(prime, other, sub, data):
++    hexw = lambda v: "O " + rp57.le32(v).hex()
++    if sub == 12:
++        return "N" if len(data) != 64 else hexw(int.from_bytes(data, "little") % prime)
++    if sub == 13:
++        return hexw(1)
++    if sub == 14:
++        return hexw(0)
++    if sub == 15:
++        return hexw(pow(5, two_adic(prime), prime))
++    if sub == 16:
++        return hexw(pow(5, 1 << 32, prime))
++    if len(data) != 64:
++        return "N"
++    a = word(data, 0)
++    if a >= prime:
++        return "N"
++    if sub >= 3:
++        if sub == 3:
++            return hexw((-a) % prime)
++        if sub == 4:
++            return hexw(a * a % prime)
++        if sub == 5:
++            return "N" if a == 0 else hexw(pow(a, prime - 2, prime))
++        if sub in (6, 7):
++            r = rp57.sqrt_with_parity(a, prime, sub == 7)
++            return "N" if r is None else hexw(r)
++        if sub == 8:
++            return f"U {a & 1}"
++        if sub == 9:
++            return f"U {int(a == 0)}"
++        if sub == 10:
++            return hexw(pow(a, word(data, 32), prime))
++        if sub == 11:
++            return hexw(a % other)
++        return "N"
++    b = word(data, 32)
++    if b >= prime:
++        return "N"
++    if sub == 0:
++        return hexw((a + b) % prime)
++    if sub == 1:
++        return hexw((a - b) % prime)
++    return hexw(a * b % prime)
++
++
++def curve_model(curve, sub, data):
++    base, scalar = rp57.CURVES[curve]
++    enc = lambda pt: "O " + rp57.encode_point(curve, pt).hex()
++    if sub == 8:
++        return enc(rp57.generator(curve))
++    if sub == 9:
++        return enc(None)
++    if sub == 1:
++        if len(data) != 32:
++            return "N"
++        if int.from_bytes(data, "little") == 0:
++            return "N"
++        st, pt = rp57.decode_point(curve, data)
++        return enc(pt) if st == "ok" else "N"
++    if sub == 6:
++        if len(data) != 128:
++            return "N"
++        (s1, p1), (s2, p2) = rp57.decode_point(curve, data[0:32]), rp57.decode_point(curve, data[64:96])
++        k1, k2 = word(data, 32), word(data, 96)
++        if s1 != "ok" or s2 != "ok" or k1 >= scalar or k2 >= scalar:
++            return "N"
++        return enc(rp57.point_add(curve, rp57.point_mul(curve, p1, k1), rp57.point_mul(curve, p2, k2)))
++    if sub == 7:
++        if len(data) != 8196:
++            return "N"
++        pl, sl = int.from_bytes(data[0:2], "big"), int.from_bytes(data[2:4], "big")
++        points, scalars = data[4:4100], data[4100:8196]
++        if pl > len(points) or sl > len(scalars) or pl != sl or pl % 32 or pl // 32 > 0xFFFFFFFF:
++            return "N"
++        total = None
++        for at in range(0, pl, 32):
++            st, pt = rp57.decode_point(curve, points[at:at + 32])
++            k = int.from_bytes(scalars[at:at + 32], "little")
++            if st != "ok" or k >= scalar:
++                return "N"
++            total = rp57.point_add(curve, total, rp57.point_mul(curve, pt, k))
++        return enc(total)
++    if sub == 14:
++        if len(data) != 68:
++            return "N"
++        pl, sl = int.from_bytes(data[0:2], "big"), int.from_bytes(data[2:4], "big")
++        points, scalars = data[4:36], data[36:68]
++        if pl > len(points) or sl > len(scalars) or pl != sl or pl % 32:
++            return "N"
++        if pl == 0:
++            return enc(None)
++        st, pt = rp57.decode_point(curve, points)
++        k = int.from_bytes(scalars, "little")
++        if st != "ok" or k >= scalar:
++            return "N"
++        return enc(rp57.point_mul(curve, pt, k))
++    if sub == 13:
++        if len(data) != 64:
++            return "N"
++        x, y = word(data, 0), word(data, 32)
++        if x >= base or y >= base:
++            return "N"
++        if x == 0 and y == 0:
++            return enc(None)
++        return enc((x, y)) if rp57.on_curve(curve, (x, y)) else "N"
++    need = 64 if sub in (2, 5, 10) else 32
++    if len(data) != need:
++        return "N"
++    st, a = rp57.decode_point(curve, data[0:32])
++    if st != "ok":
++        return "N"
++    if sub in (2, 10):
++        st, b = rp57.decode_point(curve, data[32:64])
++        if st != "ok":
++            return "N"
++        if sub == 2:
++            return enc(rp57.point_add(curve, a, b))
++        return f"U {int(a == b)}"
++    if sub == 5:
++        k = word(data, 32)
++        return "N" if k >= scalar else enc(rp57.point_mul(curve, a, k))
++    if sub == 0:
++        return enc(a)
++    if sub == 3:
++        return enc(rp57.point_add(curve, a, a))
++    if sub == 4:
++        return enc(rp57.point_neg(curve, a))
++    if sub == 11:
++        return f"U {int(a is None)}"
++    if sub == 12:
++        if a is None:
++            return "N"
++        return "O " + (rp57.le32(a[0]) + rp57.le32(a[1])).hex()
++    return "N"
++
++
++# ---------------------------------------------------------------------------
++# Known answers
++
++
++def parse_kat_rs(text):
++    """SEQ, SPECIAL and the constants of each field's test in poseidon_kat.rs."""
++    out = {}
++    for field, name in (("fp", "fp_rp57_known_answers"), ("fq", "fq_rp57_known_answers")):
++        start = text.index(f"fn {name}")
++        end = text.index("kat_suite!", start)
++        body = text[start:end]
++        seq_text = body[body.index("const SEQ"):body.index("const SPECIAL")]
++        spec_text = body[body.index("const SPECIAL"):body.index("const EMPTY_LEAF")]
++        seq = [(int(n), h) for n, h in re.findall(r'\(\s*(\d+),\s*"([0-9a-f]{64})"', seq_text)]
++        special = [(int(i), int(n), h) for i, n, h in
++                   re.findall(r'\(\s*(\d+),\s*(\d+),\s*"([0-9a-f]{64})"', spec_text)]
++        consts = dict(re.findall(r'const (EMPTY_LEAF|EMPTY_ROOT256|TABLE_SHA256): &str = "([0-9a-f]{64})"', body))
++        assert len(seq) == 10 and len(special) == 15 and len(consts) == 3, field
++        out[field] = (seq, special, consts)
++    return out
++
++
++def makoto_tables():
++    text = (LIB / "src/rp57_constants.mkt").read_text()
++    out = {}
++    for tag in ("FP", "FQ"):
++        block = text[text.index(f"const {tag}: [u64; 816] = ["):]
++        block = block[:block.index("];")]
++        words = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{16}),", block)]
++        assert len(words) == 816
++        out[tag.lower()] = b"".join(struct.pack("<Q", w) for w in words)
++    return out
++
++
++def walk(value, path=""):
++    if isinstance(value, dict):
++        yield path, value
++        for k, v in value.items():
++            yield from walk(v, f"{path}.{k}")
++    elif isinstance(value, list):
++        for i, v in enumerate(value):
++            yield from walk(v, f"{path}[{i}]")
++
++
++def sponge_script(elements, field):
++    prime = rp57.PRIMES[field]
++    return b"".join(b"\x01" + rp57.le32(e % prime) for e in elements) + b"\x00"
++
++
++def known_answers(iroha, niue, fail):
++    """Returns (records, expected Rust lines or None) and checks the Python model."""
++    recs = []
++    kat_rs = parse_kat_rs(git_show(iroha, "crates/iroha_pasta/tests/poseidon_kat.rs").decode())
++    kats = json.loads(git_show(iroha, "fixtures/native_prover/kats_v1.json"))
++    wallet = json.loads(git_show(iroha, "fixtures/kagemusha/wallet_v1_vectors.json"))
++    counts = {}
++
++    def add(op, domain, data, rust_line, what):
++        line = model(op, domain, data)
++        fail.check(rust_line is None or line == rust_line, f"python model, {what}: {line} vs Rust {rust_line}")
++        recs.append((record(op, domain, data), rust_line, what))
++        counts[what.split(":")[0]] = counts.get(what.split(":")[0], 0) + 1
++
++    # 1. Tables.
++    mk = makoto_tables()
++    for field in ("fp", "fq"):
++        rust = git_show(iroha, f"crates/iroha_pasta/src/poseidon/rp57_{field}.bin")
++        fail.check(rp57.table_bytes(field) == rust, f"Grain {field} table != Rust rp57_{field}.bin")
++        fail.check(mk[field] == rust, f"Makoto rp57_constants {field} != Rust rp57_{field}.bin")
++        fail.check(hashlib.sha256(rust).hexdigest() == kat_rs[field][2]["TABLE_SHA256"],
++                   f"{field} table SHA-256 != poseidon_kat.rs")
++        pc = kats["poseidon_constants"][field]
++        rows, mds = rp57.tables(field)
++        fail.check([[rp57.le32(v).hex() for v in r] for r in rows] == pc["round_constants"],
++                   f"kats_v1 poseidon_constants {field} round constants")
++        fail.check([[rp57.le32(v).hex() for v in r] for r in mds] == pc["mds"],
++                   f"kats_v1 poseidon_constants {field} mds")
++    print("tables: Grain == Rust .bin == kats_v1 poseidon_constants == Makoto rp57_constants (fp, fq)")
++
++    # 2. poseidon_kat.rs: plain hashes through the sponge script ops 6 / 16.
++    for field, op in (("fp", 6), ("fq", 16)):
++        prime = rp57.PRIMES[field]
++        seq, special, consts = kat_rs[field]
++        for n, h in seq:
++            pre = [(i * 0x9E3779B9 + 1) % prime for i in range(n)]
++            add(op, 0, sponge_script(pre, field), "O " + h, f"poseidon_kat.rs SEQ:{field} {n}")
++        specials = [0, 1, prime - 1, (2**128 - 1) % prime, 0x6B676D7374617465]
++        for i, n, h in special:
++            add(op, 0, sponge_script([specials[i]] * n, field), "O " + h,
++                f"poseidon_kat.rs SPECIAL:{field} {i} {n}")
++        empty = rp57.domain_word("kgmemp_1")
++        node = rp57.domain_word("kgmnode1")
++        leaf = rp57.hash_with_domain(field, empty, [])
++        fail.check(rp57.le32(leaf).hex() == consts["EMPTY_LEAF"], f"python EMPTY_LEAF {field}")
++        add(op, 0, sponge_script([empty, 0], field), "O " + consts["EMPTY_LEAF"],
++            f"poseidon_kat.rs empty leaf:{field}")
++        root = leaf
++        for level in range(256):
++            nxt = rp57.hash_with_domain(field, node, [root, root])
++            rust = "O " + consts["EMPTY_ROOT256"] if level == 255 else None
++            if field == "fp":
++                # op 1 is the Makoto domain hash itself (Fp only).
++                add(1, node, rp57.le32(root) * 2, rust, f"poseidon_kat.rs empty root chain:fp {level}")
++            else:
++                add(op, 0, sponge_script([node, 2, root, root], field), rust,
++                    f"poseidon_kat.rs empty root chain:fq {level}")
++            root = nxt
++        fail.check(rp57.le32(root).hex() == consts["EMPTY_ROOT256"], f"python EMPTY_ROOT256 {field}")
++
++    # 3. kats_v1.json domain hashes: Fp through op 1 and op 2, Fq through op 16.
++    for group in ("kagemusha_v1_poseidon", "confidential_v3_poseidon"):
++        for field in ("fp", "fq"):
++            for v in kats[group][field]["vectors"]:
++                domain = rp57.domain_word(v["domain"])
++                items = b"".join(bytes.fromhex(x) for x in v["inputs"])
++                if field == "fp":
++                    add(1, domain, items, "O " + v["output"], f"kats_v1 {group}:fp {v['domain']}")
++                    add(2, domain, items, "O " + v["output"], f"kats_v1 {group} reduced:fp {v['domain']}")
++                else:
++                    elems = [domain, len(v["inputs"])] + rp57.items_of(items)
++                    add(16, 0, sponge_script(elems, "fq"), "O " + v["output"],
++                        f"kats_v1 {group}:fq {v['domain']}")
++        roots = kats[group]["fp"].get("empty_subtree_roots")
++        if roots:
++            leaf_domain = rp57.domain_word("cfleaf03")
++            node_domain = rp57.domain_word("cfnode03")
++            add(1, leaf_domain, rp57.le32(0), "O " + roots[0], f"kats_v1 {group} empty subtree:fp 0")
++            for i in range(len(roots) - 1):
++                add(1, node_domain, bytes.fromhex(roots[i]) * 2, "O " + roots[i + 1],
++                    f"kats_v1 {group} empty subtree:fp {i + 1}")
++    replay = kats["kagemusha_v1_poseidon"]["fp"]["empty_replay_root"]
++    fail.check(replay == kat_rs["fp"][2]["EMPTY_ROOT256"], "kats_v1 empty_replay_root fp")
++
++    # 4. wallet_v1_vectors.json: every {domain, items, digest_hex} object (P),
++    #    signing messages and packings (P_bytes).
++    seen = set()
++    for path, obj in walk(wallet):
++        if {"domain", "items", "digest_hex"} <= obj.keys() and isinstance(obj["items"], list):
++            domain = rp57.domain_word(obj["domain"])
++            items = b"".join(bytes.fromhex(x) for x in obj["items"])
++            key = (domain, items)
++            if key in seen:
++                continue
++            seen.add(key)
++            add(1, domain, items, "O " + obj["digest_hex"], f"wallet_v1 P:{path}")
++            add(2, domain, items, "O " + obj["digest_hex"], f"wallet_v1 P reduced:{path}")
++    for i, sm in enumerate(wallet["poseidon"]["signing_messages"]):
++        body = bytes.fromhex(sm["body_hex"])
++        domain = rp57.domain_word(sm["domain"])
++        if sm["domain"] == "kgwrqst2":
++            continue  # the Request signs P(d, terms items), covered by request_terms above
++        add(3, domain, body, "O " + sm["digest_hex"], f"wallet_v1 signing message P_bytes:{sm['domain']}")
++        fail.check(len(rp57.packed_items(body)) == sm["elements"], f"elements {sm['domain']}")
++    for case in wallet["poseidon"]["packing"]:
++        data = bytes.fromhex(case["bytes_hex"])
++        pz = case["poseidon"]
++        fail.check([rp57.le32(v).hex() for v in rp57.packed_items(data)] == pz["items"],
++                   f"packing items len {case['len']}")
++        add(3, rp57.domain_word(pz["domain"]), data, "O " + pz["digest_hex"],
++            f"wallet_v1 packing P_bytes:{case['len']}")
++        add(4, len(data), b"", f"U {len(pz['items'])}", f"wallet_v1 packing count:{case['len']}")
++    for case in wallet["poseidon"]["large_input_digests"]:
++        body = bytes.fromhex(case["body_hex"])
++        if len(body) > DATA_MAX or "domain" not in case:
++            continue
++        add(3, rp57.domain_word(case["domain"]), body, "O " + case["digest_hex"],
++            f"wallet_v1 large input P_bytes:{case['domain']}")
++
++    # 5. niue-core fixture: the credential names the issuer certificate by the
++    #    certificate object digest P(kgwocrt1, ...) of wallet_v1 object_digests[0].
++    claim = json.loads((niue / "niue-core/tests/fixtures/time-anchor-claim-data.json").read_text())
++    frame = bytes.fromhex(claim["canonical_hex"])
++    cert = next(o for o in wallet["object_digests"] if o["domain"] == "kgwocrt1")
++    cred = next(o for o in wallet["object_digests"] if o["domain"] == "kgwocrd1")
++    fail.check(bytes.fromhex(cert["digest_hex"]) in frame,
++               "niue credential fixture does not carry the certificate object digest")
++    fail.check(frame.endswith(bytes.fromhex(cred["signature_hex"])),
++               "niue credential fixture signature != wallet_v1 payer credential signature")
++    items = b"".join(bytes.fromhex(x) for x in cert["items"])
++    add(1, rp57.domain_word("kgwocrt1"), items, "O " + cert["digest_hex"],
++        "niue time-anchor-claim-data certificate digest:kgwocrt1")
++    # 6. The #[test] functions removed from the library on fix/native-check
++    #    (makoto-linear/4 cannot prove concrete field evaluations): each assertion
++    #    becomes a driver record with the value the test asserted.
++    for name, op, domain, data, expected in removed_tests():
++        add(op, domain, data, expected, f"removed #[test]:{name}")
++    print("known answers:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
++    return recs
++
++
++def removed_tests():
++    out = []
++    h = lambda v: "O " + rp57.le32(v).hex()
++    for field, prime, op_dec, op_red, op_f in (("fp", P, 7, 8, 10), ("fq", Q, 17, 18, 20)):
++        m1 = prime - 1
++        t = f"{field}_canonical_boundary_and_unit"
++        out.append((t + " modulus refused", op_dec, 0, rp57.le32(prime), "N"))
++        out.append((t + " modulus reduces to zero", op_red, 0, rp57.le32(prime), h(0)))
++        out.append((t + " -1 + 1", op_f, 0, rp57.le32(m1) + rp57.le32(1), h(0)))
++        out.append((t + " -1 * -1", op_f, 2, rp57.le32(m1) * 2, h(1)))
++        out.append((t + " invert 0", op_f, 5, bytes(64), "N"))
++        out.append((t + " invert -1", op_f, 5, rp57.le32(m1) + bytes(32), h(m1)))
++        out.append((t + " negate one", op_f, 3, rp57.le32(1) + bytes(32), h(m1)))
++        t = f"{field}_root_signs_and_nonresidue"
++        out.append((t + " even root of 4", op_f, 6, rp57.le32(4) + bytes(32), h(2)))
++        out.append((t + " odd root of 4", op_f, 7, rp57.le32(4) + bytes(32), h(prime - 2)))
++        out.append((t + " odd root of 0", op_f, 7, bytes(64), "N"))
++        out.append((t + " root of 5", op_f, 6, rp57.le32(5) + bytes(32), "N"))
++    out.append(("fp_rust_empty_sponge_and_zero_state sponge", 6, 0, b"\x00",
++                "O 23f1b32003877d36d483529dffb86a64860e264cff6d1ac5a5d41f56a024c737"))
++    out.append(("fq_rust_empty_sponge_and_zero_state sponge", 16, 0, b"\x00",
++                "O e9040fd5b92dd549b30d5f1c370eb3e6156bcdf59540809c81b75596ee74ed04"))
++    zero_fp = rp57.permute("fp", [0, 0, 0])
++    zero_fq = rp57.permute("fq", [0, 0, 0])
++    assert rp57.le32(zero_fp[0]).hex() == "79393e88ce49e976f20527ef14f55a4b073d9dae0f57177fab4b3131a1cb5f25"
++    assert rp57.le32(zero_fq[0]).hex() == "17391c34ce2a1d1655cfca308ffa3132712e63566c50f950b1fcb18831301804"
++    out.append(("fp_rust_empty_sponge_and_zero_state permutation", 5, 0, bytes(96),
++                "O " + b"".join(rp57.le32(v) for v in zero_fp).hex()))
++    out.append(("fq_rust_empty_sponge_and_zero_state permutation", 15, 0, bytes(96),
++                "O " + b"".join(rp57.le32(v) for v in zero_fq).hex()))
++    for curve, op in (("pallas", 30), ("vesta", 40)):
++        g = rp57.encode_point(curve, rp57.generator(curve))
++        z = bytes(32)
++        neg_g = rp57.encode_point(curve, rp57.point_neg(curve, rp57.generator(curve)))
++        two_g = rp57.encode_point(curve, rp57.point_add(curve, rp57.generator(curve), rp57.generator(curve)))
++        t = "generator_opposites_and_identity"
++        out.append((f"{curve} {t} g + inf", op, 2, g + z, "O " + g.hex()))
++        out.append((f"{curve} {t} inf + (-g)", op, 2, z + neg_g, "O " + neg_g.hex()))
++        out.append((f"{curve} {t} g + (-g)", op, 2, g + neg_g, "O " + z.hex()))
++        out.append((f"{curve} {t} double g", op, 3, g, "O " + two_g.hex()))
++        out.append((f"{curve} {t} g + g", op, 2, g + g, "O " + two_g.hex()))
++        out.append((f"{curve} {t} equal(2g, g+g)", op, 10, two_g + two_g, "U 1"))
++        out.append((f"{curve} {t} generator", op, 8, b"", "O " + g.hex()))
++        t = "identity_and_disallowed_sign"
++        out.append((f"{curve} {t} decode zero", op, 11, z, "U 1"))
++        out.append((f"{curve} {t} decode_commitment zero", op, 1, z, "N"))
++        out.append((f"{curve} {t} zero x with the sign bit", op, 0, bytes(31) + b"\x80", "N"))
++        t = "msm_prefixes_reject_truncation_and_ignore_unused_buffer_capacity"
++        one = rp57.le32(1)
++
++        def msm(pl, sl):  # the test's buffers: encode(generator()) and fq_to_repr(fq_one())
++            return pl.to_bytes(2, "big") + sl.to_bytes(2, "big") + g + one
++        out.append((f"{curve} {t} empty", op, 14, msm(0, 0), "O " + z.hex()))
++        out.append((f"{curve} {t} 33 points", op, 14, msm(33, 32), "N"))
++        out.append((f"{curve} {t} 33 scalars", op, 14, msm(32, 33), "N"))
++        out.append((f"{curve} {t} 31 bytes", op, 14, msm(31, 31), "N"))
++        out.append((f"{curve} {t} one term", op, 14, msm(32, 32), "O " + g.hex()))
++    return out
++
++
++# ---------------------------------------------------------------------------
++# Generated corpus
++
++
++def corpus(seed, count):
++    rng = random.Random(seed)
++    recs = []
++    boundary = [0, 1, 2, P - 2, P - 1, P, P + 1, Q - 1, Q, 2**64 - 1, 2**64, 2**128 - 1, 2**248 - 1,
++                2**254, 2**255 - 1, 2**255, 2**256 - 1]
++    domains = [0, 1, 2**64 - 1, rp57.domain_word("kgwcert1"), rp57.domain_word("kgwtanc1"),
++               rp57.domain_word("kgwocrt1"), rp57.domain_word("kgwcset1"), rp57.domain_word("kgwcred1")]
++
++    def word(prime=P, canonical=True):
++        r = rng.random()
++        if r < 0.15:
++            v = rng.choice(boundary)
++        elif r < 0.25:
++            v = rng.getrandbits(128)
++        elif r < 0.35:
++            v = rng.getrandbits(248)
++        else:
++            v = rng.getrandbits(256)
++        if canonical:
++            v %= prime
++        return v
++
++    def domain():
++        return rng.choice(domains) if rng.random() < 0.4 else rng.getrandbits(64)
++
++    for _ in range(count):
++        kind = rng.randrange(14)
++        if kind in (0, 1, 2):  # op 1 / 2 with canonical items, sometimes one >= p
++            n = rng.choice([0, 1, 2, 3, 4, 5, 6, 15, 16, 17, 33, 64, 255]) if rng.random() < 0.3 else rng.randrange(0, 24)
++            ws = [word() for _ in range(n)]
++            if n and rng.random() < 0.3:
++                ws[rng.randrange(n)] = rng.choice([P, P + 1, 2**256 - 1, P + rng.getrandbits(200)])
++            data = b"".join(rp57.le32(w) for w in ws)
++            if rng.random() < 0.1 and data:
++                data = data[:-rng.randrange(1, 32)]  # ragged length
++            recs.append(record(rng.choice([1, 2]), domain(), data))
++        elif kind in (3, 4, 5):  # P_bytes
++            n = rng.choice([0, 1, 30, 31, 32, 61, 62, 63, 93, 108, 138, 468, 1024, 8192, DATA_MAX]) if rng.random() < 0.3 else rng.randrange(0, 700)
++            fill = rng.random()
++            if fill < 0.2:
++                data = b"\xff" * n
++            elif fill < 0.3:
++                data = b"\x00" * n
++            else:
++                data = rng.randbytes(n)
++            recs.append(record(3, domain(), data))
++        elif kind == 6:
++            recs.append(record(4, rng.choice([0, 1, 30, 31, 32, 62, 63, rng.randrange(10**6), 10**12, 10**12 + 1, 2**64 - 1]), b""))
++        elif kind in (7, 8):  # permutations
++            field_op = rng.choice([5, 15])
++            prime = P if field_op == 5 else Q
++            ws = [word(prime) for _ in range(3)]
++            if rng.random() < 0.15:
++                ws[rng.randrange(3)] = rng.choice([prime, prime + 1, 2**256 - 1])
++            recs.append(record(field_op, 0, b"".join(rp57.le32(w) for w in ws)))
++        elif kind in (9, 10):  # sponge scripts
++            field_op = rng.choice([6, 16])
++            prime = P if field_op == 6 else Q
++            steps = b""
++            for _ in range(rng.randrange(0, 12)):
++                if rng.random() < 0.3:
++                    steps += b"\x00"
++                else:
++                    steps += b"\x01" + rp57.le32(word(prime))
++            if rng.random() < 0.1:
++                steps += b"\x01" + rp57.le32(prime)  # refused absorb
++            if rng.random() < 0.05:
++                steps += b"\x01\x02"  # truncated absorb
++            recs.append(record(field_op, 0, steps))
++        elif kind == 11:
++            w = word(canonical=False)
++            recs.append(record(7, 0, rp57.le32(w)))
++        elif kind == 12:
++            recs.append(record(8, 0, rp57.le32(word(canonical=False))))
++        else:
++            recs.append(record(9, rng.choice([0, 1, 2**64 - 1, rng.getrandbits(64)]), b""))
++    recs += arithmetic_corpus(rng, max(200, count // 4))
++    return recs
++
++
++def random_point(rng, curve):
++    base = rp57.CURVES[curve][0]
++    r = rng.random()
++    if r < 0.05:
++        return None
++    if r < 0.25:
++        return rp57.point_mul(curve, rp57.generator(curve), rng.choice([1, 2, 3, rng.getrandbits(8), rng.getrandbits(255)]))
++    while True:
++        x = rng.randrange(base)
++        y = rp57.sqrt_with_parity(x * x * x + 5, base, rng.getrandbits(1))
++        if y is not None:
++            return (x, y)
++
++
++def arithmetic_corpus(rng, count):
++    recs = []
++    for _ in range(count):
++        kind = rng.randrange(6)
++        if kind == 0:
++            op = rng.choice([10, 20])
++            prime = P if op == 10 else Q
++            sub = rng.choice(list(range(17)) + [0, 1, 2, 2, 5, 6, 7, 10, 17])
++            vals = []
++            for _ in range(2):
++                r = rng.random()
++                vals.append(rng.choice([0, 1, 2, 4, 5, prime - 1, prime, prime + 1, 2**256 - 1]) if r < 0.2 else
++                            rng.randrange(prime) if r < 0.9 else rng.getrandbits(256))
++            if sub in (6, 7) and rng.random() < 0.5:
++                vals[0] = vals[0] * vals[0] % prime
++            data = b"".join(rp57.le32(v) for v in vals)
++            if rng.random() < 0.05:
++                data = data[:rng.randrange(64)]
++            recs.append(record(op, sub, data))
++        elif kind == 1:
++            op = rng.choice([7, 8, 17, 18, 19, 9])
++            v = rng.choice([0, 1, P - 1, P, Q - 1, Q, 2**255, 2**256 - 1, rng.getrandbits(256)])
++            dom = rng.choice([0, 1, 2**64 - 1, rng.getrandbits(64)])
++            recs.append(record(op, dom, rp57.le32(v) if op not in (9, 19) else b""))
++        else:
++            curve, op = rng.choice([("pallas", 30), ("vesta", 40)])
++            base, scalar = rp57.CURVES[curve]
++            sub = rng.choice([0, 0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 14])
++            pts = [rp57.encode_point(curve, random_point(rng, curve)) for _ in range(2)]
++            if rng.random() < 0.15:  # undecodable or noncanonical x
++                bad = bytearray(rng.randbytes(32))
++                pts[rng.randrange(2)] = bytes(bad)
++            if rng.random() < 0.05:
++                pts[0] = (base | (rng.getrandbits(1) << 255)).to_bytes(32, "little")
++            ks = [rng.choice([0, 1, 2, scalar - 1, scalar, rng.getrandbits(8)]) if rng.random() < 0.3 else rng.randrange(scalar)
++                  for _ in range(2)]
++            if sub == 14:
++                pl = rng.choice([0, 0, 31, 32, 32, 32, 33, 64])
++                sl = pl if rng.random() < 0.8 else rng.choice([0, 31, 32, 33])
++                data = pl.to_bytes(2, "big") + sl.to_bytes(2, "big") + pts[0] + rp57.le32(ks[0])
++            elif sub == 7:
++                n = rng.choice([0, 1, 2, 3, 4, 5, 6])
++                pl = 32 * n
++                sl = pl if rng.random() < 0.9 else pl + rng.choice([-32, 1, 32])
++                if rng.random() < 0.05:
++                    pl = sl = pl + 7
++                sl = max(sl, 0)
++                points = b"".join(rp57.encode_point(curve, random_point(rng, curve)) for _ in range(n))
++                scal = b"".join(rp57.le32(rng.randrange(scalar)) for _ in range(n))
++                data = pl.to_bytes(2, "big") + sl.to_bytes(2, "big") + points.ljust(4096, b"\0") + scal.ljust(4096, b"\0")
++            elif sub == 6:
++                data = pts[0] + rp57.le32(ks[0]) + pts[1] + rp57.le32(ks[1])
++            elif sub == 13:
++                pt = random_point(rng, curve)
++                x, y = (0, 0) if pt is None else pt
++                if rng.random() < 0.3:
++                    y = (y + 1) % base
++                if rng.random() < 0.05:
++                    x = base
++                data = rp57.le32(x) + rp57.le32(y)
++            elif sub in (2, 10):
++                if sub == 10 and rng.random() < 0.3:
++                    pts[1] = pts[0]
++                data = pts[0] + pts[1]
++            elif sub == 5:
++                data = pts[0] + rp57.le32(ks[0])
++            else:
++                data = pts[0]
++            recs.append(record(op, sub, data))
++    return recs
++
++
++def parse_record(rec):
++    op = rec[0]
++    domain, n = struct.unpack(">QH", rec[1:11])
++    return op, domain, rec[11:11 + n]
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--kamotsu", required=True, type=Path)
++    ap.add_argument("--iroha", type=Path, default=Path("/Users/takemiyamakoto/soramitsudev/iroha"))
++    ap.add_argument("--niue", type=Path, default=Path("/Users/takemiyamakoto/soramitsudev/niue-payments"))
++    ap.add_argument("--no-build", action="store_true")
++    ap.add_argument("--seed", type=int, default=20261219)
++    ap.add_argument("--count", type=int, default=3000)
++    ap.add_argument("--model-only", action="store_true",
++                    help="check the Python model against the Rust data only; no driver")
++    args = ap.parse_args()
++
++    fail = Failures()
++    kat = known_answers(args.iroha, args.niue, fail)
++    gen = corpus(args.seed, args.count)
++    print(f"python model: {len(kat)} known-answer records checked, {fail.count} mismatches")
++    if args.model_only:
++        for rec in gen:
++            model(*parse_record(rec))
++        print(f"python model evaluated {len(gen)} generated records")
++        raise SystemExit(1 if fail.count else 0)
++
++    if not args.no_build:
++        env = dict(os.environ)
++        b = subprocess.run([str(args.kamotsu), "--package", str(HERE), "build"],
++                           capture_output=True, text=True, env=env)
++        if b.returncode != 0:
++            print(b.stdout[-4000:], b.stderr[-4000:])
++            raise SystemExit("driver build failed")
++    records = [r for r, _, _ in kat] + gen
++    data = b"".join(records)
++    p = subprocess.run([str(BINARY)], input=data, capture_output=True, timeout=3600)
++    if p.returncode != 0:
++        print(p.stderr.decode(errors="replace")[-2000:])
++        raise SystemExit("driver failed")
++    lines = p.stdout.decode().splitlines()
++    fail.check(len(lines) == len(records), f"driver printed {len(lines)} lines for {len(records)} records")
++    agree_rust = 0
++    for i, (rec, line) in enumerate(zip(records, lines)):
++        op, domain, payload = parse_record(rec)
++        expected = model(op, domain, payload)
++        what = kat[i][2] if i < len(kat) else f"corpus {i - len(kat)} op {op}"
++        fail.check(line == expected, f"driver vs python, {what}: {line[:80]} vs {expected[:80]}")
++        if i < len(kat) and kat[i][1] is not None:
++            fail.check(line == kat[i][1], f"driver vs Rust, {what}: {line[:80]} vs {kat[i][1][:80]}")
++            agree_rust += line == kat[i][1]
++    ops = {}
++    for rec in gen:
++        ops[rec[0]] = ops.get(rec[0], 0) + 1
++    print(f"driver: {len(records)} records ({len(kat)} known-answer, {len(gen)} generated, seed {args.seed}); "
++          f"{agree_rust} lines equal a Rust answer; corpus ops {dict(sorted(ops.items()))}")
++    print(f"mismatches: {fail.count}")
++    raise SystemExit(1 if fail.count else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/conformance/kagemusha/rp57.py b/conformance/kagemusha/rp57.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d49d87df98c520317ba441c7ba547680a1b51b78
+--- /dev/null
++++ b/conformance/kagemusha/rp57.py
+@@ -0,0 +1,306 @@
++"""Independent Python model of Iroha's RP57 Poseidon over the two Pasta fields.
++
++Written for the Makoto port from the algorithm descriptions in Iroha db4e1e46
++(crates/iroha_pasta/src/poseidon/{mod.rs, grain.rs} and
++crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/poseidon.rs). It shares no
++code with the Rust crate, with the Makoto library, or with Iroha's own Python checker
++(fixtures/native_prover/verify_kats_v1.py, not read for this file).
++
++- Constants come from the Grain LFSR of the Poseidon reference procedure
++  (t = 3, R_F = 8, R_P = 57, 255-bit field, first MDS candidate), computed here.
++- The permutation is the plain one: 4 full rounds, 57 partial rounds (x^5 on word
++  0 only), 4 full rounds; each round adds constants, applies the S-box, multiplies
++  by the MDS matrix.
++- The sponge follows the buffered snark-verifier semantics the Rust doc states:
++  state [2^64, 0, 0]; input absorbed in blocks of two into words 1 and 2; a short
++  last block padded with a single 1; one more padded empty block when the input
++  length is a multiple of two (including zero); output word 1; state persists.
++"""
++
++P = 0x40000000000000000000000000000000224698FC094CF91B992D30ED00000001
++Q = 0x40000000000000000000000000000000224698FC0994A8DD8C46EB2100000001
++PRIMES = {"fp": P, "fq": Q}
++WIDTH = 3
++FULL_ROUNDS = 8
++PARTIAL_ROUNDS = 57
++ROUNDS = FULL_ROUNDS + PARTIAL_ROUNDS
++NUM_BITS = 255
++
++
++class Grain:
++    """Bitwise Grain LFSR: 80 state bits, taps 0, 13, 23, 38, 51, 62."""
++
++    def __init__(self, n, t, r_f, r_p):
++        bits = []
++
++        def put(value, width):
++            bits.extend((value >> (width - 1 - i)) & 1 for i in range(width))
++
++        put(1, 2)       # prime field
++        put(0, 4)       # x^alpha S-box
++        put(n, 12)
++        put(t, 12)
++        put(r_f, 10)
++        put(r_p, 10)
++        bits.extend([1] * 30)
++        assert len(bits) == 80
++        self.state = bits
++        for _ in range(160):
++            self.step()
++
++    def step(self):
++        s = self.state
++        new = s[0] ^ s[13] ^ s[23] ^ s[38] ^ s[51] ^ s[62]
++        self.state = s[1:] + [new]
++        return new
++
++    def bit(self):
++        # Self-shrinking: a pair (a, b) yields b only when a is 1.
++        while True:
++            a = self.step()
++            b = self.step()
++            if a:
++                return b
++
++    def integer(self, n):
++        v = 0
++        for _ in range(n):
++            v = (v << 1) | self.bit()
++        return v
++
++
++def generate(prime):
++    g = Grain(NUM_BITS, WIDTH, FULL_ROUNDS, PARTIAL_ROUNDS)
++    rows = []
++    for _ in range(ROUNDS):
++        row = []
++        for _ in range(WIDTH):
++            while True:
++                v = g.integer(NUM_BITS)
++                if v < prime:
++                    break
++            row.append(v)
++        rows.append(row)
++    while True:
++        vals = [g.integer(NUM_BITS) % prime for _ in range(2 * WIDTH)]
++        if len(set(vals)) == len(vals):
++            break
++    xs, ys = vals[:WIDTH], vals[WIDTH:]
++    mds = [[pow((xs[i] + ys[j]) % prime, prime - 2, prime) for j in range(WIDTH)]
++           for i in range(WIDTH)]
++    return rows, mds
++
++
++_TABLES = {}
++
++
++def tables(field):
++    if field not in _TABLES:
++        _TABLES[field] = generate(PRIMES[field])
++    return _TABLES[field]
++
++
++def table_bytes(field):
++    """The pinned-table layout of the Rust crate: 65 rows of 3 constants, then the
++    MDS matrix row by row, each a 32-byte little-endian integer."""
++    rows, mds = tables(field)
++    out = bytearray()
++    for row in rows + mds:
++        for v in row:
++            out += v.to_bytes(32, "little")
++    return bytes(out)
++
++
++def permute(field, state):
++    p = PRIMES[field]
++    rows, mds = tables(field)
++    s = [x % p for x in state]
++    half = FULL_ROUNDS // 2
++    for r in range(ROUNDS):
++        s = [(s[i] + rows[r][i]) % p for i in range(WIDTH)]
++        if r < half or r >= half + PARTIAL_ROUNDS:
++            s = [pow(x, 5, p) for x in s]
++        else:
++            s[0] = pow(s[0], 5, p)
++        s = [sum(mds[i][j] * s[j] for j in range(WIDTH)) % p for i in range(WIDTH)]
++    return s
++
++
++class Sponge:
++    def __init__(self, field):
++        self.field = field
++        self.state = [1 << 64, 0, 0]
++        self.buf = []
++
++    def update(self, elements):
++        self.buf.extend(elements)
++
++    def _block(self, chunk):
++        p = PRIMES[self.field]
++        for i, x in enumerate(chunk):
++            self.state[1 + i] = (self.state[1 + i] + x) % p
++        if len(chunk) < 2:
++            self.state[1 + len(chunk)] = (self.state[1 + len(chunk)] + 1) % p
++        self.state = permute(self.field, self.state)
++
++    def squeeze(self):
++        buf, self.buf = self.buf, []
++        for i in range(0, len(buf), 2):
++            self._block(buf[i:i + 2])
++        if len(buf) % 2 == 0:
++            self._block([])
++        return self.state[1]
++
++
++def hash_elements(field, elements):
++    s = Sponge(field)
++    s.update(elements)
++    return s.squeeze()
++
++
++def hash_with_domain(field, domain, elements):
++    return hash_elements(field, [domain, len(elements)] + list(elements))
++
++
++def domain_word(text):
++    raw = text.encode("ascii")
++    assert len(raw) == 8
++    return int.from_bytes(raw, "little")
++
++
++def items_of(data):
++    assert len(data) % 32 == 0
++    return [int.from_bytes(data[i:i + 32], "little") for i in range(0, len(data), 32)]
++
++
++def hash_items_strict(domain, data):
++    """kagemusha_wallet_poseidon_v1: None for a ragged slice or an item >= p."""
++    if len(data) % 32:
++        return None
++    items = items_of(data)
++    if any(x >= P for x in items):
++        return None
++    return hash_with_domain("fp", domain, items)
++
++
++def hash_items_reduced(domain, data):
++    """poseidon_items_v1: every item reduced modulo p."""
++    if len(data) % 32:
++        return None
++    return hash_with_domain("fp", domain, [x % P for x in items_of(data)])
++
++
++def packed_items(data):
++    items = [len(data)]
++    for i in range(0, len(data), 31):
++        items.append(int.from_bytes(data[i:i + 31], "little"))
++    return items
++
++
++def hash_packed_bytes(domain, data):
++    """kagemusha_wallet_poseidon_bytes_v1 (P_bytes)."""
++    return hash_with_domain("fp", domain, packed_items(data))
++
++
++def le32(v):
++    return v.to_bytes(32, "little")
++
++
++# ---------------------------------------------------------------------------
++# Field and curve model for the arithmetic ops of the driver (Pasta curves
++# y^2 = x^3 + 5; Pallas over Fp with scalars in Fq, Vesta the reverse).
++
++
++def sqrt_with_parity(a, prime, odd):
++    """Square root of `a` whose canonical low bit is `odd`, or None."""
++    a %= prime
++    if a == 0:
++        return None if odd else 0
++    if pow(a, (prime - 1) // 2, prime) != 1:
++        return None
++    # Tonelli-Shanks with p - 1 = t * 2^s.
++    s, t = 0, prime - 1
++    while t % 2 == 0:
++        s, t = s + 1, t // 2
++    z = 2
++    while pow(z, (prime - 1) // 2, prime) == 1:
++        z += 1
++    m, c, r, u = s, pow(z, t, prime), pow(a, (t + 1) // 2, prime), pow(a, t, prime)
++    while u != 1:
++        i, v = 0, u
++        while v != 1:
++            v, i = v * v % prime, i + 1
++        b = pow(c, 1 << (m - i - 1), prime)
++        m, c, r, u = i, b * b % prime, r * b % prime, u * b * b % prime
++    assert r * r % prime == a
++    if (r & 1) != odd:
++        r = prime - r
++    return r
++
++
++CURVES = {"pallas": (P, Q), "vesta": (Q, P)}  # (base field, scalar field)
++
++
++def on_curve(curve, pt):
++    p = CURVES[curve][0]
++    x, y = pt
++    return (y * y - x * x * x - 5) % p == 0
++
++
++def point_add(curve, a, b):
++    p = CURVES[curve][0]
++    if a is None:
++        return b
++    if b is None:
++        return a
++    (x1, y1), (x2, y2) = a, b
++    if x1 == x2:
++        if (y1 + y2) % p == 0:
++            return None
++        lam = 3 * x1 * x1 * pow(2 * y1, p - 2, p) % p
++    else:
++        lam = (y2 - y1) * pow(x2 - x1, p - 2, p) % p
++    x3 = (lam * lam - x1 - x2) % p
++    return (x3, (lam * (x1 - x3) - y1) % p)
++
++
++def point_neg(curve, a):
++    p = CURVES[curve][0]
++    return None if a is None else (a[0], (-a[1]) % p)
++
++
++def point_mul(curve, a, k):
++    acc, base = None, a
++    while k:
++        if k & 1:
++            acc = point_add(curve, acc, base)
++        base = point_add(curve, base, base)
++        k >>= 1
++    return acc
++
++
++def decode_point(curve, data):
++    p = CURVES[curve][0]
++    v = int.from_bytes(data, "little")
++    if v == 0:
++        return ("ok", None)
++    odd = v >> 255
++    x = v & ((1 << 255) - 1)
++    if x >= p:
++        return ("bad", None)
++    y = sqrt_with_parity(x * x * x + 5, p, odd)
++    if y is None:
++        return ("bad", None)
++    return ("ok", (x, y))
++
++
++def encode_point(curve, a):
++    if a is None:
++        return bytes(32)
++    x, y = a
++    return (x | ((y & 1) << 255)).to_bytes(32, "little")
++
++
++def generator(curve):
++    p = CURVES[curve][0]
++    return (p - 1, 2)
+diff --git a/conformance/kagemusha/src/main.mkt b/conformance/kagemusha/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0d95b1d95418f7ba19673a788d82c787a99d8a8
+--- /dev/null
++++ b/conformance/kagemusha/src/main.mkt
+@@ -0,0 +1,1146 @@
++// 0.2 root over iroha_pasta (makoto-linear/4) and differential driver for the
++// functions the Kagemusha packages call. Reads records
++//   [op: u8][domain: u64 BE][length: u16 BE][data]
++// from standard input and prints one line per record (see compare.py):
++//   `N` (refused / None), `U <n>`, or `O <hex>`.
++// Ops:
++//   1  pasta_hash::fp_hash_with_domain(domain, data)
++//   2  pasta_hash::fp_hash_with_domain_reduced(domain, data)
++//   3  pasta_hash::fp_hash_packed_bytes(domain, data)
++//   4  pasta_hash::fp_packed_item_count(domain)
++//   5  pasta_poseidon::fp_permute of three canonical words (N if one is >= p)
++//   6  Fp sponge script: 0x00 = squeeze (output appended), 0x01 w = absorb w
++//   7  pasta_field::fp_from_repr then fp_to_repr (N if >= p)
++//   8  pasta_field::fp_from_raw_reduced then fp_to_repr
++//   9  pasta_field::fp_from_u64(domain) then fp_to_repr
++//  15  pasta_poseidon::fq_permute, as 5 over Fq
++//  16  Fq sponge script, as 6 over Fq
++//  17, 18, 19  as 7, 8, 9 over Fq
++//  10  Fp operation `domain` on canonical words a, b (data = a || b, 64 bytes):
++//      0 add, 1 sub, 2 mul, 3 negate, 4 square, 5 invert, 6 / 7 even / odd
++//      sqrt, 8 is_odd, 9 is_zero, 10 pow_vartime(a, b as exponent bytes),
++//      11 fp_to_fq; 12 from_uniform_bytes(data), 13 one, 14 zero,
++//      15 root_of_unity, 16 delta (any data)
++//  20  the same over Fq (11 is fq_to_fp)
++//  30  Pallas operation `domain`: 0 decode/encode, 1 decode_commitment,
++//      2 add, 3 double, 4 negate, 5 mul(a, Fq scalar), 6 msm_pair(p, s, q, t),
++//      7 msm ([points_len u16][scalars_len u16][points 4096][scalars 4096]),
++//      8 generator, 9 identity, 10 equal, 11 is_identity, 12 coordinates,
++//      13 from_xy, 14 msm over exact 32-byte buffers ([points_len][scalars_len][point][scalar])
++//  40  the same over Vesta (coordinates in Fq, scalars in Fp)
++
++const DATA_MAX: usize = 8448;
++
++fn read_into(target: &mut [u8], length: usize) -> bool
++    uses io
++{
++    if length > target.len() {
++        return false;
++    }
++    let mut i: usize = 0;
++    while i < length
++        invariant i <= length && length <= target.len()
++        decreases length - i
++    {
++        match read_byte() {
++            Some(value) => {
++                target[i] = value;
++            },
++            None => {
++                return false;
++            },
++        }
++        i += 1;
++    }
++    true
++}
++
++fn read_u8() -> usize
++    uses io
++    ensures result <= 256
++{
++    match read_byte() {
++        Some(value) => value as usize,
++        None => 256,
++    }
++}
++
++fn read_u16() -> usize
++    uses io
++    ensures result <= 65536
++{
++    let hi: usize = read_u8();
++    let lo: usize = read_u8();
++    if hi > 255 || lo > 255 {
++        return 65536;
++    }
++    hi * 256 + lo
++}
++
++fn read_u64() -> u64
++    uses io
++{
++    let mut v: u64 = 0;
++    let mut i: usize = 0;
++    while i < 8
++        invariant i <= 8
++        decreases 8 - i
++    {
++        let b: usize = read_u8();
++        if b > 255 {
++            return 0;
++        }
++        v = (v % 72057594037927936) * 256 + b as u64;
++        i += 1;
++    }
++    v
++}
++
++fn hex_digit(v: u8) -> u8
++    requires v < 16
++{
++    if v < 10 {
++        return v + 48;
++    }
++    v + 87
++}
++
++fn print_hex(b: &[u8])
++    uses io
++{
++    let mut line: [u8; 64] = [0; 64];
++    let mut i: usize = 0;
++    let mut k: usize = 0;
++    while i < b.len()
++        invariant i <= b.len() && k < 32
++        decreases b.len() - i
++    {
++        line[2 * k] = hex_digit(b[i] / 16);
++        line[2 * k + 1] = hex_digit(b[i] % 16);
++        k += 1;
++        i += 1;
++        if k == 32 {
++            print_bytes(&line[0..64]);
++            k = 0;
++        }
++    }
++    if k > 0 {
++        print_bytes(&line[0..2 * k]);
++    }
++}
++
++fn out_digest(r: Option<[u8; 32]>)
++    uses io
++{
++    match r {
++        Some(d) => {
++            print_str("O ");
++            print_hex(&d);
++            print_str("\n");
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++fn out_uint(v: u64)
++    uses io
++{
++    print_str("U ");
++    print_uint(v);
++    print_str("\n");
++}
++
++fn copy32(s: &[u8], at: usize) -> [u8; 32] {
++    let mut v: [u8; 32] = [0; 32];
++    if at > s.len() || s.len() - at < 32 {
++        return v;
++    }
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32 && at + 32 <= s.len()
++        decreases 32 - i
++    {
++        v[i] = s[at + i];
++        i += 1;
++    }
++    v
++}
++
++fn fp_word(data: &[u8], at: usize) -> Option<pasta_field::Fp> {
++    let w: [u8; 32] = copy32(&data, at);
++    pasta_field::fp_from_repr(&w)
++}
++
++fn fq_word(data: &[u8], at: usize) -> Option<pasta_field::Fq> {
++    let w: [u8; 32] = copy32(&data, at);
++    pasta_field::fq_from_repr(&w)
++}
++
++fn fp_permute_op(data: &[u8])
++    uses io
++{
++    if data.len() != 96 {
++        print_str("N\n");
++        return;
++    }
++    let a: Option<pasta_field::Fp> = fp_word(&data, 0);
++    let b: Option<pasta_field::Fp> = fp_word(&data, 32);
++    let c: Option<pasta_field::Fp> = fp_word(&data, 64);
++    match a {
++        Some(x0) => match b {
++            Some(x1) => match c {
++                Some(x2) => {
++                    let s: pasta_poseidon::FpState = pasta_poseidon::fp_permute(pasta_poseidon::FpState { x0: x0, x1: x1, x2: x2 });
++                    let r0: [u8; 32] = pasta_field::fp_to_repr(s.x0);
++                    let r1: [u8; 32] = pasta_field::fp_to_repr(s.x1);
++                    let r2: [u8; 32] = pasta_field::fp_to_repr(s.x2);
++                    print_str("O ");
++                    print_hex(&r0);
++                    print_hex(&r1);
++                    print_hex(&r2);
++                    print_str("\n");
++                },
++                None => {
++                    print_str("N\n");
++                },
++            },
++            None => {
++                print_str("N\n");
++            },
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++fn fq_permute_op(data: &[u8])
++    uses io
++{
++    if data.len() != 96 {
++        print_str("N\n");
++        return;
++    }
++    let a: Option<pasta_field::Fq> = fq_word(&data, 0);
++    let b: Option<pasta_field::Fq> = fq_word(&data, 32);
++    let c: Option<pasta_field::Fq> = fq_word(&data, 64);
++    match a {
++        Some(x0) => match b {
++            Some(x1) => match c {
++                Some(x2) => {
++                    let s: pasta_poseidon::FqState = pasta_poseidon::fq_permute(pasta_poseidon::FqState { x0: x0, x1: x1, x2: x2 });
++                    let r0: [u8; 32] = pasta_field::fq_to_repr(s.x0);
++                    let r1: [u8; 32] = pasta_field::fq_to_repr(s.x1);
++                    let r2: [u8; 32] = pasta_field::fq_to_repr(s.x2);
++                    print_str("O ");
++                    print_hex(&r0);
++                    print_hex(&r1);
++                    print_hex(&r2);
++                    print_str("\n");
++                },
++                None => {
++                    print_str("N\n");
++                },
++            },
++            None => {
++                print_str("N\n");
++            },
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++// Sponge scripts print their squeezes into `out` first, so a refused absorb
++// prints only `N`.
++fn fp_sponge_op(data: &[u8], out: &mut [u8]) -> Option<usize> {
++    let mut s: pasta_poseidon::FpSponge = pasta_poseidon::fp_new();
++    let mut at: usize = 0;
++    let mut used: usize = 0;
++    while at < data.len()
++        invariant at <= data.len() && used <= out.len()
++        decreases data.len() - at
++    {
++        if data[at] == 0 {
++            let v: pasta_field::Fp = pasta_poseidon::fp_squeeze(&mut s);
++            let r: [u8; 32] = pasta_field::fp_to_repr(v);
++            if out.len() - used < 32 {
++                return None;
++            }
++            let mut i: usize = 0;
++            while i < 32
++                invariant i <= 32 && used + 32 <= out.len()
++                decreases 32 - i
++            {
++                out[used + i] = r[i];
++                i += 1;
++            }
++            used += 32;
++            at += 1;
++        } else {
++            if data.len() - at < 33 {
++                return None;
++            }
++            let w: Option<pasta_field::Fp> = fp_word(&data, at + 1);
++            match w {
++                Some(x) => {
++                    pasta_poseidon::fp_absorb(&mut s, x);
++                },
++                None => {
++                    return None;
++                },
++            }
++            at += 33;
++        }
++    }
++    Some(used)
++}
++
++fn fq_sponge_op(data: &[u8], out: &mut [u8]) -> Option<usize> {
++    let mut s: pasta_poseidon::FqSponge = pasta_poseidon::fq_new();
++    let mut at: usize = 0;
++    let mut used: usize = 0;
++    while at < data.len()
++        invariant at <= data.len() && used <= out.len()
++        decreases data.len() - at
++    {
++        if data[at] == 0 {
++            let v: pasta_field::Fq = pasta_poseidon::fq_squeeze(&mut s);
++            let r: [u8; 32] = pasta_field::fq_to_repr(v);
++            if out.len() - used < 32 {
++                return None;
++            }
++            let mut i: usize = 0;
++            while i < 32
++                invariant i <= 32 && used + 32 <= out.len()
++                decreases 32 - i
++            {
++                out[used + i] = r[i];
++                i += 1;
++            }
++            used += 32;
++            at += 1;
++        } else {
++            if data.len() - at < 33 {
++                return None;
++            }
++            let w: Option<pasta_field::Fq> = fq_word(&data, at + 1);
++            match w {
++                Some(x) => {
++                    pasta_poseidon::fq_absorb(&mut s, x);
++                },
++                None => {
++                    return None;
++                },
++            }
++            at += 33;
++        }
++    }
++    Some(used)
++}
++
++fn out_script(r: Option<usize>, out: &[u8])
++    uses io
++{
++    match r {
++        Some(n) => {
++            if n <= out.len() {
++                print_str("O ");
++                print_hex(&out[0..n]);
++                print_str("\n");
++            } else {
++                print_str("N\n");
++            }
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++// Field operations over Fp (op 10). `domain` selects the operation; a and b are
++// the two leading 32-byte words of `data`, decoded canonically (N if >= p).
++fn fp_unary(sub: u64, a: pasta_field::Fp, data: &[u8])
++    uses io
++{
++    if sub == 3 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_negate(a))));
++    } else if sub == 4 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_square(a))));
++    } else if sub == 5 {
++        let r: Option<pasta_field::Fp> = pasta_field::fp_invert(a);
++        match r {
++            Some(v) => {
++                out_digest(Some(pasta_field::fp_to_repr(v)));
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 6 || sub == 7 {
++        let r: Option<pasta_field::Fp> = pasta_field::fp_sqrt_with_parity(a, sub == 7);
++        match r {
++            Some(v) => {
++                out_digest(Some(pasta_field::fp_to_repr(v)));
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 8 {
++        if pasta_field::fp_is_odd(a) {
++            out_uint(1);
++        } else {
++            out_uint(0);
++        }
++    } else if sub == 9 {
++        if pasta_field::fp_is_zero(a) {
++            out_uint(1);
++        } else {
++            out_uint(0);
++        }
++    } else if sub == 10 {
++        let e: [u8; 32] = copy32(&data, 32);
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_pow_vartime(a, &e))));
++    } else if sub == 11 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fp_to_fq(a))));
++    } else {
++        print_str("N\n");
++    }
++}
++
++fn fp_field_op(sub: u64, data: &[u8])
++    uses io
++{
++    if sub == 12 {
++        if data.len() != 64 {
++            print_str("N\n");
++            return;
++        }
++        let mut wide: [u8; 64] = [0; 64];
++        let mut i: usize = 0;
++        while i < 64
++            invariant i <= 64 && data.len() == 64
++            decreases 64 - i
++        {
++            wide[i] = data[i];
++            i += 1;
++        }
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_from_uniform_bytes(&wide))));
++        return;
++    }
++    if sub == 13 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_one())));
++        return;
++    }
++    if sub == 14 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_zero())));
++        return;
++    }
++    if sub == 15 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_root_of_unity())));
++        return;
++    }
++    if sub == 16 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_delta())));
++        return;
++    }
++    if data.len() != 64 {
++        print_str("N\n");
++        return;
++    }
++    let a: Option<pasta_field::Fp> = fp_word(&data, 0);
++    match a {
++        Some(x) => {
++            if sub >= 3 {
++                fp_unary(sub, x, &data);
++                return;
++            }
++            let b: Option<pasta_field::Fp> = fp_word(&data, 32);
++            match b {
++                Some(y) => {
++                    if sub == 0 {
++                        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_add(x, y))));
++                    } else if sub == 1 {
++                        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_sub(x, y))));
++                    } else {
++                        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_mul(x, y))));
++                    }
++                },
++                None => {
++                    print_str("N\n");
++                },
++            }
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++
++// Field operations over Fq (op 20). `domain` selects the operation; a and b are
++// the two leading 32-byte words of `data`, decoded canonically (N if >= q).
++fn fq_unary(sub: u64, a: pasta_field::Fq, data: &[u8])
++    uses io
++{
++    if sub == 3 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_negate(a))));
++    } else if sub == 4 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_square(a))));
++    } else if sub == 5 {
++        let r: Option<pasta_field::Fq> = pasta_field::fq_invert(a);
++        match r {
++            Some(v) => {
++                out_digest(Some(pasta_field::fq_to_repr(v)));
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 6 || sub == 7 {
++        let r: Option<pasta_field::Fq> = pasta_field::fq_sqrt_with_parity(a, sub == 7);
++        match r {
++            Some(v) => {
++                out_digest(Some(pasta_field::fq_to_repr(v)));
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 8 {
++        if pasta_field::fq_is_odd(a) {
++            out_uint(1);
++        } else {
++            out_uint(0);
++        }
++    } else if sub == 9 {
++        if pasta_field::fq_is_zero(a) {
++            out_uint(1);
++        } else {
++            out_uint(0);
++        }
++    } else if sub == 10 {
++        let e: [u8; 32] = copy32(&data, 32);
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_pow_vartime(a, &e))));
++    } else if sub == 11 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fq_to_fp(a))));
++    } else {
++        print_str("N\n");
++    }
++}
++
++fn fq_field_op(sub: u64, data: &[u8])
++    uses io
++{
++    if sub == 12 {
++        if data.len() != 64 {
++            print_str("N\n");
++            return;
++        }
++        let mut wide: [u8; 64] = [0; 64];
++        let mut i: usize = 0;
++        while i < 64
++            invariant i <= 64 && data.len() == 64
++            decreases 64 - i
++        {
++            wide[i] = data[i];
++            i += 1;
++        }
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_from_uniform_bytes(&wide))));
++        return;
++    }
++    if sub == 13 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_one())));
++        return;
++    }
++    if sub == 14 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_zero())));
++        return;
++    }
++    if sub == 15 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_root_of_unity())));
++        return;
++    }
++    if sub == 16 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_delta())));
++        return;
++    }
++    if data.len() != 64 {
++        print_str("N\n");
++        return;
++    }
++    let a: Option<pasta_field::Fq> = fq_word(&data, 0);
++    match a {
++        Some(x) => {
++            if sub >= 3 {
++                fq_unary(sub, x, &data);
++                return;
++            }
++            let b: Option<pasta_field::Fq> = fq_word(&data, 32);
++            match b {
++                Some(y) => {
++                    if sub == 0 {
++                        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_add(x, y))));
++                    } else if sub == 1 {
++                        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_sub(x, y))));
++                    } else {
++                        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_mul(x, y))));
++                    }
++                },
++                None => {
++                    print_str("N\n");
++                },
++            }
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++// Pallas operations (op 30). Points are 32-byte compressed encodings, scalars
++// canonical Fq encodings; a refused decoding prints N.
++fn pallas_out(p: pallas::Point)
++    uses io
++{
++    let e: [u8; 32] = pallas::encode(p);
++    out_digest(Some(e));
++}
++
++fn pallas_flag(v: bool)
++    uses io
++{
++    if v {
++        out_uint(1);
++    } else {
++        out_uint(0);
++    }
++}
++
++fn pallas_point(data: &[u8], at: usize) -> Option<pallas::Point> {
++    let w: [u8; 32] = copy32(&data, at);
++    pallas::decode(&w)
++}
++
++fn pallas_two(sub: u64, data: &[u8])
++    uses io
++{
++    let a: Option<pallas::Point> = pallas_point(&data, 0);
++    match a {
++        Some(p) => {
++            if sub == 2 || sub == 10 {
++                let b: Option<pallas::Point> = pallas_point(&data, 32);
++                match b {
++                    Some(q) => {
++                        if sub == 2 {
++                            pallas_out(pallas::add(p, q));
++                        } else {
++                            pallas_flag(pallas::equal(p, q));
++                        }
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                }
++            } else if sub == 5 {
++                let s: Option<pasta_field::Fq> = fq_word(&data, 32);
++                match s {
++                    Some(k) => {
++                        pallas_out(pallas::mul(p, k));
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                }
++            } else if sub == 0 {
++                pallas_out(p);
++            } else if sub == 3 {
++                pallas_out(pallas::double(p));
++            } else if sub == 4 {
++                pallas_out(pallas::negate(p));
++            } else if sub == 11 {
++                pallas_flag(pallas::is_identity(p));
++            } else if sub == 12 {
++                let c: Option<pallas::Coordinates> = pallas::coordinates(p);
++                match c {
++                    Some(xy) => {
++                        let x: [u8; 32] = pasta_field::fp_to_repr(xy.x);
++                        let y: [u8; 32] = pasta_field::fp_to_repr(xy.y);
++                        print_str("O ");
++                        print_hex(&x);
++                        print_hex(&y);
++                        print_str("\n");
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                }
++            } else {
++                print_str("N\n");
++            }
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++fn pallas_op(sub: u64, data: &[u8])
++    uses io
++{
++    if sub == 8 {
++        pallas_out(pallas::generator());
++    } else if sub == 9 {
++        pallas_out(pallas::identity());
++    } else if sub == 1 {
++        if data.len() != 32 {
++            print_str("N\n");
++            return;
++        }
++        let w: [u8; 32] = copy32(&data, 0);
++        let r: Option<pallas::Point> = pallas::decode_commitment(&w);
++        match r {
++            Some(p) => {
++                pallas_out(p);
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 6 {
++        if data.len() != 128 {
++            print_str("N\n");
++            return;
++        }
++        let p: Option<pallas::Point> = pallas_point(&data, 0);
++        let s: Option<pasta_field::Fq> = fq_word(&data, 32);
++        let q: Option<pallas::Point> = pallas_point(&data, 64);
++        let t: Option<pasta_field::Fq> = fq_word(&data, 96);
++        match p {
++            Some(pp) => match s {
++                Some(ss) => match q {
++                    Some(qq) => match t {
++                        Some(tt) => {
++                            pallas_out(pallas::msm_pair(pp, ss, qq, tt));
++                        },
++                        None => {
++                            print_str("N\n");
++                        },
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                },
++                None => {
++                    print_str("N\n");
++                },
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 7 {
++        // data = [points_len: u16 BE][scalars_len: u16 BE][points 4096][scalars 4096]
++        if data.len() != 8196 {
++            print_str("N\n");
++            return;
++        }
++        let pl: usize = (data[0] as usize) * 256 + (data[1] as usize);
++        let sl: usize = (data[2] as usize) * 256 + (data[3] as usize);
++        let r: Option<pallas::Point> = pallas::msm(&data[4..4100], pl, &data[4100..8196], sl);
++        match r {
++            Some(v) => {
++                pallas_out(v);
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 14 {
++        // data = [points_len: u16 BE][scalars_len: u16 BE][one point][one scalar]:
++        // buffers of exactly 32 bytes, so a longer prefix exceeds the buffer.
++        if data.len() != 68 {
++            print_str("N\n");
++            return;
++        }
++        let pl: usize = (data[0] as usize) * 256 + (data[1] as usize);
++        let sl: usize = (data[2] as usize) * 256 + (data[3] as usize);
++        let r: Option<pallas::Point> = pallas::msm(&data[4..36], pl, &data[36..68], sl);
++        match r {
++            Some(v) => {
++                pallas_out(v);
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 13 {
++        if data.len() != 64 {
++            print_str("N\n");
++            return;
++        }
++        let x: Option<pasta_field::Fp> = fp_word(&data, 0);
++        let y: Option<pasta_field::Fp> = fp_word(&data, 32);
++        match x {
++            Some(xx) => match y {
++                Some(yy) => {
++                    let r: Option<pallas::Point> = pallas::from_xy(xx, yy);
++                    match r {
++                        Some(v) => {
++                            pallas_out(v);
++                        },
++                        None => {
++                            print_str("N\n");
++                        },
++                    }
++                },
++                None => {
++                    print_str("N\n");
++                },
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else {
++        let need: usize = if sub == 2 || sub == 5 || sub == 10 { 64 } else { 32 };
++        if data.len() != need {
++            print_str("N\n");
++            return;
++        }
++        pallas_two(sub, &data);
++    }
++}
++// Vesta operations (op 40). Points are 32-byte compressed encodings, scalars
++// canonical Fp encodings; a refused decoding prints N.
++fn vesta_out(p: vesta::Point)
++    uses io
++{
++    let e: [u8; 32] = vesta::encode(p);
++    out_digest(Some(e));
++}
++
++fn vesta_flag(v: bool)
++    uses io
++{
++    if v {
++        out_uint(1);
++    } else {
++        out_uint(0);
++    }
++}
++
++fn vesta_point(data: &[u8], at: usize) -> Option<vesta::Point> {
++    let w: [u8; 32] = copy32(&data, at);
++    vesta::decode(&w)
++}
++
++fn vesta_two(sub: u64, data: &[u8])
++    uses io
++{
++    let a: Option<vesta::Point> = vesta_point(&data, 0);
++    match a {
++        Some(p) => {
++            if sub == 2 || sub == 10 {
++                let b: Option<vesta::Point> = vesta_point(&data, 32);
++                match b {
++                    Some(q) => {
++                        if sub == 2 {
++                            vesta_out(vesta::add(p, q));
++                        } else {
++                            vesta_flag(vesta::equal(p, q));
++                        }
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                }
++            } else if sub == 5 {
++                let s: Option<pasta_field::Fp> = fp_word(&data, 32);
++                match s {
++                    Some(k) => {
++                        vesta_out(vesta::mul(p, k));
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                }
++            } else if sub == 0 {
++                vesta_out(p);
++            } else if sub == 3 {
++                vesta_out(vesta::double(p));
++            } else if sub == 4 {
++                vesta_out(vesta::negate(p));
++            } else if sub == 11 {
++                vesta_flag(vesta::is_identity(p));
++            } else if sub == 12 {
++                let c: Option<vesta::Coordinates> = vesta::coordinates(p);
++                match c {
++                    Some(xy) => {
++                        let x: [u8; 32] = pasta_field::fq_to_repr(xy.x);
++                        let y: [u8; 32] = pasta_field::fq_to_repr(xy.y);
++                        print_str("O ");
++                        print_hex(&x);
++                        print_hex(&y);
++                        print_str("\n");
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                }
++            } else {
++                print_str("N\n");
++            }
++        },
++        None => {
++            print_str("N\n");
++        },
++    }
++}
++
++fn vesta_op(sub: u64, data: &[u8])
++    uses io
++{
++    if sub == 8 {
++        vesta_out(vesta::generator());
++    } else if sub == 9 {
++        vesta_out(vesta::identity());
++    } else if sub == 1 {
++        if data.len() != 32 {
++            print_str("N\n");
++            return;
++        }
++        let w: [u8; 32] = copy32(&data, 0);
++        let r: Option<vesta::Point> = vesta::decode_commitment(&w);
++        match r {
++            Some(p) => {
++                vesta_out(p);
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 6 {
++        if data.len() != 128 {
++            print_str("N\n");
++            return;
++        }
++        let p: Option<vesta::Point> = vesta_point(&data, 0);
++        let s: Option<pasta_field::Fp> = fp_word(&data, 32);
++        let q: Option<vesta::Point> = vesta_point(&data, 64);
++        let t: Option<pasta_field::Fp> = fp_word(&data, 96);
++        match p {
++            Some(pp) => match s {
++                Some(ss) => match q {
++                    Some(qq) => match t {
++                        Some(tt) => {
++                            vesta_out(vesta::msm_pair(pp, ss, qq, tt));
++                        },
++                        None => {
++                            print_str("N\n");
++                        },
++                    },
++                    None => {
++                        print_str("N\n");
++                    },
++                },
++                None => {
++                    print_str("N\n");
++                },
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 7 {
++        // data = [points_len: u16 BE][scalars_len: u16 BE][points 4096][scalars 4096]
++        if data.len() != 8196 {
++            print_str("N\n");
++            return;
++        }
++        let pl: usize = (data[0] as usize) * 256 + (data[1] as usize);
++        let sl: usize = (data[2] as usize) * 256 + (data[3] as usize);
++        let r: Option<vesta::Point> = vesta::msm(&data[4..4100], pl, &data[4100..8196], sl);
++        match r {
++            Some(v) => {
++                vesta_out(v);
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 14 {
++        // data = [points_len: u16 BE][scalars_len: u16 BE][one point][one scalar]:
++        // buffers of exactly 32 bytes, so a longer prefix exceeds the buffer.
++        if data.len() != 68 {
++            print_str("N\n");
++            return;
++        }
++        let pl: usize = (data[0] as usize) * 256 + (data[1] as usize);
++        let sl: usize = (data[2] as usize) * 256 + (data[3] as usize);
++        let r: Option<vesta::Point> = vesta::msm(&data[4..36], pl, &data[36..68], sl);
++        match r {
++            Some(v) => {
++                vesta_out(v);
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else if sub == 13 {
++        if data.len() != 64 {
++            print_str("N\n");
++            return;
++        }
++        let x: Option<pasta_field::Fq> = fq_word(&data, 0);
++        let y: Option<pasta_field::Fq> = fq_word(&data, 32);
++        match x {
++            Some(xx) => match y {
++                Some(yy) => {
++                    let r: Option<vesta::Point> = vesta::from_xy(xx, yy);
++                    match r {
++                        Some(v) => {
++                            vesta_out(v);
++                        },
++                        None => {
++                            print_str("N\n");
++                        },
++                    }
++                },
++                None => {
++                    print_str("N\n");
++                },
++            },
++            None => {
++                print_str("N\n");
++            },
++        }
++    } else {
++        let need: usize = if sub == 2 || sub == 5 || sub == 10 { 64 } else { 32 };
++        if data.len() != need {
++            print_str("N\n");
++            return;
++        }
++        vesta_two(sub, &data);
++    }
++}
++
++fn run(op: usize, domain: u64, data: &[u8], out: &mut [u8])
++    uses io
++{
++    if op == 1 {
++        out_digest(pasta_hash::fp_hash_with_domain(domain, &data));
++    } else if op == 2 {
++        out_digest(pasta_hash::fp_hash_with_domain_reduced(domain, &data));
++    } else if op == 3 {
++        let h: pasta_field::Fp = pasta_hash::fp_hash_packed_bytes(domain, &data);
++        out_digest(Some(pasta_field::fp_to_repr(h)));
++    } else if op == 4 {
++        if domain > 1000000000000 {
++            print_str("N\n");
++        } else {
++            let c: usize = pasta_hash::fp_packed_item_count(domain as usize);
++            out_uint(c as u64);
++        }
++    } else if op == 5 {
++        fp_permute_op(&data);
++    } else if op == 6 {
++        let r: Option<usize> = fp_sponge_op(&data, &mut out);
++        out_script(r, &out);
++    } else if op == 7 {
++        if data.len() != 32 {
++            print_str("N\n");
++        } else {
++            let w: Option<pasta_field::Fp> = fp_word(&data, 0);
++            match w {
++                Some(x) => {
++                    out_digest(Some(pasta_field::fp_to_repr(x)));
++                },
++                None => {
++                    print_str("N\n");
++                },
++            }
++        }
++    } else if op == 8 {
++        if data.len() != 32 {
++            print_str("N\n");
++        } else {
++            let w: [u8; 32] = copy32(&data, 0);
++            out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_from_raw_reduced(&w))));
++        }
++    } else if op == 9 {
++        out_digest(Some(pasta_field::fp_to_repr(pasta_field::fp_from_u64(domain))));
++    } else if op == 15 {
++        fq_permute_op(&data);
++    } else if op == 16 {
++        let r: Option<usize> = fq_sponge_op(&data, &mut out);
++        out_script(r, &out);
++    } else if op == 17 {
++        if data.len() != 32 {
++            print_str("N\n");
++        } else {
++            let w: Option<pasta_field::Fq> = fq_word(&data, 0);
++            match w {
++                Some(x) => {
++                    out_digest(Some(pasta_field::fq_to_repr(x)));
++                },
++                None => {
++                    print_str("N\n");
++                },
++            }
++        }
++    } else if op == 18 {
++        if data.len() != 32 {
++            print_str("N\n");
++        } else {
++            let w: [u8; 32] = copy32(&data, 0);
++            out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_from_raw_reduced(&w))));
++        }
++    } else if op == 19 {
++        out_digest(Some(pasta_field::fq_to_repr(pasta_field::fq_from_u64(domain))));
++    } else if op == 10 {
++        fp_field_op(domain, &data);
++    } else if op == 20 {
++        fq_field_op(domain, &data);
++    } else if op == 30 {
++        pallas_op(domain, &data);
++    } else if op == 40 {
++        vesta_op(domain, &data);
++    } else {
++        print_str("N\n");
++    }
++}
++
++fn main()
++    uses io
++{
++    let mut a: [u8; DATA_MAX] = [0; DATA_MAX];
++    let mut out: [u8; DATA_MAX] = [0; DATA_MAX];
++    let mut guard: usize = 0;
++    while guard < 1000000
++        invariant guard <= 1000000
++        decreases 1000000 - guard
++    {
++        guard += 1;
++        let op: usize = read_u8();
++        if op > 255 {
++            return;
++        }
++        let domain: u64 = read_u64();
++        let la: usize = read_u16();
++        if la > DATA_MAX {
++            print_str("X\n");
++            return;
++        }
++        let got: bool = read_into(&mut a, la);
++        if !got {
++            print_str("X\n");
++            return;
++        }
++        run(op, domain, &a[0..la], &mut out);
++    }
++}
+diff --git a/src/pasta_hash.mkt b/src/pasta_hash.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..10e50fdfac6da3e4d2702e2cd85b2e743ca25222
+--- /dev/null
++++ b/src/pasta_hash.mkt
+@@ -0,0 +1,118 @@
++// Domain-separated RP57 Poseidon hashes over the Pallas base field Fp, as the
++// Rust crates compute them at Iroha db4e1e46:
++//   iroha_pasta::poseidon::hash_with_domain::<Fp>(domain, inputs)
++//     = hash([Fp::from(domain), Fp::from(inputs.len()), inputs...])
++//   iroha_data_model kagemusha_wallet_v1::poseidon
++//     kagemusha_wallet_poseidon_v1(domain, items)   strict: an item >= p is refused
++//     poseidon_items_v1(domain, items)              each item reduced modulo p
++//     kagemusha_wallet_poseidon_bytes_v1(domain, b) P_bytes: [len(b)] then 31-byte chunks
++// Items are 32-byte little-endian encodings laid end to end in one slice.
++// Every function here runs in time that depends on its input (see NOTES.md).
++
++fn copy_item(items: &[u8], at: usize) -> [u8; 32]
++    requires at as int + 32 <= items.len() as int
++{
++    let mut b = [0u8; 32];
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32 && at as int + 32 <= items.len() as int
++        decreases 32 - i
++    {
++        b[i] = items[at + i];
++        i += 1;
++    }
++    b
++}
++
++fn start(domain: u64, arity: u64) -> FpSponge {
++    let mut s = pasta_poseidon::fp_new();
++    pasta_poseidon::fp_absorb(&mut s, pasta_field::fp_from_u64(domain));
++    pasta_poseidon::fp_absorb(&mut s, pasta_field::fp_from_u64(arity));
++    s
++}
++
++fn squeeze_out(s: FpSponge) -> Fp
++    ensures pasta_field::fp_digits(result)
++{
++    let mut t = s;
++    pasta_poseidon::fp_squeeze(&mut t)
++}
++fn finish(s: FpSponge) -> [u8; 32] {
++    let out = squeeze_out(s);
++    pasta_field::fp_to_repr(out)
++}
++
++pub fn fp_hash_with_domain(domain: u64, items: &[u8]) -> Option<[u8; 32]> {
++    if items.len() % 32 != 0 {
++        return None;
++    }
++    let count: usize = items.len() / 32;
++    let mut s = start(domain, count as u64);
++    let mut k: usize = 0;
++    while k < count
++        invariant k <= count && count as int * 32 == items.len() as int
++        decreases count - k
++    {
++        let b = copy_item(&items, 32 * k);
++        let element = pasta_field::fp_from_repr(&b);
++        match element {
++            Some(x) => {
++                pasta_poseidon::fp_absorb(&mut s, x);
++            }
++            None => {
++                return None;
++            }
++        }
++        k += 1;
++    }
++    Some(finish(s))
++}
++
++pub fn fp_hash_with_domain_reduced(domain: u64, items: &[u8]) -> Option<[u8; 32]> {
++    if items.len() % 32 != 0 {
++        return None;
++    }
++    let count: usize = items.len() / 32;
++    let mut s = start(domain, count as u64);
++    let mut k: usize = 0;
++    while k < count
++        invariant k <= count && count as int * 32 == items.len() as int
++        decreases count - k
++    {
++        let b = copy_item(&items, 32 * k);
++        pasta_poseidon::fp_absorb(&mut s, pasta_field::fp_from_raw_reduced(&b));
++        k += 1;
++    }
++    Some(finish(s))
++}
++
++pub fn fp_packed_item_count(n: usize) -> usize {
++    if n % 31 == 0 { 1 + n / 31 } else { 2 + n / 31 }
++}
++
++pub fn fp_hash_packed_bytes(domain: u64, bytes: &[u8]) -> Fp {
++    let n: usize = bytes.len();
++    let arity: usize = fp_packed_item_count(n);
++    let mut s = start(domain, arity as u64);
++    pasta_poseidon::fp_absorb(&mut s, pasta_field::fp_from_u64(n as u64));
++    let mut at: usize = 0;
++    while at < n
++        invariant at <= n && n == bytes.len()
++        decreases n - at
++    {
++        let rest: usize = n - at;
++        let take: usize = if rest < 31 { rest } else { 31 };
++        let mut b = [0u8; 32];
++        let mut i: usize = 0;
++        while i < take
++            invariant i <= take && take <= 31 && take <= n - at && at < n && n == bytes.len()
++            decreases take - i
++        {
++            b[i] = bytes[at + i];
++            i += 1;
++        }
++        pasta_poseidon::fp_absorb(&mut s, pasta_field::fp_from_raw_reduced(&b));
++        at += take;
++    }
++    squeeze_out(s)
++}
+diff --git a/src/pasta_hash.spec.mkt b/src/pasta_hash.spec.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce722d6f74eda0f4863b164b879fa9030fff8b0f
+--- /dev/null
++++ b/src/pasta_hash.spec.mkt
+@@ -0,0 +1,46 @@
++use pasta_field::Fp;
++use pasta_poseidon::FpSponge;
++
++// Positive examples state real digests; the Rust known answers and a generated corpus
++// are checked by conformance/kagemusha/compare.py.
++
++/// P(domain, items): RP57 Poseidon over Fp of [domain, count, items...], where
++/// `items` holds `count` canonical 32-byte little-endian field encodings. Refuses
++/// a length that is not a multiple of 32 and any item >= p (Rust
++/// `kagemusha_wallet_poseidon_v1`). Returns the canonical encoding of the hash.
++pub fn fp_hash_with_domain(domain: u64, items: &[u8]) -> Option<[u8; 32]>
++    ensures items.len() % 32 != 0 ==> result == None
++    ensures items.len() == 0 ==> result != None;
++
++example fp_hash_with_domain(1, [0u8; 31]) == None;
++example fp_hash_with_domain(1, [0u8; 31]) != Some([0u8; 32]);
++// Rust poseidon_kat.rs EMPTY_LEAF: hash_with_domain(b"kgmemp_1", []).
++example fp_hash_with_domain(3557685845801396075, [0u8; 0]) == Some([33u8, 116, 235, 108, 87, 239, 170, 204, 194, 52, 16, 77, 185, 56, 110, 209, 190, 200, 137, 180, 64, 113, 53, 196, 27, 150, 39, 231, 104, 167, 50, 6]);
++
++/// P(domain, items) with every item reduced modulo p first (Rust
++/// `poseidon_items_v1`, which its callers feed only canonical items). Refuses only
++/// a length that is not a multiple of 32.
++pub fn fp_hash_with_domain_reduced(domain: u64, items: &[u8]) -> Option<[u8; 32]>
++    ensures items.len() % 32 != 0 ==> result == None
++    ensures items.len() % 32 == 0 ==> result != None;
++
++example fp_hash_with_domain_reduced(1, [0u8; 33]) == None;
++example fp_hash_with_domain_reduced(1, [0u8; 33]) != Some([0u8; 32]);
++
++/// Number of field items P_bytes absorbs for `n` bytes: the length word and
++/// ceil(n / 31) chunks.
++pub fn fp_packed_item_count(n: usize) -> usize
++    ensures result as int == 1 + (n as int + 30) / 31;
++
++example fp_packed_item_count(138) == 6;
++example fp_packed_item_count(108) != 4;
++
++/// P_bytes(domain, bytes) = P(domain, [len(bytes)] || c_0 || ... || c_(m-1)) with
++/// c_i = bytes[31i .. 31i + 31] read as a little-endian integer, the last chunk
++/// zero-filled (Rust `kagemusha_wallet_poseidon_bytes_v1`). Total. Returns the field
++/// element; `pasta_field::fp_to_repr` gives the 32-byte digest Rust returns.
++pub fn fp_hash_packed_bytes(domain: u64, bytes: &[u8]) -> Fp
++    ensures pasta_field::fp_digits(result);
++
++example fp_hash_packed_bytes(1, [0u8; 0]) == pasta_field::fp_spec_from_limbs([0x15fe26dau64, 0x6501411d, 0x320ac1e0, 0x7d467d95, 0xe64ce46c, 0x50d6f8f2, 0x606eab96, 0x310009c9]);
++example fp_hash_packed_bytes(1, [0u8; 0]) != pasta_field::fp_spec_from_limbs([0x100000000u64, 0, 0, 0, 0, 0, 0, 0]);

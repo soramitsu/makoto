@@ -1,0 +1,291 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 78e85a3a024fe2170c26f59500a46a291b2e410a..ebed51cc9b1aa2d6f26a48b742b383b7fe30e4d0 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -8,7 +8,7 @@ makoto = "0.2.0"
+ proof_profile = "makoto-linear/4"
+ 
+ [library]
+-modules = ["genesis_fees", "genesis_epoch", "genesis_roster"]
++modules = ["genesis_fees", "genesis_epoch", "genesis_roster", "signed_genesis"]
+ 
+ [dependencies]
+ iroha_primitives = { path = "../iroha_primitives" }
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..7649e072446b18486fbaf760f477878ac4ec1639
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,111 @@
++# iroha_genesis port notes (lane D)
++
++Catalog pin `314036fd`, local branch `fix/native-check`. Lane D (NIUE-SURFACE
++item 18) adds `signed_genesis`. The inherited modules (`genesis_roster`,
++`genesis_fees`, `genesis_epoch`) belong to the Iroha integration lane, which
++closed their open obligations on 2026-12-19 (f679d6b, ab92b73, 3a302ff);
++lane D committed `signed_genesis` on top once the library checked.
++
++## `signed_genesis` (lane D)
++
++`decode(wire, used) -> Option<SignedGenesis>` ports
++`iroha_genesis::decode_signed_genesis` (crates/iroha_genesis/src/
++bounded_manifest.rs:197 at Iroha db4e1e46) for Niue's use: decode the
++versioned compact SignedBlock frame Torii serves for height 1 without an
++operator SHA-256 pin, and return the header hash (`SignedBlock::hash()`),
++entries root, creation time and the spans of the four SignedBlock fields, so
++the caller can compare the hash with its NetworkId and then authenticate the
++signer and roster (`genesis_roster::read_issued` does that for pinned
++files). `MAX_SIGNED_GENESIS_BYTES_V1` = 64 MiB as Rust.
++
++Accepted: version byte 1 and the whole declared frame
++(`compact_record::signed_block`), exactly four SignedBlock fields, a header
++of at most 512 bytes that `block_header::decode` accepts, height 1, no
++parent, and transaction entries whose Merkle root equals the header's.
++Stricter than Rust: instruction payloads inside the entries are not decoded
++(the caller's authentication reads the ones it uses), and a mismatched
++entries root is refused at decode time rather than later.
++
++Evidence so far: in the probe check below `signed_genesis` contributes no
++open obligation (front end and its own obligations pass); its examples are
++refusals only. No known-answer genesis has been run through it: the only
++recorded genesis bodies are the ones `genesis_roster`'s conformance uses
++with their SHA-256 pins, and that run needs the library to check first.
++
++## How this library checks
++
++0.1 library, checked through 0.2 roots in the committed in-place closure
++(libraries/ivm_abi/conformance/lane_d/check.sh). A root that calls only
++`signed_genesis::decode` (`probe_signed_genesis`) checks the whole library:
++
++```sh
++libraries/ivm_abi/conformance/lane_d/check.sh probe_signed_genesis probe_iroha_genesis
++```
++
++- Before 2026-12-19 12:50 (frozen kamotsu `target/head-d5d61bd`): 36 open
++  obligations, all in the inherited modules (`genesis_roster` 17,
++  `genesis_fees` 10, `genesis_epoch` 9), in the committed closure and in the
++  services export alike; `signed_genesis` added none.
++- 2026-12-19 after the integration lane's 3a302ff, with `signed_genesis`
++  from the working tree: `probe_signed_genesis` check passed, 24,001
++  obligations, 1,383 functions, 948 examples (closure prepared about 13:00).
++  The integration lane's run of the same probe at 12:50 gave 23,819, 1,367
++  functions, 943 examples, with the same iroha_genesis tree (3a302ff plus
++  the uncommitted `signed_genesis`, so the module was in both). The 182
++  obligations, 16 functions and 5 examples are `iroha_data_model` 0ebf7cc
++  (12:51:45, "Add account_address::refusal and instruction_box::frame_schema":
++  `account_address::refusal` with 14 private helpers and
++  `instruction_box::frame_schema`, 16 functions and 5 examples in its diff),
++  which landed between the two closures. Reproduced with check.sh's OVERRIDE: iroha_data_model at
++  b7b0815 (its tip at 12:50) gives 23,819 / 1,367 / 943, at 9e4fd70 (its tip
++  at 13:00, notes only after 0ebf7cc) 24,001 / 1,383 / 948. kamotsu prints
++  only totals (also with `--message-format json`), so no per-module count
++  exists; the attribution rests on the one changed library and the exact
++  function and example counts. After iroha_data_model dcbf61d (13:07, a new
++  fee module) the same probe gives 24,138.
++
++## `signed_genesis` conformance (written, blocked)
++
++`conformance/signed_genesis` (uncommitted: it does not check yet) decodes
++signed genesis bodies that Rust wrote and compares the header hash with the
++hash Rust recorded next to each, then checks seven mutations per body for
++refusal (truncated, trailing byte, version 2, schema byte, payload byte,
++empty, 40-byte prefix):
++
++```sh
++DRIVERS=iroha_genesis/conformance/signed_genesis libraries/ivm_abi/conformance/lane_d/check.sh drivers
++```
++
++Known answers: 183 `genesis.signed.nrt` files, each next to a
++`genesis.expected_hash`, under `~/soramitsudev/byacco2/.local/` (local test
++networks of another project on this Mac, written 2026-12-11 to 12-19 by
++`kagami localnet`). kagami came from that project's sibling Iroha checkout,
++`byacco2/.siblings/iroha`, cloned from the shared Iroha checkout on
++2026-12-11 00:20 and checked out at 6b37af41 at 00:24, never moved since
++(its reflog), which is the `IROHA_COMMIT` of byacco2's
++`rust-sibling-pins.env`. 6b37af41 is an ancestor of db4e1e46 (427 commits
++earlier). Between the two, `git diff 6b37af41 db4e1e46` changes nothing in
++`crates/norito/src`, only a test file in `crates/iroha_data_model/src/block`,
++and in the account and transaction code only verification logic and
++constructors (`AccountId` still serialises its controller: account.rs
++`SerializePayload` now reads `self.controller()`); so the SignedBlock frame,
++header and entry encoding these files use are the same at db4e1e46. All
++183 carry the same frame schema hash (b19667a9...). The files are not
++copied here.
++
++Blocked: building the driver (2026-12-19 13:20 and 13:43, closure with
++iroha_data_model dcbf61d) leaves one obligation of the inherited
++`genesis_fees` open, `genesis_fees::policy#s49.overflow.1` at
++src/genesis_fees.mkt:325 (`r.at += 1`, "no bounded linear refutation;
++omitted premise: unsupported nested quantifier"), although
++`probe_signed_genesis` proves the same library in the same closure. So the
++proof of that line depends on the program that links the library. It is the
++integration lane's module (lane D does not touch it); reported to the
++coordinator. No body has gone through `decode` yet.
++
++## Public API
++
++`genesis_epoch`: `npos_context`, `permissioned_context`, `global`,
++`encode_global`; `genesis_fees`: `original`, `global`, `policy`;
++`genesis_roster`: `read`, `read_issued`; `signed_genesis` (new):
++`decode`, `SignedGenesis`, `MAX_SIGNED_GENESIS_BYTES_V1`.
+diff --git a/src/signed_genesis.mkt b/src/signed_genesis.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b9c874affb39dfc0993ce42c55dba3f5f529b3c
+--- /dev/null
++++ b/src/signed_genesis.mkt
+@@ -0,0 +1,92 @@
++use signed_payload::Deployment;
++use compact_record::reader;
++use compact_record::field;
++use compact_record::done;
++
++// The transaction entries of a genesis block hash to the header's root.
++fn entries_match(wire: &[u8], inputs: Span, root: [u8; 32]) -> bool
++    requires inputs.start <= inputs.end && inputs.end <= wire.len()
++{
++    if root == [0u8; 32] {
++        return false;
++    }
++    let mut entries = block_entries::start(Deployment { genesis: true, network: [0u8; 32] });
++    let mut at = inputs.start;
++    while at < inputs.end
++        invariant inputs.start <= at && at <= inputs.end && inputs.end <= wire.len()
++        decreases inputs.end - at
++    {
++        let accepted = block_entries::push(&mut entries, wire[at]);
++        if !accepted {
++            return false;
++        }
++        at += 1;
++    }
++    block_entries::matches_root(&entries, Some(root))
++}
++
++pub fn decode(wire: &[u8], used: usize) -> Option<SignedGenesis> {
++    if used > wire.len() || used < 41 || used > MAX_SIGNED_GENESIS_BYTES_V1 {
++        return None;
++    }
++    let framed = compact_record::signed_block(&wire, used);
++    let block = match framed {
++        Some(v) => v,
++        None => {
++            return None;
++        }
++    };
++    let mut outer = reader(&wire, block);
++    let signatures = field(&wire, &mut outer);
++    let body = field(&wire, &mut outer);
++    let execution = field(&wire, &mut outer);
++    let certificate = field(&wire, &mut outer);
++    if !done(&outer) {
++        return None;
++    }
++    let mut root = reader(&wire, body);
++    let header = field(&wire, &mut root);
++    let inputs = field(&wire, &mut root);
++    if !root.ok || header.end - header.start > 512 || header.end > used || inputs.end > used {
++        return None;
++    }
++    let mut bytes = [0u8; 512];
++    let n = header.end - header.start;
++    let mut j: usize = 0;
++    while j < n
++        invariant j <= n && n <= 512 && header.start <= header.end && header.end <= wire.len()
++            && n == header.end - header.start
++        decreases n - j
++    {
++        bytes[j] = wire[header.start + j];
++        j += 1;
++    }
++    let decoded = block_header::decode(&bytes, n);
++    let identity = match decoded {
++        Some(v) => v,
++        None => {
++            return None;
++        }
++    };
++    let mut hdr = reader(&wire, header);
++    let height = field(&wire, &mut hdr);
++    let parent = field(&wire, &mut hdr);
++    if !hdr.ok
++        || compact_record::word(&wire, height, 8) != Some(1u64)
++        || parent.end - parent.start != 1
++        || wire[parent.start] != 0
++        || identity.height != 1
++        || !entries_match(&wire, inputs, identity.entry_root) {
++        return None;
++    }
++    Some(SignedGenesis {
++        hash: identity.hash,
++        entry_root: identity.entry_root,
++        creation_time_ms: identity.creation_time_ms,
++        signatures: signatures,
++        header: header,
++        inputs: inputs,
++        execution: execution,
++        certificate: certificate,
++    })
++}
+diff --git a/src/signed_genesis.spec.mkt b/src/signed_genesis.spec.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..09b31c05ad8d4db45884661af8ffeb0ad69ecb7a
+--- /dev/null
++++ b/src/signed_genesis.spec.mkt
+@@ -0,0 +1,57 @@
++// `iroha_genesis::decode_signed_genesis` (NIUE-SURFACE item 18): decode one
++// in-memory signed genesis body, the versioned compact SignedBlock frame that
++// Torii serves for height 1, without an operator SHA-256 pin. Unlike
++// `genesis_roster::read`, nothing is trusted here: the caller compares the
++// returned header hash with its NetworkId (`NetworkId::from_genesis_hash`)
++// and then authenticates the signer and roster.
++use payload::Span;
++
++/// `SIGNED_GENESIS_MAX_BYTES_V1` (64 MiB).
++pub const MAX_SIGNED_GENESIS_BYTES_V1: usize = 67108864;
++
++/// A decoded signed genesis: the header identity and the spans of the
++/// SignedBlock fields in the caller's buffer.
++#[derive(Copy)]
++pub struct SignedGenesis {
++    /// `SignedBlock::hash()`, the marked `HashOf<BlockHeader>`.
++    pub hash: [u8; 32],
++    /// The header's transaction entries root (nonzero, marked).
++    pub entry_root: [u8; 32],
++    pub creation_time_ms: u64,
++    pub signatures: Span,
++    pub header: Span,
++    pub inputs: Span,
++    pub execution: Span,
++    pub certificate: Span,
++}
++
++/// Decode wire[0..used]: version byte 1 and the whole declared compact
++/// SignedBlock frame, the four SignedBlock fields with nothing after them, a
++/// header of at most 512 bytes that `block_header::decode` accepts, height 1,
++/// no parent, and transaction entries whose Merkle root equals the header's
++/// entry root. Empty and oversized bodies are refused (64 MiB, as Rust).
++/// Stricter than Rust: instruction payloads inside the entries are not
++/// decoded here (the caller's authentication reads the ones it uses), and an
++/// entries root that does not match the header is refused at decode time
++/// rather than by the later authentication.
++pub fn decode(wire: &[u8], used: usize) -> Option<SignedGenesis>
++    ensures match result {
++        Some(g) => 41 <= used && used <= wire.len() && used <= 67108864
++            && g.header.start <= g.header.end && g.header.end <= used
++            && g.inputs.start <= g.inputs.end && g.inputs.end <= used,
++        None => true,
++    };
++
++const NO_GENESIS: SignedGenesis = SignedGenesis {
++    hash: [0u8; 32],
++    entry_root: [0u8; 32],
++    creation_time_ms: 0,
++    signatures: Span { start: 0, end: 0 },
++    header: Span { start: 0, end: 0 },
++    inputs: Span { start: 0, end: 0 },
++    execution: Span { start: 0, end: 0 },
++    certificate: Span { start: 0, end: 0 },
++};
++
++example decode([1u8; 8], 8) == None;
++example decode([1u8; 8], 8) != Some(NO_GENESIS);

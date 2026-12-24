@@ -10,7 +10,7 @@ import checkout
 
 
 def main():
-    pins = checkout.load_sources(LIBRARIES)
+    pins = checkout.load_export_sources(LIBRARIES)
     trials = checkout.release_patches(HERE, pins)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=sorted(trials))

@@ -1,0 +1,400 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f447044e6aded2d90a04e6670ce48df38edce61d
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,61 @@
++# keccak: port notes
++
++## Status
++
++Passes `check` with nothing open and `test --native` on branch
++`fix/native-check` (from pin `04772bf5`). Usable as a path dependency of a
++0.2 root: `conformance/lengths` (makoto 0.2.0, makoto-linear/4) links it,
++and its check re-proves keccak under that profile (237 of 237 obligations
++including the harness).
++
++| Check | Command (from the makoto checkout) | Result |
++| --- | --- | --- |
++| Proofs | `target/head-d5d61bd/kamotsu --package libraries/keccak check` | 210 of 210 obligations (makoto-linear/3), 6 functions, 4 examples |
++| Native | `target/head-d5d61bd/kamotsu --package libraries/keccak test --native` | 5 agree, 0 disagree |
++| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 326 of 326 states match; interpreter: 326 of 326 (all items) match |
++
++## Commits on fix/native-check
++
++1. `ea259e1` applies the catalog's release patch `keccak-04772bf5-proofs.patch`
++   (sha256 `5f4badc8…`, as recorded in `sources.toml`): contracts and examples
++   for `p1600` and `f1600`.
++2. `44d2b1b` makes the round specification `permuted(s, first, n)` public, so
++   that `sha3` can state a digest as bytes of `permuted(state, 0, 24)`.
++
++The cumulative diff is `libraries/patches/keccak-04772bf5-port.patch`.
++
++## Public API
++
++- `p1600(state: &mut [u64; 25], rounds: usize) -> bool`: the last `rounds`
++  rounds of the 24-round schedule; more than 24 is refused without a write.
++- `f1600(state: &mut [u64; 25])`: Keccak-f[1600].
++- `pub spec fn permuted(s, first, n)`: Keccak-p[1600] rounds `first` to
++  `first + n - 1`.
++
++## What is proved
++
++Both functions are proved equal to the round-by-round specification
++(theta, rho, pi, chi, iota on 64-bit lanes). Refusal leaves the state
++unchanged.
++
++## Conformance
++
++`conformance/lengths.py` compares 301 successive Keccak-f[1600] states from
++the zero state, and Keccak-p[1600] for every round count 0 through 24, with a
++plain Python Keccak (`conformance/keccak_reference.py`). The reference is
++first checked against hashlib's SHA3-256 and SHAKE128.
++
++```sh
++target/head-d5d61bd/kamotsu --package libraries/keccak/conformance/lengths check
++/opt/homebrew/bin/python3.12 libraries/keccak/conformance/lengths.py \
++    --kamotsu target/head-d5d61bd/kamotsu
++```
++
++## Missing compared with the Rust crate
++
++The Rust `keccak` crate also offers Keccak-f[200/400/800] and a
++`p1600` for arbitrary round counts. Only the 1600-bit width is ported.
++
++## Decisions for the owner
++
++None.
+diff --git a/conformance/keccak_reference.py b/conformance/keccak_reference.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffead3340abe7258c2bd4e3d317fcab58335e77f
+--- /dev/null
++++ b/conformance/keccak_reference.py
+@@ -0,0 +1,71 @@
++"""A plain Python Keccak sponge, checked against hashlib before use.
++
++hashlib has SHA-3 and SHAKE but not the original Keccak-256 padding. This
++reference implements the sponge once with a selectable suffix; lengths.py
++first confirms that it reproduces hashlib's SHA3-256 and SHAKE128 on the
++whole corpus and only then uses it for Keccak-256.
++"""
++
++MASK = (1 << 64) - 1
++ROTATIONS = (
++    (0, 36, 3, 41, 18),
++    (1, 44, 10, 45, 2),
++    (62, 6, 43, 15, 61),
++    (28, 55, 25, 21, 56),
++    (27, 20, 39, 8, 14),
++)
++
++
++def _rc_bit(t: int) -> int:
++    r = 1
++    for _ in range(t % 255):
++        r <<= 1
++        if r & 0x100:
++            r ^= 0x171
++    return r & 1
++
++
++ROUND_CONSTANTS = [sum(_rc_bit(j + 7 * i) << ((1 << j) - 1) for j in range(7)) for i in range(24)]
++
++
++def _rol(v: int, n: int) -> int:
++    return ((v << n) | (v >> (64 - n))) & MASK if n else v
++
++
++def keccak_f(lanes: list[int]) -> list[int]:
++    a = list(lanes)
++    for rc in ROUND_CONSTANTS:
++        c = [a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] for x in range(5)]
++        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
++        a = [a[i] ^ d[i % 5] for i in range(25)]
++        b = [0] * 25
++        for x in range(5):
++            for y in range(5):
++                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol(a[x + 5 * y], ROTATIONS[x][y])
++        a = [b[i] ^ ((~b[(i % 5 + 1) % 5 + 5 * (i // 5)] & MASK) & b[(i % 5 + 2) % 5 + 5 * (i // 5)]) for i in range(25)]
++        a[0] ^= rc
++    return a
++
++
++def sponge(data: bytes, rate: int, suffix: int, length: int) -> bytes:
++    padded = bytearray(data)
++    padded.append(suffix)
++    while len(padded) % rate:
++        padded.append(0)
++    padded[-1] ^= 0x80
++    lanes = [0] * 25
++    for start in range(0, len(padded), rate):
++        for i in range(rate // 8):
++            lanes[i] ^= int.from_bytes(padded[start + 8 * i:start + 8 * i + 8], "little")
++        lanes = keccak_f(lanes)
++    out = bytearray()
++    while True:
++        block = b"".join(lane.to_bytes(8, "little") for lane in lanes)[:rate]
++        out += block
++        if len(out) >= length:
++            return bytes(out[:length])
++        lanes = keccak_f(lanes)
++
++
++def keccak256(data: bytes) -> bytes:
++    return sponge(data, 136, 0x01, 32)
+diff --git a/conformance/lengths.py b/conformance/lengths.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5cb4e1d6842709621927d1b5a4926a26cd4f715
+--- /dev/null
++++ b/conformance/lengths.py
+@@ -0,0 +1,122 @@
++"""Compare the Makoto Keccak permutation with a Python reference.
++
++keccak_reference.py is first checked against hashlib's SHA3-256 and SHAKE128,
++which exercise the full permutation. Items 0 through 300 apply Keccak-f[1600]
++to a state seeded by the item number; items 301 through 325 apply
++Keccak-p[1600] with 0 through 24 rounds (the last rounds of the schedule).
++"""
++
++import argparse
++import hashlib
++import subprocess
++import sys
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++PACKAGE = HERE / "lengths"
++BINARY = "keccak_lengths"
++sys.path.insert(0, str(HERE))
++import keccak_reference  # noqa: E402
++
++MASK = (1 << 64) - 1
++
++
++def line(lanes: list[int]) -> str:
++    return "".join(f"{v} " for v in lanes)
++
++
++def rounds_from(lanes: list[int], first: int) -> list[int]:
++    saved = keccak_reference.ROUND_CONSTANTS
++    try:
++        keccak_reference.ROUND_CONSTANTS = saved[first:]
++        return keccak_reference.keccak_f(lanes)
++    finally:
++        keccak_reference.ROUND_CONSTANTS = saved
++
++
++def items() -> list[list[str]]:
++    data = bytes(range(256)) * 2
++    for n in (0, 1, 135, 136, 137, 300):
++        if keccak_reference.sponge(data[:n], 136, 0x06, 32) != hashlib.sha3_256(data[:n]).digest():
++            raise SystemExit("keccak_reference disagrees with hashlib SHA3-256")
++        if keccak_reference.sponge(data[:n], 168, 0x1F, 200) != hashlib.shake_128(data[:n]).digest(200):
++            raise SystemExit("keccak_reference disagrees with hashlib SHAKE128")
++    out = []
++    for n in range(326):
++        lanes = [(n * 0x9E3779B97F4A7C15 + i * 0x0123456789ABCDEF) & MASK for i in range(25)]
++        if n <= 300:
++            out.append([line(keccak_reference.keccak_f(lanes))])
++        else:
++            rounds = n - 301
++            out.append([line(rounds_from(lanes, 24 - rounds))])
++    return out
++
++
++def expected() -> list[str]:
++    return [row for item in items() for row in item]
++
++
++def compare(label: str, actual: list[str], wanted: list[str]) -> bool:
++    if len(actual) != len(wanted):
++        print(f"{label}: {len(actual)} lines, expected {len(wanted)}")
++        return False
++    bad = [i for i, (a, w) in enumerate(zip(actual, wanted)) if a.strip() != w.strip()]
++    if bad:
++        print(f"{label}: {len(bad)} of {len(wanted)} lines differ, first at line {bad[0] + 1}")
++        return False
++    return True
++
++
++def interpreter(kamotsu: Path, all_items: list[list[str]]) -> bool:
++    """Run the interpreter over ranges short enough for its step limit."""
++    first, chunk, lines, skipped = 0, 16, 0, []
++    while first < len(all_items):
++        end = min(first + chunk, len(all_items))
++        request = bytes([first >> 8, first & 255, end >> 8, end & 255])
++        done = subprocess.run([kamotsu, "run"], cwd=PACKAGE, input=request, capture_output=True)
++        if done.returncode != 0:
++            if b"execution steps" in done.stdout + done.stderr:
++                if chunk == 1:
++                    skipped.append(first)
++                    first += 1
++                else:
++                    chunk = max(1, chunk // 2)
++                continue
++            sys.stderr.buffer.write(done.stderr[-4000:])
++            print(f"interpreter: run over items {first}..{end} failed")
++            return False
++        wanted = [row for item in all_items[first:end] for row in item]
++        if not compare(f"interpreter items {first}..{end}", done.stdout.decode().splitlines(), wanted):
++            return False
++        lines += len(wanted)
++        first = end
++    ran = len(all_items) - len(skipped)
++    note = f"; items {skipped} exceed the interpreter step limit and run natively only" if skipped else ""
++    print(f"interpreter: {lines} lines from {ran} of {len(all_items)} items match{note}")
++    return True
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, required=True)
++    parser.add_argument("--backend", choices=("both", "interpreter", "native"), default="both")
++    args = parser.parse_args()
++    kamotsu = args.kamotsu.resolve()
++    all_items = items()
++    wanted = [row for item in all_items for row in item]
++    ok = True
++    if args.backend in ("both", "native"):
++        subprocess.run([kamotsu, "build"], cwd=PACKAGE, check=True, stdout=subprocess.DEVNULL)
++        native = subprocess.run([PACKAGE / "target/debug" / BINARY], cwd=PACKAGE, input=b"", check=True,
++                                stdout=subprocess.PIPE).stdout.decode().splitlines()
++        if compare("native", native, wanted):
++            print(f"native: all {len(wanted)} lines from {len(all_items)} items match")
++        else:
++            ok = False
++    if args.backend in ("both", "interpreter"):
++        ok &= interpreter(kamotsu, all_items)
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/conformance/lengths/Kamotsu.toml b/conformance/lengths/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a2173e06ba0af5b7268598d6cd16b887b4f87ef
+--- /dev/null
++++ b/conformance/lengths/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "keccak_lengths"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++keccak = { path = "../.." }
+diff --git a/conformance/lengths/src/main.mkt b/conformance/lengths/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e660794a51e66da35801fdc8d0bbd88314fbc796
+--- /dev/null
++++ b/conformance/lengths/src/main.mkt
+@@ -0,0 +1,93 @@
++// Items 0 through 300 apply Keccak-f[1600] once to a state seeded by the
++// item number; items 301 through 325 apply Keccak-p[1600] with round counts
++// 0 through 24 to a patterned state. lengths.py recomputes every line.
++
++fn emit(data: &[u8])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < data.len()
++        invariant i <= data.len()
++        decreases data.len() - i
++    {
++        print_uint(data[i] as u64);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++// Two big-endian bytes from standard input, or the default at end of input.
++fn read_index(default: usize) -> usize
++    uses io
++{
++    match read_byte() {
++        Some(high) => match read_byte() {
++            Some(low) => (high as usize) * 256 + (low as usize),
++            None => default,
++        },
++        None => default,
++    }
++}
++
++const TOTAL: usize = 326;
++
++fn lanes_line(lanes: &[u64; 25])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < 25
++        invariant i <= 25
++        decreases 25 - i
++    {
++        print_uint(lanes[i]);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++fn item(n: usize)
++    uses io
++{
++    let mut lanes = [0u64; 25];
++    let mut i: usize = 0;
++    while i < 25
++        invariant i <= 25
++        decreases 25 - i
++    {
++        lanes[i] = (n as u64) *% 0x9e3779b97f4a7c15 +% (i as u64) *% 0x0123456789abcdef;
++        i += 1;
++    }
++    if n <= 300 {
++        keccak::f1600(&mut lanes);
++        lanes_line(&lanes);
++    } else {
++        let ok = keccak::p1600(&mut lanes, n - 301);
++        if ok {
++            lanes_line(&lanes);
++        } else {
++            println();
++        }
++    }
++}
++
++// Standard input may hold two big-endian 16-bit item indices, first and
++// end; without input every item runs. The interpreter's 10,000,000-step
++// limit makes lengths.py run it over short ranges.
++fn main() -> u8
++    uses io
++{
++    let first = read_index(0);
++    let requested = read_index(TOTAL);
++    let end = if requested > TOTAL { TOTAL } else { requested };
++    let mut n = first;
++    while n < end
++        invariant end <= TOTAL
++        decreases end - n
++    {
++        item(n);
++        n += 1;
++    }
++    0
++}
