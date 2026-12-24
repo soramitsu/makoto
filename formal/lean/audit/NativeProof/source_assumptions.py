@@ -89,7 +89,7 @@ ITEMS = {
                                 'assemble_program', 'finish'],
     'makoto-front/src/intrinsics.rs': ['append'],
 }
-SHAPE = '9cd161a7da2c5e7f93aa9f4d40aacb3eb4a51cd4552ed46e53e476055a6244a7'
+SHAPE = '3bc7cec732c0a4314a65ea2ceb7c08eb536a1eff6d4bb93afac8ad388a768141'
 
 # (Lean flag, production text, recognized weakening). Each production text must
 # occur exactly once in the bound source.
