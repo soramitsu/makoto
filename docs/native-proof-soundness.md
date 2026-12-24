@@ -490,6 +490,14 @@ cargo test --locked --offline -p makoto-validate --lib
 cargo test --release --locked --offline -p kamotsu --test stale_index
 ```
 
+## Writes below a payload
+
+Ukehi refused each write below an in-place payload binding with the internal error
+`U0002`, because it asked for the type of the payload record itself. It now raises the
+refinement obligations of the components on the path and skips that record. The change
+depends on the validator repair above. With the older validator, a proved release wrote
+through a null pointer after another index had removed the payload.
+
 ## Pure contract models under profile 4
 
 [Pure contract models](../kotowari/A3-native-linear.md#pure-contract-models)

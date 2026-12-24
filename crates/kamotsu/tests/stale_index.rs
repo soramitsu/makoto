@@ -124,3 +124,25 @@ fn a_payload_is_not_written_after_an_equal_index_may_have_emptied_it() {
         }
     }
 }
+
+#[test]
+fn a_write_through_a_payload_binding_keeps_its_refinements() {
+    for body in [
+        "if 0 < x.v.len() { x.v[0] = 3; }",
+        "x.v = vec_new();",
+        "if j != i && 0 < x.v.len() { x.v[0] = 4; o[j] = None; }",
+    ] {
+        let r = kamotsu_without_lean(payload(body).path(), &["check"]);
+        assert_eq!(r.code, 0, "{body}: {}", r.summary());
+    }
+    // A later statement needs a proof that the payload is still there.
+    let r = kamotsu_without_lean(payload("o[j] = None; if c { x.v = vec_new(); }").path(), &["check"]);
+    assert_eq!(r.code, 1, "{}", r.summary());
+    let open = r.messages_of("K0201");
+    assert!(open.len() == 1 && open[0].contains("(variant)"), "{open:?}");
+    // The invariant of the component below the payload is an obligation of the store.
+    let r = kamotsu_without_lean(payload("x.low.n = 10;").path(), &["check"]);
+    assert_eq!(r.code, 1, "{}", r.summary());
+    let open = r.messages_of("K0201");
+    assert!(open.len() == 1 && open[0].contains("(refinement)") && open[0].contains("this store keeps"), "{open:?}");
+}
