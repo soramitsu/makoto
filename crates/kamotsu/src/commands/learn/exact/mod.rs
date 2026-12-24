@@ -11,6 +11,9 @@ mod explore;
 mod layout;
 mod proof;
 mod request;
+mod warm;
+
+pub(super) use warm::Wide;
 
 pub(super) use evaluate::command as evaluate;
 

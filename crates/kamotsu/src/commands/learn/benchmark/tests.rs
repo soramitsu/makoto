@@ -228,6 +228,131 @@ fn main() {}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn native_per_input_checks_wide_words_and_releases_big_integers() {
+    use num_bigint::BigInt;
+
+    let dir = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Kamotsu.toml"),
+        r#"[package]
+name = "wide_timing"
+version = "0.1.0"
+edition = "2027"
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.mkt"),
+        r#"#[derive(Copy)]
+struct U256 { hi: u128, lo: u128 }
+fn words(x: u64, y: u128, z: i128, v: U256) -> U256 {
+    if x == 18446744073709551615 && z < 0 {
+        U256 { hi: v.hi +% y, lo: v.lo +% 1 }
+    } else { v }
+}
+fn less(x: BigInt) -> BigInt { x - 1 }
+fn more(x: BigUint) -> BigUint { x + 1 }
+fn main() {}
+"#,
+    )
+    .unwrap();
+    let reporter = crate::Reporter::silent();
+    let ctx = crate::commands::Ctx::new(root.to_owned(), &reporter);
+    let pkg = ctx.load().unwrap();
+    let verified = crate::compiler::check(&ctx, &pkg).unwrap();
+    let p = verified.program();
+    let id = |name| FnId(p.fns.iter().position(|f| f.name.name == name).unwrap() as u32);
+    let words = id("words");
+    let Ty::Struct(u256) = p.func(words).ret else {
+        unreachable!()
+    };
+    let wide = |x: u128| Value::int_big(x.into(), IntTy::U128);
+    let pair = |hi, lo| Value::Struct(u256, vec![wide(hi), wide(lo)]);
+    let mut cases = [Case {
+        args: vec![
+            Value::int(i128::from(u64::MAX), IntTy::U64),
+            wide(u128::MAX),
+            Value::int(i128::MIN, IntTy::I128),
+            pair(0, 1 << 127),
+        ],
+        expected_teacher: pair(u128::MAX, (1 << 127) + 1),
+        expected_target: pair(u128::MAX, (1 << 127) + 1),
+    }];
+    measure(p, words, words, &cases, true).unwrap();
+    for wrong in [pair(u128::MAX, 1), pair((1 << 127) - 1, (1 << 127) + 1)] {
+        cases[0].expected_target = wrong;
+        assert!(measure(p, words, words, &cases, true)
+            .unwrap_err()
+            .contains("candidate disagrees with interpreter at benchmark row 0"));
+    }
+    cases[0].args[1] = Value::int_big(BigInt::from(1) << 128, IntTy::U128);
+    assert!(fixture::generate(p, words, words, &cases).is_err());
+
+    // Each call crosses the inline boundary or adds to an existing
+    // magnitude. There must be exactly one live result at a time.
+    let tracking = r#"
+#include <stdlib.h>
+static size_t outstanding, allocations;
+static void *track_calloc(size_t n, size_t size) {
+    void *p = calloc(n, size);
+    if (p && ++outstanding != 1) abort();
+    ++allocations;
+    return p;
+}
+static void track_free(void *p) {
+    if (p && !outstanding--) abort();
+    free(p);
+}
+__attribute__((destructor)) static void verify_frees(void) {
+    if (outstanding || !allocations) abort();
+}
+#define calloc track_calloc
+#define free track_free
+"#;
+    let library =
+        makoto_cgen::emit_library(p, makoto_cgen::Mode::Release, &Default::default(), false)
+            .unwrap();
+    for unsigned in [false, true] {
+        let f = id(if unsigned { "more" } else { "less" });
+        let big = |x| Value::BigInt(Box::new(x), unsigned);
+        let sign = if unsigned { 1i32 } else { -1 };
+        let high = BigInt::from(sign) << 350u32;
+        let edge = if unsigned { i64::MAX } else { i64::MIN };
+        let mut cases = [BigInt::from(edge), &high + 3].map(|x| Case {
+            args: vec![big(x.clone())],
+            expected_teacher: big(&x + sign),
+            expected_target: big(x + sign),
+        });
+        let timed = |cases: &[Case]| {
+            let table = fixture::generate(p, f, f, cases)?;
+            let source = tracking.to_owned()
+                + &library
+                + &table
+                + "\n#define LEARN_PER_INPUT\n"
+                + include_str!("runner.c");
+            search_report(&run_source(&source, &[])?, cases.len())
+        };
+        let report = timed(&cases).unwrap();
+        assert_eq!(report["per_input"].as_array().unwrap().len(), 2);
+        cases[1].expected_target = big(high * 2 + 3 + sign);
+        let error = timed(&cases).unwrap_err();
+        assert!(error.contains("candidate disagrees with interpreter at benchmark row 1"));
+        // A leak on mismatch would abort in verify_frees during exit.
+        assert!(error.contains("exit status: 3"), "{error}");
+        if unsigned {
+            cases[0].args[0] = big((-1).into());
+            assert!(fixture::generate(p, f, f, &cases).is_err());
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn native_vector_results_check_live_bytes_and_release_every_pass() {
     let dir = WorkDir::create(&std::env::temp_dir()).unwrap();
     let root = dir.path();

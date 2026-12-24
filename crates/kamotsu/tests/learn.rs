@@ -6,6 +6,8 @@ mod common;
 mod automatic;
 #[path = "learn/warm_start.rs"]
 mod warm_start;
+#[path = "learn/warm_wide.rs"]
+mod warm_wide;
 #[path = "learn/bit_tree.rs"]
 mod bit_tree;
 #[path = "learn/counts.rs"]

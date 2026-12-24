@@ -122,6 +122,10 @@ impl Layout {
             .collect()
     }
 
+    pub fn result_value(&self, row: &[BigInt]) -> Value {
+        self.result.value(&self.outputs, row)
+    }
+
     pub fn flatten(&self, value: &Value) -> Result<Vec<BigInt>, String> {
         let mut out = Vec::with_capacity(self.outputs.len());
         self.result.flatten(value, &self.outputs, &mut out)?;

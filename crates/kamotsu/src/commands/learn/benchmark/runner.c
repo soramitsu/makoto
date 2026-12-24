@@ -80,12 +80,6 @@ static __attribute__((noinline)) uint64_t learn_run(int side, size_t repeats) {
 #define LEARN_CAP LEARN_CALL_LIMIT
 #define LEARN_MIN_NS 100000
 
-// For a vector result, the fixture releases every owned return before
-// reusing its slot. Keep the last pass alive for the untimed comparison.
-#ifndef LEARN_RELEASE
-#define LEARN_RELEASE() ((void)0)
-#endif
-
 #ifndef LEARN_STATE_EQUAL
 #define LEARN_STATE_EQUAL(i) 1
 #endif
@@ -99,6 +93,18 @@ static size_t learn_index;
 #else
 #define LEARN_BEGIN 0
 #define LEARN_END LEARN_ROWS
+#endif
+
+// Release owned vectors and big integers before reusing their slots.
+// Only the active rows own results. Keep the last pass alive for validation.
+#ifdef LEARN_RELEASE_ROW
+static void learn_release(void) {
+    for (size_t i = LEARN_BEGIN; i < LEARN_END; ++i)
+        LEARN_RELEASE_ROW(i);
+}
+#define LEARN_RELEASE() learn_release()
+#else
+#define LEARN_RELEASE() ((void)0)
 #endif
 
 #define LEARN_BATCH(name, call)                                            \
