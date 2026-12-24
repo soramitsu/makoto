@@ -810,9 +810,12 @@ impl Known<'_> {
                         (Pat::Wild, _)
                         | (Pat::None, V::Option(_, None))
                         | (Pat::Some(None), V::Option(_, Some(_))) => self.fact(body, ev, d + 1),
-                        (Pat::Some(Some(b)), V::Option(_, Some(x)))
-                            if !self.env.contains_key(&b.id) && !self.outer.contains_key(&b.id) =>
-                        {
+                        (Pat::Some(Some(b)), V::Option(_, Some(x))) => {
+                            // This arm applies even when its name is in use here, so
+                            // no later arm may be assumed.
+                            if self.env.contains_key(&b.id) || self.outer.contains_key(&b.id) {
+                                return;
+                            }
                             self.env.insert(b.id, (**x).clone());
                             self.fact(body, ev, d + 1);
                             self.env.remove(&b.id);
@@ -1200,6 +1203,39 @@ mod tests {
             crate::DefinitionBodies::default().evaluate_context(&mut goal);
             assert_eq!(goal.claim == Term::True, fits);
             assert_ne!(goal.claim, Term::False);
+        }
+    }
+
+    #[test]
+    fn an_arm_whose_name_is_in_use_selects_no_later_arm() {
+        let (o, used) = (Bv::new("o"), Bv::new("b"));
+        let (defs, three) = (crate::DefinitionBodies::default(), eq(used.var(), int(3)));
+        for (name, body, rest, holds) in [
+            (used.clone(), Term::True, three.clone(), false),
+            (Bv::new("c"), Term::True, three.clone(), false),
+            (Bv::new("c"), three.clone(), Term::True, true),
+        ] {
+            let some = crate::term::app(Term::Const("some"), vec![int(5)]);
+            let arms = vec![(Pat::Some(Some(name)), body), (Pat::Wild, rest)];
+            let goal = Goal {
+                binders: vec![
+                    binder(&o, Carrier::Option(Box::new(Carrier::Int))),
+                    binder(&used, Carrier::Int),
+                ],
+                hyps: vec![
+                    h(eq(o.var(), some)),
+                    h(Term::Match(Box::new(o.var()), arms)),
+                ],
+                claim: three.clone(),
+            };
+            for evaluate in [
+                crate::DefinitionBodies::evaluate_context,
+                crate::DefinitionBodies::evaluate_encodings,
+            ] {
+                let mut g = goal.clone();
+                evaluate(&defs, &mut g);
+                assert_eq!(g.claim == Term::True, holds, "{:?}", goal.hyps);
+            }
         }
     }
 

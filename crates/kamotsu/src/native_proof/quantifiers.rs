@@ -12,7 +12,9 @@ const MAX_HYPOTHESES: usize = 128;
 /// Ukehi's original binder identity becomes the arbitrary eigenvariable. Check
 /// every earlier premise in its original scope before extending that scope.
 /// Repeated printable names are immaterial and a loose occurrence in an
-/// earlier premise cannot become bound by opening a later universal.
+/// earlier premise cannot become bound by opening a later universal. A premise
+/// can contain a copy of the opened quantifier. That copy gets a new identity,
+/// so nothing learned about the eigenvariable applies inside it.
 pub(super) fn open(goal: &Goal) -> Result<Goal, String> {
     open_with_limit(goal, MAX_HYPOTHESES)
 }
@@ -101,11 +103,15 @@ fn open_with_limit(goal: &Goal, max_hyps: usize) -> Result<Goal, String> {
             _ => unreachable!("only right-introduction nodes enter the prefix"),
         }
     }
-    Ok(Goal {
+    let mut opened = Goal {
         binders,
         hyps,
         claim: claim.clone(),
-    })
+    };
+    if has_universal {
+        opened.separate_identities();
+    }
+    Ok(opened)
 }
 
 #[cfg(test)]
@@ -122,6 +128,46 @@ mod tests {
     }
     fn forall(binder: &Bv, body: Term) -> Term {
         Term::Forall(binder.clone(), Carrier::Int, Box::new(body))
+    }
+
+    #[test]
+    fn a_copy_of_the_opened_quantifier_gets_a_new_identity() {
+        let index = Bv::new("i");
+        let all = forall(&index, le(index.var(), int(7)));
+        let mut source = goal(all.clone());
+        source.hyps.push(Hyp { term: imp(all.clone(), Term::False), origin: String::new() });
+        let opened = open(&source).unwrap();
+        assert_eq!(opened.binders[0].bv.id, index.id);
+        let Term::Infix(Op::Imp, copy, _) = &opened.hyps[0].term else { panic!() };
+        let Term::Forall(new, _, body) = copy.as_ref() else { panic!() };
+        assert_ne!(new.id, index.id);
+        assert_eq!(**body, le(new.var(), int(7)));
+        assert!(!opened.repeats_identity());
+    }
+
+    /// The claim says that every integer is zero. The goal variable with the same
+    /// identity is zero, and that must not prove it.
+    #[test]
+    fn a_goal_that_repeats_an_identity_proves_nothing() {
+        use crate::native_proof::{matrices, witness, Translation};
+        let x = Bv::new("x");
+        let bind = |claim| Goal {
+            binders: vec![GoalBinder { bv: x.clone(), carrier: Carrier::Int, source: String::new() }],
+            hyps: vec![Hyp { term: eq(x.var(), int(0)), origin: String::new() }],
+            claim,
+        };
+        let defs = ukehi::DefinitionBodies::default();
+        for rule in [Translation::PredicateFacts, Translation::Grounded, Translation::Focused, Translation::Contextual] {
+            assert!(matrices(rule, &defs, &bind(forall(&x, eq(x.var(), int(0))))).is_err());
+        }
+        // With an identity of its own the same claim is an ordinary open goal.
+        let mut own = bind(forall(&x, eq(x.var(), int(0))));
+        own.separate_identities();
+        assert!(!own.repeats_identity());
+        for rule in [Translation::PredicateFacts, Translation::Grounded, Translation::Focused, Translation::Contextual] {
+            assert!(witness(rule, &defs, &own).is_err());
+        }
+        assert!(witness(Translation::Focused, &defs, &bind(eq(x.var(), int(0)))).is_ok());
     }
 
     #[test]

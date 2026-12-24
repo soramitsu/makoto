@@ -92,6 +92,7 @@ fn alternatives(b: &GoalBinder, defs: &DefinitionBodies) -> R<Vec<(Option<GoalBi
     Ok(values.into_iter().map(|v| (None, v)).collect())
 }
 fn expand(step: Step, g: &Goal, defs: &DefinitionBodies) -> R<Vec<Goal>> {
+    super::single_scope(g)?;
     let gs = match step {
         Step::By(_) => return Err("leaf used as an inference".into()),
         Step::Guards => {
