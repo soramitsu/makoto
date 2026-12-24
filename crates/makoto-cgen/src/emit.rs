@@ -935,9 +935,19 @@ fn package_component(package: &str) -> String {
     encoded
 }
 
-/// Link name of a function exported from a generated C library.
+/// Link name of a function exported from a generated C library. A method is
+/// `<type>::<method>` in Core. Its type is written like the module, with the length of each
+/// part first. No function name begins with a digit, so the two kinds differ.
 pub fn public_symbol(package: &str, name: &QName) -> String {
-    format!("makoto_{}_{}{}_{}", package_component(package), name.module.len(), name.module, name.name)
+    let mut symbol = format!("makoto_{}_{}{}_", package_component(package), name.module.len(), name.module);
+    let (path, own) = name.name.rsplit_once("::").unwrap_or(("", &name.name));
+    for part in path.split("::").filter(|part| !part.is_empty()) {
+        write!(symbol, "{}{part}", part.len()).expect("String write");
+    }
+    if !path.is_empty() {
+        symbol.push('_');
+    }
+    symbol + own
 }
 
 /// Declare each Core slot independently. Large functions avoid a separate
