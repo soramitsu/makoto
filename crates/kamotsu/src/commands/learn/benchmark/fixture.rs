@@ -3,15 +3,18 @@
 //! syntax enter the harness. Shared owners are materialized as static storage.
 use super::super::rows::Rows;
 use super::{Case, StateCase};
-use makoto_core::{FnId, Func, ParamMode, Program, Ty, TypeDef};
+use makoto_core::{FnId, Func, IntTy, ParamMode, Program, Ty, TypeDef};
 use makoto_interp::Value;
+use num_bigint::{BigInt, Sign};
 use std::fmt::Write;
 
 fn carrier(t: &Ty) -> Result<String, String> {
     Ok(match t {
         Ty::Unit => "mk_unit".into(),
         Ty::Bool => "uint8_t".into(),
-        Ty::Int(i) if !i.is_wide() => format!("uint{}_t", i.bits()),
+        Ty::Int(i) if i.is_wide() => "mk_u128".into(),
+        Ty::Int(i) => format!("uint{}_t", i.bits()),
+        Ty::BigInt | Ty::BigUint => "mk_big".into(),
         Ty::Struct(id) => format!("mk_s{}", id.0),
         Ty::Enum(id) => format!("mk_e{}", id.0),
         Ty::Array(elem, n) => format!("mk_a{n}_{}", carrier(elem)?),
@@ -47,10 +50,9 @@ fn vector_helpers(rows: Rows) -> (String, String) {
             a{path}.len * sizeof(*a{path}.ptr)) != 0)) return 0;"
     );
     let cleanup = format!(
-        "#define LEARN_RELEASE() learn_release()
-        static void learn_release(void) {{
-            for (size_t i = 0; i < LEARN_ROWS; ++i)
-                if ({has_value}learn_results[i]{path}.cap) free(learn_results[i]{path}.ptr);
+        "#define LEARN_RELEASE_ROW(i) learn_release_vector(i)
+        static void learn_release_vector(size_t i) {{
+            if ({has_value}learn_results[i]{path}.cap) free(learn_results[i]{path}.ptr);
         }}"
     );
     (check, cleanup)
@@ -77,7 +79,7 @@ fn emit_check(
     let next = depth + 1;
     match t {
         Ty::Unit | Ty::Array(_, 0) => {}
-        Ty::Bool | Ty::Int(_) if !matches!(t, Ty::Int(i) if i.is_wide()) => {
+        Ty::Bool | Ty::Int(_) => {
             writeln!(code, "if (a{path} != b{path}) return 0;").unwrap();
         }
         Ty::Array(elem, n) => {
@@ -125,23 +127,68 @@ struct Storage<'a> {
     cells: usize,
 }
 
+fn wide_literal(bits: u128) -> String {
+    let hi = bits >> 64;
+    let lo = bits & u128::from(u64::MAX);
+    format!("(((mk_u128)UINT64_C({hi}) << 64) | UINT64_C({lo}))")
+}
+
 impl Storage<'_> {
+    const MAX_CELLS: usize = 1 << 20;
+
+    // Match makoto-cgen's bigint.h. Word-sized values are inline, including
+    // INT64_MIN. Larger literals have immutable limbs and a zero reference
+    // count, so calls can borrow them repeatedly without allocating.
+    fn big_literal(&mut self, x: &BigInt) -> Result<String, String> {
+        if let Ok(word) = i64::try_from(x) {
+            return Ok(if word == i64::MIN {
+                "{.small=INT64_MIN}".into()
+            } else {
+                format!("{{.small=INT64_C({word})}}")
+            });
+        }
+        let limbs = x.iter_u64_digits();
+        let len = limbs.len();
+        if len > Self::MAX_CELLS - self.cells {
+            return Err("native benchmark fixture exceeds the storage limit".into());
+        }
+        self.cells += len;
+        let name = format!("learn_big{}", self.cells);
+        write!(self.globals, "static const uint64_t {name}_limbs[] = {{").unwrap();
+        for limb in limbs {
+            write!(self.globals, "UINT64_C({limb}),").unwrap();
+        }
+        writeln!(
+            self.globals,
+            "}};\nstatic struct mk_big_value {name} = {{0,{len},{name}_limbs}};"
+        )
+        .unwrap();
+        let sign = if x.sign() == Sign::Minus { -1 } else { 1 };
+        Ok(format!("{{.small={sign},.p=&{name}}}"))
+    }
+
     fn literal(&mut self, ty: &Ty, value: &Value, depth: usize) -> Result<String, String> {
         self.cells += 1;
-        if self.cells > (1 << 20) || depth > 384 {
+        if self.cells > Self::MAX_CELLS || depth > 384 {
             return Err("native benchmark fixture exceeds the storage or nesting limit".into());
         }
         let next = depth + 1;
         match (ty, value) {
             (Ty::Unit, Value::Unit) => Ok("{0}".into()),
             (Ty::Bool, Value::Bool(b)) => Ok(u8::from(*b).to_string()),
-            (Ty::Int(i), Value::Int(x, t))
-                if i == t && !i.is_wide() && ((*i).min()..=(*i).max()).contains(x) =>
-            {
+            (Ty::Int(i), Value::Int(x, t)) if i == t && i.contains(*x) => {
                 // Signed inputs use the unsigned bit pattern in generated C.
+                if i.is_wide() {
+                    return Ok(wide_literal(*x as u128));
+                }
                 let bits = (*x as u128) & ((1u128 << i.bits()) - 1);
                 Ok(format!("UINT64_C({bits})"))
             }
+            (Ty::Int(IntTy::U128), Value::Big(x, IntTy::U128)) => u128::try_from(&**x)
+                .map(wide_literal)
+                .map_err(|_| "native benchmark value out of range for u128".into()),
+            (Ty::BigInt, Value::BigInt(x, false)) => self.big_literal(x),
+            (Ty::BigUint, Value::BigInt(x, true)) if x.sign() != Sign::Minus => self.big_literal(x),
             (Ty::Struct(t), Value::Struct(u, xs)) if t == u => {
                 let TypeDef::Struct(record) = self.p.ty(*t) else {
                     return Err("expected a record".into());
@@ -400,6 +447,10 @@ fn generate_rows<'a>(
     let ret = carrier(&a.ret)?;
     let (eq, cleanup) = match vector {
         Some(v) => vector_helpers(v),
+        None if !state && !refinement && matches!(a.ret, Ty::BigInt | Ty::BigUint) => (
+            "if (mk_big_cmp(a, b) != 0) return 0;".into(),
+            "#define LEARN_RELEASE_ROW(i) mk_big_release(learn_results[i])".into(),
+        ),
         None => (result_check(p, &a.ret, "")?, String::new()),
     };
     let mut storage = Storage {

@@ -526,7 +526,13 @@ pub fn parallel<T: Send>(n: usize, jobs: usize, selected: &(dyn Fn(usize) -> boo
     let results: Mutex<Vec<Option<T>>> = Mutex::new((0..n).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1).min(n.max(1)) {
-            s.spawn(|| loop {
+            // The linked std::uint proofs can exceed the default worker
+            // stack in unoptimized builds. Preserve explicit host settings.
+            let mut worker = std::thread::Builder::new();
+            if cfg!(debug_assertions) && std::env::var_os("RUST_MIN_STACK").is_none() {
+                worker = worker.stack_size(16 * 1024 * 1024);
+            }
+            worker.spawn_scoped(s, || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= n {
                     break;
@@ -538,7 +544,7 @@ pub fn parallel<T: Send>(n: usize, jobs: usize, selected: &(dyn Fn(usize) -> boo
                 if let Ok(mut v) = results.lock() {
                     v[i] = Some(r);
                 }
-            });
+            }).expect("failed to start a proof worker");
         }
     });
     results.into_inner().unwrap_or_default()

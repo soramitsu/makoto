@@ -3,8 +3,8 @@
 //! The normal checker must admit each proposal, including its initial state.
 use makoto_base::FileId;
 use makoto_syntax::ast::{
-    BinaryOp, BorrowKind, CastKind, ClauseKind, Expr, ExprKind, FileRole, ItemKind, Param,
-    StmtKind, TypeKind,
+    BinaryOp, BorrowKind, CastKind, ClauseKind, Expr, ExprKind, File, FileRole, ItemKind, Param,
+    Path, StmtKind, TypeKind,
 };
 use makoto_syntax::lexer::{lex, Kw, Punct, TokenKind};
 use std::ops::Range;
@@ -54,6 +54,42 @@ fn variable(expr: &Expr) -> Option<&str> {
     }
 }
 
+// Path equality includes source spans. Compare the names of the built-in
+// ordered types when matching a candidate to a bound in its invariant.
+fn ordered_integer(kind: &TypeKind) -> Option<&str> {
+    match kind {
+        TypeKind::Int(ty) => Some(ty.as_str()),
+        TypeKind::Path(path)
+            if path.prefix.is_none() && matches!(path.name.name.as_str(), "BigInt" | "BigUint") =>
+        {
+            Some(&path.name.name)
+        }
+        _ => None,
+    }
+}
+
+fn uint_path(path: &Path) -> bool {
+    path.prefix
+        .as_ref()
+        .is_none_or(|module| matches!(module.name.as_str(), "uint" | "std::uint"))
+}
+
+// The checked Core signature establishes the identity of the U256 type.
+fn is_u256(kind: &TypeKind) -> bool {
+    matches!(kind, TypeKind::Path(path) if path.name.name == "U256" && uint_path(path))
+}
+
+fn uint_lt(path: &Path, file: &File) -> bool {
+    path.name.name == "lt"
+        && uint_path(path)
+        && (path.prefix.is_some()
+            || file.items.iter().any(|item| {
+                matches!(&item.kind, ItemKind::Use(u)
+                    if matches!(u.module.name.as_str(), "uint" | "std::uint")
+                    && u.names().iter().any(|name| name.name == "lt"))
+            }))
+}
+
 fn parameter(expr: &Expr, params: &[Param]) -> Option<String> {
     // A checked cast preserves the parameter value. A wrapping cast could
     // change the stopping threshold.
@@ -80,6 +116,7 @@ fn reads_candidate(expr: &Expr, candidate: &str) -> Option<bool> {
     Some(match &unparen(expr).kind {
         ExprKind::Path(path) => path.prefix.is_none() && path.name.name == candidate,
         ExprKind::Int(_) | ExprKind::IntBound { .. } | ExprKind::Bool(_) => false,
+        ExprKind::Field { base, .. } => reads(base)?,
         ExprKind::Cast { expr, .. } | ExprKind::Unary { operand: expr, .. } => reads(expr)?,
         ExprKind::Binary { lhs, rhs, .. } => reads(lhs)? | reads(rhs)?,
         ExprKind::Call(call) => {
@@ -120,10 +157,11 @@ impl Loop {
             .ok_or("warm start requires an integer result")?;
         // By-value parameters are immutable in Makoto. Excluding references
         // keeps the threshold fixed even if the search mutates other locals.
-        if !matches!(result.kind, TypeKind::Int(_))
+        let integer = |ty: &TypeKind| ordered_integer(ty).is_some() || is_u256(ty);
+        if !integer(&result.kind)
             || f.params
                 .iter()
-                .any(|param| param.ghost.is_some() || !matches!(param.ty.kind, TypeKind::Int(_)))
+                .any(|param| param.ghost.is_some() || !integer(&param.ty.kind))
         {
             return Err(
                 "warm start requires by-value integer parameters and an integer result".into(),
@@ -178,15 +216,24 @@ impl Loop {
         }
 
         let cond = &loop_.cond;
-        let guard_error = "warm start expects a while guard comparing the candidate's score and a target parameter with > or <";
-        let ExprKind::Binary {
-            op: BinaryOp::Gt | BinaryOp::Lt,
-            lhs,
-            rhs,
-            ..
-        } = &unparen(cond).kind
-        else {
-            return Err(guard_error.into());
+        let guard_error = "warm start expects a while guard comparing the candidate's score and a target parameter with >, < or uint::lt";
+        let (lhs, rhs) = match &unparen(cond).kind {
+            ExprKind::Binary {
+                op: BinaryOp::Gt | BinaryOp::Lt,
+                lhs,
+                rhs,
+                ..
+            } => (lhs.as_ref(), rhs.as_ref()),
+            ExprKind::Call(call) if call.generics.is_none() && uint_lt(&call.callee, &file) => {
+                let [a, b] = call.args.as_slice() else {
+                    return Err(guard_error.into());
+                };
+                if a.borrow.is_some() || b.borrow.is_some() {
+                    return Err(guard_error.into());
+                }
+                (&a.expr, &b.expr)
+            }
+            _ => return Err(guard_error.into()),
         };
         let target = [(lhs, rhs), (rhs, lhs)]
             .into_iter()
@@ -198,7 +245,7 @@ impl Loop {
 
         // A frequent admission condition for e.g. unsigned input - candidate
         // is candidate <= input. Project only onto parameters of the same
-        // machine type, never copy arbitrary spec arithmetic into the program.
+        // ordered scalar type. U256 is a struct without a > operator.
         let mut projection = String::new();
         for clause in &loop_.clauses {
             let ClauseKind::Invariant(inv) = &clause.kind else {
@@ -222,10 +269,11 @@ impl Loop {
             } else {
                 continue;
             };
-            if f.params
-                .iter()
-                .any(|p| p.name.name == bound && p.ty.kind == result.kind)
-            {
+            if ordered_integer(&result.kind).is_some_and(|ty| {
+                f.params
+                    .iter()
+                    .any(|p| p.name.name == bound && ordered_integer(&p.ty.kind) == Some(ty))
+            }) {
                 projection.push_str(&format!(
                     "\n    if {low} > {high} {{ {candidate} = {bound}; }}"
                 ));
@@ -361,6 +409,75 @@ mod tests {
         let search = Loop::parse(&source, "y").unwrap();
         assert_eq!(search.target, "target");
         assert_eq!(search.candidate, "c");
+    }
+
+    #[test]
+    fn projects_only_onto_the_same_ordered_integer_type() {
+        for ty in ["u64", "u128", "BigInt", "BigUint"] {
+            let source = format!(
+                "pub fn y(input: {ty}, target: {ty}) -> {ty} {{
+                    let mut c = input;
+                    while c > target invariant c <= input decreases c - target {{
+                        c = c - 1;
+                    }}
+                    c
+                }}"
+            );
+            let search = Loop::parse(&source, "y").unwrap();
+            assert_eq!(search.target, "target");
+            assert_eq!(search.projection, "\n    if c > input { c = input; }");
+            let mixed = source.replace(&format!("input: {ty}"), "input: u32");
+            assert!(Loop::parse(&mixed, "y").unwrap().projection.is_empty());
+        }
+    }
+
+    #[test]
+    fn preserves_uint_comparisons_and_word_reads() {
+        let source = r#"use std::uint;
+            pub fn y(input: uint::U256, target: uint::U256) -> uint::U256 {
+                let mut c = input;
+                while uint::lt(target, objective(input, c))
+                    invariant uint::value(c) <= uint::value(input)
+                    decreases c.hi + c.lo
+                {
+                    c = target;
+                }
+                c
+            }"#;
+        for source in [
+            source.to_owned(),
+            source.replace("uint::", "std::uint::"),
+            source
+                .replace("uint::", "")
+                .replace("use std::uint;", "use std::uint::{U256, lt, value};"),
+            source.replace("target, objective(input, c)", "c, target"),
+            source
+                .replace("target: uint::U256", "target: u128")
+                .replace("uint::lt(target, objective(input, c))", "c.lo > target"),
+        ] {
+            let search = Loop::parse(&source, "y").unwrap();
+            assert_eq!(search.target, "target");
+            assert!(search.projection.is_empty());
+            for strategy in search.strategies() {
+                let body = search.body("seed", strategy);
+                assert!(body.contains(&format!("while {}", search.guard)));
+                assert!(body.contains("seed(input, target)"));
+                assert!(!body.contains("if c > input"));
+                let output = format!("{} {body}", search.signature("y_fast"));
+                let (_, errors) = makoto_syntax::parse_file(FileId(0), FileRole::Impl, &output);
+                assert!(!errors.has_errors(), "{output}");
+            }
+        }
+        for bad in [
+            source.replace("uint::lt", "custom::lt"),
+            source.replace("uint::lt", "lt"),
+            source.replace("uint::lt", "uint::other"),
+            source.replace("target, objective", "&mut target, objective"),
+            source.replace("objective(input, c)", "objective(input, &mut c)"),
+            source.replace("target, objective", "uint::MAX, objective"),
+        ] {
+            assert!(Loop::parse(&bad, "y").is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 mod rewrite;
 
 use super::data::{self, Measurements, Observations};
+use super::exact::Wide;
 use super::numeric::Numeric;
 use super::options::Task;
 use super::shape::Shape;
@@ -18,16 +19,28 @@ pub(super) struct WarmStart {
     search: Loop,
     strategies: Vec<Strategy>,
     helper: QName,
-    seed: Numeric,
+    seed: Seed,
+    selection: Vec<usize>,
+}
+
+enum Seed {
+    Small(Box<Small>),
+    Wide(Box<Wide>),
+}
+
+struct Small {
+    model: Numeric,
     data: Observations,
     baseline: Measurements,
-    selection: Vec<usize>,
 }
 
 // Sampling produces sorted rows, and an adaptive acquisition can instead
 // put all the extreme cases first. Shuffle before reserving one fifth for
 // selection. Keep the same cases for Core counts and paired native timing.
-fn selection_rows(count: usize) -> Vec<usize> {
+pub(super) fn selection_rows(count: usize) -> Result<Vec<usize>, String> {
+    if count < 2 {
+        return Err("--warm-start needs at least two distinct observations".into());
+    }
     let mut state = 43;
     let mut indices: Vec<_> = (0..count).collect();
     let n = count.div_ceil(5).min(256);
@@ -37,7 +50,7 @@ fn selection_rows(count: usize) -> Vec<usize> {
     }
     indices.truncate(n);
     indices.sort_unstable();
-    indices
+    Ok(indices)
 }
 
 impl WarmStart {
@@ -47,15 +60,6 @@ impl WarmStart {
         root: &graph::Node,
         options: &Options,
     ) -> Result<Self, String> {
-        let Task::Approx {
-            sampling,
-            probes,
-            architecture,
-            ..
-        } = &options.task
-        else {
-            return Err("--warm-start requires numeric fitting".into());
-        };
         let item = &p.func(teacher).name;
         let path = format!("src/{}.mkt", item.module);
         let source = std::str::from_utf8(
@@ -71,36 +75,26 @@ impl WarmStart {
             helper.name.push('_');
         }
 
-        let shape = Shape::with_inputs(p, teacher, teacher, None)?;
-        let mut data = Observations::new(&shape.inputs(), sampling)?;
-        let baseline = data.acquire(
-            p,
-            teacher,
-            &shape,
-            *probes,
-            architecture.unwrap_or(Architecture::Auto),
-            None,
-        )?;
-        if data.rows.len() < 2 {
-            return Err("--warm-start needs at least two distinct observations".into());
-        }
-        let selection = selection_rows(data.rows.len());
-        let (inputs, labels) = data
-            .rows
-            .iter()
-            .zip(&baseline.labels)
-            .enumerate()
-            .filter(|(i, _)| selection.binary_search(i).is_err())
-            .map(|(_, (x, y))| (x.clone(), y.clone()))
-            .unzip();
-        let seed = Numeric::from_examples(shape, inputs, labels, &options.task)?;
+        let (seed, selection) = if Wide::applies(p, teacher)? {
+            Shape::check_signature(p, teacher, teacher)?;
+            let (wide, selection) = Wide::train(
+                p,
+                teacher,
+                source,
+                &helper.name,
+                root.manifest.language.is_02(),
+                options,
+            )?;
+            (Seed::Wide(Box::new(wide)), selection)
+        } else {
+            let (small, selection) = Small::train(p, teacher, options)?;
+            (Seed::Small(Box::new(small)), selection)
+        };
         Ok(Self {
             search,
             strategies,
             helper,
             seed,
-            data,
-            baseline,
             selection,
         })
     }
@@ -108,8 +102,11 @@ impl WarmStart {
     // Each entry is [seed rank, rewrite strategy]. Try all strategies for
     // a rank together so a rejected loop entry can still use guarded replay.
     pub(super) fn choices(&self) -> Vec<Vec<usize>> {
-        self.seed
-            .seed_ranks()
+        let ranks = match &self.seed {
+            Seed::Small(s) => s.model.seed_ranks(),
+            Seed::Wide(w) => (0..w.len()).collect(),
+        };
+        ranks
             .into_iter()
             .flat_map(|rank| (0..self.strategies.len()).map(move |s| vec![rank, s]))
             .collect()
@@ -126,33 +123,48 @@ impl WarmStart {
 
     pub(super) fn helper(&self, choice: &[usize]) -> Result<String, String> {
         let signature = self.search.signature(&self.helper.name);
-        let body = self.seed.body(&self.search.params, &choice[..1], false)?;
+        let body = match &self.seed {
+            Seed::Small(s) => s.model.body(&self.search.params, &choice[..1], false)?,
+            Seed::Wide(w) => w.body(choice[0]),
+        };
         Ok(format!("{signature} {body}"))
     }
 
     pub(super) fn model(&self, choice: &[usize]) -> Json {
+        let seed = match &self.seed {
+            Seed::Small(s) => s.model.model(&choice[..1]),
+            Seed::Wide(w) => w.model(choice[0]),
+        };
         json!({
             "family": "warm-start", "predictor": self.helper.to_string(),
             "candidate": self.search.candidate, "target": self.search.target,
             "guard": self.search.guard, "strategy": self.strategy(choice),
-            "seed": self.seed.model(&choice[..1])
+            "seed": seed
         })
     }
 
     pub(super) fn benchmark_inputs(&self) -> Vec<Vec<Value>> {
         self.selection
             .iter()
-            .map(|&i| self.data.arguments(self.seed.shape(), i))
+            .map(|&i| match &self.seed {
+                Seed::Small(s) => s.data.arguments(s.model.shape(), i),
+                Seed::Wide(w) => w.arguments(i),
+            })
             .collect()
     }
 
     pub(super) fn benchmark_results(&self, p: &Program, teacher: FnId) -> Vec<Value> {
-        let Ty::Int(ty) = p.func(teacher).ret else {
-            unreachable!("checked scalar result")
-        };
         self.selection
             .iter()
-            .map(|&i| Value::int(self.baseline.labels[i][0].into(), ty))
+            .map(|&i| match &self.seed {
+                Seed::Small(s) => {
+                    let Ty::Int(ty) = p.func(teacher).ret else {
+                        unreachable!("checked scalar result")
+                    };
+                    Value::int(s.baseline.labels[i][0].into(), ty)
+                }
+                Seed::Wide(w) => w.result(i),
+            })
             .collect()
     }
 
@@ -165,30 +177,106 @@ impl WarmStart {
         // The numeric error budget applies to the private seed alone.
         // Successful searches can legally return different candidates.
         let predictor = fit::measurable(p, &self.helper)?;
-        let seed = self.seed.validate(p, predictor, &choice[..1])?;
-        let actual = data::evaluate(p, target, self.seed.shape(), &self.data)?;
+        let (mut report, selected) = match &self.seed {
+            Seed::Small(s) => {
+                let seed = s.model.validate(p, predictor, &choice[..1])?;
+                let actual = data::evaluate(p, target, s.model.shape(), &s.data)?;
+                let rows = self
+                    .selection
+                    .iter()
+                    .map(|&i| Selection {
+                        input: json!(s.data.rows[i]),
+                        teacher: json!(s.baseline.labels[i][0]),
+                        result: json!(actual.labels[i][0]),
+                        before: s.baseline.steps[i],
+                        after: actual.steps[i],
+                    })
+                    .collect();
+                (
+                    json!({"inputs": s.data.rows.len(), "sampling": s.data.mode,
+                    "probes": s.baseline.probes, "seed": seed}),
+                    rows,
+                )
+            }
+            Seed::Wide(w) => w.validate(p, predictor, target, choice[0], &self.selection)?,
+        };
         let mut teacher_steps = 0;
         let mut candidate_steps = 0;
         let mut faster = 0;
         let mut slower = 0;
         let mut rows = Vec::new();
-        for &i in &self.selection {
-            let before = self.baseline.steps[i];
-            let after = actual.steps[i];
+        for Selection {
+            input,
+            teacher,
+            result,
+            before,
+            after,
+        } in selected
+        {
             teacher_steps += before;
             candidate_steps += after;
             faster += usize::from(after < before);
             slower += usize::from(after > before);
             rows.push(json!({
-                "input": self.data.rows[i], "teacher": self.baseline.labels[i][0],
-                "result": actual.labels[i][0], "teacher_steps": before, "candidate_steps": after
+                "input": input, "teacher": teacher,
+                "result": result, "teacher_steps": before, "candidate_steps": after
             }));
         }
-        Ok(json!({
-            "inputs": self.data.rows.len(), "sampling": self.data.mode,
-            "probes": self.baseline.probes, "seed": seed,
-            "selection_rows": rows, "faster": faster, "slower": slower,
-            "teacher_steps": teacher_steps, "candidate_steps": candidate_steps
-        }))
+        report["selection_rows"] = json!(rows);
+        report["faster"] = json!(faster);
+        report["slower"] = json!(slower);
+        report["teacher_steps"] = json!(teacher_steps);
+        report["candidate_steps"] = json!(candidate_steps);
+        Ok(report)
+    }
+}
+
+pub(super) struct Selection {
+    pub input: Json,
+    pub teacher: Json,
+    pub result: Json,
+    pub before: u64,
+    pub after: u64,
+}
+
+impl Small {
+    fn train(p: &Program, teacher: FnId, options: &Options) -> Result<(Self, Vec<usize>), String> {
+        let Task::Approx {
+            sampling,
+            probes,
+            architecture,
+            ..
+        } = &options.task
+        else {
+            return Err("--warm-start requires numeric fitting".into());
+        };
+        let shape = Shape::with_inputs(p, teacher, teacher, None)?;
+        let mut data = Observations::new(&shape.inputs(), sampling)?;
+        let baseline = data.acquire(
+            p,
+            teacher,
+            &shape,
+            *probes,
+            architecture.unwrap_or(Architecture::Auto),
+            None,
+        )?;
+        let selection = selection_rows(data.rows.len())?;
+        let (inputs, labels) = data
+            .rows
+            .iter()
+            .zip(&baseline.labels)
+            .enumerate()
+            .filter(|(i, _)| selection.binary_search(i).is_err())
+            .map(|(_, (x, y))| (x.clone(), y.clone()))
+            .unzip();
+        let seed = Numeric::from_examples(shape, inputs, labels, &options.task)?;
+        Ok((
+            Self {
+                model: seed,
+                data,
+                baseline,
+            },
+            selection,
+        ))
     }
 }

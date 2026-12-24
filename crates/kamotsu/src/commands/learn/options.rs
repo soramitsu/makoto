@@ -79,6 +79,9 @@ pub struct Options {
     pub(super) induce: bool,
     pub(super) learn_memory: bool,
     pub(super) warm_start: bool,
+    // The fixed-width fitter uses Task::max_error. Wide seeds have no
+    // implicit bound and an explicit limit may exceed a machine word.
+    pub(super) warm_error: Option<num_bigint::BigInt>,
     pub(super) out: Option<PathBuf>,
     // None defers the default until the input representation is known.
     pub(super) native: Option<bool>,
@@ -212,6 +215,7 @@ impl Options {
         let mut equivalence = None;
         let mut policy = None;
         let mut warm_start = false;
+        let mut warm_error = None;
         let mut it = args.iter().map(String::as_str);
         while let Some(flag) = it.next() {
             if flag == "--warm-start" {
@@ -244,11 +248,19 @@ impl Options {
                 "--as" if target.is_none() => target = Some(qualified(value)?),
                 "--out" if out.is_none() => out = Some(value.into()),
                 "--max-error" if limit.is_none() && keys.is_none() => {
-                    limit = Some(
-                        value
-                            .parse::<u32>()
-                            .map_err(|_| "--max-error takes a nonnegative u32")?,
-                    );
+                    if args.iter().any(|arg| arg == "--warm-start") {
+                        let n = decimal(value)
+                            .filter(|n| n.sign() != num_bigint::Sign::Minus)
+                            .ok_or("--max-error takes a nonnegative decimal integer")?;
+                        limit = Some(u32::try_from(&n).unwrap_or(u32::MAX));
+                        warm_error = Some(n);
+                    } else {
+                        limit = Some(
+                            value
+                                .parse::<u32>()
+                                .map_err(|_| "--max-error takes a nonnegative u32")?,
+                        );
+                    }
                 }
                 "--keys" if keys.is_none() && limit.is_none() => keys = Some(PathBuf::from(value)),
                 "--samples" if sampling.is_none() => {
@@ -558,6 +570,7 @@ impl Options {
             induce: policy == Some("--induce"),
             learn_memory: policy == Some("--learn-memory"),
             warm_start,
+            warm_error,
             native,
             equivalence,
             out,
