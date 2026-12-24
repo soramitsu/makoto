@@ -3,7 +3,7 @@
 Commit `8a5d4c6` pinned 14 experiments on local branches in separate
 library repositories. The [study manifest](sources.toml) records those
 commit IDs in comments and keeps their original source digests. Each patch
-reconstructs that exact tree from a [public library pin](../../sources.toml).
+reconstructs that exact tree from a [public library commit](../../export-sources.toml).
 
 With Python 3.11 or newer, run these commands from the Makoto root.
 The HKDF example exports HMAC and SHA-2 alongside it.

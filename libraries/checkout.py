@@ -15,6 +15,8 @@ import tempfile
 import time
 import tomllib
 
+EXPORT_SOURCES = "export-sources.toml"
+
 
 def git(directory, *args):
     """Keep inspection read-only, including Git's optional index refresh."""
@@ -111,11 +113,11 @@ def closure_digest(digests):
     return digest.hexdigest()
 
 
-def load_sources(root):
-    sources = tomllib.loads(regular_file(root, "sources.toml").read_text(encoding="utf-8"))
+def load_sources(root, manifest="sources.toml"):
+    sources = tomllib.loads(regular_file(root, manifest).read_text(encoding="utf-8"))
     packages = sources.get("libraries")
     if not isinstance(packages, dict) or not packages:
-        raise ValueError("expected library pins in sources.toml")
+        raise ValueError(f"expected library pins in {manifest}")
     for name, pin in packages.items():
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name):
             raise ValueError(f"invalid package name {name!r}")
@@ -127,6 +129,27 @@ def load_sources(root):
             if not re.fullmatch(f"[0-9a-f]{{{size}}}", pin[key]):
                 raise ValueError(f"invalid {key} for {name}")
     return packages
+
+
+def load_export_sources(root):
+    """Return the commits that the reviewed exports and the studies start from."""
+    return load_sources(root, EXPORT_SOURCES)
+
+
+def has_commit(directory, revision):
+    try:
+        git(directory, "cat-file", "-e", revision + "^{commit}")
+    except ValueError:
+        return False
+    return True
+
+
+def fetch_export_commit(root, directory, name):
+    """Exports read an older commit than the checkout once its pin has moved."""
+    if (root / EXPORT_SOURCES).exists():
+        pin = load_export_sources(root).get(name)
+        if pin and not has_commit(directory, pin["revision"]):
+            fetch_revision(directory, pin["revision"])
 
 
 def verify(directory, name, pin):
@@ -152,6 +175,8 @@ def checkout(root, name, pin, check):
     destination = root / name
     if destination.exists() or destination.is_symlink():
         verify(destination, name, pin)
+        if not check:
+            fetch_export_commit(root, destination, name)
         return
     if check:
         raise ValueError("checkout missing")
@@ -166,6 +191,7 @@ def checkout(root, name, pin, check):
         fetch_revision(staged, pin["revision"])
         git(staged, "checkout", "--detach", pin["revision"])
         verify(staged, name, pin)
+        fetch_export_commit(root, staged, name)
         if destination.exists() or destination.is_symlink():
             raise ValueError(f"checkout appeared during download at {destination}")
         staged.rename(destination)
@@ -201,6 +227,8 @@ def export_package(root, destination, name, pin, overlay):
     repo = root / name
     if repo.is_symlink() or not (repo / ".git").exists():
         raise ValueError(f"missing {name} repository, run checkout.py first")
+    if not has_commit(repo, pin["revision"]):
+        raise ValueError(f"{name} lacks export commit {pin['revision']}, run checkout.py first")
     archive = git(repo, "archive", "--format=tar", pin["revision"])
     out = destination / name
     out.mkdir()
@@ -321,7 +349,8 @@ def main():
         patches = release_patches(root, packages, services=services)
         if args.export_release or args.export_services:
             name, dest = args.export_release or args.export_services
-            digests = export_catalog(root, packages, patches, name, Path(dest), services=services)
+            digests = export_catalog(root, load_export_sources(root), patches, name, Path(dest),
+                                     services=services)
             for item, digest in digests.items():
                 print(f"{item} {digest} exported")
             return 0

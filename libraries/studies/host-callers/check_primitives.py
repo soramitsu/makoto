@@ -169,7 +169,7 @@ def main():
             source = args.source.resolve()
         else:
             source = work / "pinned"
-            pins = checkout.load_sources(LIBRARIES)
+            pins = checkout.load_export_sources(LIBRARIES)
             catalog = checkout.release_patches(LIBRARIES, pins)
             trial = checkout.release_patches(HERE, pins)
             require(not catalog.keys() & trial.keys(), "Trial replaces an existing catalog patch")

@@ -1,0 +1,246 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..79015035e8e2dd6e1dbc1de875975ff6afffd72f
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,131 @@
++# percent_encoding: native-check port notes
++
++Pin `74215fa8`. Branch `fix/native-check`. No catalog patch existed.
++Cumulative diff: `../patches/percent_encoding-74215fa8-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package percent_encoding check` | passed: 781 obligations (makoto-linear/3), 22 functions, 13 spec functions, 10 lemmas, 22 examples |
++| native | `$K --package percent_encoding test --native` | 25 agree with the interpreter, 0 disagree, exit 0 |
++| Python conformance | `/opt/homebrew/bin/python3.12 -B percent_encoding/conformance/python_compare.py` | 27,561 calls agree with Python 3.12.16 `urllib.parse`, 0 mismatches |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `non_alphanumeric`, `encode`, `decode` |
++
++At the pin (with the patched `hex`), `check` failed with 21 open
++obligations in this package (size and position invariants, refusal
++postconditions, the known-answer asserts of all three tests) and the
++public-function policy needed 22 examples (11 public functions, none had
++one).
++
++## Public API (unchanged signatures)
++
++`AsciiSet` (now private `members: [u8; 128]`), `empty`, `controls`,
++`non_alphanumeric`, `add(set, byte)` and `remove(set, byte)` (`byte <
++128`), `union`, `complement`, `encoded_len(input, set) -> Option<usize>`,
++`encode(input, set, output) -> Option<usize>`, `decoded_len(input) ->
++usize`, `decode(input, output) -> Option<usize>`.
++
++Public spec functions used by the contracts: `escapes(set, byte)` (every
++byte >= 128 and each member), `encoded_size(input, set, n)`,
++`placed`/`encodes` (where each input byte lands: itself, or `%HH` with
++uppercase digits), `escape_value(input, i)` (a complete `%HH` in either
++case, or -1), `source(input, j)` (the input offset that yields decoded byte
++`j`), `decoded_size(input, s, r)`, `output_byte`, `decodes`.
++
++## What is proved
++
++* Sets: each constructor and edit states membership of all 256 byte values
++  exactly (`forall b in 0..256: escapes(result, b) == ..`).
++* `encoded_len` is the exact size, and `None` means that size exceeds
++  `usize::MAX`; `encode` returns `Some(n)` with
++  `n == encoded_size(..)`, the encoding of every input byte at its offset
++  (`encodes`), and the unused suffix unchanged; `None` leaves the output
++  unchanged and means it is too small.
++* `decoded_len` is `decoded_size(input, 0, input.len())`, with `len/3 <=
++  result <= len`; `decode` returns `Some(n)` with that size and every
++  decoded byte (`decodes`: byte `j` comes from offset `source(input, j)`,
++  a complete escape decodes once, anything else is copied), and the suffix
++  unchanged; `None` leaves the output unchanged and means it is too small.
++* The three tests keep every known answer (the UTF-8 round trip, the
++  malformed stream, the refusals), proved with explicit size and position
++  ladders.
++
++## What changed against the pin and why
++
++* `AsciiSet` was two `u64` bit masks; membership through `1u64 << (byte %
++  64)` could not be related to the specification. It is now a 128-cell
++  array (`members[b] != 0`), and the constructors are loops with exact
++  invariants. The sets are internal; nothing outside this package used the
++  fields.
++* `escape_at` used `hex::decode` on a two-byte pair, whose `match` result
++  callers could not use (K0207). It now decodes the two digits locally and
++  returns a scalar (`< 256` for a byte, `256` for none). The `hex`
++  dependency is gone from `Kamotsu.toml`.
++* Encoding writes through two small helpers (`put_escape`, `put_plain`)
++  whose contracts extend the recursive `encodes` predicate; decoding
++  through `put_decoded` extending `decodes`. Quantified "every earlier byte
++  is still in place" invariants did not survive three writes per step; the
++  recursive predicate plus one frame lemma (`keep_encoded`, `keep_decoded`)
++  does.
++* The decoded size is counted with an explicit remaining-length argument
++  (`decoded_size(input, s, r)`, `decreases r`); makoto-linear/3 refused the
++  measure `input.len() + 3 - s` (K0207, unsupported recursive measure).
++* `src/percent_encoding.proof.mkt` (new): one-step lemmas (`size_step`,
++  `width_cases`, `source_step`, `size_from`), `size_grows`,
++  `decoded_nonnegative`, the frame lemmas and `placed_at`/`decoded_at` for
++  reading single positions out of the recursive predicates.
++* 22 examples, using constant sets (`EMPTY`, `FULL`, `ONLY_THREE`,
++  `CONTROLS`, `NON_ALPHANUMERIC`) because an example cannot call an
++  executable function on its right-hand side (E0601).
++* `conformance/python_compare.py` and `conformance/python_client/`. The
++  pinned `conformance/compare.py` (Rust reference) is unchanged.
++
++## Conformance
++
++`conformance/python_compare.py` builds a checked native 0.2 client in a
++temporary directory and compares the size query, the call result and every
++byte of the destination window (plus guard bytes) with Python 3.12
++`urllib.parse.quote_from_bytes` and `unquote_to_bytes`: every input length
++0 to 300 (random bytes and random ASCII) at exact, short and long
++capacities, decoding of each encoding, every byte alone and around a `%`
++under the Rust sets (CONTROLS, NON_ALPHANUMERIC, the URL fragment, query,
++path and userinfo sets) and 24 random sets, all 256 bytes in each digit
++position after `%`, malformed and truncated escapes, `+` signs, lowercase
++digits and 4,096 random strings. `quote_from_bytes` never escapes letters,
++digits or `_.-~`; the harness escapes `_.-~` afterwards when the set
++contains them (they never occur inside an escape, so this is exact) and
++uses no set containing letters or digits except NON_ALPHANUMERIC, which
++excludes them by definition. Counts: encode 17,076 ok and 600 refused for
++space; decode 5,493 ok and 4,392 refused for space.
++
++## Checker limits met (with minimal reproductions)
++
++1. Boolean-valued equations after an array update do not prove:
++   `let mut m = [false; 128]; m[b as usize] = true; assert forall |x in
++   0..128| m[x] == (x == b);` stays open, while the same with `u8` cells
++   (`m[b as usize] = 1`, `forall .. (m[x] != 0) == (x == b)` through a spec
++   function) proves. Hence `[u8; 128]` rather than `[bool; 128]`.
++2. `forall |b in 0..i| members[b] == (if right[b] != 0 { 1 } else {
++   left[b] })` as a loop invariant (with `members` starting as a copy of
++   `left`) stays open; writing every cell explicitly from a zeroed array,
++   as `complement` does, proves.
++3. A single `assert` of four Boolean facts about chained set contracts hit
++   "native proof limit: number of branches" (K0207); four separate asserts
++   prove.
++4. A recursive spec measure must be a parameter or a simple difference;
++   `input.len() + 3 - s` is refused.
++5. makoto-linear/3 assumes slice lengths of at most 2^26, which made
++   `encode`'s refusal after `encoded_len` returned `None` vacuously true.
++   Re-proved under makoto-linear/4 in a 0.2 root it failed
++   (`percent_encoding::encode#s4.postcondition.1`). `encoded_len`'s `None`
++   arm now states the real overflow fact, `encoded_size(..) > usize::MAX`,
++   proved from the loop's running total.
++
++## Missing compared with Rust percent-encoding 2.3
++
++`percent_encode`/`percent_decode` iterators, `utf8_percent_encode`,
++`Display` adapters, `decode_utf8`. Form encoding (`+` for space) lives in
++`form_urlencoded`, not here.
+diff --git a/conformance/python_client/src/main.mkt b/conformance/python_client/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d787c004c7d871d9781158bab2f2e769f2dd381
+--- /dev/null
++++ b/conformance/python_client/src/main.mkt
+@@ -0,0 +1,103 @@
++// Reads requests on standard input and writes each result and the whole
++// destination window, so that the runner can compare every byte.
++use percent_encoding::AsciiSet;
++
++fn byte() -> u8
++    uses io
++{
++    match read_byte() { Some(v) => v, None => 0 }
++}
++
++fn word() -> usize
++    uses io
++{
++    let a = byte();
++    let b = byte();
++    (a as usize) + (b as usize) * 256
++}
++
++fn emit(value: Option<usize>)
++    uses io
++{
++    match value {
++        Some(n) => { print_uint(n as u64); },
++        None => { print_str("-"); },
++    }
++    println();
++}
++
++// Sixteen bytes of membership bits, least significant bit first.
++fn read_set() -> AsciiSet
++    uses io
++{
++    let mut set = percent_encoding::empty();
++    let mut k: u8 = 0;
++    while k < 16
++        invariant k <= 16
++        decreases 16 - k
++    {
++        let bits = byte();
++        let mut b: u8 = 0;
++        let mut rest = bits;
++        while b < 8
++            invariant b <= 8
++            decreases 8 - b
++        {
++            if rest % 2 == 1 {
++                set = percent_encoding::add(set, k * 8 + b);
++            }
++            rest = rest / 2;
++            b += 1;
++        }
++        k += 1;
++    }
++    set
++}
++
++// Request: operation (0 encode, 1 decode), the set for encoding, input
++// length, output capacity, input bytes. Response: the length query, the
++// call result, then the output slice with one guard byte on each side.
++fn probe()
++    uses io
++{
++    let kind = byte();
++    let set = read_set();
++    let n = word();
++    let cap = word();
++    if n > 1024 || cap > 3072 { return; }
++    let mut input = [0u8; 1024];
++    let mut out = [181u8; 3074];
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        input[i] = byte();
++        i += 1;
++    }
++    if kind == 0 {
++        emit(percent_encoding::encoded_len(&input[0..n], set));
++        let r = percent_encoding::encode(&input[0..n], set, &mut out[1..cap + 1]);
++        emit(r);
++    } else {
++        let size = percent_encoding::decoded_len(&input[0..n]);
++        emit(Some(size));
++        let r = percent_encoding::decode(&input[0..n], &mut out[1..cap + 1]);
++        emit(r);
++    }
++    print_bytes(&out[0..cap + 2]);
++}
++
++fn main()
++    uses io
++{
++    let n = word();
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        probe();
++        i += 1;
++    }
++}

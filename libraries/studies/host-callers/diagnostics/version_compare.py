@@ -200,7 +200,7 @@ def main():
         package = prepare(trial, work / "compare")
         prior = args.prior
         if prior is None:
-            pins = checkout.load_sources(LIBRARIES)
+            pins = checkout.load_export_sources(LIBRARIES)
             checkout.export_package(LIBRARIES, work, "iroha_version", pins["iroha_version"], None)
             prior = work / "iroha_version"
         add_prior(package, prior)

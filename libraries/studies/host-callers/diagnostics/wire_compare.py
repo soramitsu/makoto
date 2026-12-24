@@ -309,7 +309,7 @@ def compare_readers(description, upstream, prepare_pair, run_cases, *, release=N
         work = Path(tmp).resolve()
         prior = args.prior
         if prior is None:
-            pins = checkout.load_sources(LIBRARIES)
+            pins = checkout.load_export_sources(LIBRARIES)
             checkout.export_package(LIBRARIES, work, upstream, pins[upstream], None)
             prior = work / upstream
         package = prepare_pair(trial, prior, work)
@@ -341,7 +341,7 @@ def main():
     print(f"Source tree {tree}", flush=True)
     with tempfile.TemporaryDirectory(prefix="makoto-wire-") as tmp:
         work = Path(tmp).resolve()
-        pins = checkout.load_sources(LIBRARIES)
+        pins = checkout.load_export_sources(LIBRARIES)
         prior = args.prior
         if prior is None:
             prior = work / "iroha_data_model"

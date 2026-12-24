@@ -35,7 +35,7 @@ def select_closed_tests(directory, package):
 
 
 def main():
-    pins = checkout.load_sources(LIBRARIES)
+    pins = checkout.load_export_sources(LIBRARIES)
     parser = argparse.ArgumentParser(description=__doc__)
     roots = tomllib.loads((HERE / "sources.toml").read_text())["services"]
     parser.add_argument("package", choices=sorted(roots))

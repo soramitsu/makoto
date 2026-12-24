@@ -1,0 +1,591 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index db359061f5368ac735a98da5feb1183b33e5f570..75a6380ad86b0e484dfcdd58232b284c320f0b41 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -8,7 +8,7 @@ makoto = "0.2.0"
+ proof_profile = "makoto-linear/4"
+ 
+ [library]
+-modules = ["handshake_config", "nexus_baseline", "configured_catalog", "operator_profile"]
++modules = ["handshake_config", "nexus_baseline", "configured_catalog", "operator_profile", "alias_cache", "client_config"]
+ 
+ [dependencies]
+ blake2 = { path = "../blake2" }
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5f7159a1799c60aca2679250bc9391c041a41ba
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,129 @@
++# iroha_config port notes (lane D)
++
++Lane D of the Niue port (NIUE-SURFACE.md item 18) adds the client-side
++configuration Niue uses and the SoraFS alias cache constants. Catalog pin
++`3fa2b89a`; local work on `fix/native-check`; the port patch is
++`libraries/patches/iroha_config-3fa2b89a-port.patch` (`git diff 3fa2b89a
++fix/native-check`).
++
++## How this library checks
++
++In place this package is 0.1 and depends on `zeroize` and `getrandom`, which
++are 0.2 in place (K0003), so it fails in place (as `iroha_p2p` does) while
++the rest of the Iroha closure checks in place (`closure-check.sh
++--in-place` and `--committed`, 2026-12-19). The alternatives are with the
++owner (libraries/iroha/INTEGRATION.md); this lane does not choose one. Until
++then the library checks only through its qualified services export, where it
++is a linked 0.2 root:
++
++```sh
++libraries/ivm_abi/conformance/lane_d/check.sh iroha_config
++```
++
++The script exports `checkout.py --export-services iroha_config`, copies the
++lane's two new modules (`alias_cache`, `client_config`) into the export, adds
++them to the export's module list and runs `check` on it. Result on
++2026-12-19 (frozen kamotsu `target/head-d5d61bd`): check passed, 645
++functions, 446 spec functions, 115 lemmas, 379 examples, 12,678 obligations.
++The examples include every case of the two Rust unit tests named below,
++evaluated by the checker.
++
++## Public API added by lane D
++
++`alias_cache` (Rust `iroha_service_model::sorafs::DEFAULT_ALIAS_*` and
++`sorafs_manifest::alias_cache::AliasCachePolicy::new`, crates/
++iroha_service_model/src/sorafs.rs at Iroha db4e1e46):
++
++- `DEFAULT_ALIAS_POSITIVE_TTL_SECS` 600, `DEFAULT_ALIAS_REFRESH_WINDOW_SECS`
++  120, `DEFAULT_ALIAS_HARD_EXPIRY_SECS` 900, `DEFAULT_ALIAS_NEGATIVE_TTL_SECS`
++  60, `DEFAULT_ALIAS_REVOCATION_TTL_SECS` 300,
++  `DEFAULT_ALIAS_ROTATION_MAX_AGE_SECS` 21600,
++  `DEFAULT_ALIAS_SUCCESSOR_GRACE_SECS` 300,
++  `DEFAULT_ALIAS_GOVERNANCE_GRACE_SECS` 0.
++- `struct AliasCachePolicy` (eight `u64` second fields), `defaults()`,
++  `new(eight u64)` (stores the values unchecked, as Rust does),
++  `ALIAS_DEFAULTS`, `ALIAS_NO_GRACE`.
++
++`client_config` (crates/iroha/src/config.rs and config/user.rs):
++
++- `DEFAULT_TRANSACTION_TIME_TO_LIVE_MS` 100000,
++  `DEFAULT_QUERY_TIME_TO_LIVE_MS` 100000,
++  `DEFAULT_TRANSACTION_STATUS_TIMEOUT_MS` 15000,
++  `DEFAULT_TORII_REQUEST_TIMEOUT_MS` 70000, `DEFAULT_TRANSACTION_NONCE`
++  false, `MIN_TRANSACTION_TTL_MS` 1000, `TAIRA_CHAIN_DISCRIMINANT` 369,
++  `MINAMOTO_CHAIN_DISCRIMINANT` 753.
++- `enum HttpTransportPolicy { Ordinary, DirectLoopback }`,
++  `transport_policy(text)` (exactly `ordinary` or `direct_loopback`),
++  `transport_policy_name(policy, out)`,
++  `permits_url(policy, scheme_http, loopback_host, has_username,
++  has_password, has_fragment)`.
++- `chain_discriminant(profile, has_explicit, explicit)`:
++  `resolve_account_chain_discriminant`.
++- `struct Timing`, `default_timing()`, `valid_timing(&Timing)` (TTL at least
++  1 s, status timeout at most the TTL), `CLIENT_DEFAULTS`,
++  `CLIENT_LATE_STATUS`.
++
++## What the checks rest on
++
++- Constants: the Rust source lines named above at db4e1e46 (read with `git
++  show`, no Rust build).
++- `chain_discriminant`: every case of the Rust unit test
++  `signer_free_chain_discriminant_resolution_matches_profiles`
++  (config.rs:1354), as examples.
++- `transport_policy`: every label of `http_transport_policy_is_explicit_and_
++  parses_canonically` (config.rs:705), as examples.
++- `permits_url`: the rule of `HttpTransportPolicy::permits_url`
++  (config.rs:189) over facts the caller has parsed from the URL.
++
++## Differences from Rust (deliberate)
++
++- `chain_discriminant` trims ASCII white space only and refuses a profile
++  with any non-ASCII byte; Rust trims Unicode white space. Every accepted
++  profile is ASCII, so only a Unicode-padded profile differs (refused here).
++- `permits_url` takes pre-parsed URL facts; URL parsing (and
++  `normalize_torii_api_url`) is the caller's.
++- `Config::load` (TOML) is not ported: Niue constructs `Config` itself except
++  in `localnet_seed`. The `iroha_config::parameters::defaults` import in
++  niue-fi `main.rs` appears unused.
++
++## `Config::load` / `Config::load_file` (2026-12-19): what it needs
++
++The tools lane needs `iroha::config::Config::load_file` (crates/iroha/src/
++config.rs:446 at Iroha db4e1e46; `load` at 536 adds environment overrides)
++for the register and admin tools. Two separate problems:
++
++1. Linking. `client_config` cannot be linked in place: `iroha_config` is a
++   0.1 package and depends on the in-place `zeroize`, which is 0.2 (K0003:
++   a 0.1 package may depend only on 0.1 libraries). Only `operator_profile`
++   uses `zeroize`; `client_config` and `alias_cache` use no library at all.
++   `Config::load_file` itself must also live in a 0.2 package, because the
++   libraries it needs for URLs and JSON forms (`url`, `iroha_json`) are 0.2.
++   - Lane D can do this without the owner: a new 0.2 library (plain
++     directory, for example `iroha_client_config`) holding copies of
++     `client_config` and `alias_cache` and the loader, depending on `toml`
++     and `iroha_config_base` (0.1, read the file and the TOML table),
++     `iroha_crypto` (0.1, key pair), `iroha_data_model` (0.1, account
++     literal), `iroha_json` and `url` (0.2). Nothing in `sources.toml`
++     changes until it gets a repository.
++   - Keeping the loader inside `iroha_config` is the owner's decision
++     (sources.toml list): either `iroha_config` (and `iroha_p2p`, which
++     links it and is 0.1 with the same `zeroize`/`getrandom` problem) move
++     to 0.2, or `zeroize` and `getrandom` are pinned again at 0.1 versions.
++2. Content. `Config` (config.rs:230) has chain, network_id, account,
++   account_chain_discriminant, key_pair, basic_auth, api_token,
++   torii_api_url, http_transport_policy, torii_request_timeout,
++   transaction_ttl, transaction_status_timeout, transaction_add_nonce,
++   sorafs_alias_cache, sorafs_anonymity_policy, sorafs_rollout_phase, read
++   through `ConfigReader::read_and_complete::<user::Root>()` and `parse()`.
++   Ready: ChainId (`chain_label`, `iroha_json::chain_id_json`), NetworkId
++   (`ledger_literal::network_id`), the I105 account and its discriminant
++   (`account_address`, `client_config::chain_discriminant`), the transport
++   policy and alias cache (`client_config`, `alias_cache`), URLs (`url`).
++   Missing: the `user::Root` schema walk over a TOML table with Rust's
++   unknown-key and missing-parameter reports; the exposed private key
++   (`802620...` multihash) parse and its public key derivation into a key
++   pair (Ed25519 derivation exists in `ed25519_dalek`; the multihash private
++   key text is not ported); `BasicAuth` and the `SecretString` token;
++   duration parsing; the SoraNet anonymity and rollout enums; and the
++   `ConfigLoadError` report text (`error_stack` contexts and fix hints),
++   which the tools print. Not started.
+diff --git a/src/alias_cache.mkt b/src/alias_cache.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e340e5c891f755b72bc7692d57d6908ee2a0d4a4
+--- /dev/null
++++ b/src/alias_cache.mkt
+@@ -0,0 +1,34 @@
++pub fn defaults() -> AliasCachePolicy {
++    AliasCachePolicy {
++        positive_ttl_secs: DEFAULT_ALIAS_POSITIVE_TTL_SECS,
++        refresh_window_secs: DEFAULT_ALIAS_REFRESH_WINDOW_SECS,
++        hard_expiry_secs: DEFAULT_ALIAS_HARD_EXPIRY_SECS,
++        negative_ttl_secs: DEFAULT_ALIAS_NEGATIVE_TTL_SECS,
++        revocation_ttl_secs: DEFAULT_ALIAS_REVOCATION_TTL_SECS,
++        rotation_max_age_secs: DEFAULT_ALIAS_ROTATION_MAX_AGE_SECS,
++        successor_grace_secs: DEFAULT_ALIAS_SUCCESSOR_GRACE_SECS,
++        governance_grace_secs: DEFAULT_ALIAS_GOVERNANCE_GRACE_SECS,
++    }
++}
++
++pub fn new(
++    positive_ttl_secs: u64,
++    refresh_window_secs: u64,
++    hard_expiry_secs: u64,
++    negative_ttl_secs: u64,
++    revocation_ttl_secs: u64,
++    rotation_max_age_secs: u64,
++    successor_grace_secs: u64,
++    governance_grace_secs: u64,
++) -> AliasCachePolicy {
++    AliasCachePolicy {
++        positive_ttl_secs: positive_ttl_secs,
++        refresh_window_secs: refresh_window_secs,
++        hard_expiry_secs: hard_expiry_secs,
++        negative_ttl_secs: negative_ttl_secs,
++        revocation_ttl_secs: revocation_ttl_secs,
++        rotation_max_age_secs: rotation_max_age_secs,
++        successor_grace_secs: successor_grace_secs,
++        governance_grace_secs: governance_grace_secs,
++    }
++}
+diff --git a/src/alias_cache.spec.mkt b/src/alias_cache.spec.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..14ee720836c4d6a4ec65213141e632e035ec8100
+--- /dev/null
++++ b/src/alias_cache.spec.mkt
+@@ -0,0 +1,82 @@
++// SoraFS alias cache policy of the Iroha client (NIUE-SURFACE item 18):
++// `iroha_service_model::sorafs::DEFAULT_ALIAS_*` and
++// `sorafs_manifest::alias_cache::AliasCachePolicy` at Iroha db4e1e46.
++// Durations are whole seconds, as Rust builds them with Duration::from_secs.
++
++/// Alias cache positive TTL (10 minutes).
++pub const DEFAULT_ALIAS_POSITIVE_TTL_SECS: u64 = 600;
++/// Refresh window before the positive TTL elapses (2 minutes).
++pub const DEFAULT_ALIAS_REFRESH_WINDOW_SECS: u64 = 120;
++/// Hard expiry after which stale alias proofs are refused (15 minutes).
++pub const DEFAULT_ALIAS_HARD_EXPIRY_SECS: u64 = 900;
++/// Negative TTL for missing aliases (1 minute).
++pub const DEFAULT_ALIAS_NEGATIVE_TTL_SECS: u64 = 60;
++/// TTL for revoked aliases, `410 Gone` (5 minutes).
++pub const DEFAULT_ALIAS_REVOCATION_TTL_SECS: u64 = 300;
++/// Maximum age of an alias proof bundle before rotation (6 hours).
++pub const DEFAULT_ALIAS_ROTATION_MAX_AGE_SECS: u64 = 21600;
++/// Grace after an approved successor before predecessor proofs are refused (5 minutes).
++pub const DEFAULT_ALIAS_SUCCESSOR_GRACE_SECS: u64 = 300;
++/// Grace applied to governance rotation events (none).
++pub const DEFAULT_ALIAS_GOVERNANCE_GRACE_SECS: u64 = 0;
++
++/// The eight durations of an AliasCachePolicy, in the order of
++/// `AliasCachePolicy::new`.
++#[derive(Copy)]
++pub struct AliasCachePolicy {
++    pub positive_ttl_secs: u64,
++    pub refresh_window_secs: u64,
++    pub hard_expiry_secs: u64,
++    pub negative_ttl_secs: u64,
++    pub revocation_ttl_secs: u64,
++    pub rotation_max_age_secs: u64,
++    pub successor_grace_secs: u64,
++    pub governance_grace_secs: u64,
++}
++
++/// The policy every Niue service builds from the eight defaults.
++pub fn defaults() -> AliasCachePolicy
++    ensures result.positive_ttl_secs == 600
++        && result.refresh_window_secs == 120
++        && result.hard_expiry_secs == 900
++        && result.negative_ttl_secs == 60
++        && result.revocation_ttl_secs == 300
++        && result.rotation_max_age_secs == 21600
++        && result.successor_grace_secs == 300
++        && result.governance_grace_secs == 0;
++
++/// `AliasCachePolicy::new`: Rust stores the eight durations unchecked.
++pub fn new(
++    positive_ttl_secs: u64,
++    refresh_window_secs: u64,
++    hard_expiry_secs: u64,
++    negative_ttl_secs: u64,
++    revocation_ttl_secs: u64,
++    rotation_max_age_secs: u64,
++    successor_grace_secs: u64,
++    governance_grace_secs: u64,
++) -> AliasCachePolicy
++    ensures result.positive_ttl_secs == positive_ttl_secs
++        && result.refresh_window_secs == refresh_window_secs
++        && result.hard_expiry_secs == hard_expiry_secs
++        && result.negative_ttl_secs == negative_ttl_secs
++        && result.revocation_ttl_secs == revocation_ttl_secs
++        && result.rotation_max_age_secs == rotation_max_age_secs
++        && result.successor_grace_secs == successor_grace_secs
++        && result.governance_grace_secs == governance_grace_secs;
++
++const ALIAS_DEFAULTS: AliasCachePolicy = AliasCachePolicy {
++    positive_ttl_secs: 600, refresh_window_secs: 120, hard_expiry_secs: 900,
++    negative_ttl_secs: 60, revocation_ttl_secs: 300, rotation_max_age_secs: 21600,
++    successor_grace_secs: 300, governance_grace_secs: 0,
++};
++const ALIAS_NO_GRACE: AliasCachePolicy = AliasCachePolicy {
++    positive_ttl_secs: 600, refresh_window_secs: 120, hard_expiry_secs: 900,
++    negative_ttl_secs: 60, revocation_ttl_secs: 300, rotation_max_age_secs: 21600,
++    successor_grace_secs: 0, governance_grace_secs: 0,
++};
++
++example defaults() == ALIAS_DEFAULTS;
++example defaults() != ALIAS_NO_GRACE;
++example new(600, 120, 900, 60, 300, 21600, 300, 0) == ALIAS_DEFAULTS;
++example new(600, 120, 900, 60, 300, 21600, 0, 0) != ALIAS_DEFAULTS;
+diff --git a/src/client_config.mkt b/src/client_config.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f388d89f47b9db5b2ce4d22c36ca10eb229110c7
+--- /dev/null
++++ b/src/client_config.mkt
+@@ -0,0 +1,160 @@
++fn lower(b: u8) -> u8 {
++    if b >= 65 && b <= 90 {
++        b + 32
++    } else {
++        b
++    }
++}
++
++fn ascii_space(b: u8) -> bool {
++    b == 32 || (b >= 9 && b <= 13)
++}
++
++// True when text[start..end] equals word (ASCII case-insensitive when fold).
++fn same(text: &[u8], start: usize, end: usize, word: &[u8], fold: bool) -> bool
++    requires start <= end && end <= text.len()
++    ensures result ==> end - start == word.len()
++{
++    if end - start != word.len() {
++        return false;
++    }
++    let mut i: usize = 0;
++    while i < word.len()
++        invariant i <= word.len() && end - start == word.len() && end <= text.len()
++        decreases word.len() - i
++    {
++        let a = text[start + i];
++        let b = word[i];
++        if fold {
++            if lower(a) != b {
++                return false;
++            }
++        } else {
++            if a != b {
++                return false;
++            }
++        }
++        i += 1;
++    }
++    true
++}
++
++pub fn transport_policy(text: &[u8]) -> Option<HttpTransportPolicy> {
++    let ordinary = b"ordinary";
++    let direct = b"direct_loopback";
++    if same(&text, 0, text.len(), &ordinary, false) {
++        return Some(HttpTransportPolicy::Ordinary);
++    }
++    if same(&text, 0, text.len(), &direct, false) {
++        return Some(HttpTransportPolicy::DirectLoopback);
++    }
++    None
++}
++
++pub fn transport_policy_name(policy: HttpTransportPolicy, out: &mut [u8]) -> Option<usize> {
++    let ordinary = b"ordinary";
++    let direct = b"direct_loopback";
++    let n: usize = match policy {
++        HttpTransportPolicy::Ordinary => 8,
++        HttpTransportPolicy::DirectLoopback => 15,
++    };
++    if out.len() < n {
++        return None;
++    }
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n && n <= out.len() && (n == 8 || n == 15)
++        decreases n - i
++    {
++        if n == 8 {
++            out[i] = ordinary[i];
++        } else {
++            out[i] = direct[i];
++        }
++        i += 1;
++    }
++    Some(n)
++}
++
++pub fn permits_url(
++    policy: HttpTransportPolicy,
++    scheme_http: bool,
++    loopback_host: bool,
++    has_username: bool,
++    has_password: bool,
++    has_fragment: bool,
++) -> bool {
++    match policy {
++        HttpTransportPolicy::Ordinary => true,
++        HttpTransportPolicy::DirectLoopback => {
++            scheme_http && loopback_host && !has_username && !has_password && !has_fragment
++        },
++    }
++}
++
++pub fn chain_discriminant(profile: &[u8], has_explicit: bool, explicit: u16) -> Option<u16> {
++    let mut start: usize = 0;
++    let mut end: usize = profile.len();
++    let mut i: usize = 0;
++    while i < profile.len()
++        invariant i <= profile.len()
++        decreases profile.len() - i
++    {
++        if profile[i] >= 128 {
++            return None;
++        }
++        i += 1;
++    }
++    while start < end && ascii_space(profile[start])
++        invariant start <= end && end <= profile.len()
++        decreases end - start
++    {
++        start += 1;
++    }
++    while end > start && ascii_space(profile[end - 1])
++        invariant start <= end && end <= profile.len()
++        decreases end - start
++    {
++        end -= 1;
++    }
++    let taira = b"taira";
++    let minamoto = b"minamoto";
++    let mut d: u16 = 0;
++    if start == end {
++        if !has_explicit {
++            return None;
++        }
++        d = explicit;
++    } else {
++        if same(&profile, start, end, &taira, true) {
++            d = TAIRA_CHAIN_DISCRIMINANT;
++        } else {
++            if same(&profile, start, end, &minamoto, true) {
++                d = MINAMOTO_CHAIN_DISCRIMINANT;
++            } else {
++                return None;
++            }
++        }
++        if has_explicit && explicit != d {
++            return None;
++        }
++    }
++    if d == 0 {
++        return None;
++    }
++    Some(d)
++}
++
++pub fn default_timing() -> Timing {
++    Timing {
++        torii_request_timeout_ms: DEFAULT_TORII_REQUEST_TIMEOUT_MS,
++        transaction_ttl_ms: DEFAULT_TRANSACTION_TIME_TO_LIVE_MS,
++        transaction_status_timeout_ms: DEFAULT_TRANSACTION_STATUS_TIMEOUT_MS,
++        transaction_add_nonce: DEFAULT_TRANSACTION_NONCE,
++    }
++}
++
++pub fn valid_timing(timing: &Timing) -> bool {
++    timing.transaction_ttl_ms >= MIN_TRANSACTION_TTL_MS
++        && timing.transaction_status_timeout_ms <= timing.transaction_ttl_ms
++}
+diff --git a/src/client_config.spec.mkt b/src/client_config.spec.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..1eeeb2fc291f4477b1d5208c784c4f3751a76d4a
+--- /dev/null
++++ b/src/client_config.spec.mkt
+@@ -0,0 +1,143 @@
++// The Iroha client configuration that Niue builds (NIUE-SURFACE item 18):
++// the constants and validation rules of `iroha::config` and
++// `iroha::config::user::Root::parse` at Iroha db4e1e46. Strings (chain id,
++// Torii URL, account literal, key) stay with the caller, which parses them
++// with the ledger-literal, URL and key libraries; this module holds the
++// scalar part of `iroha::config::Config` and its rules.
++
++/// Default transaction time-to-live (`DEFAULT_TRANSACTION_TIME_TO_LIVE`, 100 s).
++pub const DEFAULT_TRANSACTION_TIME_TO_LIVE_MS: u64 = 100000;
++/// Lifetime of one signed query request (`DEFAULT_QUERY_TIME_TO_LIVE`, 100 s).
++pub const DEFAULT_QUERY_TIME_TO_LIVE_MS: u64 = 100000;
++/// Default wait for a transaction status (`DEFAULT_TRANSACTION_STATUS_TIMEOUT`, 15 s).
++pub const DEFAULT_TRANSACTION_STATUS_TIMEOUT_MS: u64 = 15000;
++/// Default Torii HTTP request timeout (`DEFAULT_TORII_REQUEST_TIMEOUT`, 70 s).
++pub const DEFAULT_TORII_REQUEST_TIMEOUT_MS: u64 = 70000;
++/// Whether a random transaction nonce is added by default (`DEFAULT_TRANSACTION_NONCE`).
++pub const DEFAULT_TRANSACTION_NONCE: bool = false;
++/// Smallest transaction TTL the client configuration accepts (`MIN_TRANSACTION_TTL`, 1 s).
++pub const MIN_TRANSACTION_TTL_MS: u64 = 1000;
++/// I105 chain discriminant of the public profile `taira`.
++pub const TAIRA_CHAIN_DISCRIMINANT: u16 = 369;
++/// I105 chain discriminant of the public profile `minamoto`.
++pub const MINAMOTO_CHAIN_DISCRIMINANT: u16 = 753;
++
++/// `iroha::config::HttpTransportPolicy`.
++#[derive(Copy)]
++pub enum HttpTransportPolicy {
++    /// System proxy and TLS trust behaviour (the default, and what Niue uses).
++    Ordinary,
++    /// Every request must use a direct cleartext loopback endpoint.
++    DirectLoopback,
++}
++
++/// Parse the configuration spelling exactly: `ordinary` or `direct_loopback`.
++pub fn transport_policy(text: &[u8]) -> Option<HttpTransportPolicy>
++    ensures match result {
++        Some(p) => text.len() == 8 || text.len() == 15,
++        None => true,
++    };
++
++/// Write the canonical spelling (`HttpTransportPolicy::as_str`) at out[0..];
++/// returns its length. Refusal (out too short) leaves out unchanged.
++pub fn transport_policy_name(policy: HttpTransportPolicy, out: &mut [u8]) -> Option<usize>
++    ensures match result {
++        Some(n) => (n == 8 || n == 15) && n <= out.len(),
++        None => out == old(out),
++    };
++
++/// `HttpTransportPolicy::permits_url` over facts the caller reads from the
++/// parsed URL: an ordinary policy permits every URL; a direct-loopback policy
++/// needs scheme `http`, a loopback host (`localhost`, 127.0.0.0/8 or ::1), an
++/// empty user name, no password and no fragment.
++pub fn permits_url(
++    policy: HttpTransportPolicy,
++    scheme_http: bool,
++    loopback_host: bool,
++    has_username: bool,
++    has_password: bool,
++    has_fragment: bool,
++) -> bool
++    ensures match policy {
++        HttpTransportPolicy::Ordinary => result,
++        HttpTransportPolicy::DirectLoopback => result
++            == (scheme_http && loopback_host && !has_username && !has_password && !has_fragment),
++    };
++
++/// `resolve_account_chain_discriminant(profile, explicit)`: the profile is
++/// trimmed of ASCII white space and blank counts as absent; `taira` and
++/// `minamoto` (ASCII case-insensitive) give 369 and 753, and an explicit
++/// value must agree with them; otherwise the explicit value is used. Missing
++/// context, an unknown profile, a mismatch and zero are refused. A profile
++/// with a non-ASCII byte is refused (Rust trims Unicode white space; this is
++/// stricter for profiles padded with non-ASCII space).
++pub fn chain_discriminant(profile: &[u8], has_explicit: bool, explicit: u16) -> Option<u16>
++    ensures match result {
++        Some(d) => d != 0 && (has_explicit ==> d == explicit),
++        None => true,
++    };
++
++/// The scalar client settings of `iroha::config::Config`.
++#[derive(Copy)]
++pub struct Timing {
++    pub torii_request_timeout_ms: u64,
++    pub transaction_ttl_ms: u64,
++    pub transaction_status_timeout_ms: u64,
++    pub transaction_add_nonce: bool,
++}
++
++/// The defaults a client gets when the configuration omits them.
++pub fn default_timing() -> Timing
++    ensures result.torii_request_timeout_ms == 70000
++        && result.transaction_ttl_ms == 100000
++        && result.transaction_status_timeout_ms == 15000
++        && !result.transaction_add_nonce;
++
++/// `Root::parse` timing rules: the TTL is at least one second and the status
++/// timeout does not exceed it (`TxTtlTooSmall`, `TxTimeoutVsTtl`).
++pub fn valid_timing(timing: &Timing) -> bool
++    ensures result
++        == (timing.transaction_ttl_ms >= 1000
++            && timing.transaction_status_timeout_ms <= timing.transaction_ttl_ms);
++
++const CLIENT_DEFAULTS: Timing = Timing {
++    torii_request_timeout_ms: 70000, transaction_ttl_ms: 100000,
++    transaction_status_timeout_ms: 15000, transaction_add_nonce: false,
++};
++const CLIENT_LATE_STATUS: Timing = Timing {
++    torii_request_timeout_ms: 70000, transaction_ttl_ms: 100000,
++    transaction_status_timeout_ms: 100001, transaction_add_nonce: false,
++};
++
++example transport_policy(b"direct_loopback") == Some(HttpTransportPolicy::DirectLoopback);
++example transport_policy(b"ordinar") != Some(HttpTransportPolicy::Ordinary);
++example transport_policy_name(HttpTransportPolicy::Ordinary, [0u8; 2] => [0u8; 2]) == None;
++example transport_policy_name(HttpTransportPolicy::Ordinary, [0u8; 2] => [0u8; 2]) != Some(8);
++example permits_url(HttpTransportPolicy::DirectLoopback, true, true, false, false, false) == true;
++example permits_url(HttpTransportPolicy::DirectLoopback, false, true, false, false, false) != true;
++example chain_discriminant(b" Taira ", false, 0) == Some(369);
++example chain_discriminant(b"taira", true, 753) != Some(369);
++example default_timing() == CLIENT_DEFAULTS;
++example default_timing() != CLIENT_LATE_STATUS;
++example valid_timing(CLIENT_DEFAULTS) == true;
++example valid_timing(CLIENT_LATE_STATUS) != true;
++
++// The cases of the Rust unit tests `signer_free_chain_discriminant_resolution_
++// matches_profiles` and `http_transport_policy_is_explicit_and_parses_
++// canonically` (crates/iroha/src/config.rs at Iroha db4e1e46). The Rust
++// function takes `Option<&str>`; an absent profile is the empty text here.
++example chain_discriminant(b"taira", false, 0) == Some(369);
++example chain_discriminant(b" Minamoto ", false, 0) == Some(753);
++example chain_discriminant(b"", true, 777) == Some(777);
++example chain_discriminant(b"taira", true, 369) == Some(369);
++example chain_discriminant(b"taira", true, 753) == None;
++example chain_discriminant(b"unknownnet", true, 777) == None;
++example chain_discriminant(b"", true, 0) == None;
++example chain_discriminant(b"", false, 0) == None;
++example chain_discriminant(b" ", false, 0) == None;
++example transport_policy(b"ordinary") == Some(HttpTransportPolicy::Ordinary);
++example transport_policy(b"direct") == None;
++example transport_policy(b"DirectLoopback") == None;
++example transport_policy(b"DIRECT_LOOPBACK") == None;
++example transport_policy(b"") == None;
++example transport_policy(b"ordinary ") == None;

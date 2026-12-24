@@ -43,7 +43,7 @@ def prepare(trial, work, *, certificates=False):
     name = "iroha_sumeragi"
     if trial is None:
         libraries = WORKSPACE / "libraries"
-        pins = checkout.load_sources(libraries)
+        pins = checkout.load_export_sources(libraries)
         overlays = checkout.release_patches(HERE.parent, pins, services=True)
         trial = work / "pinned"
         trial.mkdir()

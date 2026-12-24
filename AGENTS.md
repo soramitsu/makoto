@@ -2,7 +2,7 @@
 
 ## Native source proofs
 
-Start with [the native proof task list](docs/native-proof-tasks.md). Keep each milestone's reproduction command, measured coverage, and first open proof families there. Run the seven acceptance fixtures and `libraries/norito` when changing the goal translation or proof rules. The binary example in `examples/norito` has a different goal list. If a linked library has local edits, use `git archive` at each revision in `libraries/sources.toml` to populate three sibling directories for the pinned Norito run.
+Start with [the native proof task list](docs/native-proof-tasks.md). Keep each milestone's reproduction command, measured coverage, and first open proof families there. Run the seven acceptance fixtures and `libraries/norito` when changing the goal translation or proof rules. The binary example in `examples/norito` has a different goal list. If a linked library has local edits, use `git archive` at each revision in `libraries/export-sources.toml` to populate three sibling directories for the pinned Norito run.
 
 - Ukehi regenerates the goal from the checked program. Witnesses contain weights for that goal's counterexample branches. Keep proof search independent of verification. Every successful production must replay its serialized evidence through the same checker used by `kamotsu verify`.
 - The linear arithmetic checker is embedded Makoto source in `crates/kamotsu/src/native_proof/kernel.mkt`. The Rust goal translation, wire decoder, Makoto frontend and interpreter are also trusted in this bootstrap. Treat a change to any of them as a change to what a native certificate establishes.

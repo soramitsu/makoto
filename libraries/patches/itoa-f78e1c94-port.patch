@@ -1,0 +1,154 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1a2e57808f64fa189ae0c2fa7db073da4e14073
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,45 @@
++# itoa: native-check port notes
++
++Pin `ff071007`. Branch `fix/native-check`. First commit applies
++`../patches/itoa-ff071007-proofs.patch`. Cumulative diff:
++`../patches/itoa-ff071007-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package itoa check` | passed: 420 obligations (makoto-linear/3), 8 examples |
++| native | `$K --package itoa test --native` | 10 agree with the interpreter, 0 disagree, exit 0 |
++| Python conformance | `/opt/homebrew/bin/python3.12 -B itoa/conformance/python_compare.py` | 244,043 calls agree with `str(int)`, 0 mismatches |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `format_i64` |
++
++At the pin, `check` failed on the test asserts. The catalog patch fixes it.
++This lane added the Python conformance harness and these notes.
++
++## Public API (unchanged)
++
++`format_u64(out, at, value)`, `format_i64`, `format_u128(out, at, high,
++low)`, `format_i128(out, at, high: i64, low)`, each `-> Option<usize>`:
++`Some(end)` with the exact decimal digits (and `-` for negatives) in
++`out[at .. end]` and every other byte unchanged; `None` with `out`
++unchanged exactly when the digits do not fit.
++
++## Conformance
++
++`conformance/python_compare.py` builds a checked native 0.2 client
++(`conformance/python_client/`) in a temporary directory and compares the
++result and every byte of the destination window (plus a guard byte on each
++side) with Python 3.12 `str(int)`: 0 to 1,000, every power of two and of
++ten with two neighbours on each side, each type's minimum and maximum, and
++6,000 random values per width, at offsets and capacities including exact
++fit, one byte short, past the end and an empty slice. Counts: u64 24,893 ok
++/ 25,500 refused; i64 27,686 / 28,280; u128 28,658 / 31,931; i128 36,528 /
++40,567. `conformance/compare.py` (from the pin) compares with Rust itoa and
++needs an offline cargo build; not run here.
++
++## Missing compared with Rust itoa 1.0
++
++The `Buffer` type and the generic `Integer` trait; 8/16/32-bit types go
++through the 64-bit functions.
+diff --git a/conformance/python_client/src/main.mkt b/conformance/python_client/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f079ba968f072fc332ab1728b083fc13e7312d81
+--- /dev/null
++++ b/conformance/python_client/src/main.mkt
+@@ -0,0 +1,97 @@
++// Reads requests on standard input and writes each result and the whole
++// destination window, so that the runner can compare every byte.
++
++fn byte() -> u8
++    uses io
++{
++    match read_byte() { Some(v) => v, None => 0 }
++}
++
++// Eight bytes, most significant first.
++fn big_endian() -> u64
++    uses io
++{
++    let mut v: u64 = byte() as u64;
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v
++}
++
++// A sign byte and a magnitude; magnitudes outside i64 read as zero.
++fn signed() -> i64
++    uses io
++{
++    let negative = byte();
++    let m = big_endian();
++    if negative == 0 {
++        if m <= 9223372036854775807 { m as i64 } else { 0 }
++    } else if m >= 1 && m <= 9223372036854775808 {
++        -((m - 1) as i64) - 1
++    } else {
++        0
++    }
++}
++
++fn emit(value: Option<usize>)
++    uses io
++{
++    match value {
++        Some(n) => { print_uint(n as u64); },
++        None => { print_str("-"); },
++    }
++    println();
++}
++
++// Request: operation (0 u64, 1 i64, 2 u128, 3 i128), offset, capacity,
++// then the value: u64 as eight bytes, i64 as sign and magnitude, 128-bit
++// values as the high limb (sign and magnitude when signed) then the low
++// limb. Response: the result line, then the output slice with one guard
++// byte on each side.
++fn probe()
++    uses io
++{
++    let kind = byte();
++    let at = byte() as usize;
++    let cap = byte() as usize;
++    if cap > 64 { return; }
++    let mut out = [181u8; 66];
++    if kind == 0 {
++        let value = big_endian();
++        let r = itoa::format_u64(&mut out[1..cap + 1], at, value);
++        emit(r);
++    } else if kind == 1 {
++        let value = signed();
++        let r = itoa::format_i64(&mut out[1..cap + 1], at, value);
++        emit(r);
++    } else if kind == 2 {
++        let high = big_endian();
++        let low = big_endian();
++        let r = itoa::format_u128(&mut out[1..cap + 1], at, high, low);
++        emit(r);
++    } else {
++        let high = signed();
++        let low = big_endian();
++        let r = itoa::format_i128(&mut out[1..cap + 1], at, high, low);
++        emit(r);
++    }
++    print_bytes(&out[0..cap + 2]);
++}
++
++fn main()
++    uses io
++{
++    let n = big_endian();
++    let mut i: u64 = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        probe();
++        i += 1;
++    }
++}

@@ -1,0 +1,653 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 04cb58441e744c5f0a9c255259f1668ed1ea2b4e..1bc5f4c0d200604ea22c90857ec6769eb5415562 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -8,7 +8,7 @@ makoto = "0.2.0"
+ proof_profile = "makoto-linear/4"
+ 
+ [library]
+-modules = ["sumeragi", "qc_wire", "da_manifest"]
++modules = ["sumeragi", "qc_wire", "da_manifest", "sumeragi_header"]
+ 
+ [dependencies]
+ arrayvec = { path = "../arrayvec" }
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..65d8001adac1d465ac31c64458e6a4fe242e783f
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,76 @@
++# iroha_sumeragi port notes
++
++Owner: lane B of the Iroha port (finality and validation fees). Pin b2508462 (Iroha
++db4e1e46 `crates/iroha_sumeragi`). Modules: `sumeragi`, `qc_wire`, `da_manifest` (earlier
++work) and `sumeragi_header` (lane B).
++
++## sumeragi_header
++
++`decode(data, start, end) -> Option<CoreHeader>` reads one compact
++`iroha_sumeragi::BlockHeader` payload (`crates/iroha_sumeragi/src/message.rs`): instance,
++epoch `{ epoch, context }`, height, origin view, parent hash, parent result, payload hash,
++availability digest, payload length (u32), proposer (u32), skipped leaders (at most 1024
++keys of 1..=128 bytes) and the control witness (at most 2048 bytes). It computes
++`block_hash = H("sumeragi/block" ‖ instance ‖ be64 epoch ‖ context ‖ be64 height ‖
++be64 origin_view ‖ parent_hash ‖ parent_result ‖ payload_hash ‖ availability_digest ‖
++be32 payload_len ‖ be32 proposer ‖ be32 n ‖ (be16 len ‖ key)* ‖ be32 control_len ‖
++control)` with `H` = BLAKE2b-256 and the low bit of byte 31 set (`iroha_crypto::Hash`).
++
++Checked: the height-1024 and height-1025 consensus headers of the quote-proof fixtures hash
++to the block hashes their Rust CommitQCs sign (Python recomputation, then through
++`finality_proof::certify` in iroha_data_model/conformance/finality).
++
++## Checking
++
++`conformance/lane-b-check.sh` is closure-check.sh with lane B's own export directory and
++witness store (`target/lane-b/`) and lane B's drivers (iroha_data_model
++`conformance/finality` and `conformance/fee_v1`). `--skip-root` runs only the drivers.
++
++What the check rests on: the frozen compiler `makoto/target/head-d5d61bd/kamotsu`; the
++services export of `libraries/checkout.py`; iroha_sumeragi and iroha_torii_shared as their
++working trees; every other library at its committed `fix/native-check` head (so another
++lane's uncommitted files cannot break it), with iroha_data_model at its head plus lane B's
++files and module names (taken from `$LANE_B_SOURCE` when set, lane B's staging copy under
++`target/lane-b/stage/` since AGENTS.md requires a linked library to change only after its
++check passes elsewhere; else from the iroha_data_model working tree); and a dependency the export lacks (tokio, http1, serde_json since
++the iroha root gained calls) copied in at its committed head, or as its tree when it is a
++plain directory of the makoto checkout with no repository of its own. The drivers compare
++with Rust bytes and hashes recorded in fixtures; nothing builds Rust.
++
++## Takeover log
++
++- 2026-12-19 (lane B): nobody had started items 11 and 12. Baseline closure check with
++  lane-b-check.sh: root passed, 24,774 obligations (332 s cold store).
++- 2026-12-19 (lane B): item 11 committed (iroha_data_model 65cea4d; check 45,833
++  obligations, 67 finality cases). The check then failed twice on other lanes' committed
++  changes (the iroha root linking tokio; catalog re-pins of block_entries and
++  block_wire), fixed by overlaying other libraries at their heads and adding missing
++  dependencies. Item 12 `fee_v1_retail` committed (iroha_data_model 9c0912f): run4 on
++  HEAD 57347ab, root 34,028, finality 22,361, fee_v1 22,380, 78,769 in all, exit 0
++  (579 s). Two attempts ended with exit 141 (SIGPIPE) at different libraries during the
++  overlay: `git archive HEAD | tar -x` under `pipefail`, where bsdtar can stop reading
++  before git archive writes its last padding. The overlay now archives through a file.
++- 2026-12-19 (lane B, on the coordinator's request): the two quote-proof fixtures in
++  iroha_data_model are now hex text (`*.norito.hex`), because the port patch is plain
++  `git diff` and printed only "Binary files … differ" for them. iroha_data_model 5e47351
++  (also `finality_proof::context_id`). Round trip, `target/lane-b/roundtrip.sh <library>
++  <pin8>` (git archive of the pin, `git apply` of the patch, `diff -r` with git archive of
++  fix/native-check): iroha_data_model 169 files, iroha_sumeragi 26, iroha 52, identical.
++  Check run6 with the file-based overlay: 80,597 obligations, exit 0 (181 s).
++- 2026-12-19 (lane B): item 12 receipts and policy hash committed (iroha_data_model 5bee4d8;
++  run7: 81,895 obligations, fee_v1 34 cases, exit 0). Root `test --world
++  tokio/conformance/world.json`: 1830 of 1830 passed. closure-check.sh runs both lane B
++  drivers (iroha c79262f).
++- **Mistake, 2026-12-19 12:08:** iroha 03bcfd9 ("Record lane B's policy hash … item 12")
++  also committed lane C's files, which were staged in the shared index at that moment
++  (multisig_read, the torii and torii_offline drivers, torii-check.sh, Kamotsu.toml,
++  NOTES.md); my blob for NIUE-SURFACE.md replaced lane C's staged rows. Lane C committed
++  its rows on top at once (4d698fb, whose message says so), so the history was left as it
++  is rather than rewritten. **iroha 03bcfd9 therefore also contains lane C's work** (11 files,
++  2,768 lines: `conformance/torii/*`, `conformance/torii_offline/*`,
++  `conformance/torii-check.sh`, `src/multisig_read.*`, `Kamotsu.toml`, lane C's NOTES.md
++  sections, besides lane B's row 12). From now on lane B follows libraries/AGENTS.md ("Two
++  lanes can share one library repository"): nothing left staged, every commit through
++  `GIT_INDEX_FILE=$PWD/.git/index.lane-b` (or `git commit --only` for files that are lane
++  B's alone), `git show --stat HEAD` read after each commit, and a shared NOTES.md or
++  NIUE-SURFACE.md committed only when lane B's sections are its only uncommitted change.
+diff --git a/conformance/lane-b-check.sh b/conformance/lane-b-check.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..d5bf1f16dee39f4cda8f0f9d723ff4d7cbacd2b3
+--- /dev/null
++++ b/conformance/lane-b-check.sh
+@@ -0,0 +1,174 @@
++#!/usr/bin/env bash
++# Check lane B of the Iroha port (finality envelopes and validation-fee V1
++# types, NIUE-SURFACE.md items 11 and 12) the way its results were produced.
++#
++# Same steps as libraries/iroha/conformance/closure-check.sh, with a private
++# export directory and witness store so that the four Iroha lanes do not
++# share one:
++#
++#  1. Export the qualified services closure of `iroha` into
++#     libraries/iroha_sumeragi/target/lane-b/closure (checkout.py
++#     --export-services).
++#  2. Overlay the Iroha libraries on that export: lane B's own libraries as
++#     working trees, the others at their committed fix/native-check heads,
++#     iroha_data_model at its head plus lane B's files (see the loop below).
++#  3. Run `check` on the 0.2 `iroha` root, which checks the whole closure,
++#     every module of iroha_data_model, iroha_sumeragi and iroha_torii_shared
++#     included.
++#  4. Build and run lane B's conformance drivers against the closure.
++#
++# Usage: lane-b-check.sh [--skip-root]   (--skip-root runs only the drivers)
++# Prints the obligation totals and exits non-zero on the first failure.
++# Environment: KAMOTSU (default target/head-d5d61bd/kamotsu), PYTHON
++# (default /opt/homebrew/bin/python3.12). No network, no Rust build. Writes
++# only below libraries/iroha_sumeragi/target/lane-b.
++set -euo pipefail
++
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++root="$(cd "$here/../../.." && pwd)"
++libraries="$root/libraries"
++kamotsu="${KAMOTSU:-$root/target/head-d5d61bd/kamotsu}"
++python="${PYTHON:-/opt/homebrew/bin/python3.12}"
++lane="$libraries/iroha_sumeragi/target/lane-b"
++closure="$lane/closure"
++logs="$lane/logs"
++export XDG_CACHE_HOME="$lane/xdg-cache"
++# Where lane B's iroha_data_model files come from: the working tree by default, or a staging
++# copy (libraries/AGENTS.md, "A library that others link must check at every moment": lane B
++# develops in target/lane-b/stage/iroha_data_model and copies into the working tree only
++# after this check passes there).
++lane_b_source="${LANE_B_SOURCE:-$libraries/iroha_data_model}"
++
++skip_root=0
++[ "${1:-}" = "--skip-root" ] && skip_root=1
++
++owned=(norito iroha iroha_crypto iroha_data_model iroha_model_base iroha_primitives
++       iroha_sumeragi iroha_torii_shared iroha_version blake2 blake3 blst
++       iroha_executor_data_model)
++# Catalog libraries whose in-place code the owned libraries' contract-model pins now cover
++# (closure-check.sh `integrated`, libraries/iroha/INTEGRATION.md); overlaid at their
++# committed heads.
++integrated=(base64 curve25519_dalek ed25519_dalek ghash polyval)
++
++# Lane B's conformance drivers, relative to libraries/, in the order they run.
++drivers=(iroha_data_model/conformance/finality
++         iroha_data_model/conformance/fee_v1)
++
++fail() { echo "lane-b-check: $*" >&2; exit 1; }
++
++[ -x "$kamotsu" ] || fail "no kamotsu at $kamotsu"
++[ -x "$python" ] || fail "no python at $python"
++mkdir -p "$lane" "$XDG_CACHE_HOME"
++rm -rf "$closure" "$logs"
++mkdir -p "$logs"
++
++echo "== export services closure of iroha into $closure"
++"$python" -B "$libraries/checkout.py" --export-services iroha "$closure" > "$logs/export.log" 2>&1 \
++    || { tail -20 "$logs/export.log"; fail "export failed"; }
++
++echo "== overlay the Iroha libraries"
++# Lane B's own libraries go in as their working trees. Every other library goes in at its
++# committed fix/native-check head, so that another lane's half-written files cannot break
++# this check; iroha_data_model goes in at its head plus lane B's working files (the state
++# lane B commits), with lane B's module names added to the head's module list.
++mine=(iroha_sumeragi iroha_torii_shared)
++lane_b_paths=(src/epoch_boundary.mkt src/epoch_boundary.spec.mkt conformance/finality
++              conformance/fee_v1)
++for name in "${owned[@]}" "${integrated[@]}"; do
++    [ -d "$libraries/$name" ] || fail "missing library $name"
++    if [ -d "$closure/$name" ] || grep -qs "path = \"../$name\"" "$closure"/*/Kamotsu.toml; then
++        rev="$(git -C "$libraries/$name" rev-parse --short HEAD)"
++        branch="$(git -C "$libraries/$name" branch --show-current)"
++        dirty="$(git -C "$libraries/$name" status --porcelain | wc -l | tr -d ' ')"
++        if [[ " ${mine[*]} " == *" $name "* ]]; then
++            rsync -a --delete --exclude .git --exclude target --exclude Kamotsu.lock \
++                "$libraries/$name/" "$closure/$name/"
++            echo "   $name $branch $rev + working tree (uncommitted paths: $dirty)"
++            continue
++        fi
++        rm -rf "$closure/$name"
++        mkdir -p "$closure/$name"
++        # Through a file: bsdtar may stop reading before git archive writes its last padding,
++        # and under pipefail that SIGPIPE (exit 141) ended two earlier runs at random places.
++        git -C "$libraries/$name" archive -o "$closure/.archive.tar" HEAD
++        tar -x -f "$closure/.archive.tar" -C "$closure/$name"
++        rm -f "$closure/.archive.tar"
++        if [ "$name" = iroha_data_model ]; then
++            src="$lane_b_source"
++            for path in "${lane_b_paths[@]}" $(cd "$src" && ls src/finality_* src/fee_v1_* \
++                    src/parliament_* 2>/dev/null); do
++                [ -e "$src/$path" ] || continue
++                mkdir -p "$(dirname "$closure/$name/$path")"
++                rsync -a --delete --exclude target "$src/$path" "$(dirname "$closure/$name/$path")/"
++            done
++            modules="$(sed -n 's/^modules = \[\(.*\)\]$/\1/p' "$src/Kamotsu.toml" | tr -d ' "' \
++                | tr ',' '\n' | grep -E '^(finality_|fee_v1_|parliament_)' || true)"
++            for m in $modules; do
++                grep -q "\"$m\"" "$closure/$name/Kamotsu.toml" \
++                    || sed -i '' "s/^\(modules = \[.*\)\]$/\1, \"$m\"]/" "$closure/$name/Kamotsu.toml"
++            done
++            echo "   $name $branch $rev + lane B files from $src ($(echo $modules | tr '\n' ' '))"
++        else
++            echo "   $name $branch $rev (committed head; uncommitted paths left out: $dirty)"
++        fi
++    fi
++done
++# A dependency the export lacks (a library another lane added to a committed manifest) is
++# copied in at its committed head, or as its tree when it has no repository of its own,
++# until nothing is missing.
++added=1
++while [ "$added" = 1 ]; do
++    added=0
++    for manifest in "$closure"/*/Kamotsu.toml; do
++        for dep in $(sed -n 's/^[a-z0-9_]* = { path = "\.\.\/\([a-z0-9_]*\)" }$/\1/p' "$manifest"); do
++            [ -d "$closure/$dep" ] && continue
++            [ -f "$libraries/$dep/Kamotsu.toml" ] \
++                || fail "$(basename "$(dirname "$manifest")") needs $dep, absent from the closure and from libraries/"
++            mkdir -p "$closure/$dep"
++            if [ -d "$libraries/$dep/.git" ]; then
++                git -C "$libraries/$dep" archive -o "$closure/.archive.tar" HEAD
++                tar -x -f "$closure/.archive.tar" -C "$closure/$dep"
++                rm -f "$closure/.archive.tar"
++                echo "   $dep $(git -C "$libraries/$dep" rev-parse --short HEAD) (not in the export: committed head added)"
++            else
++                # A plain 0.2 directory of the makoto checkout (tokio, http1): its tree as it is.
++                rsync -a --delete --exclude target --exclude Kamotsu.lock "$libraries/$dep/" "$closure/$dep/"
++                echo "   $dep (not in the export, no repository of its own: in-place tree added)"
++            fi
++            added=1
++        done
++    done
++done
++
++obligations() { sed -n 's/.*proof replay accepted all \([0-9]*\) obligations.*/\1/p' "$1" | tail -1; }
++
++total=0
++if [ "$skip_root" = 0 ]; then
++    echo "== check iroha root"
++    if ! "$kamotsu" --package "$closure/iroha" check > "$logs/check-iroha.log" 2>&1; then
++        grep -E '^error|^ *= ' "$logs/check-iroha.log" | head -60
++        fail "check of the iroha root failed (log: $logs/check-iroha.log)"
++    fi
++    n="$(obligations "$logs/check-iroha.log")"
++    [ -n "$n" ] || fail "no obligation total in $logs/check-iroha.log"
++    grep 'check passed' "$logs/check-iroha.log" | sed 's/^ */   /'
++    echo "   iroha root: $n obligations"
++    total=$((total + n))
++fi
++
++for driver in "${drivers[@]}"; do
++    name="$(echo "$driver" | tr '/' '-')"
++    echo "== conformance $driver"
++    [ -f "$closure/$driver/compare.py" ] || fail "missing driver $driver"
++    if ! "$python" -B "$closure/$driver/compare.py" --kamotsu "$kamotsu" > "$logs/$name.log" 2>&1; then
++        grep -E '^error|MISMATCH|differ|Error|FAIL' "$logs/$name.log" | head -40
++        fail "conformance $driver failed (log: $logs/$name.log)"
++    fi
++    n="$(obligations "$logs/$name.log")"
++    [ -n "$n" ] || fail "no obligation total in $logs/$name.log"
++    tail -1 "$logs/$name.log" | sed 's/^/   /'
++    echo "   driver: $n obligations"
++    total=$((total + n))
++done
++
++echo "== all passed: $total obligations replayed in all (closure: $closure)"
+diff --git a/src/sumeragi_header.mkt b/src/sumeragi_header.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd0ccaa1675f31dbd8f75d0095728eb7669080d0
+--- /dev/null
++++ b/src/sumeragi_header.mkt
+@@ -0,0 +1,320 @@
++use payload::Layout;
++use payload::Span;
++
++#[derive(Copy)]
++struct Cursor {
++    at: usize,
++    end: usize,
++    failed: bool,
++}
++
++fn field(data: &[u8], cursor: &mut Cursor) -> Span
++    ensures result.start <= result.end <= data.len()
++    ensures cursor.end == old(cursor).end
++    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at < result.start
++        && cursor.at == result.end && cursor.at <= cursor.end
++{
++    if !cursor.failed {
++        let member = payload::read_field(&data, cursor.at, cursor.end, Layout::Compact);
++        match member {
++            Some(span) => {
++                cursor.at = span.end;
++                return span;
++            }
++            None => {
++                cursor.failed = true;
++            }
++        }
++    }
++    Span { start: 0, end: 0 }
++}
++
++fn word(data: &[u8], cursor: &mut Cursor, width: usize) -> u64 {
++    let span = field(&data, &mut cursor);
++    let value = payload::read_word(&data, span.start, span.end, width);
++    match value {
++        Some(w) => {
++            if w.next == span.end {
++                return w.value;
++            }
++        }
++        None => {}
++    }
++    cursor.failed = true;
++    0
++}
++
++// Hash32 is a single-field record of a raw 32-byte array.
++fn hash32(data: &[u8], cursor: &mut Cursor) -> [u8; 32] {
++    let outer = field(&data, &mut cursor);
++    let mut inner = Cursor { at: outer.start, end: outer.end, failed: cursor.failed };
++    let span = field(&data, &mut inner);
++    let mut out = [0u8; 32];
++    if inner.failed || inner.at != inner.end || span.end - span.start != 32 {
++        cursor.failed = true;
++        return out;
++    }
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        decreases 32 - i
++    {
++        out[i] = data[span.start + i];
++        i += 1;
++    }
++    out
++}
++
++fn put_be(out: &mut [u8; 242], at: usize, width: usize, value: u64)
++    requires at + width <= 242 && width <= 8
++{
++    let mut i: usize = 0;
++    while i < width
++        invariant i <= width
++        decreases width - i
++    {
++        let shift = (8 * (width - 1 - i)) as% u32;
++        out[at + i] = (value >> shift) as% u8;
++        i += 1;
++    }
++}
++
++fn put_hash(out: &mut [u8; 242], at: usize, h: &[u8; 32])
++    requires at + 32 <= 242
++{
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        decreases 32 - i
++    {
++        out[at + i] = h[i];
++        i += 1;
++    }
++}
++
++// One skipped leader: a single-field record holding the raw key as packed bytes.
++fn leader_key(data: &[u8], element: Span) -> Option<Span>
++    ensures match result {
++        Some(k) => element.start < k.start && k.start < k.end && k.end <= element.end
++            && element.end <= data.len() && k.end - k.start <= 128,
++        None => true,
++    }
++{
++    if element.start > element.end || element.end > data.len() {
++        return None;
++    }
++    let mut c = Cursor { at: element.start, end: element.end, failed: false };
++    let inner = field(&data, &mut c);
++    if c.failed || c.at != c.end {
++        return None;
++    }
++    match payload::read_bytes(&data, inner.start, inner.end, Layout::Compact) {
++        Some(k) => {
++            if k.end != inner.end || k.end == k.start || k.end - k.start > 128 {
++                return None;
++            }
++            Some(k)
++        }
++        None => None,
++    }
++}
++
++// Count and validate the skipped leaders without hashing them yet.
++fn leaders(data: &[u8], span: Span) -> Option<usize>
++    ensures match result {
++        Some(n) => n <= 1024 && span.start <= span.end && span.end <= data.len(),
++        None => true,
++    }
++{
++    if span.start > span.end || span.end > data.len() {
++        return None;
++    }
++    let count = match payload::read_count(&data, span.start, span.end, Layout::Compact) {
++        Some(w) => w,
++        None => {
++            return None;
++        }
++    };
++    if count.value > 1024 {
++        return None;
++    }
++    let n = count.value as usize;
++    let mut c = Cursor { at: count.next, end: span.end, failed: false };
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        let element = field(&data, &mut c);
++        if c.failed {
++            return None;
++        }
++        let key = leader_key(&data, element);
++        if key == None {
++            return None;
++        }
++        i += 1;
++    }
++    if c.failed || c.at != c.end {
++        return None;
++    }
++    Some(n)
++}
++
++// Stream the counted key list of the hash preimage: be32(n), then be16(len) ‖ key per leader.
++fn hash_leaders(state: &mut blake2::Stream, data: &[u8], span: Span, n: usize) -> bool {
++    if span.start > span.end || span.end > data.len() || n > 1024 {
++        return false;
++    }
++    let count = match payload::read_count(&data, span.start, span.end, Layout::Compact) {
++        Some(w) => w,
++        None => {
++            return false;
++        }
++    };
++    let header = [0u8, 0, (n >> 8) as% u8, n as% u8];
++    let ok = blake2::update(&mut state, &header, 0, 4);
++    if !ok {
++        return false;
++    }
++    let mut c = Cursor { at: count.next, end: span.end, failed: false };
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        let element = field(&data, &mut c);
++        if c.failed {
++            return false;
++        }
++        let key = match leader_key(&data, element) {
++            Some(k) => k,
++            None => {
++                return false;
++            }
++        };
++        let len = key.end - key.start;
++        let prefix = [0u8, len as% u8];
++        let a = blake2::update(&mut state, &prefix, 0, 2);
++        let b = blake2::update(&mut state, &data, key.start, key.end);
++        if !a || !b {
++            return false;
++        }
++        i += 1;
++    }
++    true
++}
++
++pub fn decode(data: &[u8], start: usize, end: usize) -> Option<CoreHeader> {
++    if start >= end || end > data.len() {
++        return None;
++    }
++    let mut c = Cursor { at: start, end: end, failed: false };
++    let instance = hash32(&data, &mut c);
++    let epoch_span = field(&data, &mut c);
++    let mut e = Cursor { at: epoch_span.start, end: epoch_span.end, failed: c.failed };
++    let epoch = word(&data, &mut e, 8);
++    let context = hash32(&data, &mut e);
++    if e.failed || e.at != e.end {
++        return None;
++    }
++    let height = word(&data, &mut c, 8);
++    let origin_view = word(&data, &mut c, 8);
++    let parent_hash = hash32(&data, &mut c);
++    let parent_result = hash32(&data, &mut c);
++    let payload_hash = hash32(&data, &mut c);
++    let availability_digest = hash32(&data, &mut c);
++    let payload_len = word(&data, &mut c, 4);
++    let proposer = word(&data, &mut c, 4);
++    let skipped_span = field(&data, &mut c);
++    let control_span = field(&data, &mut c);
++    if c.failed || c.at != c.end {
++        return None;
++    }
++    let skipped = match leaders(&data, skipped_span) {
++        Some(n) => n,
++        None => {
++            return None;
++        }
++    };
++    let control = match payload::read_bytes(&data, control_span.start, control_span.end, Layout::Compact) {
++        Some(s) => s,
++        None => {
++            return None;
++        }
++    };
++    if control.end != control_span.end || control.end - control.start > 2048 {
++        return None;
++    }
++    let control_len = control.end - control.start;
++
++    let mut fixed = [0u8; 242];
++    let tag = b"sumeragi/block";
++    let mut i: usize = 0;
++    while i < 14
++        invariant i <= 14
++        decreases 14 - i
++    {
++        fixed[i] = tag[i];
++        i += 1;
++    }
++    put_hash(&mut fixed, 14, &instance);
++    put_be(&mut fixed, 46, 8, epoch);
++    put_hash(&mut fixed, 54, &context);
++    put_be(&mut fixed, 86, 8, height);
++    put_be(&mut fixed, 94, 8, origin_view);
++    put_hash(&mut fixed, 102, &parent_hash);
++    put_hash(&mut fixed, 134, &parent_result);
++    put_hash(&mut fixed, 166, &payload_hash);
++    put_hash(&mut fixed, 198, &availability_digest);
++    put_be(&mut fixed, 230, 4, payload_len);
++    put_be(&mut fixed, 234, 4, proposer);
++    let mut state = blake2::start();
++    let first = blake2::update(&mut state, &fixed, 0, 238);
++    let leaders_ok = hash_leaders(&mut state, &data, skipped_span, skipped);
++    if !first || !leaders_ok {
++        return None;
++    }
++    let control_prefix = [0u8, 0, (control_len >> 8) as% u8, control_len as% u8];
++    let a = blake2::update(&mut state, &control_prefix, 0, 4);
++    let b = blake2::update(&mut state, &data, control.start, control.end);
++    if !a || !b {
++        return None;
++    }
++    let mut hash = blake2::finish(&state);
++    hash[31] = hash[31] | 1;
++    Some(CoreHeader {
++        instance: instance,
++        epoch: epoch,
++        context: context,
++        height: height,
++        origin_view: origin_view,
++        parent_hash: parent_hash,
++        parent_result: parent_result,
++        payload_hash: payload_hash,
++        availability_digest: availability_digest,
++        payload_len: payload_len as% u32,
++        proposer: proposer as% u32,
++        skipped: skipped,
++        control_len: control_len,
++        hash: hash,
++    })
++}
++
++#[test]
++fn refuses_empty_reversed_and_past_the_end_spans() {
++    let data = [33u8, 32, 0, 0];
++    let empty = match decode(&data, 2, 2) {
++        Some(_) => false,
++        None => true,
++    };
++    let reversed = match decode(&data, 3, 1) {
++        Some(_) => false,
++        None => true,
++    };
++    let past = match decode(&data, 0, 5) {
++        Some(_) => false,
++        None => true,
++    };
++    assert empty && reversed && past;
++}
+diff --git a/src/sumeragi_header.spec.mkt b/src/sumeragi_header.spec.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb3efabeecc600a2e8a1cd0ebd4ca55b9b11cf4d
+--- /dev/null
++++ b/src/sumeragi_header.spec.mkt
+@@ -0,0 +1,46 @@
++// The consensus header a Sumeragi CommitQC signs (`iroha_sumeragi::BlockHeader`,
++// crates/iroha_sumeragi/src/message.rs at Iroha db4e1e46) and its block hash
++// (`preimage::block_hash_preimage`, hashed with the chain hash `H`, which is
++// iroha_crypto::Hash: BLAKE2b-256 with the low bit of the last byte set).
++
++/// A decoded compact `iroha_sumeragi::BlockHeader` and its `block_hash`.
++#[derive(Copy)]
++pub struct CoreHeader {
++    pub instance: [u8; 32],
++    pub epoch: u64,
++    pub context: [u8; 32],
++    pub height: u64,
++    pub origin_view: u64,
++    pub parent_hash: [u8; 32],
++    pub parent_result: [u8; 32],
++    pub payload_hash: [u8; 32],
++    pub availability_digest: [u8; 32],
++    pub payload_len: u32,
++    pub proposer: u32,
++    /// Number of skipped leaders (each a 1..=128-byte raw key).
++    pub skipped: usize,
++    /// Length of the control witness (at most 2048 bytes).
++    pub control_len: usize,
++    /// `H(TAG_BLOCK ‖ I ‖ be64(epoch) ‖ context ‖ be64(h) ‖ be64(origin_view) ‖ parent_hash ‖
++    /// parent_result ‖ payload_hash ‖ availability_digest ‖ be32(payload_len) ‖ be32(proposer) ‖
++    /// be32(n) ‖ (be16(len) ‖ key)* ‖ be32(control_len) ‖ control)`.
++    pub hash: [u8; 32],
++}
++
++/// Decode exactly one unframed compact `iroha_sumeragi::BlockHeader` occupying
++/// `data[start..end]` and compute its block hash. Every field must consume its
++/// declared span; at most 1024 skipped leaders of 1..=128 bytes and a control
++/// witness of at most 2048 bytes are accepted, as the Rust decoder bounds them.
++pub fn decode(data: &[u8], start: usize, end: usize) -> Option<CoreHeader>
++    ensures match result {
++        Some(h) => start < end && end <= data.len() && h.skipped <= 1024 && h.control_len <= 2048,
++        None => true,
++    };
++
++example decode([], 0, 0) == None;
++example decode([], 0, 0) != Some(CoreHeader {
++    instance: [0u8; 32], epoch: 0, context: [0u8; 32], height: 0, origin_view: 0,
++    parent_hash: [0u8; 32], parent_result: [0u8; 32], payload_hash: [0u8; 32],
++    availability_digest: [0u8; 32], payload_len: 0, proposer: 0, skipped: 0, control_len: 0,
++    hash: [0u8; 32],
++});

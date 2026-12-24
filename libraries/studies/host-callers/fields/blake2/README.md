@@ -1,7 +1,7 @@
 # BLAKE2 digest and streaming proofs
 
 From the workspace root, use Python 3.11 or newer, a C11 compiler and the
-[upstream revision](../../../../sources.toml) in `libraries/blake2`.
+[upstream revision](../../../../export-sources.toml) in `libraries/blake2`.
 
 ```sh
 cargo build --release --locked --offline -p kamotsu -p makotoc

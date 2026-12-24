@@ -101,7 +101,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/release/makotoc")
     args = parser.parse_args()
-    pins = checkout.load_sources(LIBRARIES)
+    pins = checkout.load_export_sources(LIBRARIES)
     patches = checkout.release_patches(LIBRARIES, pins) | checkout.release_patches(HERE.parent, pins)
     with tempfile.TemporaryDirectory(prefix="makoto-writers-") as tmp:
         work = Path(tmp).resolve()

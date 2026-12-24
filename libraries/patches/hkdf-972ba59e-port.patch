@@ -1,0 +1,555 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 9c55837ddcdd6dafeb357f3a788655364e5ae458..2bf8c0a7d748fd88bc73ed4f43a1bb9912b626ca 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -7,7 +7,8 @@ edition = "2027"
+ makoto = "0.1.0"
+ 
+ [library]
+-modules = ["hkdf"]
++modules = ["hkdf", "hkdf_sha3_512"]
+ 
+ [dependencies]
++sha3 = { path = "../sha3" }
+ hmac = { path = "../hmac" }
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c2f885be0bc9df5dd528be183ad39cc60170d2d
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,137 @@
++# hkdf: port notes
++
++## Status
++
++HKDF-SHA-256 (`hkdf`) and the new HKDF-SHA3-512 with HMAC-SHA3-512
++(`hkdf_sha3_512`) pass `check` with nothing open and `test --native` on
++branch `fix/native-check` (from pin `bef91cfc`), in place and as a path
++dependency of a 0.2 root. At the pin, `check` refused compilation: `extract`
++had no contract and the RFC 5869 whole-output test asserts were open.
++
++| Check | Command (from the makoto checkout) | Result |
++| --- | --- | --- |
++| Proofs | `target/head-d5d61bd/kamotsu --package libraries/hkdf check` | 1817 of 1817 obligations (makoto-linear/3, including `hmac`, `sha1`, `sha2`, `sha3`, `keccak`), check passed |
++| Native | `target/head-d5d61bd/kamotsu --package libraries/hkdf test --native` | 116 agree, 0 disagree (package and dependency examples and tests) |
++| 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/hkdf/conformance/lengths check` | 1876 of 1876 obligations (makoto-linear/4) |
++| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 906 of 906 lines (304 items) match; interpreter: 905 lines from 303 of 304 items match, item 303 (16,320-byte HKDF-SHA3-512 output) exceeds the step limit |
++
++Cumulative diff: `libraries/patches/hkdf-bef91cfc-port.patch`. The manifest
++now also depends on `sha3` (`../sha3`, branch `fix/native-check`).
++
++## Public API
++
++`hkdf` (signatures unchanged):
++
++- `extract(salt, ikm) -> [u8; 32]`, now
++  `ensures result == hmac::keyed_mac(salt, hmac::block_digest(salt), ikm)`.
++- `expand(prk, info, output) -> bool`: true exactly when `prk.len() >= 32`
++  and `output.len() <= 8160`; refusal writes nothing.
++- `derive(salt, ikm, info, output) -> bool`: true exactly when
++  `output.len() <= 8160`; refusal writes nothing.
++
++`hkdf_sha3_512` (new):
++
++- `authenticate(key, message, tag) -> bool`: HMAC-SHA3-512 into exactly 64
++  bytes (refuses other lengths without writing).
++- `extract(salt, ikm, prk) -> bool`: 64-byte pseudorandom key.
++- `expand_parts(prk, first, second, third, output) -> bool`: Expand with
++  `info = first || second || third` (the Rust `expand_multi_info`).
++- `expand(prk, info, output) -> bool`, `derive(salt, ikm, info, output) -> bool`.
++- Expand refuses a key under 64 bytes or an output over 255 × 64 = 16,320
++  bytes; derive refuses an output over 16,320 bytes; refusals write nothing.
++
++The SHA3 functions write into caller buffers and return `bool` (the shape of
++`sha3::digest`) because no functional contract can be stated for them (see
++below), and every public function needs a provable positive and negative
++example.
++
++## HKDF-SHA3-512 construction (FI Core identifier policy)
++
++Recorded from `iroha_crypto/src/ram_lfe.rs` (crates `hkdf` 0.13.0 and `sha3`
++0.10.9 in Iroha's lock): `SimpleHkdf::<Sha3_512>`, i.e. RFC 5869 over
++HMAC-SHA3-512, where HMAC's block size is the SHA3-512 rate of 72 bytes (a
++key longer than 72 bytes is replaced by its 64-byte SHA3-512 digest, then
++zero padded to 72). HashLen is 64; a PRK shorter than 64 bytes is refused, as
++in `Hkdf::from_prk`.
++
++- `derive_phone_retail_nullifier_v1`: salt = 32-byte network id, IKM =
++  secret (at least 32 bytes), info =
++  `b"iroha.identifier.phone_retail.nullifier.v1" || canonical_phone`, L = 32.
++  In Makoto: `extract(&network_id, &secret, &mut prk)` then
++  `expand_parts(&prk, DOMAIN, &phone, b"", &mut out32)`.
++- `evaluate_hkdf_prf` (backend `hkdf-sha3-512-prf-v1`): salt =
++  `b"iroha.ram_lfe.hkdf_salt.hkdf_sha3_512_prf.v1" || policy_hash` (32
++  bytes), IKM = secret; opaque output = Expand with info parts
++  `[b"iroha.ram_lfe.opaque_info.hkdf_sha3_512_prf.v1", transcript]`, 32
++  bytes; receipt = Expand with info
++  `b"iroha.ram_lfe.receipt_info.hkdf_sha3_512_prf.v1" || transcript || opaque_id`,
++  32 bytes. The caller concatenates the salt into one buffer (its length is
++  fixed); the info parts map to `expand_parts`.
++
++The Niue FI backend (`registration.rs`, `bootstrap_identifier_policies.rs`)
++only selects the backend and computes commitments; the HKDF evaluation runs
++in Iroha's resolver.
++
++## What is proved
++
++- `extract` equals RFC 5869 Extract over the functionally specified
++  HMAC-SHA-256 (the example `extract(b"", b"")` is HMAC-SHA-256 with empty
++  key and message).
++- Refusal and atomicity contracts for every function above; memory and
++  arithmetic safety and termination of the block loops.
++
++## What is not proved (dropped contracts)
++
++- The bytes produced by `expand`/`derive` (both hashes): an RFC 5869 Expand
++  specification needs a recursive spec function over
++  `hmac::keyed_mac(prk, …, T(i-1) || info || i)` with computed arguments,
++  which fails well-formedness in the native checker (see
++  `libraries/hmac/NOTES.md`, checker limits 4 and 5).
++- HMAC-SHA3-512 and the SHA3 HKDF outputs: `sha3` is specified functionally
++  only within one rate block (no permutation during absorption), and the
++  72-byte HMAC pad alone fills a SHA3-512 block.
++- The RFC 5869 vectors that were open asserts at the pin moved to the
++  conformance harness.
++
++## Conformance
++
++`conformance/lengths/` (makoto 0.2.0 root) prints, for output lengths 0
++through 300, HKDF-SHA-256 and HKDF-SHA3-512 with salt lengths `3n mod 160`
++(empty salt included, and salts longer than both HMAC blocks), IKM lengths
++`7n mod 100 + 1` and info lengths `11n mod 90`, plus the HMAC-SHA3-512 tag of
++the same salt and IKM; then the phone-retail nullifier layout and the largest
++output of each hash (8,160 and 16,320 bytes). `conformance/lengths.py`
++compares every line with RFC 5869 written in Python over Python 3.12's
++`hmac` and `hashlib` (checked first against RFC 5869 A.1 and A.3). The older
++`conformance/compare.py` comparison against the locked Rust crates is
++unchanged.
++
++```sh
++target/head-d5d61bd/kamotsu --package libraries/hkdf/conformance/lengths check
++/opt/homebrew/bin/python3.12 libraries/hkdf/conformance/lengths.py \
++    --kamotsu target/head-d5d61bd/kamotsu
++```
++
++## Checker limits hit
++
++- The pin's block-copy loop
++  (`while i < 32 && written < output.len() { …; written += 1 }` inside the
++  block loop) leaves the outer termination obligation open once the loop
++  invariant also bounds `output.len()` ("omitted premise: unsupported nested
++  quantifier"). Copying `take = min(32, remaining)` bytes and adding `take`
++  afterwards passes.
++- In a 0.1 package, a byte-string literal cannot be passed for a reference
++  parameter (E0504 "pass `&place`"); tests bind literals to locals first.
++  0.2 roots accept the literal.
++
++## Missing compared with the Rust crate
++
++The Rust crate is generic over the hash and offers `Hkdf::new` with an
++explicit PRK object and `expand_multi_info` with any number of parts; here
++there are two fixed instantiations and three info parts.
++
++## Decisions for the owner
++
++- Accept refusal-only contracts for the HKDF-SHA3-512 functions with
++  conformance evidence, or fund the checker work to specify SHA3 across
++  permutations.
+diff --git a/conformance/lengths/Kamotsu.toml b/conformance/lengths/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..83410ac4a5d9cf22d3c0fefb2cfdf90fe160bf97
+--- /dev/null
++++ b/conformance/lengths/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "hkdf_lengths"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++hkdf = { path = "../.." }
+diff --git a/conformance/lengths/src/main.mkt b/conformance/lengths/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae0ae4a09ab2cc7d8b02a64327ad647ac255a14e
+--- /dev/null
++++ b/conformance/lengths/src/main.mkt
+@@ -0,0 +1,140 @@
++// Items 0 through 300 print HKDF-SHA-256 and HKDF-SHA3-512 output of n
++// bytes with salt, key-material and info lengths that vary with n, then the
++// HMAC-SHA3-512 tag of the same salt and key material. Item 301 prints the
++// Iroha phone-retail nullifier layout; items 302 and 303 the largest output
++// of each hash. lengths.py recomputes every line.
++
++fn emit(data: &[u8])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < data.len()
++        invariant i <= data.len()
++        decreases data.len() - i
++    {
++        print_uint(data[i] as u64);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++// Two big-endian bytes from standard input, or the default at end of input.
++fn read_index(default: usize) -> usize
++    uses io
++{
++    match read_byte() {
++        Some(high) => match read_byte() {
++            Some(low) => (high as usize) * 256 + (low as usize),
++            None => default,
++        },
++        None => default,
++    }
++}
++
++const TOTAL: usize = 304;
++
++fn fill(buf: &mut [u8; 512], n: usize, a: usize, b: usize)
++    requires n <= 4096 && a < 256 && b < 256
++{
++    let mut j: usize = 0;
++    while j < 512
++        invariant j <= 512 && n <= 4096 && a < 256 && b < 256
++        decreases 512 - j
++    {
++        buf[j] = ((j * a + n * b + 1) % 256) as u8;
++        j += 1;
++    }
++}
++
++fn item(n: usize)
++    uses io
++{
++    let mut salt = [0u8; 512];
++    let mut ikm = [0u8; 512];
++    let mut info = [0u8; 512];
++    let mut out = [0u8; 512];
++    if n <= 300 {
++        fill(&mut salt, n, 5, 11);
++        fill(&mut ikm, n, 7, 13);
++        fill(&mut info, n, 3, 17);
++        let s = (n * 3) % 160;
++        let k = (n * 7) % 100 + 1;
++        let i = (n * 11) % 90;
++        let ok256 = hkdf::derive(&salt[0..s], &ikm[0..k], &info[0..i], &mut out[0..n]);
++        if ok256 {
++            emit(&out[0..n]);
++        } else {
++            println();
++        }
++        let ok512 = hkdf_sha3_512::derive(&salt[0..s], &ikm[0..k], &info[0..i], &mut out[0..n]);
++        if ok512 {
++            emit(&out[0..n]);
++        } else {
++            println();
++        }
++        let mut tag = [0u8; 64];
++        let tagged = hkdf_sha3_512::authenticate(&salt[0..s], &ikm[0..k], &mut tag);
++        if tagged {
++            emit(&tag);
++        } else {
++            println();
++        }
++    } else if n == 301 {
++        // derive_phone_retail_nullifier_v1: salt is a 32-byte network id, key
++        // material a 32-byte secret, info the domain then the phone number.
++        let network = [0x4eu8; 32];
++        let secret = [0x53u8; 32];
++        let mut prk = [0u8; 64];
++        let extracted = hkdf_sha3_512::extract(&network, &secret, &mut prk);
++        let mut nullifier = [0u8; 32];
++        let expanded = hkdf_sha3_512::expand_parts(
++            &prk,
++            b"iroha.identifier.phone_retail.nullifier.v1",
++            b"+6834000",
++            b"",
++            &mut nullifier,
++        );
++        if extracted && expanded {
++            emit(&nullifier);
++        } else {
++            println();
++        }
++    } else if n == 302 {
++        let mut big256 = [0u8; 8160];
++        let max256 = hkdf::derive(b"salt", b"key material", b"info", &mut big256);
++        if max256 {
++            emit(&big256);
++        } else {
++            println();
++        }
++    } else {
++        let mut big512 = [0u8; 16320];
++        let max512 = hkdf_sha3_512::derive(b"salt", b"key material", b"info", &mut big512);
++        if max512 {
++            emit(&big512);
++        } else {
++            println();
++        }
++    }
++}
++
++// Standard input may hold two big-endian 16-bit item indices, first and
++// end; without input every item runs. The interpreter's 10,000,000-step
++// limit makes lengths.py run it over short ranges.
++fn main() -> u8
++    uses io
++{
++    let first = read_index(0);
++    let requested = read_index(TOTAL);
++    let end = if requested > TOTAL { TOTAL } else { requested };
++    let mut n = first;
++    while n < end
++        invariant end <= TOTAL
++        decreases end - n
++    {
++        item(n);
++        n += 1;
++    }
++    0
++}
+diff --git a/src/hkdf_sha3_512.mkt b/src/hkdf_sha3_512.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..71a573dac395110ae7e2f44ca3a929376831c645
+--- /dev/null
++++ b/src/hkdf_sha3_512.mkt
+@@ -0,0 +1,171 @@
++use sha3::Algorithm;
++
++// The HMAC key block: the key, or SHA3-512 of a key longer than the 72-byte
++// rate, then zeros.
++fn key_block(key: &[u8]) -> [u8; 72] {
++    let mut block = [0u8; 72];
++    if key.len() > 72 {
++        let mut digest = [0u8; 64];
++        let hashed = sha3::digest(Algorithm::Sha3_512, &key, &mut digest);
++        if !hashed {
++            return block;
++        }
++        let mut i: usize = 0;
++        while i < 64
++            invariant i <= 64
++            decreases 64 - i
++        {
++            block[i] = digest[i];
++            i += 1;
++        }
++    } else {
++        let mut i: usize = 0;
++        while i < key.len()
++            invariant i <= key.len() && key.len() <= 72
++            decreases key.len() - i
++        {
++            block[i] = key[i];
++            i += 1;
++        }
++    }
++    block
++}
++
++fn xor_pad(block: &[u8; 72], pad: u8) -> [u8; 72] {
++    let mut out = [0u8; 72];
++    let mut i: usize = 0;
++    while i < 72
++        invariant i <= 72
++        decreases 72 - i
++    {
++        out[i] = block[i] ^ pad;
++        i += 1;
++    }
++    out
++}
++
++// HMAC-SHA3-512 over previous (when chained) || a || b || c || d.
++fn mac(block: &[u8; 72], chained: bool, previous: &[u8; 64], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) -> [u8; 64] {
++    let inner_pad = xor_pad(&block, 0x36);
++    let mut inner = sha3::new(Algorithm::Sha3_512);
++    sha3::update(&mut inner, &inner_pad);
++    if chained {
++        sha3::update(&mut inner, &previous);
++    }
++    sha3::update(&mut inner, &a);
++    sha3::update(&mut inner, &b);
++    sha3::update(&mut inner, &c);
++    sha3::update(&mut inner, &d);
++    let mut inner_digest = [0u8; 64];
++    let inner_done = sha3::finalize(&inner, &mut inner_digest);
++    let outer_pad = xor_pad(&block, 0x5c);
++    let mut outer = sha3::new(Algorithm::Sha3_512);
++    sha3::update(&mut outer, &outer_pad);
++    sha3::update(&mut outer, &inner_digest);
++    let mut tag = [0u8; 64];
++    let outer_done = sha3::finalize(&outer, &mut tag);
++    if !inner_done || !outer_done {
++        return [0u8; 64];
++    }
++    tag
++}
++
++fn copy_tag(tag: &[u8; 64], out: &mut [u8])
++    requires out.len() == 64
++{
++    let mut i: usize = 0;
++    while i < 64
++        invariant i <= 64 && out.len() == 64
++        decreases 64 - i
++    {
++        out[i] = tag[i];
++        i += 1;
++    }
++}
++
++pub fn authenticate(key: &[u8], message: &[u8], tag: &mut [u8]) -> bool {
++    if tag.len() != 64 {
++        return false;
++    }
++    let block = key_block(&key);
++    let none = [0u8; 64];
++    let empty = b"";
++    let computed = mac(&block, false, &none, &message, &empty, &empty, &empty);
++    copy_tag(&computed, &mut tag);
++    true
++}
++
++pub fn extract(salt: &[u8], ikm: &[u8], prk: &mut [u8]) -> bool {
++    authenticate(&salt, &ikm, &mut prk)
++}
++
++pub fn expand_parts(prk: &[u8], first: &[u8], second: &[u8], third: &[u8], output: &mut [u8]) -> bool {
++    if prk.len() < 64 || output.len() > 255 * 64 {
++        return false;
++    }
++    let block = key_block(&prk);
++    let mut previous = [0u8; 64];
++    let mut written: usize = 0;
++    while written < output.len()
++        invariant written <= output.len() && output.len() <= 16320
++        decreases output.len() - written
++    {
++        let counter = [((written / 64) + 1) as u8; 1];
++        previous = mac(&block, written > 0, &previous, &first, &second, &third, &counter);
++        let remaining = output.len() - written;
++        let take = if remaining < 64 { remaining } else { 64 };
++        let mut i: usize = 0;
++        while i < take
++            invariant i <= take && take <= 64 && written + take <= output.len()
++            decreases take - i
++        {
++            output[written + i] = previous[i];
++            i += 1;
++        }
++        written += take;
++    }
++    true
++}
++
++pub fn expand(prk: &[u8], info: &[u8], output: &mut [u8]) -> bool {
++    let empty = b"";
++    expand_parts(&prk, &info, &empty, &empty, &mut output)
++}
++
++pub fn derive(salt: &[u8], ikm: &[u8], info: &[u8], output: &mut [u8]) -> bool {
++    if output.len() > 255 * 64 {
++        return false;
++    }
++    let mut prk = [0u8; 64];
++    let extracted = extract(&salt, &ikm, &mut prk);
++    if !extracted {
++        return false;
++    }
++    expand(&prk, &info, &mut output)
++}
++
++#[test]
++fn refusals_are_atomic_and_parts_match_single_info() {
++    let empty = b"";
++    let prk = [0x42u8; 64];
++    let short = [0x42u8; 63];
++    let mut one = [73u8; 1];
++    let refused = expand(&short, &empty, &mut one);
++    assert !refused && one == [73u8; 1];
++    let whole_info = b"iroha.identifier.phone_retail.nullifier.v1+15550100";
++    let domain = b"iroha.identifier.phone_retail.nullifier.v1";
++    let head = b"+1555";
++    let tail = b"0100";
++    let mut whole = [0u8; 100];
++    let mut split = [0u8; 100];
++    let a = expand(&prk, &whole_info, &mut whole);
++    let b = expand_parts(&prk, &domain, &head, &tail, &mut split);
++    assert a && b;
++    let key = b"key";
++    let message = b"message";
++    let mut tag = [0u8; 64];
++    let tagged = authenticate(&key, &message, &mut tag);
++    let mut wrong = [9u8; 63];
++    let wrong_length = authenticate(&key, &message, &mut wrong);
++    assert tagged && !wrong_length && wrong == [9u8; 63];
++}
+diff --git a/src/hkdf_sha3_512.spec.mkt b/src/hkdf_sha3_512.spec.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..289061a3f8fa560e01912a3ce1d6584485ae5095
+--- /dev/null
++++ b/src/hkdf_sha3_512.spec.mkt
+@@ -0,0 +1,40 @@
++/// HMAC-SHA3-512 (RFC 2104 with the 72-byte SHA3-512 rate as the block size,
++/// as the Rust hmac crate and Python's hmac module use) written into exactly
++/// 64 bytes. Any other tag length is refused before any write.
++pub fn authenticate(key: &[u8], message: &[u8], tag: &mut [u8]) -> bool
++    ensures result <==> tag.len() == 64
++    ensures !result ==> tag == old(tag);
++
++/// RFC 5869 Extract over HMAC-SHA3-512 into a 64-byte pseudorandom key.
++/// Pass an empty salt when absent.
++pub fn extract(salt: &[u8], ikm: &[u8], prk: &mut [u8]) -> bool
++    ensures result <==> prk.len() == 64
++    ensures !result ==> prk == old(prk);
++
++/// RFC 5869 Expand over HMAC-SHA3-512 with info = first || second || third,
++/// which is what the Rust hkdf crate's expand_multi_info computes. A key
++/// under 64 bytes or an output over 255 * 64 bytes is refused before any write.
++pub fn expand_parts(prk: &[u8], first: &[u8], second: &[u8], third: &[u8], output: &mut [u8]) -> bool
++    ensures result <==> (prk.len() >= 64 && output.len() <= 16320)
++    ensures !result ==> output == old(output);
++
++/// RFC 5869 Expand over HMAC-SHA3-512 with a single info string.
++pub fn expand(prk: &[u8], info: &[u8], output: &mut [u8]) -> bool
++    ensures result <==> (prk.len() >= 64 && output.len() <= 16320)
++    ensures !result ==> output == old(output);
++
++/// Extract followed by Expand.
++pub fn derive(salt: &[u8], ikm: &[u8], info: &[u8], output: &mut [u8]) -> bool
++    ensures result <==> output.len() <= 16320
++    ensures !result ==> output == old(output);
++
++example authenticate(b"key", b"message", [7u8; 32] => [7u8; 32]) == false;
++example authenticate(b"key", b"message", [7u8; 32] => [7u8; 32]) != true;
++example extract(b"salt", b"secret", [7u8; 32] => [7u8; 32]) == false;
++example extract(b"salt", b"secret", [7u8; 32] => [7u8; 32]) != true;
++example expand_parts([0u8; 63], b"", b"", b"", [7u8; 1] => [7u8; 1]) == false;
++example expand_parts([0u8; 63], b"", b"", b"", [7u8; 1] => [7u8; 1]) != true;
++example expand([0u8; 63], b"", [7u8; 1] => [7u8; 1]) == false;
++example expand([0u8; 63], b"", [7u8; 1] => [7u8; 1]) != true;
++example derive(b"", b"", b"", [7u8; 16321] => [7u8; 16321]) == false;
++example derive(b"", b"", b"", [7u8; 16321] => [7u8; 16321]) != true;

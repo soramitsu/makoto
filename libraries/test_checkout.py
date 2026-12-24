@@ -187,7 +187,7 @@ class CheckoutTests(unittest.TestCase):
 
     def test_linked_services_are_root_scoped_and_fail_before_publication(self):
         root = Path(__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         patches = checkout.release_patches(root, packages, services=True)
         linked = tomllib.loads((root / "sources.toml").read_text())["linked_services"]
         host = root / "studies/host-callers"
@@ -231,7 +231,7 @@ class CheckoutTests(unittest.TestCase):
 
     def test_release_export_binds_input_patch_and_result_without_touching_a_checkout(self):
         root = Path(checkout.__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         patches = checkout.release_patches(root, packages)
         if any(not (root / p / ".git").exists() for p in ("norito", "sha2", "simdutf8")):
             self.skipTest("populate Norito, SHA-2 and simdutf8 for the pinned export")
@@ -290,7 +290,7 @@ class CheckoutTests(unittest.TestCase):
 
     def test_native_check_trials_reconstruct_their_pinned_trees(self):
         root = Path(checkout.__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         trials = checkout.release_patches(root / "studies/native-check", packages)
         self.assertEqual(set(trials), {
             "base64", "ctr", "ed25519", "ghash", "hex", "hkdf", "hmac", "memchr",
@@ -309,7 +309,7 @@ class CheckoutTests(unittest.TestCase):
 
     def test_compatibility_release_preserves_the_api_and_known_answers(self):
         root = Path(checkout.__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         patches = checkout.release_patches(root, packages)
         services = checkout.release_patches(root, packages, services=True)
         functions = {
@@ -384,7 +384,7 @@ example clear([1] => [1]) != ();
         root = Path(checkout.__file__).resolve().parent
         if not (root / "norito/.git").exists():
             self.skipTest("populate norito for the frame specification trial")
-        pins = checkout.load_sources(root)
+        pins = checkout.load_export_sources(root)
         trial = checkout.release_patches(root / "studies/host-callers", pins)
         self.assertNotIn("norito", checkout.release_patches(root, pins, services=True))
 
@@ -407,7 +407,7 @@ example clear([1] => [1]) != ();
         name = "iroha_primitives"
         if not (root / name / ".git").exists():
             self.skipTest(f"populate {name} for the shared arithmetic trial")
-        pins = checkout.load_sources(root)
+        pins = checkout.load_export_sources(root)
         trial = checkout.release_patches(root / "studies/host-callers", pins)
         self.assertNotIn(name, checkout.release_patches(root, pins, services=True))
         old, new = self.root / "old", self.root / "new"
@@ -456,7 +456,7 @@ example clear([1] => [1]) != ();
         name = "iroha_config"
         if not (root / name / ".git").exists():
             self.skipTest(f"populate {name} for the configuration trial")
-        pins = checkout.load_sources(root)
+        pins = checkout.load_export_sources(root)
         trial = checkout.release_patches(root / "studies/host-callers", pins, services=True)
         self.assertNotIn(name, checkout.release_patches(root, pins, services=True))
         old, new = self.root / "old", self.root / "new"
@@ -616,7 +616,7 @@ example clear([1] => [1]) != ();
     def check_library_exports(self, inventory, *, services=False, catalogued=False):
         """Compare complete declarations, including array return types and multiline parameters."""
         root = Path(checkout.__file__).resolve().parent
-        pins = checkout.load_sources(root)
+        pins = checkout.load_export_sources(root)
         trial = checkout.release_patches(root / "studies/host-callers", pins, services=services)
         catalog = checkout.release_patches(root, pins, services=True)
         signature = re.compile(r"^pub fn (\w+)\(([^)]*)\)(?: -> ((?:\w+::)*[\w<>]*(?:\[[^\]]+\]>?)?))?(?=;| \{|$)", re.M)
@@ -763,7 +763,7 @@ example clear([1] => [1]) != ();
 
     def test_services_export_keeps_legacy_consumers_on_the_original_library(self):
         root = Path(checkout.__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         ordinary = checkout.release_patches(root, packages)
         services = checkout.release_patches(root, packages, services=True)
         self.assertNotIn("zeroize", ordinary)
@@ -789,7 +789,7 @@ example clear([1] => [1]) != ();
 
     def test_websocket_service_exports_the_mixed_profile_closure(self):
         root = Path(checkout.__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         names = ["base64", "getrandom", "sha1", "simdutf8", "tungstenite"]
         if any(not (root / name / ".git").exists() for name in names):
             self.skipTest("populate the WebSocket closure to check the services export")
@@ -817,7 +817,7 @@ example clear([1] => [1]) != ();
 
     def test_services_host_exports_keep_effects_and_word_api_opt_in(self):
         root = Path(checkout.__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         ordinary = checkout.release_patches(root, packages)
         services = checkout.release_patches(root, packages, services=True)
         for name, module, effect, policy in [
@@ -857,7 +857,7 @@ example clear([1] => [1]) != ();
 
     def test_configuration_exports_keep_services_opt_in(self):
         root = Path(__file__).resolve().parent
-        packages = checkout.load_sources(root)
+        packages = checkout.load_export_sources(root)
         names = ["iroha_config_base", "norito", "sha2", "simdutf8", "toml"]
         if not all((root / name / ".git").exists() for name in names):
             self.skipTest("populate the five configuration dependency repositories")
@@ -900,6 +900,46 @@ example clear([1] => [1]) != ();
             f.write(f'[release.byteorder]\npatch = "test.patch"\npatch_sha256 = "{"a"*64}"\nsha256 = "{"b"*64}"\n')
         with self.assertRaisesRegex(ValueError, "patch SHA-256"):
             checkout.release_patches(self.root, checkout.load_sources(self.root))
+
+    def test_checkout_also_fetches_the_commit_behind_an_export(self):
+        upstream = self.root / "upstream"
+        upstream.mkdir()
+        checkout.git(upstream, "init", "--object-format=sha1")
+        identity = ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+        commits = []
+        for text in ("old", "new"):
+            (upstream / "Kamotsu.toml").write_text(f'[package]\nname = "byteorder"\nversion = "{text}"\n')
+            checkout.git(upstream, "add", ".")
+            checkout.git(upstream, *identity, "commit", "-m", text)
+            commits.append(({**self.pin, "revision": checkout.git(upstream, "rev-parse", "HEAD").decode().strip(),
+                             "sha256": checkout.source_digest(upstream)}))
+        old, new = commits
+        offline = {"GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+                   "GIT_CONFIG_KEY_0": f"url.{upstream.as_uri()}.insteadOf", "GIT_CONFIG_VALUE_0": self.pin["url"]}
+        libraries, exported = self.root / "libraries", self.root / "exported"
+        libraries.mkdir()
+        exported.mkdir()
+        with patch.dict(os.environ, offline):
+            # A checkout made before the pin moved gains the older commit on the next run.
+            checkout.checkout(libraries, "byteorder", new, False)
+            with self.assertRaisesRegex(ValueError, "lacks export commit"):
+                checkout.export_package(libraries, exported, "byteorder", old, None)
+            fields = "".join(f'{key} = "{value}"\n' for key, value in old.items())
+            (libraries / checkout.EXPORT_SOURCES).write_text(f"[libraries.byteorder]\n{fields}")
+            checkout.checkout(libraries, "byteorder", new, True)
+            self.assertFalse(checkout.has_commit(libraries / "byteorder", old["revision"]))
+            checkout.checkout(libraries, "byteorder", new, False)
+            pins = checkout.load_export_sources(libraries)
+            checkout.export_package(libraries, exported, "byteorder", pins["byteorder"], None)
+        self.assertIn('"old"', (exported / "byteorder/Kamotsu.toml").read_text())
+        self.assertIn('"new"', (libraries / "byteorder/Kamotsu.toml").read_text())
+        checkout.verify(libraries / "byteorder", "byteorder", new)
+
+    def test_every_export_commit_belongs_to_a_catalogued_repository(self):
+        root = Path(checkout.__file__).resolve().parent
+        current, exports = checkout.load_sources(root), checkout.load_export_sources(root)
+        self.assertEqual({name: pin["url"] for name, pin in current.items()},
+                         {name: pin["url"] for name, pin in exports.items()})
 
     def test_pinned_local_fetch_and_refusals(self):
         # Reuse an existing signed history, so this test needs no signing key.

@@ -83,7 +83,7 @@ def main():
             shutil.copy2(binary, copy)
             copy.chmod(0o555)
         env = isolated_env(work)
-        pins = checkout.load_sources(LIBRARIES)
+        pins = checkout.load_export_sources(LIBRARIES)
         patches = checkout.release_patches(HERE.parent, pins)
         name = "iroha_primitives"
         checkout.export_package(LIBRARIES, work, name, pins[name], patches[name])

@@ -1,0 +1,158 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e8e11c09e1f995c91e982fb653792d9905db0a9
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,152 @@
++# curve25519_dalek: porting notes
++
++## Status
++
++`kamotsu --package libraries/curve25519_dalek check`: "proof replay accepted all
++643 obligations (makoto-linear/3)", 29 functions, 1 spec function, 17 examples,
++nothing open. `test --native`: 17 of 17 examples pass in the interpreter and 17
++agree natively. The library stays at Makoto 0.1 because six 0.1 catalog packages depend on it
++(`ed25519_dalek`, `x25519_dalek`, `iroha_config`, `iroha_crypto`, `iroha_genesis`,
++`ivm_artifact_admission`), and a 0.1 package may not depend on a 0.2 one (K0003).
++The changes are committed on the local branch `fix/native-check`; the cumulative
++diff against the pin `d25ceed1` is `patches/curve25519_dalek-d25ceed1-port.patch`.
++
++## Public API (signatures unchanged)
++
++| Function | Contract added |
++| --- | --- |
++| `is_prime_order_key(key)` | `result ==> canonical_encoding(key)` |
++| `verify_equation(key, r, s, challenge)` | `result ==> s[31] <= 16 && canonical_encoding(r)` |
++| `basepoint_bytes(scalar)` | `canonical_encoding(result)` |
++| `reduce_scalar(wide)` | `result[31] < 32` |
++| `scalar_mul_add(a, b, c)` | `result[31] < 32` |
++| `montgomery_mul_clamped(scalar, u)` | `result[31] < 128` |
++
++`canonical_encoding(b)` (new public spec function): the 255-bit value of `b`,
++ignoring bit 255, is below p = 2^255 - 19, as RFC 8032 5.1.2 and RFC 7748 5
++require.
++
++## What is proved
++
++* Memory, shift and arithmetic safety of the whole module. The pinned source left
++  37 obligations open: bounds, variable shifts and overflow in `normalize`, `plus`,
++  `minus`, `y_limbs`, `encode_field`, `reduce_scalar` and `scalar_mul_add`, plus the
++  loop indices of every scalar walk.
++* The contracts above.
++
++How:
++
++* `y_limbs` and `encode_field` are now straight-line word code with constant
++  shifts. That is equivalent and much faster than the bit-at-a-time loops.
++* `normalize`, `product`, `plus`, `minus` and `select_field` are written out in
++  full, limb by limb, with constant shifts and masks. They are generated from the
++  pinned loops; the product formula was checked against the loop form on random
++  limbs in Python. This also brought a point addition from about 25,000-33,000
++  reference-interpreter steps down to about 7,000-11,000 (measured with a scratch
++  copy), so a base-point multiplication fits the interpreter's 10,000,000-step
++  limit and its examples run. With the loop form, the `basepoint_bytes`,
++  `is_prime_order_key` and `verify_equation` examples stopped on that limit.
++* Loop invariants bound every scalar-bit index.
++* `below_order` compares the top byte first.
++* `reduce_scalar` returns its residue with byte 31 masked to 5 bits. The residue is
++  always below L < 2^253, so the mask changes nothing; it only states the bound.
++* `compress` passes the encoding through `finish_encoding`. That function reduces a
++  y in [p, 2^255) to y - p (which never happens, because the field code
++  canonicalises) and sets the sign bit. It branches on public data only.
++* `is_canonical` checks the encoding of a key or a nonce point R explicitly. `decode`
++  already rejected these encodings; the explicit check states it to the checker.
++
++### Dropped contracts (important)
++
++The field-limb additions in `normalize`, `plus` and `minus`, and the byte-product
++accumulation in `scalar_mul_add`, now use wrapping operators (`+%`, `*%`, `-%`), as
++the pinned `product` already did. Proving that they never wrap needs limb-bound
++invariants through `product`: 64-bit nonlinear bounds and the carry argument in
++the comment above `normalize`. That was out of reach in this lane. The no-wrap
++property therefore rests on the argued bounds in the source comments and on
++conformance testing; it is not machine-checked. Wrapping is defined behaviour
++(no trap, no undefined behaviour), so memory safety is unaffected. A wrong bound
++would show up as a wrong curve result. The RFC vectors, the OpenSSL
++cross-checks in `ed25519_dalek` and the strictness cases have shown none.
++
++The pinned `#[test]` functions that asserted known answers for private functions
++(field boundaries, point group laws, the compressed base point, full-width reduction,
++the scalar group boundaries and the Montgomery encodings) cannot be proved in
++Makoto 0.1: `contract_model` needs rules 2. They are removed. Their public-function
++equivalents are now examples, which the interpreter runs and native code must match:
++
++* the base point;
++* RFC 8032 test 1 through `verify_equation`;
++* RFC 7748 5.2 through `montgomery_mul_clamped`, including with bit 255 set and
++  with u = 0;
++* full-width `reduce_scalar`;
++* `scalar_mul_add(L, L, 2) == 2`;
++* p as a non-canonical key;
++* `basepoint_bytes(0)` = the identity encoding.
++
++The private-function checks are covered by the ed25519_dalek conformance run.
++
++## Dependants checked through 0.2 roots (2026-12-18)
++
++The public signatures are unchanged. The contracts only add `ensures` clauses; no
++public function gained a `requires`. The catalog calls only
++`montgomery_mul_clamped` (x25519_dalek) and `is_prime_order_key` (iroha_crypto,
++iroha_config, iroha_genesis, ivm_artifact_admission) and the functions that
++ed25519_dalek uses. Each dependant was checked from a scratch 0.2 root:
++
++| Dependant | Root calls | Before (curve at pin `d25ceed1`) | After (`fix/native-check`) |
++| --- | --- | --- | --- |
++| x25519_dalek | `public_key`, `agree` | 39 open: 37 in `edwards` (normalize, plus, minus, y_limbs, encode_field, reduce_scalar, scalar_mul_add, below_order, montgomery_mul_clamped, basepoint_bytes, linear and the pinned tests) and 2 in x25519_dalek's own test | 2 open, both in x25519_dalek's own test `contributory_check_covers_all_bytes_and_overwrites_output` (asserts about the contract-less private `store_shared`). None in `edwards` |
++| iroha_crypto | `public_key_text::admitted` | not run (it would include the 37 `edwards` opens) | front end stops on iroha_crypto's own `U0009: contract model mismatch for sm4_ccm::start` |
++| iroha_config | `operator_profile::read` | not run | `K0003`: its dependency `zeroize` is now Makoto 0.2 and iroha_config is 0.1 |
++| iroha_genesis | (dependency only) | not run | front end stops in `iroha_primitives` (E0330, items missing from `num_bigint`) |
++| ivm_artifact_admission | (dependency only) | not run | the same `iroha_primitives` front-end errors |
++| ed25519_dalek | — | refused (curve opens) | passes (see ed25519_dalek/NOTES.md) |
++
++The "before" for x25519_dalek was a scratch `git archive` of the pin behind a
++copy of x25519_dalek with its path pointed at it. The other "before" columns were
++not run. They would contain the pinned curve's 37 open obligations, because a
++root proves its whole dependency closure. The failures in the "after" column for
++iroha_crypto, iroha_config, iroha_genesis and ivm_artifact_admission come from
++other packages and lanes, not from curve25519_dalek. Those four therefore
++remain unverified against this branch. x25519_dalek's `public_key` and `agree`
++have no contracts or examples, so it will also meet O0913/O0914 once its test
++proves.
++
++## Gaps against the Rust crate
++
++`curve25519-dalek` 4 is a general group library (Ristretto, multiscalar
++multiplication, precomputed tables, SIMD back ends). This is the minimal Ed25519
++and X25519 core that Iroha and Niue Pay use.
++
++Performance: radix-2^25.5 limbs with a full normalisation after every operation,
++and a plain double-and-add scalar multiplication. The signing path uses mask
++selection and a fixed schedule; verification is variable time on public inputs.
++
++## Conformance
++
++`conformance/compare.py` compares against Rust and needs Cargo; it was not run. The
++curve is exercised end to end by `ed25519_dalek/conformance/openssl_compare.py`
++(see `ed25519_dalek/NOTES.md`).
++
++## Checker limits met (Makoto 0.1, makoto-linear/3)
++
++* The values of a `const` array are not available to the prover. With
++  `const ORDER: [u8; 32]`, `ORDER[31] == 16` is unknown, and a `MASK25` const
++  behaves like an unknown value inside `&`. Write the literal.
++* A postcondition about an element of a returned local array that was changed by
++  index assignment does not prove. Minimal reproduction:
++  `fn q(a: [u8; 4]) -> [u8; 4] ensures result[3] < 32 { let mut r = a; r[3] &= 31; r }`.
++  Return an array literal instead.
++* `&` with a constant mask followed by a shift and a truncating cast needs
++  intermediate `assert`s (`top_byte`). The single expression stays open.
++* A short-circuit chain bound to a local (`let ones = a && b && ...;`) did not
++  prove against a spec function with the same conjunction. Early returns did.
++* Variable shift counts (`x >> width(i)`) leave shift obligations open; constant
++  shifts in even and odd branches prove.
++
++## Decisions for the owner
++
++1. Accept the wrapping limb arithmetic (above), or fund the limb-bound proof.
++2. Move the catalog to Makoto 0.2 together, which would allow
++   `contract_model` known answers for private functions again.

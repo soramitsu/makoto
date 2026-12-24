@@ -1,0 +1,69 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..54d91c331b8d6cc263be13d8efe64a076f94f43d
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,63 @@
++# byteorder: native-check port notes
++
++Pin `5c62460f` (Implement bounded integer byte order operations in Makoto).
++Branch `fix/native-check`. Cumulative diff:
++`../patches/byteorder-5c62460f-port.patch`. No catalog patch existed.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package byteorder check` | passed: 184 obligations (makoto-linear/3), 12 functions, 3 lemmas, 8 examples |
++| native | `$K --package byteorder test --native` | 10 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `read_uint` |
++
++At the pin, `check` failed with 12 open obligations (uncontracted range
++check, read loop, sign conversion, writes) and no examples.
++
++## Public API (unchanged signatures)
++
++`Endian { Big, Little }`; `read_uint(data, at, end, width, order) ->
++Option<u64>`, `read_int(..) -> Option<i64>`, `write_uint(out, at, end, width,
++order, value: u64) -> bool`, `write_int(.., value: i64) -> bool`.
++Public spec functions (new): `modulus(width)` (256^width by table) and
++`unsigned(bytes, at, width, order)` (the value of `bytes[at .. at+width]`).
++
++## What changed and why
++
++* `available` got a contract (`result == fits(..)`), so callers see when a
++  range is accepted.
++* `read_uint` is proved against the recursive definition `unsigned`; its
++  `Some` arm also promises `n < modulus(width)`. `read_int` converts
++  arithmetically (`bits < half` or `-(mask - bits) - 1`) instead of by
++  shifts, which the checker could not relate to the spec.
++* Writes go through recursive helpers `put_little`/`put_big` that follow
++  the spec recursion; `write_int` refuses values outside the signed range
++  arithmetically.
++* `modulus` and `unsigned` became `pub spec fn` so that `bytes` can state
++  decoded values.
++* `src/byteorder.proof.mkt` (new): `modulus_step`, `unsigned_little_step`,
++  `unsigned_big_step` (one-step unfoldings).
++* 8 examples (one positive, one negative per public function).
++
++## Missing compared with Rust byteorder 1.5
++
++Typed `ReadBytesExt`/`WriteBytesExt` traits, floats, slice-of-integer
++conversions and 128-bit widths. Widths 1..8 bytes cover every integer the
++callers read.
++
++## Conformance
++
++`conformance/` (from the pin) compares with Rust; it needs an offline cargo
++build and was not run in this lane. Python conformance was not part of the
++assignment for this library.
++
++## Checker limits met
++
++* A recursive `&mut` helper's postcondition about an earlier byte needs an
++  explicit `assert out[at + k] == ..` after the recursive call before the
++  unfolding lemma applies.
++* `x >> k` and `x & mask` on symbolic `k` are not related to `/` and `%`;
++  writing the conversion with arithmetic tables avoids the gap.
