@@ -465,6 +465,31 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.
 
+## Checks that lapse in the Core validator
+
+The Core validator is part of the trusted base of a native certificate. Ukehi
+raises an obligation at a bounds, range or variant check, and none at the later
+use, because validated Core keeps a check only while its place cannot have
+changed. That rule was too weak in three ways:
+
+- A new check of a `Vec` also renewed an index that had been checked against an
+  earlier length.
+- A change of an element through one index kept the facts about the same element
+  under another index, and allowed a write below an element that was dropped.
+- An exclusive loan of a range of vectors kept the lengths of those vectors.
+
+At `5b1c1a10` every obligation of `replace` in the
+[regression test](../crates/kamotsu/tests/stale_index.rs) was proved, and its
+release wrote eight bytes outside its heap block. The rules are stated in
+[ch. 03 §6.3](../kotowari/03-core.md), and the front end reports `E0668`.
+Replay a certificate that was made before this repair with the repaired
+compiler, which validates the Core again.
+
+```sh
+cargo test --locked --offline -p makoto-validate --lib
+cargo test --release --locked --offline -p kamotsu --test stale_index
+```
+
 ## Pure contract models under profile 4
 
 [Pure contract models](../kotowari/A3-native-linear.md#pure-contract-models)

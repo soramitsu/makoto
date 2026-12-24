@@ -310,6 +310,10 @@ pub const LINEAR_ELEMENT: &str = "E0666";
 /// [0.2] A mutable component of a refined value is lent without a postcondition
 /// specifying the component's final value (ch. 02 §11.4).
 pub const COMPONENT_POSTCONDITION: &str = "E0667";
+/// [0.2] A use of an element, subslice or payload that was checked before a later effect of
+/// the program may have removed it, as when the right side of `v[i] = e` replaces `v`
+/// (ch. 01 §6.2).
+pub const CHECK_LAPSED: &str = "E0668";
 
 // ---------------------------------------------------------------------------------------------
 // Effects and capabilities (ch. 01 §5)

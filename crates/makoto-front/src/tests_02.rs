@@ -619,6 +619,24 @@ fn main() {{ let mut e = E::A(W {{ x: 1 }}); bump(&mut e); via(&mut e); }}"
     err02(&format!("{prelude}\nfn f(e: &E) {{ if let E::A(w) = e {{ set(&mut w); }} }}\nfn main() {{}}"), codes::BORROW_NOT_WRITABLE);
 }
 
+/// The validator refuses a use whose check may no longer hold. When the program itself runs
+/// the change between the check and the use, that is a source error, once per use, and not a
+/// defect of the front end.
+#[test]
+fn a_change_between_a_check_and_its_use_is_a_source_error() {
+    for (body, root) in [
+        ("if i < v.len() { v[i] = { v = w; 1 }; }", "v"),
+        ("if i < v.len() { v[i] += { v = w; 1 }; }", "v"),
+        ("match o[0] { Some(p) => { p.n = { o[i % 2] = None; 2 }; }, None => {} }", "o"),
+    ] {
+        let src = format!("struct P {{ n: u64 }}\nfn f(v: &mut Vec<u64>, w: Vec<u64>, o: &mut [Option<P>; 2], i: usize) {{ {body} }}\nfn main() {{}}");
+        let files = [("src/main.mkt", src.as_bytes())];
+        let d = crate::check_linked_package_as(crate::LanguageProfile::V0_2, &files, &crate::Options::default(), &[]).unwrap_err();
+        let found: Vec<_> = d.iter().map(|x| (x.code.as_str(), x.message.contains(&format!("the part of `{root}` used here")))).collect();
+        assert_eq!(found, [(crate::codes::CHECK_LAPSED, true)], "{body}: {d:?}");
+    }
+}
+
 #[test]
 fn more_shapes() {
     for src in [
