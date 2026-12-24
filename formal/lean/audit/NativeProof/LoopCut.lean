@@ -34,8 +34,10 @@ meant to admit, for validated 0.1 Core and normal completion, every caller-slot
 effect of `makoto-interp` (checked by code comparison only). The rules-1
 admission scan excludes payload bindings, transfers to outer loops and the
 other 0.2 forms. The model observes the value held by a slot, so switching
-a whole aggregate from private to shared storage on a copy or shared loan
-leaves the observed slot unchanged. Exclusive loans are compared after
+a whole aggregate between private, borrowed and shared storage on a copy or loan
+leaves the observed slot unchanged. The direct recursive fold fast path
+excludes loops and mutable loans by eligibility. A completed call still
+writes its destination. Exclusive loans are compared after
 `complete_call` commits each write. The written values are
 arbitrary, every branch, arm and loop exit is allowed, an assignment or `&mut`
 argument may replace its whole root, every ghost step may be skipped, and the

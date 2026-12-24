@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Compare native runs of pinned Arm emulator C from two Sail revisions.
+
+Compilation is local. All inputs to the model are computed from the pinned
+retail link and seed. Archive mode never executes a stored binary.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import gzip
+from hashlib import sha256
+import os
+import stat
+import json
+from pathlib import Path
+import re
+from struct import unpack_from
+import subprocess
+from tempfile import TemporaryDirectory
+
+if __package__:
+    from . import vector_continuous as whole
+else:
+    import vector_continuous as whole
+
+sail, split = whole.sail, whole.split
+check, digest, read = whole.check, whole.digest, whole.read
+HERE = Path(__file__).resolve().parent
+CHECKED = "def1dc60e92ac77e6f5ddc23687cd6d5e4e20e8e9d28f689477fe593ea584d50"
+NEW_MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
+NEW_RUNTIME = {
+    "cJSON.c": "b948c32c8f08d795e4f95407f58995a2b4cce883c455c4a467b38b83e6c3d79d",
+    "cJSON.h": "fda63720ffad1d007802f62204831018d167084c26e2ce08ad36f11529a90682",
+    "sail_config.c": "fd0c2bcd988f94a323899813a651a280f0b960d9a634e4cc38d7fed28fa6bc17",
+    "sail_config.h": "785fcaedea02c71cda98d00b228cdba937b7ced104169ba32cc22f2a95a99197",
+    "elf.c": "a668ebf5d39e07ab2d7ac1db6d53b532cdf7ff6965bf80fe6ec8d3ca9c390bd2",
+    "elf.h": "b9fa7bbb0320f020caf9dfb3120a1ef7f77af1398dc10f67cf2ce9379d7b982d",
+    "rts.c": "e7a88067489aa4f98ef023ae2700f01222d2b8a2cd15f2943b732272fb88b47a",
+    "rts.h": "d04b6923628ebf4f7667ede697434411b2de0b766b23ab3dca5936fed3608bd7",
+    "sail.c": "d5770a018f6fe7b4dae2eea68c1bbd807b1f3176009d91df33adc9f442bacb52",
+    "sail.h": "59fe021abb80ec89b166001569e13f00fee5d5db0619f028ce946b5520144b46",
+    "sail_failure.c": "65550d3c8037a09cdfe06a813159465076512582605627c69b269fdcb57e86cf",
+    "sail_failure.h": "6efe77b0649475421578068a22b40807af896281233e12a0a02c9061b3bdaaf4",
+}
+PACKET_BYTES = 1_303_714_456
+PACKETS = "365bb50d3349777e42fa3f2c55e4c2510e9e90604680e1ef13b5c2563db6fd27"
+SEGMENTS = "3d242f8c4c4a35fb6ca42c0a7af5235ff359845e628f7e53bf3c6005bfe221cd"
+KINDS = ("DIRCALL", "DIR", "RET", "RESET", "UNKNOWN")
+CALL, DIRECT, RET, RESET, UNKNOWN = range(5)
+
+
+def pinned(path, size, expected):
+    data = read(path, size, "invalid input "+path.name)
+    check(digest(data) == expected, "different input "+path.name)
+    return data
+
+
+def change(source, before, after, count=1):
+    check(source.count(before) == count, "changed observation site "+before)
+    return source.replace(before, after)
+
+
+def instrument(rts):
+    """Observe the low byte of each runtime store and the returned load value."""
+    source = rts.decode()
+    for signature in ("uint64_t read_mem(uint64_t address)",
+                      "void write_mem(uint64_t address, uint64_t byte)"):
+        result, name = signature.split(" ", 1)
+        source = change(source, signature, f"static {result} observed_{name}")
+    return source.encode()+b"""
+extern void observe_byte(uint64_t, uint64_t, bool);
+uint64_t read_mem(uint64_t address) {
+  uint64_t result = observed_read_mem(address);
+  observe_byte(address, result, false);
+  return result;
+}
+void write_mem(uint64_t address, uint64_t byte) {
+  observed_write_mem(address, byte);
+  observe_byte(address, byte, true);
+}
+"""
+
+
+def adapter(model, continuous):
+    """Supply model-specific types extracted from the pinned generated C."""
+    enum = re.findall(rb"^enum zBranchType \{ [^{}\n]+ \};", model, re.M)
+    check(len(enum) == 1, "missing branch type")
+    files = {"kind.h": enum[0]+b"\n", "arm_snapshot.h": sail.header(model).encode()}
+    return files | observer_inputs(continuous)
+
+
+def observer_inputs(continuous):
+    """Keep the existing adapter's single step loop and transport protocol."""
+    files = {name: (HERE/name).read_bytes() for name in ("vector_trace.h", "regenerated_run.h")}
+    # Keep the prior packet format. This adapter dereferences live GMP
+    # storage directly and makes no heap-instrumentation claim.
+    observer = (HERE/"step_stream.h").read_text()
+    observer = change(observer, "size_t i = sail_heap_index(z_Z.data, z_Z.len, sizeof(*z_Z.data), r);",
+                      'require_ok(z_Z.data && r < 32 && z_Z.data[r].bits, "vector storage");\n'
+                      '    size_t i = r;')
+    observer = change(observer, "mpz_ptr z = sail_heap_bits(z_Z.data[i].bits, 0);",
+                      "mpz_ptr z = *z_Z.data[i].bits;")
+    files["step_stream.h"] = observer.encode()
+    header = (HERE/"vector_continuous.h").read_text()
+    main = (HERE/"vector_sail.c").read_text()
+    if continuous:
+        header = '#include "regenerated_run.h"\n'+header
+        header = change(header, "    initialize();", "    initialize(); begin_cuts();")
+        header = change(header, "zstep_model(UNIT);",
+                        "step_start(); zstep_model(UNIT); step_save(); observe_cut();")
+        header = change(header, "model_fini();", "end_cuts(); model_fini();")
+        files["vector_continuous.h"] = header.encode()
+    else:
+        # Sample the same 44 controls on segmented requests as at continuous cuts.
+        preamble = "#include <string.h>\n"+header[header.index("extern struct zFPCR_Type"):
+                                                     header.index("unsigned trace_index;")]
+        fields = header[header.index("enum { CONTROLS"):header.index("static void begin_observation")]
+        run = "static void run(uint64_t pc) {"
+        main = change(main, run, '#include "regenerated_run.h"\n'+preamble+fields+run)
+        main = change(main, "trace_begin(spans, inputs, stop);",
+                      "trace_begin(spans, inputs, stop);\n    observe_controls(); begin_cuts();")
+        main = change(main, "zstep_model(UNIT);",
+                      "step_start(); zstep_model(UNIT); step_save(); observe_controls(); observe_cut();")
+        main = change(main, "trace_finish();", """trace_finish();
+    end_cuts();
+    FILE *f = fopen("control.bin", "wbx");
+    require_ok(f && fwrite(&samples, sizeof(samples), 1, f) == 1 &&
+               fwrite(baseline, sizeof(baseline), 1, f) == 1 &&
+               fwrite(deviations, sizeof(deviations), 1, f) == 1 &&
+               !fclose(f), "write control samples");""")
+    files["vector_sail.c"] = main.encode()
+    return files
+
+
+def load_model(path, recent):
+    if recent:
+        return pinned(path, 512 << 20, NEW_MODEL)
+    model = gzip.decompress(pinned(path, 20 << 20, sail.SNAPSHOT))
+    check(digest(model) == sail.MODEL, "different snapshot C")
+    return model
+
+
+def prepare(work, model, runtime, recent, continuous):
+    inputs = NEW_RUNTIME if recent else sail.LIB
+    files = {name: pinned(runtime/name, 1 << 20, pin) for name, pin in inputs.items()}
+    files["rts.c"] = instrument(files["rts.c"])
+    files.update(adapter(model, continuous))
+    files["armv9.c"] = model
+    for name, data in files.items():
+        (work/name).write_bytes(data)
+    return {name: digest(data) for name, data in files.items()}
+
+
+def flags(gmp):
+    return ["clang", "-I", str(gmp.resolve()/"include"), "-DHAVE_SETCONFIG"]
+
+
+def compile_model(work, gmp):
+    subprocess.run(flags(gmp)+["-O0", "-w", "-Dmain=armv9main", "-c", "armv9.c"],
+                   cwd=work, check=True)
+
+
+def link(work, gmp, continuous):
+    cmd = flags(gmp)+["-DMAKOTO_SAIL_TRACE"]
+    if continuous:
+        cmd.append("-DMAKOTO_SAIL_CONTINUOUS")
+    extra = ["sail_config.c", "cJSON.c"] if (work/"sail_config.h").is_file() else []
+    prog = work/"sail-steps"
+    subprocess.run(cmd+["-O2", "-o", str(prog), "vector_sail.c", "armv9.o",
+                        "elf.c", "rts.c", "sail.c", "sail_failure.c", *extra,
+                        "-L", str(gmp.resolve()/"lib"), "-lgmp", "-lz"], cwd=work, check=True)
+    return prog.resolve()
+
+
+def action(word, pc):
+    """Decode only the branch classes reached by vector_schedule.audit."""
+    if word == 0xd65f03c0:       # RET X30
+        return RET, None
+    if word & 0x1c000000 != 0x14000000:
+        return None
+
+    def target(field, bits):
+        sign = 1 << (bits-1)
+        offset = ((field & (2*sign-1)) ^ sign) - sign
+        return pc + 4*offset
+
+    if word & 0x7c000000 == 0x14000000:  # B, BL
+        return (CALL if word >> 31 else DIRECT), target(word, 26)
+    if word & 0xff000010 == 0x54000000 or word & 0x7e000000 == 0x34000000:
+        dest = target(word >> 5, 19)     # B.cond, CBZ, CBNZ
+    elif word & 0x7e000000 == 0x36000000:
+        dest = target(word >> 5, 14)     # TBZ, TBNZ
+    else:
+        raise ValueError("unsupported transfer")
+    check(dest != pc+4, "ambiguous conditional successor")
+    return None, dest
+
+
+def branch_samples(trial, indices):
+    """Reconstruct retired branch events from code bytes and the independent
+    schedule. A segmented child begins after reset even at a later cut."""
+    image = trial.live[2][1]
+    actions = {}
+    prior = bytearray([8 | CALL])
+    recent = bytearray([8 | RESET])
+    kind = UNKNOWN
+    taken = [0, 0, 0]
+    for i in indices:
+        pcs = memoryview(trial.pcs[i]).cast("I")
+        stop = trial.plan["segments"][i]["stop"]-trial.plan["base"]
+        for pc in set(pcs)-actions.keys():
+            actions[pc] = action(unpack_from("<I", image, pc)[0], pc)
+        for j, pc in enumerate(pcs):
+            end = pcs[j+1] if j+1 < len(pcs) else stop
+            branch = actions[pc]
+            jump = False
+            if branch is not None:
+                tag, dest = branch
+                if tag is None:
+                    jump = end == dest
+                    tag = DIRECT
+                else:
+                    jump = True
+                if jump:
+                    check(tag == RET or end == dest, "different immediate target")
+                    taken[tag] += 1
+                    kind = tag
+            if not jump:
+                check(end == pc+4, "different fallthrough")
+            # Boot is taken, with SPE previous valid and last valid both false.
+            # Neither validity bit becomes true on the selected path.
+            prior.append(8*jump | CALL)
+            recent.append(8*jump | kind)
+    return bytes(prior), bytes(recent), dict(zip(KINDS[:3], taken, strict=True))
+
+
+def controls(samples):
+    return sail.pack(samples, *(whole.CONTROLS[k] for k in whole.FIELDS), *([0]*44))
+
+
+def reference(trial, folder):
+    """Validate the existing native trace against the independent verifier."""
+    prior = json.loads(pinned(folder/"checked.json", 1 << 20, CHECKED))
+    # This subreport is about the original object graph only.
+    del prior["registers"]
+    check(whole.verify(trial, folder/"run") == prior, "different native reference")
+    return prior
+
+
+def same_trace(actual, old):
+    # Compare the full visible packet, every PC offset, counts and byte masks.
+    packets = split.read_segment(actual)
+    for name, current, previous in zip(("state", "PC", "memory"), packets,
+                                      split.read_segment(old), strict=True):
+        check(current == previous, f"different {name} trace in {actual.name}")
+    return packets
+
+
+def cases(mode):
+    if mode == "callers":
+        return list(range(0, split.N, 2))
+    if mode == "tail":
+        return sorted([*range(0, split.N, 2), split.N-2])
+    check(mode in ("segments", "continuous"), "unsupported mode")
+    return list(range(split.N))
+
+
+def execute(prog, trial, folder, mode, jobs):
+    if mode == "continuous":
+        image, _ = whole.boot_image(trial.live, trial.columns)
+        whole.execute(prog, folder, image)
+        return
+    folder.mkdir()
+
+    def run(i):
+        split.run(prog, folder/str(i), trial.request(i))
+        print("Completed", folder.name, i, flush=True)
+
+    with ThreadPoolExecutor(jobs) as pool:
+        list(pool.map(run, sorted(cases(mode), key=lambda i: -len(trial.pcs[i]))))
+
+
+def packet_spans(source, plan):
+    """Stream consecutive raw packets, retaining at most one segment plus
+    lookahead. Only use results after checking the entire source digest."""
+    data = b""
+    cursor = 0
+    done = False
+    content = sha256()
+    limit = 16+255+9*(64+97)
+    for count in plan:
+        block = bytearray()
+        start = cursor
+        for _ in range(count):
+            if not done and cursor+limit > len(data):
+                block.extend(data[start:cursor])
+                chunk = source.read(4 << 20)
+                content.update(chunk)
+                data = data[cursor:]+chunk
+                done = not chunk
+                start = cursor = 0
+            check(cursor+16 <= len(data), "short packet header")
+            n = data[cursor+13]
+            k = data[cursor+15]
+            check(n <= 64 and k <= 97 and data[cursor+14] <= 1, "bad packet extent")
+            cursor += 16+data[cursor+12]+9*(n+k)
+            check(cursor <= len(data), "short packet body")
+        block.extend(data[start:cursor])
+        yield block
+    check(cursor == len(data) and not source.read(1), "trailing packet data")
+    check(content.hexdigest() == PACKETS, "different instruction archive")
+
+
+def open_stream(path):
+    f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    info = os.fstat(f.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size != PACKET_BYTES:
+        f.close()
+        raise ValueError("wrong instruction stream size")
+    return f
+
+
+def packet_check(archive, trial, root, indices, continuous):
+    """The reference is read only after child termination. It never steers execution."""
+    reports = []
+    counts = [s["steps"] for s in trial.plan["segments"]]
+    check(len(counts) == split.N and sum(counts) == whole.STEPS, "schedule size")
+    check(not continuous or indices == list(range(split.N)), "incomplete continuous run")
+    with ExitStack() as files:
+        source = files.enter_context(open_stream(archive/"run"/"instructions.bin"))
+        if continuous:
+            recorded = files.enter_context(open_stream(root/"instructions.bin"))
+        offset = 0
+        for i, block in enumerate(packet_spans(source, counts)):
+            if i in indices:
+                raw = recorded.read(len(block)) if continuous else read(
+                    root/str(i)/"instructions.bin", len(block), "wrong packet size")
+                check(raw == block, f"ordered event or bank mismatch in segment {i}")
+                reports.append(dict(index=i, steps=counts[i], offset=offset,
+                                    size=len(block), sha256=digest(block)))
+            offset += len(block)
+        check(offset == PACKET_BYTES and [s["index"] for s in reports] == indices,
+              "wrong checked packet coverage")
+        if continuous:
+            check(not recorded.read(1), "extra live packets")
+    return reports
+
+
+def check_observations(root, trial, indices, recent):
+    old, new, taken = branch_samples(trial, indices)
+    expected = new if recent else old
+    observed = read(root/"branches.bin", len(expected), "invalid branch record")
+    check(observed == expected, "unexpected raw branch states")
+    control = read(root/"control.bin", 712, "invalid controls")
+    check(control == controls(len(expected)), "different controls")
+    # Initial PC followed by 31 GPRs, SP, NZCV and the low 128 bits of 32 Zs.
+    encoded = trial.request(indices[0])
+    bank = read(root/"bank.bin", 784, "missing initial bank")
+    check(bank == encoded[:8]+encoded[40:816], "wrong initial register bank")
+    return dict(segments=indices, steps=len(expected)-1, taken=taken,
+                boot=KINDS[observed[0] & 7], final=KINDS[observed[-1] & 7],
+                branch_sha256=digest(observed), control_sha256=digest(control),
+                bank_sha256=digest(bank), differences_from_snapshot=sum(
+                    a != b for a, b in zip(old, observed, strict=True)))
+
+
+def stitch(streams):
+    """BranchSegments.rebuild on the kind lane of already checked PC/byte pairs.
+    The running kind is the only field patched on a fallthrough. Retain
+    taken samples exactly, including the validity flags."""
+    out = bytearray([8 | RESET])
+    changes = []
+    for raw in streams:
+        check(raw[:1] == out[:1], "wrong restart byte")
+        changed = 0
+        for sample in raw[1:]:
+            event = sample
+            if not sample & 8:
+                kind = out[-1] & 7
+                event = (sample & ~7) | (UNKNOWN if kind == RESET else kind)
+            changed += event != sample
+            out.append(event)
+        changes.append(changed)
+    return out, changes
+
+
+def check_stitch(trial, root, observed):
+    source = pinned(HERE/"BranchSegments.lean", 1 << 20, SEGMENTS)
+    found = re.findall(rb"^def cuts : List Nat :=\s*(\[[0-9,\s]+\])", source, re.M)
+    check(len(found) == 1, "missing projected partition")
+    cuts = json.loads(found[0])
+    plan = trial.plan["segments"]
+    check(cuts == [s["steps"] for s in plan] == [s["steps"] for s in observed],
+          "wrong projected partition")
+    check(all(x["stop"] == y["start"] for x, y in zip(plan[:-1], plan[1:], strict=True)),
+          "inconsistent PC at segment cut")
+
+    def streams():
+        for i, record in enumerate(observed):
+            check(record["segments"] == [i], "segments out of order")
+            yield pinned(root/str(i)/"branches.bin", cuts[i]+1, record["branch_sha256"])
+
+    derived, changed = stitch(streams())
+    _, predicted, taken = branch_samples(trial, list(range(split.N)))
+    check(len(derived) == whole.STEPS+1 and derived == predicted, "wrong spliced wire")
+    return dict(proof_sha256=SEGMENTS, schedule_sha256=trial.plan["sha256"],
+                steps=cuts, omitted_resets=len(cuts)-1, changed_fallthroughs=changed,
+                samples=len(derived), branch_sha256=digest(derived), taken=taken)
+
+
+def verify(trial, prior, original, packets, root, mode, recent):
+    indices = cases(mode)
+    continuous = mode == "continuous"
+    if continuous:
+        request, opening = whole.boot_image(trial.live, trial.columns)
+        check(digest(request) == prior["request_sha256"], "different boot data")
+        check(read(root/"opening.bin", len(opening), "bad boot") == opening,
+              "different opening state")
+        whole.check_stops(trial.plan, read(root/"steps.log", 4096, "invalid stops"))
+    records = []
+    for i in indices:
+        trace = same_trace(root/str(i), original/"run"/str(i))
+        record = split.validate(trial, i, *trace)
+        request_hash = record.pop("request_sha256")
+        check(record == prior["segments"][i], f"changed native observation {i}")
+        records.append(dict(index=i, request=None if continuous else request_hash,
+                            pc=record["trace"]["sha256"], response=record["response_sha256"],
+                            memory=record["memory"]["sha256"]))
+        if i == split.N-1:
+            _, exit_state = split.response(trace[0], trial.spans(i))
+            check(exit_state.result.hex() == prior["result"] and exit_state.registers["pc"] == 0x340000000,
+                  "different publication")
+
+    observed = [check_observations(root, trial, indices, recent)] if continuous else [
+        check_observations(root/str(i), trial, [i], recent) for i in indices]
+    details = packet_check(packets, trial, root, indices, continuous)
+    steps = sum(p["steps"] for p in details)
+    check(sum(p["steps"] for p in observed) == steps, "wrong number of branch samples")
+    check(observed[-1]["final"] == ("RET" if recent else "DIRCALL"), "wrong return kind")
+    optional = {}
+    if recent and mode == "segments":
+        optional["derived_splice"] = check_stitch(trial, root, observed)
+    return dict(mode=mode, steps=steps, samples=steps+len(observed),
+                full_schedule=indices == list(range(split.N)), uninterrupted=continuous,
+                final_pc=exit_state.registers["pc"], result=exit_state.result.hex(),
+                reference_sha256=CHECKED, visible=records,
+                packet_reference_sha256=PACKETS, matched_packets=details,
+                packet_bytes=sum(p["size"] for p in details), observations=observed,
+                boot_sha256=prior["request_sha256"] if continuous else None, **optional)
+
+
+def versions(recent):
+    return dict(profile="regenerated" if recent else "snapshot",
+                model_sha256=NEW_MODEL if recent else sail.MODEL,
+                runtime_sources=NEW_RUNTIME if recent else sail.LIB,
+                observation_sources={name: digest((HERE/name).read_bytes()) for name in
+                                     ("regenerated_run.h", "step_stream.h", "vector_sail.c",
+                                      "vector_continuous.h", "vector_trace.h")})
+
+
+def measure(trial, args, recent):
+    continuous = args.mode == "continuous"
+    with TemporaryDirectory(prefix="makoto-arm-") as tmp:
+        work = Path(tmp)
+        inputs = prepare(work, load_model(args.model, recent), args.runtime, recent, continuous)
+        compile_model(work, args.gmp)
+        prog = link(work, args.gmp, continuous)
+        build = dict(inputs=inputs, object_sha256=digest((work/"armv9.o").read_bytes()),
+                     executable_sha256=digest(prog.read_bytes()))
+        whole.write(args.out/"build.json", build)
+        execute(prog, trial, args.out/"run", args.mode, args.jobs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--mode", choices=("callers", "tail", "segments", "continuous"), required=True)
+    parser.add_argument("--profile", choices=("snapshot", "regenerated"), required=True)
+    parser.add_argument("--jobs", type=int, default=1, help="parallel independent segments")
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--archive", type=Path, help="check an existing recording as data only")
+    output.add_argument("--out", type=Path, help="new recording directory")
+    parser.add_argument("--model", type=Path, help="armv9.c.gz for snapshot, plain armv9.c for regenerated")
+    parser.add_argument("--runtime", type=Path, help="matching Sail library directory")
+    parser.add_argument("--gmp", type=Path, help="GMP installation prefix")
+    args = parser.parse_args()
+    recent = args.profile == "regenerated"
+    supplied = (args.model, args.runtime, args.gmp)
+    if args.archive and any(supplied):
+        parser.error("archive mode takes no build inputs")
+    if args.out and not all(supplied):
+        parser.error("a fresh run requires --model --runtime --gmp")
+    if args.out and args.out.exists():
+        parser.error("--out must be a new directory")
+    if args.jobs < 1 or (args.mode == "continuous" and args.jobs != 1):
+        parser.error("use positive --jobs for segmented runs and one for continuous")
+    machine = args.evidence/"niuepay-machine"
+    original = machine/"continuous"
+    print("Replaying schedule, source ledger, Unicorn and pinned reference", flush=True)
+    trial = split.propose(args.evidence)
+    prior = reference(trial, original)
+    if args.out:
+        args.out.mkdir()
+        measure(trial, args, recent)
+    report = versions(recent) | verify(trial, prior, original, machine/"retail-steps",
+                                       (args.out or args.archive)/"run", args.mode, recent)
+    if args.out:
+        whole.write(args.out/"report.json", report)
+    else:
+        saved = read(args.archive/"report.json", 1 << 20, "invalid report")
+        expected = json.dumps(report, sort_keys=True, indent=2, allow_nan=False)+"\n"
+        check(saved == expected.encode(), "unexpected recorded result")
+    print("Recording consistency only." if args.archive else "Fresh native execution.")
+    starts = len(report["observations"])
+    print(f"Checked {report['steps']:,} steps in {starts} independently initialized "
+          f"{'run' if starts == 1 else 'runs'}. Last kind {report['observations'][-1]['final']}.")
+    print(f"Matched {report['packet_bytes']:,} bytes of original instruction records.")
+
+
+if __name__ == "__main__":
+    main()

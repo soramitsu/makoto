@@ -294,6 +294,54 @@ fn owned_values_are_dropped_or_moved_and_linear_values_moved() {
 }
 
 #[test]
+fn dropping_affine_fields_cannot_consume_a_linear_wrapper() {
+    let mut b = ProgramBuilder::new("linear_fields");
+    let bytes = Ty::Vec(bx(U8));
+    let ticket = Ty::Struct(b.add_struct_02("main", "Ticket", &[("bytes", bytes.clone())], false, true, None));
+    let outer = Ty::Struct(b.add_struct("main", "Envelope", &[("ticket", ticket.clone())], false));
+
+    let mut f = FnBuilder::new("main", "consume", Ty::Unit);
+    let x = f.param("x", ticket.clone(), ParamMode::Value);
+    let split = f.param("split", Ty::Bool, ParamMode::Value);
+    let payload = f.temp(bytes.clone());
+    let consume = vec![let_(payload, Rvalue::Unpack(mov(x))), drop_(pl(payload))];
+    let id = b.add_fn(f.finish(vec![if_(copy(split), consume.clone(), consume.clone()), ret_unit()]));
+
+    let mut f = FnBuilder::new("main", "forward", outer.clone());
+    let nested = f.param("nested", outer, ParamMode::Value);
+    let forward = b.add_fn(f.finish(vec![ret(mov(nested))]));
+
+    let mut f = FnBuilder::new("main", "replace", Ty::Unit);
+    let dst = f.param("dst", ticket.clone(), ParamMode::RefMut);
+    let fresh = f.param("fresh", ticket, ParamMode::Value);
+    let value = f.temp(bytes.clone());
+    let take = let_(value, Rvalue::Unpack(mov(fresh)));
+    let replace = b.add_fn(f.finish(vec![take.clone(), drop_(pl(value)), ret_unit()]));
+
+    // A surviving sibling keeps the wrapper available for a projected write.
+    let tagged = b.add_struct_02("main", "Tagged", &[("bytes", bytes.clone()), ("tag", Ty::Bool)], false, true, None);
+    let mut f = FnBuilder::new("main", "refill", Ty::Unit);
+    let owner = f.param("owner", Ty::Struct(tagged), ParamMode::RefMut);
+    let replacement = f.param("replacement", bytes, ParamMode::Value);
+    let field = pl_field(owner, &[0]);
+    b.add_fn(f.finish(vec![drop_(field.clone()), assign(field, mov(replacement)), ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+
+    let discard = vec![drop_(pl_field(x, &[0]))];
+    rejects(&with_body(&p, id, vec![if_(copy(split), discard, consume), ret_unit()]), E_DROPS, "linear local");
+    let mut q = with_body(&p, forward, vec![drop_(pl_field(nested, &[0, 0])), ret_unit()]);
+    q.fns[forward.index()].ret = Ty::Unit;
+    rejects(&q, E_DROPS, "linear local");
+
+    let drop_bytes = drop_(pl_field(dst, &[0]));
+    let lost = vec![drop_bytes.clone(), assign(pl(dst), mov(fresh)), ret_unit()];
+    rejects(&with_body(&p, replace, lost), E_DROPS, "may still hold a value");
+    let refill = vec![take, drop_bytes, assign(pl_field(dst, &[0]), mov(value)), ret_unit()];
+    rejects(&with_body(&p, replace, refill), E_INIT, "is not definitely initialized");
+}
+
+#[test]
 fn dropping_every_nested_field_consumes_the_owner_on_either_path() {
     let mut b = ProgramBuilder::new("nested_drops");
     let bytes = Ty::Vec(bx(U8));
@@ -316,6 +364,42 @@ fn dropping_every_nested_field_consumes_the_owner_on_either_path() {
     rejects(&with_body(&p, id, overlap), E_DROPS, "which was dropped");
     let conditional = vec![if_(copy(split), vec![left], vec![]), drop_(pl(x)), ret_unit()];
     rejects(&with_body(&p, id, conditional), E_DROPS, "which was dropped");
+
+    // The union of the holes covers every leaf, but one of the two vectors
+    // in the pair still needs a destructor on each path.
+    let either = if_(copy(split), vec![drop_(pl_field(x, &[0, 0]))], vec![drop_(pl_field(x, &[0, 1]))]);
+    let leaked = vec![either, drop_(pl_field(x, &[1])), ret_unit()];
+    rejects(&with_body(&p, id, leaked), E_DROPS, "may still be initialised");
+}
+
+#[test]
+fn refilling_an_owned_field_requires_a_drop_on_every_incoming_edge() {
+    let mut b = ProgramBuilder::new("refill");
+    let bytes = Ty::Vec(bx(U8));
+    let pair = b.add_struct("main", "Pair", &[("left", bytes.clone()), ("right", bytes.clone())], false);
+    let mut f = FnBuilder::new("main", "replace", Ty::Unit);
+    let x = f.param("x", Ty::Struct(pair), ParamMode::RefMut);
+    let value = f.param("value", bytes, ParamMode::Value);
+    let split = f.param("split", Ty::Bool, ParamMode::Value);
+    let inner = f.param("inner", Ty::Bool, ParamMode::Value);
+    let left = drop_(pl_field(x, &[0]));
+    let fill = assign(pl_field(x, &[0]), mov(value));
+    let both = if_(copy(split), vec![left.clone()], vec![left.clone()]);
+    let id = b.add_fn(f.finish(vec![both, fill.clone(), ret_unit()]));
+    let p = b.finish();
+    accepts(&p);
+
+    // An early return cannot reach the assignment.
+    let early = if_(copy(split), vec![left.clone()], vec![drop_(pl(value)), ret_unit()]);
+    accepts(&with_body(&p, id, vec![early, fill.clone(), ret_unit()]));
+
+    let one = if_(copy(split), vec![left.clone()], vec![]);
+    let nested = if_(copy(split), vec![left.clone()], vec![if_(copy(inner), vec![], vec![left.clone()])]);
+    let loop_exit = while_(vec![], copy(split), vec![], vec![s_int(0)], vec![left, break_(0)]);
+    for edge in [one, nested, loop_exit] {
+        let changed = vec![edge, fill.clone(), ret_unit()];
+        rejects(&with_body(&p, id, changed), E_DROPS, "not dropped on every path");
+    }
 }
 
 /// `worker(x: u8) -> u8`, `main()` spawning it and joining the task, `body(&mut c: u8)` and

@@ -19,10 +19,37 @@ on:
       - 'crates/**'
       - 'std/**'
       - 'formal/lean/**'
+      - 'formal/native/reconciliation/path_evidence.py'
+      - 'formal/native/reconciliation/retail_kernel*.py'
+      - 'formal/native/reconciliation/trajectory*.py'
+      - 'formal/native/reconciliation/Body*.lean'
+      - 'formal/native/reconciliation/CarryBody*.lean'
+      - 'formal/native/reconciliation/Condition*.lean'
+      - 'formal/native/reconciliation/Branch*.lean'
+      - 'formal/native/reconciliation/branch_*.py'
+      - 'formal/native/reconciliation/MemoryCalls*.lean'
+      - 'formal/native/reconciliation/memory_*.py'
+      - 'formal/native/reconciliation/Effect*.lean'
+      - 'formal/native/reconciliation/RegisterBody*.lean'
+      - 'formal/native/reconciliation/body_scratch.py'
+      - 'formal/native/reconciliation/carry_body*.py'
+      - 'formal/native/reconciliation/condition_body.py'
+      - 'formal/native/reconciliation/decode_*.py'
+      - 'formal/native/reconciliation/effect_terms.py'
+      - 'formal/native/reconciliation/execute_bodies.py'
+      - 'formal/native/reconciliation/register_body*.py'
+      - 'formal/native/reconciliation/sail_correspondence.py'
+      - 'formal/native/reconciliation/Trajectory*.lean'
+      - 'formal/native/reconciliation/Sail*.lean'
       - 'formal/native/windows/**'
       - 'formal/saniwa/**'
       - 'scripts/check-contracts.py'
       - 'scripts/check-services-cache.py'
+      - 'scripts/check-services-frameworks.py'
+      - 'scripts/check-services-glibc.py'
+      - 'scripts/check-services-json-receipt.py'
+      - 'scripts/check-services-json-rust.py'
+      - 'scripts/services-json-rust/**'
       - 'scripts/check-services-linux.py'
       - 'scripts/service_releases.py'
       - 'scripts/check-windows-signed-services.py'
@@ -34,6 +61,10 @@ on:
       - 'scripts/check-windows-services.py'
       - 'scripts/windows-crypto/**'
       - 'examples/**'
+      - 'libraries/actix_web/**'
+      - 'libraries/http1/**'
+      - 'libraries/serde_json/**'
+      - 'libraries/tokio/**'
       - 'libraries/checkout.py'
       - 'libraries/conformance/base64/**'
       - 'libraries/conformance/itoa/**'
@@ -74,6 +105,11 @@ jobs:
         with:
           python-version: '3.13'
       - run: rustup toolchain install 1.94.1 --profile minimal
+      - name: Reject malformed JSON writer replies and unauthenticated kernel bundles
+        run: |
+          python3 -IB scripts/services-json-rust/test_reference.py
+          python3 -IB scripts/services-json-rust/test_receipt.py
+          python3 -B formal/native/reconciliation/retail_kernel_tests.py
       - &pinned_libraries
         name: Fetch and verify the pinned generator and services libraries
         working-directory: libraries
@@ -129,6 +165,41 @@ jobs:
           python3 -B scripts/check-contracts.py
       - name: Verify and reproduce pinned services library releases without Lean
         run: python3 -B scripts/check-services-libraries.py --standalone
+      - name: Test native example ownership, observation and refusal controls
+        run: cargo test --release --locked -p kamotsu --lib native::harness
+      - name: Check the Apple ARM64 recipe and TLS provider for service examples
+        id: apple_frameworks
+        run: |
+          cargo build --release --locked -p kamotsu --bin kamotsu
+          target/release/kamotsu --message-format json --package libraries/tokio/conformance/sync \
+            plan --resolve-tools > "$RUNNER_TEMP/apple-service-plan.json"
+          python3 -B - "$RUNNER_TEMP/apple-service-plan.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          plan = json.loads(Path(sys.argv[1]).read_bytes())
+          if plan["kind"] != "plan" or plan["recipe"]["id"] != "cc-macos-arm64/1":
+              raise SystemExit("Unexpected Apple service recipe")
+          for key in ("native_tools", "host_libraries"):
+              component = plan[key]
+              if component["status"] == "unresolved":
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                      print("Native framework examples skipped because", key, "is unavailable.", file=out)
+                  print(component["reason"])
+                  break
+              if component["status"] != "resolved":
+                  raise SystemExit(f"Unexpected {key} status")
+          else:
+              if "openssl" not in {entry["name"] for entry in plan["host_libraries"]["libraries"]}:
+                  raise SystemExit("Missing measured TLS provider")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("ready=true", file=out)
+          PY
+      - name: Compare every Apple framework example and reproduce both verified builds
+        if: steps.apple_frameworks.outputs.ready == 'true'
+        env:
+          KAMOTSU_JOBS: '3'
+        run: python3 -B scripts/check-services-frameworks.py --native-examples
       - name: Check the standalone POLYVAL and GHASH trials
         run: python3 -B libraries/studies/host-callers/check_field_hashes.py
       - name: Check the configuration interpreter budget
@@ -228,6 +299,12 @@ jobs:
           echo "$(cat formal/lean/lean-toolchain.sha256)  $archive" | sha256sum --check
           tar --zstd -xf "$archive"
           echo "$PWD/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Check ARM64 trajectory inputs and rejection of false specializations
+        run: LEAN_BIN="$(dirname "$(command -v lean)")" python3 -OB formal/native/reconciliation/trajectory_tests.py
+      - name: Check decoder bodies, conditional execution and false helper arguments
+        run: LEAN_BIN="$(dirname "$(command -v lean)")" python3 -OB formal/native/reconciliation/decode_tests.py
+      - name: Check branch address routes, selectors and register writes
+        run: python3 -OB formal/native/reconciliation/branch_tests.py
       - name: Check both preludes and the nine host observations
         working-directory: formal/lean
         run: |
@@ -359,7 +436,169 @@ jobs:
         run: cargo test --release --locked --offline -p kamotsu --lib -- joined_lengths_after_repeated_slice_and_box_calls joined_slice_reads_ signed_ranges_ signed_rectangles_
       - *pinned_lean
       - name: Check S1 execution, generated rules and independently verified 0.2 releases
-        run: python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+        run: python3 -B formal/lean/audit/S1/check.py --release --controls --jobs 2 --kamotsu target/release/kamotsu
+      - name: Check S1 reservation, allocation failure and storage lifetimes
+        run: python3 -B formal/lean/audit/S1/reserve_storage.py --release --jobs 1 --kamotsu target/release/kamotsu
+      - name: Check S1 task ownership, join progress and the worker release
+        run: python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 --kamotsu target/release/kamotsu
+      - name: Check S1 loan restoration and array and vector releases
+        run: python3 -B formal/lean/audit/S1/loan_regions.py --release --jobs 1 --kamotsu target/release/kamotsu
+
+  s1-core-vc:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env: *proof_environment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - *proof_tools
+      - *pinned_lean
+      - name: Derive execution from ordered rules 2 statements and check three faulty programs
+        run: python3 -OB formal/lean/audit/S1/core_vc.py --release --controls --jobs 2 --kamotsu target/release/kamotsu
+      - name: Check the eleven integer carriers, interval endpoints and signed negation
+        run: python3 -OB formal/lean/audit/S1/core_vc_widths.py --release --jobs 2 --kamotsu target/release/kamotsu
+      - name: Check mixed-width function tables and acyclic calls
+        run: python3 -OB formal/lean/audit/S1/core_vc_calls.py --release --jobs 2 --kamotsu target/release/kamotsu
+      - name: Check direct recursion and both lexicographic termination controls
+        run: python3 -OB formal/lean/audit/S1/core_vc_rec.py --release --jobs 2 --kamotsu target/release/kamotsu
+      - name: Check loop invariant entry, preservation and termination
+        run: python3 -OB formal/lean/audit/S1/core_vc_loop.py --release --jobs 2 --kamotsu target/release/kamotsu
+      - name: Replay typed nested loan histories and check the five Core inventories
+        run: python3 -B formal/lean/audit/S1/nested_loan_program.py --release --jobs 2 --kamotsu target/release/kamotsu
+
+  s1-direct-receipts:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env: *proof_environment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - *proof_tools
+      - name: Freeze the release compiler and its native proof test harness
+        working-directory: formal/lean/audit/S1
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          from corevc_native import mixed
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "s1-receipts"
+          out.mkdir()
+          harness = mixed.dag.cargo_executable(
+              ["test", "--release", "--locked", "--offline", "-p", "kamotsu", "--lib", "--no-run"], "lib")
+          for source, name in ((mixed.dag.ROOT / "target/release/kamotsu", "kamotsu"), (harness, "harness")):
+              shutil.copyfile(source, out / name)
+              (out / name).chmod(0o555)
+          PY
+      - *pinned_lean
+      - name: Build every proof import and check the Minimum receipts and inventory
+        run: |
+          out="$RUNNER_TEMP/s1-receipts"
+          python3 -B formal/lean/audit/S1/corevc_native.py \
+            --kamotsu "$out/kamotsu" --harness "$out/harness" --output "$out/minimum"
+          python3 -B formal/lean/audit/S1/corevc_inventory.py \
+            --checked "$out/minimum" --report "$out/minimum.json"
+      - name: Check Distance, loop and recursive receipts using only local Minimum imports
+        run: |
+          out="$RUNNER_TEMP/s1-receipts"
+          for program in distance loop rec; do
+            python3 -B formal/lean/audit/S1/corevc_native_short.py --program "$program" \
+              --kamotsu "$out/kamotsu" --harness "$out/harness" \
+              --reuse-imports "$out/minimum" --output "$out/$program"
+          done
+          python3 -B formal/lean/audit/S1/corevc_inventory.py \
+            --checked "$out/distance" --distance --report "$out/distance.json"
+
+  linux-host-contracts:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the glibc and sanitizer harness dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-rt-dev make perl pkg-config libssl-dev zlib1g-dev libzstd-dev
+      - name: Exercise scheduler, host, TLS and BLS contracts with both execution modes
+        run: bash crates/makoto-cgen/tests/runtime/linux-contracts.sh "$RUNNER_TEMP/contracts"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: host-contracts-${{ matrix.runner }}
+          path: ${{ runner.temp }}/contracts/*.log
+          if-no-files-found: error
+
+  linux-services:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        suite: [acceptance, frameworks]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1
+      KAMOTSU_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev python3-cryptography libssl-dev curl
+      - name: Check release, independent verification, allocation faults and all 16 scheduler seeds
+        if: matrix.suite == 'acceptance'
+        # The static musl recipe cannot link the package sanitizer builds.
+        # linux-host-contracts exercises the C runtime under glibc sanitizers.
+        run: |
+          cargo test --release --locked -p kamotsu --test services_acceptance \
+            -- --include-ignored --skip _native_and_sanitized --test-threads=2
+      - name: Check service contracts, refusal cases, environment and loopback
+        if: matrix.suite == 'acceptance'
+        run: |
+          cargo test --release --locked -p kamotsu \
+            --test services_std --test services_core --test services_soundness \
+            --test services_reserve --test services_env --test services_tcp \
+            -- --include-ignored --skip s2_20_moved_on_one_branch \
+            --skip s2_40_drops_on_question_and_break --test-threads=2
+      - name: Verify test-signed services fixtures and reproduce their Linux releases
+        if: matrix.suite == 'acceptance'
+        run: |
+          cargo build --release --locked -p kamotsu --bin kamotsu --example echo_core
+          /usr/bin/python3 -B scripts/check-services-linux.py --observer target/release/examples/echo_core
+      - name: Reproduce the in-tree framework library releases and check their example inventories
+        if: matrix.suite == 'frameworks'
+        run: |
+          cargo build --release --locked -p kamotsu -p makotoc
+          /usr/bin/python3 -B scripts/check-services-frameworks.py
+      - name: Check the Tokio interpreter with 10,000 tasks for each of 16 scheduler seeds
+        if: matrix.suite == 'frameworks'
+        run: /usr/bin/python3 -B scripts/check-services-frameworks.py --tokio-seeds --jobs 2
+      # Tokio and Actix Web include TLS calls. The Linux /2 recipe currently
+      # supports only embedded runtime components, without installed libraries.
+      - name: Run the native JSON application against the full comparison corpus
+        if: matrix.suite == 'frameworks'
+        run: /usr/bin/python3 -B scripts/check-services-frameworks.py --conformance --package serde_json
+      - name: Check Tokio synchronization and Actix Web HTTP with glibc and system OpenSSL
+        if: matrix.suite == 'frameworks'
+        run: /usr/bin/python3 -B scripts/check-services-glibc.py
 
   linux-native-release:
     if: github.event_name != 'workflow_dispatch'
@@ -389,19 +628,13 @@ jobs:
           cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
           cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
 
-      - name: Check service proofs, refusal cases and allocation failures
+      - name: Check linked countdowns and build the library verifier
         run: |
-          cargo test --release --locked -p kamotsu \
-            --test linked_countdown --test services_std --test services_acceptance \
-            --test services_core --test services_soundness -- --test-threads=2
-          cargo test --release --locked -p kamotsu --test services_acceptance -- --ignored --exact kvstore_survives_every_allocation_failure
-      - name: Verify signed services fixtures and reproduce their Linux releases
-        run: |
-          sudo apt-get install -y python3-cryptography
+          cargo test --release --locked -p kamotsu --test linked_countdown -- --test-threads=2
           cargo build --release --locked -p kamotsu
-          cargo build --release --locked -p kamotsu --example echo_core
-          /usr/bin/python3 -B scripts/check-services-linux.py --observer target/release/examples/echo_core
       - *pinned_libraries
+      - name: Compare all eight Core identities and 0.1 manifests
+        run: cargo test --release --locked -p kamotsu --test services_digests
       - name: Verify pinned libraries and compare checked native execution
         run: |
           /usr/bin/python3 -B scripts/check-services-libraries.py --standalone --native

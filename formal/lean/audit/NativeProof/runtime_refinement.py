@@ -361,6 +361,12 @@ def refusals(kernel):
     }
     core = sources(CORE)
     controls = [
+        ("api", "explicit_call_depth: false,", "explicit_call_depth: true,",
+         "the interpreter starts with an explicit depth override"),
+        ("machine", "explicit_call_depth: true,", "explicit_call_depth: false,",
+         "the initial machine suppresses explicit depth limits"),
+        ("api", "self.explicit_call_depth = true;", "",
+         "caller-supplied limits no longer count borrowed folds"),
         ("machine", "steps: 0,", "steps: 1,",
          "a call starts with a used step"),
         ("machine", "reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),",

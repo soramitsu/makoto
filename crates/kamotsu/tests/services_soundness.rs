@@ -501,9 +501,9 @@ fn s2_20_moved_on_one_branch() {
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: requires the native host tools"]
+#[ignore = "enabled by lane L10a: requires the host native release tools"]
 fn s2_27_forged_handle() {
-    require(&[&NATIVE_TOOLS]);
+    require(&[&NATIVE_RELEASE_TOOLS]);
     let d = fixture_copy("s2_27_forged_handle");
     let pkg = d.path();
     accepted(pkg);
@@ -511,9 +511,9 @@ fn s2_27_forged_handle() {
 }
 
 #[test]
-#[ignore = "enabled by lane L10a: requires the native host tools"]
+#[ignore = "enabled by lane L10a: requires the host native release tools"]
 fn s2_38b_instance_dispatch_native() {
-    require(&[&NATIVE_TOOLS]);
+    require(&[&NATIVE_RELEASE_TOOLS]);
     let d = fixture_copy("s2_38b_instance_dispatch_native");
     let pkg = d.path();
     accepted(pkg);

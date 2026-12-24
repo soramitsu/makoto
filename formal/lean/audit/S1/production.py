@@ -25,6 +25,7 @@ import flow_terms
 import forest_cases
 import frame_loop
 import grid_cases
+import heap_cases
 import host_table
 import interleave_cases
 import linear_cases
@@ -456,6 +457,7 @@ def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=Non
         host_table.generate(directory, json.loads((work / "hosts.json").read_bytes()), controls)
         if kamotsu is not None:
             verify_release(kamotsu, raw, info)
+        heap_cases.generate(directory, exe, work, controls, kamotsu)
         text = """import Production
 import Schema
 namespace Makoto.S1.Production

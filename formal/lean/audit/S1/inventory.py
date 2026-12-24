@@ -210,6 +210,8 @@ def check(controls: bool = False):
     verify(files)
     mutations = [
         ("exec", "pub enum StmtKind {", "pub enum StmtKind { Extra,", "StmtKind"),
+        ("host", 'SignalWait => "os_signal_wait"', 'Extra => "os_signal_wait"', "HostOp"),
+        ("Host", "| tlsServerNoClientAuth", "| extraTls", "Host.Record"),
         ("exec", "BitNot,", "", "UnOp"),
         ("exec", "ShlWrap,", "ShlOther,", "BinOp"),
         ("exec", "pub enum $ty {", "pub enum $ty { Extra,", "operator_family"),

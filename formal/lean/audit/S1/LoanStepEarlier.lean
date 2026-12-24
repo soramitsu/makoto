@@ -1,0 +1,33 @@
+import LoanStepReader
+
+namespace Makoto.S1.Loans.Nested.Borrow.Joint.Combined.Structured.Nested.Canonical.LoopCheck.Receipt.Step
+open Control Steps Contracts Recognize.Issuance
+open NativeProof EvidenceReplay Windows CoreJson Sequence.Certificates
+open Makoto.S1.Bridge.LoanGoals.LoanWeights
+open Makoto.S1.CoreVC.Native
+open Lengths.SourceValues (Octet ValidPair)
+open MakotoPkg.m_main (T_Pair)
+set_option autoImplicit false
+set_option maxRecDepth 65536
+set_option maxHeartbeats 20000000
+
+open Sequence.Certificates.Link.Combined
+
+theorem run27 : inspect Second.packet.label firstTable.stream Second.tree Nested.tree =
+    some earlier := by
+  apply Step.inspect_iff.mpr
+  refine ⟨oldCheck,Second.manifest,program,fromEarlier,Recognize.Issuance.header,
+    Nested.decoded,olderPlan,?_,?_,?_,?_,⟨?_,?_,?_⟩,⟨?_,?_,?_⟩⟩
+  · core_refl
+  · core_refl
+  · exact Contracts.step_spec
+  · decide +kernel
+  · core_refl
+  · core_refl
+  · decide +kernel
+  · core_refl
+  · core_refl
+  · decide +kernel
+
+#print axioms run27
+end Makoto.S1.Loans.Nested.Borrow.Joint.Combined.Structured.Nested.Canonical.LoopCheck.Receipt.Step

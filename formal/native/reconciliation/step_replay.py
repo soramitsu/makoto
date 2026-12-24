@@ -249,7 +249,8 @@ def mutations(prog, run, temp):
     return rejected
 
 
-def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=None, runtime=None, gmp=None):
+def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=None, runtime=None, gmp=None,
+            correspondence=False):
     check((archive is not None and runtime is None and gmp is None) or
           (archive is None and runtime is not None and gmp is not None),
           "supply either --archive or both --runtime and --gmp")
@@ -287,14 +288,34 @@ def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=Non
         prog = compile_runner(lean_bin, out, sources)
         execution = native(prog, run, temp, request, checked["result"])
         controls = mutations(prog, run, temp)
+        if correspondence:
+            extra = branch_proofs(retail, lean_bin, snapshot, sail_source, version, run, request)
     result = dict(version=version, model=model, boot=BOOT, files=files, modules=modules,
                   reports=sum(len(x["theorems"]) for x in modules.values()), controls=controls,
                   seed_reports=base["reports"], seed_modules=len(base["modules"]),
                   retail_sha256=digest((retail/"report.json").read_bytes()),
                   execution=execution, heap=heap, counts=counts,
                   mode="live Sail" if model else "archive replay without Sail execution")
+    if correspondence:
+        result["correspondence"] = extra
     write(output/"report.json", result)
     return result
+
+
+def branch_proofs(retail, lean_bin, snapshot, sail_source, version, run, request):
+    """Append to the private proof tree built by this run, never the archive."""
+    if __package__:
+        from . import sail_correspondence, sail_entry
+    else:
+        import sail_correspondence
+        import sail_entry
+    sites = json.loads((retail/"support.json").read_bytes())["sites"]
+    sources, prints, report = sail_correspondence.proof_inputs(snapshot, sail_source, sites)
+    sail_entry.extend(sources, prints, report, run, request)
+    compiler, modules = split.vector_verify.residual_verify.prove(
+        sources, retail/"lean", lean_bin, prints=prints)
+    check(compiler == version and list(modules) == list(prints), "incomplete Sail qualification")
+    return dict(**report, modules=modules, reports=sum(len(m["theorems"]) for m in modules.values()))
 
 
 def main():
@@ -304,7 +325,14 @@ def main():
     parser.add_argument("--jobs", choices=range(1, 6), type=int, default=1)
     for key in ("archive", "runtime", "gmp"):
         parser.add_argument("--"+key, type=Path)
+    parser.add_argument("--correspondence", action="store_true",
+                        help="also check decoder arguments, projected branches and all 17 caller pieces in Lean")
     result = qualify(**vars(parser.parse_args()))
+    if "correspondence" in result:
+        detail = result["correspondence"]
+        print(f"Checked {detail['ordinary']} projected decoder clauses and "
+              f"{detail['branch_visits']} branch occurrences and {detail['entry']['steps']} "
+              f"caller instructions in {detail['reports']} reports.")
     print(f"Checked {result['execution']['steps']} instructions, {result['reports']} additional "
           f"theorem reports and {len(result['controls'])} mutations.")
 

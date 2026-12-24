@@ -89,8 +89,9 @@ def binding_controls(fixtures):
     # occurrence. Test the two versions and each prepared subprofile separately.
     for name in ("direct", "v4-raw", "v4-prepare", "v4-contiguous", "v4-push", "v4-host", "v4-crypto", "v4-constructor", "v4-data", "v4-records",
                  "v4-finite", "v4-equality", "v4-sequences", "v4-contracts", "v4-models", "v4-symbolic", "v4-closed_store", "v4-record_paths", "v4-structural_wf",
-                 "v4-fold_step", "v4-map_cancel", "v4-map_updates", "v4-record_concat", "v4-joined_reads", "v4-branch_reads", "v4-frame_reads",
-                 "v4-big_integers",
+                 "v4-fold_step", "v4-map_cancel", "v4-map_updates", "v4-record_concat", "v4-joined_reads",
+                 "v4-branch_reads", "v4-vector_slice", "v4-field_slice",
+                 "v4-frame_reads", "v4-big_integers",
                  "v4-signed_ranges", "v4-offset_frames"):
         cert = json.loads(fixtures[name].read_bytes())
         profile = identity.PROFILE if name == "direct" else identity.PROFILE_4
@@ -174,6 +175,8 @@ def compare(work, archives, lean_path):
                  "v4-record_concat", "v4-record_concat-tree", "v4-record_concat-pruned", "v4-record_concat-parts",
                  "v4-joined_reads", "v4-joined_reads-tree", "v4-joined_reads-pruned", "v4-joined_reads-parts",
                  "v4-branch_reads", "v4-branch_reads-tree", "v4-branch_reads-pruned", "v4-branch_reads-parts",
+                 "v4-vector_slice", "v4-vector_slice-tree", "v4-vector_slice-pruned", "v4-vector_slice-parts",
+                 "v4-field_slice", "v4-field_slice-tree", "v4-field_slice-pruned", "v4-field_slice-parts",
                  "v4-frame_reads", "v4-frame_reads-tree", "v4-frame_reads-pruned", "v4-frame_reads-parts",
                  "v4-big_integers", "v4-big_integers-tree", "v4-big_integers-pruned", "v4-big_integers-parts",
                  "v4-signed_ranges", "v4-signed_ranges-tree", "v4-signed_ranges-pruned", "v4-signed_ranges-parts",

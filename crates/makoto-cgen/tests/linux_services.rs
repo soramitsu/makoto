@@ -42,9 +42,27 @@ fn measured_runtime_reproduces_and_runs() {
         .runtime_components()
         .iter()
         .any(|(name, _)| *name == "mimalloc/3.0.1"));
+    // Check the no-link directory contract with the measured static runtime.
+    // A final symlink must give ELOOP, while an ordinary file gives ENOTDIR.
+    // The generated-C include set omits errno.h. Both Linux ABIs use these values.
     let source = r#"#include <stdint.h>
+enum { ENOTDIR = 20, ELOOP = 40 };
 extern int64_t mk_os_steady_ms(void);
-int main(void) { return mk_os_steady_ms() < 0; }
+extern int64_t mk_os_open(const uint8_t *, uint64_t, uint64_t, uint8_t);
+extern int64_t mk_os_close(int64_t);
+static int64_t directory(const char *path) {
+    uint64_t n = 0;
+    while (path[n]) ++n;
+    return mk_os_open((const uint8_t *)path, n, n, 7);
+}
+int main(int argc, char **argv) {
+    if (argc != 4 || mk_os_steady_ms() < 0) return 1;
+    int64_t handle = directory(argv[1]);
+    if (handle < 1 || mk_os_close(handle)) return 2;
+    if (directory(argv[2]) != -ELOOP) return 3;
+    if (directory(argv[3]) != -ENOTDIR) return 4;
+    return 0;
+}
 "#;
     let root = std::env::temp_dir().join(format!("makoto-services-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -53,6 +71,16 @@ int main(void) { return mk_os_steady_ms() < 0; }
     let b = recipe::build(source, &measured, &root.join("second")).unwrap();
     assert_eq!(a.digest, b.digest);
     assert_eq!(fs::read(&a.path).unwrap(), fs::read(&b.path).unwrap());
-    assert!(Command::new(a.path).status().unwrap().success());
+    let directory = root.canonicalize().unwrap();
+    let link = directory.join("link");
+    std::os::unix::fs::symlink(&directory, &link).unwrap();
+    let status = Command::new(&a.path)
+        .args([directory, link, b.path.canonicalize().unwrap()])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "measured runtime probe exited with {status}"
+    );
     fs::remove_dir_all(root).unwrap();
 }

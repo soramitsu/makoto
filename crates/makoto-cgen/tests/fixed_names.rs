@@ -312,10 +312,17 @@ fn fixed_c_names_stay_outside_the_generated_families() {
 }
 
 #[test]
-fn resume_labels_and_metal_functions_are_numbered() {
-    for (name, family) in [("mk_resume3", "mk_resume"), ("mk_device_7", "mk_device_"), ("mk_batch4_7", "mk_batch")] {
-        assert_eq!(reachable(name), [format!("{family}{{N}}")]);
-    }
+fn generated_resume_labels_and_metal_functions_are_checked() {
+    let mut scan = Scan::default();
+    words("mk_resume0: mk_device_42(); mk_batch64_42(); mk_resume_task();", false, "test.c", &mut scan);
+    assert_eq!(
+        collisions(&scan),
+        [
+            "mk_batch64_42 (test.c) is a mk_batch{N} name",
+            "mk_device_42 (test.c) is a mk_device_{N} name",
+            "mk_resume0 (test.c) is a mk_resume{N} name",
+        ]
+    );
 }
 
 #[test]
@@ -340,6 +347,7 @@ fn the_old_prelude_name_is_found() {
         dir.join("int128.rs"),
         "/// \"mk_s7\" in a comment\npub const P: &str = r#\"typedef unsigned __int128 mk_u128;\ntypedef __int128 mk_s128;\n\"#;\n\
          fn f() -> String { format!(\"mk_s{}\", 3) }\nfn g() -> char { '\"' }\n\
+         #[test]\nfn t() { assert_eq!(\"mk_a5\", \"\"); }\n\
          #[cfg(test)]\nmod tests { const T: &str = \"mk_e4 {\"; }\n",
     )
     .unwrap();
@@ -351,7 +359,9 @@ fn the_old_prelude_name_is_found() {
     assert!(found[0].starts_with("mk_s128 (int128.rs) is a mk_s{N} name"), "{found:?}");
     assert!(found[1].starts_with("mk_vec_uint8_t (rt.h) is a mk_vec_{type} name"), "{found:?}");
     assert!(scan.templates.contains_key("mk_s"));
-    assert!(!scan.fixed.contains_key("mk_s7") && !scan.fixed.contains_key("mk_e4"));
+    for hidden in ["mk_s7", "mk_a5", "mk_e4"] {
+        assert!(!scan.fixed.contains_key(hidden), "{hidden} is not emitted");
+    }
 }
 
 /// A `#[test]` function beside emitting code needs no `#[cfg(test)]` module around it.

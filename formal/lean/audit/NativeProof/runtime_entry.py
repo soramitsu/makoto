@@ -260,6 +260,15 @@ def main():
     if wrong_tick == tick:
         raise ValueError("step mutant was not observed")
     attempts = [
+        (machine.replace("prm.mode == ParamMode::Ref && matches!(v, Value::Struct(..))",
+                         "prm.mode == ParamMode::Ref"), api, value, kernel),
+        (machine, api.replace("machine.explicit_call_depth = self.explicit_call_depth;",
+                             "machine.explicit_call_depth = true;"), value, kernel),
+        (machine, api, value.replace("if !shape(p, v, t, &mut pending)", "if false"), kernel),
+        (machine, api, value.replace("if !values.iter().all(|x| shape(p, x, ty, &mut pending))",
+                                   "if false"), kernel),
+        (machine, api, value.replace("xs.len() == *n as usize && xs.iter().all(|x| shape(p, x, e, pending))",
+                                   "xs.len() == *n as usize"), kernel),
         (machine.replace("reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),"), api, value, kernel),
         (machine.replace("layouts: crate::layout::Layouts::default(),", ""), api, value, kernel),
         (machine.replace("integers: BTreeMap::new(),", ""), api, value, kernel),
@@ -269,9 +278,6 @@ def main():
         (machine.replace("if depth >= self.limits.max_call_depth as usize",
                          "if self.explicit_call_depth && depth >= self.limits.max_call_depth as usize"),
          api, value, kernel),
-        (machine, api, value.replace("if !shape(p, v, t, &mut pending)", "if false"), kernel),
-        (machine, api, value.replace("xs.len() == *n as usize && xs.iter().all(|x| shape(p, x, e, pending))",
-                                     "xs.len() == *n as usize"), kernel),
         (machine, api, value.replace("(Ty::Slice(e), Value::Array(xs)) => xs.iter().all(|x| shape(p, x, e, pending))",
                                      "(Ty::Slice(e), Value::Array(xs)) => true"), kernel),
         (

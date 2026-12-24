@@ -10,7 +10,148 @@ certificates below describe the profile-3 corpus. For either profile, the
 Rust statement generator and the link from each regenerated goal to the
 original source remain separate obligations.
 
+## Structured control and nested loans
+
+The [three mixed releases](native-proof-tasks.md#s1-control-and-loans-on-2026-12-21)
+join nested field slices and scalar loops. [Typed local rules](../formal/lean/audit/S1/LOAN-CONTROL.md)
+derive progress and termination on a separate continuation machine,
+including jumps to enclosing loops. The proof assumes a particular
+borrower interface. The [27-goal application](../formal/lean/audit/S1/LOAN-SPARSE.md)
+checks the full statement types and the sparse arithmetic calls,
+and evaluates the declared return condition from the decoded Core.
+[Static lengths](../formal/lean/audit/S1/LOAN-LENGTHS.md) and
+[relational call summaries](../formal/lean/audit/S1/LOAN-SUMMARIES.md)
+cover the indicated array, borrower and ranked call fragments.
+[Contract inference](../formal/lean/audit/S1/LOAN-RULES.md) and
+[Core recognition](../formal/lean/audit/S1/LOAN-RECOGNIZE.md) now
+derive the local rules and interface for successful recognition of a
+specific family. This includes two production counters and arbitrary
+compositions of the supported nested fragments. Recognition checks
+the Core bytes independently of production certificate acceptance.
+Deriving the semantic rules from arbitrary accepted
+Core, specifications and production witnesses remains open.
+
 ## Core 0.2 and rules 2
+
+The [mixed-width generator](../formal/lean/audit/S1/CORE-VC.md)
+takes a successful projection of the Core bytes, an exact comparison
+against the ordered rules-2 inventory and validity of the raw goals.
+[CoreVC.from_bytes](../formal/lean/audit/S1/CoreVCRelease.lean)
+then proves safe, terminating execution with postconditions for the
+accepted private procedures and every admitted argument list. The
+literal statement bridge discharges validity for two measured packages
+with 21 obligations. Independent native verification and locked
+rebuilds check their receipts separately. The general theorem does
+not derive validity from the production verifier or establish that
+arbitrary printed identifiers elaborate to the intended Lean types.
+
+The [acyclic proof](../formal/lean/audit/S1/CORE-VC-CALLS.md)
+derives each callee's behavior by induction on the checked ordering of
+procedures. The [recursive proof](../formal/lean/audit/S1/CORE-VC-REC.md)
+also permits direct self-calls with decreasing tuples. They prove
+existence of a terminal frame and result and agreement of all successful
+executions with that result, with or without dynamic entry tests.
+The additional releases verified eight and seven statements respectively.
+They leave mutually recursive calls, borrowing and arbitrary effects open.
+
+A separate [loop proof](../formal/lean/audit/S1/CORE-VC-LOOP.md)
+allows arbitrary finite sequences of top-level while loops with branching
+heads and bodies, and proves uniqueness for all budgets at which they
+return. The [direct receipt bridge](../formal/lean/audit/S1/CORE-VC-NATIVE.md)
+discharges the validity premise for the represented scalar language.
+It checks the ordered original terms and all binder positions, derives
+validity from kernel replay and composes with the acyclic, recursive
+and loop proofs. A well-formed table requires distinct receipt bytes.
+The [four checked releases](../formal/lean/audit/S1/CORE-VC-NATIVE.md#direct-receipts-for-calls-loops-and-recursion)
+supply 25 native receipts. In the modeled semantics their conclusions
+include the exact absolute difference for signed bytes, the loop that
+counts an unsigned byte and lexicographic recursion on two unsigned
+bytes. The [order proof](../formal/lean/audit/S1/CoreVCNativeOrdered.lean)
+shows that permuting the payloads while retaining certification of the
+same formatted inventory must preserve them position by position.
+The checker also proves successful execution on the short arithmetic
+path. It gives no completeness guarantee for failed short checks.
+The [identity audit](../formal/lean/audit/S1/CORE-VC-IDENTITY.md)
+connects the file octets and statement hashes to the decoded goals
+and certified calculations in its supported release format. The
+[structured entry](../formal/lean/audit/S1/CORE-VC-STRUCTURED.md)
+also regenerates the entry obligations. For the mixed scalar fragment,
+[Machine.release](../formal/lean/audit/S1/CoreVCMixedMachine.lean)
+derives a finite transition bound and progress at every reachable
+prefix. Every call is admitted and every completed call satisfies
+its contract. [The release replay](../formal/lean/audit/S1/CORE-VC-MIXED.md)
+checks three actual caller programs with 28 receipts. The theorem
+assumes a qualified arithmetic kernel. Relating the handwritten
+readers, obligation generator and execution rules to the production
+Rust implementation for all accepted Core remains open.
+
+The [nested path theorems](../formal/lean/audit/S1/NESTED-LOANS.md)
+cover restoration through struct fields, array and vector indices and
+terminal slices. The [whole-program instantiations](../formal/lean/audit/S1/nested_loan/PROGRAM.md)
+derive `AllGoals` and `Correct` for two specific programs and refute
+`AllGoals` for three negative controls. They retain the S1 finite-run
+cut alternative. Copy now verifies all ten native receipts, including both
+[nested slices](../formal/lean/audit/NativeProof/FIELD-SLICES.md).
+Each false program has exactly its refuted obligation open. Combining
+the proof for these programs with arbitrary Core features and generated
+obligations remains open.
+
+The [ranked loan proof](../formal/lean/audit/S1/nested_loan/BORROW-CHAIN.md)
+handles suspended calls and non-tail writeback. For a family of six
+in-bounds releases, the [certificate linkage](../formal/lean/audit/S1/nested_loan/BORROW-CERTIFICATE-LINK.md)
+binds the 96 certificates to the original statements and checks 222
+ordered identities. These proofs use their own loan semantics. The
+mixed scalar theorem above does not yet include loaned arguments.
+
+The [field-drop audit](../formal/lean/audit/S1/README.md#field-drops-at-joins)
+covers a validator precondition for reasoning about owned values.
+A possibly missing field prevents an overlapping read. Replacing an
+owning field requires that every incoming path has released it.
+Collapsing child holes must preserve any outstanding destructor or
+linear move obligation. The bounded comparison exercises actual Core
+validation. General agreement of the Rust analysis with the abstract
+execution rules and soundness of the generated destructors remain open.
+
+The [host table](../formal/lean/audit/S1/host_table.py) now covers the
+51 operations of the checked Core revision. It compares signatures,
+effects, permitted results and write windows. The [reply model](../formal/lean/audit/S1/Host.lean)
+allows fresh metadata on each stat call. Proving that each C host
+implementation supplies only permitted replies remains open.
+
+The [heap audit](../formal/lean/audit/S1/README.md#heap-contracts-and-direct-calls)
+identifies all eleven declared heap contracts with their transition
+relations in both directions. It checks typed replies, including the
+preservation of contents and capacity on a failed reservation. For the
+direct wrappers it also decodes the complete production Core and
+verifies argument forwarding and return modes. The other six heap
+operations lack these declarations. The compiler rejects attempts to
+use those contracts. The separate [storage proof](../formal/lean/audit/S1/README.md#vector-reservation-and-storage)
+relates the reservation record and S1 transition to the machine-word
+plan over arbitrary request histories. Its process-heap model preserves
+the encoded bytes on growth and retires the old generation even when
+pointer bits recur. The [owner proof](../formal/lean/audit/S1/HeapOwners.lean)
+maintains disjoint byte ranges, access by only one owner, and readback
+across interleaved atomic operations. It assumes disjoint initial spans
+and fresh, non-wrapping grants. The actual allocator, layouts, raw pointer
+access, synchronization and destruction in the C runtime require separate
+justification.
+
+The [loan restoration proof](../formal/lean/audit/S1/LOAN-REGIONS.md)
+covers an arbitrary number of separated terminal element and range
+loans across arrays and vectors. It proves order independence and reads
+back the callee's outputs from the caller. It requires successful setup
+and local reply formation, including unchanged slice lengths. General
+nested projection paths, validation of callee replies and production
+obligation generation remain open.
+
+The [task ownership audit](../formal/lean/audit/S1/TASK-RIGHTS.md)
+shows how a local transfer proof and an initially empty permission set
+establish valid handles throughout an arbitrary schedule. Even when a
+new task inherits an existing worker handle, join chains cannot form a
+cycle. The stack result uses a compatible primitive driver for host
+responsiveness. It does not infer real-time progress, scheduler fairness
+or cancellation from a successful proof. Connecting these local
+permissions to arbitrary accepted Core programs remains open.
 
 The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
 
@@ -21,7 +162,9 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    Reached assertions include finite prefixes of diverging executions.
    Total functions require well-founded call and loop orders. The [scheduler](../formal/lean/audit/S1/Stacks.lean)
    allows any interleaving under the stated primitive and result-type rules.
-   Valid handles and nonwaiting actions are additional progress premises.
+   The base theorem takes handle validity and nonwaiting actions as
+   progress premises. [TaskStacks](../formal/lean/audit/S1/TaskStacks.lean)
+   derives them under the additional local transfer and host conditions.
 2. The [typed projection](../formal/lean/audit/S1/Schema.lean) checks complete
    Core trees by re-encoding them, including spans. It checks selected table
    indices and bounds recursion to 128 levels per family. The
@@ -510,12 +653,25 @@ the exact certificate profiles `makoto-linear/4-contiguous/1`,
 `makoto-linear/4-structural-wf/1`, `makoto-linear/4-fold-step/1`,
 `makoto-linear/4-map-cancel/1`, `makoto-linear/4-map-updates/1`,
 `makoto-linear/4-record-concat/1`, `makoto-linear/4-joined-reads/1`,
-`makoto-linear/4-branch-reads/1`, `makoto-linear/4-frame-reads/1`,
+`makoto-linear/4-branch-reads/1`, `makoto-linear/4-vector-slice/1`,
+`makoto-linear/4-field-slice/1`, `makoto-linear/4-frame-reads/1`,
 `makoto-linear/4-signed-ranges/1`, `makoto-linear/4-offset-frames/1` and
 `makoto-linear/4-big-integers/1`
 only when the Ofuda uses
 `makoto-linear/4` and the certificate has `prepared: true`.
 The replay base, obligation ID and original goal digest must still match.
+The [vector-slice proof](../formal/lean/audit/NativeProof/VectorSlice.lean)
+reduces a positive window length to three inequalities on its original
+endpoints and vector length. The [receipt audit](../formal/lean/audit/NativeProof/vector_slice_receipt.py)
+checks those inequalities from the production premises in the vector
+fixture and separately checks the constant contradiction witness.
+The witness alone cannot supply the bounds.
+The [record-field audit](../formal/lean/audit/NativeProof/FIELD-SLICES.md)
+recovers the exact length from an unconditional premise about the same
+projection. It checks the two serialized witnesses, all four signed
+matrices and their ordered premises against the original Copy goals.
+The general lemmas require agreement on the projected types, paths and
+length facts. Their extraction from arbitrary Rust goals remains trusted.
 The [routing proof](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
 characterizes the allowed profile and flag pairs. It preserves the original
 base, ID and digest while directing the arithmetic check to the selected

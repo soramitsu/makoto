@@ -231,6 +231,14 @@ mod audit_decoder {
             record(format!("record_concat({g})"));
             Ok(*g + 1700)
         }
+        pub(super) fn prepare_vector_slice(g: &usize) -> Result<usize, String> {
+            record(format!("vector_slice({g})"));
+            Ok(*g + 2900)
+        }
+        pub(super) fn prepare_field_slice(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("field_slice({g})"));
+            Ok(*g + 3000)
+        }
         pub(super) fn prepare_joined_reads(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("joined_reads({g})"));
             Ok(*g + 2300)

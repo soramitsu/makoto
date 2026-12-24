@@ -111,6 +111,8 @@ def endpoints (len start n : Nat) : Window → Int × Int
   | .all | .wipe => (0,len)
   | .offset => (start,(start : Int) + n)
   | .count => (0,n)
+  -- Stat writes exactly the first 64 bytes. Filesystem metadata may
+  -- change between calls, so the H4 observation rule does not apply.
   | .stat => (0,64)
   | .fixed k => (0,k)
   | .seal => (0,(n : Int) + 16)
@@ -332,6 +334,15 @@ theorem signal_status (z : Int) :
   have hi : 15 ≤ Ty.i64.max := by decide
   simp only [rangeOK,shape,success,Ty.Fits]
   omega
+
+-- A short buffer instead requires an error and is left untouched.
+example (op : Record) (which : op = .fileStat ∨ op = .pathStat) :
+    let c : Call Unit := ⟨op,0,0,()⟩
+    let short : State := ⟨0,List.replicate 63 0⟩
+    ¬Admitted obs c short ⟨64,List.replicate 64 0⟩ ∧
+    (applyReply c short ⟨-1,[]⟩).buf = short.buf := by
+  rcases which with rfl | rfl <;>
+    simp [Admitted,rangeOK,bounds,endpoints,shape,Inside,deterministic,success,applyReply]
 
 -- Equal successful calls with a fresh response may disagree.
 example : Admitted obs ⟨.recv,1,1,()⟩ ⟨0,[0,1,2]⟩ ⟨1,[3]⟩ ∧

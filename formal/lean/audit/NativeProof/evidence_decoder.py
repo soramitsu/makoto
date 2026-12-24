@@ -35,6 +35,8 @@ let cert:Certificate=serde_json::from_slice(bytes).map_err(|e|format!(FAIL))?;
 let obligation=&g.obligations.list[i];
 let version=Version::of(g);
 let halves=cert.profile==CONTIGUOUS && version==Version::V4 && cert.prepared;
+let vector_slice=cert.profile==VECTOR_SLICE && version==Version::V4 && cert.prepared;
+let field_slice=cert.profile==FIELD_SLICE && version==Version::V4 && cert.prepared;
 let push=cert.profile==GUARDED_PUSH && version==Version::V4 && cert.prepared;
 let host=cert.profile==HOST_EQUALITY && version==Version::V4 && cert.prepared;
 let crypto=cert.profile==CRYPTO_EQUALITY && version==Version::V4 && cert.prepared;
@@ -143,6 +145,12 @@ let goal=if contracts {
  &prepared_goal
 } else if record_concat {
  prepared_goal=linear4::prepare_record_concat(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if vector_slice {
+ prepared_goal=linear4::prepare_vector_slice(&obligation.goal)?;
+ &prepared_goal
+} else if field_slice {
+ prepared_goal=linear4::prepare_field_slice(&obligation.goal,definitions)?;
  &prepared_goal
 } else if big_integers {
  prepared_goal=linear4::prepare_big_integers(&obligation.goal,definitions)?;
@@ -268,7 +276,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!joined_reads&&!branch_reads&&!frame_reads&&!signed_ranges&&!offset_frames&&!big_integers&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!joined_reads&&!branch_reads&&!vector_slice&&!field_slice&&!frame_reads&&!signed_ranges&&!offset_frames&&!big_integers&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     # The first two disjuncts are refusals tied to the regenerated goal,
     # independent of the four fields carried by the certificate.
@@ -313,6 +321,8 @@ def extract(source, derivation):
                       ("RECORD_CONCAT", identity_rules.RECORD_CONCAT),
                       ("JOINED_READS", identity_rules.JOINED_READS),
                       ("BRANCH_READS", identity_rules.BRANCH_READS),
+                      ("VECTOR_SLICE", identity_rules.VECTOR_SLICE),
+                      ("FIELD_SLICE", identity_rules.FIELD_SLICE),
                       ("FRAME_READS", identity_rules.FRAME_READS),
                       ("BIG_INTEGERS", identity_rules.BIG_INTEGERS),
                       ("SIGNED_RANGES", identity_rules.SIGNED_RANGES),
@@ -383,6 +393,8 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def recordConcat : String := "{identity_rules.RECORD_CONCAT}"\n'
     lean += f'def joinedReads : String := "{identity_rules.JOINED_READS}"\n'
     lean += f'def branchReads : String := "{identity_rules.BRANCH_READS}"\n'
+    lean += f'def vectorSlice : String := "{identity_rules.VECTOR_SLICE}"\n'
+    lean += f'def fieldSlice : String := "{identity_rules.FIELD_SLICE}"\n'
     lean += f'def frameReads : String := "{identity_rules.FRAME_READS}"\n'
     lean += f'def bigIntegers : String := "{identity_rules.BIG_INTEGERS}"\n'
     lean += f'def signedRanges : String := "{identity_rules.SIGNED_RANGES}"\n'
@@ -676,7 +688,9 @@ def services_cases(names, tags):
               ("frame_reads", identity_rules.FRAME_READS, 2517),
               ("big_integers", identity_rules.BIG_INTEGERS, 2617),
               ("signed_ranges", identity_rules.SIGNED_RANGES, 2717),
-              ("offset_frames", identity_rules.OFFSET_FRAMES, 2817)]
+              ("offset_frames", identity_rules.OFFSET_FRAMES, 2817),
+              ("vector_slice", identity_rules.VECTOR_SLICE, 2917),
+              ("field_slice", identity_rules.FIELD_SLICE, 3017)]
     for key, profile, goal in routes:
         route = dict(profile=profile, prepared=True)
         # The synthetic symbolic goal is 2121 before erasure and 21
@@ -853,6 +867,13 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_branch_reads(&obligation.goal, definitions)?", "obligation.goal", "v4-branch_reads-unprepared-weight"),
         ("linear4::prepare_branch_reads(", "linear4::prepare_joined_reads(", "v4-branch_reads-with-joined_reads"),
         ("linear4::prepare_joined_reads(", "linear4::prepare_branch_reads(", "v4-joined_reads-with-branch_reads"),
+        ("VECTOR_SLICE && version == Version::V4 && cert.prepared", "VECTOR_SLICE && version == Version::V4", "v4-vector_slice-no-flag"),
+        ("linear4::prepare_vector_slice(&obligation.goal)?", "obligation.goal", "v4-vector_slice-unprepared-weight"),
+        ("linear4::prepare_vector_slice(&obligation.goal)?", "linear4::prepare_contiguous(&obligation.goal, definitions)?", "v4-vector_slice-with-contiguous"),
+        ("FIELD_SLICE && version == Version::V4 && cert.prepared", "FIELD_SLICE && version == Version::V4", "v4-field_slice-no-flag"),
+        ("linear4::prepare_field_slice(&obligation.goal, definitions)?", "obligation.goal", "v4-field_slice-unprepared-weight"),
+        ("linear4::prepare_field_slice(&obligation.goal, definitions)?", "linear4::prepare_vector_slice(&obligation.goal)?", "v4-field_slice-with-vector_slice"),
+        ("linear4::prepare_vector_slice(&obligation.goal)?", "linear4::prepare_field_slice(&obligation.goal, definitions)?", "v4-vector_slice-with-field_slice"),
         ("FRAME_READS && version == Version::V4 && cert.prepared", "FRAME_READS && version == Version::V4", "v4-frame_reads-no-flag"),
         ("SIGNED_RANGES && version == Version::V4 && cert.prepared", "SIGNED_RANGES && version == Version::V4", "v4-signed_ranges-no-flag"),
         ("OFFSET_FRAMES && version == Version::V4 && cert.prepared", "OFFSET_FRAMES && version == Version::V4", "v4-offset_frames-no-flag"),
@@ -891,7 +912,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !frame_reads && !signed_ranges && !offset_frames && !big_integers && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && !frame_reads && !signed_ranges && !offset_frames && !big_integers && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),

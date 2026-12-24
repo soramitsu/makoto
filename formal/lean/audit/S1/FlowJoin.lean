@@ -13,6 +13,11 @@ theorem Within.shifted {base gap n k : Nat} {t : Term}
     (ok : Within n t) (room : n + gap ≤ k) : Within k (shift base gap t) := by
   induction t <;> simp only [Within] at ok <;> simp only [shift,Within] <;> grind
 
+/-- A join allocates Int and Bool binders. Machine bounds on integer
+slots are a separate invariant of the client, independent of merging. -/
+def Carried (f : Proc) (s : State) : Prop :=
+  ∀ i x, s i = some x → kind f i = some true → x = 0 ∨ x = 1
+
 namespace Join
 
 private abbrev Binders := List (String × Carrier)
@@ -174,7 +179,7 @@ private def fresh (p : Path) (name : String) (b : Bool) : Path :=
   {p with decls := p.decls ++ [(name, if b then .bool else .int)]}
 
 private theorem fresh_ok {p : Path} {x : Int} {b : Bool} (name : String)
-    (sc : Scoped p) (ok : Realizes p s ρ) (ty : fits b x) :
+    (sc : Scoped p) (ok : Realizes p s ρ) (ty : b = true → x = 0 ∨ x = 1) :
     ∃ σ, Scoped (fresh p name b) ∧ Realizes (fresh p name b) s σ ∧
       σ p.decls.length = x ∧ ∀ i, i < p.decls.length → ρ i = σ i := by
   let σ : Env := fun i => if i = p.decls.length then x else ρ i
@@ -186,7 +191,7 @@ private theorem fresh_ok {p : Path} {x : Int} {b : Bool} (name : String)
     ⟨FitsAt.append keep.1 ?_,keep.2⟩,atNew,same⟩
   cases b
   · trivial
-  · exact ⟨by rw [Nat.zero_add,atNew]; exact ty,trivial⟩
+  · exact ⟨by rw [Nat.zero_add,atNew]; exact ty rfl,trivial⟩
 
 private def equations (p : Path) (yes no v a b : Term) : Path :=
   {p with facts := p.facts ++ [.imp yes (.eq v a), .imp no (.eq v b)]}
@@ -235,7 +240,7 @@ private theorem unchanged {p : Path} (sc : Scoped p) (ok : Realizes p s ρ) : So
 private theorem phi_ok {p : Path} {i : Nat} {a b : Term} {k : Bool} {x : Int}
     (name : String) (sc : Scoped p) (ok : Realizes p s ρ)
     (arms : Incoming l r yes no s ρ p.decls.length)
-    (la : l i = some a) (rb : r i = some b) (slot : s i = some x) (ty : fits k x) :
+    (la : l i = some a) (rb : r i = some b) (slot : s i = some x) (ty : k = true → x = 0 ∨ x = 1) :
     Sound p (equations (bind (fresh p name k) i (.var p.decls.length))
       yes no (.var p.decls.length) a b) s ρ := by
   obtain ⟨σ,scope,real,here,same⟩ := fresh_ok name sc ok ty
@@ -248,7 +253,7 @@ private theorem phi_ok {p : Path} {i : Nat} {a b : Term} {k : Bool} {x : Int}
   exact ⟨List.prefix_append _ _,scope'',σ,real'',same⟩
 
 private theorem step_sound {f : Proc} {t u : Cursor} {i : Nat}
-    (frame : Typed f s) (sc : Scoped t.path) (ok : Realizes t.path s ρ)
+    (frame : Carried f s) (sc : Scoped t.path) (ok : Realizes t.path s ρ)
     (arms : Incoming l r yes no s ρ t.path.decls.length)
     (done : step f l r yes no t i = some u) : Sound t.path u.path s ρ := by
   cases la : l i with
@@ -271,18 +276,18 @@ private theorem step_sound {f : Proc} {t u : Cursor} {i : Nat}
         have live : s i = some (a.val ρ) := slot.trans (congrArg some (arms.choice.elim whenL whenR))
         obtain ⟨scope',real'⟩ := bind_ok sc ok (arms.left i a la).1 live
         exact ⟨List.prefix_refl _,scope',ρ,real',fun _ _ => rfl⟩
-      · obtain ⟨k,ty,bound⟩ := frame i x slot
-        cases dst : f.locals[i]? with
-        | none => simp [kind,dst] at ty
+      · cases dst : f.locals[i]? with
+        | none => simp [step,la,rb,eq,alloc,dst] at done
         | some d =>
-          simp [kind,dst] at ty
-          subst k
+          have bound : d.isBool = true → x = 0 ∨ x = 1 := by
+            intro h
+            exact frame i x slot (by simp [kind,dst,h])
           simp [step,la,rb,eq,alloc,dst] at done
           subst u
           exact phi_ok (spelling (t.supply.version i) d.origin) sc ok arms la rb slot bound
 
 private theorem fold_sound {f : Proc} {t out : Cursor} {indices : List Nat}
-    (frame : Typed f s) (sc : Scoped t.path) (ok : Realizes t.path s ρ)
+    (frame : Carried f s) (sc : Scoped t.path) (ok : Realizes t.path s ρ)
     (arms : Incoming l r yes no s ρ t.path.decls.length)
     (done : indices.foldlM (step f l r yes no) t = some out) : Sound t.path out.path s ρ := by
   induction indices generalizing t ρ with
@@ -454,13 +459,13 @@ end Join
 It preserves all prior binder values including the ones absent from the
 resulting register file. The untaken arm needs only a scoped path and the
 common declaration prefix. -/
-theorem merge_sound {f : Proc} {p : Path} {yes no : Term} {l r out : Cursor}
+theorem merge_carried {f : Proc} {p : Path} {yes no : Term} {l r out : Cursor}
     {s : State} {ρ : Env}
     (merged : merge f p yes no l r = some out)
     (ps : Scoped p) (ls : Scoped l.path) (rs : Scoped r.path)
     (ys : Within p.decls.length yes) (ns : Within p.decls.length no)
     (left : p.decls <+: l.path.decls) (right : p.decls <+: r.path.decls)
-    (prior : Holds p.facts ρ) (frame : Typed f s)
+    (prior : Holds p.facts ρ) (frame : Carried f s)
     (taken : (yes.holds ρ ∧ ¬ no.holds ρ ∧ Realizes l.path s ρ) ∨
       (no.holds ρ ∧ ¬ yes.holds ρ ∧ Realizes r.path s ρ)) :
     Scoped out.path ∧ ∃ σ, Realizes out.path s σ ∧ ∀ i, i < p.decls.length → σ i = ρ i := by
@@ -471,6 +476,23 @@ theorem merge_sound {f : Proc} {p : Path} {yes no : Term} {l r out : Cursor}
   simp only [Join.start,List.length_append]
   have := left.length_le
   omega
+
+/-- Specialize the carrier-level result to the u32 control-flow fragment. -/
+theorem merge_sound {f : Proc} {p : Path} {yes no : Term} {l r out : Cursor}
+    {s : State} {ρ : Env}
+    (merged : merge f p yes no l r = some out)
+    (ps : Scoped p) (ls : Scoped l.path) (rs : Scoped r.path)
+    (ys : Within p.decls.length yes) (ns : Within p.decls.length no)
+    (left : p.decls <+: l.path.decls) (right : p.decls <+: r.path.decls)
+    (prior : Holds p.facts ρ) (frame : Typed f s)
+    (taken : (yes.holds ρ ∧ ¬ no.holds ρ ∧ Realizes l.path s ρ) ∨
+      (no.holds ρ ∧ ¬ yes.holds ρ ∧ Realizes r.path s ρ)) :
+    Scoped out.path ∧ ∃ σ, Realizes out.path s σ ∧ ∀ i, i < p.decls.length → σ i = ρ i := by
+  refine merge_carried merged ps ls rs ys ns left right prior ?_ taken
+  intro i x slot flag
+  obtain ⟨b,ty,bound⟩ := frame i x slot
+  cases Option.some.inj (ty.symm.trans flag)
+  exact bound
 
 theorem merge_raised {f : Proc} {p : Path} {yes no : Term} {l r out : Cursor}
     (done : merge f p yes no l r = some out) :

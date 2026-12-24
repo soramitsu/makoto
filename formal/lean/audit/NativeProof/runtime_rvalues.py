@@ -185,6 +185,7 @@ def main():
         ("Self::Shared(Arc::new(value))", "Self::Shared(Arc::new(Value::Unit))", False),
         ("Self::Borrowed(v) => Some(v),", "Self::Borrowed(_) => None,", False),
         ("Self::Borrowed(v) => Some(v.clone()),", "Self::Borrowed(_) => Some(Value::Unit),", False),
+        ("std::mem::replace(self, Self::Uninit)", "self.clone()", False),
         ("*self = Self::Val((*v).clone());", "*self = Self::Val(Value::Unit);", False),
         ("Rvalue::None => Ok(Value::Option(None)),", "Rvalue::None => return Ok(Slot::Uninit),", True),
         ("if to.is_big() {", "if to.is_big() || matches!(to, Ty::Int(_)) {", True),

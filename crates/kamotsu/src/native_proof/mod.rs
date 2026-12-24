@@ -72,8 +72,14 @@ pub(crate) const PROFILE_5: &str = "makoto-linear/5";
 /// Separate certificate interpretation for exact adjacent slice projections.
 /// Only a rules-2 package can request it, always with the prepared flag.
 const CONTIGUOUS: &str = "makoto-linear/4-contiguous/1";
+/// A read retained through both arms of a conditional slice write, rules 2 only.
 const JOINED_READS: &str = "makoto-linear/4-joined-reads/1";
+/// A read retained along every path through nested guarded slice writes, rules 2 only.
 const BRANCH_READS: &str = "makoto-linear/4-branch-reads/1";
+/// Prove strict window bounds for a nonempty vector slice, rules 2 only.
+const VECTOR_SLICE: &str = "makoto-linear/4-vector-slice/1";
+/// Strict window bounds with a regenerated projected field length, rules 2 only.
+const FIELD_SLICE: &str = "makoto-linear/4-field-slice/1";
 const FRAME_READS: &str = "makoto-linear/4-frame-reads/1";
 const SIGNED_RANGES: &str = "makoto-linear/4-signed-ranges/1";
 const OFFSET_FRAMES: &str = "makoto-linear/4-offset-frames/1";
@@ -615,6 +621,8 @@ fn check(
     let obligation = &g.obligations.list[i];
     let version = Version::of(g);
     let halves = cert.profile == CONTIGUOUS && version == Version::V4 && cert.prepared;
+    let vector_slice = cert.profile == VECTOR_SLICE && version == Version::V4 && cert.prepared;
+    let field_slice = cert.profile == FIELD_SLICE && version == Version::V4 && cert.prepared;
     let push = cert.profile == GUARDED_PUSH && version == Version::V4 && cert.prepared;
     let host = cert.profile == HOST_EQUALITY && version == Version::V4 && cert.prepared;
     let crypto = cert.profile == CRYPTO_EQUALITY && version == Version::V4 && cert.prepared;
@@ -644,7 +652,7 @@ fn check(
     // under its own identity, even when its weight vector is empty.
     if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
         || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !frame_reads && !signed_ranges && !offset_frames && !big_integers && cert.profile != version.profile())
+        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !joined_reads && !branch_reads && !vector_slice && !field_slice && !frame_reads && !signed_ranges && !offset_frames && !big_integers && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -744,6 +752,12 @@ fn check(
         &prepared_goal
     } else if record_concat {
         prepared_goal = linear4::prepare_record_concat(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if vector_slice {
+        prepared_goal = linear4::prepare_vector_slice(&obligation.goal)?;
+        &prepared_goal
+    } else if field_slice {
+        prepared_goal = linear4::prepare_field_slice(&obligation.goal, definitions)?;
         &prepared_goal
     } else if big_integers {
         prepared_goal = linear4::prepare_big_integers(&obligation.goal, definitions)?;
@@ -1031,8 +1045,20 @@ pub(crate) fn search(
     if !matches!(outcome, Outcome::Accepted { .. }) {
         if let Some(bytes) = closed_test::candidate(g, base, i) {
             *replays += 1;
-            return replay_evidence(definitions, g, base, i, &bytes);
+            outcome = replay_evidence(definitions, g, base, i, &bytes);
         }
+    }
+    if !matches!(outcome, Outcome::Accepted { .. }) {
+        if let Ok(prepared) = linear4::prepare_vector_slice(goal) {
+            outcome = search_goal(definitions, g, base, i, &prepared, Some(VECTOR_SLICE), replays);
+        }
+    }
+    if !matches!(outcome, Outcome::Accepted { .. }) {
+        if let Ok(prepared) = linear4::prepare_field_slice(goal, definitions) {
+            outcome = search_goal(definitions, g, base, i, &prepared, Some(FIELD_SLICE), replays);
+        }
+    }
+    if !matches!(outcome, Outcome::Accepted { .. }) {
         if let Ok(prepared) = linear4::prepare_big_integers(goal, definitions) {
             outcome = search_goal(definitions, g, base, i, &prepared, Some(BIG_INTEGERS), replays);
         }

@@ -247,6 +247,157 @@ Allocation identity is explicit in the model. Raw C pointers, transient
 operations, the GMP implementation, evidence acquisition and the compiled
 replay remain in the trust boundary. See the [coverage and commands](native-proof-tasks.md#guarded-arm64-retail-replay-on-2026-12-20).
 
+The [decoder and observer audit](native-proof-tasks.md#arm64-decoder-and-path-checks-on-2026-12-20)
+checks the ordered arguments of 1,036 projected Sail and generated C
+decoder clauses with shared additional predicates. The branch
+specialization covers 116 sites. [SailPath](../formal/native/reconciliation/SailPath.lean)
+checks the pinned PC stream in the kernel, including all continuations
+and the final return. Its conditional edges allow either outcome. The
+[replacement theorem](../formal/native/reconciliation/SailReplay.lean)
+uses successful replay for the actual branch choices, trace and 96
+output bytes. The [caller proof](../formal/native/reconciliation/SailEntry.lean)
+evaluates 1,472 instructions in the kernel, checks 107,714 recorded
+bytes and derives each ending PC, slot values, stack, publication and
+data byte counts without an intermediate trace. Entry uses the boot
+request. Each subsequent caller piece assumes the preceding block's
+recorded exit. These premises belong to the individual packet checks.
+
+The [full kernel replay](../formal/native/reconciliation/retail-trajectory.md)
+now connects those pieces and all 16 intervening vector blocks. It
+evaluates all 20,069,979 instructions from one loaded image, derives
+the branch choices and checks the one million source rows from the
+same columns. [Flat.retail and Flat.everyStep](../formal/native/reconciliation/TrajectoryLoaded.lean)
+give all 96 published bytes and confine stores at every step in one
+writable byte map, for both projected decoders and arbitrary surrounding
+memory. This proof needs neither a successful native replay nor a
+checkpoint hypothesis. The base run recovers the word at the 855
+nonbranch sites and uses the independent interpreter for their effects.
+The [direct handler proof](../formal/native/reconciliation/SailDirect.lean)
+then uses positional operands at all 971 sites, covering 116 branch,
+181 add/subtract, 185 other scalar, 166 SIMD and 323 memory sites.
+[Read confinement](../formal/native/reconciliation/SailMemoryAccess.lean)
+restricts every loaded byte to the eight columns, pointer, header or
+stack and excludes address wrap. The two decoders in this proof share
+mathematical handlers.
+
+The [body audit](../formal/native/reconciliation/decode-bodies.md)
+checks a further connection to the actual definitions. Its two sets of
+guarded decoder programs agree on all 971 sites, reaching 35 pairs
+of execution routines. The order and argument checks cover 808
+distinct requests and 1,455 symbolic paths. Lean derives the next PC
+and link writes from the [branch calls](../formal/native/reconciliation/ConditionBranches.lean)
+and proves that byte counts in each direction agree with every
+[projected transfer](../formal/native/reconciliation/ConditionTransfers.lean).
+It evaluates the [flag programs](../formal/native/reconciliation/ConditionProof.lean)
+on all 256 inputs and the [adder](../formal/native/reconciliation/carry-body.md)
+on arbitrary operands. The [register helpers](../formal/native/reconciliation/register-body.md)
+agree through sequences of writes starting from 128-bit vector imports.
+A synthetic preexisting high bit can distinguish the source clearing
+choice from the generated low-bit update outside that domain.
+
+[The memory proof](../formal/native/reconciliation/memory-calls.md)
+uses the extracted memory actions at 323 sites. It checks 258 requests,
+464 paths per side and 2,560 cases of the inner helper projection.
+[The combined replay](../formal/native/reconciliation/branch-helpers.md)
+also installs the PC computed by the branch helper throughout the
+20,069,979-step run. It recovers the return PC, 96 output bytes, caller
+memory outside the reserved area and one optional announcement per step.
+It assumes normal little-endian, flat memory and a fixed translation
+profile. Reset catch, guarded stack operation, sampling and recording
+must be inactive.
+
+The older archived C and newer Sail projection disagree on the
+branch-type register even in the opening 29 instructions. The kernel
+derives the seven mismatch positions in the projection. The original two C runs
+compare the snapshot with a disposable two-assignment candidate. This
+version difference prevents a full-state equivalence claim. A
+temporary edit does not qualify a compiler translation. The
+[build-input check](../formal/native/reconciliation/sail-preflight.md)
+found 10 changes among the 22 Arm input files. The later source requires
+a library file absent from Sail 0.17.1. All 1,036 numbered decoder
+clauses, 62 reached decoder bodies and 35 reached execution bodies agree
+across the two Arm sources. The helper differences still matter.
+
+The [operand interpreter](../formal/native/reconciliation/branch-operands.md)
+recomputes targets, predicates and BL link values from the extracted
+bodies at 116 branch sites. The
+[terminal proof](../formal/native/reconciliation/BranchHalt.lean)
+forces a return through X30. After the full projected run the archived
+kind is `DIRCALL` and the later kind is `RET`. Across all
+20,069,980 cuts the [paired proof](../formal/native/reconciliation/BranchPrefixes.lean)
+gives identical projected branch states within each revision pair and
+the same flat state and announcements across the two pairs. In the
+initial experiment the later pair uses a temporary edit of the snapshot.
+The 834-module replay
+includes the memory and branch helper extensions. It rejects
+paired changes that leave the earlier plan-driven event patterns intact.
+The result still depends on the readers, external primitive summaries,
+execution mode and the measured image.
+
+The [Sail 0.19 build](../formal/native/reconciliation/regenerated-sail.md)
+then regenerated `armv9.c` at Arm revision `329d5009` without changing
+either input or output. The matching [handler replay](../formal/native/reconciliation/regenerated_handlers.py)
+recovered the same decoder, instruction, branch and memory proof inputs.
+It checked the 1,036 clauses, 971 instruction sites, 1,455 paths and
+1,683 managed scalar and bitvector scratch slots. The archival C output
+and the regenerated C output have different raw branch kinds. In
+1,308 probes the regenerated kind agreed with the newer rule throughout,
+while the old kind differed on all 633 taken cases.
+
+[The profile proofs](../formal/native/reconciliation/branch-profile.md)
+cover the disabled recording and sampling paths under the stated EL0
+conditions. The [translation register proofs](../formal/native/reconciliation/ADDRESS-REGISTERS.md)
+connect the context and address announcements to 41 register-path
+functions and 93 scratch slots. These counts overlap earlier checks.
+Both C output files were independently compiled twice with identical
+object bytes per release. The [native comparison](../formal/native/reconciliation/regenerated-run.md)
+checks all four instruction and branch streams. Each uninterrupted
+run matched all 1,303,714,456 bytes of the historical instruction
+packets. The raw branch kinds differed at 20,068,072 of 20,069,980
+cuts, with equal taken and validity bits. Both reached `0x340000000`
+after 20,069,979 steps with the same 96 output bytes. The C and Sail
+readers, assumed primitives, boot profile, storage representation
+and observer remain trusted. Full equivalence of the complete language
+semantics for arbitrary programs, inputs and fault paths remains open.
+
+The later [dispatch proof and reset tests](native-proof-tasks.md#arm64-dispatch-and-counterexamples-on-2026-12-21)
+check all 3,939 numbered selectors and disprove equivalence of the
+unmodified optimized translation on reachable T16 instructions.
+The [compiler patch](../formal/native/reconciliation/runtime-reads.md)
+is confined to an independent build. [Reset probes](../formal/native/reconciliation/dispatch-pending.md)
+also reach the unmatched catch on 17 A32 and six T32 words. The
+[wrapper and decoder simulation](../formal/native/reconciliation/dispatch.md#different-state-representations)
+allows different state representations and checks the formal bindings
+for every decoder. [The terminal extension](../formal/native/reconciliation/terminal.md)
+covers 30 decoder bodies under the stated external observations.
+[Execution signature checks](../formal/native/reconciliation/execution-formals.md)
+cover all 2,573 remaining named C routines. Their effects, the other
+decoder bodies and external calls still need proofs. The measurements above retain
+the original compiler and emission.
+
+For arbitrary starting states [the prefix result](../formal/native/reconciliation/ConditionPrefix.lean)
+stops before an unsupported instruction or failed effect. There are
+71 possible direct exits to 15 addresses beyond the measured sites
+and five register-dependent returns. The [prefix proof](../formal/native/reconciliation/ConditionCoverage.lean)
+checks every successful step of such runs. When a nonempty prefix ends
+outside the address inventory, its PC must occur in the list of 15 or
+come from the previous link register on a return. The full language semantics,
+decisions and slot bindings in the readers, exact runtime addresses
+and contents, and physical backing of the [1,683 scratch cells](../formal/native/reconciliation/body-scratch.md)
+remain outside this result.
+The association of the constants with the files still relies on readers.
+Comparison of the entire serialized observer stream uses native replay
+and assumes that the callbacks observed all relevant operations.
+
+The [transient and GMP audits](native-proof-tasks.md#arm64-transient-storage-on-2026-12-20)
+check 3,890 events of one isolated instruction and one reached resize
+body. The [96-step entry audit](../formal/native/reconciliation/heap-prefix.md)
+adds a separate capture with 442,036 events, 113 resizes and 28 stack
+borrows. It proves permissions for repeated observations between live
+endpoints and checks two inlined limb reads in the register sampler.
+The probe still relies on hook coverage and lifetime tags. Transient
+operations during the other 20,069,883 instructions remain open.
+
 Agreement of the complete model revisions,
 general equivalence in a single verified machine model, dynamic loading,
 both external callees, concurrent interference, faults and side channels

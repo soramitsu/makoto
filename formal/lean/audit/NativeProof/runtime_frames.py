@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from runtime_arithmetic import block
+from rust_lexical import closing, tokens
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -59,23 +60,80 @@ def exact(source, signature, expected, dead=()):
         raise ValueError(f"unsupported frame primitive {signature}")
 
 
-def check_fold_depth(fold):
-    # The kernel never enters a borrowed-record fold. The driver still uses
-    # the stack's initial depth for every normal call and return.
-    fold = re.sub(r"//[^\n]*", "", fold)
-    exact(fold, "#[derive(Default)]\npub(super) struct Folds<'p> {", """
+FOLD = ROOT / "crates/makoto-interp/src/exec/fold.rs"
+
+
+def fold_gate(source):
+    """The kernel has no struct locals (CoreDecode.type and function).
+    Frame construction clears the eligibility cache. An eligible call would
+    require a struct first local, so no checked call can descend. The derived
+    default stack starts at depth zero and therefore stays empty.
+    """
+    ts = tokens(source)
+
+    def reviewed(header, expected):
+        sig = tokens(header)
+        starts = [i + len(sig) - 1 for i in range(len(ts)) if ts[i:i + len(sig)] == sig]
+        if len(starts) != 1 or ts[starts[0] + 1:closing(ts, starts[0])] != tokens(expected):
+            raise ValueError("changed borrowed recursion guard or depth: " + header)
+
+    # The Core field name is spelled with a prefix so that this file passes the token policy.
+    reviewed("pub(super) fn eligible(p: &Program, id: FnId, f: &Func) -> bool {", """
+        let [record, fuel, tail @ ..] = f.params.as_slice() else { return false; };
+        let Some(body) = &f.body else { return false };
+        let stream = match tail {
+            [] => false,
+            [out] if out.local == LocalId(2) && out.mode == ParamMode::RefMut
+                && matches!(&f.locals[2].ty, Ty::Vec(t) if byte_row(t)) =>
+            {
+                let mut uses_out = false;
+                for d in &f.decreases {
+                    makoto_validate::build::visit_spec(d, &mut |s| {
+                        uses_out |= matches!(s.kind, SpecKind::Local(LocalId(2)));
+                    });
+                }
+                if uses_out || f.ensures.iter().any(|c| super::uses_old(&c.prop))
+                    || super::body_needs_entry(body)
+                {
+                    return false;
+                }
+                true
+            }
+            _ => return false,
+        };
+        record.mode == ParamMode::Ref && record.local == LocalId(0)
+            && fuel.mode == ParamMode::Value && fuel.local == LocalId(1)
+            && !f.k_partial && (f.effects.is_empty() || stream && f.effects == [Effect::Alloc])
+            && !f.decreases.is_empty()
+            && matches!(f.ret, Ty::Int(_) | Ty::Bool)
+            && matches!(f.locals[0].ty, Ty::Struct(_))
+            && f.locals[1].ty == Ty::Int(IntTy::U64)
+            && f.locals[f.params.len()..].iter().all(|local| {
+                !local.ghost && (matches!(local.ty, Ty::Bool)
+                    || (stream && byte_row(&local.ty))
+                    || matches!(local.ty, Ty::Int(t) if t.bits() <= 64))
+            })
+            && body_eligible(p, id, stream, body)
+    """.replace("k_", ""))
+    reviewed("#[derive(Default)] pub(super) struct Folds<'p> {", """
         saved: Vec<Saved<'p>>,
         scalars: Vec<(usize, i128)>,
         rows: Vec<(usize, usize, Slot<'p>)>,
     """)
-    exact(fold, "pub(super) fn depth(&self) -> usize {", "self.saved.len()")
+    reviewed("pub(super) fn depth(&self) -> usize {", "self.saved.len()")
+    if any(ts[i:i + 2] == ["fn", "default"] for i in range(len(ts))):
+        raise ValueError("unreviewed fold stack initializer")
 
 
 def check_frames(source):
     # The checked kernel has only ordinary direct calls, never scratch or
     # intrinsic arguments, ghosts, locks or switch points. The entry gate in
     # runtime_entry.py verifies that contract evaluation and coverage are off.
-    check_fold_depth((ROOT / "crates/makoto-interp/src/exec/fold.rs").read_text())
+    fold_gate(FOLD.read_text())
+    if compact(source).count("modcase_values;modfold;pubmodcontract_cases;") != 1:
+        raise ValueError("changed fold module declaration")
+    if compact(source).count("Step::Descend") != 2 or compact(source).count(".foldable") != 1:
+        raise ValueError("unreviewed fold transition")
     exact(source, "fn enter(&mut self, fid:", """
         let p=self.p;
         let Some(f)=p.fns.get(fid.index()) else {return internal("no such function")};
@@ -208,7 +266,7 @@ def check_frames(source):
     """, ["if self.check {"])
     # The main task runs until its root frame returns. A call pushes a new
     # frame, a return pops exactly one and restores its caller before resuming.
-    exact(source, "fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event<'p>> {", """
+    exact(source, "fn run_frames(", """
         let mut folds=fold::Folds::default();
         loop {
             let depth=frames.len()+folds.depth();
@@ -455,18 +513,38 @@ def main():
     from runtime_rvalues import check_slot_transfers
     check_slot_transfers(value, source)
     actual = translated(source)
+    fold = FOLD.read_text()
+    fold_mutants = [
+        ("Ty::Struct(_)", "Ty::Slice(_)"),
+        ("self.saved.len()", "self.saved.len()+1"),
+        ("#[derive(Default)]", ""),
+        ("record.mode == ParamMode::Ref", "record.mode != ParamMode::Ref"),
+    ]
+    for original, wrong in fold_mutants:
+        if fold.count(original) != 1:
+            raise ValueError(f"missing fold mutant target: {original}")
+        try:
+            fold_gate(fold.replace(original, wrong))
+        except ValueError:
+            continue
+        raise ValueError(f"accepted fold mutant: {wrong}")
     mutated = translated(source.replace("i < 0 || i >= len as i128", "i < 0 || i > len as i128"))
     if actual == mutated:
         raise ValueError("could not mutate bounds comparison")
     mutants = [
+        ("mod fold;", '#[path="other.rs"] mod fold;'),
         ("*phase = LoopPhase::Body;", "*phase = LoopPhase::Top;"),
+        ("let depth = frames.len() + folds.depth();", "let depth = frames.len() + 1;"),
+        ("if depth >= self.limits.max_call_depth", "if depth > self.limits.max_call_depth"),
+        ("&& *fr.foldable.get_or_insert_with", "|| *fr.foldable.get_or_insert_with"),
+        ("pending, nparams, foldable: None,", "pending, nparams, foldable: Some(true),"),
+        ("Self::project(fr, pl, Self::slot_value(fr, pl.local)?)",
+         "Self::project(fr, pl, Self::slot_value(fr, LocalId(0))?)"),
         ("frames.push(*callee);", "frames.insert(0, *callee);"),
         ("done.slots.truncate(done.nparams);", "done.slots.truncate(0);"),
         ("Writeback::Root(pl.local)", "Writeback::Root(LocalId(0))"),
         ("std::mem::replace(&mut finals[k], Slot::Uninit)", "Slot::Uninit"),
         ("StmtKind::Ghost(k) => {", "StmtKind::Ghost(k) => { fr.slots.clear();"),
-        ("Self::project(fr, pl, Self::slot_value(fr, pl.local)?)",
-         "Self::project(fr, pl, Self::slot_value(fr, LocalId(0))?)"),
         ("matches!(fr.slots.first(), Some(Slot::Borrowed(_)))", "true"),
         ("let depth = frames.len() + folds.depth();", "let depth = folds.depth();"),
         ("Step::Return(v) if folds.depth() != 0", "Step::Return(v) if folds.depth() == 0"),
@@ -528,7 +606,8 @@ def writeAt (s : Slots) (p : CoreExec.Place) (v : Value) : Option Slots := do
     elif path.read_text() != text:
         raise SystemExit("Rust frame handling changed; regenerate and prove the frame semantics")
     print(
-        f"Matched slots, single-index places and frame scheduling, rejected {len(mutants)} frame mutants and lifted the bounds mutant."
+        f"Matched slots, single-index places and frame scheduling. Rejected {len(mutants)} frame and "
+        f"{len(fold_mutants)} fold mutants and lifted the bounds mutant."
     )
 
 

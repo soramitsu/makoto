@@ -1509,3 +1509,112 @@ fn main() {}
         no_evidence(&other, &other_defs, i);
     }
 }
+
+#[test]
+fn vector_slice_nonempty_replays_only_with_its_original_window() {
+    let source = r#"
+fn take(a: &mut [u8]) requires a.len() > 0 {}
+fn test(q: &mut Vec<u8>) requires q.len() == 6 { take(&mut q[2..4]); }
+fn main() {}
+"#;
+    let (mut g, defs) = generate_02(source);
+    let i = target(&g, Class::Precondition);
+    let cert = accepted_under(&g, &defs, i, VECTOR_SLICE);
+    assert!(cert.prepared);
+    malformed(&g, &defs, i, &cert);
+    for wrong in [PROFILE_4, CONTIGUOUS, "makoto-linear/4-vector-slice/2"] {
+        let mut bad = copy(&cert);
+        bad.profile = wrong.into();
+        rejected(&g, &defs, i, &bad);
+    }
+    let mut bad_id = copy(&cert);
+    bad_id.id.push('x');
+    rejected(&g, &defs, i, &bad_id);
+    let mut bytes = cert.encode().unwrap();
+    bytes.push(b' ');
+    assert!(matches!(replay(&defs, &g, cert.base, i, &bytes), Outcome::Open {
+        reason: OpenReason::Rejected, ..
+    }));
+
+    let (other, other_defs) = generate_02(&source.replace("[2..4]", "[2..2]"));
+    let j = target(&other, Class::Precondition);
+    assert_eq!(other.obligations.list[j].id, cert.id);
+    let mut rebound = copy(&cert);
+    rebound.base = base(&other, &Digest([7; 32]));
+    rebound.goal = other.bundle.goal_names[j].digest;
+    rejected(&other, &other_defs, j, &rebound);
+    no_evidence(&other, &other_defs, j);
+
+    // Erase all endpoint facts, even the upper bound supplied by RangeCheck.
+    g.obligations.list[i].goal.hyps.clear();
+    rejected(&g, &defs, i, &cert);
+    no_evidence(&g, &defs, i);
+}
+
+#[test]
+fn projected_slice_needs_the_exact_outer_field_and_its_unconditional_length() {
+    use ukehi::term::{eq, imp, int, seq_len, Carrier, Term};
+
+    let source = r#"
+struct Cell { bytes: [u8; 6], flag: u8 }
+struct Pair { left: Cell, right: Cell }
+fn take(a: &[u8]) requires a.len() > 0 {}
+fn test(p: &Pair) { take(&p.left.bytes[2..4]); }
+fn main() {}
+"#;
+    let (mut g, defs) = generate_02(source);
+    let i = target(&g, Class::Precondition);
+    let cert = accepted_under(&g, &defs, i, FIELD_SLICE);
+    assert!(cert.prepared);
+    malformed(&g, &defs, i, &cert);
+    for wrong in [PROFILE_4, VECTOR_SLICE, "makoto-linear/4-field-slice/2"] {
+        let mut bad = copy(&cert);
+        bad.profile = wrong.into();
+        rejected(&g, &defs, i, &bad);
+    }
+
+    let original = g.obligations.list[i].goal.clone();
+    let prepare = |goal: &ukehi::Goal| crate::native_proof::linear4::prepare_field_slice(goal, &defs);
+    let prepared = prepare(&original).unwrap();
+    assert_eq!(prepared.binders.len(), original.binders.len());
+    assert!(prepared.hyps.iter().map(|h| &h.term).eq(original.hyps.iter().map(|h| &h.term)));
+    for idx in 0..3 {
+        let mut duplicate = original.clone();
+        duplicate.binders.push(original.binders[idx].clone());
+        assert!(prepare(&duplicate).is_err());
+        let mut changed = original.clone();
+        changed.binders[idx].carrier = Carrier::Bool;
+        assert!(prepare(&changed).is_err());
+    }
+    let field = |side: &str| {
+        let root = original.binders[0].bv.var();
+        let row = Term::Proj(Box::new(root), side.into());
+        Term::Proj(Box::new(row), "f_bytes".into())
+    };
+    let len = seq_len(field("f_left"));
+    let fact = eq(len.clone(), int(6));
+    for unusable in [
+        eq(seq_len(field("f_right")), int(6)),
+        imp(Term::False, fact.clone()),
+        eq(len.clone(), int(-1)),
+        Term::True,
+    ] {
+        let mut missing = original.clone();
+        missing.hyps[0].term = unusable;
+        assert!(prepare(&missing).is_err());
+        g.obligations.list[i].goal = missing;
+        rejected(&g, &defs, i, &cert);
+    }
+    g.obligations.list[i].goal = original;
+    g.obligations.rules = Rules::V1;
+    rejected(&g, &defs, i, &cert);
+
+    let (other, other_defs) = generate_02(&source.replace("[2..4]", "[2..2]"));
+    let j = target(&other, Class::Precondition);
+    assert_eq!(other.obligations.list[j].id, cert.id);
+    let mut rebound = copy(&cert);
+    rebound.base = base(&other, &Digest([7; 32]));
+    rebound.goal = other.bundle.goal_names[j].digest;
+    rejected(&other, &other_defs, j, &rebound);
+    no_evidence(&other, &other_defs, j);
+}

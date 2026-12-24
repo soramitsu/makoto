@@ -1,5 +1,43 @@
 # Core 0.2 execution and rules 2
 
+[The mixed-control proof](CORE-VC-MIXED.md) derives a unique finite
+execution and an ordered trace of all nested calls from accepted
+scalar releases. It combines ranked and recursive calls, branching and
+nested loops. The [structured entry audit](CORE-VC-STRUCTURED.md)
+regenerates the obligations of `main`, including calls that require
+a precondition. The [entry proof](CORE-VC-ENTRY.md) also checks actual
+caller arguments and terminal slots in a released program.
+
+The [executable scalar verifier](CORE-VC-VERIFIED.md) checks Core and
+Ofuda bytes and the named native receipts. It infers the verification
+plans and proves execution for accepted scalar tables with a qualified
+kernel. The [identity extension](CORE-VC-IDENTITY.md) recomputes the
+tagged release digests inside Lean. The [ranked loan audit](nested_loan/BORROW-CHAIN.md) extends the
+two nested-slice examples to arbitrary call depth, suspended callers and
+non-tail operations. It also checks the 16 ordered statement templates
+of one parameterized index family. [The certificate audit](nested_loan/BORROW-CERTIFICATES.md)
+checks 96 released receipts for that family. General source correspondence,
+control flow with loans, destruction and concurrent ownership remain open.
+
+The [mixed-width procedure audit](CORE-VC.md) checks a syntax-directed
+generator on decoded private procedures with mutable locals and nested
+branches. Its two release cases transport the proofs of all 21 original
+statements into the execution theorem. The [nested-loan audit](NESTED-LOANS.md)
+and [program proof](nested_loan/PROGRAM.md) check write-back order,
+typing, the two successful programs and three rejected alternatives.
+Their reproduction commands are in the linked notes. These audits have
+separate checks and share dependencies with the command below.
+
+The [call extension](CORE-VC-CALLS.md) proves correctness across acyclic
+tables of mixed-width procedures. The [recursive extension](CORE-VC-REC.md)
+adds direct self-calls with lexicographic measures. It proves existence
+and uniqueness of the terminal frame and result, including for execution
+with entry tests removed. Both extensions check complete inventories and
+take raw statement validity as an input to the general result. The
+[loop proof](CORE-VC-LOOP.md) covers top-level sequential loops with
+branching heads and bodies. The [direct receipt bridge](CORE-VC-NATIVE.md)
+derives validity from checked scalar evidence within its supported fragment.
+
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
 projects canonical Core bytes into typed syntax. The following proofs connect programs
@@ -60,7 +98,11 @@ from valid rows for trees with live guards, independent signed
 coefficients and accumulated indices.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
+[HeapBridge.lean](HeapBridge.lean) interprets all declared non-environment
+heap contracts and checks the direct wrappers in a production package.
 This maintainer audit does not raise the assurance stage of a release.
+The [field drop audit](#field-drops-at-joins) separately constructs Core
+tables and compares the validator with a model of ownership at joins.
 
 ## Reproduce
 
@@ -79,16 +121,22 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 140 original programs
+native releases. Without `--controls`, it observes the 141 original programs
 and skips their source mutations.
+Independent modules are checked by two workers. Use `--jobs 1` to reduce
+peak memory, or up to `--jobs 5` for a faster run. Each worker runs Lean
+and leanchecker, and dependent modules wait for both to succeed.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
 conclusions. The allowed foundations are `propext`, `Classical.choice` and
 `Quot.sound`. No installed Makoto compiler depends on this audit.
-After generation, two workers replay independent fixture modules.
-Use `--replay-jobs 1` to reduce peak memory. Both modes check the
-shared support module first and the dependent array comparison last.
 Every replay must pass before the combined assumption audit starts.
+
+The [Apple ARM64 run](../../../../docs/native-proof-tasks.md#combined-apple-arm64-qualification-on-2026-12-20)
+with controls and a frozen compiler checked 284 modules and 1,685
+conclusions, including 74 verified release variants and 127 refusals.
+The storage, loan and task drivers use overlapping modules and report
+their results separately.
 
 ## Proof structure
 
@@ -125,7 +173,8 @@ Every replay must pass before the combined assumption audit starts.
   moves. [Loans](Loans.lean) checks snapshots and ordered write-backs,
   including two disjoint terminal ranges. [Heap](Heap.lean) models 17
   non-environment operations. Eleven have declarations in
-  `std/intrinsics.spec.mkt`. [Allocations](Allocations.lean) connects
+  `std/intrinsics.spec.mkt`. The [contract proof](#heap-contracts-and-direct-calls)
+  checks all eleven against the typed Core clauses. [Allocations](Allocations.lean) connects
   reservation and append to the control proof for every oracle stream.
   [Environment](Environment.lean) covers capture and snapshot lookup,
   including a short destination, malformed records and a changing host.
@@ -140,8 +189,9 @@ Every replay must pass before the combined assumption audit starts.
   and the built-in wipe rule. Lean compares the extracted status and window
   shapes to its table for every record. Stat calls may return fresh data
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
-  Nine mutations exercise write windows, argument order, status ranges,
-  used prefixes, effects and error bounds.
+  The controls change 13 declarations and seven Rust records individually.
+  Four changed shapes still parse, and Lean checks that they disagree with
+  the model.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
@@ -176,8 +226,136 @@ The validator still supplies typing, ownership and full scope checks.
 The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
 Lean VM on eight digest-pinned Core files, including the Norito golden.
 Their 228 function records, 95 specification functions and seven lemmas
-measure syntax coverage only. The kernel checks the four release proofs
+measure syntax coverage only. The kernel checks the individual release proofs
 separately.
+
+### Heap contracts and direct calls
+
+With the prerequisites above, select the heap proof and its controls alone.
+
+```sh
+python3 -B formal/lean/audit/S1/check.py --release --jobs 3 --heap-only \
+  --kamotsu target/release/kamotsu
+```
+
+[HeapRecords](HeapRecords.lean) constructs the generic Core declarations
+in `std/intrinsics.spec.mkt`. Each record specifies the exact parameter
+types, modes, local slots, result, effects, clause origins, option binders
+and typed expressions. [HeapEval](HeapEval.lean) evaluates the expressions
+on the entry snapshot, returned mutable roots and result. It checks the
+bounds of every index, update and subrange. The second write in a swap
+reads the entry slice. Reservation uses mathematical addition even when
+the sum would exceed the addressable range. An invalid guard or undefined
+selected arm fails the interpreted clause. The interpreter handles the
+closed fragment of these records with a depth budget of twelve.
+
+[HeapProof](HeapProof.lean) proves two equivalences for arbitrary
+element values and every recognized declaration. The input formation
+requirements and interpreted preconditions are equivalent to `Heap.Pre`.
+On this domain, the typed well-formed replies satisfying the interpreted
+postconditions are precisely the replies in `Heap.Post`. A successful
+reservation gives a lower bound on capacity. A refusal preserves both
+contents and capacity. Neither the allocation oracle nor its position is
+visible to the continuation. [HeapBridge](HeapBridge.lean) transfers the
+equivalences to the control rule for every continuation, proves execution
+for every oracle and accounts for the writes to distinct whole roots.
+
+The [fixture](heap/main.mkt) has eleven private wrappers instantiated at
+`u8`. The [observer](heap_cases.py) checks the 37,892 canonical Core bytes
+with digest `sha256:2baf3f6663af905dd50446c3972f99995bc3f354924e72e747d9c91a822b1258`.
+The kernel decodes the full table and checks each direct call target,
+forwarded argument order and modes, result slot and copy or move at
+return. It compares the complete intrinsic record with the generic
+declaration and the interpreted inline entry clauses with the callee
+preconditions. For any decoded table of those bytes, the resulting
+theorem identifies the call and its heap transition on every admitted
+input. The observer pins the original terms and emitted statements
+before elaboration. Lean proves all five precondition statements. The
+release check independently verifies the ordinary and locked builds.
+
+Removing all five guards reopens the push, removal, extension and both
+swap preconditions. Lean checks a counterexample to each emitted statement.
+The [semantic controls](HeapControls.lean) also reject a full push, a
+wrapped reservation, capacity growth on failure, a read after overwrite
+in a swap, a dropped suffix and a changed allocation payload. The
+failure arm of allocation remains possible. An additional source edit
+calls `mem_swap`, `vec_insert`, `vec_pop`, `vec_reverse`, `vec_swap_remove`
+and `vec_truncate`. Core validation accepts these six operations, which
+have value semantics and no declared contracts. Rules 2 refuse every
+one with `U0007` and name its actual caller.
+
+The proof takes element formation, layouts, ownership and the Copy
+bound for extension from the checked program. The wrapper argument
+adapter covers direct root arguments and simple returns. General
+argument evaluation, projected loans, the Rust symbolic executor,
+destructors, allocator internals and the generated C implementation
+remain outside this correspondence.
+
+### Vector reservation and storage
+
+This is a separate replay from the main audit and `--heap-only`. Use
+the same toolchain and observer prerequisites as for the direct calls.
+
+```sh
+python3 -B formal/lean/audit/S1/reserve_storage.py --release --jobs 1 \
+  --kamotsu target/release/kamotsu
+```
+
+With the controls below, the driver replays 28 modules and checks the
+assumptions of 74 conclusions.
+
+[HeapReserve](HeapReserve.lean) relates the S1 transition to the
+[64-bit growth plan](../NativeProof/WideReserve.lean). It checks the
+exact capacity, success flag and allocator cursor against the typed
+Core declaration. Applicable inputs have machine-word lengths, counts
+and capacities, a nonzero stride and an ordered header. A reservation
+already covered by spare capacity consumes no oracle entry. A size
+refusal also consumes none. An allocator refusal consumes one.
+
+[HeapStorage](HeapStorage.lean) relates live values to the process
+helper's byte block. Success copies the whole old allocation including
+spare capacity, and the process model zeroes the new tail. The
+[history proof](HeapLifetime.lean) handles arbitrary lists of requests
+without resetting the cursor. A successful replacement invalidates the
+old generation permanently. A refusal leaves the block, identity and
+capacity unchanged. A final release removes all permissions.
+[Readback](HeapReadback.lean) recovers every element and its accessible
+byte range under an explicit fixed-width encoding condition. The
+concrete `u8` version discharges that condition.
+
+[HeapSequence](HeapSequence.lean) uses the [decoded reserve site](ReserveSite.lean.inc)
+at wrapper 6 of the 37,892-byte Core fixture. The same declaration and
+wrapper requirements apply at every position of each request sequence.
+The proof accepts repeated pointer bits in the abstract model to check
+that they cannot revive a stale generation. The process helper allocates
+a distinct block before freeing a nonempty one. Other controls include
+refusal followed by a successful retry, overflow and a zero-capacity
+sentinel.
+
+[HeapOwners](HeapOwners.lean) combines vectors with separate element
+types, layouts and immutable contents. Reserve and release events are
+atomic, sharing one oracle and cursor. The initial live blocks must
+be valid and disjoint. Each grant supplies a non-null address with
+exclusive end at most `2^64`. Its full range must be fresh before the
+old block is freed, including all spare capacity. Denials, requests
+already covered and arithmetic refusals need no candidate address.
+
+For any permitted history the proof maintains disjoint physical ranges,
+exclusive logical access to each byte and readback under the fixed-width
+premise. Permissions bind the owner, generation and offset to the actual
+64-bit address sum. Release retires the owner permanently.
+[Controls](HeapOwnersControls.lean) reject self-overlap, a collision
+in another owner's spare capacity and an address wrap. A six-event
+history reuses both the numerical address and generation under a
+different owner without restoring the old permission.
+
+The model assumes fresh allocator replies and atomic events. It leaves
+initialization of spare elements, alignment, enforcement of permissions
+by raw pointers, destructor behavior, concurrent accesses and the C
+implementation of allocation, copy and free open.
+The zeroed-tail argument applies to the process helper
+in [tasks.rs](../../../../crates/makoto-cgen/src/tasks.rs). The library
+and scheduler have distinct reallocation paths.
 
 ### Checked addition and scheduled execution
 
@@ -557,6 +735,89 @@ move fail with `E0650` and a repeated argument fails with `E0652`.
 Separate decoded controls reject copies of boxes, double drops,
 missing cleanup, overwriting live owners and inconsistent transfers
 at joins.
+
+### Field drops at joins
+
+Run the focused proof and validator comparison from the repository root.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.94.1 LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
+python3 -B formal/lean/audit/S1/check.py --release --drops-only
+cargo test --locked --offline -p makoto-validate
+```
+
+The [validator](../../../../crates/makoto-validate/src/validate.rs)
+records a hole when a field is dropped. A hole on either incoming path
+blocks an overlapping read or drop. Replacing an owner requires a hole
+on every incoming path. If every child might have been dropped but some
+child can still be live, the parent might still owe a destructor.
+The [regressions](../../../../crates/makoto-validate/src/validate/profile_02.rs)
+exercise early returns, nested conditionals, a loop break, and two
+branches that release opposite fields before releasing the tail.
+
+For a `#[linear]` struct, dropping the last affine field leaves the
+wrapper's own [move obligation](../../../../kotowari/03-core.md) in
+force. The validator tests reject both a return and a whole-wrapper
+overwrite after such a drop. They accept `Unpack(Move x)` for a
+single-field wrapper and replacement of a dropped field when a sibling
+remains initialized.
+
+[DropLinear](DropLinear.lean) records a separate obligation at the
+wrapper's path. The proof follows any incoming path without a move
+through field drops, valid replacements, parent normalization and
+joins. The wrapper remains live even if the other branch moved it.
+The validator must then reject a return that abandons the wrapper
+and an overwrite of either the wrapper or any ancestor. Two
+counterexamples show how the old rule could accept both operations
+after the final field was dropped. The positive control transfers
+the whole aggregate.
+
+[DropJoins](DropJoins.lean) proves the union and intersection rules for
+arbitrary field paths, including folding child holes into a parent.
+[DropActions](DropActions.lean) tracks the number of installations and
+releases at each owned leaf. [DropFlow](DropFlow.lean) derives the S1
+verification conditions using a separate summary for each continuation.
+For any checked body, every finite execution prefix avoids an ownership
+fault. At return, each owned leaf has as many releases as installations
+and each borrowed leaf retains exactly one live value. The
+[nested loop](DropRounds.lean) replaces a vector and continues to the
+outer loop, or breaks out of both. The loop rule requires a checked
+back edge and makes no termination claim.
+
+[DropFrames](DropFrames.lean) relates a leaf operation to `dropPlace`
+and `assign` given its focused frame and alignment. For arbitrary
+contents of the three byte vectors, it also proves that the sibling
+of the released field remains readable after the tail is released.
+Dropping this last vector clears the root.
+
+The [probe](drop_matrix.rs) enumerates eight drop sets in each arm
+and eight continuations in each of two modes. One mode drops the
+remaining vectors and returns. The other replaces the missing owners
+of a mutable reference before return. All 1,024 verdicts agree with
+[DropCases](DropCases.lean). The validator accepts 16 and reports
+`E0923` on every refusal. A write inside a dropped pair also reports
+`E0904`. The kernel also checks the two previously missed executions.
+One returns with a live vector and the other overwrites an owner on
+the path with no drop. The full `--controls` run includes this comparison.
+
+The same probe compares another 80 Core programs with the linear
+wrapper model. These exercise direct and nested owners, a surviving
+sibling in either struct, conditional unpacking, forwarding, and
+whole or projected replacement. The validator accepts 7 and rejects
+73. Of the refusals, 70 report `E0923`, 15 report `E0904`, and 12
+report both. The focused audit checks 50 named conclusions and
+all 1,104 validator verdicts.
+
+The model assumes a complete layout of field leaves and declared
+linear obligations, valid incoming owners and the classification
+of moves and affine drops. A move transfers ownership out of the
+tracked place. The linear probe treats unpacking followed by dropping
+the payload as one transfer. It counts replacement payloads as incoming
+owners. It does not track where their storage was allocated. The
+proof does not derive the layout, frame alignment, or the analysis
+of arbitrary Core programs from the Rust implementation. The observer
+checks a finite family of hand-built Core tables. It generates no
+source release or new Ukehi obligations.
 
 ## Dynamic array loans
 
@@ -1408,6 +1669,16 @@ Five Core edits change the subtraction, guard root, second index,
 range alias or box transfer. Five execution checks include a grant
 only on the second draw. It writes 99 to `p1[2]`, which suppresses
 the next guarded call even though the next allocation is refused.
+
+## Archived packets
+
+The packets under `target/services-02` bind the sources at `75826d8b`,
+including the [Core schema](SchemaSyntax.lean). Run their `--archive`
+readers from a checkout of that revision and pass the packet paths as
+absolute paths. The current schema also records `clear_registers`, so
+the readers refuse this tree. The proof modules that need no generated
+input compile against it. Recording a new packet needs a fresh run and
+a new report digest.
 
 ## Remaining boundary
 

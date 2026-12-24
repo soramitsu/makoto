@@ -12,9 +12,9 @@ fails with an error located in that module (not the failure of a named
 theorem). That shows the proof depends on each flag; the weakened Rust is never
 compiled or run. SHAPE is the SHA-256 of the selected labeled text of the
 listed items after reverting recognized weakenings; some items also supply
-flags, while the Core declarations, the interpreter functions,
+flags, while the Core declarations, the interpreter functions, the initialization mask,
 `names::version` and `alloc` contribute only text to it. An unexpected change
-to that text requires a review of the model; the semantics itself is not
+to that text requires review of the model. The semantics itself is not
 extracted. Shape controls check that changes no flag recognizes are detected.
 The rules-1 gate rejects 0.2-only nodes, such as payload pattern binders,
 breaks, drops, concurrent operations and arbitrary-precision integers, outside
@@ -25,14 +25,13 @@ import hashlib
 from pathlib import Path
 
 from assumption_ledger import item, TOKENS
-from loop_goals import INITIALIZATION, check_initialization
 from source_mutations import check_mutations
 
 HERE = Path(__file__).resolve().parent
 CRATES = HERE.parents[3] / 'crates'
 OUTPUT = HERE / 'LoopCutSource.lean'
 
-# Complete items: Ukehi's cut and allocator, the Core statement
+# Complete items: Ukehi's cut, the initialization mask and allocator, the Core statement
 # forms, the validator rules for a loop condition, and the interpreter's
 # statement semantics. The Lean `Block` relation is meant to admit every
 # caller-slot effect on normal completion of validated rules-1 Core;
@@ -59,14 +58,14 @@ ITEMS = {
                                   'read_place', 'write_place',
                                   'rvalue', 'big_constant', 'stmt', 'bind_args', 'complete_call', 'call', 'intrinsic',
                                   'ghost', 'ghost_steps', 'assert_forall'],
-    # A recursive fold requires a Variant/Deref projection excluded by
-    # rules 1. Keep that condition and the dispatch that uses it in scope.
-    'makoto-interp/src/exec/fold.rs': ['eligible', 'body_eligible', 'depth'],
     'makoto-interp/src/builtins.rs': ['is_direct_intrinsic'],
-    'makoto-interp/src/value.rs': ['Slot', "Slot<'_>::value", "Slot<'_>::take_value", "Slot<'_>::value_mut",
-                                  "Slot<'_>::snapshot", "Slot<'_>::shared_loan"],
+    'makoto-interp/src/value.rs': ['Slot', 'Slot::value', 'Slot::take_value', 'Slot::value_mut', 'Slot::snapshot', 'Slot::shared_loan'],
 }
-SHAPE = 'bc0f5b3489d0d38c81eb644815f2ab35f97d16b3808de89fc6513b6328bdce79'
+# The complete modules also cover pointwise mask intersection, propagation
+# of jumps out of nested loops and the ban on loops in compressed folds. A
+# fold descends only through a Variant/Deref projection excluded by rules 1.
+MODULES = ['ukehi/src/symex/initialization.rs', 'makoto-interp/src/exec/fold.rs']
+SHAPE = '8a01d55446f9b3ff2212a802d692e99c4eeb883e14121fda221b05a06ab55383'
 
 # The WithLock arm repeats the loan walk. Mutate just the ordinary call
 # arm so its flags keep their original meaning for the rules-1 theorem.
@@ -159,7 +158,7 @@ def select_item(raw, name):
     if '::' not in name:
         return item(raw, name)
     owner, method = name.split('::')
-    header = "impl<'p> V<'p> {" if owner == 'V' else f'impl {owner} {{'
+    header = {"V": "impl<'p> V<'p> {", "Slot": "impl Slot<'_> {"}.get(owner, f'impl {owner} {{')
     if raw.count(header) != 1:
         raise ValueError(f'expected one implementation for {owner}')
     start = raw.index(header)
@@ -175,14 +174,13 @@ def select_item(raw, name):
 
 
 def sources():
-    # The initialization analysis is shared with the countdown audit. Check
-    # its full source separately so repeated statement arms stay unambiguous.
-    check_initialization(INITIALIZATION.read_text())
     units = []
     for path, names in ITEMS.items():
         raw = (CRATES/path).read_text()
         for name in names:
             units.append(f'// {path}::{name}\n' + select_item(raw, name))
+    for path in MODULES:
+        units.append(f'// {path}\n' + (CRATES/path).read_text())
     return '\n'.join(units)
 
 
@@ -208,6 +206,15 @@ def extract(source):
 
 
 SHAPE_CONTROLS = [
+    ('initialization::pre_head(head, body)', 'initialization::pre_head(head, &[])'),
+    ('self.0.get(&l) != Some(&false)', 'self.0.get(&l) != Some(&true)'),
+    ('prior.meet(mask)', 'prior.then(mask)'),
+    ('pre.clone().then(effect)', 'effect'),
+    ('if let Operand::Move(l) = o {\n        init.kill(*l);',
+     'if let Operand::Move(l) = o {\n        init.generate(*l);'),
+    ('Self::Borrowed(v) => Some(v.clone()),', 'Self::Borrowed(_) => None,'),
+    ('(f.effects.is_empty() || stream && f.effects == [Effect::Alloc])', 'true'),
+
     # A projection exception for assignments, a skipped modified local, a new rvalue
     # carrying an operand and an interpreter write must be reviewed even though no
     # flag recognizes them.
@@ -250,7 +257,7 @@ def main():
         OUTPUT.write_text(lifted)
     elif OUTPUT.read_text() != lifted:
         raise ValueError('regenerate the loop cut rules')
-    print(f'Matched {len(RULES)} loop cut rules and the reviewed shape of {sum(map(len, ITEMS.values()))} Rust items.')
+    print(f'Matched {len(RULES)} loop cut rules and the reviewed shape of {sum(map(len, ITEMS.values()))} Rust items and {len(MODULES)} complete modules.')
     if args.mutations:
         for old, new in SHAPE_CONTROLS:
             if original.count(old) != 1:

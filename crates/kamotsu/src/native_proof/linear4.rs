@@ -4,11 +4,12 @@
 //! - a positive premise is weakened to a consequence under its original guards, or
 //! - a subterm is replaced by a term equal to it under the definitions of A1 §11.2 (for
 //!   every value of its free variables), or
+//! - the whole claim is strengthened to sufficient side conditions, or
 //! - a closed subterm (one whose variables are all outer binders) is replaced, at every
 //!   occurrence, by a fresh outer binder, and the added facts hold when that binder takes
 //!   the subterm's value.
 //!
-//! In both cases every counterexample to the original goal extends to a counterexample to
+//! In each case every counterexample to the original goal extends to a counterexample to
 //! the prepared goal, so refuting the prepared goal establishes the original one. Each rule
 //! fires only on the exact term shapes Ukehi's rules version 2 emit (ch. 04 §9.3, A1 §11)
 //! and leaves every other term unchanged. A goal without those shapes, products or wide
@@ -20,6 +21,7 @@ mod closed_vector;
 mod constructor;
 mod contiguous;
 mod exact;
+mod field_slice;
 mod finite_collections;
 mod guarded_data;
 mod guarded_push;
@@ -35,6 +37,7 @@ mod records;
 mod sequences;
 mod structural_wf;
 mod tags;
+mod vector_slice;
 mod wide;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +85,14 @@ pub(super) fn prepare_joined_reads(goal: &Goal, definitions: &DefinitionBodies) 
 
 pub(super) fn prepare_branch_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     prepare_with(goal, definitions, branch_reads::normalize)
+}
+
+pub(super) fn prepare_vector_slice(goal: &Goal) -> R<Goal> {
+    vector_slice::prepare(goal)
+}
+
+pub(super) fn prepare_field_slice(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    field_slice::prepare(goal, definitions)
 }
 
 pub(super) fn prepare_frame_reads(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {

@@ -508,9 +508,13 @@ static void test_exit_paths(void) {
 
 static _Atomic char sink; /* written by many tasks at once: atomic, relaxed */
 
-/* Recursion with a 512-byte frame that it writes; returns the stack bytes used. */
+/* ASan may place fixed-size locals on a separate fake stack. Measure from
+ * the real entry frame and use a dynamic allocation in each recursion so
+ * the bytes we touch and measure belong to the task stack in every build. */
+static volatile const unsigned frame_bytes = 512;
+
 static uintptr_t deep(unsigned n, uintptr_t top) {
-    volatile char frame[512];
+    volatile char frame[frame_bytes];
     frame[0] = (char)n;
     frame[511] = (char)n;
     uintptr_t used = top - (uintptr_t)&frame[0];
@@ -521,8 +525,7 @@ static uintptr_t deep(unsigned n, uintptr_t top) {
 
 static void deep_entry(void *block, void *ret) {
     (void)block;
-    char here;
-    uintptr_t top = (uintptr_t)&here;
+    uintptr_t top = (uintptr_t)__builtin_frame_address(0);
     /* Measure the frame size, then use about 80% of the stack. */
     uintptr_t per = deep(8, top) / 9;
     unsigned levels = (unsigned)((uint64_t)stack_kib * 1024 * 8 / 10 / (per ? per : 1));

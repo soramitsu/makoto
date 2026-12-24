@@ -1376,9 +1376,13 @@ impl<'p> Machine<'p> {
                             self.conformance(&fr.f.name, Some(s.site), s.span, reason);
                         }
                     }
+                } else if place.proj.iter().all(|pr| matches!(pr, Proj::Field(_))) {
+                    // Dropping every field consumes a struct without a final root Drop.
+                    // The validator prevents reads of this hole until it is refilled.
+                    // Unit carries no storage, so check_consumed sees only live siblings.
+                    Self::write_place(fr, place, Value::Unit)?;
                 } else {
-                    // A component is dropped before it is overwritten or its root is
-                    // consumed; releasing its storage is not observable (ch. 03 §6.4).
+                    // Other projected drops precede replacement or root consumption.
                     Self::borrow_place(fr, place)?;
                 }
                 Ok(Step::Next)
@@ -2291,5 +2295,104 @@ mod place_tests {
         assert!(matches!(Machine::array_len(&fr, &field), Ok(1)));
         assert!(matches!(Machine::read_place(&fr, &cell), Ok(Value::Bool(true))));
         assert!(matches!(Machine::array_len(&fr, &cell), Err(Abort::Internal(s)) if s == "length of a non-array"));
+    }
+}
+
+#[cfg(test)]
+mod projected_drop_tests {
+    use crate::{Interpreter, Outcome, Value};
+    use makoto_core::{FnId, IntTy, ParamMode, Program, Rvalue, Ty, TypeId};
+    use makoto_validate::build::*;
+
+    fn owned(n: i128) -> Value {
+        Value::Box(Box::new(Value::Int(n, IntTy::U8)))
+    }
+
+    fn pair(b: &mut ProgramBuilder) -> TypeId {
+        let ty = Ty::Box(Box::new(Ty::Int(IntTy::U8)));
+        b.add_struct("main", "Pair", &[("left", ty.clone()), ("right", ty)], false)
+    }
+
+    #[test]
+    fn all_nested_fields_have_the_same_release_effect_as_the_whole_root() {
+        let mut b = ProgramBuilder::new("nested_field_drops");
+        let inner = pair(&mut b);
+        let outer = b.add_struct("main", "Outer", &[
+            ("pair", Ty::Struct(inner)), ("tail", Ty::Box(Box::new(Ty::Int(IntTy::U8)))),
+        ], false);
+        let mut f = FnBuilder::new("main", "consume", Ty::Unit);
+        let x = f.param("x", Ty::Struct(outer), ParamMode::Value);
+        let flag = f.param("by_field", Ty::Bool, ParamMode::Value);
+        let parts = vec![drop_(pl_field(x, &[0, 1])), drop_(pl_field(x, &[1])), drop_(pl_field(x, &[0, 0]))];
+        let id = b.add_fn(f.finish(vec![if_(copy(flag), parts, vec![drop_(pl(x))]), ret_unit()]));
+        let p = b.finish();
+        let v = Value::Struct(outer, vec![Value::Struct(inner, vec![owned(1), owned(2)]), owned(3)]);
+        for check in [true, false] {
+            let interpreter = Interpreter::new(&p).unwrap().with_contract_checking(check);
+            for by_field in [true, false] {
+                let args = [v.clone(), Value::Bool(by_field)];
+                let run = interpreter.run_function(id, &args, &[], &mut Vec::new()).unwrap();
+                assert_eq!(run.outcome, Outcome::Returned(Value::Unit));
+                assert!(run.conformance.is_empty(), "{:?}", run.conformance);
+                assert_eq!(args[0], v);
+            }
+        }
+    }
+
+    fn replacement(fill: bool, finish: bool) -> (Program, FnId, Vec<Value>) {
+        let mut b = ProgramBuilder::new("overwrite_field");
+        let ty = pair(&mut b);
+        let mut f = FnBuilder::new("main", "replace", Ty::Int(IntTy::U8));
+        let input = f.param("input", Ty::Struct(ty), ParamMode::Value);
+        let mut args = vec![Value::Struct(ty, vec![owned(10), owned(20)])];
+        let extra = fill.then(|| {
+            args.push(owned(30));
+            f.param("extra", Ty::Box(Box::new(Ty::Int(IntTy::U8))), ParamMode::Value)
+        });
+        let v = f.local_mut("v", Ty::Struct(ty));
+        let survivor = f.temp(Ty::Int(IntTy::U8));
+        let left = pl_field(v, &[0]);
+        let right = pl_field(v, &[1]);
+        let mut body = vec![
+            let_(v, use_(mov(input))),
+            drop_(left.clone()),
+            let_(survivor, Rvalue::Load(pl_deref(right.clone()))),
+        ];
+        let result = if let Some(extra) = extra {
+            body.push(assign(left.clone(), mov(extra)));
+            let new = f.temp(Ty::Int(IntTy::U8));
+            body.push(let_(new, Rvalue::Load(pl_deref(left))));
+            body.push(drop_(right));
+            if finish {
+                body.push(drop_(pl_field(v, &[0])));
+            }
+            new
+        } else {
+            survivor
+        };
+        body.push(ret(copy(result)));
+        let id = b.add_fn(f.finish(body));
+        (b.finish(), id, args)
+    }
+
+    #[test]
+    fn a_field_can_be_replaced_and_dropped_again() {
+        let (p, id, args) = replacement(true, true);
+        let run = Interpreter::new(&p).unwrap().run_function(id, &args, &[], &mut Vec::new()).unwrap();
+        assert_eq!(run.outcome, Outcome::Returned(Value::Int(30, IntTy::U8)));
+        assert!(run.conformance.is_empty(), "{:?}", run.conformance);
+    }
+
+    #[test]
+    fn missing_sibling_or_replacement_drop_still_reported() {
+        for fill in [false, true] {
+            let (p, id, args) = replacement(fill, false);
+            assert!(Interpreter::new(&p).is_err());
+            // Exercise the independent dynamic diagnostic on intentionally invalid Core.
+            let run = Interpreter::unvalidated(&p).run_function(id, &args, &[], &mut Vec::new()).unwrap();
+            assert_eq!(run.outcome, Outcome::Returned(Value::Int(if fill { 30 } else { 20 }, IntTy::U8)));
+            assert_eq!(run.conformance.len(), 1);
+            assert!(run.conformance[0].reason.contains("missing `Drop`"));
+        }
     }
 }

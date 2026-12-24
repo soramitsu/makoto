@@ -9,8 +9,8 @@ open EvidenceSource EvidenceReplay EvidenceWire
 inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
-  | map_cancel | map_updates | record_concat | joined_reads | branch_reads | frame_reads | big_integers
-  | signed_ranges | offset_frames
+  | map_cancel | map_updates | record_concat | joined_reads | branch_reads | vector_slice | field_slice
+  | frame_reads | big_integers | signed_ranges | offset_frames
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -42,6 +42,8 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = mapCancel ∧ flag then some .map_cancel
     else if actual = mapUpdates ∧ flag then some .map_updates
     else if actual = recordConcat ∧ flag then some .record_concat
+    else if actual = vectorSlice ∧ flag then some .vector_slice
+    else if actual = fieldSlice ∧ flag then some .field_slice
     else if actual = bigIntegers ∧ flag then some .big_integers
     else if actual = expected then some (if flag then .prepared else .original)
     else none
@@ -76,6 +78,8 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .map_cancel ↔ p = profile4 ∧ q = mapCancel ∧ flag = true) ∧
     (select p q flag = some .map_updates ↔ p = profile4 ∧ q = mapUpdates ∧ flag = true) ∧
     (select p q flag = some .record_concat ↔ p = profile4 ∧ q = recordConcat ∧ flag = true) ∧
+    (select p q flag = some .vector_slice ↔ p = profile4 ∧ q = vectorSlice ∧ flag = true) ∧
+    (select p q flag = some .field_slice ↔ p = profile4 ∧ q = fieldSlice ∧ flag = true) ∧
     (select p q flag = some .big_integers ↔ p = profile4 ∧ q = bigIntegers ∧ flag = true) ∧
     (select p q flag = some .prepared ↔ p = profile4 ∧ q = profile4 ∧ flag = true) ∧
     (select p q flag = some .original ↔ (p = profile ∨ p = profile4) ∧ q = p ∧ flag = false) := by
@@ -135,6 +139,10 @@ theorem selected (p q : String) (flag : Bool) :
     · subst q; simp (config := { decide := true })
     by_cases record_concat : q = recordConcat
     · subst q; simp (config := { decide := true })
+    by_cases vector_slice : q = vectorSlice
+    · subst q; simp (config := { decide := true })
+    by_cases field_slice : q = fieldSlice
+    · subst q; simp (config := { decide := true })
     by_cases big_integers : q = bigIntegers
     · subst q; simp (config := { decide := true })
     simp [select, *]
@@ -171,6 +179,8 @@ structure Prepare (G : Type) where
   record_concat : G → Option G
   joined_reads : G → Option G
   branch_reads : G → Option G
+  vector_slice : G → Option G
+  field_slice : G → Option G
   frame_reads : G → Option G
   big_integers : G → Option G
   signed_ranges : G → Option G
@@ -206,6 +216,8 @@ def prepare (p : Prepare G) (g : G) : Mode → Option G
   | .record_concat => p.record_concat g
   | .joined_reads => p.joined_reads g
   | .branch_reads => p.branch_reads g
+  | .vector_slice => p.vector_slice g
+  | .field_slice => p.field_slice g
   | .frame_reads => p.frame_reads g
   | .big_integers => p.big_integers g
   | .signed_ranges => p.signed_ranges g
