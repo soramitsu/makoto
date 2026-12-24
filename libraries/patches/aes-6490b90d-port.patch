@@ -1,0 +1,178 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..78168cda3709b69f3d82fb5b32460d18d756ab45
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,172 @@
++# aes: porting notes
++
++## Status
++
++`kamotsu --package libraries/aes check` passes with nothing open: 297 of 297
++obligations, 16 examples (Makoto 0.1, makoto-linear/3). `test --native`: 18 of 18
++tests and examples pass in the interpreter and agree natively. The changes are
++committed on the local branch `fix/native-check`; the cumulative diff against the
++pin `1c65a028` is `patches/aes-1c65a028-port.patch`.
++
++## Public API (changed)
++
++| Function | Contract |
++| --- | --- |
++| `schedule(key: &[u8]) -> Option<Schedule>` | `Some` exactly for 16, 24 or 32 bytes, with 10, 12 or 14 rounds (`valid_schedule`) |
++| `encrypt_block(keys, data: &mut [u8], at) -> bool` | requires `valid_schedule(keys)`; true exactly when `data[at..at + 16]` exists; false changes nothing; bytes outside the window never change |
++| `decrypt_block(keys, data, at) -> bool` | the same, inverse permutation |
++| `cipher_round_at(data, at, key) -> bool` | the same frame contract; SubBytes, ShiftRows, MixColumns, AddRoundKey (IVM AESENC) |
++| `equiv_inv_cipher_round_at(data, at, key) -> bool` | the same; RustCrypto's equivalent inverse round |
++| `undo_cipher_round_at(data, at, key) -> bool` | the same; undoes `cipher_round_at` (IVM AESDEC) |
++
++The pinned API exposed `encrypt`, `decrypt`, `cipher_round`,
++`equiv_inv_cipher_round` and `undo_cipher_round` as pure `[u8; 16] -> [u8; 16]`
++functions. Each public function needs a proved negative example, and examples are
++checked against the `ensures` clauses only. No cheap `ensures` excludes any output
++of a block permutation, so those functions are now private. The in-place
++functions have a range and frame contract that a negative example can use. **This
++breaks `libraries/ivm`**, which calls `aes_block::cipher_round` and
++`aes_block::undo_cipher_round` (src/vector_instructions.mkt:119-121). It should call
++`cipher_round_at` and `undo_cipher_round_at` on its 16-byte state at offset 0 (patch
++below). No other catalog library calls `aes_block::` or `aes::` (searched every
++`libraries/*/src`; `aes_gcm` uses `schedule` and `encrypt_block`).
++
++## Restored round functions: refused by the toolchain (2026-12-18)
++
++The coordinator asked to restore `cipher_round` and `undo_cipher_round` as public
++functions alongside the in-place API, with their pinned contract (none) and
++positive examples only. This was tried and does not pass:
++
++* Restored as `pub` with `example cipher_round(ROUND1_IN, ROUND1_KEY) == ROUND1_OUT;`
++  and `example undo_cipher_round(ROUND1_OUT, ROUND1_KEY) == ROUND1_IN;`.
++  `kamotsu --package libraries/aes check` gives "proof replay accepted all 301
++  obligations", then
++  `error[O0914]: policy refusal: aes_block::cipher_round has 0 proved negative example(s); the policy requires 1 (it is not exempt)`,
++  the same for `undo_cipher_round`, and `K0208`.
++* A package policy `aes/Kotowari.toml` with `[specification] negative_examples = 0`
++  changes nothing. `Policy::package` composes the manifest shorthand with the file
++  monotonically (`crates/ofuda/src/policy.rs`, `compose` takes the maximum of each
++  minimum), so a package can raise the example minima but never lower them. The
++  only exemption is a singleton outcome (`crates/kamotsu/src/certify.rs`,
++  `singleton_outcome`), which a `[u8; 16]` result is not.
++* The refusal reaches every dependant. A root applies its own policy to all public
++  functions in the program, and each dependency's policy to that dependency's
++  functions. With the restoration, `kamotsu --package libraries/aes_gcm check`
++  refused with four O0914 reasons: two at root level and two as
++  "dependency `aes`".
++
++So the two functions could only be public with a value contract that excludes an
++output, which means a functional specification of the AES round proved against
++the bitsliced code. That is out of reach here (see "Gaps"). The restoration was
++reverted; the branch is unchanged at the in-place API, which passes.
++
++### Patch for ivm (for the owner; ivm was not edited)
++
++```diff
++--- a/src/vector_instructions.mkt
+++++ b/src/vector_instructions.mkt
++@@ -115,11 +115,13 @@
++         }
++         let state = pair(&registers, lhs);
++         let key = pair(&registers, rhs);
++-        let applied = if op == 0x85 {
++-            aes_block::undo_cipher_round(&state, &key)
+++        // The in-place round functions on the whole 16-byte buffer (window 0 always fits).
+++        let mut applied = state;
+++        if op == 0x85 {
+++            let undone = aes_block::undo_cipher_round_at(&mut applied, 0, &key);
++         } else {
++-            aes_block::cipher_round(&state, &key)
++-        };
+++            let done = aes_block::cipher_round_at(&mut applied, 0, &key);
+++        }
++         store_pair(&mut registers, dest, &applied);
++         return VectorFault::Clear;
++     }
++```
++
++The calls are separate `let` statements because a call with a `&mut` argument may
++not sit inside an `if` expression (E0655). `cipher_round_at` and
++`undo_cipher_round_at` run the same private round functions on the window, so the
++opcode semantics do not change.
++
++### ivm checked through 0.2 roots, before and after
++
++`libraries/ivm` itself cannot be checked today, for reasons outside aes. A 0.2
++root depending on it (calling `vector_instructions::apply` with opcodes 0x84 and
++0x85) stops in the front end on another lane's work in progress: 9 kinds of
++E0330 errors in `iroha_primitives` (`src/quantity.mkt`, `src/numeric_frame.mkt`)
++naming items that `num_bigint`'s `biguint` and `signed_le` do not have.
++
++`vector_instructions` uses nothing in ivm but `aes_block`. So it was checked as a
++scratch 0.1 library holding a verbatim copy of `ivm/src/vector_instructions{,.spec}.mkt`,
++behind a 0.2 root that calls `apply` with both opcodes:
++
++| aes | ivm module | Result |
++| --- | --- | --- |
++| pin `1c65a028` | verbatim | 34 open obligations: 16 in `aes_block` (schedule, round_key, the FIPS tests) and 18 in ivm's own `pair`, `store_pair`, `vector_alu` and its test |
++| `fix/native-check` | verbatim | `E0332: aes_block::cipher_round is private` (and `undo_cipher_round`); front end stops |
++| `fix/native-check` | with the patch above | 18 open obligations, all in ivm's own `pair`, `store_pair`, `vector_alu` and its test. None in `apply` or `aes_block` |
++
++ivm's 18 own open obligations are bounds and overflow in register indexing and
++exist with the pinned aes too. ivm's `handles` and `apply` also have no examples,
++so ivm will meet O0913/O0914 once its proofs close.
++
++## What is proved
++
++* The schedule loop stays inside the 240-byte buffer for every key length.
++* Every round-key read is in bounds, given `valid_schedule`. Makoto 0.1 has no
++  struct invariants, so the block functions require it, and `schedule` ensures it.
++* The window and frame contract above, including "unchanged on refusal".
++* Memory and arithmetic safety throughout; the S-box circuit is unchanged.
++
++The known answers are examples, so the interpreter runs them and native code is
++compared with it: FIPS 197 C.1, C.2 and C.3 encrypt and decrypt (AES-128, -192
++and -256), the C.1 schedule, and C.1 round 1 for all three round functions.
++
++## Gaps against the Rust crate
++
++* No functional specification of AES (the permutation is checked by examples and
++  conformance only).
++* Speed: bitsliced over 16-bit planes with a bit transpose in every round, so it
++  is very slow. `aes_gcm` measured about 13 MiB/s for AES-256-GCM. RustCrypto `aes`
++  uses the ARMv8 AES instructions.
++* Constant time: no table lookups; the S-box is the Boyar-Peralta circuit,
++  `twice` uses a mask, and loops and branches depend only on public lengths and
++  the `inverse` flag. The S0 back end's machine code has not been reviewed for
++  timing.
++
++## Conformance
++
++`python3.12 -B conformance/compare.py --kamotsu $K --python-oracle --backend native`
++runs 1,056 cases (every single-bit key and every single-bit block for all three key
++sizes, plus 96 hashed samples). For each case it compares the five operations,
++applied in place at offset 3 of a 32-byte buffer with the surrounding bytes
++checked, against
++`conformance/reference.py`, a new table-free pure-Python AES. That file is
++validated against the FIPS 197 C.1 and C.3 answers. Run
++`python3 conformance/compare.py` without `--python-oracle` for the original
++RustCrypto comparison, which needs Cargo; that was not run here. Result on
++2026-12-18: `native matched 1056 inputs and 5280 block and round outputs.` The
++interpreter backend was not run (too slow on the shared machine).
++
++## Checker limits met
++
++* Under 0.1, a postcondition about one element of a returned local array that
++  was updated by index assignment does not prove. Minimal reproduction:
++  `fn q(a: [u8; 4]) -> [u8; 4] ensures result[3] < 32 { let mut r = a; r[3] &= 31; r }`.
++  Building the result as an array literal proves.
++* A loop whose bound is an affine function of a key-dependent count needs its
++  invariant over the word index (`nk <= w <= 4 * (rounds + 1)`), not over a byte
++  offset with `% 4` facts.
++
++## Decisions for the owner
++
++1. Accept the in-place API (needed because the example rule cannot hold for pure
++   block functions) and apply the ivm patch above. The alternatives: fund a
++   functional specification of the AES round (then the pure functions can be
++   public with real negative examples), or add a per-function example exemption
++   to the toolchain.
++2. Whether to invest in a faster constant-time AES: 4-way bitsliced on 64-bit
++   planes (one transpose per 4 blocks, ShiftRows and MixColumns as rotations), or
++   a back-end intrinsic for the ARMv8 AES instructions.

@@ -1,0 +1,82 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc5e9e141644dc6067126d2233b5b7892c3d6993
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,76 @@
++# subtle: native-check port notes
++
++Pin `cf6f209b`. Branch `fix/native-check`. First commit applies
++`../patches/subtle-cf6f209b-proofs.patch`. Cumulative diff:
++`../patches/subtle-cf6f209b-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package subtle check` | passed: 66 obligations (makoto-linear/3), 12 examples |
++| native | `$K --package subtle test --native` | 14 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `equal`, `reveal`, `byte_equal`, `select_byte` |
++
++At the pin, `check` failed on the test asserts (no loop invariant for
++`equal_range`). The catalog patch alone fixes it; this lane added only these
++notes.
++
++## Public API (unchanged)
++
++`Choice { value: u8 }` (always 0 or 1), `reveal`, `from_byte` (0 and 1
++only), `byte_equal`, `equal`, `equal_range(a, a_start, b, b_start, count)`,
++`select_byte(a, b, choice)`. Contracts state exact results: `equal_range` is
++1 exactly when both public ranges are in bounds and every byte pair is
++equal; `select_byte` returns `a` for 0 and `b` for 1.
++
++## What the emitted C guarantees, and what it does not
++
++The proofs speak about results, not time. Makoto has no notion of constant
++time and no optimisation barrier. Rust `subtle` passes each `Choice` through
++`core::hint::black_box` (formerly a volatile read) to stop LLVM from
++recognising it as a Boolean; nothing equivalent exists here.
++
++The source is written in constant-time shape: `equal_range` ORs the XOR of
++every byte pair over the whole public range with no data-dependent exit,
++`byte_equal` is `((d | -d) >> 7) ^ 1` and `select_byte` is
++`a ^ (mask & (a ^ b))`. Checked on 2026-12-18 with
++`makotoc emit-c --release --library .` and Apple clang 21.0.0 `-O3`
++(`cc -O3 -c`, then `objdump -d`):
++
++* arm64: `byte_equal` becomes `cmp` + `cset eq`; `select_byte` is
++  `sub/and/neg/and/orr`, no branch; `equal` and `equal_range` vectorise the
++  OR-accumulation (`eor.16b`/`orr.16b`) and finish with `tst` + `cset`. The
++  only conditional branches compare lengths, starts and the loop counter.
++* x86-64 (`-target x86_64-apple-macos12`): `byte_equal` is `cmp` + `sete`;
++  `select_byte` is `neg/xor/and/xor`; `equal_range`'s jumps test only the
++  range checks and the loop counter.
++
++So with this compiler no branch or memory index depends on secret bytes.
++Clang did recognise `byte_equal`'s bit trick as an equality test, which
++shows that the optimiser understands the expression; a future compiler could
++in principle turn the accumulation loop into an early exit. Re-check the
++disassembly after any compiler or flag change. Debug ("checked") native
++builds add bounds checks on indices, which are public.
++
++Comparison with `niue-payments/niue-makoto/ct_compare`: same method (shape
++in source, disassembly checked with clang 21 `-O3`, `cmp`/`csinc`/`ccmp` on
++arm64). One difference: `ct_compare::bytes_eq` scans `max(left.len(),
++right.len())` positions even when the lengths differ, whereas
++`subtle::equal` returns false at once on a length mismatch. Lengths are
++public in Rust `subtle` too (`ConstantTimeEq for [T]` returns early on
++unequal lengths), so this matches the crate being ported; use
++`ct_compare::bytes_eq` where even the length must not leak.
++
++## Missing compared with Rust subtle 2.6
++
++`ConditionallySelectable`/`ConditionallyNegatable` for wider integers,
++`CtOption`, `ConstantTimeGreater`/`Less`, `Choice` combinators (`&`, `|`,
++`!`). Only byte equality and byte selection exist.
++
++## Conformance
++
++`conformance/compare.py` (from the pin) compares 66,648 records with Rust
++subtle 2.6.1; it needs an offline cargo build and was not run in this lane.

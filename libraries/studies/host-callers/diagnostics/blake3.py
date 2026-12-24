@@ -121,7 +121,7 @@ def main():
             shutil.copytree(source / "blake3", work / "blake3", ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
         else:
             libraries = HERE.parents[2]
-            pins = checkout.load_sources(libraries)
+            pins = checkout.load_export_sources(libraries)
             trial = checkout.release_patches(HERE.parent, pins)
             checkout.export_package(libraries, work, "blake3", pins["blake3"], trial["blake3"])
         external = None

@@ -1,0 +1,55 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..747ba4f994aa176f07e07c0e418383294edb4408
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,49 @@
++# bytes: native-check port notes
++
++Pin `3e02a642` (Implement bytes as a Makoto source library). Branch
++`fix/native-check`. Cumulative diff: `../patches/bytes-3e02a642-port.patch`.
++No catalog patch existed. Depends on `byteorder` (path `../byteorder`),
++which must be at its own `fix/native-check` branch.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package bytes check` | passed: 441 obligations (makoto-linear/3), 34 examples |
++| native | `$K --package bytes test --native` | 39 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `put_uint`, `try_get_uint` |
++
++At the pin, `check` failed with about 19 open obligations (including the 12
++of `byteorder`) and no examples.
++
++## Public API (unchanged signatures)
++
++`Buffer` (private `start`, `end`), `Span { pub start, pub end }`; `empty`,
++`from_range`, `chunk`, `remaining`, `clear`, `truncate`, `advance`,
++`split_to`, `compact`, `put_slice`, `try_copy_to_slice`, `try_get_uint`,
++`put_uint`.
++
++## What changed and why
++
++* Loop invariants for `compact`, `put_slice` and `try_copy_to_slice` (the
++  copy loops), so their existing postconditions prove.
++* `try_get_uint`'s `Some(n)` arm now states `n == byteorder::unsigned(..)`
++  and `put_uint` states its exact success condition (`result == (1 <= width
++  <= 8 && end + width <= storage.len() && value < modulus(width))`) and the
++  value it encoded. Without these, callers (and the tests) could not know
++  what was read or written.
++* `src/bytes.proof.mkt` (new): `little_pair`, used by a test to pin a
++  two-byte known answer.
++* 26 new examples (34 in total), one positive and one negative per public
++  function.
++
++## Missing compared with Rust bytes 1.x
++
++Reference-counted `Bytes`/`BytesMut`, growth and allocation, `Buf`/`BufMut`
++traits, floats and 128-bit integers. This is a cursor over caller storage.
++
++## Conformance
++
++`conformance/` (from the pin) needs an offline cargo build; not run here.

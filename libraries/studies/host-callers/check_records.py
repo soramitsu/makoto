@@ -37,7 +37,7 @@ norito = { path = "../norito" }
 def pinned_sources(destination):
     """Export just the reader inputs. The final tree check covers the same sources in either mode."""
     libraries = WORKSPACE / "libraries"
-    pins = checkout.load_sources(libraries)
+    pins = checkout.load_export_sources(libraries)
     catalog = checkout.release_patches(libraries, pins, services=True)
     trials = checkout.release_patches(HERE, pins, services=True)
     require(not catalog.keys() & trials.keys(), "Trial replaces an existing catalog patch")

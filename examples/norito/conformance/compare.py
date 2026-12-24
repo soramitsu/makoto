@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = HERE.parent
@@ -20,12 +21,19 @@ def run(args, **kwargs):
 def write_probe_manifest(directory, *, use_norito=True, proof_profile=None, norito=None):
     """Declare the local codec as a Kamotsu dependency of a generated test program."""
     manifest = '[package]\nname = "norito_probe"\nversion = "0.1.0"\nedition = "2027"\n'
-    manifest += '\n[toolchain]\nmakoto = "0.1.0"\n'
+    library = Path(norito or MAKOTO / "libraries" / "norito")
+    toolchain = {"makoto": "0.1.0"}
     if proof_profile:
-        manifest += f'proof_profile = {json.dumps(proof_profile)}\n'
+        toolchain["proof_profile"] = proof_profile
+    if use_norito:
+        # A 0.1 package cannot link a 0.2 library, so follow the codec's own version.
+        declared = tomllib.loads((library / "Kamotsu.toml").read_text())["toolchain"]
+        if declared["makoto"] != "0.1.0":
+            toolchain = declared
+    manifest += "\n[toolchain]\n" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in toolchain.items())
     manifest += '\n[capabilities]\nio = true\n'
     if use_norito:
-        relative = os.path.relpath(norito or MAKOTO / "libraries" / "norito", directory.resolve())
+        relative = os.path.relpath(library, directory.resolve())
         manifest += f'\n[dependencies]\nnorito = {{ path = {json.dumps(relative, ensure_ascii=False)} }}\n'
     (directory / "Kamotsu.toml").write_text(manifest)
 

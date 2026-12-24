@@ -1,0 +1,866 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..30b2f423bf4f551c7f9f207e17d44ef0e3eddbc6
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,106 @@
++# ivm_abi port notes (lane D)
++
++Lane D of the Niue port (NIUE-SURFACE.md items 14, 15 and 18). Catalog pin
++`d565acf9`, local branch `fix/native-check`. The inherited modules belong to
++the Iroha integration lane, which closed their 21 open obligations on
++2026-12-19 (21453fb, fb255fe, cea54ac; `baseline_surface::allows` now
++refuses numbers above 0x1022a up front, the table's last assigned number,
++with the same answers as before). Lane D's files here are these notes and
++its check script, `conformance/lane_d/check.sh`, with its 0.2 probe roots.
++
++## How this library checks (found 2026-12-19)
++
++`ivm_abi` is 0.1, so it checks only through a 0.2 root that calls it. The
++probe root `conformance/lane_d/roots/probe_ivm_abi` calls all 13 public
++functions. check.sh checks it in the committed in-place closure (default:
++lane D's libraries from their working trees, every other library at the tip
++of its fix/native-check branch) or, with MODE=export, inside the services
++export of `iroha` with the Iroha lane's committed libraries and the
++integration lane's `integrated` libraries overlaid:
++
++```sh
++libraries/ivm_abi/conformance/lane_d/check.sh probe_ivm_abi
++```
++
++Result on 2026-12-19 at cea54ac (frozen kamotsu `target/head-d5d61bd`,
++committed closure): check passed, 8,640 obligations (546 functions, 414
++examples), the integration lane's number.
++
++Before cea54ac, the same in both modes: front end passes, 21 open
++obligations, so the library did not check at its pin:
++
++| Module | Open | What |
++| --- | --- | --- |
++| `baseline_surface` | 10 | 6 overflow/bounds in `allows` and `authenticate`, 1 precondition of `iroha_hash::hash_prefix`, 3 assertions in its two `#[test]` functions |
++| `pointer_abi` | 8 | assertions in the `#[test]` functions `canonical_pointer_and_carrier_policy` and `nested_pointer_checks_the_exact_range` |
++| `program_header` | 3 | assertions in the `#[test]` function `baseline_budget_is_a_separate_check` |
++
++Under the 0.2 checker a `#[test]` assertion must follow from the contracts;
++the usual repair is to move each concrete case into an `example` (which the
++checker evaluates) or to strengthen the contract. Not done by lane D.
++
++## Public API (unchanged from the pin)
++
++- `baseline_surface`: `allows`, `authenticate`
++- `pointer_abi`: `type_id`, `from_id`, `allowed`, `open`, `open_range`,
++  `encode` (the pointer TLV that argument records use)
++- `program_header`: `abi_hash`, `inspect`, `encode`,
++  `baseline_header_policy`, `baseline_cycle_limits`
++
++## Item 14 (contract calls): state
++
++Nothing of item 14 is implemented. What Niue calls
++(niue-core `native_browser_contract.rs`, `native_mint_completion.rs`,
++`lib.rs`): `ivm_abi::arguments::encode_argument_record_from_json`,
++`ivm::value_record::render_entrypoint_return_record` and
++`ivm::verify_contract_artifact_for_profile` (the argument schema comes from
++the verified artifact's contract interface). Sizes at the pin:
++`crates/ivm_abi/src/arguments.rs` 1,114 lines, `crates/ivm/src/
++value_record.rs` 3,056, `ivm_artifact_admission` 1,212 + 2,390 (policy).
++
++Already in Makoto and reusable: `pointer_abi::encode` (TLV),
++`account_frame::write`/`framed` (AccountId payload and frame),
++`ledger_literal` and `asset_literal` (literal parsers), `quantity`
++(canonical decimal), `iroha_json` (JSON string forms, lane D). Missing:
++the `numeric_tlv` encoders (Int, Decimal, Quantity), Name/DomainId/NftId
++Norito frames, the `EntrypointValueTypeNodeV1` schema tree and its decoder,
++the Norito framing of the argument record, the return-record renderer and
++whole-artifact verification (the Makoto `ivm_artifact_admission` covers
++only the literal stage and part of contract binding). The binary record
++encoder belongs here (0.1); its JSON front end must live in a 0.2 library
++(K0003: a 0.1 package cannot depend on 0.2 `serde_json`), see `iroha_json`.
++
++`ivm` cannot be checked with the in-place `aes` (see ivm/NOTES.md), so any
++part of item 14 that lives in `ivm` is blocked by the owner's AES decision.
++
++### What proceeds without `ivm` (2026-12-19)
++
++Of the three calls, only `encode_argument_record_from_json` can proceed:
++it is `ivm_abi` code in Rust (crates/ivm_abi/src/arguments.rs), not `ivm`.
++`render_entrypoint_return_record` (ivm value_record.rs) and
++`verify_contract_artifact_for_profile` (ivm) wait on the AES decision; in
++Niue the argument schema comes from the verified artifact, so until then a
++caller has to supply the schema itself.
++
++The part that proceeds, in order:
++1. `numeric_tlv::encode_int/encode_decimal/encode_quantity`
++   (numeric_tlv.rs, 135 lines): the pointer envelope `[type BE16][1][frame
++   length BE32][frame][Hash::new(frame)]` (that is `pointer_abi::encode`)
++   around the `IntValueV1`/`DecimalValueV1`/`QuantityValueV1` Norito frame.
++   `iroha_primitives::numeric_frame` validates such frames and writes the
++   Int frame of a 64-bit word only; frame writers from canonical text
++   (BigInt up to `MAX_MANTISSA_BYTES`, Numeric, Quantity) are missing.
++   Known answers: Iroha's `fixtures/numeric_v1_golden.json` (generator
++   "ivm_abi::numeric_tlv + iroha_primitives::numeric_abi": canonical text,
++   frame_hex, envelope_hex, and invalid frames with their faults).
++2. The identifier leaves: canonical Norito frames of Name, AccountId
++   (`account_frame::framed`, exists), AssetDefinitionId, AssetId, DomainId,
++   NftId inside a pointer TLV.
++3. The record framing over the schema tree (`EntrypointValueTypeNodeV1`)
++   in `ivm_abi` (0.1), and the JSON front end (leaf decoders: canonical
++   integer and decimal strings, JSON bools, `0x` blobs, the dataspace
++   number, identifier literals through `iroha_json`) in `iroha_json` (0.2,
++   K0003).
++
++Status: none of it is written yet; this session produced the analysis
++only. The first step is item 1 against the golden fixture.
+diff --git a/conformance/lane_d/check.sh b/conformance/lane_d/check.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..31e5e5d48387dcde29d4439ac2045aa056e204c6
+--- /dev/null
++++ b/conformance/lane_d/check.sh
+@@ -0,0 +1,317 @@
++#!/usr/bin/env bash
++# Lane D check (Iroha items 14, 15, 18): check the lane's libraries through
++# Makoto 0.2 roots that call them, the way the results in NOTES.md were made.
++#
++# MODE=committed (default) replaces steps 1-3 by one closure with no export:
++# the lane D libraries from their working trees and every library they reach
++# from the tip of its fix/native-check branch. MODE=export runs steps 1-3:
++#
++#  1. Export the qualified services closure of `iroha` into $WORK/export
++#     (checkout.py --export-services).
++#  2. Overlay the committed HEAD (fix/native-check) of each Iroha lane library
++#     and each catalog library the integration lane lists as `integrated`
++#     (INTEGRATION.md) that the export contains, so another lane's half-written
++#     module is not picked up (closure-check.sh overlays working trees instead).
++#  3. Add the lane D libraries (ivm_abi, ivm, iroha_core, iroha_genesis,
++#     iroha_json) from their working trees, and every dependency they need
++#     that the export lacks from its committed HEAD, until the closure is
++#     complete.
++#  4. Copy each root under roots/ into $WORK/export/lane_d_roots/<root> and run
++#     `check` on it. The roots are 0.2 programs that call the libraries.
++#  5. iroha_config: export its own qualified services closure into
++#     $WORK/export-config (it is a linked 0.2 root there), copy only the lane's
++#     new modules of iroha_config into it, and check it.
++#
++# Usage: check.sh [root ...]   (default: every root, iroha_json, iroha_config)
++#   A root name `iroha_config` selects step 5; `iroha_json` checks that 0.2
++#   library itself inside the closure of steps 1-3; `drivers` copies each
++#   conformance driver into that closure and runs its compare.py.
++# Environment: KAMOTSU (default target/head-d5d61bd/kamotsu), PYTHON (default
++#   /opt/homebrew/bin/python3.12), WORK (default libraries/ivm_abi/target/lane-d),
++#   SEED (a witness store cloned once into the private XDG_CACHE_HOME
++#   $WORK/xdg-$XDG_NAME; default $WORK/seed when it exists), XDG_NAME (default
++#   shared; give parallel invocations different names), EXPORT_NAME (default
++#   export; give parallel invocations of steps 1-4 different names), OVERRIDE
++#   ("lib=rev ...": diagnosis only, replace a library by another commit),
++#   DRIVERS (space-separated driver paths under libraries/ for `drivers`),
++#   DEV_DIR (a directory of development copies: a lane D library found there
++#   is taken from it instead of its working tree; libraries others link are
++#   developed this way, AGENTS.md).
++# Prints obligation totals; exits non-zero when any selected check fails.
++# No network, no Rust build, no git writes.
++set -uo pipefail
++
++here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++root="$(cd "$here/../../../.." && pwd)"
++libraries="$root/libraries"
++kamotsu="${KAMOTSU:-$root/target/head-d5d61bd/kamotsu}"
++python="${PYTHON:-/opt/homebrew/bin/python3.12}"
++work="${WORK:-$libraries/ivm_abi/target/lane-d}"
++seed="${SEED:-$work/seed}"
++export_dir="$work/${EXPORT_NAME:-export}"
++config_dir="$work/export-config"
++logs="$work/logs/${EXPORT_NAME:-export}"
++
++# Iroha lane libraries overlaid from their working trees when the export has them.
++iroha_lane=(norito iroha iroha_crypto iroha_data_model iroha_model_base iroha_primitives
++            iroha_sumeragi iroha_torii_shared iroha_version blake2 blake3 blst
++            iroha_executor_data_model)
++# Catalog libraries that the catalog integration lane overlays in place
++# because the Iroha lane's contract-model pins were recomputed over them
++# (libraries/iroha/INTEGRATION.md). Read from its closure-check.sh so the
++# list is kept in one place; the fallback is its list of 2026-12-19.
++integrated=($(sed -n 's/^integrated=(\(.*\))$/\1/p' "$libraries/iroha/conformance/closure-check.sh" 2>/dev/null))
++[ "${#integrated[@]}" -gt 0 ] || integrated=(base64 curve25519_dalek ed25519_dalek ghash polyval)
++# Lane D libraries added to the closure from their working trees.
++lane_d=(ivm_abi ivm iroha_core iroha_genesis iroha_json)
++# Conformance drivers of lane D, relative to libraries/ (selector `drivers`).
++drivers=(${DRIVERS:-iroha_core/conformance/multisig_state_key iroha_json/conformance/json_forms})
++# New iroha_config modules of lane D (copied into the iroha_config export).
++config_modules=(client_config alias_cache)
++
++# Every git command here only reads; never let one refresh an index (the
++# makoto main repository's index is shared with other sessions).
++export GIT_OPTIONAL_LOCKS=0
++
++fail() { echo "lane-d check: $*" >&2; exit 1; }
++[ -x "$kamotsu" ] || fail "no kamotsu at $kamotsu"
++[ -x "$python" ] || fail "no python at $python"
++mkdir -p "$logs"
++
++if [ -n "${DEV_DIR:-}" ]; then
++    case "$(cd "$DEV_DIR" 2>/dev/null && pwd)/" in
++        "$export_dir"/*|"$config_dir"/*) fail "DEV_DIR $DEV_DIR lies inside the closure $export_dir, which each run deletes";;
++    esac
++fi
++
++source_of() { # library: its development copy under DEV_DIR when there is one
++    if [ -n "${DEV_DIR:-}" ] && [ -d "$DEV_DIR/$1" ]; then echo "$DEV_DIR/$1"; else echo "$libraries/$1"; fi
++}
++
++overlay() { # library destination: the working tree (lane D's own libraries)
++    local src
++    src="$(source_of "$1")"
++    rsync -a --delete --exclude .git --exclude target --exclude Kamotsu.lock "$src/" "$2/$1/"
++    if [ "$src" != "$libraries/$1" ]; then
++        echo "   $1 development copy $src"
++    elif [ -d "$libraries/$1/.git" ]; then
++        local rev dirty
++        rev="$(git -C "$libraries/$1" rev-parse --short HEAD)"
++        dirty="$(git -C "$libraries/$1" status --porcelain | wc -l | tr -d ' ')"
++        echo "   $1 $rev working tree (uncommitted paths: $dirty)"
++    else
++        # A plain directory: no git command, which would reach the makoto
++        # main repository.
++        echo "   $1 plain directory"
++    fi
++}
++
++extract() { # repository revision destination: git archive to a file, then tar
++    # (a pipe can end with SIGPIPE, status 141, under pipefail).
++    local tarball
++    tarball="$(mktemp "$work/archive.XXXXXX")"
++    git -C "$1" archive --format=tar -o "$tarball" "$2" || { rm -f "$tarball"; fail "git archive $1 $2"; }
++    tar -x -f "$tarball" -C "$3" || { rm -f "$tarball"; fail "tar of $1 $2"; }
++    rm -f "$tarball"
++}
++
++committed() { # library destination: the tip of fix/native-check (HEAD without one)
++    if [ ! -d "$libraries/$1/.git" ]; then overlay "$1" "$2"; return; fi
++    local ref=HEAD
++    git -C "$libraries/$1" rev-parse --verify -q refs/heads/fix/native-check > /dev/null && ref=fix/native-check
++    rm -rf "$2/$1" && mkdir -p "$2/$1"
++    extract "$libraries/$1" "$ref" "$2/$1"
++    echo "   $1 $(git -C "$libraries/$1" rev-parse --short "$ref") committed ($ref)"
++}
++
++deps_of() { sed -n 's/^[a-z0-9_]* = { path = "\.\.\/\([a-z0-9_]*\)" }$/\1/p' "$1"; }
++
++obligations() { sed -n 's/.*proof replay accepted all \([0-9]*\) obligations.*/\1/p' "$1" | tail -1; }
++
++xdg_for() { # -> private cache directory, cloned from the seed on first use
++    local dir="$work/xdg-${XDG_NAME:-shared}"
++    if [ ! -d "$dir" ] && [ -d "$seed/kamotsu" ]; then
++        mkdir -p "$dir" && cp -c -R "$seed/kamotsu" "$dir/" 2>/dev/null || cp -R "$seed/kamotsu" "$dir/"
++    fi
++    mkdir -p "$dir"
++    echo "$dir"
++}
++
++check_package() { # name package-directory
++    local name="$1" package="$2" log="$logs/check-$1.log" n
++    echo "== check $name"
++    if ! XDG_CACHE_HOME="$(xdg_for "$name")" "$kamotsu" --package "$package" check > "$log" 2>&1; then
++        grep -E '^(error|warning)' "$log" | sort | uniq -c | sort -rn | head -40
++        echo "   FAILED (log: $log)"
++        return 1
++    fi
++    n="$(obligations "$log")"
++    grep 'check passed' "$log" | sed 's/^ */   /'
++    echo "   $name: ${n:-?} obligations"
++    return 0
++}
++
++# MODE=committed (default): no export. The lane D libraries from their
++# working trees, every library they reach from the tip of its fix/native-check
++# branch (as closure-check.sh --committed does for the iroha closure), plain
++# library directories from their working trees.
++apply_override() {
++    # Diagnosis only: OVERRIDE="lib=rev ..." replaces a library with another
++    # commit of its repository (for example aes at its catalog pin, or a
++    # dependency at the tip another lane's run saw).
++    for pair in ${OVERRIDE:-}; do
++        local lib="${pair%%=*}" rev="${pair#*=}"
++        rm -rf "$export_dir/$lib" && mkdir -p "$export_dir/$lib"
++        extract "$libraries/$lib" "$rev" "$export_dir/$lib"
++        echo "   $lib overridden with $rev (diagnosis)" | tee -a "$logs/closure-revisions.txt"
++    done
++}
++
++prepare_committed() {
++    rm -rf "$export_dir" && mkdir -p "$export_dir"
++    echo "== committed in-place closure"
++    : > "$logs/closure-revisions.txt"
++    for name in "${lane_d[@]}"; do
++        [ -d "$libraries/$name" ] || continue
++        overlay "$name" "$export_dir" | tee -a "$logs/closure-revisions.txt"
++    done
++    local added=1
++    while [ "$added" = 1 ]; do
++        added=0
++        for manifest in "$export_dir"/*/Kamotsu.toml; do
++            for dep in $(deps_of "$manifest"); do
++                if [ ! -d "$export_dir/$dep" ]; then
++                    [ -d "$libraries/$dep" ] || fail "$(basename "$(dirname "$manifest")") needs $dep, absent from libraries/"
++                    committed "$dep" "$export_dir" >> "$logs/closure-revisions.txt"
++                    added=1
++                fi
++            done
++        done
++    done
++    apply_override
++    echo "   $(ls "$export_dir" | wc -l | tr -d ' ') libraries (revisions: $logs/closure-revisions.txt)"
++    mkdir -p "$export_dir/lane_d_roots"
++}
++
++prepare_closure() {
++    if [ "${MODE:-committed}" = committed ]; then prepare_committed; return; fi
++    rm -rf "$export_dir"
++    echo "== export services closure of iroha"
++    "$python" -B "$libraries/checkout.py" --export-services iroha "$export_dir" > "$logs/export.log" 2>&1 \
++        || { tail -20 "$logs/export.log"; fail "export failed"; }
++    echo "== overlay Iroha lane libraries"
++    for name in "${iroha_lane[@]}" "${integrated[@]}"; do
++        if [ -d "$export_dir/$name" ]; then committed "$name" "$export_dir"; fi
++    done
++    echo "== add lane D libraries and missing dependencies"
++    for name in "${lane_d[@]}"; do
++        [ -d "$libraries/$name" ] || continue
++        overlay "$name" "$export_dir"
++    done
++    local added=1
++    while [ "$added" = 1 ]; do
++        added=0
++        for manifest in "$export_dir"/*/Kamotsu.toml; do
++            for dep in $(deps_of "$manifest"); do
++                if [ ! -d "$export_dir/$dep" ]; then
++                    [ -d "$libraries/$dep" ] || fail "$(basename "$(dirname "$manifest")") needs $dep, absent from libraries/"
++                    committed "$dep" "$export_dir"
++                    added=1
++                fi
++            done
++        done
++    done
++    apply_override
++    mkdir -p "$export_dir/lane_d_roots"
++}
++
++check_root() { # root
++    local name="$1" copy="$export_dir/lane_d_roots/$1"
++    [ -d "$here/roots/$name" ] || fail "no root $name"
++    rsync -a --delete --exclude target --exclude Kamotsu.lock "$here/roots/$name/" "$copy/"
++    check_package "$name" "$copy"
++}
++
++check_config() {
++    rm -rf "$config_dir"
++    echo "== export services closure of iroha_config"
++    "$python" -B "$libraries/checkout.py" --export-services iroha_config "$config_dir" > "$logs/export-config.log" 2>&1 \
++        || { tail -20 "$logs/export-config.log"; fail "iroha_config export failed"; }
++    local manifest="$config_dir/iroha_config/Kamotsu.toml" m
++    for m in "${config_modules[@]}"; do
++        [ -f "$libraries/iroha_config/src/$m.mkt" ] || continue
++        cp "$libraries/iroha_config/src/$m.mkt" "$libraries/iroha_config/src/$m.spec.mkt" "$config_dir/iroha_config/src/"
++        "$python" -B - "$manifest" "$m" <<'EOF'
++import re, sys
++path, module = sys.argv[1], sys.argv[2]
++text = open(path).read()
++match = re.search(r'^modules = \[(.*)\]$', text, re.M)
++names = [n.strip().strip('"') for n in match.group(1).split(',') if n.strip()]
++if module not in names:
++    names.append(module)
++    text = text[:match.start()] + 'modules = [' + ', '.join(f'"{n}"' for n in names) + ']' + text[match.end():]
++    open(path, 'w').write(text)
++EOF
++        echo "   iroha_config + $m"
++    done
++    check_package iroha_config "$config_dir/iroha_config"
++}
++
++# run_driver <path under libraries/>: copy the driver into the closure with
++# each dependency path pointed at the closure's copy of that library, then run
++# its compare.py, which builds it and compares its output with known answers.
++run_driver() {
++    local rel="$1" name copy log source
++    name="$(basename "$rel")"
++    source="$(source_of "${rel%%/*}")/${rel#*/}"
++    copy="$export_dir/lane_d_drivers/$name"
++    log="$logs/driver-$name.log"
++    echo "== conformance $rel"
++    rm -rf "$copy" && mkdir -p "$copy"
++    rsync -a --delete --exclude target --exclude Kamotsu.lock "$source/" "$copy/"
++    "$python" -B - "$source" "$copy" <<'EOF'
++import os, re, sys
++source, dest = (os.path.realpath(p) for p in sys.argv[1:3])
++manifest = os.path.join(dest, "Kamotsu.toml")
++text = open(manifest, encoding="utf-8").read()
++def rewrite(match):
++    name = os.path.basename(os.path.realpath(os.path.join(source, match.group(2))))
++    return f'{match.group(1)}"../../{name}"'
++# Only paths that leave the driver (`../...`) name a library; a path inside
++# the driver (a padding package, AGENTS.md mk_s128) is kept.
++open(manifest, "w", encoding="utf-8").write(re.sub(r'(path\s*=\s*)"(\.\.[^"]*)"', rewrite, text))
++EOF
++    if XDG_CACHE_HOME="$(xdg_for "$name")" "$python" -B "$source/compare.py" --package "$copy" --kamotsu "$kamotsu" > "$log" 2>&1; then
++        tail -1 "$log" | sed 's/^/   /'
++        return 0
++    fi
++    grep -E '^(error|MISMATCH|OBSERVED)|differ|Error' "$log" | head -30
++    echo "   FAILED (log: $log)"
++    return 1
++}
++
++selected=("$@")
++if [ ${#selected[@]} -eq 0 ]; then
++    selected=()
++    for dir in "$here"/roots/*/; do selected+=("$(basename "$dir")"); done
++    selected+=(iroha_json drivers iroha_config)
++fi
++
++status=0
++need_closure=0
++for name in "${selected[@]}"; do [ "$name" = iroha_config ] || need_closure=1; done
++[ "$need_closure" = 1 ] && prepare_closure
++for name in "${selected[@]}"; do
++    if [ "$name" = iroha_config ]; then
++        check_config || status=1
++    elif [ "$name" = drivers ]; then
++        for rel in "${drivers[@]}"; do run_driver "$rel" || status=1; done
++    elif [ "$name" = iroha_json ]; then
++        # A 0.2 library: checked directly, inside the closure.
++        check_package iroha_json "$export_dir/iroha_json" || status=1
++    else
++        check_root "$name" || status=1
++    fi
++done
++[ "$status" = 0 ] && echo "== all selected checks passed" || echo "== some checks failed"
++exit "$status"
+diff --git a/conformance/lane_d/roots/probe_iroha_core/Kamotsu.toml b/conformance/lane_d/roots/probe_iroha_core/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8b464d4dadda2e9e60a8253652cebf0bd04ae2b
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_iroha_core/Kamotsu.toml
+@@ -0,0 +1,27 @@
++[package]
++name = "probe_iroha_core"
++version = "0.1.0"
++edition = "2027"
++
++# A 0.2 root that calls public functions of iroha_core, so the library is
++# re-proved under makoto-linear/4. Run it through ../../check.sh, which copies
++# it into the export directory where ../../<library> resolves.
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++iroha_core = { path = "../../iroha_core" }
++
++[capabilities]
++io = true
+diff --git a/conformance/lane_d/roots/probe_iroha_core/src/main.mkt b/conformance/lane_d/roots/probe_iroha_core/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..273f49204c83ff0f43c0c0e934ae25fb98328cfe
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_iroha_core/src/main.mkt
+@@ -0,0 +1,80 @@
++// Calls public functions of iroha_core with fixed inputs. The output is not
++// compared; the purpose is the check of the linked library under linear/4.
++
++fn flag(b: bool)
++    uses io
++{
++    if b {
++        print_str("1");
++    } else {
++        print_str("0");
++    }
++}
++
++fn main()
++    uses io
++{
++    let zero = [0u8; 256];
++    let mut claims = [0u8; 960];
++    let field = b"world.smart_contract_state";
++
++    // asset_rows, world_snapshot
++    let schema = asset_rows::baseline_schema();
++    flag(schema[0] == 0xbe);
++    let r1 = asset_rows::initial_executor(&mut claims, 0);
++    flag(r1);
++    let hash = world_snapshot::value_hash(&zero, 0, 16);
++    let r2 = hash;
++    flag(match r2 { Some(_) => true, None => false });
++    let r3 = world_snapshot::claim(&mut claims, 1, &field, [1u8; 32], None);
++    flag(r3);
++    let r4 = world_snapshot::present(&mut claims, 2, &field, [2u8; 32]);
++    flag(r4);
++    let r5 = world_snapshot::table_count(&mut claims, 3, &field, 0);
++    flag(r5);
++    let r6 = world_snapshot::cell(&mut claims, 4, &field, [3u8; 32]);
++    flag(r6);
++    flag(world_snapshot::verify(&zero, 256, schema, [0u8; 32], &claims, 5));
++
++    // kura, fee_supply, issuer_policy, root_fee_policy, supply_custody
++    let r7 = kura::marker(&zero, 256);
++    flag(match r7 { Some(_) => true, None => false });
++    let r8 = kura::resident_index(&zero);
++    flag(match r8 { Some(_) => true, None => false });
++    let r9 = fee_supply::opening(&zero, 256, [0u8; 16]);
++    flag(match r9 { Some(_) => true, None => false });
++    let r10 = issuer_policy::permits_unbound_transfer(&zero, 256);
++    flag(match r10 { Some(_) => true, None => false });
++    let r11 = root_fee_policy::claim(&zero, 256, &mut claims, 0);
++    flag(match r11 { Some(_) => true, None => false });
++    let r12 = root_fee_policy::ordinary_custody(&zero, 256, &mut claims, 0);
++    flag(r12);
++    flag(supply_custody::keys_proven(&zero, 256, [0u8; 32], &zero, 256));
++
++    // proof_registry, release_confidential, grant_history
++    let r13 = proof_registry::read(&zero, 256);
++    flag(match r13 { Some(_) => true, None => false });
++    let zk = release_confidential::default_zk();
++    flag(zk[0] == 0);
++    let g = release_confidential::genesis();
++    flag(g[0] == 0);
++    let r14 = release_confidential::rules_version();
++    flag(r14 == 0);
++    let found = grant_history::empty();
++    let mut out = [0u8; 256];
++    let arena = [0u8; 64];
++    let r15 = grant_history::finish(&found, &arena, &mut out);
++    flag(match r15 { Some(_) => true, None => false });
++
++    // multisig_state_key (lane D, item 18)
++    let world_schema = multisig_state_key::native_world_schema_hash_v1();
++    flag(world_schema[0] == schema[0]);
++    let mut key = [0u8; 256];
++    let r16 = multisig_state_key::terminal_execution([1u8; 32], &zero, 0, 64, [2u8; 32], &mut key);
++    flag(match r16 { Some(_) => true, None => false });
++    let r17 = multisig_state_key::approval_outcome([1u8; 32], &zero, 0, 64, [2u8; 32], &mut key);
++    flag(match r17 { Some(_) => true, None => false });
++    let r18 = multisig_state_key::world_key(&key);
++    flag(match r18 { Some(_) => true, None => false });
++    println();
++}
+diff --git a/conformance/lane_d/roots/probe_iroha_genesis/Kamotsu.toml b/conformance/lane_d/roots/probe_iroha_genesis/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..31522b60ce660e14e769bd833bc61ed0252b10fb
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_iroha_genesis/Kamotsu.toml
+@@ -0,0 +1,27 @@
++[package]
++name = "probe_iroha_genesis"
++version = "0.1.0"
++edition = "2027"
++
++# A 0.2 root that calls public functions of iroha_genesis, so the library is
++# re-proved under makoto-linear/4. Run it through ../../check.sh, which copies
++# it into the export directory where ../../<library> resolves.
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++iroha_genesis = { path = "../../iroha_genesis" }
++
++[capabilities]
++io = true
+diff --git a/conformance/lane_d/roots/probe_iroha_genesis/src/main.mkt b/conformance/lane_d/roots/probe_iroha_genesis/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..35eef909de326ac4c5ddb703e9ea61c14aae7811
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_iroha_genesis/src/main.mkt
+@@ -0,0 +1,35 @@
++// Calls public functions of iroha_genesis with fixed inputs. The output is not
++// compared; the purpose is the check of the linked library under linear/4.
++
++use payload::Span;
++
++fn flag(b: bool)
++    uses io
++{
++    if b {
++        print_str("1");
++    } else {
++        print_str("0");
++    }
++}
++
++fn main()
++    uses io
++{
++    let zero = [0u8; 256];
++    let mut out = [0u8; 8192];
++    let r1 = genesis_roster::read(&zero, 256, [0u8; 32]);
++    flag(match r1 { Some(_) => true, None => false });
++    let r2 = genesis_roster::read_issued(&zero, 256, [0u8; 32], [0u8; 32]);
++    flag(match r2 { Some(_) => true, None => false });
++    let r3 = genesis_fees::original(&zero, 256, [0u8; 32], [0u8; 32]);
++    flag(match r3 { Some(_) => true, None => false });
++    let r4 = genesis_fees::global(&zero, 256, [0u8; 32], [0u8; 32], 753, &mut out);
++    flag(match r4 { Some(_) => true, None => false });
++    let r5 = genesis_fees::policy(&zero, Span { start: 0, end: 16 }, 753, &mut out);
++    flag(match r5 { Some(_) => true, None => false });
++    // signed_genesis (lane D, item 18)
++    let r6 = signed_genesis::decode(&zero, 256);
++    flag(match r6 { Some(_) => true, None => false });
++    println();
++}
+diff --git a/conformance/lane_d/roots/probe_ivm/Kamotsu.toml b/conformance/lane_d/roots/probe_ivm/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfa1206f54e8548d98926bdb10c2d0ca474f2001
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_ivm/Kamotsu.toml
+@@ -0,0 +1,27 @@
++[package]
++name = "probe_ivm"
++version = "0.1.0"
++edition = "2027"
++
++# A 0.2 root that calls public functions of ivm, so the library is
++# re-proved under makoto-linear/4. Run it through ../../check.sh, which copies
++# it into the export directory where ../../<library> resolves.
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++ivm = { path = "../../ivm" }
++
++[capabilities]
++io = true
+diff --git a/conformance/lane_d/roots/probe_ivm/src/main.mkt b/conformance/lane_d/roots/probe_ivm/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..55606dd7962638ed5102390dbbf6d029046024e1
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_ivm/src/main.mkt
+@@ -0,0 +1,37 @@
++// Calls public functions of ivm with fixed inputs. The output is not
++// compared; the purpose is the check of the linked library under linear/4.
++
++fn flag(b: bool)
++    uses io
++{
++    if b {
++        print_str("1");
++    } else {
++        print_str("0");
++    }
++}
++
++fn main()
++    uses io
++{
++    let zero = [0u8; 256];
++    let mut registers = [0u64; 256];
++    flag(baseline_host::int_constructor(0));
++    flag(crypto_instructions::handles(0));
++    flag(digest_syscall::handles(0));
++    let r1 = digest_syscall::apply(0, &zero, 0, 16);
++    flag(match r1 { Some(_) => true, None => false });
++    let r2 = public_scalar::operands(0);
++    flag(match r2 { Some(_) => true, None => false });
++    let r3 = public_scalar::calculate(0, 1, 2, 3);
++    flag(match r3 { Some(_) => true, None => false });
++    let r4 = signature_syscall::instruction_scheme(0);
++    flag(r4 == 0);
++    flag(value_syscall::handles(0));
++    flag(vector_instructions::handles(0x84));
++    let mut length: usize = 0;
++    let fault = vector_instructions::apply(0, true, &mut length, &mut registers);
++    let mut machine = baseline_run::start(1000);
++    let stop = baseline_run::run(&zero, 256, &mut machine, 100, 10);
++    println();
++}
+diff --git a/conformance/lane_d/roots/probe_ivm_abi/Kamotsu.toml b/conformance/lane_d/roots/probe_ivm_abi/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..086dd9d4023c1810f3131d8294750ef5f0cd4372
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_ivm_abi/Kamotsu.toml
+@@ -0,0 +1,27 @@
++[package]
++name = "probe_ivm_abi"
++version = "0.1.0"
++edition = "2027"
++
++# A 0.2 root that calls every public function of ivm_abi, so the library is
++# re-proved under makoto-linear/4. Run it through ../../check.sh, which copies
++# it into the export directory where ../../<library> resolves.
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++ivm_abi = { path = "../../ivm_abi" }
++
++[capabilities]
++io = true
+diff --git a/conformance/lane_d/roots/probe_ivm_abi/src/main.mkt b/conformance/lane_d/roots/probe_ivm_abi/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..80bf5926a74f6e4c77eebc6b7346830cf451d6e8
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_ivm_abi/src/main.mkt
+@@ -0,0 +1,67 @@
++// Calls every public function of ivm_abi with fixed inputs. The output is not
++// compared; the purpose is the check of the linked library under linear/4.
++
++use pointer_abi::Kind;
++use program_header::CycleStatus;
++use program_header::Header;
++use program_header::Metadata;
++use program_header::Profile;
++use program_header::Status;
++
++fn flag(b: bool)
++    uses io
++{
++    if b {
++        print_str("1");
++    } else {
++        print_str("0");
++    }
++}
++
++fn main()
++    uses io
++{
++    let zero = [0u8; 64];
++    let mut out = [0u8; 128];
++
++    // baseline_surface
++    flag(baseline_surface::allows(0, false));
++    let auth = baseline_surface::authenticate(&zero, &zero, &zero);
++    let r1 = auth;
++    flag(match r1 { Some(_) => true, None => false });
++
++    // pointer_abi
++    let id = pointer_abi::type_id(Kind::Name);
++    let kind = pointer_abi::from_id(id);
++    let r2 = kind;
++    flag(match r2 { Some(_) => true, None => false });
++    flag(pointer_abi::allowed(Profile::BaselineAbiV1, Kind::Blob));
++    let r3 = pointer_abi::open(&zero, 64);
++    flag(match r3 { Some(_) => true, None => false });
++    let r4 = pointer_abi::open_range(&zero, 0, 64);
++    flag(match r4 { Some(_) => true, None => false });
++    let written = pointer_abi::encode(Kind::Blob, &zero, 8, &mut out);
++    let r5 = written;
++    flag(match r5 { Some(_) => true, None => false });
++
++    // program_header
++    let hash = program_header::abi_hash(Profile::BaselineAbiV1);
++    flag(hash[0] == 0);
++    let metadata = Metadata { major: 1, minor: 0, mode: 0, cycles: 1000, abi_version: 1 };
++    let mut header = Header {
++        metadata: metadata,
++        header_len: 0,
++        vector_length: 0,
++        declares_contract: false,
++    };
++    let status = program_header::inspect(Profile::BaselineAbiV1, &zero, 64, &mut header);
++    flag(match status { Status::Valid => true, _ => false });
++    let encoded = program_header::encode(Profile::BaselineAbiV1, metadata, 0, &mut out);
++    let r6 = encoded;
++    flag(match r6 { Some(_) => true, None => false });
++    let policy = program_header::baseline_header_policy(metadata, 0);
++    flag(match policy { Status::Valid => true, _ => false });
++    let cycles = program_header::baseline_cycle_limits(1000, 2000, 3000);
++    flag(match cycles { CycleStatus::Valid => true, _ => false });
++    println();
++}
+diff --git a/conformance/lane_d/roots/probe_signed_genesis/Kamotsu.toml b/conformance/lane_d/roots/probe_signed_genesis/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..101ce144a20cadcdc17bb219902e9d6d06217ee1
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_signed_genesis/Kamotsu.toml
+@@ -0,0 +1,27 @@
++[package]
++name = "probe_signed_genesis"
++version = "0.1.0"
++edition = "2027"
++
++# A 0.2 root that calls public functions of iroha_genesis, so the library is
++# re-proved under makoto-linear/4. Run it through ../../check.sh, which copies
++# it into the export directory where ../../<library> resolves.
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++iroha_genesis = { path = "../../iroha_genesis" }
++
++[capabilities]
++io = true
+diff --git a/conformance/lane_d/roots/probe_signed_genesis/src/main.mkt b/conformance/lane_d/roots/probe_signed_genesis/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea9cba7843d5e66d9fa8144d16104f0f515d26ea
+--- /dev/null
++++ b/conformance/lane_d/roots/probe_signed_genesis/src/main.mkt
+@@ -0,0 +1,17 @@
++// Calls only iroha_genesis::signed_genesis (lane D, item 18), so that the
++// check covers that module and what it reaches, not the rest of the library.
++
++fn main()
++    uses io
++{
++    let zero = [0u8; 256];
++    let r = signed_genesis::decode(&zero, 256);
++    match r {
++        Some(_) => {
++            print_str("1\n");
++        },
++        None => {
++            print_str("0\n");
++        },
++    }
++}

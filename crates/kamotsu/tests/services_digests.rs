@@ -7,8 +7,9 @@
 //! field in canonical Core) would change a digest, and with it every goal id, lock and
 //! certificate of an existing 0.1 program.
 //!
-//! The `libraries/norito` digest belongs to the revision that `libraries/sources.toml` pins.
+//! The `libraries/norito` digest belongs to the 0.1 revision in `libraries/export-sources.toml`.
 //! The front end at commit d24bec58, which predates the 0.2 lanes, prints it for that revision.
+//! The checkout itself has moved to 0.2, so the test reads that revision from its Git objects.
 //!
 //! The test runs today and must keep passing as the 0.2 lanes merge.
 //!
@@ -23,7 +24,9 @@
 
 mod common;
 
-use common::repo;
+use common::{repo, Dir};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// (package directory relative to the repository, Core digest from the 0.1 front end).
 const GOLDEN: [(&str, &str); 8] = [
@@ -34,11 +37,32 @@ const GOLDEN: [(&str, &str); 8] = [
     ("examples/codec", "sha256:cf2d7c6d95f0334413195cbc263fe16302907601093a459ea49ab981dffa5f14"),
     ("examples/divrem", "sha256:ac9cc4afc882e4e4e8cc0a3a03a94ef16cc290e63f0e199b86cb42df5262ddf3"),
     ("examples/ledger", "sha256:e3be64a38f354d8a53da8ec4aef573bad1f461b641f4ae280072c4a220bad22c"),
-    ("libraries/norito", "sha256:f578fa16548253868a9e55483144320685cb8c29185eaa7d3a96c55f2ba6c79b"),
+    ("libraries/norito", "sha256:a0aa3f8f352d27727e5e5afbdad55e25302023a732207da126815bd6f5ca36eb"),
 ];
 
+/// Export Norito and the libraries it links at their 0.1 revisions.
+fn norito_01(root: &Path) -> PathBuf {
+    let libraries = repo().join("libraries");
+    let pins: toml::Value = std::fs::read_to_string(libraries.join("export-sources.toml")).unwrap().parse().unwrap();
+    for name in ["norito", "sha2", "simdutf8"] {
+        let (dest, tar) = (root.join(name), root.join(format!("{name}.tar")));
+        std::fs::create_dir(&dest).unwrap();
+        let archived = Command::new("git").arg("-C").arg(libraries.join(name))
+            .args(["archive", "--format=tar", "--output"]).arg(&tar)
+            .arg(pins["libraries"][name]["revision"].as_str().unwrap()).status().unwrap();
+        assert!(archived.success(), "{name} lacks its 0.1 revision (run `libraries/checkout.py`)");
+        assert!(Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(&dest).status().unwrap().success());
+    }
+    root.join("norito")
+}
+
+fn package_dir(dir: &str, scratch: &Dir) -> PathBuf {
+    if dir == "libraries/norito" { norito_01(scratch.path()) } else { repo().join(dir) }
+}
+
 fn digest_of(dir: &str) -> String {
-    let path = repo().join(dir);
+    let scratch = Dir::new("norito-01");
+    let path = package_dir(dir, &scratch);
     assert!(path.join("Kamotsu.toml").is_file(), "{dir} is missing (libraries/ is checked out by `libraries/checkout.py`)");
     let pkg = kamotsu::load(&path).unwrap_or_else(|e| panic!("{dir}: {:?}", e.diagnostics.iter().map(|d| format!("{} {}", d.code, d.message)).collect::<Vec<_>>()));
     pkg.program().digest().expect("canonical Core").to_string()
@@ -61,7 +85,8 @@ fn s2_22_the_01_suite_keeps_its_core_digests() {
 #[test]
 fn s2_22_the_01_suite_keeps_its_01_manifests() {
     for (dir, _) in GOLDEN {
-        let manifest = std::fs::read_to_string(repo().join(dir).join("Kamotsu.toml")).unwrap();
+        let scratch = Dir::new("norito-01-manifest");
+        let manifest = std::fs::read_to_string(package_dir(dir, &scratch).join("Kamotsu.toml")).unwrap();
         assert!(manifest.contains("makoto = \"0.1.0\""), "{dir}: the 0.1 suite must keep its 0.1.0 manifest");
     }
 }

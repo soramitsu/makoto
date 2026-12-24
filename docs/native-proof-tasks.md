@@ -27,7 +27,7 @@ All four examples agreed with the interpreter in native checked, ASan and
 TSan runs. Independent verification accepted the unreviewed library release.
 A clean locked rebuild reproduced its artifact, lock, Ofuda and all 18
 evidence objects byte for byte. The seven acceptance fixtures retained
-317 of 317 goals and the Norito library pinned in `libraries/sources.toml`
+317 of 317 goals and the Norito library pinned in `libraries/export-sources.toml`
 retained 2,804 of 2,804. The goal IDs and statement digests for both
 corpora matched the previous compiler in order. Both historical signed
 Norito release tests passed, including independent verification, locked
@@ -1118,7 +1118,7 @@ timeout reopened one. A changed backend literal failed generation with
 All 36 native proof regressions passed, including the seven acceptance
 fixtures and the two signed Norito releases with 2,747 and 2,804 goals.
 Separately, `git archive` at each Norito, SHA-2 and simdutf8 revision
-from `libraries/sources.toml` gave 2,804/2,804 on the pinned library.
+from `libraries/export-sources.toml` gave 2,804/2,804 on the pinned library.
 The [independent reader](../formal/lean/audit/NativeProof/evidence_read.py)
 matched 724 controls. The decoder checked 712 inputs and 79 replay
 mutations. The wire audit checked 550 controls and 133 encodings.
@@ -4490,7 +4490,7 @@ release stages still need a complete run together on one frozen revision.
 | Package | Source obligations replayed | Release evidence or first blocker |
 | --- | ---: | --- |
 | Original seven 0.1 examples | 317/317 | All ordered IDs and statuses matched the previous compiler. Independent verification and locked executable rebuilds passed. |
-| Signed Norito at the revisions in `libraries/sources.toml` | 2,804/2,804 | All ordered IDs and statuses matched. Both historical release suites also passed with their own SHA-2 revisions, covering 2,747 and 2,804 goals respectively. |
+| Signed Norito at the revisions in `libraries/export-sources.toml` | 2,804/2,804 | All ordered IDs and statuses matched. Both historical release suites also passed with their own SHA-2 revisions, covering 2,747 and 2,804 goals respectively. |
 | [fees](../examples/0.2/fees) | 151/151 | The expanded per-charge waiver fixture passed interpreted and sanitized native tests. A clean locked rebuild reproduced 154 files including the lock. The earlier 139-goal fixture reproduced 142 files. Computing the product in `u64` reopened the overflow goal. |
 | [settlement](../examples/0.2/settlement) | 6/6 | A clean locked rebuild reproduced nine files. An off-by-one assertion blocked release. The verifier rejected zeroed weights even after the certificate and evidence digests were recomputed. |
 | [split](../examples/0.2/split) | 394/394 | Previously 235/252. All 170 previously proved obligations among 176 retained IDs still replay. A fresh locked rebuild matched 396 release files and the lock. All 16 seeds, native tests, ASan and TSan passed. Extending the first loan by one reopened the disjointness goal. |
@@ -14555,19 +14555,19 @@ done
 "$k" --package libraries/norito proof-coverage --report "$out/norito.json"
 ```
 
-To measure the current Norito library pin while a library checkout has local edits,
-export every dependency at the revision in the manifest. Keep all three
+To measure the signed Norito 0.1 library, whose checkout has moved to Makoto 0.2,
+export every dependency at the revision in `libraries/export-sources.toml`. Keep all three
 directories as siblings so the package resolves its normal path dependencies.
 
 ```sh
 work=$(mktemp -d)
 for p in sha2 simdutf8 norito; do
-  rev=$(python3 -c 'import sys,tomllib; print(tomllib.load(open("libraries/sources.toml","rb"))["libraries"][sys.argv[1]]["revision"])' "$p")
+  rev=$(python3 -c 'import sys,tomllib; print(tomllib.load(open("libraries/export-sources.toml","rb"))["libraries"][sys.argv[1]]["revision"])' "$p")
   mkdir "$work/$p"
   git -C "libraries/$p" archive "$rev" | tar -x -C "$work/$p" || exit
 done
 ELAN_HOME="$work/absent-elan" PATH=/usr/bin:/bin KAMOTSU_EVIDENCE_CACHE=off \
-  "$k" --package "$work/norito" proof-coverage --report "$out/norito-current.json"
+  "$k" --package "$work/norito" proof-coverage --report "$out/norito-signed.json"
 ```
 
 To verify a release from a separate process, use the supported executable host and a

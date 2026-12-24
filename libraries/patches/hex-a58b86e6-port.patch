@@ -1,0 +1,423 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b205fb89cd304dfe46e7cc4342c042ec16493802
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,87 @@
++# hex: native-check port notes
++
++Pin `843b01fb`. Branch `fix/native-check`. First commit applies
++`../patches/hex-843b01fb-proofs.patch`. Cumulative diff:
++`../patches/hex-843b01fb-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package hex/conformance/linear4_root check` | passed 2026-12-19: 258 obligations (makoto-linear/4), 11 functions, 5 spec functions, 3 lemmas, 6 examples |
++| native | `$K --package hex/conformance/linear4_root test --native` | 10 of 10 tests and examples of hex agree with the interpreter, 0 disagree |
++| Python conformance | `/opt/homebrew/bin/python3.12 -B hex/conformance/python_compare.py` | 19,305 calls agree with Python 3.12.16 `binascii`, 0 mismatches (2026-12-19) |
++| standalone | `$K --package hex check` | refused since 2026-12-19: `error[U0009]: contract cases and models require rules 2` (by design, see below) |
++
++Since 2026-12-19 `decode` carries the linked services contract model of the
++Iroha closure, `#[contract_model("sha256:bf4dcd6c…")]`, exactly as
++`checkout.py --export-services iroha` attaches it (the reviewed pin in
++`studies/host-callers/contracts/models.tsv` matches this code, so nothing
++was re-pinned). The Iroha libraries' tests (`certified_outputs`,
++`transfer_input`) need it: without it the in-place iroha root leaves twelve
++assertions open (`libraries/iroha/INTEGRATION.md`). A contract model needs
++rules 2, so hex is now checked through the 0.2 root in
++`conformance/linear4_root` (calls every public function with unconstrained
++arguments; its `test --native` runs all of hex's tests and examples), the
++same way `k256` and `sm2` are. A 0.1 root that links hex in place now refuses
++with U0009: `libraries/conformance/codecs` (0.1, tracked in the makoto
++repository) is the only one, and it already failed before this change
++(open `adler2::update` obligations at the adler2 pin); 0.2 roots (services,
++`REVIEW/crypto/linear4_root`) are unaffected. Before 2026-12-19: standalone check passed with 255
++obligations (makoto-linear/3).
++
++At the pin, `check` failed on the test asserts. The catalog patch fixes it.
++The package stays at `makoto = "0.1.0"` because 0.1 catalog packages depend
++on it (`iroha_data_model`; `percent_encoding` no longer does after its
++own port). A 0.2 root must write
++`use hex::LetterCase;` and then `LetterCase::Lower`: the path
++`hex::LetterCase::Lower` is refused in 0.2 (E0224, nested modules).
++
++## Public API
++
++* `encode(input, output, case) -> bool`: exactly sized output
++  (`2 * input.len()`), otherwise `false` with `output` unchanged.
++* `decode(input, output) -> Option<DecodeError>`: Rust hex 0.4
++  `decode_to_slice` semantics. Odd length first, then wrong output size
++  (both with `offset == input.len()` and `output` unchanged), else the
++  offset of the first non-hex byte, with the complete pairs before it
++  written. Accepts either letter case.
++* `first_uppercase(input) -> Option<usize>` (new): the first `A`..`F`, or
++  `None`.
++
++## What changed against the pin and why
++
++* Catalog patch (first commit): contracts for `nibble` and the digit
++  helper, loop invariants, round-trip lemmas and examples.
++* `first_uppercase`: the middleware decodes with data-encoding `HEXLOWER`,
++  which refuses uppercase, at `niue-core/src/native_browser_http.rs:68` and
++  `niue-fi-core/backend/src/native_browser_http.rs:93` (and a test in
++  `niue-core/src/store_kagemusha_issuer.rs:287`). A port refuses when
++  `first_uppercase(x) != None` and then calls `decode`, which accepts
++  exactly the strings `HEXLOWER` accepts. Error positions are not
++  compared: both call sites map every error to one `invalid()` response.
++  The three `hex::decode` sites (mixed case) use `decode` directly. With 2
++  examples and a test.
++* `conformance/python_compare.py` and `conformance/python_client/`.
++
++## Conformance
++
++`conformance/python_compare.py` builds a checked native 0.2 client in a
++temporary directory and compares results, error kinds and offsets and every
++byte of the destination window (plus guard bytes) with Python 3.12
++`binascii.hexlify`/`unhexlify`: every input length 0 to 300 in lowercase,
++uppercase and mixed case at exact, short and long capacities, truncated and
++random strings, all 256 substitutions at each position of six strings,
++inserted separators, `0x` prefixes and NUL bytes, 4,096 random strings
++over hex and non-hex alphabets, and `first_uppercase` on hex strings of
++every length 0 to 300 with and without an inserted uppercase letter and on
++every single byte. Counts: decode 1,738 ok, 8,912 invalid digit, 3,178
++wrong length, 2,560 odd length; encode 602 ok, 1,202 refused;
++`first_uppercase` 551 none, 562 found.
++
++## Missing compared with Rust hex 0.4
++
++`Vec`/`String` helpers (`hex::encode` returning `String`), the `FromHex`/
++`ToHex` traits and serde support. Callers supply buffers.
+diff --git a/conformance/linear4_root/Kamotsu.toml b/conformance/linear4_root/Kamotsu.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..52e212fe3bb8abb570eb9a67f13ad5aca13e6f5d
+--- /dev/null
++++ b/conformance/linear4_root/Kamotsu.toml
+@@ -0,0 +1,27 @@
++# A Makoto 0.2 root over hex. Since hex::decode carries the linked services
++# contract model, hex refuses a standalone 0.1 check (U0009: contract models
++# need rules 2); `check` and `test --native` of this root prove hex under
++# makoto-linear/4 and run its tests and examples.
++[package]
++name = "hex_linear4_root"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++hex = { path = "../.." }
+diff --git a/conformance/linear4_root/src/main.mkt b/conformance/linear4_root/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..945d92cf12547cb724815e8e7ee31e4acd425db9
+--- /dev/null
++++ b/conformance/linear4_root/src/main.mkt
+@@ -0,0 +1,31 @@
++// Calls every public function of hex with unconstrained arguments, so the
++// checker re-proves each callee obligation under makoto-linear/4 for every
++// length (a root that never calls hex would only replay its 0.1 goals).
++
++use hex::LetterCase;
++
++fn call_hex(input: &[u8], out: &mut [u8], upper: bool) -> u64 {
++    let mut hits: u64 = 0;
++    let case = if upper { LetterCase::Upper } else { LetterCase::Lower };
++    let ok = hex::encode(&input, &mut out, case);
++    if ok { hits += 1; }
++    let err = hex::decode(&input, &mut out);
++    if err == None { hits += 1; }
++    let up = hex::first_uppercase(&input);
++    if up == None { hits += 1; }
++    hits
++}
++
++fn main()
++    uses io
++{
++    let raw = [0u8, 15, 16, 171, 255];
++    let mut text = [0u8; 10];
++    let mut back = [0u8; 5];
++    let a = call_hex(&raw, &mut text, false);
++    let b = call_hex(&text, &mut back, true);
++    print_uint(a);
++    print_str(" ");
++    print_uint(b);
++    println();
++}
+diff --git a/conformance/python_client/src/main.mkt b/conformance/python_client/src/main.mkt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c707296a65321387172c58b15ec63877bc8ca26
+--- /dev/null
++++ b/conformance/python_client/src/main.mkt
+@@ -0,0 +1,82 @@
++// Reads requests on standard input and writes each result and the whole
++// destination window, so that the runner can compare every byte.
++use hex::ErrorKind;
++use hex::LetterCase;
++
++fn byte() -> u8
++    uses io
++{
++    match read_byte() { Some(v) => v, None => 0 }
++}
++
++fn word() -> usize
++    uses io
++{
++    let a = byte();
++    let b = byte();
++    (a as usize) + (b as usize) * 256
++}
++
++// Request: operation (0 encode lowercase, 1 encode uppercase, 2 decode,
++// 3 first uppercase letter),
++// input length, output capacity, input bytes. Response: the result line,
++// then the output slice with one guard byte on each side.
++fn probe()
++    uses io
++{
++    let kind = byte();
++    let n = word();
++    let cap = word();
++    if n > 1024 || cap > 1024 { return; }
++    let mut input = [0u8; 1024];
++    let mut out = [181u8; 1026];
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        input[i] = byte();
++        i += 1;
++    }
++    if kind == 3 {
++        match hex::first_uppercase(&input[0..n]) {
++            Some(k) => { print_uint(k as u64); },
++            None => { print_str("-"); },
++        }
++    } else if kind < 2 {
++        let case = if kind == 0 { LetterCase::Lower } else { LetterCase::Upper };
++        let ok = hex::encode(&input[0..n], &mut out[1..cap + 1], case);
++        if ok { print_str("ok"); } else { print_str("-"); }
++    } else {
++        let r = hex::decode(&input[0..n], &mut out[1..cap + 1]);
++        match r {
++            None => { print_str("ok"); },
++            Some(e) => {
++                if e.kind == ErrorKind::OddLength {
++                    print_str("odd ");
++                } else if e.kind == ErrorKind::OutputLength {
++                    print_str("length ");
++                } else {
++                    print_str("digit ");
++                }
++                print_uint(e.offset as u64);
++            },
++        }
++    }
++    println();
++    print_bytes(&out[0..cap + 2]);
++}
++
++fn main()
++    uses io
++{
++    let n = word();
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        probe();
++        i += 1;
++    }
++}
+diff --git a/conformance/python_compare.py b/conformance/python_compare.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcdc73e969dd360485428a49918675b247bfde24
+--- /dev/null
++++ b/conformance/python_compare.py
+@@ -0,0 +1,166 @@
++"""Compare the Makoto hex library with Python 3.12's binascii module.
++
++Builds the checked native client under python_client/ in a temporary directory and
++feeds it every input length from 0 to 300 in both letter cases, mixed-case
++input, the first uppercase letter of hex strings and every single byte, all 256 substitutions at each position of short strings, odd lengths,
++wrong output sizes and random bytes.
++
++Rust hex 0.4 decode_to_slice semantics: an odd input length is refused
++first, then an output of the wrong size, both with the destination
++unchanged. Otherwise the first byte that is not a hexadecimal digit is
++reported, with the complete pairs before it already written.
++"""
++
++import argparse
++import binascii
++from collections import Counter
++from itertools import islice
++import os
++from pathlib import Path
++import random
++import shutil
++import string
++import struct
++import subprocess
++import sys
++import tempfile
++
++HERE = Path(__file__).resolve().parent
++LIBRARY = HERE.parent
++DEFAULT_KAMOTSU = LIBRARY.parents[1] / "target/head-d5d61bd/kamotsu"
++GUARD = 181
++DIGITS = set(string.hexdigits.encode())
++
++
++def cases(rng):
++    """Yield (operation, data, capacity); operation 0/1 encode, 2 decode."""
++    for n in range(301):
++        raw = rng.randbytes(n)
++        for op in (0, 1):
++            for cap in sorted({2 * n - 1, 2 * n, 2 * n + 1}):
++                if cap >= 0:
++                    yield op, raw, cap
++        lower = binascii.hexlify(raw)
++        mixed = bytes(c if rng.random() < 0.5 else bytes([c]).upper()[0] for c in lower)
++        for text in (lower, lower.upper(), mixed):
++            for cap in sorted({n - 1, n, n + 1}):
++                if cap >= 0:
++                    yield 2, text, cap
++        yield 2, lower[:-1], n
++        yield 2, rng.randbytes(2 * n), n
++    for text in (b"", b"00", b"ff", b"0aF9", b"deadBEEF", binascii.hexlify(rng.randbytes(9))):
++        for i in range(len(text)):
++            for b in range(256):
++                yield 2, text[:i] + bytes([b]) + text[i + 1:], len(text) // 2
++        for i in range(len(text) + 1):
++            for token in (b" ", b"\n", b"g", b"G", b"0x", b"-", b"\0"):
++                corrupted = text[:i] + token + text[i:]
++                yield 2, corrupted, len(corrupted) // 2
++    for n in range(301):
++        text = binascii.hexlify(rng.randbytes(n // 2 + 1))[:n]
++        yield 3, text, 0
++        if n:
++            k = rng.randrange(n)
++            yield 3, text[:k] + bytes([rng.choice(b"ABCDEF")]) + text[k + 1:], 0
++    for b in range(256):
++        yield 3, bytes([b]), 0
++        yield 3, b"0a" + bytes([b]) + b"F", 0
++    for _ in range(4096):
++        n = rng.randrange(301)
++        text = bytes(rng.choice(b"0123456789abcdefABCDEF" if rng.random() < 0.9 else b"0123456789abcdefgxyz \n")
++                     for _ in range(n))
++        yield 2, text, rng.choice((n // 2, n // 2 + 1, max(n // 2 - 1, 0)))
++
++
++def expected_response(op, data, cap):
++    window = bytearray([GUARD]) * (cap + 2)
++    if op == 3:
++        first = next((i for i, c in enumerate(data) if c in b"ABCDEF"), None)
++        return ("lowercase" if first is None else "uppercase",
++                (b"-" if first is None else b"%d" % first) + b"\n" + bytes(window))
++    if op < 2:
++        if cap != 2 * len(data):
++            return "refused", b"-\n" + bytes(window)
++        text = binascii.hexlify(data)
++        text = text.upper() if op == 1 else text
++        window[1:1 + len(text)] = text
++        return "ok", b"ok\n" + bytes(window)
++    if len(data) % 2:
++        return "odd", b"odd %d\n" % len(data) + bytes(window)
++    if len(data) // 2 != cap:
++        return "length", b"length %d\n" % len(data) + bytes(window)
++    bad = next((i for i, c in enumerate(data) if c not in DIGITS), None)
++    if bad is None:
++        raw = binascii.unhexlify(data)
++        window[1:1 + len(raw)] = raw
++        return "ok", b"ok\n" + bytes(window)
++    try:
++        binascii.unhexlify(data)
++        raise SystemExit(f"binascii accepted {data!r}")
++    except binascii.Error:
++        pass
++    prefix = binascii.unhexlify(data[:bad - bad % 2])
++    window[1:1 + len(prefix)] = prefix
++    return "digit", b"digit %d\n" % bad + bytes(window)
++
++
++def build(kamotsu, work):
++    package = work / "client"
++    shutil.copytree(HERE / "python_client" / "src", package / "src")
++    dependency = os.path.relpath(LIBRARY, package)
++    (package / "Kamotsu.toml").write_text(f'''[package]
++name = "hex_conformance"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[dependencies]
++hex = {{ path = "{dependency}" }}
++
++[capabilities]
++io = true
++''')
++    env = dict(os.environ, ELAN_HOME=str(work / "absent"))
++    subprocess.run([kamotsu, "--package", package, "build"], env=env, check=True)
++    return package / "target/debug/hex_conformance"
++
++
++def run(binary, batch):
++    records = [struct.pack("<BHH", op, len(data), cap) + data for op, data, cap in batch]
++    request = struct.pack("<H", len(batch)) + b"".join(records)
++    return subprocess.run([binary], input=request, stdout=subprocess.PIPE, check=True).stdout
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, default=DEFAULT_KAMOTSU)
++    parser.add_argument("--binary", type=Path, help="reuse a client built earlier")
++    args = parser.parse_args()
++    rng = random.Random(0x4E7)
++    counts = Counter()
++    with tempfile.TemporaryDirectory(prefix="makoto-hex-") as temporary:
++        binary = args.binary or build(args.kamotsu.resolve(), Path(temporary).resolve())
++        everything = cases(rng)
++        while batch := list(islice(everything, 4096)):
++            output = run(binary, batch)
++            offset = 0
++            for op, data, cap in batch:
++                kind, expected = expected_response(op, data, cap)
++                actual = output[offset:offset + len(expected)]
++                if actual != expected:
++                    raise SystemExit(f"MISMATCH op={op} cap={cap} input={data.hex()}\n"
++                                     f"expected {expected[:80]!r}\nactual   {actual[:80]!r}")
++                offset += len(expected)
++                counts[(("encode", "encode", "decode", "first_uppercase")[op], kind)] += 1
++            if offset != len(output):
++                raise SystemExit("unexpected trailing output from the client")
++    for key in sorted(counts):
++        print(" ".join(key), counts[key])
++    print(f"hex: {sum(counts.values())} calls agreed with Python {sys.version.split()[0]}, 0 mismatches")
++
++
++if __name__ == "__main__":
++    main()

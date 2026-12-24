@@ -101,6 +101,14 @@ fn x1_native_string_header_is_unchanged() {
     for file in ["Kamotsu.toml", "src/strings.mkt", "src/strings.spec.mkt"] {
         std::fs::copy(repo.join(relative).join(file), package.join(file)).unwrap();
     }
+    // The example has moved to 0.2 with the library checkout. This baseline is the 0.1 header.
+    let manifest = std::fs::read_to_string(package.join("Kamotsu.toml")).unwrap();
+    let older = manifest.replace(
+        "makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"",
+        "makoto = \"0.1.0\"\nproof_profile = \"makoto-linear/3\"",
+    );
+    assert_ne!(older, manifest);
+    std::fs::write(package.join("Kamotsu.toml"), older).unwrap();
     let python = std::env::var_os("KAMOTSU_PYTHON").unwrap_or_else(|| "python3".into());
     let export = Command::new(python)
         .current_dir(&repo)
