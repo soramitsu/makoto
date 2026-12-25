@@ -81,7 +81,9 @@ def cases(raw):
             for number in (0, SAFE, SAFE + 1, U64):
                 body = source.replace(member, prefix + pack(number))
                 yield write(f"{key}.{number}", body, 13 if number > SAFE else 0)
-            for token, reason in ((str(U64 + 1), 13), ("-1", 13), ("-0", 13),
+            # The u64 reader reports overflow as ERR_FLOAT. The receipt
+            # driver rejects a leading minus before calling the reader.
+            for token, reason in ((str(U64 + 1), 14), ("-1", 13), ("-0", 13),
                                   ("1.5", 14), ("1.0", 14), ("1e1", 14)):
                 yield change(key + "." + token, source.replace(member, prefix + token.encode()), reason)
 

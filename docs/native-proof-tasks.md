@@ -1793,6 +1793,30 @@ validator to S1, layout and borrow derivation, emitted destructor
 effects, concurrency, and general obligation generation. These checks
 do not change the trusted checker or its proof profile.
 
+### Eight-module Serde JSON release on Linux x86-64
+
+Reproduce the [framework checks](../scripts/check-services-frameworks.py)
+for the library at `6ab52c24` with one frozen release compiler.
+
+```sh
+python3.12 -B scripts/check-services-frameworks.py --package serde_json
+python3.12 -B scripts/check-services-frameworks.py --package serde_json --conformance
+```
+
+All 256 examples passed in the interpreter and checked native execution.
+They include all 126 earlier names and 130 additions. The verifier
+accepted all 4,871 obligations under `makoto-linear/4` with no assumptions
+or partial functions. A clean locked rebuild reproduced all 4,874 files
+byte for byte, including the lock. The native application matched 7,575
+records across 1,259 documents.
+
+Compared with `0d7b89aa`, 2,153 obligation IDs retained their classes.
+Their goal digests changed because each digest includes the package
+definitions. The new inventory adds 2,718 IDs and retires 210 in
+`json_scan`, `json_read` and `json_canon`. No goal remains open in this
+release. The separate generic Rust writer comparison below still has
+unresolved differences.
+
 ### Services frameworks and Linux on 2026-12-20
 
 Use a frozen release compiler with Python 3.12. The [framework driver](../scripts/check-services-frameworks.py)
