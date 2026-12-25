@@ -1,0 +1,164 @@
+# Search for proved programs that fail
+
+A native certificate depends on more than the arithmetic checker. The front end,
+the Core validator, Ukehi and the goal translation are trusted too. This tool
+looks for a mistake in them. It writes random source programs, lets the compiler
+prove them, and runs each accepted program in the reference interpreter. The
+interpreter checks every bound, variant, arithmetic operation, assertion, contract
+and invariant again. A fault in an accepted program is a soundness defect.
+
+The C back end is trusted as well. With `--driver` each program is also compiled
+with runtime checks, as a release, and as a release with the address and undefined
+behavior sanitizers. All three must print what the interpreter printed.
+
+| Family | Programs |
+| --- | --- |
+| `data` | Vectors, options, enums, subslices, payload bindings, calls with several exclusive loans, and right sides that change what the left side names. Each program runs on 1,296 inputs |
+| `arithmetic` | 16 functions each, with one claim about casts, masks, shifts, division, wrapping operations, loops or arrays. About two claims in five are wrong by a small amount |
+| `contracts` | 16 units each: calls, exclusive loans, recursion, recursive specifications with lemmas, refinement types, struct invariants, quantified loop invariants and scans |
+| `collections` | Six functions each, which make claims about element writes, subslice loans, records, options, enums, vectors, loops with early exits, and 128-bit values |
+| `compiled` | Eight functions each that return a value: arithmetic in all widths, conversions, tables, checksums, options, and loops over slices of up to 200 elements. Many follow a pattern that the back end replaces by a faster form. In half of them one token is changed |
+
+For `collections` the tool replaces each claim that stays open by `true` and proves
+the program again, so one false claim does not hide the others. The report counts the
+claims that were attempted and those that were proved and then checked at run time.
+
+For the other families except `data` the tool first asks which obligations are proved, drops
+every function with an open one, and runs the others on 121 pairs of boundary
+values, or on 144 windows of a long slice.
+
+```sh
+cargo build --release --locked --offline -p kamotsu
+python3.12 -B formal/search/search.py --compiler target/release/kamotsu --family data --seeds 0 3000 --limit 180
+python3.12 -B formal/search/search.py --compiler target/release/kamotsu --family arithmetic --seeds 0 2000 --limit 180
+python3.12 -B formal/search/search.py --compiler target/release/kamotsu --family contracts --seeds 0 1000 --limit 180
+python3.12 -B formal/search/search.py --compiler target/release/kamotsu --driver target/release/makotoc --family compiled --seeds 0 200 --limit 180
+python3.12 -B formal/search/search.py --compiler target/release/kamotsu --family collections --seeds 0 300 --limit 180
+```
+
+The command fails if an accepted program faults, or if the front end reports a
+defect of its own (`E0890`). `--work` keeps the generated packages and `--report`
+writes the counts with the digests of the compiler and of the generators. A seed
+always gives the same program. The number of timeouts depends on the machine. For
+compiled programs the report counts the files that contain each rewrite.
+
+## Controls
+
+[controls.py](controls.py) plants one defect at a time in a copy of the source,
+builds it and requires the search to find a proved program that fails.
+
+```sh
+python3.12 -B formal/search/controls.py --work /path/to/empty/folder
+```
+
+On 2026-12-23 no accepted program broke a proved claim. The runs were 2,067 programs with stored data, 1,945 with 13,999 arithmetic claims, 1,000 with 8,253 claims about calls and loops, 300 with 2,049 claims about collections, and 200 compiled programs with 1,310 compared functions. The compiler refused 965 of the 6,500 programs, and 23 reached the time limit. All of these were data programs with seeds from 1178 on. Those 1,822 seeds ran again on 2026-12-24 with a limit of 25 minutes: 1,248 ran without a finding, 574 were refused and none reached the limit.
+All 11 planted defects were found.
+
+## False goals
+
+The checker sees only goals that Ukehi writes for working programs, so a mistake in a
+rule can stay hidden behind them. [goals.py](goals.py) takes the goals of real programs,
+changes them, and looks for values that satisfy every hypothesis and falsify the claim.
+A goal with such values is false, and the checker must leave it open. An unchanged goal
+that was proved must not have such values either.
+
+The values come from an evaluator in [goal_claims.rs](goal_claims.rs). It follows the
+Lean prelude and shares no code with the checker. The tool adds it to a copy of the
+compiler, so the source tree stays as it is.
+
+```sh
+python3.12 -B formal/search/goals.py --work /path/to/folder --seeds 0 40 --attack 2000
+python3.12 -B formal/search/goals.py --work /path/to/folder --seeds 0 40 --attack 2000 --controls strict-quotient
+```
+
+The goals come from the generated programs above, from the programs in the compiler's tests,
+and from any package given with `--core`, as printed by `makotoc emit-core`. The changes
+depend only on the program and the goal. `--hides` also gives bound variables the
+identity of other variables.
+
+With `--controls` the tool then plants a defect in one rule at a time and requires a false
+goal to be accepted. The first pass notes which goals bring the checker to the changed place,
+and a control repeats only those. The report counts the false goals that got there.
+[boundary_goals.mkt](boundary_goals.mkt) has statements that fail only at a boundary, such as
+a write just past the end of a slice. Ordinary programs reach these rules too seldom.
+
+A false goal first goes through the ordinary proof search, followed by the verifier. The
+search stops at the first rule that works and prefers some rules, but a certificate can come from
+anyone. With `--attack N` the tool therefore writes its own. It takes every preparation
+profile that applies to the goal, all 37 translations that stand alone, all 11 that divide a
+goal, and proof trees with one step above their leaves. It solves the resulting inequalities,
+writes the certificate and gives it to the verifier. `N` limits the translations tried on one
+goal. A new translation in the compiler stops the build of the tool until it is listed.
+
+The attack also runs on the true goals. The report counts what it proves there, by profile,
+translation and proof step. This shows which rules its certificates can use at all.
+
+Not tried are proof trees with more steps, selections of prefixes, and weights other than
+those that the solver finds. The verifier checks weights with exact arithmetic.
+
+On 2026-12-24, 15,205 goals of 303 programs were changed into 105,475 versions. The evaluator found values that satisfy the hypotheses of 79,451 of them and falsify 32,776. The checker accepted none of the false goals and 14,429 of the unchanged ones. The attack tried 25,434,609 translations and submitted 0 certificates for false goals. So no translation of a false goal gave inequalities that contradict each other, and the verifier had nothing to refuse.
+Each of the 31 planted defects made the tool find an accepted false goal.
+
+## Emitted C
+
+A wrong step in the C back end changes what a proved program does. [native.py](native.py)
+calls each function by itself, in the reference interpreter and in the emitted C, and
+compares the returned value, every `&mut` argument and the reported fault.
+
+```sh
+python3.12 -B formal/search/native.py --work /path/to/folder --mutations 3 --jobs 4
+python3.12 -B formal/search/native.py --work /path/to/folder --controls
+```
+
+The programs come from the tests of the back end, the examples, the targets of the searches
+above, and any package given with `--core`. The checksum, UTF-8 and SHA-256 loops that the
+back end replaces by special code are taken from the library sources. `--generated N` adds
+`N` programs of the families `data` and `collections`. With `--mutations N`
+each program is also used in `N` versions with one or two changed tokens, as long as the
+front end accepts them.
+
+[native_claims.rs](native_claims.rs) makes the inputs: limits of every type, slices of up to
+4,500 elements, index pairs that take most of a slice, values that a slice contains, nearly
+equal slices, shared slices that overlap, vectors with spare capacity, and trees up to 290
+levels deep. After each call it frees what the caller owns, and no allocation may be left.
+It compiles checked, release and library
+code, with full optimization and with the address and undefined behavior sanitizers. A
+release omits the checks that a proof makes redundant, so release code is only compared on
+calls that return and meet their contracts.
+
+With `--controls` the tool changes the emitted C in one place at a time, such as one lane of
+a grouped sum, one constant of SHA-256 or the place that a fault reports. It must notice
+every change.
+
+Functions with a `Shared`, a lock, a task or a ghost value among their arguments, or with an
+effect other than allocation, are left out. Failed allocations are not tried.
+
+[emitted.py](emitted.py) compares two versions of the compiler. Both emit the C of the same
+programs, and the texts must be equal except for the exported names of methods.
+
+```sh
+python3.12 -B formal/search/emitted.py --work /path/to/folder --base /path/to/other/tree --controls
+```
+
+On 2026-12-23 the interpreter and the emitted C agreed on every call: 3,226 functions of 835
+programs, 496 of them with `Box`, `Vec` or nested data, 168,447 calls that returned and 3,376
+that stopped with a fault. No allocation was left over. All 21 kinds of change were noticed.
+The programs were the corpus above, 20 generated ones, three changed versions of each, and
+the 30 packages given with `--core`. The compiler did not accept 371 further programs.
+
+On 2026-12-24 the compiler before the repairs and this one gave 3,703 texts for 884 programs,
+365 of them with heap types. 3,701 texts are equal. The other two differ in an exported method
+name and in nothing else. The earlier version stopped at an internal error for 45 programs
+that now get the source error `E0668`. It accepted one program that is now refused with
+`E0668`: a write through `m[1]` whose right side removes the payload of `m[0]`. The rule does
+not compare index values (ch. 01 §8.4), because with equal indices the write would reach a
+removed payload. The run noticed a changed digit in each of the five kinds of text, and
+refused four pairs of refusals that this rule does not explain.
+
+## Scope
+
+A run that finds nothing says something about these programs only. The families
+have no tasks, locks, host calls, allocation failures or linked packages, and they
+use the native profile. The interpreter is the reference for execution and shares
+the front end with the compiler, so a program that both read wrongly is not found.
+Compiled programs run on macOS ARM64 only. Inline Rust is not covered.

@@ -11,6 +11,16 @@ The qualification target is a **particular linked Darwin ARM64 Mach-O image** an
 | Progress and normal returns | The progress driver checks finite execution for linked scalar, SHA, CRC and UTF-8 routines and records which Core entries still need full termination proofs. A separate checker proves preservation of saved stack canaries and takes each epilogue through its normal branch under the Darwin ABI. [Entry progress](../formal/native/release/library_progress.py) · [Stack guards](../formal/native/release/guard_package.py) |
 | Timed executable | The benchmark executable is a separately linked input. The verifier checks the specialized String frame encoder, preflight, prefix writes and hardware CRC on that executable and binds the result to its image and timing log. Library entry evidence alone cannot identify those instructions. [Benchmark verifier](../formal/native/release/benchmark.py) · [Reproduction commands](../formal/native/README.md) |
 
+## Execution refinement of the Sail model
+
+The Sail comparison has its own proofs and packets. The
+[threaded refinement](../formal/native/reconciliation/semantics_threaded.md),
+[compiled bodies and decoders](../formal/native/reconciliation/semantics_bodies.md),
+[flag and PAN decoders](../formal/native/reconciliation/semantics_flags.md) and
+[runtime helpers](../formal/native/reconciliation/runtime_replay.md) each name
+their inputs by digest and replay without tools. Their open premises are ARM-04
+to ARM-13 in the [assurance ledger](assurance-ledger.md).
+
 ## Store demo
 
 On December 14, 2026 the [store driver](../formal/native/kvstore/verify.py)

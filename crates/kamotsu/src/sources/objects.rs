@@ -693,6 +693,36 @@ pub(crate) fn fetch_new(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_catalog_of_this_repository_is_readable_and_its_patches_are_checked() {
+        let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/sources.toml");
+        assert!(catalog(&own).unwrap().contains_key("norito"));
+
+        let dir = WorkDir::create(&std::env::temp_dir()).unwrap();
+        let file = dir.path().join("sources.toml");
+        let (id, digest) = ("a".repeat(40), "b".repeat(64));
+        let read = |rest: &str| {
+            fs::write(&file, format!("[libraries.one]\nurl = \"https://github.com/o/one.git\"\nrevision = \"{id}\"\nsha256 = \"{digest}\"\n{rest}")).unwrap();
+            catalog(&file).map(|c| c.len())
+        };
+        let patch = |table: &str, file: &str, digest: &str| format!("[{table}]\npatch = \"{file}\"\npatch_sha256 = \"{digest}\"\nsha256 = \"{digest}\"\n");
+        assert_eq!(read(""), Ok(1));
+        assert_eq!(read(&patch("release.one", "one-1.patch", &digest)), Ok(1));
+        assert_eq!(read(&patch("services.one", "one-1.patch", &digest)), Ok(1));
+        for bad in [
+            patch("release.two", "two.patch", &digest),
+            format!("[linked_services]\ntwo = \"{digest}\"\n"),
+            "[linked_services]\none = \"b\"\n".to_string(),
+            patch("release.one", "../one.patch", &digest),
+            patch("release.one", ".patch", &digest),
+            patch("release.one", "one.patch", "b"),
+            patch("other.one", "one.patch", &digest),
+            patch("release.one", "one.patch", &digest) + "note = \"\"\n",
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
+        }
+    }
+
     const URL: &str = "https://github.com/example/sample.git";
     // Independent checksum using libraries/checkout.py's index record format.
     const SHA: &str = "28b83cafaebf164ed7be81d72f269af91bb250ef4fc6809402590826b52e969f";

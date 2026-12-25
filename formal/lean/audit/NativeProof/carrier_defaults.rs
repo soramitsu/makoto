@@ -4,7 +4,7 @@ use makoto_base::Span;
 use makoto_core::{IntTy, Spec, SpecKind, Ty, TypeId};
 use makoto_validate::build::ProgramBuilder;
 use std::{env,fs,path::Path};
-use ukehi::term::{eq, int, seq_get, term_text, Carrier, Term};
+use ukehi::term::{app1, eq, int, seq_get, term_text, Bv, Carrier, Spelling, Term};
 use ukehi::{DefinitionBodies, Goal};
 
 fn named(name: &str) -> Carrier { Carrier::Named { module: "sample".into(), name:name.into() } }
@@ -202,6 +202,16 @@ fn services(output: &Path) {
         assert_eq!(goal.claim, expected, "service case {index}");
         witnesses.push_str(&format!("theorem service{index} : {} = {} := rfl\n",
             term_text(&original).unwrap(), term_text(&wanted).unwrap()));
+    }
+    // The native checker unfolds a recursive predicate with this term. It is
+    // built separately from the match in the emitted definition.
+    for (name, helper) in [("Node", "MakotoPkg.m_sample.wf_Node"), ("Tree", "MakotoPkg.m_sample.wf_Tree")] {
+        let (id, carrier, body) = types.recursive_guard(helper).unwrap();
+        assert_eq!(*carrier, named(name));
+        let x = Bv { id, spelling: Spelling::Fixed("record".into()) };
+        let claim = eq(app1(helper, x.var()), body.clone());
+        let all = Term::Forall(x, carrier.clone(), Box::new(claim));
+        witnesses.push_str(&format!("def guard{name} : Prop := {}\n", term_text(&all).unwrap()));
     }
     fs::write(output.join("ServiceCheck.lean"), witnesses).unwrap();
 }

@@ -1,0 +1,62 @@
+// Sums over parts of a slice, element writes outside of them, and copies with offsets.
+spec fn total(s: Seq<u8>) -> int
+    decreases s.len()
+{ if s.len() == 0 { 0 } else { total(s.subrange(0, s.len() - 1)) + s[s.len() - 1] } }
+
+fn before(s: &mut [u8], a: usize, b: usize, i: usize, v: u8)
+    requires a <= b && b <= s.len() && i < a
+    ensures total(s@.subrange(a as int, b as int)) == total(old(s)@.subrange(a as int, b as int))
+{ s[i] = v; }
+
+fn after(s: &mut [u8], a: usize, b: usize, i: usize, v: u8)
+    requires a <= b && b <= i && i < s.len()
+    ensures total(s@.subrange(a as int, b as int)) == total(old(s)@.subrange(a as int, b as int))
+{ s[i] = v; }
+
+fn sum(s: &[u8]) -> u64
+    requires s.len() <= 1000
+    ensures result == total(s@.subrange(0, s.len() as int))
+{
+    let mut t: u64 = 0;
+    for i in 0usize..s.len()
+        invariant t == total(s@.subrange(0, i as int)) && t <= 255 * i
+    { t += s[i] as u64; }
+    t
+}
+
+fn copy(to: &mut [u8], from: &[u8], p: usize, q: usize, n: usize)
+    requires p <= to.len() && n <= to.len() - p && q <= from.len() && n <= from.len() - q
+    ensures to.len() == old(to).len()
+    ensures forall |j in 0..n| to[p + j] == from[q + j]
+    ensures forall |j in 0..to.len()| j < p || j >= p + n ==> to[j] == old(to)[j]
+{
+    for k in 0usize..n
+        invariant to.len() == old(to).len() && (forall |j in 0..k| to[p + j] == from[q + j])
+            && (forall |j in 0..to.len()| j < p || j >= p + k ==> to[j] == old(to)[j])
+    { to[p + k] = from[q + k]; }
+}
+
+// The elements and the length of a part.
+fn part(s: &[u8], a: usize, b: usize, i: usize) -> u8
+    requires a <= b && b <= s.len() && i < b - a
+    ensures result == s[a + i]
+    ensures result == s@.subrange(a as int, b as int)[i as int]
+{
+    let n: usize = length(&s[a..b]);
+    assert n == b - a;
+    s[a + i]
+}
+
+fn length(s: &[u8]) -> usize
+    ensures result == s.len()
+{ s.len() }
+
+fn main() {
+    let mut z: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    before(&mut z, 1, 3, 0, 9);
+    after(&mut z, 1, 3, 4, 9);
+    let y: [u8; 4] = [7, 8, 9, 10];
+    copy(&mut z, &y, 1, 0, 4);
+    let t: u64 = sum(&z);
+    let p: u8 = part(&z, 1, 4, 2);
+}

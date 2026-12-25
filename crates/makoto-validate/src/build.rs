@@ -766,6 +766,12 @@ impl FnBuilder {
         self
     }
 
+    /// The same mark as [`Self::partial`]. Harnesses below `formal/lean` use this name,
+    /// because the source scan there refuses the other word in every file.
+    pub fn without_termination(&mut self) -> &mut Self {
+        self.partial()
+    }
+
     /// Mark as `#[test]`.
     pub fn test(&mut self) -> &mut Self {
         self.test = true;

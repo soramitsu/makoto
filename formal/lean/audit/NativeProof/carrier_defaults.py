@@ -137,6 +137,18 @@ def declarations():
             ("Services", "ServiceCheck", "f_right := (none : Option MakotoPkg.m_sample.T_Tree)",
              "f_right := some ({ f_left := none, f_size := 0, f_right := none } : MakotoPkg.m_sample.T_Tree)"),
         ]
+        # Each of the four patterns must check its own children and value.
+        services_text = (where / "Services.lean").read_text()
+        lines = [line for line in services_text.splitlines() if "wf_Tree child" in line and line.startswith("  | ")]
+        if len(lines) != 3:
+            raise ValueError("unexpected patterns in the two-link helper")
+        for line in lines:
+            pattern, body = line.split(" => ")
+            for child in re.findall(r"\bchild2?\b", pattern):
+                claim = f"(MakotoPkg.m_sample.wf_Tree {child})"
+                if body.count(claim) != 1:
+                    raise ValueError("unexpected child claim in the two-link helper")
+                mutations.append(("Services", "ServiceCheck", line, f"{pattern} => {body.replace(claim, f'({claim} ∨ True)')}"))
         originals = {name: (where / f"{name}.lean").read_text() for name in ("Definitions", "Services")}
         for name, witness, old, new in mutations:
             original = originals[name]
@@ -151,7 +163,7 @@ def declarations():
                 raise ValueError(f"expected {witness} to reject the changed {name} default: {old}")
     print("Checked nine rules-1 and six rules-2 production ground defaults and emitted Lean instances, "
           "including vectors, payload projectors, nested records, big integers, records with one and two "
-          "recursive links, fresh absent payloads, four well-typed declaration mutations and rejection of an empty enum.")
+          f"recursive links, fresh absent payloads, {len(mutations)} well-typed declaration mutations and rejection of an empty enum.")
 
 
 def check_shapes(src):
@@ -239,6 +251,14 @@ def check_shapes(src):
         ("Ty::Struct(base) if *base == id => None", "Ty::Struct(_) => None"),
         ("if r.base != Ty::Struct(id)", "if false"),
         ("if !fields.contains(&i) {", "if false {"),
+        ("if fields.len() > 2 {", "if fields.len() > 3 {"),
+        ("if fields.len() > 1 && predicate.is_some() {", "if false {"),
+        ("predicate = predicate.or(refinement);", "predicate = refinement;"),
+        ("if tail.fields.contains(&i) {", "if tail.fields[0] == i {"),
+        ("0usize..(1 << tail.fields.len())", "0usize..2"),
+        ("if present & (1 << bit) != 0 {", "if present & 1 != 0 {"),
+        ('if bit == 0 { "child" } else { "child2" }', '"child"'),
+        ("+ present.count_ones() as usize", "+ present"),
         ("Ty::Struct(id) if *id == root", "Ty::Struct(id) if false"),
         ("check_predicate(r, s.span)?;", ""),
         ("Some(*rid)", "None"),

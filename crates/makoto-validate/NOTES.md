@@ -88,8 +88,8 @@ placeholder sites. `ProgramBuilder::new` inserts the five intrinsic records as `
    one per checked variant. A fact ends when a write, exclusive loan or drop may reach its
    place, whatever the indices on the way are called, and when an index local in it is
    written. No obligation repeats these checks, so a fact kept too long is a soundness
-   defect of the native certificate. `tests/stale_index.rs` in `kamotsu` covers them
-   from source.
+   defect of the native certificate. `tests/stale_index.rs` in `kamotsu` and
+   `formal/search` cover them from source.
 
 ## Requests
 

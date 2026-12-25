@@ -3847,6 +3847,20 @@ The [well-formedness extractor](../formal/lean/audit/NativeProof/well_formed_typ
 
 The theorem takes the result of `wide_slices(p)` as an input. It covers the original byte and non-byte slice limits and the extended limit of 2⁶⁴ − 1. The program classification, name resolution, discriminant tests, projections and source refinements remain premises. The theorem only applies to successfully expanded type shapes. Recursive expansion failures and rejected carriers supply no such shape.
 
+The Core validator is part of the trusted base of a native certificate. Ukehi
+raises an obligation at a bounds, range or variant check, and none at the later
+projection, because validated Core keeps a check only while its place cannot have
+changed. On 2026-12-22 three errors in that rule were found and repaired. Each
+accepted Core that could use a place after it was gone. Ordinary source reached
+one of them. An error in Ukehi, which refused all writes below a payload, hid
+another. No source program is known for the third. The
+[ledger](assurance-ledger.md) records them as NP-06 and NP-07. No released
+Norito, SHA-2 or fixture goal changed. A certificate for another package that was
+made before the repair should be replayed with the repaired compiler, which
+validates the Core again. The [program search](../formal/search/README.md) looks
+for further errors of this kind in the front end, the validator, Ukehi and the goal
+translation.
+
 ## Verification record
 
 With Lean, Lake and elan outside the native tool path, the installed compiler migrated all seven acceptance packages from their Lean locks, verified 317 obligations and reproduced each executable, certificate, lock and evidence object under a locked rebuild. Both signed Norito regressions passed (2,747 and 2,804 obligations), including source edits and evidence mutations. The native unit suite passed 178 tests and the ordinary native release suite passed 13. The signed tests are opt-in and run separately. [Release regressions](../crates/kamotsu/tests/native_proofs.rs) · [Pins and reproduction commands](native-proof-tasks.md#signed-norito-qualification)
