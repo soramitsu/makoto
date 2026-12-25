@@ -1,0 +1,68 @@
+// Which error Rust gives for a text that is refused, and where (Iroha 8ad73c5c,
+// crates/norito/src/lib.rs and json/preflight.rs). Whether there is an error is proved
+// against the grammar; which one and where rests on the conformance run (NOTES.md).
+use njson_validate::accepts;
+
+pub const NONE: u32 = 0;
+/// `Error::WithPos`; the texts are in `norito_json_message`.
+pub const END: u32 = 1;
+pub const ARRAY_COMMA: u32 = 2;
+pub const OBJECT_COMMA: u32 = 3;
+pub const COLON: u32 = 4;
+pub const ARRAY: u32 = 5;
+pub const OBJECT: u32 = 6;
+pub const STRING: u32 = 7;
+pub const ESCAPE: u32 = 8;
+pub const UNICODE_ESCAPE: u32 = 9;
+pub const LOW_SURROGATE: u32 = 10;
+pub const NUMBER: u32 = 11;
+pub const LEADING_ZERO: u32 = 12;
+pub const LITERAL: u32 = 13;
+pub const INTEGER_RANGE: u32 = 14;
+pub const NOT_FINITE: u32 = 15;
+/// `Error::UnexpectedCharacter`: the byte at `at`, read as a character.
+pub const UNEXPECTED: u32 = 16;
+/// `Error::TrailingCharacters`.
+pub const TRAILING: u32 = 17;
+/// `Error::DuplicateField`: `at` is the opening quote of the second key.
+pub const DUPLICATE: u32 = 18;
+/// `Error::NestingDepthExceeded`: `more` is the depth.
+pub const DEPTH: u32 = 19;
+/// `Error::Message`: the root depth is 0.
+pub const ROOT_DEPTH: u32 = 20;
+/// `Utf8Error`: `at` is `valid_up_to`, `more` is `error_len`.
+pub const UTF8: u32 = 21;
+/// `Utf8Error` whose `error_len` is `None`.
+pub const UTF8_SHORT: u32 = 22;
+/// Memory ran out: nothing is known about the text.
+pub const MEMORY: u32 = 23;
+/// The text is refused and no rule above says why. No text of the corpus gives this.
+pub const UNKNOWN: u32 = 24;
+
+#[derive(Copy)]
+pub struct Fault {
+    pub kind: u32,
+    pub at: usize,
+    pub more: usize,
+}
+
+pub struct Position {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// The first error of `from_utf8` and then `validate_json_at_depth(text, root_depth)`.
+pub fn explain(text: &[u8], root_depth: usize) -> Fault
+    uses alloc
+    ensures result.kind != MEMORY ==> (result.kind == NONE <==> accepts(text@, root_depth as int))
+    ensures result.at <= text.len() && result.kind <= UNKNOWN
+    ensures result.kind == UNEXPECTED || result.kind == DUPLICATE ==> result.at < text.len();
+
+/// `pos_from_offset`: line and column of byte `at`, both from 1, the column in bytes.
+pub fn position(text: &[u8], at: usize) -> Position
+    ensures 1 <= result.line && 1 <= result.col && result.line + result.col <= text.len() + 2;
+
+example explain(b"[1,]", 1) == Fault { kind: 2, at: 3, more: 0 };
+example explain(b"[1,]", 1) != Fault { kind: 0, at: 0, more: 0 };
+example position(b"a\nb", 2) == Position { line: 2, col: 1 };
+example position(b"a\nb", 2) != Position { line: 0, col: 1 };
