@@ -26,6 +26,15 @@ procedure, check and goal reduction an uninterpreted parameter, and proves:
   that route's operations, and every component selector of a composite certificate is a
   leaf.
 
+In Rust, `matrices` and `component_goals` first call `single_scope(goal)?`, which refuses a goal
+in which one identity names two variables. The extractor requires that call, but the routes do not
+show it. The theorems hold for every interpretation of the operations. To describe Rust, read the
+check as the first part of each operation on a goal that one of these functions receives,
+including the reduced goal passed to `Focused`. The operation then fails when the check refuses
+its goal. With the bare operations, the branches that Rust returns still come from the operations
+of the route, but `route_success` from right to left describes Rust only where these goals pass
+the check. What the check establishes is not part of this module.
+
 The strength and soundness of the named procedures, and whether the Rust verifier's real
 calls match these routes beyond the extracted match expressions, are not part of this
 module. -/

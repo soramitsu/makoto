@@ -3,18 +3,20 @@
 `crates/kamotsu/src/native_proof/mod.rs` routes each certificate selector in `check` (pinned
 by `evidence_decoder.py`), then regenerates branches in `matrices` and composite subgoals in
 `component_goals`. This extractor consumes the complete token streams of both functions: the
-exact signatures, a body that is only the match on the selector parameter (and, for
-`component_goals`, the fixed nonempty-result tail), one arm per selector with no guard or
-binding, Rust's first-match order and a single final rejecting wildcard in `component_goals`.
-Each arm body must match one closed template exactly. A lexical screen (`rust_lexical.py`)
+exact signatures, the scope check `single_scope(goal)?;` as the first statement, a rest that is
+only the match on the selector parameter (and, for `component_goals`, the fixed nonempty-result
+tail), one arm per selector with no guard or binding, Rust's first-match order and a single final
+rejecting wildcard in `component_goals`. Each arm body must match one closed template exactly.
+The definition of `single_scope` is pinned as well. A lexical screen (`rust_lexical.py`)
 checks that the module roots, macros, prelude names and methods used by the arms are bound as
 reviewed: every module root is a `mod` item of `mod.rs`; the top-level imports are exactly the
 reviewed ones, so no glob, alias or trait whose method could take precedence enters scope;
 `mod.rs` declares no trait, external crate or item named like a prelude name, invokes no macro at
-top level and carries only the reviewed attributes; and the crate defines no `macro_rules!` for
-a used macro, uses no `#[macro_use]` and declares no external crate. Anything else stops
-extraction. The meaning of the std names and of the attribute macros is assumed. `SelectorDispatch.lean` pins the routes and proves the dispatch
-properties of the abstract checker.
+top level and carries only the reviewed attributes; `single_scope` names exactly one top-level
+item; and the crate defines no `macro_rules!` for a used macro, uses no `#[macro_use]` and declares
+no external crate. Anything else stops extraction. The meaning of the std names, of the attribute
+macros and of `ukehi::Goal::repeats_identity` is assumed. `SelectorDispatch.lean` pins the routes
+and proves the dispatch properties of the abstract checker. The routes do not show the scope check.
 """
 import argparse
 import json
@@ -145,16 +147,35 @@ def parse_arms(toks):
     return arms
 
 
+# Both functions check their own `goal` before an arm reads it. `single_scope` returns
+# `Result<(), String>` and both callers return `Result<_, String>`, so `?` can only leave the
+# function early, with the error. That `Goal::repeats_identity` finds every goal in which one
+# identity names two variables is assumed. `evidence_decoder.py` also pins this function and both
+# calls.
+SCOPE = "fn single_scope(goal: &ukehi::Goal) -> Result<(), String>"
+SCOPE_BODY = "{ if goal.repeats_identity() { return Err($STR.into()); } Ok(()) }"
+SCOPE_CALL = "single_scope(goal)?;"
+
+
+def scoped(body, name):
+    """The function body without its first statement, which must be exactly the scope check."""
+    call = tokens(SCOPE_CALL)
+    if body[1:1 + len(call)] != call:
+        raise ValueError(f"{name} does not begin with the scope check {SCOPE_CALL}")
+    return body[:1] + body[1 + len(call):]
+
+
 def selector_match(body, scrutinee):
-    """`{ match scrutinee { arms } }` as the complete function body."""
+    """`{ match scrutinee { arms } }` as the complete rest of the function body."""
     if body[:4] != ["{", "match", scrutinee, "{"] or closing(body, 3) != len(body) - 2:
         raise ValueError(f"the body is not exactly a match on {scrutinee}")
     return parse_arms(body[4:-2])
 
 
-# The reviewed top-level imports of `mod.rs`. None brings a trait with a method the arms
-# call into scope, and none binds a module root, macro or prelude name.
+# The reviewed top-level imports of `mod.rs`. None brings a trait with a method the arms or
+# `single_scope` call into scope, and none binds a module root, macro or prelude name.
 IMPORTS = [
+    "use closed_test::ClosedTests;",
     "use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS};",
     "use crate::prove::{self, Generated, Outcome};",
     "use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind, Span};",
@@ -168,8 +189,9 @@ IMPORTS = [
 
 def screen(source, crate, roots, macros):
     """The names the arms use resolve as reviewed: `mod.rs` passes `module_screen` with the
-    reviewed imports, declares every module root as exactly one `mod` item, and no crate file
-    defines a used macro, uses `#[macro_use]` or declares an external crate."""
+    reviewed imports, declares every module root as exactly one `mod` item and `single_scope` as
+    exactly one function, and no crate file defines a used macro, uses `#[macro_use]` or declares
+    an external crate."""
     module_screen("native_proof/mod.rs", source, IMPORTS, PRELUDE, {"cfg", "derive", "serde"})
     toks = tokens(source)
     top = top_level(toks)
@@ -177,6 +199,10 @@ def screen(source, crate, roots, macros):
         decls = [k for k in top if toks[k] == "mod" and toks[k + 1:k + 3] == [root, ";"]]
         if len(decls) != 1:
             raise ValueError(f"module root {root} is not a mod item of mod.rs")
+    # Another item or a macro with this name would be a second top-level occurrence, and the reviewed
+    # imports do not bind it. The one that remains is the function pinned in `extract`.
+    if [toks[k - 1] for k in top if toks[k].removeprefix("r#") == "single_scope"] != ["fn"]:
+        raise ValueError("single_scope is not exactly one top-level function of mod.rs")
     crate_screen([("native_proof/mod.rs", source), *crate], macros)
 
 
@@ -324,8 +350,10 @@ def extract(source, crate=None):
     names = [t for t in variants if t != ","]
     if variants != [x for n in names for x in (n, ",")] or not all(re.fullmatch(r"[A-Z]\w*", n) for n in names):
         raise ValueError("unrecognized Translation enum")
-    leaf = item(toks, "matrices", MATRICES)
-    composite = item(toks, "component_goals", COMPONENTS)
+    leaf = scoped(item(toks, "matrices", MATRICES), "matrices")
+    composite = scoped(item(toks, "component_goals", COMPONENTS), "component_goals")
+    if matches(SCOPE_BODY, " ".join(item(toks, "single_scope", SCOPE))) is None:
+        raise ValueError("single_scope is not exactly the refusal of a repeated identity")
     roots = {toks_[k] for toks_ in (leaf, composite) for k in range(len(toks_) - 1)
              if toks_[k + 1] == "::" and (k == 0 or toks_[k - 1] != "::")
              and re.fullmatch(r"[a-z_][a-z0-9_]*", toks_[k])} - {"ukehi"}
@@ -415,7 +443,8 @@ MUTATIONS = [
 
 # Changes that must stop extraction: unconditional or unguarded acceptance, a decomposition that
 # accepts unknown rules, and every change outside the arm templates that alters which route runs
-# or what it returns. Each entry is (old, new, reason).
+# or what it returns. Each entry is (old, new, reason), or (((old, new), ...), reason) for a change
+# at several sites.
 REFUSALS = [
     ("        Translation::Bounds => {\n            if !ranges::establish(goal) {\n"
      "                return Err(\"integer bounds do not entail the claim\".into());\n            }\n"
@@ -477,6 +506,41 @@ REFUSALS = [
      "type Branches = Vec<Vec<Vec<i128>>>;\nconst HIDE: &str = r\"\\\";\n"
      "macro_rules! matches { ($e:expr, $p:pat) => { false }; }\nconst SHOW: char = '\"';",
      "macro_rules! hidden after a raw string"),
+    # Both functions must refuse a goal that repeats an identity before an arm reads it.
+    ("    single_scope(goal)?;\n    match translation {", "    match translation {",
+     "matrices without the scope check"),
+    ("    single_scope(goal)?;\n    let goals = match rule {", "    let goals = match rule {",
+     "component_goals without the scope check"),
+    ("    single_scope(goal)?;\n    match translation {",
+     "    single_scope(goal).ok();\n    match translation {", "scope error discarded in matrices"),
+    ("    single_scope(goal)?;\n    let goals = match rule {",
+     "    let _ = single_scope(goal);\n    let goals = match rule {",
+     "scope error discarded in component_goals"),
+    ("    single_scope(goal)?;\n    match translation {",
+     "    #[cfg(debug_assertions)]\n    single_scope(goal)?;\n    match translation {",
+     "scope check compiled conditionally"),
+    ((("    single_scope(goal)?;\n    let goals = match rule {", "    let goals = match rule {"),
+      ("        _ => return Err(\"not a composite native translation\".into()),\n    };\n",
+       "        _ => return Err(\"not a composite native translation\".into()),\n    };\n"
+       "    single_scope(goal)?;\n")), "scope check after the decomposition"),
+    ("    single_scope(goal)?;\n    match translation {",
+     "    single_scope(&ukehi::Goal { binders: vec![], hyps: vec![], claim: ukehi::term::Term::True })?;\n"
+     "    match translation {", "scope check of another goal"),
+    ("    if goal.repeats_identity() {", "    if false {", "scope check that accepts every goal"),
+    ("type Branches = Vec<Vec<Vec<i128>>>;",
+     "type Branches = Vec<Vec<Vec<i128>>>;\n#[cfg(not(debug_assertions))]\n"
+     "fn single_scope(_: &ukehi::Goal) -> Result<(), String> { Ok(()) }", "second function single_scope"),
+    ("type Branches = Vec<Vec<Vec<i128>>>;",
+     "type Branches = Vec<Vec<Vec<i128>>>;\nfn r#single_scope(_: &ukehi::Goal) -> Result<(), String> { Ok(()) }",
+     "second function under the raw identifier"),
+    ("type Branches = Vec<Vec<Vec<i128>>>;",
+     "type Branches = Vec<Vec<Vec<i128>>>;\n"
+     "const single_scope: fn(&ukehi::Goal) -> Result<(), String> = |_| Ok(());", "constant named single_scope"),
+    ("use std::path::Path;", "use std::path::Path;\nuse crate::shadow::accept as single_scope;",
+     "single_scope bound by an import"),
+    ("type Branches = Vec<Vec<Vec<i128>>>;",
+     "type Branches = Vec<Vec<Vec<i128>>>;\nmacro_rules! single_scope { ($g:expr) => { Ok(()) }; }",
+     "macro named single_scope"),
 ]
 CRATE_REFUSALS = [
     ("lib.rs", "#[macro_use]\nmod shadow;\n", "macro_use in the crate"),
@@ -487,11 +551,14 @@ CRATE_REFUSALS = [
 
 def refusals(source):
     crate = crate_sources()
-    for old, new, why in REFUSALS:
-        if source.count(old) != 1:
-            raise ValueError(f"missing unique refusal site: {old}")
+    for *edits, why in REFUSALS:
+        changed = source
+        for old, new in edits[0] if len(edits) == 1 else [edits]:
+            if changed.count(old) != 1:
+                raise ValueError(f"missing unique refusal site: {old}")
+            changed = changed.replace(old, new)
         try:
-            extract(source.replace(old, new), crate)
+            extract(changed, crate)
         except ValueError as e:
             print(f"Extraction refused ({why}): {e}", flush=True)
         else:
