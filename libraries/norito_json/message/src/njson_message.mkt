@@ -1,0 +1,342 @@
+use njson_lex::byte;
+use njson_lex::char_width;
+use njson_keys::code_at;
+use njson_fault::Position;
+use njson_fault::position;
+use njson_fault::explain;
+use njson_fault::NONE;
+use njson_fault::NOT_FINITE;
+use njson_fault::UNEXPECTED;
+use njson_fault::TRAILING;
+use njson_fault::DUPLICATE;
+use njson_fault::DEPTH;
+use njson_fault::ROOT_DEPTH;
+use njson_fault::UTF8;
+use njson_fault::UTF8_SHORT;
+use njson_validate::MAX_DEPTH;
+use url::Written;
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut out, bytes.len());
+    if !room {
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &bytes);
+    true
+}
+
+fn put_byte(out: &mut Vec<u8>, b: u8) -> bool
+    uses alloc
+{
+    let one = [b; 1];
+    put(&mut out, &one)
+}
+
+fn put_number(out: &mut Vec<u8>, value: usize) -> bool
+    uses alloc
+{
+    let mut digits = [48u8; 20];
+    let mut v = value;
+    let mut at: usize = 20;
+    while at > 0
+        invariant at <= 20 && digits.len() == 20
+        decreases at
+    {
+        at -= 1;
+        digits[at] = (v % 10) as u8 + 48;
+        v = v / 10;
+        if v == 0 {
+            return put(&mut out, &digits[at..20]);
+        }
+    }
+    put(&mut out, &digits)
+}
+
+fn put_char(out: &mut Vec<u8>, c: u32) -> bool
+    uses alloc
+{
+    if c < 128 {
+        return put_byte(&mut out, c as u8);
+    }
+    if c < 2048 {
+        let two = [(192 + c / 64) as u8, (128 + c % 64) as u8];
+        return put(&mut out, &two);
+    }
+    if c < 65536 {
+        let three = [(224 + c / 4096) as u8, (128 + c / 64 % 64) as u8, (128 + c % 64) as u8];
+        return put(&mut out, &three);
+    }
+    if c < 1114112 {
+        let four = [(240 + c / 262144) as u8, (128 + c / 4096 % 64) as u8, (128 + c / 64 % 64) as u8, (128 + c % 64) as u8];
+        return put(&mut out, &four);
+    }
+    false
+}
+
+/// The text that the key stands for whose opening quote is at `quote`.
+fn put_key(text: &[u8], quote: usize, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    let n = text.len();
+    if quote >= n {
+        return false;
+    }
+    let mut i = quote + 1;
+    while i < n
+        invariant i <= n && n == text.len()
+        decreases n - i
+    {
+        let c = code_at(&text, i);
+        if c == -1 {
+            return true;
+        }
+        let w = char_width(&text, i);
+        if c < 0 || c > 1114111 || w == 0 || w > n - i {
+            return false;
+        }
+        let ok = put_char(&mut out, c as u32);
+        if !ok {
+            return false;
+        }
+        i += w;
+    }
+    false
+}
+
+/// `thiserror` text of an `Error::WithPos`, without the position.
+fn put_reason(kind: u32, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures kind == 0 ==> !result
+{
+    if kind == 1 { return put(&mut out, b"unexpected end of JSON"); }
+    if kind == 2 { return put(&mut out, b"trailing comma in array"); }
+    if kind == 3 { return put(&mut out, b"trailing comma in object"); }
+    if kind == 4 { return put(&mut out, b"expected ':'"); }
+    if kind == 5 { return put(&mut out, b"invalid JSON array"); }
+    if kind == 6 { return put(&mut out, b"invalid JSON object"); }
+    if kind == 7 { return put(&mut out, b"invalid JSON string"); }
+    if kind == 8 { return put(&mut out, b"invalid JSON string escape"); }
+    if kind == 9 { return put(&mut out, b"invalid JSON Unicode escape"); }
+    if kind == 10 { return put(&mut out, b"unexpected low surrogate"); }
+    if kind == 11 { return put(&mut out, b"invalid JSON number"); }
+    if kind == 12 { return put(&mut out, b"leading zeros are not allowed in JSON numbers"); }
+    if kind == 13 { return put(&mut out, b"invalid JSON literal"); }
+    if kind == 14 { return put(&mut out, b"integer out of range"); }
+    if kind == 15 { return put(&mut out, b"NaN/Inf"); }
+    false
+}
+
+/// ` at byte 3 (line 1, col 4)`.
+fn put_place(text: &[u8], at: usize, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    let p: Position = position(&text, at);
+    let a = put(&mut out, b" at byte ");
+    let b = put_number(&mut out, at);
+    let c = put(&mut out, b" (line ");
+    let d = put_number(&mut out, p.line);
+    let e = put(&mut out, b", col ");
+    let f = put_number(&mut out, p.col);
+    let g = put(&mut out, b")");
+    a && b && c && d && e && f && g
+}
+
+/// `byte: 3, line: 1, col: 4 }`.
+fn put_fields(text: &[u8], at: usize, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    let p: Position = position(&text, at);
+    let a = put(&mut out, b"byte: ");
+    let b = put_number(&mut out, at);
+    let c = put(&mut out, b", line: ");
+    let d = put_number(&mut out, p.line);
+    let e = put(&mut out, b", col: ");
+    let f = put_number(&mut out, p.col);
+    let g = put(&mut out, b" }");
+    a && b && c && d && e && f && g
+}
+
+pub fn display(text: &[u8], f: Fault, out: &mut Vec<u8>) -> bool {
+    if f.kind == NONE || f.at > text.len() {
+        return false;
+    }
+    if f.kind <= NOT_FINITE {
+        let a = put(&mut out, b"JSON error: ");
+        let b = put_reason(f.kind, &mut out);
+        let c = put_place(&text, f.at, &mut out);
+        return a && b && c;
+    }
+    if f.kind == UNEXPECTED {
+        let a = put(&mut out, b"JSON error: unexpected character `");
+        let b = put_char(&mut out, byte(&text, f.at));
+        let c = put(&mut out, b"`");
+        let d = put_place(&text, f.at, &mut out);
+        return a && b && c && d;
+    }
+    if f.kind == TRAILING {
+        let a = put(&mut out, b"JSON error: trailing characters");
+        let b = put_place(&text, f.at, &mut out);
+        return a && b;
+    }
+    if f.kind == DUPLICATE {
+        let a = put(&mut out, b"JSON error: duplicate field `");
+        let b = put_key(&text, f.at, &mut out);
+        let c = put(&mut out, b"`");
+        return a && b && c;
+    }
+    if f.kind == DEPTH {
+        let a = put(&mut out, b"JSON value nesting depth ");
+        let b = put_number(&mut out, f.more);
+        let c = put(&mut out, b" exceeds limit ");
+        let d = put_number(&mut out, MAX_DEPTH);
+        return a && b && c && d;
+    }
+    if f.kind == ROOT_DEPTH {
+        return put(&mut out, b"JSON root depth must be at least 1");
+    }
+    if f.kind == UTF8 {
+        let a = put(&mut out, b"invalid utf-8 sequence of ");
+        let b = put_number(&mut out, f.more);
+        let c = put(&mut out, b" bytes from index ");
+        let d = put_number(&mut out, f.at);
+        return a && b && c && d;
+    }
+    if f.kind == UTF8_SHORT {
+        let a = put(&mut out, b"incomplete utf-8 byte sequence from index ");
+        let b = put_number(&mut out, f.at);
+        return a && b;
+    }
+    false
+}
+
+/// `{:?}` of the key, in quotes and with Rust's escapes.
+fn put_debug_key(text: &[u8], quote: usize, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    let mut plain: Vec<u8> = vec_new();
+    let ok = put_key(&text, quote, &mut plain);
+    if !ok || plain.len() > ue_text::MAX_TEXT {
+        return false;
+    }
+    let size = 6 * plain.len() + 2;
+    let mut quoted: Vec<u8> = vec_new();
+    let zeros = [0u8; 256];
+    let mut made: usize = 0;
+    while made < size
+        invariant made <= size
+        decreases size - made
+    {
+        let k = if size - made < 256 { size - made } else { 256 };
+        let more = put(&mut quoted, &zeros[0..k]);
+        if !more {
+            return false;
+        }
+        made += k;
+    }
+    let end = plain.len();
+    let w: Written = ue_text::debug_str(&plain, 0, end, &mut quoted);
+    if !w.ok || w.n > quoted.len() {
+        return false;
+    }
+    put(&mut out, &quoted[0..w.n])
+}
+
+/// `{:?}` of the character that Rust makes of one byte. The bytes that can stand here are
+/// ASCII and the first bytes of UTF-8 sequences, and of these only controls, the quote and
+/// the backslash are escaped.
+fn put_debug_char(c: u32, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    if c == 0 { return put(&mut out, b"'\\0'"); }
+    if c == 9 { return put(&mut out, b"'\\t'"); }
+    if c == 10 { return put(&mut out, b"'\\n'"); }
+    if c == 13 { return put(&mut out, b"'\\r'"); }
+    if c == 39 { return put(&mut out, b"'\\''"); }
+    if c == 92 { return put(&mut out, b"'\\\\'"); }
+    if c < 32 || c == 127 {
+        let high = c / 16;
+        let low = c % 16;
+        let a = put(&mut out, b"'\\u{");
+        let mut b = true;
+        if high > 0 {
+            b = put_byte(&mut out, (high + 48) as u8);
+        }
+        let d = put_byte(&mut out, if low < 10 { (low + 48) as u8 } else { (low + 87) as u8 });
+        let e = put(&mut out, b"}'");
+        return a && b && d && e;
+    }
+    let a = put(&mut out, b"'");
+    let b = put_char(&mut out, c);
+    let d = put(&mut out, b"'");
+    a && b && d
+}
+
+pub fn debug(text: &[u8], f: Fault, out: &mut Vec<u8>) -> bool {
+    if f.kind == NONE || f.at > text.len() {
+        return false;
+    }
+    if f.kind <= NOT_FINITE {
+        let a = put(&mut out, b"WithPos { msg: \"");
+        let b = put_reason(f.kind, &mut out);
+        let c = put(&mut out, b"\", ");
+        let d = put_fields(&text, f.at, &mut out);
+        return a && b && c && d;
+    }
+    if f.kind == UNEXPECTED {
+        let a = put(&mut out, b"UnexpectedCharacter { found: Char(");
+        let b = put_debug_char(byte(&text, f.at), &mut out);
+        let c = put(&mut out, b"), ");
+        let d = put_fields(&text, f.at, &mut out);
+        return a && b && c && d;
+    }
+    if f.kind == TRAILING {
+        let a = put(&mut out, b"TrailingCharacters { ");
+        let b = put_fields(&text, f.at, &mut out);
+        return a && b;
+    }
+    if f.kind == DUPLICATE {
+        let a = put(&mut out, b"DuplicateField { field: ");
+        let b = put_debug_key(&text, f.at, &mut out);
+        let c = put(&mut out, b" }");
+        return a && b && c;
+    }
+    if f.kind == DEPTH {
+        let a = put(&mut out, b"NestingDepthExceeded { depth: ");
+        let b = put_number(&mut out, f.more);
+        let c = put(&mut out, b", limit: ");
+        let d = put_number(&mut out, MAX_DEPTH);
+        let e = put(&mut out, b", context: \"JSON value\" }");
+        return a && b && c && d && e;
+    }
+    if f.kind == ROOT_DEPTH {
+        return put(&mut out, b"Message(\"JSON root depth must be at least 1\")");
+    }
+    if f.kind == UTF8 {
+        let a = put(&mut out, b"Utf8Error { valid_up_to: ");
+        let b = put_number(&mut out, f.at);
+        let c = put(&mut out, b", error_len: Some(");
+        let d = put_number(&mut out, f.more);
+        let e = put(&mut out, b") }");
+        return a && b && c && d && e;
+    }
+    if f.kind == UTF8_SHORT {
+        let a = put(&mut out, b"Utf8Error { valid_up_to: ");
+        let b = put_number(&mut out, f.at);
+        let c = put(&mut out, b", error_len: None }");
+        return a && b && c;
+    }
+    false
+}
+
+pub fn format_err_debug(text: &[u8], root_depth: usize, out: &mut Vec<u8>) -> bool {
+    let f: Fault = explain(&text, root_depth);
+    if f.kind == NONE || f.kind > UTF8_SHORT {
+        return false;
+    }
+    let a = display(&text, f, &mut out);
+    let b = put(&mut out, b"; debug=");
+    let c = debug(&text, f, &mut out);
+    a && b && c
+}
