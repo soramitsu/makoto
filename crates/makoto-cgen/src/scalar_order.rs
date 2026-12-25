@@ -308,6 +308,27 @@ impl Order {
         code.end();
     }
 
+    // The same order for a caller that has yet to read the last words. They
+    // are arguments of the tie arm alone, so unequal first words decide the
+    // order without them. The entry has no fault or effect of its own, and
+    // `FnOnce` cannot run twice. Neither form is always the faster one. This
+    // one saves a read and branches on the tie. The selection above reads
+    // both words and has no such branch.
+    pub(super) fn emit_lazy_tail(&self, code: &mut Code, name: &str) {
+        let t = self.input.name();
+        code.line("#[inline(always)]");
+        code.line("#[allow(dead_code)]");
+        code.begin(&format!(
+            "pub fn lazy_ordering_{name}(v0: {t}, v2: {t}, tails: Option<impl FnOnce() -> ({t}, {t})>) -> ::core::cmp::Ordering"
+        ));
+        code.line("let order = v0.cmp(&v2);");
+        code.line("let Some(tails) = tails else { return order; };");
+        code.line("if order.is_ne() { return order; }");
+        code.line("let (v1, v3) = tails();");
+        code.line("v1.cmp(&v3)");
+        code.end();
+    }
+
     pub(super) fn emit_pair(&self, code: &mut Code) {
         self.select_pair(code);
         code.line(format!(

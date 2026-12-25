@@ -68,6 +68,11 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
     if !f.requires.is_empty() || !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) {
         return None;
     }
+    // An inlined body has no return at which to clear the registers (D-212). The form for
+    // slices below does not reach the same test in `function`.
+    if f.clear_registers {
+        return None;
+    }
     let mut code = Code::default();
     code.line("// Generated from Makoto Core with --release --library-json --inline-rust.");
     code.line("const _: () = assert!(usize::BITS == 64);");
@@ -86,6 +91,7 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
     // comparison when we know the complete two-word ordering.
     if let Some(order) = scalar_order::pair(program, f, f.body.as_deref()?) {
         order.emit_optional_tail(&mut code, name);
+        order.emit_lazy_tail(&mut code, name);
     }
     // Expose the native ordering as well as the unsigned rank. Converting
     // to a rank and back can otherwise leave two comparisons in a caller.
@@ -187,7 +193,13 @@ fn function(
     output: &mut Code,
     pending: &mut BTreeSet<usize>,
 ) -> Option<()> {
-    if !f.effects.is_empty() || f.partial || f.trait_contract.is_some() || !f.decreases.is_empty() {
+    // Without a definition here, a caller has none either and stays behind its C export.
+    if !f.effects.is_empty()
+        || f.partial
+        || f.clear_registers
+        || f.trait_contract.is_some()
+        || !f.decreases.is_empty()
+    {
         return None;
     }
     let body = f.body.as_deref()?;

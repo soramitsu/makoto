@@ -122,10 +122,10 @@ impl Guarded {
                 let width = word.bits() / 8;
                 let ty = word.name();
                 code.begin(&format!("pub fn prefix_{name}<'a>(v0: bool, v1: impl FnOnce() -> Option<&'a [u8]>) -> bool"));
-                // Keep the bypass and absence checks small. Materialize
-                // the key only inside the fixed-width comparison, shared
-                // across all callers of this entry.
-                code.line("#[inline(never)]");
+                // Share one copy of the comparison across the callers that
+                // leave it out of line. A loop testing many slices needs it
+                // inline to keep the key in a register, so only hint.
+                code.line("#[inline]");
                 code.begin("fn matches(b: &[u8]) -> bool");
                 code.line(format!(
                     "b.first_chunk::<{width}>().is_some_and(|h| *h == {key}{ty}.to_be_bytes())"

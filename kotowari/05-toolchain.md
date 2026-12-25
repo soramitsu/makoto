@@ -868,10 +868,12 @@ An absent key means that this lowering does not support the definition.
 The entry must have no preconditions. The supported subset includes integers
 and booleans, mutable scalar outputs, shared byte slices, local scalar arrays,
 branches, loops and calls to supported helpers. Helpers are local to the
-entry. Recursive and effectful functions are omitted. A recognized unsigned
-byte comparison also provides `ordering_SYMBOL`, which returns Rust's
-`core::cmp::Ordering` directly. The original entry returns its usual rank
-in 0 through 2. Checked mode has no inline output.
+entry. Recursive and effectful functions are omitted. So are functions
+marked `#[clear_registers]` and all functions that call one, since an
+inlined body has no return that clears the registers (D-212). A recognized
+unsigned byte comparison also provides `ordering_SYMBOL`, which returns
+Rust's `core::cmp::Ordering` directly. The original entry returns its usual
+rank in 0 through 2. Checked mode has no inline output.
 
 A loop that compares two byte streams inside the borrowed slices can skip
 their common prefix, as in a release C library (§7.1). The skip uses slice
@@ -957,6 +959,15 @@ For a public pair comparison the inline library also supplies
 `(a, a)` and `(c, c)`, so comparing the first words suffices. A host
 comparing overlapping windows may omit the tails when each final
 window is identical to its first window.
+
+`lazy_ordering_SYMBOL(a, c, tails)` returns the same order to a host that
+has not read the tails yet. It takes an optional closure returning
+`(b, d)`, calls it once if `a == c`, and otherwise drops it without a call.
+The source reads `b` and `d` only in the arm for a tie, so the result does
+not depend on them elsewhere. The entry itself has no fault or effect. Those
+of the closure are the host's, and occur only on a tie. This saves a read
+but branches on the tie, which `ordering_SYMBOL` avoids. Which one is faster
+depends on the processor and on the order of the comparisons.
 
 An integer selector of the form `if present == 0 { return fallback; } index`
 can also export `optional_SYMBOL(index, fallback)`. The presence flag must
@@ -1139,7 +1150,9 @@ unsigned 16-, 32- or 64-bit words.
   slice. A false flag returns true without invoking the callback.
   Otherwise it calls once and compares the first word's bytes with
   the big-endian representation of `K`. Missing or short slices stand
-  for a zero word. The comparison ignores trailing bytes.
+  for a zero word. The comparison ignores trailing bytes. It is a
+  private helper with an inlining hint, so the Rust optimizer decides
+  for each caller whether to copy or call it.
 - For `flag == 1 && x <= y / K` with a positive literal,
   `predicate_<symbol>` takes two words of the same width followed by a
   Boolean flag. It evaluates the quotient only on the true path.
