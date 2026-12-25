@@ -7,6 +7,7 @@ mod bounded_product;
 mod byte_match;
 mod checked_add;
 mod checked_scale;
+mod cleared_inline;
 mod core02;
 mod crc;
 mod extra_reads;

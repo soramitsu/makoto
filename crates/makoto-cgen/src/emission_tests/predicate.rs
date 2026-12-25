@@ -407,6 +407,92 @@ fn guarded_prefix_is_lazy_and_matches_big_endian_words() {
 }
 
 #[test]
+fn guarded_prefix_only_hints_at_inlining_its_comparison() {
+    for (ty, width, key) in [
+        ("u16", 2, "12150"),
+        ("u32", 4, "287454020"),
+        ("u64", 8, "3420028085488415535"),
+    ] {
+        let (name, code) = emit(&format!(
+            "pub fn query(flag: u8, x: {ty}) -> u8 {{ if flag == 0 || x == {key} {{ 1 }} else {{ 0 }} }}"
+        ));
+        // A call per test costs a loop more than the comparison does.
+        let entry = format!(
+            "#[inline(always)]
+#[allow(dead_code)]
+pub fn prefix_{name}<'a>(v0: bool, v1: impl FnOnce() -> Option<&'a [u8]>) -> bool {{
+    #[inline]
+    fn matches(b: &[u8]) -> bool {{
+        b.first_chunk::<{width}>().is_some_and(|h| *h == {key}{ty}.to_be_bytes())
+    }}
+    !v0 || v1().is_some_and(matches)
+}}
+"
+        );
+        assert_eq!(code.matches(&entry).count(), 1, "{code}");
+        assert_eq!(code.matches("fn matches(").count(), 1, "{code}");
+        assert!(!code.contains("#[inline(never)]"), "{code}");
+    }
+}
+
+#[test]
+fn guarded_prefix_requires_a_leading_byte_flag_and_one_nonzero_word() {
+    let source = "pub fn t(f: u8, x: u64) -> u8 { if f == 0 || x == 8 { 1 } else { 0 } }";
+    let absent = |source: &str| {
+        let (_, code) = emit(source);
+        assert!(!code.contains("pub fn prefix_"), "{source}");
+        assert!(!code.contains("fn matches("), "{source}");
+    };
+    assert!(emit(source).1.contains("pub fn prefix_"));
+    for (from, to) in [
+        ("f: u8", "f: u16"),
+        ("f: u8", "f: i8"),
+        ("x: u64", "x: u8"),
+        ("x: u64", "x: i64"),
+        ("x: u64", "x: i32"),
+        ("x: u64", "x: &mut u64"),
+        ("f: u8", "f: &mut u8"),
+        ("f: u8, x: u64", "x: u64, f: u8"),
+        ("x: u64)", "x: u64, y: u64)"),
+        ("-> u8", "-> u16"),
+        ("f == 0", "f != 0"),
+        ("f == 0", "f == 1"),
+        ("f == 0", "f <= 0"),
+        ("||", "&&"),
+        ("x == 8", "x == 0"),
+        ("x == 8", "x != 8"),
+        ("x == 8", "x >= 8"),
+        ("x == 8", "x +% 1 == 8"),
+        ("x == 8", "x == 8 || x == 9"),
+        ("f == 0 || x == 8", "x == 8 || f == 0"),
+        ("f == 0 || x == 8", "x == 8"),
+        ("f == 0 || x == 8", "(if f == 0 { false } else { x == 8 })"),
+        ("{ 1 }", "{ 0 }"),
+        ("{ 1 }", "{ 2 }"),
+        ("{ 0 }", "{ f }"),
+    ] {
+        let changed = source.replacen(from, to, 1);
+        assert_ne!(changed, source);
+        absent(&changed);
+    }
+    // The same locals as the recognized form, with another value in one arm.
+    for test in [
+        "if f == 0 { false } else { let t = x == 8; t }",
+        "if f == 0 { true } else { let t = x == 8; true }",
+        "if f == 0 { true } else { let t = x == 8; f == 1 }",
+    ] {
+        absent(&source.replace("f == 0 || x == 8", &format!("({test})")));
+    }
+    // The result must follow the whole test, not the flag alone.
+    absent("pub fn t(f: u8, x: u64) -> u8 { let a = f == 0; a || x == 8; if a { 1 } else { 0 } }");
+    // The other guarded forms take words, not bytes to compare.
+    absent("pub fn t(x: u64, y: u64, f: u8) -> u8 { if f == 1 && x <= y / 2 { 1 } else { 0 } }");
+    absent(
+        "pub fn t(x: u64, f: u8, y: u64) -> u8 { if x >= 1 && x <= 8 && f == 0 && y != 0 { 1 } else { 0 } }",
+    );
+}
+
+#[test]
 fn guarded_range_preserves_word_bounds_flag_and_nonzero_test() {
     let mut checks = String::new();
     for (ty, lo, hi) in [
