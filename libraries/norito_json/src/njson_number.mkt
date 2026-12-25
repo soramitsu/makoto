@@ -1,0 +1,309 @@
+use njson_lex::byte;
+use njson_lex::digits_stop;
+
+fn step(q: u32, b: u32) -> i64
+    requires q <= 9
+    ensures result == num_step(q as int, b as int)
+    ensures result <= 9
+{
+    let digit = b >= 48 && b <= 57;
+    if q <= 1 {
+        if b == 48 {
+            return 2;
+        }
+        if digit {
+            return 3;
+        }
+        if q == 0 && b == 45 {
+            return 1;
+        }
+        return -1;
+    }
+    if q == 2 || q == 3 {
+        if digit {
+            if q == 2 {
+                return 9;
+            }
+            return 3;
+        }
+        if b == 46 {
+            return 4;
+        }
+        if b == 101 || b == 69 {
+            return 6;
+        }
+        return -1;
+    }
+    if q == 4 {
+        if digit {
+            return 5;
+        }
+        return -1;
+    }
+    if q == 5 {
+        if digit {
+            return 5;
+        }
+        if b == 101 || b == 69 {
+            return 6;
+        }
+        return -1;
+    }
+    if q == 6 {
+        if digit {
+            return 8;
+        }
+        if b == 43 || b == 45 {
+            return 7;
+        }
+        return -1;
+    }
+    if q <= 8 {
+        if digit {
+            return 8;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/// Whether the digits at `a` have a value of at most `tens * 10 + last`.
+fn at_most(text: &[u8], a: usize, tens: u128, last: u128) -> bool
+    requires a <= text.len() && last <= 9 && tens <= 34028236692093846346337460743176821145
+    requires last <= 5 || tens <= 922337203685477580
+    ensures result == (capped(text@, text.len() as int, a as int, 0, tens as int, last as int) >= 0)
+{
+    let n = text.len();
+    let mut i = a;
+    let mut v: u128 = 0;
+    while i < n
+        invariant a <= i && i <= n && n == text.len() && v <= tens * 10 + last
+        invariant last <= 9 && tens <= 34028236692093846346337460743176821145
+        invariant last <= 5 || tens <= 922337203685477580
+        invariant capped(text@, text.len() as int, a as int, 0, tens as int, last as int)
+            == capped(text@, text.len() as int, i as int, v as int, tens as int, last as int)
+        decreases n - i
+    {
+        let c = byte(&text, i);
+        if c < 48 || c > 57 {
+            return true;
+        }
+        let d = (c - 48) as u128;
+        if v > tens {
+            return false;
+        }
+        if v == tens && d > last {
+            return false;
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    true
+}
+
+fn exp_value(text: &[u8], a: usize) -> i64
+    requires a <= text.len()
+    ensures result == exp_val(text@, text.len() as int, a as int, 0)
+    ensures 0 <= result && result <= 655359
+{
+    let n = text.len();
+    let mut i = a;
+    let mut v: i64 = 0;
+    while i < n
+        invariant a <= i && i <= n && n == text.len() && 0 <= v && v <= 655359
+        invariant exp_val(text@, text.len() as int, a as int, 0) == exp_val(text@, text.len() as int, i as int, v as int)
+        decreases n - i
+    {
+        let c = byte(&text, i);
+        if c < 48 || c > 57 {
+            return v;
+        }
+        if v < 65536 {
+            v = v * 10 + (c as i64 - 48);
+        }
+        i += 1;
+    }
+    v
+}
+
+fn exponent_at(text: &[u8], i: usize) -> i64
+    requires i <= text.len()
+    ensures result == exponent(text@, text.len() as int, i as int)
+    ensures -655359 <= result && result <= 655359
+{
+    let c = byte(&text, i);
+    if c == 101 || c == 69 {
+        let g = byte(&text, i + 1);
+        if g == 45 {
+            return 0 - exp_value(&text, i + 2);
+        }
+        if g == 43 {
+            return exp_value(&text, i + 2);
+        }
+        return exp_value(&text, i + 1);
+    }
+    0
+}
+
+fn lead_at(text: &[u8], a: usize) -> usize
+    requires a <= text.len()
+    ensures result == lead(text@, text.len() as int, a as int)
+    ensures a <= result && result <= text.len()
+{
+    let n = text.len();
+    let mut i = a;
+    while i < n
+        invariant a <= i && i <= n && n == text.len()
+        invariant lead(text@, text.len() as int, a as int) == lead(text@, text.len() as int, i as int)
+        decreases n - i
+    {
+        let c = byte(&text, i);
+        if c != 48 && c != 46 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn below_at(text: &[u8], z: usize) -> bool
+    requires z <= text.len()
+    ensures result == below(text@, text.len() as int, z as int, 0)
+{
+    let n = text.len();
+    let mut i = z;
+    let mut t: usize = 0;
+    while i < n
+        invariant z <= i && i <= n && n == text.len() && t <= 309
+        invariant below(text@, text.len() as int, z as int, 0) == below(text@, text.len() as int, i as int, t as int)
+        decreases n - i
+    {
+        let c = byte(&text, i);
+        if c != 46 {
+            if c < 48 || c > 57 {
+                return t < 309;
+            }
+            if t >= 309 {
+                return false;
+            }
+            let d = byte(&INF_DIGITS, t);
+            if c < d {
+                return true;
+            }
+            if c > d {
+                return false;
+            }
+            t += 1;
+        }
+        i += 1;
+    }
+    t < 309
+}
+
+fn finite_at(text: &[u8], a: usize, b: usize) -> bool
+    requires a <= b && b <= text.len()
+    ensures result == finite(text@, text.len() as int, a as int, b as int)
+{
+    let z = lead_at(&text, a);
+    let c = byte(&text, z);
+    if c < 48 || c > 57 {
+        return true;
+    }
+    let mut f = b;
+    let p = byte(&text, b);
+    if p == 46 {
+        f = digits_stop(&text, b + 1);
+    }
+    let e = exponent_at(&text, f);
+    if z < b {
+        // More integer digits than any negative exponent can take back.
+        let w = b - z;
+        if w > 1000000 {
+            return false;
+        }
+        let q = w as i64 + e;
+        if q < 309 {
+            return true;
+        }
+        if q > 309 {
+            return false;
+        }
+        return below_at(&text, z);
+    }
+    let w = z - b;
+    if w > 1000000 {
+        return true;
+    }
+    let q = 1 - w as i64 + e;
+    if q < 309 {
+        return true;
+    }
+    if q > 309 {
+        return false;
+    }
+    below_at(&text, z)
+}
+
+fn int_fits_at(text: &[u8], a: usize, neg: usize) -> bool
+    requires a <= text.len() && neg <= 1
+    ensures result == int_fits(text@, text.len() as int, a as int, neg as int)
+{
+    if neg == 1 {
+        return at_most(&text, a, 922337203685477580, 8);
+    }
+    at_most(&text, a, 34028236692093846346337460743176821145, 5)
+}
+
+pub fn number_fits(text: &[u8], a: usize, neg: usize) -> bool {
+    let b = digits_stop(&text, a);
+    let c = byte(&text, b);
+    if c == 46 || c == 101 || c == 69 {
+        return finite_at(&text, a, b);
+    }
+    int_fits_at(&text, a, neg)
+}
+
+fn stop_at(text: &[u8], i: usize, q: u32, p: usize) -> usize
+    requires p < text.len() && i <= text.len()
+    ensures result == num_stop(text@, text.len() as int, i as int, q as int, p as int)
+    ensures result == 0 || (result == i && q != 0)
+{
+    if q == 2 || q == 3 || q == 5 || q == 8 {
+        let c = byte(&text, p);
+        if c == 45 {
+            let f = number_fits(&text, p + 1, 1);
+            if f {
+                return i;
+            }
+            return 0;
+        }
+        let f = number_fits(&text, p, 0);
+        if f {
+            return i;
+        }
+        return 0;
+    }
+    0
+}
+
+pub fn number_end(text: &[u8], pos: usize) -> usize {
+    let n = text.len();
+    let mut i = pos;
+    let mut q: u32 = 0;
+    while i < n
+        invariant pos <= i && i <= n && n == text.len() && q <= 9 && pos < n
+        invariant q == 0 || pos < i
+        invariant num_run(text@, text.len() as int, pos as int, 0, pos as int)
+            == num_run(text@, text.len() as int, i as int, q as int, pos as int)
+        decreases n - i
+    {
+        let b = byte(&text, i);
+        let t = step(q, b);
+        if t < 0 {
+            return stop_at(&text, i, q, pos);
+        }
+        q = t as u32;
+        i += 1;
+    }
+    stop_at(&text, i, q, pos)
+}

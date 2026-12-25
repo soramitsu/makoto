@@ -74,13 +74,14 @@ derive macros for the typed reader.
 The [Makoto adapter](../scripts/services-json-rust/receipt.mkt) is added to
 a disposable copy of the [checked driver](../libraries/serde_json/conformance/src/main.mkt).
 It rejects unknown and repeated keys, requires all fields and uses the
-library's string and `u64` readers. It checks the minus sign explicitly
-because the generic integer reader accepts negative zero. The receipt
-writer receives the original payload span and enforces the maximum exact
-integer of 9,007,199,254,740,991. Successful output must match both Rust
-and an independent Python encoding byte for byte. The existing writer
-checks cover idempotence, output validity, length, vector output and
-the input's canonical spelling.
+library's string and `u64` readers. The driver rejects a leading minus,
+including `-0`, with `ERR_RANGE` before calling the reader. The
+`u64` reader reports `ERR_FLOAT` for 18,446,744,073,709,551,616, one above
+`u64::MAX`. The receipt writer receives the original payload span and
+enforces the maximum exact integer of 9,007,199,254,740,991.
+Successful output must match Rust and an independent Python encoding
+byte for byte. The writer checks cover idempotence, output validity,
+length, vector output and the input's canonical spelling.
 
 The [frozen compiler built with Rust 1.94.1](services-native-examples.md#apple-arm64-qualification)
 replayed 2,517 obligations for this driver under `makoto-linear/4`

@@ -18,11 +18,71 @@ fn append(body: &mut Vec<u8>, data: &[u8], s: usize, e: usize) -> bool
     true
 }
 
+/// The prefix is complete: the flag and the announced length are checked and the message's
+/// memory reserved (tonic codec/decode.rs).
+fn open_message(a: &mut Asm, body: &mut Vec<u8>, max: usize) -> u8
+    uses alloc
+    requires a.have == 5 && a.got <= a.len && a.len <= max && !a.done
+    ensures a.have == 5 && a.head == old(a).head
+    ensures result == FEED_OK ==> tn_body::asm_ok(a, max)
+    ensures result != FEED_OK ==> a.len == old(a).len && a.got == old(a).got
+        && a.done == old(a).done && body@ == old(body)@
+    ensures old(a).head[0] == 1 ==> result == FEED_COMPRESSED
+    ensures result <= 5
+{
+    let flag: u8 = a.head[0];
+    if flag == 1 {
+        return FEED_COMPRESSED;
+    }
+    if flag > 1 {
+        return FEED_BAD_FLAG;
+    }
+    let len: u64 = (a.head[1] as u64) * 16777216 + (a.head[2] as u64) * 65536
+        + (a.head[3] as u64) * 256 + (a.head[4] as u64);
+    if len > max as u64 {
+        return FEED_TOO_LARGE;
+    }
+    let n: usize = len as usize;
+    let ok: bool = vec_try_reserve(&mut body, n);
+    if !ok {
+        return FEED_NOMEM;
+    }
+    a.len = n;
+    a.got = 0;
+    if n == 0 {
+        a.done = true;
+    }
+    FEED_OK
+}
+
 pub fn feed(a: &mut Asm, data: &[u8], start: usize, end: usize, body: &mut Vec<u8>, max: usize) -> u8 {
+    if a.have == 0 && end - start >= 5 {
+        // A whole prefix in one piece: the same steps as `feed_rest` takes one octet at a time.
+        a.head = [data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4]];
+        a.have = 5;
+        let r: u8 = open_message(&mut a, &mut body, max);
+        if r != FEED_OK {
+            return r;
+        }
+        return feed_rest(&mut a, &data, start + 5, end, &mut body, max);
+    }
+    feed_rest(&mut a, &data, start, end, &mut body, max)
+}
+
+/// `feed` from any state; a complete prefix is never changed.
+fn feed_rest(a: &mut Asm, data: &[u8], start: usize, end: usize, body: &mut Vec<u8>, max: usize) -> u8
+    uses alloc
+    requires start <= end && end <= data.len()
+    requires tn_body::asm_ok(a, max)
+    ensures tn_body::asm_ok(a, max)
+    ensures result <= 5
+    ensures old(a).have == 5 ==> a.have == 5 && a.head == old(a).head
+{
     let mut i: usize = start;
     while i < end
         invariant start <= i && i <= end && end <= data.len()
         invariant tn_body::asm_ok(a, max)
+        invariant old(a).have == 5 ==> a.have == 5 && a.head == old(a).head
         decreases end - i
     {
         if a.done {
@@ -34,27 +94,9 @@ pub fn feed(a: &mut Asm, data: &[u8], start: usize, end: usize, body: &mut Vec<u
             a.have = k + 1;
             i = i + 1;
             if a.have == 5 {
-                let flag: u8 = a.head[0];
-                if flag == 1 {
-                    return FEED_COMPRESSED;
-                }
-                if flag > 1 {
-                    return FEED_BAD_FLAG;
-                }
-                let len: u64 = (a.head[1] as u64) * 16777216 + (a.head[2] as u64) * 65536
-                    + (a.head[3] as u64) * 256 + (a.head[4] as u64);
-                if len > max as u64 {
-                    return FEED_TOO_LARGE;
-                }
-                let n: usize = len as usize;
-                let ok: bool = vec_try_reserve(&mut body, n);
-                if !ok {
-                    return FEED_NOMEM;
-                }
-                a.len = n;
-                a.got = 0;
-                if n == 0 {
-                    a.done = true;
+                let r: u8 = open_message(&mut a, &mut body, max);
+                if r != FEED_OK {
+                    return r;
                 }
             }
         } else {

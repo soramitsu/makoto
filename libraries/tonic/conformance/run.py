@@ -6,9 +6,10 @@
 DRIVER is the built conformance/client binary; PKI_DIR holds the throwaway PKI made by
 make_certs.sh. Prints every case with what was observed and PASS or FAIL, then a summary;
 exits 1 when any case fails. `--leak CALLS` adds the long run (CALLS echo calls, then a
-reconnect-churn run) that samples the driver's RSS and open descriptors.
+reconnect-churn run) that samples the driver's memory footprint and open descriptors.
 Standard library only.
 """
+import ctypes
 import json
 import os
 import queue
@@ -50,6 +51,28 @@ def readline(proc, timeout, what):
         proc.lines.q.put(None)
         raise RuntimeError('%s exited (status %s)' % (what, proc.poll()))
     return line
+
+
+class Stalls:
+    """How long this machine stands still: the largest delay of a 5 ms ticker since `take`.
+    Printed beside the long run, so that a call that ran out its deadline there can be told
+    from a machine that stopped; it never turns a failure into a pass."""
+
+    def __init__(self):
+        self.worst = 0.0
+        threading.Thread(target=self.tick, daemon=True).start()
+
+    def tick(self):
+        last = time.monotonic()
+        while True:
+            time.sleep(0.005)
+            now = time.monotonic()
+            self.worst = max(self.worst, now - last - 0.005)
+            last = now
+
+    def take(self):
+        worst, self.worst = self.worst, 0.0
+        return int(worst * 1000)
 
 
 class Server:
@@ -194,11 +217,24 @@ def target(pki, port, ca='ca.pem', cert='client.pem', key='client.key', pins='pi
             workers, queue]
 
 
+def footprint_kib(pid):
+    """What the process really holds, in KiB: resident, compressed and swapped pages. The
+    resident size alone rises and falls as a loaded machine pages the process out and in."""
+    if sys.platform == 'darwin':
+        info = (ctypes.c_uint64 * 64)()  # struct rusage_info_v4: a 16-byte UUID, then u64 fields
+        if ctypes.CDLL('/usr/lib/libproc.dylib').proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+            raise RuntimeError('proc_pid_rusage failed for %d' % pid)
+        return info[2 + 7] // 1024  # ri_phys_footprint
+    with open('/proc/%d/status' % pid) as f:
+        fields = dict(l.split(':', 1) for l in f)
+    return sum(int(fields[k].split()[0]) for k in ('RssAnon', 'VmSwap'))
+
+
 def sample(pid):
-    rss = int(subprocess.run(['ps', '-o', 'rss=', '-p', str(pid)], capture_output=True, text=True).stdout.strip() or 0)
+    held = footprint_kib(pid)
     out = subprocess.run(['lsof', '-n', '-P', '-p', str(pid)], capture_output=True, text=True).stdout
     fds = sum(1 for l in out.splitlines()[1:] if l.split()[3][:1].isdigit())
-    return rss, fds
+    return held, fds
 
 
 def cases(run, binary, pki, srv):
@@ -366,11 +402,26 @@ def cases(run, binary, pki, srv):
               and 4500 <= r['ms'] <= 8000, 'kind=3 code=14 sent=0 ~5 s')
 
     # Pool behaviour.
+    # A full pool makes a call wait in line for room until its deadline, as the Rust channel's
+    # tower buffer does (kasumi-transport lib.rs:679-680).
     x = Driver(binary, target(pki, main, workers=1, queue=0), 'full pool')
     s = x.parallel('/t.T/slow.300', 8, 4, 5, 5000, 1024, 1000)
+    run.check('full pool waits for room', s, s['done'] == 8 and s['ok'] == 8 and 2300 <= s['ms'] <= 4900,
+              'ok=8, about 8 x 300 ms on one connection')
+    s = x.parallel('/t.T/slow.300', 4, 4, 5, 500, 1024, 1000)
+    run.check('full pool: the wait ends at the deadline', s,
+              s['done'] == 4 and s['ok'] == 1 and s['failed'] == 3 and s['first_kind'] == TIMEOUT
+              and s['first_code'] == 4 and 450 <= s['ms'] <= 1500,
+              'ok=1, 3 DEADLINE_EXCEEDED at about 500 ms')
+    s = x.parallel('/t.T/slow.200', 4, 4, 5, 0, 1024, 1000)
+    run.check('full pool, no deadline: waits until room', s, s['done'] == 4 and s['ok'] == 4
+              and 750 <= s['ms'] <= 3000, 'ok=4, about 4 x 200 ms')
+    # In arrival order: a task that finished a call must not take the slot again before the
+    # seven that wait. Without the line some task waits out its 5 s here.
+    s = x.parallel('/t.T/slow.5', 200, 8, 5, 5000, 1024, 1000)
+    run.check('full pool: nobody is starved', s, s['done'] == 200 and s['ok'] == 200,
+              'ok=200 of 8 tasks on one connection, 5 s each')
     x.stop()
-    run.check('full pool refuses at once', s, s['done'] == 8 and s['failed'] >= 1 and s['first_kind'] == LOCAL
-              and s['first_code'] == 8 and s['ok'] + s['failed'] == 8, 'some RESOURCE_EXHAUSTED, none lost')
     x = Driver(binary, target(pki, main, workers=1, queue=8), 'queued deadline')
     s = x.parallel('/t.T/slow.400', 4, 4, 5, 700, 1024, 1000)
     x.stop()
@@ -389,17 +440,18 @@ def leak(run, binary, pki, srv, calls):
     run.check('leak driver starts', d.first, d.first == 'READY', 'READY')
     pid = d.proc.pid
     samples = []
+    stalls = Stalls()
 
     def progress(done, ok):
-        rss, fds = sample(pid)
+        held, fds = sample(pid)
         st = srv.stats()
-        samples.append((done, rss, fds, st['live_sessions'], st['open_streams']))
-        print('  sample calls=%d ok=%d rss_kib=%d fds=%d server_live_sessions=%d open_streams=%d'
-              % (done, ok, rss, fds, st['live_sessions'], st['open_streams']))
+        samples.append((done, held, fds, st['live_sessions'], st['open_streams']))
+        print('  sample calls=%d ok=%d footprint_kib=%d fds=%d server_live_sessions=%d open_streams=%d longest_stall_ms=%d'
+              % (done, ok, held, fds, st['live_sessions'], st['open_streams'], stalls.take()))
         sys.stdout.flush()
 
-    rss0, fds0 = sample(pid)
-    print('  before: rss_kib=%d fds=%d' % (rss0, fds0))
+    held0, fds0 = sample(pid)
+    print('  before: footprint_kib=%d fds=%d' % (held0, fds0))
     s0 = srv.stats()['sessions']
     s = d.parallel('/t.T/echo', calls, 32, 256, 10000, 4096, max(1, calls // 20), progress)
     print('  summary %s' % s)
@@ -409,13 +461,13 @@ def leak(run, binary, pki, srv, calls):
     run.check('no reconnects during the run', st, st['sessions'] - s0 <= workers, 'sessions <= %d' % workers)
     warm = [x for x in samples if x[0] >= calls // 5]
     if warm:
-        base_rss, base_fds = warm[0][1], warm[0][2]
-        top_rss = max(x[1] for x in warm)
-        last_rss, last_fds = warm[-1][1], warm[-1][2]
+        base_held, base_fds = warm[0][1], warm[0][2]
+        top_held = max(x[1] for x in warm)
+        last_held, last_fds = warm[-1][1], warm[-1][2]
         top_fds = max(x[2] for x in warm)
-        grow = top_rss - base_rss
-        run.check('RSS flat after warm-up', (base_rss, top_rss, last_rss),
-                  grow <= max(4096, base_rss // 10), 'max - first <= max(4 MiB, 10%)')
+        grow = top_held - base_held
+        run.check('footprint flat after warm-up', (base_held, top_held, last_held),
+                  grow <= max(4096, base_held // 10), 'max - first <= max(4 MiB, 10%)')
         run.check('descriptors flat', (base_fds, top_fds, last_fds), top_fds - base_fds <= 2, 'growth <= 2')
     # Reconnect churn: every 50th stream of a connection ends with GOAWAY and close.
     churn = max(1000, calls // 5)
@@ -429,9 +481,9 @@ def leak(run, binary, pki, srv, calls):
     print('  churn: %d new connections; %d calls refused by a GOAWAY that crossed the request'
           % (st['sessions'] - s0, s['refused']))
     time.sleep(1)
-    rss1, fds1 = sample(pid)
+    held1, fds1 = sample(pid)
     st = srv.stats()
-    print('  after churn: rss_kib=%d fds=%d server_live_sessions=%d' % (rss1, fds1, st['live_sessions']))
+    print('  after churn: footprint_kib=%d fds=%d server_live_sessions=%d' % (held1, fds1, st['live_sessions']))
     if warm:
         run.check('descriptors after churn', (fds0, base_fds, fds1), fds1 <= base_fds + 2, 'fds <= warm + 2')
     run.check('leak driver exits cleanly', d.stop(), d.proc.returncode == 0, 'exit 0')

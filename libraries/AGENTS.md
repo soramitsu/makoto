@@ -4,6 +4,280 @@ Rules for agents adding or repairing libraries for the Niue Pay middleware port
 (the Rust services in `../../niue-payments` rewritten in Makoto 0.2). Several
 agents work in sibling directories of this checkout at the same time.
 
+## State on 2026-12-23: read this before anything else
+
+Every lane was stopped by the usage limit on 2026-12-19 at about 15:12. What
+changed afterwards was not done by a lane, so your memory of your package and
+the older sections of its `NOTES.md` describe 19 December, not the files.
+
+- On 2026-12-20 the owner reviewed, edited and committed the whole port.
+  niue-payments master `500bbf7`, `6fd397f` and `dc5a319` track everything
+  under `niue-makoto/services`, and makoto master tracks the plain-directory
+  libraries. Later owner commits changed `services/core` (12-22) and
+  `services/tools` (12-23). New packages you may not know: `fi_bank/calendar`,
+  `fi_bank/startup`, `fi_bank/layout`, `fi_retail_state/{records,policy,wire}`,
+  `core_fees/store_io/snapshot`.
+- `services/FINISH-PROMPT.md` no longer exists. The owner's record is
+  `services/README.md` and `services/NIUE-MIGRATION.md`; the standing rules
+  are the list below.
+- Start by reading your package from disk. `GIT_OPTIONAL_LOCKS=0 git
+  --no-optional-locks log --stat -- <your directory>` shows what the owner
+  changed. Staging copies (`next/` and the like) were moved under `target/` on
+  12-20 and may be stale or broken (fi_bank's is): compare before you use one.
+- Both main repositories are clean, and the owner's other sessions commit in
+  them every day. Your work stays as working-tree changes (modified or
+  untracked files) for the owner to commit. Never run a git command that
+  writes in a main repository: no `add`, `commit`, `stash`, `reset`,
+  `checkout`, `restore`, `clean`, `rm`, `mv`, `merge`, `rebase` or `push`.
+  Before you edit a tracked file run `git status --porcelain -- <file>`
+  (read-only form as above): a modification that is not yours belongs to
+  another session, so leave the file and tell the coordinator.
+- Owner's files, never edited by a lane: `sources.toml`, `checkout.py`,
+  `test_checkout.py`, `README.md`, `studies/`, `REVIEW/` and
+  `patches/ports.toml` in this directory. `ports.toml` records the sha256 of
+  each patch file: when you regenerate a patch, write its new sha256 in your
+  `NOTES.md` under "For the owner".
+- h2's module `frame` has been `h2_frame` since 12-20, so the K0003 collision
+  with norito (below) is gone. `flow`, `huffman`, `hpack` and `conn` kept
+  their names.
+- The services directory has the instruments for re-checking: `pinned-run.py`
+  (one package on recorded library revisions), `verify-all.py` with
+  `verify-all.toml` (every supported check, 181 entries on 12-23),
+  `module-names.py` and `test_verify_logs.py`. When you add or move a check,
+  fix its entry in `verify-all.toml` and say so in your report.
+- **The Rust moved, and the port follows it.** The port started from
+  niue-payments `d3111b8` (12-19) and Iroha `db4e1e46`. Since niue-payments
+  `a0dee4c` (12-21, "Migrate Niue builds and release checks to Iroha ABI 34")
+  `rust-sibling-pins.env` pins Iroha `8ad73c5c`, `niue-core` and the FI
+  backend enable the feature `iroha-account-commitments` by default, and
+  `taira-network.json` selects a network whose accounts are commitments
+  (norm version 2). At `8ad73c5c` an `AccountId` is a 50-byte commitment, a
+  signed transaction carries an authority witness, `NewAccount` has a
+  controller and the multisig layouts changed (lane A's comparison, 12-23).
+  Kasumi's pin `ec0e5db0` did not change. So: the specification is the Rust
+  at niue-payments HEAD and Iroha `8ad73c5c`. Between `d3111b8` and HEAD the
+  Rust services changed in `niue-core/src` (34 files) and
+  `niue-fi-core/backend/src` (16 files); the gateway and the vault did not.
+  Before you rely on a Rust file, read `git diff d3111b8 HEAD -- <file>`
+  (niue-payments) or `git diff db4e1e46 8ad73c5c -- <path>` (the Iroha
+  checkout), read-only, and say in NOTES which revision each ported piece
+  now matches. Modules already verified against `db4e1e46` are kept as they
+  are, not deleted or changed in meaning: the commitment forms are added
+  beside them, and whether the old forms are removed is the owner's call.
+- Landings that were staged and held on 12-19, with their state on 12-23:
+  `jsonwebtoken` B2 (landed 12-23 19:26:45, see below) and
+  `kasumi_client` profile loading (landed 12-23 23:23:51 together with
+  `tonic`; its staged runs all passed, no run in place yet: read its
+  `NOTES.md` before you quote a figure).
+- **Landed 12-23 between 23:23 and 23:27, working-tree changes, no compiler
+  run in place yet:** `tonic` and `kasumi_client` (new package
+  `kasumi_client/files`, which needs `fs`; new modules `kc_profile`,
+  `kc_snapshot`), and in the services `fi_store`, `fi_auth_state` (envelope
+  and token modules) and `core_fees` (chain discriminant 369, stored `-0`).
+- **Landed 2026-12-23 09:42: `serde_json`'s eight modules.** The lane's text:
+
+  **serde_json grew from 4 to 8 modules on 2026-12-23 09:42**
+  (`json_float`, `json_debug`, `json_message`, `json_serde`). They give
+  serde_json 1.0.151's exact error texts and positions, " at line L column C"
+  included, for request decoders: rule S2 and the recipe are at the top of
+  `serde_json/NOTES.md`. No public name or signature changed, but existing
+  functions changed behaviour:
+
+  - `json_read::u64_value` and `i64_value` refuse `-0` with `ERR_FLOAT`
+    (serde's typed path reads it as -0.0), and give `ERR_FLOAT` for an
+    integer beyond u64/i64.
+  - `u128_value` refuses any minus.
+  - Integer and string error offsets moved to serde's index minus one.
+
+  Where Rust reads a stored body through `from_value`, `-0` is 0, so a
+  package that relied on `u64_value` reading `-0` as 0 must now accept the
+  exact token `-0` itself: kyc_vault (`vjson`, `vreq`, `vresp`), core
+  (`core_encode` `policy_read_inner`) and operator_gateway (`gw_json`
+  `need_u64`/`need_u32`/`need_i64`). The list per consumer, with file and
+  line, is "What each known consumer must change" in `serde_json/NOTES.md`.
+
+  The longer module list moved every consumer's type numbering. A package
+  without padding may meet C0712 (`mk_s128` above).
+
+  Landed by the coordinator with the lane's `target/land.sh` (11 files replaced, backups in
+  `serde_json/target/backup/pre-land`; 11 added). The coordinator's in-place run afterwards
+  (frozen compiler, logs in `serde_json/target/logs/landed`, all nine steps exit 0): check
+  4,871 obligations; 256 of 256 native, none differing; oracle self-test 392 expectations and
+  810 prefix checks; message comparison 55,360 records, 0 differences; typed decoding
+  207,955 of 207,955 records agreeing, 651 known answers.
+
+- **Ready 2026-12-23: `norito_json`** (Norito's JSON validator; rewritten by its
+  lane today, modules `njson_validate`, `njson_fault`, `njson_number`,
+  `njson_keys`, `njson_lex`, and the error text in the separate package
+  `norito_json/message`). `njson_validate::decide(text, root_depth)` is proved
+  equal to the grammar predicate `accepts` unless an allocation fails;
+  `validate(text)` is one-sided (true only for accepted text). Exact calls per
+  service are in its NOTES, "For services". Coordinator's run at 18:50 (frozen
+  compiler, through the limiter): check 1,805 obligations; 119 of 119 native;
+  `message` check 4,809 and 303 of 303 native; driver build 4,844;
+  `conformance/compare.py`: 15,899 texts, 4,258 accepted, 0 different
+  decisions, 0 different error texts, all 22 error classes reached, 25 wrong
+  references all reported. The reference is a Python reading of the Rust at
+  `8ad73c5c`: nothing was compared with the Rust itself. It cannot fill
+  core_fees' `pending_norito_json_message` (a typed decode in the Rust).
+- **Landed 2026-12-23 19:26:45: `jsonwebtoken` B2** (a verified signature and
+  a passed claim check are now values that only the library can make). No
+  compiler was reading the library at that moment. A run of yours that links
+  jsonwebtoken and started before 19:26:45 used the old source; one started
+  after it uses B2. By the lane's reading no consumer has to change:
+  `ed_key_canonical`, `verify_eddsa`, `verify_es256`, `verify_rs256` and
+  `verify_signature` moved unchanged from `jwt_verify` to the new module
+  `jwt_sig`; `jwt_verify::Decoded` keeps its 15 public fields and gains a
+  private one, so a `Decoded { .. }` literal outside the library no longer
+  compiles; new `jwt_sig::Verified` and `jwt_claims::Passed`. The full table
+  is in `jsonwebtoken/NOTES.md`, "Renames and signature changes". The lane's
+  `check` of the six consumers on scratch copies passed (fi_auth 35,890;
+  fi_core/service 30,091; core 53,901; kyc_vault/service 35,234;
+  operator_gateway/service 34,614 and server 37,246); no consumer was built
+  or tested natively with it. The coordinator's in-place run (19:27-20:01,
+  frozen compiler, own store, logs `target/services-build/coord/logs/jwt-*.log`):
+  check 12,637 obligations (714 functions, 703 examples); `test --native`
+  726 agree, 0 disagree, 0 not run; driver build 13,460; `compare.py` all
+  8,073 records match, OpenSSL cross-check 1,630 agree, 0 disagree, 18
+  skipped; `bypass.py` all 19 cases as expected (17 refused); `ct_check.py`
+  as the NOTES give it: plain PASS, and `--self-test --only
+  sign_core,sig_half_is_zero` PASS, all seven mutations caught
+  (`logs/jwt-ct-plain.log`, `logs/jwt-ct-self7.log`). With `--self-test` and
+  no `--only` the script stops with "unhandled memory instruction ... ld1.h"
+  and prints no verdict: it does not model that instruction. The first native run of
+  a consumer on B2 is fi_core's (lane's figures: 2,070 agree, 0 disagree).
+  The previous sources are in `target/backup/pre-b2`.
+- **Landed 2026-12-23 08:35: the `p256` contract.** `src/p256.mkt` gained the
+  spec function `limbs_zero` and `ensures result == limbs_zero(a)` on
+  `is_zero_limbs` and `sig_half_is_zero`; no executable statement changed.
+  Coordinator's run afterwards (frozen compiler): check 2467 obligations,
+  116 of 116 native, no example differing. The previous file is
+  `p256/target/backup/p256.mkt.pre-contract`.
+- **Every compiler run goes through the shared limiter.** On 12-23 the lanes'
+  kamotsu and makotoc processes, 45 to 63 at a time and 3 to 6 GB each, took
+  the Mac to under 1 GB of free swap; the owner's builds share the machine.
+  Start every command that runs the compiler (check, test, build, emit-core,
+  a harness that invokes kamotsu itself) as
+  `makoto/target/services-build/slot/run.sh <command> [arguments...]`. It
+  waits for one of N slots shared by all lanes (the coordinator sets N in the
+  file `limit` beside it), runs the command at nice 10 and returns its exit
+  status. Wrap the outermost command only, never nested; a run that only
+  drives a built binary needs no slot. One compiler run at a time per lane.
+  Never bypass it and never touch the slot directories.
+- **Two lanes share `iroha_data_model`.** Lane A (instructions, transactions,
+  the commitment account) keeps its working notes in
+  `iroha_data_model/target/lane-a/NOTES.md` while lane B (finality, fees) has
+  uncommitted edits in the library's `NOTES.md`; a successor reads both.
+  Lane B's "Security finding 2026-12-23" at the top of that `NOTES.md`
+  (checkpoint trust accepted a spliced checkpoint) is not fixed in the
+  committed library until lane B lands it: do not wire
+  `finality_proof::trust` into a service before then.
+- **The Mac restarted on 12-23 at 11:18,** out of memory and disk, with 27
+  lanes running. Every run died and `/tmp` and `/private/tmp` were emptied,
+  session scratch folders included. Keep nothing you need there: logs,
+  witness stores, staging copies and scripts live under your package's
+  `target/`. A log without its final line is a run that died: discard it.
+  The limiter now also waits while less than 80 GB of disk is free or more
+  than 48 GB of swap is in use ("machine guard" in its output: just wait).
+  Disk is part of the budget: remove your own stale staging copies and
+  build output under your `target/`, by explicit path, and keep one witness
+  store per package.
+- **Findings about the Rust itself, for the owner (12-23, by reading; no Rust
+  or Kasumi was run).** Kasumi stamps a document with the tenant revision of
+  its last write (`kasumi-engine/src/state.rs:4712`; the revision is
+  `revision_base` plus the raft log index, `:2102`). Two Rust modules expect
+  per-document counters instead, and their tests pass only because their
+  in-memory test backends count per document: the KYC vault
+  (`kasumi_staged_journal.rs:445` and `:473`, `storage.rs:155` and `:229`,
+  `kasumi_recoveries.rs:365`) and FI Core's audit store
+  (`backend/src/audit/native.rs:387`, `version != 1`). `store.rs`,
+  `fi_push_state.rs` and niue-core's audit store are written for tenant
+  revisions. The port reproduces each Rust check as it is; a harness that has
+  a Kasumi peer runs both numberings and says which is which. If your Rust
+  module compares a document version with a constant or with a counter it
+  wrote itself, say so in your NOTES under "Findings about the Rust".
+- **`-0` depends on how the Rust reads the number (12-23; read by the
+  coordinator in the source the services link, not run).** The services link
+  Kasumi's fork `kasumi/vendor/serde_json-1.0.151` with `arbitrary_precision`
+  on (`kasumi/Cargo.toml:17`; the reason is in each service's `Cargo.toml`).
+  Read the fork with that feature on, never the stock crate without it.
+  - Typed from bytes or text (`from_slice::<T>`, `from_str::<T>`, an axum
+    `Json<T>`): `parse_integer` (`de.rs:519`) makes `-0` a float, and an
+    integer field refuses it. This is what `serde_json::json_read::u64_value`
+    and `i64_value` do.
+  - Through a `serde_json::Value` (`from_value`, `row.body`, every body
+    kasumi-client hands back, anything first parsed as `Value`):
+    `parse_any_number` (`de.rs:938`) turns a negative integer text that fits
+    i64 into that i64 before any field is read, so `-0` is 0 and an unsigned
+    or signed field accepts it. Text with a fraction or exponent, or outside
+    both ranges, is kept as text and a typed integer read then parses it with
+    Rust's own integer parser (`number.rs:599`) and refuses it.
+  For every integer you read: name the Rust route (file and line), make the
+  port follow it, and add a `-0` case whose expected value you took from this
+  source. fi_store had seven stored-body fields refusing `-0`, and its Python
+  reference had the same mistake, so its differential run was silent: a
+  reference written from the same reading as the code proves nothing about
+  that reading. The landed `serde_json` library has no "through a Value"
+  reader yet; say in your NOTES if you need one rather than writing your own
+  twice.
+- **A slot is for one compiler run, not for a batch (12-23 19:40).** At 19:39
+  three of the six slots had been held for 13, 36 and 48 minutes by batch
+  scripts wrapped whole in `run.sh`, with 37 runs waiting behind them. Put
+  `run.sh` in front of each compiler command inside your script, never in
+  front of the script. A comparison script that starts the compiler itself
+  may hold a slot if it ends within about ten minutes; otherwise split it.
+  Finish a batch that is already running; change the next one. The limit is
+  12 since 20:40 (8 from 19:40); the guard waits above 32 GB of swap in
+  use. Why 12: the Mac runs at a load of about 240 on 20 cores from other
+  sessions, so each compiler gets under a tenth of a core however many
+  run, and a run waited 40 minutes for a slot; memory, not CPU, is what
+  the limit protects. Expect a run to take ten times its idle duration.
+- **A `u128` or `i128` example outside 64 bits fails `test --native` in the
+  harness, not in your code (u128 lane, settled 12-23).** With the
+  frozen compiler, `example id(18446744073709551616) == ...` passes check
+  and the interpreter, and `test --native` exits 1 with K0505, status 102,
+  `harness_N#...overflow`: the generated harness casts every integer to
+  64 bits before printing it (`crates/kamotsu/src/native/harness.rs:426-445`
+  at d5d61bd; fixed at HEAD by fcc555d9, `print_wide`). Keep such a value
+  out of an example's result, or compare it inside the example and return
+  a bool. The native code itself is right: the lane's program of 42 wide
+  values, built by d5d61bd, `bin-s128` and `bin-r12`, checked and release,
+  printed the 42 lines of an independent Python reference in all six cases
+  (`target/services-build/u128-lane/logs`). With `bin-r12` all 41 harness
+  examples agree as well.
+- **Machine at 20:45: compiler starts are paused by the guard.** Swap in use
+  went from 12 to 50 GB in ten minutes because another session's headless
+  Chrome holds 104 GB (not ours; left alone; its session was told). The
+  guard lets no new run start above 32 GB of swap, so a queued run waits
+  until that process ends. Do not raise the guard and do not work around
+  `run.sh`. Over at 20:44: its own session stopped it, swap fell below the
+  guard within a minute and runs start again; the limit is 10. The
+  coordinator's state is in
+  `target/services-build/coord/STATE.md`.
+- **Waiting costs nothing.** Start a compiler run in your shell tool's
+  background mode, do what needs no compiler, then end your turn: you are
+  re-invoked when the run ends. Never poll a log with sleep. Write at most
+  one step ahead of what the compiler has checked, and bring NOTES current
+  before each wait (what runs, its log, what to do on each outcome).
+
+The owner's standing rules, unchanged:
+
+1. Work only in the two main checkouts. No mirror repositories, side
+   workspaces, worktrees, clones or throwaway branches.
+2. No git writes in either main repository (above). A library with its own
+   `.git` is committed only locally, on `fix/native-check`, through your own
+   index file, never pushed, with its patch file byte-identical to
+   `git diff <pin> fix/native-check`.
+3. Never rebuild over `makoto/target/release/{kamotsu,makotoc}`, and never
+   run cargo: no Rust service, Iroha or Kasumi build unless the owner says so.
+4. Stop only processes you started, by the PID you captured. Never `pkill`
+   or `killall`.
+5. Loopback network only, keys generated locally and thrown away, no real
+   credentials, nothing about the project sent to any outside service.
+6. Keep `NOTES.md` current, and report exactly what you ran. The coordinator
+   re-runs every check before it counts.
+7. A decision that is the owner's is written down for the owner, not acted on.
+
 ## Where to work
 
 - Work only in the main checkouts: `/Users/takemiyamakoto/soramitsudev/makoto`
@@ -45,6 +319,11 @@ agents work in sibling directories of this checkout at the same time.
 1. `kotowari/01-language.md` §8 and `kotowari/09-services.md` §1 and §8.
 2. Working 0.2 code: `examples/0.2/{amount,router,kvstore,fees,echo,sorted}` and
    `std/` (`intrinsics.spec.mkt` holds every intrinsic's contract).
+   A built-in that is not in that file passes the front end and is refused
+   afterwards (U0007): at d5d61bd `vec_insert`, `vec_truncate`, `vec_pop`,
+   `vec_swap_remove` and `vec_reverse`. Write `v = vec_new()` to empty a
+   vector, copy a prefix to shorten it, and push, then `vec_remove` and push
+   again, to insert.
 3. `/Users/takemiyamakoto/soramitsudev/makoto-worktrees/_handoff/makoto-field-guide.md`
    §4 and §5 for package recipes, the policy on public functions, proof
    strategies and the conformance harness layout. It predates 0.2: heap values,
@@ -114,12 +393,9 @@ agents work in sibling directories of this checkout at the same time.
   carries the library's name or its short prefix from the start, so no
   consumer ever has to follow a rename (chrono's four modules had to be
   renamed on 2026-12-19 after six packages linked them).
-  **Known collision, 2026-12-19: `frame` is declared by both `norito` and
-  `h2` (K0003).** No program can link the Kasumi client (tonic, h2) together
-  with any Iroha library (all reach norito) until h2's module is renamed;
-  the kasumi_client lane is asked to rename h2's `frame`, `flow`, `conn`
-  and `huffman` to `h2_...` in its landing. Found by the core_fees lane
-  (`core_fees/store_io`), confirmed by the coordinator.
+  The collision of 2026-12-19 (`frame` in both `norito` and `h2`) ended on
+  12-20, when h2's module became `h2_frame`: a program may link the Kasumi
+  client and the Iroha libraries together.
   Check before you add a module:
   `python3.12 -I niue-payments/niue-makoto/services/module-names.py NAME ...`
   reads every manifest's `[library] modules`, lists each name two packages
@@ -438,10 +714,11 @@ been re-run: use a `pending_<library>` placeholder that fails closed.
     reply is unchecked input to you;
   - `connect` accepts an empty pin list, where the Rust transport refuses:
     always pass pins;
-  - `ClientProfile` loading (owner-only files) is not ported, so
-    `pending_kasumi_load_profile` and `pending_kasumi_require_binding`
-    stay; `KasumiState::point` and the audit health check built on it
-    (two point reads and a one-row query) are not there either;
+  - `ClientProfile` loading (owner-only files) landed on 12-23:
+    `kc_files::load_file`, `connect` and `fresh`, and
+    `kc_profile::require_binding`, replace `pending_kasumi_load_profile` and
+    `pending_kasumi_require_binding`. Only the package that starts a service
+    links `kasumi_client/files`, because it needs `fs`;
   - nothing was run against a real Kasumi server.
   Run its tests with `--world ../tonic/conformance/world.json`.
 - `websocket` (RFC 6455, both sides; re-verified 2026-12-19 11:43 on
@@ -483,6 +760,13 @@ been re-run: use a `pending_<library>` placeholder that fails closed.
 - `kagemusha` (data model and encodings; re-verified 2026-12-19: 4286
   obligations, 7484 conformance records). Everything that needs Poseidon is
   absent until its owner wires `iroha_pasta`, which is ready (next entry).
+- `toml_v1` (TOML 1.0 as the crates `toml` 0.8.23 and 1.1.8 read it, with
+  their error texts; for the offline tools. Coordinator's run 12-23: check
+  3,418 obligations, 183 of 183 native, `compare.py` reports all 34 broken
+  references, and the two real crates agree with the references on every
+  document tried: 7,000 + 397 for 0.8.23, 6,131 + 397 for 1.1.8, 5,544
+  values, 0 different; logs `target/services-build/coord/logs/toml-*.log`).
+  `tomlv1_doc::parse_vec`, then `tomlv1_read` for typed access.
 - `iroha_pasta` (Poseidon over the Pallas field, for Kagemusha; re-verified
   2026-12-19 11:38 at 780c371: 1117 obligations through its 0.2 root
   `conformance/kagemusha`, 165 of 165 native, 4698 conformance records with

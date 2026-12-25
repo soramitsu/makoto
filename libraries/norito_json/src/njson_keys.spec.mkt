@@ -1,0 +1,189 @@
+// Object keys by what they stand for: decoded code points, their order, and whether a
+// list of keys holds two equal ones. A key is named by the offset of its opening quote.
+use njson_lex::at;
+use njson_lex::char_len;
+use njson_lex::hex_run;
+use njson_lex::is_high;
+use njson_lex::is_low;
+use njson_lex::is_simple_escape;
+use njson_lex::two;
+use njson_lex::three;
+use njson_lex::four;
+
+/// What a one-letter escape stands for.
+pub spec fn simple_code(c: int) -> int {
+    if c == 98 { 8 } else if c == 102 { 12 } else if c == 110 { 10 } else if c == 114 { 13 } else if c == 116 { 9 } else { c }
+}
+
+/// The code point of a surrogate pair whose first half `u` is high, or -2.
+pub spec fn pair_code(b: int, c: int, u: int, l: int) -> int {
+    if b == 92 {
+        if c == 117 {
+            if is_low(l) { 65536 + (u - 55296) * 1024 + (l - 56320) } else { 0 - 2 }
+        } else { 0 - 2 }
+    } else { 0 - 2 }
+}
+
+/// The code point of the `\u` escape at `i`, or -2.
+pub spec fn unicode_code(s: Seq<u8>, i: int) -> int {
+    let u = hex_run(s, 0, i + 2, 4);
+    if u >= 65536 {
+        0 - 2
+    } else if is_high(u) {
+        pair_code(at(s, i + 6), at(s, i + 7), u, hex_run(s, 0, i + 8, 4))
+    } else if is_low(u) {
+        0 - 2
+    } else {
+        u
+    }
+}
+
+pub spec fn escape_code(s: Seq<u8>, i: int) -> int {
+    if is_simple_escape(at(s, i + 1)) {
+        simple_code(at(s, i + 1))
+    } else if at(s, i + 1) == 117 {
+        unicode_code(s, i)
+    } else {
+        0 - 2
+    }
+}
+
+/// The code point of the UTF-8 sequence of two to four bytes at `i`, or -2.
+pub spec fn utf8_code(s: Seq<u8>, i: int) -> int {
+    if two(at(s, i), at(s, i + 1)) {
+        (at(s, i) - 192) * 64 + (at(s, i + 1) - 128)
+    } else if three(at(s, i), at(s, i + 1), at(s, i + 2)) {
+        (at(s, i) - 224) * 4096 + (at(s, i + 1) - 128) * 64 + (at(s, i + 2) - 128)
+    } else if four(at(s, i), at(s, i + 1), at(s, i + 2), at(s, i + 3)) {
+        (at(s, i) - 240) * 262144 + (at(s, i + 1) - 128) * 4096 + (at(s, i + 2) - 128) * 64 + (at(s, i + 3) - 128)
+    } else {
+        0 - 2
+    }
+}
+
+/// The code point of the string character at `i`: -1 at the closing quote,
+/// -2 where no character may stand.
+pub spec fn code(s: Seq<u8>, i: int) -> int {
+    if at(s, i) == 92 {
+        escape_code(s, i)
+    } else if at(s, i) < 32 {
+        0 - 2
+    } else if at(s, i) == 34 {
+        0 - 1
+    } else if at(s, i) < 128 {
+        at(s, i)
+    } else {
+        utf8_code(s, i)
+    }
+}
+
+/// Order of the strings whose bodies start at `p` and `q`, by code point:
+/// 0 less, 1 equal, 2 greater.
+pub spec fn cmp(s: Seq<u8>, n: int, p: int, q: int) -> int
+    decreases n - p
+{
+    if p < n {
+        if code(s, p) < code(s, q) {
+            0
+        } else if code(s, p) > code(s, q) {
+            2
+        } else if code(s, p) < 0 {
+            1
+        } else {
+            let w = char_len(s, p);
+            if w >= 1 { cmp(s, n, p + w, q + char_len(s, q)) } else { 2 }
+        }
+    } else {
+        2
+    }
+}
+
+/// The code point at `i` inside a string: -1 at the closing quote, -2 at what no string
+/// may hold.
+pub fn code_at(text: &[u8], i: usize) -> i64
+    requires i <= text.len()
+    ensures result == code(text@, i as int);
+
+example code_at(b"\\u0061", 0) == 97;
+example code_at(b"\\u0061", 0) != 92;
+
+pub fn key_cmp(text: &[u8], p: usize, q: usize) -> u32
+    requires p <= text.len() && q <= text.len()
+    ensures result == cmp(text@, text.len() as int, p as int, q as int);
+
+example key_cmp(b"a\"\\u0061\"", 0, 2) == 1;
+example key_cmp(b"a\"\\u0061\"", 0, 2) != 0;
+
+/// Entry `t` of a list of offsets, or 0 outside it.
+pub spec fn nth(k: Seq<usize>, t: int) -> int {
+    if 0 <= t && t < k.len() { k[t] as int } else { 0 }
+}
+
+/// Order of the keys whose opening quotes stand at `p` and `q`.
+pub spec fn order(s: Seq<u8>, n: int, p: int, q: int) -> int {
+    cmp(s, n, p + 1, q + 1)
+}
+
+/// Whether one of the first `t` keys equals the key at `q`.
+pub spec fn hit(s: Seq<u8>, n: int, k: Seq<usize>, t: int, q: int) -> bool
+    decreases t
+{
+    if t >= 1 {
+        if order(s, n, nth(k, t - 1), q) == 1 { true } else { hit(s, n, k, t - 1, q) }
+    } else {
+        false
+    }
+}
+
+/// Whether the first `t` keys are pairwise different.
+pub spec fn distinct(s: Seq<u8>, n: int, k: Seq<usize>, t: int) -> bool
+    decreases t
+{
+    if t >= 1 {
+        if hit(s, n, k, t - 1, nth(k, t - 1)) { false } else { distinct(s, n, k, t - 1) }
+    } else {
+        true
+    }
+}
+
+/// Whether the keys that `o` names stand in strictly rising order up to entry `t`.
+pub spec fn rising(s: Seq<u8>, n: int, k: Seq<usize>, o: Seq<usize>, t: int) -> bool
+    decreases t
+{
+    if t >= 2 {
+        if order(s, n, nth(k, nth(o, t - 2)), nth(k, nth(o, t - 1))) == 0 { rising(s, n, k, o, t - 1) } else { false }
+    } else {
+        true
+    }
+}
+
+/// Whether `r` says, for each of the first `t` keys, where `o` names it.
+pub spec fn placed(o: Seq<usize>, r: Seq<usize>, t: int) -> bool
+    decreases t
+{
+    if t >= 1 {
+        if nth(r, t - 1) < o.len() && nth(o, nth(r, t - 1)) == t - 1 { placed(o, r, t - 1) } else { false }
+    } else {
+        true
+    }
+}
+
+/// Whether every offset lies inside a text of `n` bytes.
+pub spec fn inside(k: Seq<usize>, n: int, t: int) -> bool
+    decreases t
+{
+    if t >= 1 {
+        if nth(k, t - 1) < n { inside(k, n, t - 1) } else { false }
+    } else {
+        true
+    }
+}
+
+/// Whether no two of the keys at `keys` are equal. Exact, whatever happens to memory.
+pub fn all_distinct(text: &[u8], keys: &[usize]) -> bool
+    uses alloc
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures result == distinct(text@, text.len() as int, keys@, keys.len() as int);
+
+example all_distinct(b"\"a\"\"b\"", [0, 3]) == true;
+example all_distinct(b"\"a\"\"a\"", [0, 3]) != true;

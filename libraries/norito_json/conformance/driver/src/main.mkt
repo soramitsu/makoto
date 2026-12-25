@@ -1,0 +1,154 @@
+// Differential harness for norito_json. Reads records `[root depth: u8][length: u24 BE]
+// [text]` from standard input and prints one line for each: `1` accepted, `0` refused, `M`
+// when memory ran out, then `1` or `0` for `validate_at_depth`, and for root depth 1 also
+// for `validate`; then a space and the text of `format_err_debug` in hex, or `-` when it
+// gives none. `!` ends the run on a short or oversized record. See ../compare.py.
+
+use njson_validate::Verdict;
+
+/// The longest text one record may carry.
+const LIMIT: usize = 1048576;
+
+fn read_u8() -> usize
+    uses io
+    ensures result <= 256
+{
+    match read_byte() {
+        Some(value) => value as usize,
+        None => 256,
+    }
+}
+
+/// Appends `length` bytes from standard input.
+fn read_text(out: &mut Vec<u8>, length: usize) -> bool
+    uses io, alloc
+{
+    for i in 0..length {
+        let c = read_u8();
+        if c > 255 {
+            return false;
+        }
+        let room = vec_try_reserve(&mut out, 1);
+        if !room {
+            return false;
+        }
+        vec_push(&mut out, c as u8);
+    }
+    true
+}
+
+fn print_bit(b: bool)
+    uses io
+{
+    if b {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 {
+        return d + 48;
+    }
+    if d < 16 {
+        return d + 87;
+    }
+    63
+}
+
+fn print_hex(b: &[u8])
+    uses io
+{
+    let mut line = [0u8; 64];
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    while i < b.len()
+        invariant i <= b.len() && k < 32 && line.len() == 64
+        decreases b.len() - i
+    {
+        line[2 * k] = hex_digit(b[i] / 16);
+        line[2 * k + 1] = hex_digit(b[i] % 16);
+        k += 1;
+        if k == 32 {
+            print_bytes(&line[0..64]);
+            k = 0;
+        }
+        i += 1;
+    }
+    if k > 0 {
+        print_bytes(&line[0..2 * k]);
+    }
+}
+
+fn answer(text: &[u8], depth: usize)
+    uses io, alloc
+{
+    let v: Verdict = njson_validate::decide(&text, depth);
+    if v.memory {
+        print_str("M");
+    } else {
+        print_bit(v.ok);
+    }
+    let a = njson_validate::validate_at_depth(&text, depth);
+    print_bit(a);
+    if depth == 1 {
+        let b = njson_validate::validate(&text);
+        print_bit(b);
+    }
+    let mut message: Vec<u8> = vec_new();
+    let told = njson_message::format_err_debug(&text, depth, &mut message);
+    print_str(" ");
+    if told {
+        print_hex(&message);
+    } else {
+        print_str("-");
+    }
+    print_str("\n");
+}
+
+/// One record. False at the end of the input or on a record that cannot be read.
+fn record() -> bool
+    uses io, alloc
+{
+    let depth = read_u8();
+    if depth > 255 {
+        return false;
+    }
+    let a = read_u8();
+    let b = read_u8();
+    let c = read_u8();
+    if a > 255 || b > 255 || c > 255 {
+        print_str("!\n");
+        return false;
+    }
+    let length = a * 65536 + b * 256 + c;
+    if length > LIMIT {
+        print_str("!\n");
+        return false;
+    }
+    let mut text: Vec<u8> = vec_new();
+    let ok = read_text(&mut text, length);
+    if !ok {
+        print_str("!\n");
+        return false;
+    }
+    answer(&text, depth);
+    true
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut left: u64 = 100000000;
+    while left > 0
+        decreases left
+    {
+        let more = record();
+        if !more {
+            return 0;
+        }
+        left -= 1;
+    }
+    1
+}

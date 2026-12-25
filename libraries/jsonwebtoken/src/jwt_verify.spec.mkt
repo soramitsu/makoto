@@ -11,7 +11,6 @@
 // nested in records through `Result`).
 
 use json_scan::Span;
-use jwt_claims::ClaimsView;
 use jwt_claims::Validation;
 
 /// A decoded header: its algorithm, the spans of the `typ` and `kid` string
@@ -32,6 +31,12 @@ pub struct HeaderOnly {
 /// bytes of claims JSON; `allowed_index` is where the header algorithm sits
 /// in the allow-list. The claim fields are the `TryParse` states (and values
 /// of `exp`, `nbf`) of `jwt_claims::ClaimsView` for those claims.
+///
+/// The private field `sealed` means no other module can build a `Decoded`
+/// (E0333): only `decode` returns one, through `decoded_result`, which needs
+/// a `jwt_sig::Verified` and a `jwt_claims::Passed` (NOTES.md "Decode's Ok
+/// by construction"). The public fields can be read, and a caller can change
+/// its own copy.
 #[derive(Copy)]
 pub struct Decoded {
     pub alg: u8,
@@ -49,6 +54,7 @@ pub struct Decoded {
     pub sub_state: u8,
     pub iss_state: u8,
     pub aud_state: u8,
+    sealed: bool,
 }
 
 /// The first index of `alg` in `allowed`, or `allowed.len()`.
@@ -75,82 +81,6 @@ example first_other_family([12u8], 4) == 1;
 example first_other_family([6u8, 4], 2) == 1;
 example first_other_family([6u8, 7], 2) == 2;
 example first_other_family([12u8], 4) != 2;
-
-/// The Ed25519 point encoding `key` has a canonical y coordinate (its low
-/// 255 bits, little-endian, are below 2^255 - 19, which is exactly when the
-/// formula below fails). AWS-LC refuses a key that fails this before
-/// verifying: s2n-bignum `edwards25519_decode` (the path on x86-64 and
-/// aarch64) and the portable `x25519_ge_frombytes_vartime` both reject
-/// y >= p; ed25519_dalek's decompression does not.
-pub fn ed_key_canonical(key: &[u8]) -> bool
-    requires key.len() == 32
-    ensures (key[31] % 128 == 127 && key[0] >= 237 && key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 &&
-        key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255 &&
-        key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 &&
-        key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255 && key[21] == 255 && key[22] == 255 &&
-        key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 &&
-        key[29] == 255 && key[30] == 255) ==> !result
-    ensures !result ==> (key[31] % 128 == 127 && key[0] >= 237 && key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 &&
-        key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255 &&
-        key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 &&
-        key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255 && key[21] == 255 && key[22] == 255 &&
-        key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 &&
-        key[29] == 255 && key[30] == 255);
-
-example ed_key_canonical([0u8; 32]) == true;
-example ed_key_canonical([237u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127]) == false;
-example ed_key_canonical([255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]) == false;
-example ed_key_canonical([236u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127]) == true;
-example ed_key_canonical([0u8; 32]) != false;
-
-/// EdDSA over `message` with a raw 32-byte Ed25519 key and a 64-byte
-/// signature as AWS-LC `ED25519_verify` decides it, except that the small-order
-/// keys and R points AWS-LC accepts are refused: a canonical key
-/// (`ed_key_canonical`), then ed25519_dalek `verify_strict` (S below L, R
-/// compared by its canonical encoding, cofactorless equation; NOTES.md
-/// "EdDSA").
-pub fn verify_eddsa(key: &[u8], message: &[u8], signature: &[u8]) -> bool
-    ensures result ==> key.len() == 32 && signature.len() == 64
-    ensures result ==> !(key[31] % 128 == 127 && key[0] >= 237 && key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 &&
-        key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255 &&
-        key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 &&
-        key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255 && key[21] == 255 && key[22] == 255 &&
-        key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 &&
-        key[29] == 255 && key[30] == 255)
-    ensures result ==> signature[63] <= 16;
-
-example verify_eddsa([0u8; 31], [], [0u8; 64]) == false;
-example verify_eddsa([0u8; 32], [], [0u8; 63]) == false;
-example verify_eddsa([0u8; 31], [], [0u8; 64]) != true;
-
-/// ES256 (`ECDSA_P256_SHA256_FIXED`): SHA-256 of `message`, a 64-byte
-/// `r || s` signature with `1 <= r, s < n` (high S accepted), and any SEC1
-/// encoding of a valid point as the key.
-pub fn verify_es256(key: &[u8], message: &[u8], signature: &[u8]) -> bool
-    ensures result ==> signature.len() == 64;
-
-example verify_es256([4u8], [], [0u8; 64]) == false;
-example verify_es256([4u8], [], [0u8; 63]) != true;
-
-/// RS256 (`RSA_PKCS1_2048_8192_SHA256` with `RsaPublicKeyComponents`) for
-/// moduli of 2048 to 4096 bits: `n` and `e` big-endian without leading
-/// zeros, the signature exactly as long as `n` and below it.
-pub fn verify_rs256(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool
-    ensures result ==> signature.len() == n.len();
-
-example verify_rs256([1u8, 0, 1], [3u8], [], [0u8, 1, 2]) == false;
-example verify_rs256([1u8, 0, 1], [3u8], [], [0u8, 1]) != true;
-
-/// The signature check of the algorithm `alg` with a key of family `family`:
-/// the Ed key is `key` (32 bytes), the EC key `key` (SEC1), the RSA key the
-/// modulus `key` and exponent `exponent`.
-pub fn verify_signature(alg: u8, family: u8, key: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> bool
-    ensures result ==> jwt_alg::family_of(alg as int) == family as int
-    ensures result ==> alg == jwt_alg::EDDSA || alg == jwt_alg::ES256 || alg == jwt_alg::RS256;
-
-example verify_signature(1, 1, [0u8; 32], [], [], [0u8; 32]) == false;
-example verify_signature(12, 3, [0u8; 32], [], [], [0u8; 64]) == false;
-example verify_signature(1, 1, [0u8; 32], [], [], [0u8; 32]) != true;
 
 /// Strict URL-safe unpadded base64 of `token[start..end)` into `out`:
 /// `BASE64` when it does not decode, `BUFFER` when it does not fit. `out` is
@@ -238,9 +168,14 @@ pub spec fn times_ok(d: Decoded, v: Validation, now: u64) -> bool {
 /// On success the header algorithm is in the allow-list, every allowed
 /// algorithm and the key share the header algorithm's family, the signature
 /// verified over `header.payload` with that algorithm, and the claims passed
-/// `jwt_claims::validate` (whose contract states the whole decision); the
-/// clauses below restate its required-claim, time and audience parts on the
-/// returned claim states.
+/// `jwt_claims::validate` (whose contract states the whole decision,
+/// including the issuer, audience and subject checks); the clauses below
+/// restate its required-claim, time and audience parts on the returned claim
+/// states. The signature and claim parts hold by construction: the only
+/// `Ok(Decoded)` is built from a `jwt_sig::Verified` and a
+/// `jwt_claims::Passed` with code `OK`, which only the verifying and
+/// validating functions produce (NOTES.md "Decode's Ok by construction",
+/// conformance/bypass.py).
 pub fn decode(
     token: &[u8],
     header_buf: &mut [u8],
@@ -397,4 +332,5 @@ example decode(
 ) != Ok(Decoded {
     alg: 12, typ_start: 0, typ_end: 0, kid_start: 0, kid_end: 0, header_len: 0, payload_len: 0,
     allowed_index: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0, sub_state: 0, iss_state: 0, aud_state: 0,
+    sealed: true,
 });

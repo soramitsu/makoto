@@ -1,0 +1,338 @@
+// The tokens of TOML 1.0 as the Rust crate `toml` 0.8.23 reads them, with the
+// position and the reason of every refusal.
+//
+// Every function is total: any bytes, no read outside `data`. A scanner takes
+// the offset where its token must start and returns the offset just past it, or
+// 0 when it refuses (a token never ends at 0). The refusal is in `report`:
+// `at` is the offset where winnow's stream stands when the crate gives up,
+// `context` and `cause` select the message, `soft` marks winnow's backtracking
+// errors, after which an enclosing array or inline table tries something else.
+//
+// `rules` selects the crate: `RULES_08` is toml 0.8.23 (TOML 1.0), `RULES_11`
+// is toml 1.1.8 (TOML 1.1), which `tomlv1_residual` compares it with. Under
+// `RULES_11` only acceptance and values follow the crate; positions and
+// messages stay those of 0.8.23.
+
+/// What a parse reports. After a refusal every field but `used` describes it;
+/// after an acceptance `status` is `STATUS_OK` and `used` counts the nodes.
+#[derive(Copy)]
+pub struct Report {
+    pub used: usize,
+    pub status: u8,
+    pub soft: bool,
+    pub at: usize,
+    pub context: u8,
+    pub cause: u8,
+    pub kind: u8,
+    pub key: usize,
+    pub path: usize,
+    pub count: usize,
+}
+
+/// A recognised token: `kind` is a `LEX_` value; `end` is the offset past it.
+#[derive(Copy)]
+pub struct Lexeme {
+    pub kind: u8,
+    pub end: usize,
+}
+
+pub const BLANK_REPORT: Report = Report {
+    used: 0, status: 0, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+};
+
+pub const RULES_08: u8 = 0;
+pub const RULES_11: u8 = 1;
+/// toml 1.1.8 again, for the text of its error only (`tomlv1_error11`): table
+/// conflicts are reported in that crate's order, and a number out of range is
+/// no error yet.
+pub const RULES_TREE: u8 = 2;
+
+pub const STATUS_OK: u8 = 0;
+/// The crate refuses the document; `tomlv1_text::display` writes its text.
+pub const STATUS_REFUSED: u8 = 1;
+/// The node buffer is too small (`tomlv1_tree::nodes_needed`).
+pub const STATUS_ROOM: u8 = 2;
+/// The input is not UTF-8, which the crate never sees (`&str`).
+pub const STATUS_UTF8: u8 = 3;
+/// A key is serde's private marker `$__toml_private_datetime`.
+pub const STATUS_PRIVATE: u8 = 4;
+/// A node table that this library did not write.
+pub const STATUS_NODES: u8 = 5;
+
+/// Message heads, in the words of the crate (`tomlv1_text`).
+pub const CTX_NONE: u8 = 0;
+pub const CTX_KEY: u8 = 1;
+pub const CTX_EQUALS: u8 = 2;
+pub const CTX_LINE_END: u8 = 3;
+pub const CTX_HEADER: u8 = 4;
+pub const CTX_HEADER_CLOSE: u8 = 5;
+pub const CTX_HEADER_CLOSE2: u8 = 6;
+pub const CTX_HEADER_END: u8 = 7;
+pub const CTX_BASIC: u8 = 8;
+pub const CTX_LITERAL: u8 = 9;
+pub const CTX_ML_BASIC: u8 = 10;
+pub const CTX_ML_LITERAL: u8 = 11;
+pub const CTX_ESCAPE: u8 = 12;
+pub const CTX_HEX4: u8 = 13;
+pub const CTX_HEX8: u8 = 14;
+pub const CTX_VALUE: u8 = 15;
+pub const CTX_ARRAY: u8 = 16;
+pub const CTX_INLINE: u8 = 17;
+pub const CTX_INTEGER: u8 = 18;
+pub const CTX_INTEGER_DIGIT: u8 = 19;
+pub const CTX_INTEGER_LEAD: u8 = 20;
+pub const CTX_HEX: u8 = 21;
+pub const CTX_HEX_DIGIT: u8 = 22;
+pub const CTX_OCTAL: u8 = 23;
+pub const CTX_OCTAL_DIGIT: u8 = 24;
+pub const CTX_BINARY: u8 = 25;
+pub const CTX_BINARY_DIGIT: u8 = 26;
+pub const CTX_FLOAT: u8 = 27;
+pub const CTX_FLOAT_DIGIT: u8 = 28;
+pub const CTX_FLOAT_DIGITS: u8 = 29;
+pub const CTX_FLOAT_LEAD: u8 = 30;
+pub const CTX_DATE: u8 = 31;
+pub const CTX_TIME: u8 = 32;
+pub const CTX_OFFSET: u8 = 33;
+
+pub const CAUSE_NONE: u8 = 0;
+pub const CAUSE_RANGE: u8 = 1;
+pub const CAUSE_DEPTH: u8 = 2;
+pub const CAUSE_LARGE: u8 = 3;
+pub const CAUSE_SMALL: u8 = 4;
+/// ``duplicate key `k` `` for the key at `key`.
+pub const CAUSE_KEY: u8 = 5;
+/// The same with the table named by the `count` segments at `path`.
+pub const CAUSE_KEY_IN: u8 = 6;
+/// The same with the key written as toml_write quotes it.
+pub const CAUSE_KEY_QUOTED_IN: u8 = 7;
+/// A dotted key (`count` segments at `path`) runs into a value of `kind`.
+pub const CAUSE_EXTEND: u8 = 8;
+
+/// `number` found no number: the byte starts none.
+pub const LEX_NONE: u8 = 0;
+pub const LEX_INTEGER: u8 = 4;
+pub const LEX_FLOAT: u8 = 5;
+pub const LEX_DATETIME: u8 = 7;
+/// Refused; the report says why.
+pub const LEX_REFUSED: u8 = 255;
+
+/// Space or tab.
+pub spec fn blank_byte(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+/// A byte of an unquoted key: `A-Z a-z 0-9 - _`.
+pub spec fn bare_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+/// A byte a TOML document may hold: tab, line feed, carriage return, and
+/// everything from U+0020 on except U+007F.
+pub spec fn text_byte(b: u8) -> bool {
+    b == 9 || b == 10 || b == 13 || (b >= 32 && b != 127)
+}
+
+/// A byte of a comment: `text_byte` without the line ends.
+pub spec fn comment_byte(b: u8) -> bool {
+    b == 9 || (b >= 32 && b != 127)
+}
+
+/// A byte of a single-quoted string's body.
+pub spec fn literal_byte(b: u8) -> bool {
+    b == 9 || (b >= 32 && b != 39 && b != 127)
+}
+
+/// Every byte of `d[s..e]` may stand in a TOML document.
+pub spec fn text_run(d: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && s <= e && e <= d.len() && (forall |i in s..e| text_byte(d[i]))
+}
+
+/// The first offset from `pos` on that is not a space or tab.
+pub fn ws_end(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures pos <= result && result <= data.len()
+    ensures forall |i in pos..result| blank_byte(data[i])
+    ensures result < data.len() ==> !blank_byte(data[result as int])
+    ensures text_run(data@, pos as int, result as int);
+
+/// The first offset from `pos` on that cannot stand in a comment.
+pub fn comment_end(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures pos <= result && result <= data.len()
+    ensures forall |i in pos..result| comment_byte(data[i])
+    ensures result < data.len() ==> !comment_byte(data[result as int])
+    ensures text_run(data@, pos as int, result as int);
+
+/// The first offset from `pos` on that cannot stand in an unquoted key.
+pub fn bare_end(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures pos <= result && result <= data.len()
+    ensures forall |i in pos..result| bare_byte(data[i])
+    ensures result < data.len() ==> !bare_byte(data[result as int])
+    ensures text_run(data@, pos as int, result as int);
+
+/// The end of the line break at `pos` (LF or CR LF), or 0.
+pub fn newline_end(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len() && data[result - 1] == 10
+        && text_run(data@, pos as int, result as int))
+    ensures result == 0 ==> pos == data.len() || data[pos as int] != 10;
+
+/// Spaces, tabs, line breaks and comments (`ws_comment_newline`). 0 when a
+/// comment or a carriage return is not followed by a line break.
+pub fn trivia_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos <= result && result <= data.len()
+        && text_run(data@, pos as int, result as int));
+
+/// The end of the single-line `"` string that starts at `pos`.
+pub fn basic_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires pos < data.len() && data[pos as int] == 34
+    ensures result == 0 || (result - pos >= 2 && result <= data.len() && data[result - 1] == 34
+        && text_run(data@, pos as int, result as int));
+
+/// The end of the single-line `'` string that starts at `pos`: its body is
+/// exactly the bytes up to the next `'`.
+pub fn literal_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires pos < data.len() && data[pos as int] == 39
+    ensures result == 0 || (result - pos >= 2 && result <= data.len() && data[result - 1] == 39
+        && (forall |i in pos + 1..result - 1| literal_byte(data[i]))
+        && text_run(data@, pos as int, result as int));
+
+/// The end of the string of any of the four forms that starts at `pos`.
+pub fn string_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires pos < data.len()
+    ensures result == 0 || (result - pos >= 2 && result <= data.len()
+        && (data[pos as int] == 34 || data[pos as int] == 39)
+        && data[result - 1] == data[pos as int]
+        && text_run(data@, pos as int, result as int));
+
+/// The date, time, float or integer that starts at `pos` with a digit or a
+/// sign, checked for range as the crate does.
+pub fn number(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> Lexeme
+    requires pos < data.len()
+    ensures result.kind == LEX_NONE || result.kind == LEX_INTEGER || result.kind == LEX_FLOAT
+        || result.kind == LEX_DATETIME || result.kind == LEX_REFUSED
+    ensures result.kind != LEX_NONE && result.kind != LEX_REFUSED
+        ==> pos < result.end && result.end <= data.len()
+            && text_run(data@, pos as int, result.end as int);
+
+/// The number that the decimal digits among the `n` bytes of `d` from `s` on
+/// write; other bytes (`_`) count for nothing.
+pub spec fn decimal_value(d: Seq<u8>, s: int, n: int) -> int
+    requires 0 <= s && 0 <= n && s + n <= d.len()
+    decreases n
+{
+    if n == 0 { 0 } else {
+        let b = d[s + n - 1];
+        if b >= 48 && b <= 57 { decimal_value(d, s, n - 1) * 10 + (b - 48) }
+        else { decimal_value(d, s, n - 1) }
+    }
+}
+
+/// The value of the digits of `data[start..end]` in base `radix` (2, 8, 10 or
+/// 16), skipping `_`. In base 10 it is exact up to 2^64 - 1, and above that
+/// exactly when the number written is.
+pub fn magnitude(data: &[u8], start: usize, end: usize, radix: u8) -> u128
+    requires start <= end && end <= data.len()
+    ensures result <= 295147905179352825872
+    ensures radix == 10 && result <= 18446744073709551615
+        ==> result == decimal_value(data@, start as int, end - start)
+    ensures radix == 10 && result > 18446744073709551615
+        ==> decimal_value(data@, start as int, end - start) > 18446744073709551615;
+
+/// Whether `f64::from_str` gives an infinity for the decimal digits of
+/// `data[start..end]` (no sign, `_` skipped).
+pub fn overflows(data: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= data.len()
+    ensures result ==> start < end;
+
+example overflows(b"1e309", 0, 5) == true;
+example overflows(b"1e308", 0, 5) == false;
+example overflows(b"1e309", 5, 5) != true;
+
+/// The code point of the hexadecimal digits `data[start..end]`; above 0x10FFFF
+/// when it is above that.
+pub fn hex_value(data: &[u8], start: usize, end: usize) -> u32
+    requires start <= end && end <= data.len()
+    ensures result <= 17825791;
+
+/// Whether `inf` or `nan` stands at `pos`.
+pub fn special_ahead(data: &[u8], pos: usize) -> bool
+    requires pos <= data.len()
+    ensures result ==> data.len() - pos >= 3 && text_run(data@, pos as int, pos + 3)
+        && (data[pos as int] == 105 || data[pos as int] == 110);
+
+/// The offset of the first byte that is not well-formed UTF-8, or the length.
+pub fn utf8_prefix(data: &[u8]) -> usize
+    ensures result <= data.len();
+
+example ws_end(b" \t a", 0) == 3;
+example ws_end(b" \t a", 0) != 2;
+example ws_end(b" \t a", 3) == 3;
+example ws_end(b" \t a", 1) != 4;
+
+example comment_end(b"# a\n", 0) == 3;
+example comment_end(b"# a\n", 0) != 4;
+example comment_end(b"# \x7f", 0) == 2;
+
+example bare_end(b"a-b_9 =", 0) == 5;
+example bare_end(b"a-b_9 =", 0) != 4;
+example bare_end(b"=", 0) == 0;
+
+example newline_end(b"\r\nx", 0) == 2;
+example newline_end(b"\nx", 0) != 0;
+example newline_end(b"\rx", 0) == 0;
+
+example trivia_end(b"[ # c\n\t\n]", 1, BLANK_REPORT => BLANK_REPORT) == 8;
+example trivia_end(b"[ # c\n\t\n]", 1, BLANK_REPORT => BLANK_REPORT) != 10;
+example trivia_end(b"[\rx", 1, BLANK_REPORT => Report {
+    used: 0, status: 1, soft: true, at: 2, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}) == 0;
+
+example basic_end(b"\"a\\n\" ", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == 5;
+example basic_end(b"\"a\\n\" ", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) != 6;
+example basic_end(b"\"\\e\"", 0, RULES_11, BLANK_REPORT => BLANK_REPORT) == 4;
+example basic_end(b"\"\\e\"", 0, RULES_08, BLANK_REPORT => Report {
+    used: 0, status: 1, soft: false, at: 3, context: 12, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}) == 0;
+
+example literal_end(b"'a\\'b'", 0, BLANK_REPORT => BLANK_REPORT) == 4;
+example literal_end(b"'a\\'b'", 0, BLANK_REPORT => BLANK_REPORT) != 6;
+example literal_end(b"'a", 0, BLANK_REPORT => Report {
+    used: 0, status: 1, soft: false, at: 2, context: 9, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}) == 0;
+
+example string_end(b"\"\"\"a\"\"\"\"\"\"", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == 9;
+example string_end(b"'''a'\n'''", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == 9;
+example string_end(b"''", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == 2;
+example string_end(b"''", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) != 1;
+example string_end(b"x", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) != 1;
+
+example number(b"1_000,", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == Lexeme { kind: 4, end: 5 };
+example number(b"-0x1", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == Lexeme { kind: 4, end: 2 };
+example number(b"6.02e+23", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == Lexeme { kind: 5, end: 8 };
+example number(b"-1e400", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == Lexeme { kind: 5, end: 6 };
+example number(b"-1e400", 0, RULES_11, BLANK_REPORT => Report {
+    used: 0, status: 1, soft: false, at: 0, context: 27, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}) == Lexeme { kind: 255, end: 0 };
+example number(b"07:32", 0, RULES_11, BLANK_REPORT => BLANK_REPORT) == Lexeme { kind: 7, end: 5 };
+example number(b"1979-05-27 07:32:00.5-07:00", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) == Lexeme { kind: 7, end: 27 };
+example number(b"1_000,", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) != Lexeme { kind: 4, end: 7 };
+example number(b"1", 0, RULES_08, BLANK_REPORT => BLANK_REPORT) != Lexeme { kind: 6, end: 1 };
+
+example magnitude(b"ff_FF", 0, 5, 16) == 65535;
+example magnitude(b"18446744073709551615", 0, 20, 10) == 18446744073709551615;
+example magnitude(b"0", 0, 1, 10) != 295147905179352825873;
+
+example hex_value(b"00e9", 0, 4) == 233;
+example hex_value(b"00e9", 0, 4) != 17825792;
+
+example special_ahead(b"nan", 0) == true;
+example special_ahead(b"na", 0) == false;
+example special_ahead(b"na", 0) != true;
+
+example utf8_prefix(b"a\xc3\xa9") == 3;
+example utf8_prefix(b"a\xc3") == 1;
+example utf8_prefix(b"a") != 2;

@@ -1,0 +1,218 @@
+// The first thing toml 1.1.8 (toml_parser 1.1.5) reports about a document,
+// short of table conflicts and number ranges.
+//
+// That crate recovers from errors and shows the first one it REPORTED. It
+// checks the token structure of the whole document first and only then decodes
+// keys and scalars, so a missing `]` on the last line hides a bad escape on the
+// first. `first_fault` walks the tokens once, without recursion, and keeps the
+// first decoding fault until the structure has proved clean.
+// `tomlv1_error11` adds what the tree and the numbers have to say.
+
+use tomlv1_scan::Lexeme;
+
+/// A report: `what` went wrong, what the crate `wants` instead, and the span
+/// under the carets.
+#[derive(Copy)]
+pub struct Fault {
+    pub what: u8,
+    pub wants: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub const NO_FAULT: Fault = Fault { what: 0, wants: 0, start: 0, end: 0 };
+
+// The structure of the document.
+pub const AT_NONE: u8 = 0;
+pub const AT_TABLE_OPEN: u8 = 1;
+pub const AT_PAIR: u8 = 2;
+pub const AT_UNCLOSED_TABLES: u8 = 3;
+pub const AT_UNCLOSED_TABLE: u8 = 4;
+pub const AT_LINE_END: u8 = 5;
+pub const AT_COMMENT: u8 = 6;
+pub const AT_RETURN: u8 = 7;
+pub const AT_NO_VALUE: u8 = 8;
+pub const AT_DOT_VALUE: u8 = 9;
+pub const AT_EXTRA_EQUALS: u8 = 10;
+pub const AT_INLINE_OPEN: u8 = 11;
+pub const AT_ARRAY_OPEN: u8 = 12;
+pub const AT_DEPTH: u8 = 13;
+pub const AT_ARRAY_COMMA: u8 = 14;
+pub const AT_ARRAY_EQUALS: u8 = 15;
+pub const AT_ELEMENTS: u8 = 16;
+pub const AT_UNCLOSED_ARRAY: u8 = 17;
+pub const AT_UNCLOSED_INLINE: u8 = 18;
+pub const AT_INLINE_COMMA: u8 = 19;
+pub const AT_ASSIGN_EXTRA: u8 = 20;
+pub const AT_INLINE_KEY: u8 = 21;
+pub const AT_ASSIGN: u8 = 22;
+pub const AT_INLINE_ELEMENT: u8 = 23;
+pub const AT_PAIRS: u8 = 24;
+/// The last `what` of the structure; the ones above it come from decoding.
+pub const AT_STRUCTURE: u8 = 24;
+pub const AT_KEY_EMPTY: u8 = 25;
+pub const AT_KEY_BARE: u8 = 26;
+pub const AT_KEY_ML_LITERAL: u8 = 27;
+pub const AT_KEY_ML_BASIC: u8 = 28;
+pub const AT_LITERAL: u8 = 29;
+pub const AT_BASIC: u8 = 30;
+pub const AT_ML_LITERAL: u8 = 31;
+pub const AT_ML_BASIC: u8 = 32;
+pub const AT_STRING_RETURN: u8 = 33;
+pub const AT_ESCAPE: u8 = 34;
+pub const AT_HEX_SHORT: u8 = 35;
+pub const AT_HEX_VALUE: u8 = 36;
+pub const AT_UNOPENED: u8 = 37;
+pub const AT_UNQUOTED: u8 = 38;
+pub const AT_SIGN_TWICE: u8 = 39;
+pub const AT_BOOLEAN: u8 = 40;
+pub const AT_FLOAT: u8 = 41;
+pub const AT_RADIX_SIGNED: u8 = 42;
+pub const AT_RADIX_CASE: u8 = 43;
+pub const AT_RADIX_DECIMAL: u8 = 44;
+pub const AT_SIGN: u8 = 45;
+pub const AT_HEX: u8 = 46;
+pub const AT_OCTAL: u8 = 47;
+pub const AT_BINARY: u8 = 48;
+pub const AT_LEADING_ZERO: u8 = 49;
+pub const AT_MANTISSA: u8 = 50;
+pub const AT_FRACTION: u8 = 51;
+pub const AT_EXPONENT: u8 = 52;
+pub const AT_SEPARATOR: u8 = 53;
+pub const AT_DATETIME: u8 = 54;
+pub const AT_DATE: u8 = 55;
+pub const AT_DATE_TIME: u8 = 56;
+pub const AT_TIME: u8 = 57;
+pub const AT_OFFSET: u8 = 58;
+// The tree (`wants` is the kind of the value that a dotted key would extend).
+pub const AT_DUPLICATE: u8 = 59;
+pub const AT_EXTEND: u8 = 60;
+/// A dotted key of more than 80 segments; this report has no position.
+pub const AT_RECURSION: u8 = 61;
+// The range of numbers.
+pub const AT_U64: u8 = 62;
+pub const AT_I128: u8 = 63;
+pub const AT_U128: u8 = 64;
+pub const AT_OVERFLOW: u8 = 65;
+pub const AT_FLOAT_RANGE: u8 = 66;
+
+// What is expected instead.
+pub const WANT_NONE: u8 = 0;
+pub const WANT_KEY: u8 = 1;
+pub const WANT_VALUE: u8 = 2;
+pub const WANT_EQUALS: u8 = 3;
+pub const WANT_COMMA: u8 = 4;
+pub const WANT_SQUARE_OPEN: u8 = 5;
+pub const WANT_SQUARE: u8 = 6;
+pub const WANT_SQUARES: u8 = 7;
+pub const WANT_CURLY_OPEN: u8 = 8;
+pub const WANT_CURLY: u8 = 9;
+pub const WANT_LINE: u8 = 10;
+pub const WANT_NEWLINE: u8 = 11;
+pub const WANT_PRINTABLE: u8 = 12;
+pub const WANT_NOTHING: u8 = 13;
+pub const WANT_VALUE_OR_SQUARE: u8 = 14;
+pub const WANT_BARE: u8 = 15;
+pub const WANT_QUOTED_KEY: u8 = 16;
+pub const WANT_APOSTROPHE: u8 = 17;
+pub const WANT_QUOTE: u8 = 18;
+pub const WANT_NOT_APOSTROPHE: u8 = 19;
+pub const WANT_NOT_APOSTROPHE_ML: u8 = 20;
+pub const WANT_NOT_QUOTE: u8 = 21;
+pub const WANT_CHARACTERS: u8 = 22;
+pub const WANT_ESCAPE: u8 = 23;
+pub const WANT_HEX: u8 = 24;
+pub const WANT_APOSTROPHES: u8 = 25;
+pub const WANT_QUOTES: u8 = 26;
+pub const WANT_LITERAL: u8 = 27;
+pub const WANT_TRUE: u8 = 28;
+pub const WANT_FALSE: u8 = 29;
+pub const WANT_INF: u8 = 30;
+pub const WANT_NAN: u8 = 31;
+pub const WANT_0X: u8 = 32;
+pub const WANT_0O: u8 = 33;
+pub const WANT_0B: u8 = 34;
+pub const WANT_DIGITS: u8 = 35;
+pub const WANT_YEAR_OR_HOUR: u8 = 36;
+pub const WANT_MONTH: u8 = 37;
+pub const WANT_DASH: u8 = 38;
+pub const WANT_DAY: u8 = 39;
+pub const WANT_YEAR4: u8 = 40;
+pub const WANT_MONTH2: u8 = 41;
+pub const WANT_DAY2: u8 = 42;
+pub const WANT_MONTH_RANGE: u8 = 43;
+pub const WANT_DAY_28: u8 = 44;
+pub const WANT_DAY_29: u8 = 45;
+pub const WANT_DAY_30: u8 = 46;
+pub const WANT_DAY_31: u8 = 47;
+pub const WANT_T: u8 = 48;
+pub const WANT_HOUR: u8 = 49;
+pub const WANT_COLON: u8 = 50;
+pub const WANT_MINUTE: u8 = 51;
+pub const WANT_SECOND: u8 = 52;
+pub const WANT_NANOSECOND: u8 = 53;
+pub const WANT_HOUR2: u8 = 54;
+pub const WANT_MINUTE2: u8 = 55;
+pub const WANT_SECOND2: u8 = 56;
+pub const WANT_HOUR_RANGE: u8 = 57;
+pub const WANT_MINUTE_RANGE: u8 = 58;
+pub const WANT_SECOND_RANGE: u8 = 59;
+pub const WANT_HOURS_RANGE: u8 = 60;
+pub const WANT_MINUTES_RANGE: u8 = 61;
+pub const WANT_ZONE: u8 = 62;
+
+// The tokens of toml_parser's lexer.
+pub const TOKEN_DOT: u8 = 1;
+pub const TOKEN_EQUALS: u8 = 2;
+pub const TOKEN_COMMA: u8 = 3;
+pub const TOKEN_SQUARE_OPEN: u8 = 4;
+pub const TOKEN_SQUARE: u8 = 5;
+pub const TOKEN_CURLY_OPEN: u8 = 6;
+pub const TOKEN_CURLY: u8 = 7;
+pub const TOKEN_BLANK: u8 = 8;
+pub const TOKEN_COMMENT: u8 = 9;
+pub const TOKEN_NEWLINE: u8 = 10;
+pub const TOKEN_LITERAL: u8 = 11;
+pub const TOKEN_BASIC: u8 = 12;
+pub const TOKEN_ML_LITERAL: u8 = 13;
+pub const TOKEN_ML_BASIC: u8 = 14;
+pub const TOKEN_ATOM: u8 = 15;
+pub const TOKEN_END: u8 = 16;
+
+/// The token at `pos`: any bytes make tokens, so this never fails.
+pub fn token(data: &[u8], pos: usize) -> Lexeme
+    requires pos <= data.len()
+    ensures pos <= result.end && result.end <= data.len()
+    ensures pos < data.len() ==> pos < result.end
+    ensures result.kind == TOKEN_END ==> pos == data.len();
+
+/// The unquoted scalar at `pos`: the `KIND_` value of a node and its end, 0 when
+/// it does not decode. A number out of range decodes.
+pub fn scalar(data: &[u8], pos: usize) -> Lexeme
+    requires pos < data.len()
+    ensures result.end == 0 || (pos < result.end && result.end <= data.len())
+    ensures result.end != 0 ==> 4 <= result.kind && result.kind <= 7;
+
+/// The first fault of the structure or, when there is none, of the decoding of
+/// keys and scalars; `AT_NONE` when there is none either. `data` is UTF-8.
+pub fn first_fault(data: &[u8]) -> Fault
+    ensures result.start <= result.end && result.end <= data.len()
+    ensures result.what <= AT_OFFSET;
+
+example token(b"a\"b.c", 0) == Lexeme { kind: 15, end: 3 };
+example token(b"\"\"\"a\"\"\"\"\"\"", 0) == Lexeme { kind: 14, end: 9 };
+example token(b"\r\nx", 0) == Lexeme { kind: 10, end: 2 };
+example token(b"", 0) == Lexeme { kind: 16, end: 0 };
+example token(b"a", 0) != Lexeme { kind: 15, end: 0 };
+
+example scalar(b"1979-05-27 07:32 # c", 0) == Lexeme { kind: 7, end: 16 };
+example scalar(b"99999999999999999999", 0) == Lexeme { kind: 4, end: 20 };
+example scalar(b"-1.5e3]", 0) == Lexeme { kind: 5, end: 6 };
+example scalar(b"yes", 0) == Lexeme { kind: 0, end: 0 };
+example scalar(b"true", 0) != Lexeme { kind: 3, end: 4 };
+
+example first_fault(b"a = 1\n") == NO_FAULT;
+example first_fault(b"a = \"\\q\"\n[b") == Fault { what: 4, wants: 6, start: 11, end: 11 };
+example first_fault(b"a = \"\\q\"\n") == Fault { what: 34, wants: 23, start: 6, end: 6 };
+example first_fault(b"a = 1979-13-01") == Fault { what: 55, wants: 43, start: 4, end: 14 };
+example first_fault(b"a = 1") != Fault { what: 0, wants: 0, start: 1, end: 0 };

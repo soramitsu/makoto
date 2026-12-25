@@ -1,0 +1,58 @@
+// The text of a refusal: `toml::de::Error`'s `Display` of toml 0.8.23.
+
+use tomlv1_scan::Report;
+
+/// Writes the message for a refusal that `tomlv1_doc::parse(data, RULES_08, ..)`
+/// reported, as much as fits in `out`, and returns its whole length: when that
+/// is more than `out.len()`, the text was cut. It starts with
+/// `TOML parse error at line ` and ends with a line feed.
+///
+/// Meaningful for `STATUS_REFUSED` under `RULES_08` only.
+pub fn display(data: &[u8], report: Report, out: &mut [u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures 25 <= result;
+
+/// Appends the message to `out`; false when memory runs out.
+pub fn display_vec(data: &[u8], report: Report, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures result ==> out.len() >= 25;
+
+/// Writes `word` at `at`, as much as fits.
+pub fn text(out: &mut [u8], at: usize, word: &[u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+    ensures at + word.len() <= 18446744073709551615 ==> result == at + word.len();
+
+/// The first four lines of a message, which both versions of the crate lay out
+/// alike: line and column of `from`, the line itself, and carets under
+/// `data[from..to]`.
+pub fn frame(data: &[u8], from: usize, to: usize, out: &mut [u8]) -> usize
+    requires from <= data.len()
+    ensures out.len() == old(out).len()
+    ensures 25 <= result;
+
+/// The name toml_edit gives a node kind in a message (`Item::type_name`).
+pub fn put_kind(out: &mut [u8], at: usize, kind: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result;
+
+example display(b"a", Report {
+    used: 1, status: 1, soft: false, at: 1, context: 2, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}, [0, 0, 0, 0] => [84, 79, 77, 76]) == 72;
+example display(b"a", Report {
+    used: 1, status: 1, soft: false, at: 1, context: 2, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}, [0, 0, 0, 0] => [84, 79, 77, 76]) != 24;
+
+example display_vec(b"a", Report {
+    used: 1, status: 1, soft: false, at: 1, context: 2, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}, [] => [84, 79, 77, 76, 32, 112, 97, 114, 115, 101, 32, 101, 114, 114, 111, 114, 32, 97, 116, 32, 108, 105, 110, 101, 32, 49, 44, 32, 99, 111, 108, 117, 109, 110, 32, 50, 10, 32, 32, 124, 10, 49, 32, 124, 32, 97, 10, 32, 32, 124, 32, 32, 94, 10, 101, 120, 112, 101, 99, 116, 101, 100, 32, 96, 46, 96, 44, 32, 96, 61, 96, 10]) == true;
+example display_vec(b"a", tomlv1_scan::BLANK_REPORT, [] => []) != true;
+
+example text([0, 0, 0] => [0, 97, 98], 1, b"abc") == 4;
+example text([0] => [97], 0, b"a") != 0;
+
+example frame(b"a b", 1, 3, [0, 0, 0, 0] => [84, 79, 77, 76]) == 57;
+example frame(b"a b", 1, 3, [0, 0, 0, 0] => [84, 79, 77, 76]) != 24;
+
+example put_kind([0, 0, 0, 0, 0] => [97, 114, 114, 97, 121], 0, 8) == 5;
+example put_kind([0] => [0], 1, 8) != 0;

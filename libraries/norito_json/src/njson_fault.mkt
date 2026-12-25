@@ -1,0 +1,716 @@
+use njson_lex::byte;
+use njson_lex::skip_ws;
+use njson_lex::digits_stop;
+use njson_lex::string_body_end;
+use njson_number::number_fits;
+use njson_keys::key_cmp;
+use njson_validate::Verdict;
+use njson_validate::decide;
+use njson_validate::MAX_DEPTH;
+
+/// One object member: its object (the offset of the brace), its key (the offset of the
+/// quote), and where the walk records it, behind the value and the whitespace after it.
+#[derive(Copy)]
+struct Member {
+    object: usize,
+    key: usize,
+    done: usize,
+}
+
+fn fault(kind: u32, at: usize, more: usize) -> Fault
+    ensures result.kind == kind && result.at == at && result.more == more
+{
+    Fault { kind: kind, at: at, more: more }
+}
+
+/// Offset behind the byte at `i`, or `i` at the end: Rust's `bump`.
+fn bump(text: &[u8], i: usize) -> usize
+    requires i <= text.len()
+    ensures i <= result && result <= text.len()
+    ensures i < text.len() ==> result == i + 1
+{
+    if i < text.len() {
+        return i + 1;
+    }
+    i
+}
+
+fn utf8_step(text: &[u8], i: usize) -> Fault
+    requires i < text.len()
+    ensures result.kind == NONE ==> i < result.at
+    ensures result.at <= text.len() && result.kind <= UNKNOWN
+    ensures result.kind != UNEXPECTED && result.kind != DUPLICATE
+{
+    let a = byte(&text, i);
+    if a < 128 {
+        return fault(NONE, i + 1, 0);
+    }
+    if a < 194 || a > 244 {
+        return fault(UTF8, i, 1);
+    }
+    let width: usize = if a < 224 { 2 } else if a < 240 { 3 } else { 4 };
+    let low: u32 = if a == 224 { 160 } else if a == 240 { 144 } else { 128 };
+    let high: u32 = if a == 237 { 159 } else if a == 244 { 143 } else { 191 };
+    let b = byte(&text, i + 1);
+    if b == 256 {
+        return fault(UTF8_SHORT, i, 0);
+    }
+    if b < low || b > high {
+        return fault(UTF8, i, 1);
+    }
+    let mut k: usize = 2;
+    while k < width
+        invariant 2 <= k && k <= 4 && width <= 4 && i + k <= text.len()
+        decreases width - k
+    {
+        let c = byte(&text, i + k);
+        if c == 256 {
+            return fault(UTF8_SHORT, i, 0);
+        }
+        if c < 128 || c > 191 {
+            return fault(UTF8, i, k);
+        }
+        k += 1;
+    }
+    fault(NONE, i + k, 0)
+}
+
+/// `core::str::from_utf8`.
+fn utf8_fault(text: &[u8]) -> Fault
+    ensures result.at <= text.len() && result.kind <= UNKNOWN
+    ensures result.kind != UNEXPECTED && result.kind != DUPLICATE
+{
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len() - i
+    {
+        let f = utf8_step(&text, i);
+        if f.kind != NONE {
+            return f;
+        }
+        i = f.at;
+    }
+    fault(NONE, i, 0)
+}
+
+/// Four hex digits at `i`: `more` is their value.
+fn hex_fault(text: &[u8], i: usize) -> Fault
+    requires i <= text.len()
+    ensures i <= result.at && result.at <= text.len()
+    ensures result.kind == NONE || result.kind == UNICODE_ESCAPE
+    ensures result.kind == NONE ==> i < result.at
+{
+    let mut v: usize = 0;
+    let mut k: usize = 0;
+    let mut p = i;
+    while k < 4
+        invariant k <= 4 && i <= p && p <= text.len() && v < 65536
+        invariant k == 0 ==> v == 0
+        invariant k == 1 ==> v < 16
+        invariant k == 2 ==> v < 256
+        invariant k == 3 ==> v < 4096
+        invariant k >= 1 ==> i < p
+        decreases 4 - k
+    {
+        let c = byte(&text, p);
+        p = bump(&text, p);
+        let d: usize = if c >= 48 && c <= 57 { (c - 48) as usize }
+            else if c >= 97 && c <= 102 { (c - 87) as usize }
+            else if c >= 65 && c <= 70 { (c - 55) as usize }
+            else { 16 };
+        if d > 15 {
+            return fault(UNICODE_ESCAPE, p, 0);
+        }
+        v = v * 16 + d;
+        k += 1;
+    }
+    fault(NONE, p, v)
+}
+
+/// Behind `\u`.
+fn unicode_fault(text: &[u8], i: usize) -> Fault
+    requires i <= text.len()
+    ensures result.at <= text.len()
+    ensures result.kind == NONE || result.kind == UNICODE_ESCAPE || result.kind == LOW_SURROGATE
+    ensures result.kind == NONE ==> i < result.at
+{
+    let h = hex_fault(&text, i);
+    if h.kind != NONE {
+        return h;
+    }
+    if h.more >= 55296 && h.more <= 56319 {
+        let a = byte(&text, h.at);
+        let p = bump(&text, h.at);
+        if a != 92 {
+            return fault(UNICODE_ESCAPE, p, 0);
+        }
+        let b = byte(&text, p);
+        let q = bump(&text, p);
+        if b != 117 {
+            return fault(UNICODE_ESCAPE, q, 0);
+        }
+        let l = hex_fault(&text, q);
+        if l.kind != NONE {
+            return l;
+        }
+        if l.more < 56320 || l.more > 57343 {
+            return fault(UNICODE_ESCAPE, l.at, 0);
+        }
+        return l;
+    }
+    if h.more >= 56320 && h.more <= 57343 {
+        return fault(LOW_SURROGATE, h.at - 1, 0);
+    }
+    h
+}
+
+/// The string whose opening quote is due at `i`.
+fn string_fault(text: &[u8], i: usize) -> Fault
+    requires i <= text.len()
+    ensures result.at <= text.len() && result.kind <= LOW_SURROGATE
+    ensures result.kind == NONE ==> i < result.at
+{
+    let first = byte(&text, i);
+    let mut p = bump(&text, i);
+    if first != 34 {
+        return fault(STRING, p, 0);
+    }
+    while p < text.len()
+        invariant i < p && p <= text.len()
+        decreases text.len() - p
+    {
+        let c = byte(&text, p);
+        p += 1;
+        if c < 32 {
+            return fault(STRING, p, 0);
+        }
+        if c == 34 {
+            return fault(NONE, p, 0);
+        }
+        if c == 92 {
+            let e = byte(&text, p);
+            p = bump(&text, p);
+            if e == 117 {
+                let u = unicode_fault(&text, p);
+                if u.kind != NONE {
+                    return u;
+                }
+                p = u.at;
+            } else if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 {
+                return fault(ESCAPE, p, 0);
+            }
+        }
+    }
+    fault(STRING, p, 0)
+}
+
+/// `number::scan`: `more` is 1 for a number with a fraction or an exponent.
+fn number_fault(text: &[u8], i: usize) -> Fault
+    requires i < text.len()
+    ensures result.at <= text.len()
+    ensures result.kind == NONE || result.kind == NUMBER || result.kind == LEADING_ZERO
+    ensures result.kind == NONE ==> i < result.at
+{
+    let mut a = i;
+    if byte(&text, i) == 45 {
+        a = i + 1;
+    }
+    let z = byte(&text, a);
+    if z == 48 {
+        let y = byte(&text, a + 1);
+        if y >= 48 && y <= 57 {
+            return fault(LEADING_ZERO, a + 1, 0);
+        }
+    }
+    let b = digits_stop(&text, a);
+    if b == a {
+        return fault(NUMBER, a, 0);
+    }
+    let mut e = b;
+    let mut decimal: usize = 0;
+    if byte(&text, e) == 46 {
+        let f = e + 1;
+        e = digits_stop(&text, f);
+        if e == f {
+            return fault(NUMBER, e, 0);
+        }
+        decimal = 1;
+    }
+    let x = byte(&text, e);
+    if x == 101 || x == 69 {
+        let mut g = e + 1;
+        let s = byte(&text, g);
+        if s == 43 || s == 45 {
+            g += 1;
+        }
+        e = digits_stop(&text, g);
+        if e == g {
+            return fault(NUMBER, e, 0);
+        }
+        decimal = 1;
+    }
+    fault(NONE, e, decimal)
+}
+
+fn literal_fault(text: &[u8], i: usize) -> Fault
+    requires i < text.len()
+    ensures result.at <= text.len()
+    ensures result.kind == NONE || result.kind == LITERAL
+    ensures result.kind == NONE ==> i < result.at
+{
+    let e = njson_lex::literal_end(&text, i);
+    if e == 0 {
+        return fault(LITERAL, i, 0);
+    }
+    fault(NONE, e, 0)
+}
+
+/// `Scanner::start_value` for anything but a container that opens, which comes back as
+/// NONE with `more` 1 (array) or 2 (object).
+fn start_fault(text: &[u8], i: usize, depth: usize) -> Fault
+    requires i <= text.len()
+    ensures result.at <= text.len() && result.kind <= DEPTH && result.kind != DUPLICATE
+    ensures result.kind == NONE ==> i < result.at && result.more <= 2
+    ensures result.kind == NONE && result.more >= 1 ==> depth <= MAX_DEPTH
+    ensures result.kind == UNEXPECTED ==> result.at < text.len()
+{
+    if depth > MAX_DEPTH {
+        return fault(DEPTH, i, depth);
+    }
+    let c = byte(&text, i);
+    if c == 256 {
+        return fault(END, i, 0);
+    }
+    if c == 91 {
+        return fault(NONE, i + 1, 1);
+    }
+    if c == 123 {
+        return fault(NONE, i + 1, 2);
+    }
+    if c == 34 {
+        let s = string_fault(&text, i);
+        return fault(s.kind, s.at, 0);
+    }
+    if c == 116 || c == 102 || c == 110 {
+        let l = literal_fault(&text, i);
+        return fault(l.kind, l.at, 0);
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        let m = number_fault(&text, i);
+        return fault(m.kind, m.at, 0);
+    }
+    fault(UNEXPECTED, i, 0)
+}
+
+/// `Scanner::run`: the lexical grammar and the depth over the value at `start`. NONE: the
+/// value ends at `at`.
+fn preflight(text: &[u8], start: usize, root_depth: usize) -> Fault
+    requires start <= text.len() && root_depth >= 1
+    ensures result.at <= text.len() && result.kind <= DEPTH && result.kind != DUPLICATE
+    ensures result.kind == UNEXPECTED ==> result.at < text.len()
+{
+    let n = text.len();
+    let mut kinds = [0usize; 40];
+    let mut filled = [false; 40];
+    let mut top: usize = 0;
+    let first = start_fault(&text, start, root_depth);
+    if first.kind != NONE || first.more == 0 {
+        return first;
+    }
+    kinds[0] = first.more;
+    top = 1;
+    let mut i = first.at;
+    while top > 0
+        invariant i <= n && n == text.len() && kinds.len() == 40 && filled.len() == 40
+        invariant 1 <= root_depth && root_depth + top <= 34
+        decreases n - i
+    {
+        i = skip_ws(&text, i);
+        let t = top - 1;
+        let array = kinds[t] == 1;
+        let end: u32 = if array { 93 } else { 125 };
+        let mut c = byte(&text, i);
+        if filled[t] && c != end {
+            i = bump(&text, i);
+            if c != 44 {
+                return fault(if array { ARRAY } else { OBJECT }, i, 0);
+            }
+            i = skip_ws(&text, i);
+            c = byte(&text, i);
+            if c == end {
+                return fault(if array { ARRAY_COMMA } else { OBJECT_COMMA }, i, 0);
+            }
+        }
+        if c == end {
+            i += 1;
+            top = t;
+        } else {
+            filled[t] = true;
+            if !array {
+                let s = string_fault(&text, i);
+                if s.kind != NONE {
+                    return fault(s.kind, s.at, 0);
+                }
+                i = skip_ws(&text, s.at);
+                if byte(&text, i) != 58 {
+                    return fault(COLON, i, 0);
+                }
+                i = skip_ws(&text, i + 1);
+            }
+            let v = start_fault(&text, i, root_depth + top);
+            if v.kind != NONE {
+                return v;
+            }
+            i = v.at;
+            if v.more >= 1 {
+                kinds[top] = v.more;
+                filled[top] = false;
+                top += 1;
+            }
+        }
+    }
+    fault(NONE, i, 0)
+}
+
+/// `number::parse` for a number whose spelling is sound; the error stands at its end.
+fn range_fault(text: &[u8], i: usize) -> Fault
+    requires i < text.len()
+    ensures result.at <= text.len()
+    ensures result.kind == NONE || result.kind == NOT_FINITE || result.kind == INTEGER_RANGE || result.kind == UNKNOWN
+    ensures result.kind == NONE ==> i < result.at
+{
+    let m = number_fault(&text, i);
+    if m.kind != NONE {
+        return fault(UNKNOWN, m.at, 0);
+    }
+    let mut a = i;
+    let mut neg: usize = 0;
+    if byte(&text, i) == 45 {
+        a = i + 1;
+        neg = 1;
+    }
+    let ok = number_fits(&text, a, neg);
+    if ok {
+        return fault(NONE, m.at, 0);
+    }
+    if m.more == 1 {
+        return fault(NOT_FINITE, m.at, 0);
+    }
+    fault(INTEGER_RANGE, m.at, 0)
+}
+
+/// Order of two members: by object, then by key, then by place.
+fn after(text: &[u8], a: Member, b: Member) -> bool {
+    if a.object != b.object {
+        return a.object > b.object;
+    }
+    if a.key >= text.len() || b.key >= text.len() {
+        return a.key > b.key;
+    }
+    let c = key_cmp(&text, a.key + 1, b.key + 1);
+    if c == 1 {
+        return a.key > b.key;
+    }
+    c == 2
+}
+
+fn sift(text: &[u8], list: &mut [Member], from: usize, end: usize)
+    requires end <= list.len() && from < end
+    ensures list.len() == old(list).len()
+{
+    let len = list.len();
+    let mut i = from;
+    while i < end - 1 - i
+        invariant i < end && end <= len && list.len() == len
+        decreases end - i
+    {
+        let mut c = 2 * i + 1;
+        if c < end - 1 {
+            let u = list[c + 1];
+            let v = list[c];
+            let up = after(&text, u, v);
+            if up {
+                c += 1;
+            }
+        }
+        let x = list[c];
+        let y = list[i];
+        let down = after(&text, x, y);
+        if !down {
+            return;
+        }
+        list[c] = y;
+        list[i] = x;
+        i = c;
+    }
+}
+
+fn sort(text: &[u8], list: &mut [Member])
+    ensures list.len() == old(list).len()
+{
+    let len = list.len();
+    let mut h = len / 2;
+    while h > 0
+        invariant h <= len && list.len() == len
+        decreases h
+    {
+        h -= 1;
+        sift(&text, &mut list, h, len);
+    }
+    let mut end = len;
+    while end > 1
+        invariant end <= len && list.len() == len
+        decreases end
+    {
+        end -= 1;
+        let x = list[0];
+        let y = list[end];
+        list[0] = y;
+        list[end] = x;
+        sift(&text, &mut list, 0, end);
+    }
+}
+
+/// The repeated key that the walk meets first: of all members with an equal one before
+/// them in the same object, the one recorded first.
+fn first_repeat(text: &[u8], list: &[Member]) -> Fault
+    ensures result.at <= text.len()
+    ensures result.kind == NONE || result.kind == DUPLICATE
+    ensures result.kind == DUPLICATE ==> result.at < text.len()
+{
+    let mut best = fault(NONE, 0, 0);
+    let mut done: usize = 0;
+    let mut t: usize = 1;
+    while t < list.len()
+        invariant 1 <= t && best.at <= text.len()
+        invariant best.kind == NONE || best.kind == DUPLICATE
+        invariant best.kind == DUPLICATE ==> best.at < text.len()
+        decreases list.len() - t
+    {
+        let a = list[t - 1];
+        let b = list[t];
+        if a.object == b.object && a.key < text.len() && b.key < text.len() {
+            let c = key_cmp(&text, a.key + 1, b.key + 1);
+            if c == 1 && (best.kind == NONE || b.done < done) {
+                best = fault(DUPLICATE, b.key, 0);
+                done = b.done;
+            }
+        }
+        t += 1;
+    }
+    best
+}
+
+fn record(list: &mut Vec<Member>, m: Member) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut list, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut list, m);
+    true
+}
+
+const T_OTHER: u32 = 0;
+const T_OBJECT: u32 = 1;
+const T_ARRAY: u32 = 2;
+const T_CLOSE: u32 = 3;
+const T_STRING: u32 = 4;
+const T_SCALAR: u32 = 5;
+const T_BAD: u32 = 6;
+
+/// One token of a sound value. For T_BAD, `fault` is a number that is out of range.
+struct Token {
+    kind: u32,
+    end: usize,
+    fault: Fault,
+}
+
+fn token(kind: u32, end: usize) -> Token
+    ensures result.kind == kind && result.end == end && result.fault.kind == NONE && result.fault.at == 0
+{
+    Token { kind: kind, end: end, fault: fault(NONE, 0, 0) }
+}
+
+fn unreadable(at: usize) -> Token
+    requires at < 18446744073709551615
+    ensures result.kind == T_BAD && result.end == at + 1 && result.fault.kind == UNKNOWN && result.fault.at == at
+{
+    Token { kind: T_BAD, end: at + 1, fault: fault(UNKNOWN, at, 0) }
+}
+
+fn token_at(text: &[u8], i: usize) -> Token
+    requires i < text.len()
+    ensures i < result.end && result.end <= text.len() && result.fault.at <= text.len()
+    ensures result.fault.kind == NONE || result.fault.kind == NOT_FINITE || result.fault.kind == INTEGER_RANGE || result.fault.kind == UNKNOWN
+    ensures result.kind == T_BAD ==> result.fault.kind != NONE
+{
+    let c = byte(&text, i);
+    if c == 123 {
+        return token(T_OBJECT, i + 1);
+    }
+    if c == 91 {
+        return token(T_ARRAY, i + 1);
+    }
+    if c == 93 || c == 125 {
+        return token(T_CLOSE, i + 1);
+    }
+    if c == 34 {
+        let e = string_body_end(&text, i + 1);
+        if e == 0 {
+            return unreadable(i);
+        }
+        return token(T_STRING, e);
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        let m = range_fault(&text, i);
+        if m.kind != NONE {
+            return Token { kind: T_BAD, end: i + 1, fault: m };
+        }
+        return token(T_SCALAR, m.at);
+    }
+    if c == 116 || c == 102 || c == 110 {
+        let e = njson_lex::literal_end(&text, i);
+        if e == 0 {
+            return unreadable(i);
+        }
+        return token(T_SCALAR, e);
+    }
+    token(T_OTHER, i + 1)
+}
+
+/// `skip_value_at_depth` behind its preflight, over the sound value `start .. end`: the
+/// members it records before the first number that is out of range, and that number.
+/// Members recorded before the number come first, so a repeat among them wins.
+fn walk(text: &[u8], start: usize, end: usize) -> Fault
+    uses alloc
+    requires start <= end && end <= text.len()
+    ensures result.at <= text.len() && result.kind <= UNKNOWN && result.kind != UNEXPECTED
+    ensures result.kind == DUPLICATE ==> result.at < text.len()
+{
+    let n = text.len();
+    let mut list: Vec<Member> = vec_new();
+    // For every open container: its brace, or `n` for an array; and the key that waits
+    // for its value, or `n`.
+    let mut object = [0usize; 40];
+    let mut key = [0usize; 40];
+    let mut top: usize = 0;
+    let mut bad = fault(NONE, 0, 0);
+    let mut i = start;
+    while i < end
+        invariant i <= n && end <= n && n == text.len() && top <= 40 && object.len() == 40 && key.len() == 40
+        invariant bad.at <= n
+        invariant bad.kind == NONE || bad.kind == NOT_FINITE || bad.kind == INTEGER_RANGE || bad.kind == UNKNOWN
+        decreases n - i
+    {
+        let from = i;
+        let t = token_at(&text, from);
+        i = t.end;
+        // Whether a value ends at `i` once this token has been read.
+        let mut ended = false;
+        if t.kind == T_BAD {
+            // Nothing behind it is read.
+            bad = t.fault;
+            i = n;
+        } else if t.kind == T_OBJECT || t.kind == T_ARRAY {
+            if top >= 40 {
+                return fault(UNKNOWN, from, 0);
+            }
+            object[top] = if t.kind == T_OBJECT { from } else { n };
+            key[top] = n;
+            top += 1;
+        } else if t.kind == T_CLOSE {
+            if top == 0 {
+                return fault(UNKNOWN, from, 0);
+            }
+            top -= 1;
+            ended = true;
+        } else if t.kind == T_STRING {
+            if top > 0 && object[top - 1] < n && key[top - 1] == n {
+                key[top - 1] = from;
+            } else {
+                ended = true;
+            }
+        } else if t.kind == T_SCALAR {
+            ended = true;
+        }
+        if ended && top > 0 {
+            let o = object[top - 1];
+            let k = key[top - 1];
+            if o < n && k < n {
+                let done = skip_ws(&text, i);
+                let ok = record(&mut list, Member { object: o, key: k, done: done });
+                if !ok {
+                    return fault(MEMORY, 0, 0);
+                }
+                key[top - 1] = n;
+            }
+        }
+    }
+    sort(&text, &mut list);
+    let twice = first_repeat(&text, &list);
+    if twice.kind != NONE {
+        return twice;
+    }
+    bad
+}
+
+pub fn explain(text: &[u8], root_depth: usize) -> Fault {
+    let v: Verdict = decide(&text, root_depth);
+    if v.memory {
+        return fault(MEMORY, 0, 0);
+    }
+    if v.ok {
+        return fault(NONE, 0, 0);
+    }
+    let u = utf8_fault(&text);
+    if u.kind != NONE {
+        return u;
+    }
+    if root_depth == 0 {
+        return fault(ROOT_DEPTH, 0, 0);
+    }
+    let a = skip_ws(&text, 0);
+    let p = preflight(&text, a, root_depth);
+    if p.kind != NONE {
+        return p;
+    }
+    if p.at < a {
+        return fault(UNKNOWN, a, 0);
+    }
+    let w = walk(&text, a, p.at);
+    if w.kind != NONE {
+        return w;
+    }
+    let z = skip_ws(&text, p.at);
+    if z < text.len() {
+        return fault(TRAILING, z, 0);
+    }
+    fault(UNKNOWN, z, 0)
+}
+
+pub fn position(text: &[u8], at: usize) -> Position {
+    let mut line: usize = 1;
+    let mut col: usize = 1;
+    // No slice is longer than this; the check is for the prover.
+    if text.len() > 9223372036854775807 {
+        return Position { line: line, col: col };
+    }
+    let mut i: usize = 0;
+    while i < text.len() && i < at
+        invariant i <= text.len() && text.len() <= 9223372036854775807
+        invariant 1 <= line && 1 <= col && line + col <= i + 2
+        decreases text.len() - i
+    {
+        if text[i] == 10 {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        i += 1;
+    }
+    Position { line: line, col: col }
+}

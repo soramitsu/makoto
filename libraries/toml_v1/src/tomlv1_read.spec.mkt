@@ -1,0 +1,250 @@
+// Typed access to a parsed document, in the terms of `toml::Value` 0.8.23.
+//
+// A node is named by its index. `ROOT` is the document, `ABSENT` is no node:
+// every function here takes any index and answers as `Value` does for a
+// missing value or one of another type (`None`), so lookups can be chained.
+// The table must be the one `tomlv1_doc::parse` filled for the same `data`.
+
+use tomlv1_tree::Node;
+
+pub const ROOT: usize = 0;
+pub const ABSENT: usize = 18446744073709551615;
+
+/// `value.get(name)`: the entry of a table; `ABSENT` when `table` is no table
+/// or has no such key. `name` is UTF-8.
+pub fn get(data: &[u8], nodes: &[Node], table: usize, name: &[u8]) -> usize
+    ensures result < nodes.len() || result == ABSENT
+    ensures table >= nodes.len() ==> result == ABSENT;
+
+/// The entry at the dotted path `path` from the root, each name taken as it
+/// stands between the dots: `find(d, n, b"account.domain")` is
+/// `value.get("account").and_then(|a| a.get("domain"))`.
+pub fn find(data: &[u8], nodes: &[Node], path: &[u8]) -> usize
+    ensures result < nodes.len() || result == ABSENT;
+
+/// The node's kind (`tomlv1_tree::KIND_*`), `KIND_NONE` for `ABSENT`.
+pub fn kind(nodes: &[Node], n: usize) -> u8
+    ensures n >= nodes.len() ==> result == 0;
+
+/// `value.is_table()`.
+pub fn is_table(nodes: &[Node], n: usize) -> bool
+    ensures n >= nodes.len() ==> !result;
+
+/// `value.is_array()`.
+pub fn is_array(nodes: &[Node], n: usize) -> bool
+    ensures n >= nodes.len() ==> !result;
+
+/// `value.is_str()`.
+pub fn is_string(nodes: &[Node], n: usize) -> bool
+    ensures n >= nodes.len() ==> !result;
+
+/// `value.as_str()`: appends the string in UTF-8 and answers true, or answers
+/// false when the node is no string. False too when memory runs out; ask
+/// `is_string` to tell the two apart.
+pub fn string_vec(data: &[u8], nodes: &[Node], n: usize, rules: u8, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures n >= nodes.len() ==> !result;
+
+/// The same into a buffer: the string's length in bytes, of which as many as
+/// fit are written; `ABSENT` when the node is no string.
+pub fn string_into(data: &[u8], nodes: &[Node], n: usize, rules: u8, out: &mut [u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures result <= data.len() || result == ABSENT
+    ensures n >= nodes.len() ==> result == ABSENT;
+
+/// `value.as_str() == Some(text)`.
+pub fn string_is(data: &[u8], nodes: &[Node], n: usize, text: &[u8]) -> bool
+    ensures n >= nodes.len() ==> !result;
+
+/// The value of the integer token `data[start..end]`; `None` when it does not
+/// fit. A token that starts with a digit 1 to 9 or a sign is decimal, and then
+/// the value is exactly the number written.
+pub fn token_integer(data: &[u8], start: usize, end: usize) -> Option<i64>
+    requires start < end && end <= data.len()
+    ensures match result {
+        Some(v) => if data[start as int] == 45 {
+            v == 0 - tomlv1_scan::decimal_value(data@, start + 1, end - start - 1)
+        } else if data[start as int] == 43 {
+            v == tomlv1_scan::decimal_value(data@, start + 1, end - start - 1)
+        } else if data[start as int] != 48 {
+            v == tomlv1_scan::decimal_value(data@, start as int, end - start)
+        } else { true },
+        None => true,
+    };
+
+/// `value.as_integer()`.
+pub fn integer(data: &[u8], nodes: &[Node], n: usize) -> Option<i64>
+    ensures n >= nodes.len() ==> result == None;
+
+/// `value.as_bool()`.
+pub fn boolean(data: &[u8], nodes: &[Node], n: usize) -> Option<bool>
+    ensures n >= nodes.len() ==> result == None;
+
+/// The first element of an array, or the first entry of a table; `ABSENT` when
+/// there is none.
+pub fn first(nodes: &[Node], n: usize) -> usize
+    ensures result < nodes.len() || result == ABSENT
+    ensures n >= nodes.len() ==> result == ABSENT;
+
+/// The element or entry after `n`, in the order of the source.
+pub fn next(nodes: &[Node], n: usize) -> usize
+    ensures result < nodes.len() || result == ABSENT
+    ensures n >= nodes.len() ==> result == ABSENT;
+
+/// Whether `n` is an array of strings and nothing else; the array may be empty.
+/// Walk it with `first` and `next`, and read each element with `string_vec`.
+pub fn is_string_array(nodes: &[Node], n: usize) -> bool
+    ensures n >= nodes.len() ==> !result;
+
+/// Appends the key of `n` in UTF-8; false when `n` has no key or memory runs out.
+pub fn key_vec(data: &[u8], nodes: &[Node], n: usize, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures n >= nodes.len() ==> !result;
+
+example get(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 1, b"b") == 2;
+example get(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 9, b"b") == ABSENT;
+example get(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 9, b"b") != 2;
+
+example find(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], b"a.b") == 2;
+example find(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], b"a.c") == ABSENT;
+example find(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], b"a.b") != 3;
+
+example kind([Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 0) == 8;
+example kind([Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 1) != 8;
+
+example is_table([Node { kind: 2, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 0) == true;
+example is_table([Node { kind: 2, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 1) != true;
+
+example is_array([Node { kind: 9, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 0) == true;
+example is_array([Node { kind: 9, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 1) != true;
+
+example is_string([Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 0) == true;
+example is_string([Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }], 1) != true;
+
+example string_vec(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 2, tomlv1_scan::RULES_08, [] => [120, 9, 121]) == true;
+example string_vec(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 3, tomlv1_scan::RULES_08, [] => []) != true;
+
+example string_into(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 2, tomlv1_scan::RULES_08, [0, 0] => [120, 9]) == 3;
+example string_into(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 1, tomlv1_scan::RULES_08, [0] => [0]) == ABSENT;
+example string_into(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 3, tomlv1_scan::RULES_08, [0] => [0]) != 3;
+
+example string_is(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 2, b"x\ty") == true;
+example string_is(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 3, b"x\ty") != true;
+
+example token_integer(b"-1_000", 0, 6) == Some(-1000);
+example token_integer(b"0xff", 0, 4) == Some(255);
+example token_integer(b"9223372036854775808", 0, 19) == None;
+example token_integer(b"-9223372036854775808", 0, 20) == Some(-9223372036854775808);
+example token_integer(b"12", 0, 2) != Some(21);
+
+example integer(b"42", [Node { kind: 4, marks: 0, key: 0, key_end: 0, start: 0, end: 2, first: 0, last: 0, next: 0 }], 0) == Some(42);
+example integer(b"42", [Node { kind: 4, marks: 0, key: 0, key_end: 0, start: 0, end: 2, first: 0, last: 0, next: 0 }], 1) != Some(42);
+
+example boolean(b"true", [Node { kind: 6, marks: 0, key: 0, key_end: 0, start: 0, end: 4, first: 0, last: 0, next: 0 }], 0) == Some(true);
+example boolean(b"true", [Node { kind: 6, marks: 0, key: 0, key_end: 0, start: 0, end: 4, first: 0, last: 0, next: 0 }], 1) != Some(true);
+
+example first([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 0) == 1;
+example first([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 0) != 3;
+
+example next([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 1) == 2;
+example next([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 2) == ABSENT;
+example next([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 3) != 0;
+
+example is_string_array([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 0) == true;
+example is_string_array([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 1) == false;
+example is_string_array([
+    Node { kind: 8, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 2 },
+    Node { kind: 3, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], 3) != true;
+
+example key_vec(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 2, [] => [98]) == true;
+example key_vec(b"[a]\nb = \"x\\ty\"", [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 1, marks: 0, key: 1, key_end: 2, start: 0, end: 0, first: 2, last: 2, next: 0 },
+    Node { kind: 3, marks: 0, key: 4, key_end: 5, start: 8, end: 14, first: 0, last: 0, next: 0 },
+], 3, [] => [98]) != true;

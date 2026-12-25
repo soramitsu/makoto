@@ -15,6 +15,8 @@
 
 use kc_check::Answer;
 use kc_rpc::Client;
+use kc_snapshot::Limits;
+use kc_snapshot::Point;
 
 /// niue-core `DEADLINE`, `MUTATION_DEADLINE`, `CAPACITY_PROBE_EVERY` (milliseconds).
 pub const DEADLINE_MS: u64 = 5000;
@@ -43,6 +45,35 @@ example read_snapshot(Client { writes: None, reads: None, token: [97] }, [123, 1
         policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
 example read_snapshot(Client { writes: None, reads: None, token: [97] }, [123, 125], 16, [] => [])
     forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `KasumiState::point_with_native_evidence_limit` (niue-core kasumi_state.rs:530-571; its
+/// `point` is `max_bytes == kc_snapshot::POINT_BYTES`): one `ReadSnapshot` of
+/// `collection`/`id` under `kc_snapshot::point_limits(max_bytes)`, within 5 s and asked
+/// again after capacity or audit-capacity refusals as `read_snapshot` is, the reply checked
+/// by `kc_snapshot::point_reply` against the binding's `incarnation` (16 octets). A
+/// `max_bytes` of 0 or over 64 MiB, a nil or malformed incarnation or a name that is not
+/// UTF-8 is `A_INVALID` with nothing sent; a request over its limits is a capacity refusal
+/// (`A_LOCAL`, ResourceExhausted, not sent) and so asked again until the deadline, as the
+/// Rust does; a reply past its limits is `A_INVALID` ResourceExhausted (asked again), any
+/// other reply failure `A_INVALID` DataLoss. Success: `count` 1 with the document's
+/// `version` in `revision` and its body at `[start, end)` of `out`, or `count` 0 and
+/// `revision` 0 when there is no document; `policy_epoch` and `schema_epoch` for the read
+/// set (`kc_snapshot::point_read_set`). Replies over 16 MiB are refused here
+/// (ResourceExhausted) where the Rust admits up to `max_bytes`; see NOTES.
+pub fn point(c: &Client, collection: &[u8], id: &[u8], max_bytes: u64, incarnation: &[u8], out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result)
+    ensures result.ok ==> result.count <= 1 && (result.count == 0 ==> result.revision == 0)
+    ensures result.ok && result.count == 1 ==> result.revision >= 1;
+
+example point(Client { writes: None, reads: None, token: [97] }, [97], [98], 0,
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], [] => [])
+    admits Answer { ok: false, kind: 2, grpc: 13, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example point(Client { writes: None, reads: None, token: [97] }, [97], [98], 0,
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], [] => [])
+    forbids Answer { ok: true, kind: 2, grpc: 13, db: 0, sent: false, refused: false, revision: 0, count: 0,
         policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
 
 /// `KasumiState::query`: `limit` must be 1 to 501 (else `A_INVALID`, sending nothing);

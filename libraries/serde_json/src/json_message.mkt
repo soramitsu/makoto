@@ -1,0 +1,1276 @@
+// serde_json 1.0.151's error message texts, byte for byte, written into a
+// caller buffer (the texts a Rust service puts into its answer, such as the
+// vault's `400 INVALID_JSON`):
+//
+// * syntax errors: `impl Display for ErrorCode` (error.rs 349-386) followed
+//   by " at line L column C" (`impl Display for ErrorImpl`, error.rs
+//   404-416), the position computed as `SliceRead::position_of_index`
+//   (read.rs 421-430);
+// * data errors: the serde_core 1.0.229 `de::Error` texts (de/mod.rs
+//   213-298, `Unexpected` Display 413-436, `OneOf` 2333-2357) with serde_json's
+//   `JsonUnexpected` (error.rs 465-479: Unit is "null", a float is printed by
+//   zmij), and `make_error` / `parse_line_col` (error.rs 482-540) for the
+//   final Display of a `de::Error::custom` message after `fix_position`.
+//
+// Every writer writes at `out[at..]` and returns the offset after what it
+// wrote, or 0. A 0 means one of two things, and the writers check arguments
+// before their first write:
+//
+// * an argument is refused (unknown code or kind, a payload that is not
+//   valid for its kind, a text that is not UTF-8, an empty text or list
+//   where one is refused, `at > out.len()`): nothing has been written;
+// * the text does not fit: `out[at..]` may hold a prefix of the text (each
+//   piece is checked before it is written), `out[..at]` is untouched.
+//
+// Every function is total, allocation-free and bounded.
+
+const SE_EOF_LIST: u8 = 32;
+const SE_EOF_OBJECT: u8 = 33;
+const SE_EOF_STRING: u8 = 34;
+const SE_EOF_VALUE: u8 = 35;
+const SE_EXPECTED_COLON: u8 = 36;
+const SE_EXPECTED_LIST_COMMA_OR_END: u8 = 37;
+const SE_EXPECTED_OBJECT_COMMA_OR_END: u8 = 38;
+const SE_EXPECTED_IDENT: u8 = 39;
+const SE_EXPECTED_VALUE: u8 = 40;
+const SE_EXPECTED_DOUBLE_QUOTE: u8 = 41;
+const SE_INVALID_ESCAPE: u8 = 42;
+const SE_INVALID_NUMBER: u8 = 43;
+const SE_NUMBER_OUT_OF_RANGE: u8 = 44;
+const SE_INVALID_UNICODE: u8 = 45;
+const SE_CONTROL: u8 = 46;
+const SE_KEY_MUST_BE_A_STRING: u8 = 47;
+const SE_EXPECTED_NUMERIC_KEY: u8 = 48;
+const SE_FLOAT_KEY_MUST_BE_FINITE: u8 = 49;
+const SE_LONE_LEADING_SURROGATE: u8 = 50;
+const SE_TRAILING_COMMA: u8 = 51;
+const SE_TRAILING_CHARACTERS: u8 = 52;
+const SE_UNEXPECTED_END_OF_HEX_ESCAPE: u8 = 53;
+const SE_RECURSION_LIMIT: u8 = 54;
+
+/// The bit pattern of +infinity and the sign bit of a binary64.
+const INF_BITS: u64 = 9218868437227405312;
+const SIGN_BITS: u64 = 9223372036854775808;
+
+// --- small writers -------------------------------------------------------------
+
+/// Copies `text` to `out[k..]` and returns `k + text.len()`, or 0 when it
+/// does not fit. Writes nothing when it returns 0. (For an empty `text` at
+/// `k == 0` the result 0 is a success: callers never rely on that case.)
+fn copy(out: &mut [u8], k: usize, text: &[u8]) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k <= result && result <= out.len() && result - k == text.len())
+    ensures out.len() - k >= text.len() ==> result == k + text.len()
+    ensures out.len() - k < text.len() ==> result == 0
+    ensures out.len() == old(out).len()
+{
+    let size = out.len();
+    let n = text.len();
+    if size - k < n {
+        return 0;
+    }
+    let mut j: usize = 0;
+    while j < n
+        invariant j <= n && n == text.len() && k + n <= size && size == out.len()
+        decreases n - j
+    {
+        out[k + j] = text[j];
+        j += 1;
+    }
+    k + n
+}
+
+/// Writes the byte `b` at `out[k]`; `k + 1`, or 0 when there is no room.
+fn put_byte(out: &mut [u8], k: usize, b: u8) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k == 1)
+    ensures out.len() - k >= 1 ==> result == k + 1
+    ensures out.len() == old(out).len()
+{
+    if k >= out.len() {
+        return 0;
+    }
+    out[k] = b;
+    k + 1
+}
+
+/// Whether `text` is well-formed UTF-8 (shortest forms, no surrogates, at
+/// most U+10FFFF): `json_debug::debug_str_len` is 0 exactly for malformed
+/// text (and for texts longer than 2^60 - 1 bytes).
+fn utf8_ok(text: &[u8]) -> bool {
+    let n = json_debug::debug_str_len(&text, 0, text.len());
+    n != 0
+}
+
+/// The number of decimal digits of `v` when `v < 10^10`.
+fn dec_len_low(v: u64) -> usize
+    ensures 1 <= result && result <= 10
+    ensures v < 10 ==> result == 1
+{
+    if v < 10 {
+        return 1;
+    }
+    if v < 100 {
+        return 2;
+    }
+    if v < 1000 {
+        return 3;
+    }
+    if v < 10000 {
+        return 4;
+    }
+    if v < 100000 {
+        return 5;
+    }
+    if v < 1000000 {
+        return 6;
+    }
+    if v < 10000000 {
+        return 7;
+    }
+    if v < 100000000 {
+        return 8;
+    }
+    if v < 1000000000 {
+        return 9;
+    }
+    10
+}
+
+/// The number of decimal digits of `v` when `v >= 10^10`.
+fn dec_len_high(v: u64) -> usize
+    ensures 10 <= result && result <= 20
+    ensures v <= 9999999999999999999 ==> result <= 19
+{
+    if v < 100000000000 {
+        return 11;
+    }
+    if v < 1000000000000 {
+        return 12;
+    }
+    if v < 10000000000000 {
+        return 13;
+    }
+    if v < 100000000000000 {
+        return 14;
+    }
+    if v < 1000000000000000 {
+        return 15;
+    }
+    if v < 10000000000000000 {
+        return 16;
+    }
+    if v < 100000000000000000 {
+        return 17;
+    }
+    if v < 1000000000000000000 {
+        return 18;
+    }
+    if v < 10000000000000000000 {
+        return 19;
+    }
+    20
+}
+
+/// The number of decimal digits of `v` (Rust's Display of a u64).
+fn dec_len(v: u64) -> usize
+    ensures 1 <= result && result <= 20
+    ensures v <= 9999999999999999999 ==> result <= 19
+    ensures v < 10 ==> result == 1
+{
+    if v < 10000000000 {
+        let n = dec_len_low(v);
+        return n;
+    }
+    let n = dec_len_high(v);
+    n
+}
+
+fn digit(d: u64) -> u8
+    requires d < 10
+{
+    (48 + d) as u8
+}
+
+pub fn put_u64(out: &mut [u8], at: usize, v: u64) -> usize {
+    let size = out.len();
+    if at > size {
+        return 0;
+    }
+    let n = dec_len(v);
+    if size - at < n {
+        return 0;
+    }
+    let mut w = v;
+    let mut j: usize = 0;
+    while j < n
+        invariant j <= n && n <= 20 && at + n <= size && size == out.len()
+        decreases n - j
+    {
+        out[at + n - 1 - j] = digit(w % 10);
+        w = w / 10;
+        j += 1;
+    }
+    at + n
+}
+
+pub fn put_i64(out: &mut [u8], at: usize, v: i64) -> usize {
+    let size = out.len();
+    if at > size {
+        return 0;
+    }
+    if v >= 0 {
+        let r = put_u64(&mut out, at, v as u64);
+        return r;
+    }
+    if v == -9223372036854775808i64 {
+        let r = copy(&mut out, at, b"-9223372036854775808");
+        return r;
+    }
+    let m = (-v) as u64;
+    let n = dec_len(m);
+    if size - at < n + 1 {
+        return 0;
+    }
+    out[at] = 45;
+    let r = put_u64(&mut out, at + 1, m);
+    r
+}
+
+pub fn put_text(out: &mut [u8], at: usize, text: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if text.len() == 0 {
+        return 0;
+    }
+    let r = copy(&mut out, at, &text);
+    r
+}
+
+// --- error codes ---------------------------------------------------------------
+
+/// `ErrorCode` Display for the codes 32 to 39.
+fn code_text_eof(code: u8, out: &mut [u8], at: usize) -> usize
+    requires at <= out.len() && 32 <= code && code <= 39
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 62)
+    ensures out.len() - at >= 62 ==> result != 0
+    ensures out.len() == old(out).len()
+{
+    if code == SE_EOF_LIST {
+        let r = copy(&mut out, at, b"EOF while parsing a list");
+        return r;
+    }
+    if code == SE_EOF_OBJECT {
+        let r = copy(&mut out, at, b"EOF while parsing an object");
+        return r;
+    }
+    if code == SE_EOF_STRING {
+        let r = copy(&mut out, at, b"EOF while parsing a string");
+        return r;
+    }
+    if code == SE_EOF_VALUE {
+        let r = copy(&mut out, at, b"EOF while parsing a value");
+        return r;
+    }
+    if code == SE_EXPECTED_COLON {
+        let r = copy(&mut out, at, b"expected `:`");
+        return r;
+    }
+    if code == SE_EXPECTED_LIST_COMMA_OR_END {
+        let r = copy(&mut out, at, b"expected `,` or `]`");
+        return r;
+    }
+    if code == SE_EXPECTED_OBJECT_COMMA_OR_END {
+        let r = copy(&mut out, at, b"expected `,` or `}`");
+        return r;
+    }
+    let r = copy(&mut out, at, b"expected ident");
+    r
+}
+
+/// `ErrorCode` Display for the codes 40 to 46.
+fn code_text_mid(code: u8, out: &mut [u8], at: usize) -> usize
+    requires at <= out.len() && 40 <= code && code <= 46
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 62)
+    ensures out.len() - at >= 62 ==> result != 0
+    ensures out.len() == old(out).len()
+{
+    if code == SE_EXPECTED_VALUE {
+        let r = copy(&mut out, at, b"expected value");
+        return r;
+    }
+    if code == SE_EXPECTED_DOUBLE_QUOTE {
+        let r = copy(&mut out, at, b"expected `\"`");
+        return r;
+    }
+    if code == SE_INVALID_ESCAPE {
+        let r = copy(&mut out, at, b"invalid escape");
+        return r;
+    }
+    if code == SE_INVALID_NUMBER {
+        let r = copy(&mut out, at, b"invalid number");
+        return r;
+    }
+    if code == SE_NUMBER_OUT_OF_RANGE {
+        let r = copy(&mut out, at, b"number out of range");
+        return r;
+    }
+    if code == SE_INVALID_UNICODE {
+        let r = copy(&mut out, at, b"invalid unicode code point");
+        return r;
+    }
+    let r = copy(&mut out, at, b"control character (\\u0000-\\u001F) found while parsing a string");
+    r
+}
+
+/// `ErrorCode` Display for the codes 47 to 54.
+fn code_text_late(code: u8, out: &mut [u8], at: usize) -> usize
+    requires at <= out.len() && 47 <= code && code <= 54
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 62)
+    ensures out.len() - at >= 62 ==> result != 0
+    ensures out.len() == old(out).len()
+{
+    if code == SE_KEY_MUST_BE_A_STRING {
+        let r = copy(&mut out, at, b"key must be a string");
+        return r;
+    }
+    if code == SE_EXPECTED_NUMERIC_KEY {
+        let r = copy(&mut out, at, b"invalid value: expected key to be a number in quotes");
+        return r;
+    }
+    if code == SE_FLOAT_KEY_MUST_BE_FINITE {
+        let r = copy(&mut out, at, b"float key must be finite (got NaN or +/-inf)");
+        return r;
+    }
+    if code == SE_LONE_LEADING_SURROGATE {
+        let r = copy(&mut out, at, b"lone leading surrogate in hex escape");
+        return r;
+    }
+    if code == SE_TRAILING_COMMA {
+        let r = copy(&mut out, at, b"trailing comma");
+        return r;
+    }
+    if code == SE_TRAILING_CHARACTERS {
+        let r = copy(&mut out, at, b"trailing characters");
+        return r;
+    }
+    if code == SE_UNEXPECTED_END_OF_HEX_ESCAPE {
+        let r = copy(&mut out, at, b"unexpected end of hex escape");
+        return r;
+    }
+    let r = copy(&mut out, at, b"recursion limit exceeded");
+    r
+}
+
+pub fn code_text(code: u8, out: &mut [u8], at: usize) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if code < SE_EOF_LIST || code > SE_RECURSION_LIMIT {
+        return 0;
+    }
+    if code < SE_EXPECTED_VALUE {
+        let r = code_text_eof(code, &mut out, at);
+        return r;
+    }
+    if code < SE_KEY_MUST_BE_A_STRING {
+        let r = code_text_mid(code, &mut out, at);
+        return r;
+    }
+    let r = code_text_late(code, &mut out, at);
+    r
+}
+
+// --- positions -----------------------------------------------------------------
+
+pub fn line_of(data: &[u8], index: usize) -> usize {
+    let mut end = index;
+    if end > data.len() {
+        end = data.len();
+    }
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < end
+        invariant i <= end && end <= data.len() && end <= index && count <= i
+        decreases end - i
+    {
+        if data[i] == 10 {
+            count += 1;
+        }
+        i += 1;
+    }
+    // guard: 2^64 - 1 newlines cannot be in memory
+    if count == 18446744073709551615 {
+        return count;
+    }
+    count + 1
+}
+
+pub fn column_of(data: &[u8], index: usize) -> usize {
+    let mut end = index;
+    if end > data.len() {
+        end = data.len();
+    }
+    let mut s = end;
+    while s > 0 && data[s - 1] != 10
+        invariant s <= end && end <= data.len() && end <= index
+        decreases s
+    {
+        s -= 1;
+    }
+    end - s
+}
+
+/// Writes " at line {line} column {column}" at `out[k..]`.
+fn put_line_col(out: &mut [u8], k: usize, line: u64, column: u64) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 57)
+    ensures out.len() - k >= 57 ==> result != 0
+    ensures out.len() == old(out).len()
+{
+    let k1 = copy(&mut out, k, b" at line ");
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = put_u64(&mut out, k1, line);
+    if k2 == 0 {
+        return 0;
+    }
+    let k3 = copy(&mut out, k2, b" column ");
+    if k3 == 0 {
+        return 0;
+    }
+    let k4 = put_u64(&mut out, k3, column);
+    k4
+}
+
+pub fn put_position(data: &[u8], index: usize, out: &mut [u8], at: usize) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    let line = line_of(&data, index);
+    let column = column_of(&data, index);
+    let r = put_line_col(&mut out, at, line as u64, column as u64);
+    r
+}
+
+pub fn syntax_message(data: &[u8], code: u8, index: usize, out: &mut [u8], at: usize) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if code < SE_EOF_LIST || code > SE_RECURSION_LIMIT {
+        return 0;
+    }
+    let k = code_text(code, &mut out, at);
+    if k == 0 {
+        return 0;
+    }
+    let r = put_position(&data, index, &mut out, k);
+    r
+}
+
+// --- Unexpected ----------------------------------------------------------------
+
+/// Whether `bits` is a finite binary64.
+fn finite(bits: u64) -> bool
+    ensures result ==> bits % 9223372036854775808 < 9218868437227405312
+    ensures !result ==> bits % 9223372036854775808 >= 9218868437227405312
+{
+    bits % SIGN_BITS < INF_BITS
+}
+
+/// Whether `code` is a Unicode scalar value.
+fn scalar(code: u64) -> bool
+    ensures result ==> code <= 1114111
+    ensures code > 1114111 ==> !result
+    ensures 55296 <= code && code <= 57343 ==> !result
+{
+    if code > 1114111 {
+        return false;
+    }
+    code < 55296 || code > 57343
+}
+
+/// Whether `put_unexpected` accepts `(kind, bits, text)`, apart from the
+/// empty `Other` text it refuses on its own.
+fn unexpected_ok(kind: u8, bits: u64, text: &[u8]) -> bool
+    ensures result ==> 1 <= kind && kind <= 19
+    ensures kind == UNEXPECTED_BOOL && bits > 1 ==> !result
+    ensures kind == UNEXPECTED_FLOAT && bits % 9223372036854775808 >= 9218868437227405312
+        ==> !result
+    ensures kind == UNEXPECTED_CHAR && bits > 1114111 ==> !result
+    ensures kind == UNEXPECTED_CHAR && 55296 <= bits && bits <= 57343 ==> !result
+{
+    if kind == UNEXPECTED_BOOL {
+        return bits <= 1;
+    }
+    if kind == UNEXPECTED_FLOAT {
+        return finite(bits);
+    }
+    if kind == UNEXPECTED_CHAR {
+        return scalar(bits);
+    }
+    if kind == UNEXPECTED_STR || kind == UNEXPECTED_OTHER {
+        let ok = utf8_ok(&text);
+        return ok;
+    }
+    kind >= 1 && kind <= 19
+}
+
+/// Writes the Unicode scalar `code` as UTF-8 at `out[k..]`.
+fn put_scalar(out: &mut [u8], k: usize, code: u64) -> usize
+    requires k <= out.len() && code <= 1114111
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 4)
+    ensures out.len() == old(out).len()
+{
+    let size = out.len();
+    if code < 128 {
+        if size - k < 1 {
+            return 0;
+        }
+        out[k] = code as u8;
+        return k + 1;
+    }
+    if code < 2048 {
+        if size - k < 2 {
+            return 0;
+        }
+        out[k] = (192 + code / 64) as u8;
+        out[k + 1] = (128 + code % 64) as u8;
+        return k + 2;
+    }
+    if code < 65536 {
+        if size - k < 3 {
+            return 0;
+        }
+        out[k] = (224 + code / 4096) as u8;
+        out[k + 1] = (128 + (code / 64) % 64) as u8;
+        out[k + 2] = (128 + code % 64) as u8;
+        return k + 3;
+    }
+    if size - k < 4 {
+        return 0;
+    }
+    out[k] = (240 + code / 262144) as u8;
+    out[k + 1] = (128 + (code / 4096) % 64) as u8;
+    out[k + 2] = (128 + (code / 64) % 64) as u8;
+    out[k + 3] = (128 + code % 64) as u8;
+    k + 4
+}
+
+/// "boolean `false`" or "boolean `true`".
+fn unexpected_bool(out: &mut [u8], k: usize, bits: u64) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 15)
+    ensures out.len() == old(out).len()
+{
+    if bits == 0 {
+        let r = copy(&mut out, k, b"boolean `false`");
+        return r;
+    }
+    let r = copy(&mut out, k, b"boolean `true`");
+    r
+}
+
+/// "integer `{v}`" for an `Unsigned` or `Signed` payload.
+fn unexpected_integer(out: &mut [u8], k: usize, kind: u8, bits: u64) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 30)
+    ensures out.len() == old(out).len()
+{
+    let k1 = copy(&mut out, k, b"integer `");
+    if k1 == 0 {
+        return 0;
+    }
+    let mut k2: usize = 0;
+    if kind == UNEXPECTED_SIGNED {
+        k2 = put_i64(&mut out, k1, bits as% i64);
+    } else {
+        k2 = put_u64(&mut out, k1, bits);
+    }
+    if k2 == 0 {
+        return 0;
+    }
+    let r = put_byte(&mut out, k2, 96);
+    r
+}
+
+/// "floating point `{zmij}`" (serde_json's `JsonUnexpected`).
+fn unexpected_float(out: &mut [u8], k: usize, bits: u64) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 41)
+    ensures out.len() == old(out).len()
+{
+    let k1 = copy(&mut out, k, b"floating point `");
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = json_float::shortest(bits, &mut out, k1);
+    if k2 == 0 {
+        return 0;
+    }
+    let r = put_byte(&mut out, k2, 96);
+    r
+}
+
+/// "character `{c}`" with the scalar written as UTF-8.
+fn unexpected_char(out: &mut [u8], k: usize, bits: u64) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 16)
+    ensures out.len() == old(out).len()
+{
+    // guard: the caller has checked that `bits` is a scalar
+    if bits > 1114111 {
+        return 0;
+    }
+    let k1 = copy(&mut out, k, b"character `");
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = put_scalar(&mut out, k1, bits);
+    if k2 == 0 {
+        return 0;
+    }
+    let r = put_byte(&mut out, k2, 96);
+    r
+}
+
+/// `boolean`, `integer`, `floating point` and `character`, each followed by
+/// the value between backticks.
+fn unexpected_scalar(out: &mut [u8], k: usize, kind: u8, bits: u64) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 41)
+    ensures out.len() == old(out).len()
+{
+    if kind == UNEXPECTED_BOOL {
+        let r = unexpected_bool(&mut out, k, bits);
+        return r;
+    }
+    if kind == UNEXPECTED_FLOAT {
+        let r = unexpected_float(&mut out, k, bits);
+        return r;
+    }
+    if kind == UNEXPECTED_CHAR {
+        let r = unexpected_char(&mut out, k, bits);
+        return r;
+    }
+    let r = unexpected_integer(&mut out, k, kind, bits);
+    r
+}
+
+/// The kinds printed as a fixed word.
+fn unexpected_word(out: &mut [u8], k: usize, kind: u8) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 15)
+    ensures out.len() == old(out).len()
+{
+    if kind == UNEXPECTED_UNIT {
+        let r = copy(&mut out, k, b"null");
+        return r;
+    }
+    if kind == UNEXPECTED_SEQ {
+        let r = copy(&mut out, k, b"sequence");
+        return r;
+    }
+    if kind == UNEXPECTED_MAP {
+        let r = copy(&mut out, k, b"map");
+        return r;
+    }
+    if kind == UNEXPECTED_UNIT_VARIANT {
+        let r = copy(&mut out, k, b"unit variant");
+        return r;
+    }
+    if kind == UNEXPECTED_NUMBER {
+        let r = copy(&mut out, k, b"number");
+        return r;
+    }
+    if kind == UNEXPECTED_NEWTYPE_VARIANT {
+        let r = copy(&mut out, k, b"newtype variant");
+        return r;
+    }
+    let r = unexpected_word_late(&mut out, k, kind);
+    r
+}
+
+fn unexpected_word_late(out: &mut [u8], k: usize, kind: u8) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 15)
+    ensures out.len() == old(out).len()
+{
+    if kind == UNEXPECTED_TUPLE_VARIANT {
+        let r = copy(&mut out, k, b"tuple variant");
+        return r;
+    }
+    if kind == UNEXPECTED_STRUCT_VARIANT {
+        let r = copy(&mut out, k, b"struct variant");
+        return r;
+    }
+    if kind == UNEXPECTED_BYTES {
+        let r = copy(&mut out, k, b"byte array");
+        return r;
+    }
+    if kind == UNEXPECTED_OPTION {
+        let r = copy(&mut out, k, b"Option value");
+        return r;
+    }
+    if kind == UNEXPECTED_NEWTYPE_STRUCT {
+        let r = copy(&mut out, k, b"newtype struct");
+        return r;
+    }
+    if kind == UNEXPECTED_ENUM {
+        let r = copy(&mut out, k, b"enum");
+        return r;
+    }
+    0
+}
+
+/// `JsonUnexpected` Display at `out[k..]` for an accepted `(kind, bits,
+/// text)`; an `Other` text must not be empty here.
+fn unexpected_body(out: &mut [u8], k: usize, kind: u8, bits: u64, text: &[u8]) -> usize
+    requires k <= out.len() && (kind != UNEXPECTED_OTHER || text.len() > 0)
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 41 + 6 * text.len())
+    ensures out.len() == old(out).len()
+{
+    if kind == UNEXPECTED_STR {
+        let k1 = copy(&mut out, k, b"string ");
+        if k1 == 0 {
+            return 0;
+        }
+        let r = json_debug::debug_str(&text, 0, text.len(), &mut out, k1);
+        return r;
+    }
+    if kind == UNEXPECTED_OTHER {
+        let r = copy(&mut out, k, &text);
+        return r;
+    }
+    if kind == UNEXPECTED_BOOL
+        || kind == UNEXPECTED_UNSIGNED
+        || kind == UNEXPECTED_SIGNED
+        || kind == UNEXPECTED_FLOAT
+        || kind == UNEXPECTED_CHAR {
+        let r = unexpected_scalar(&mut out, k, kind, bits);
+        return r;
+    }
+    let r = unexpected_word(&mut out, k, kind);
+    r
+}
+
+pub fn put_unexpected(out: &mut [u8], at: usize, kind: u8, bits: u64, text: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if kind == 0 || kind > 19 {
+        return 0;
+    }
+    if kind == UNEXPECTED_OTHER && text.len() == 0 {
+        return 0;
+    }
+    if !unexpected_ok(kind, bits, &text) {
+        return 0;
+    }
+    let r = unexpected_body(&mut out, at, kind, bits, &text);
+    r
+}
+
+/// `{unexpected}, expected {expected}` at `out[k..]` (an empty `Other` text
+/// writes nothing for the unexpected part, as Rust does).
+fn unexpected_tail(
+    out: &mut [u8],
+    k: usize,
+    kind: u8,
+    bits: u64,
+    text: &[u8],
+    expected: &[u8],
+) -> usize
+    requires 0 < k && k <= out.len()
+    ensures result == 0
+        || (k < result && result <= out.len() && result - k <= 52 + 6 * text.len() + expected.len())
+    ensures out.len() == old(out).len()
+{
+    let mut k1 = k;
+    if kind != UNEXPECTED_OTHER || text.len() > 0 {
+        k1 = unexpected_body(&mut out, k, kind, bits, &text);
+        if k1 == 0 {
+            return 0;
+        }
+    }
+    let k2 = copy(&mut out, k1, b", expected ");
+    if k2 == 0 {
+        return 0;
+    }
+    let r = copy(&mut out, k2, &expected);
+    r
+}
+
+pub fn invalid_type(
+    out: &mut [u8],
+    at: usize,
+    kind: u8,
+    bits: u64,
+    text: &[u8],
+    expected: &[u8],
+) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if kind == 0 || kind > 19 {
+        return 0;
+    }
+    if !unexpected_ok(kind, bits, &text) || !utf8_ok(&expected) {
+        return 0;
+    }
+    let k = copy(&mut out, at, b"invalid type: ");
+    if k == 0 {
+        return 0;
+    }
+    let r = unexpected_tail(&mut out, k, kind, bits, &text, &expected);
+    r
+}
+
+pub fn invalid_value(
+    out: &mut [u8],
+    at: usize,
+    kind: u8,
+    bits: u64,
+    text: &[u8],
+    expected: &[u8],
+) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if kind == 0 || kind > 19 {
+        return 0;
+    }
+    if !unexpected_ok(kind, bits, &text) || !utf8_ok(&expected) {
+        return 0;
+    }
+    let k = copy(&mut out, at, b"invalid value: ");
+    if k == 0 {
+        return 0;
+    }
+    let r = unexpected_tail(&mut out, k, kind, bits, &text, &expected);
+    r
+}
+
+pub fn invalid_length(out: &mut [u8], at: usize, len: u64, expected: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if !utf8_ok(&expected) {
+        return 0;
+    }
+    let k1 = copy(&mut out, at, b"invalid length ");
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = put_u64(&mut out, k1, len);
+    if k2 == 0 {
+        return 0;
+    }
+    let k3 = copy(&mut out, k2, b", expected ");
+    if k3 == 0 {
+        return 0;
+    }
+    let r = copy(&mut out, k3, &expected);
+    r
+}
+
+// --- field and variant names ---------------------------------------------------
+
+/// `{prefix}{name}` followed by a backtick, at `out[at..]`.
+fn quoted(out: &mut [u8], at: usize, prefix: &[u8], name: &[u8]) -> usize
+    requires at <= out.len() && prefix.len() > 0
+    ensures result == 0
+        || (at < result && result <= out.len() && result - at == prefix.len() + name.len() + 1)
+    ensures out.len() == old(out).len()
+{
+    let k1 = copy(&mut out, at, &prefix);
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = copy(&mut out, k1, &name);
+    if k2 == 0 {
+        return 0;
+    }
+    let r = put_byte(&mut out, k2, 96);
+    r
+}
+
+pub fn missing_field(out: &mut [u8], at: usize, field: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if !utf8_ok(&field) {
+        return 0;
+    }
+    let r = quoted(&mut out, at, b"missing field `", &field);
+    r
+}
+
+pub fn duplicate_field(out: &mut [u8], at: usize, field: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if !utf8_ok(&field) {
+        return 0;
+    }
+    let r = quoted(&mut out, at, b"duplicate field `", &field);
+    r
+}
+
+/// The number of NUL bytes in `names`.
+fn nul_count(names: &[u8]) -> usize
+    ensures result <= names.len()
+{
+    let n = names.len();
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == names.len() && count <= i
+        decreases n - i
+    {
+        if names[i] == 0 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// The index of the first NUL byte in `names`, or `names.len()`.
+fn first_nul(names: &[u8]) -> usize
+    ensures result <= names.len()
+{
+    let n = names.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == names.len()
+        decreases n - i
+    {
+        if names[i] == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// `one of `a`, `b`, `c`` for a list of three or more names.
+fn one_of_many(out: &mut [u8], k: usize, names: &[u8]) -> usize
+    requires k <= out.len()
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 4 * names.len() + 9)
+    ensures out.len() == old(out).len()
+{
+    let k1 = copy(&mut out, k, b"one of `");
+    if k1 == 0 {
+        return 0;
+    }
+    let size = out.len();
+    let n = names.len();
+    let mut j = k1;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == names.len() && k1 <= j && j <= size && size == out.len()
+        invariant k1 - k == 8 && j - k1 <= 4 * i
+        decreases n - i
+    {
+        let b = names[i];
+        if b == 0 {
+            let e = copy(&mut out, j, b"`, `");
+            if e == 0 {
+                return 0;
+            }
+            j = e;
+        } else {
+            let e = put_byte(&mut out, j, b);
+            if e == 0 {
+                return 0;
+            }
+            j = e;
+        }
+        i += 1;
+    }
+    let r = put_byte(&mut out, j, 96);
+    r
+}
+
+/// serde's `OneOf` Display for a non-empty NUL-separated list.
+fn one_of_body(out: &mut [u8], k: usize, names: &[u8]) -> usize
+    requires k <= out.len() && names.len() > 0
+    ensures result == 0 || (k < result && result <= out.len() && result - k <= 4 * names.len() + 9)
+    ensures out.len() == old(out).len()
+{
+    let nuls = nul_count(&names);
+    if nuls == 0 {
+        let k1 = put_byte(&mut out, k, 96);
+        if k1 == 0 {
+            return 0;
+        }
+        let k2 = copy(&mut out, k1, &names);
+        if k2 == 0 {
+            return 0;
+        }
+        let r = put_byte(&mut out, k2, 96);
+        return r;
+    }
+    if nuls == 1 {
+        let n = names.len();
+        let p = first_nul(&names);
+        // guard: a list with one NUL has it before its end
+        if p >= n {
+            return 0;
+        }
+        let k1 = put_byte(&mut out, k, 96);
+        if k1 == 0 {
+            return 0;
+        }
+        let k2 = copy(&mut out, k1, &names[0..p]);
+        if k2 == 0 {
+            return 0;
+        }
+        let k3 = copy(&mut out, k2, b"` or `");
+        if k3 == 0 {
+            return 0;
+        }
+        let k4 = copy(&mut out, k3, &names[p + 1..n]);
+        if k4 == 0 {
+            return 0;
+        }
+        let r = put_byte(&mut out, k4, 96);
+        return r;
+    }
+    let r = one_of_many(&mut out, k, &names);
+    r
+}
+
+pub fn one_of(out: &mut [u8], at: usize, names: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if names.len() == 0 {
+        return 0;
+    }
+    if !utf8_ok(&names) {
+        return 0;
+    }
+    let r = one_of_body(&mut out, at, &names);
+    r
+}
+
+pub fn unknown_field(out: &mut [u8], at: usize, field: &[u8], names: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if !utf8_ok(&field) || !utf8_ok(&names) {
+        return 0;
+    }
+    let k1 = quoted(&mut out, at, b"unknown field `", &field);
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = copy(&mut out, k1, b", ");
+    if k2 == 0 {
+        return 0;
+    }
+    if names.len() == 0 {
+        let r = copy(&mut out, k2, b"there are no fields");
+        return r;
+    }
+    let k3 = copy(&mut out, k2, b"expected ");
+    if k3 == 0 {
+        return 0;
+    }
+    let r = one_of_body(&mut out, k3, &names);
+    r
+}
+
+pub fn unknown_variant(out: &mut [u8], at: usize, variant: &[u8], names: &[u8]) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if !utf8_ok(&variant) || !utf8_ok(&names) {
+        return 0;
+    }
+    let k1 = quoted(&mut out, at, b"unknown variant `", &variant);
+    if k1 == 0 {
+        return 0;
+    }
+    let k2 = copy(&mut out, k1, b", ");
+    if k2 == 0 {
+        return 0;
+    }
+    if names.len() == 0 {
+        let r = copy(&mut out, k2, b"there are no variants");
+        return r;
+    }
+    let k3 = copy(&mut out, k2, b"expected ");
+    if k3 == 0 {
+        return 0;
+    }
+    let r = one_of_body(&mut out, k3, &names);
+    r
+}
+
+// --- de::Error::custom ---------------------------------------------------------
+
+/// A " at line L column C" suffix found by `parse_line_col`: where it starts
+/// and the two numbers. `found` is false when the message has none.
+#[derive(Copy)]
+struct Suffix {
+    found: bool,
+    start: usize,
+    line: u64,
+    column: u64,
+}
+
+/// A decimal digit run read as `usize::from_str` reads it.
+#[derive(Copy)]
+struct Parsed {
+    ok: bool,
+    value: u64,
+}
+
+/// Whether `pat` occurs in `text` at `p`.
+fn matches_at(text: &[u8], p: usize, pat: &[u8]) -> bool
+    ensures result ==> p <= text.len() && pat.len() <= text.len() - p
+{
+    let n = text.len();
+    let m = pat.len();
+    if p > n || n - p < m {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < m
+        invariant j <= m && m == pat.len() && p + m <= n && n == text.len()
+        decreases m - j
+    {
+        if text[p + j] != pat[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `text.rfind(pat)` for a non-empty `pat`; `text.len()` when absent.
+fn find_last(text: &[u8], pat: &[u8]) -> usize
+    requires pat.len() > 0
+    ensures result <= text.len()
+    ensures result < text.len() ==> pat.len() <= text.len() - result
+{
+    let n = text.len();
+    let m = pat.len();
+    if n < m {
+        return n;
+    }
+    let mut p = n - m + 1;
+    while p > 0
+        invariant p <= n - m + 1 && m <= n && n == text.len() && m == pat.len() && m > 0
+        decreases p
+    {
+        p -= 1;
+        if matches_at(&text, p, &pat) {
+            return p;
+        }
+    }
+    n
+}
+
+/// The end of the run of ASCII digits starting at `from`.
+fn digits_end(text: &[u8], from: usize) -> usize
+    requires from <= text.len()
+    ensures from <= result && result <= text.len()
+{
+    let n = text.len();
+    let mut i = from;
+    while i < n && text[i] >= 48 && text[i] <= 57
+        invariant from <= i && i <= n && n == text.len()
+        decreases n - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// `usize::from_str(text[from..to])` for a digit run: not ok when the run
+/// is empty or the value exceeds 2^64 - 1.
+fn dec_parse(text: &[u8], from: usize, to: usize) -> Parsed
+    requires from <= to && to <= text.len()
+{
+    let bad = Parsed { ok: false, value: 0 };
+    if from == to {
+        return bad;
+    }
+    let mut v: u64 = 0;
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= text.len()
+        decreases to - i
+    {
+        let b = text[i];
+        // guard: the caller passes a digit run
+        if b < 48 || b > 57 {
+            return bad;
+        }
+        let d = (b - 48) as u64;
+        if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) {
+            return bad;
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    Parsed { ok: true, value: v }
+}
+
+/// error.rs `parse_line_col`.
+fn parse_suffix(msg: &[u8]) -> Suffix
+    ensures result.start <= msg.len()
+{
+    let n = msg.len();
+    let none = Suffix { found: false, start: n, line: 0, column: 0 };
+    let s = find_last(&msg, b" at line ");
+    if s >= n {
+        return none;
+    }
+    let sl = s + 9;
+    let el = digits_end(&msg, sl);
+    if !matches_at(&msg, el, b" column ") {
+        return none;
+    }
+    let sc = el + 8;
+    let ec = digits_end(&msg, sc);
+    if ec != n {
+        return none;
+    }
+    let line = dec_parse(&msg, sl, el);
+    let column = dec_parse(&msg, sc, ec);
+    if !line.ok || !column.ok {
+        return none;
+    }
+    Suffix { found: true, start: s, line: line.value, column: column.value }
+}
+
+pub fn custom_message(msg: &[u8], data: &[u8], index: usize, out: &mut [u8], at: usize) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    if !utf8_ok(&msg) {
+        return 0;
+    }
+    let suffix = parse_suffix(&msg);
+    let base = suffix.start;
+    let mut k = at;
+    if base > 0 {
+        k = copy(&mut out, at, &msg[0..base]);
+        if k == 0 {
+            return 0;
+        }
+    }
+    if suffix.found && suffix.line != 0 {
+        let r = put_line_col(&mut out, k, suffix.line, suffix.column);
+        return r;
+    }
+    let r = put_position(&data, index, &mut out, k);
+    r
+}

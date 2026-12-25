@@ -1,0 +1,235 @@
+pub fn kind(nodes: &[Node], n: usize) -> u8 {
+    if n < nodes.len() { nodes[n].kind } else { 0 }
+}
+
+pub fn is_table(nodes: &[Node], n: usize) -> bool {
+    if n >= nodes.len() {
+        return false;
+    }
+    let k: u8 = nodes[n].kind;
+    k == tomlv1_tree::KIND_TABLE || k == tomlv1_tree::KIND_INLINE
+}
+
+pub fn is_array(nodes: &[Node], n: usize) -> bool {
+    if n >= nodes.len() {
+        return false;
+    }
+    let k: u8 = nodes[n].kind;
+    k == tomlv1_tree::KIND_ARRAY || k == tomlv1_tree::KIND_TABLES
+}
+
+pub fn is_string(nodes: &[Node], n: usize) -> bool {
+    if n >= nodes.len() {
+        return false;
+    }
+    nodes[n].kind == tomlv1_tree::KIND_STRING
+}
+
+pub fn get(data: &[u8], nodes: &[Node], table: usize, name: &[u8]) -> usize {
+    if !is_table(&nodes, table) {
+        return ABSENT;
+    }
+    let c: usize = tomlv1_tree::child_named(&data, &nodes, table, &name);
+    if c == 0 || c >= nodes.len() { ABSENT } else { c }
+}
+
+/// The offset of the next `.` in `path` from `at` on, or its length.
+fn dot(path: &[u8], at: usize) -> usize
+    requires at <= path.len()
+    ensures at <= result && result <= path.len()
+{
+    let mut i: usize = at;
+    while i < path.len()
+        invariant at <= i && i <= path.len()
+        decreases path.len() - i
+    {
+        if path[i] == 46 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+pub fn find(data: &[u8], nodes: &[Node], path: &[u8]) -> usize {
+    let mut n: usize = ROOT;
+    let mut at: usize = 0;
+    while at <= path.len()
+        invariant at <= path.len()
+        decreases path.len() - at
+    {
+        let e: usize = dot(&path, at);
+        n = get(&data, &nodes, n, &path[at..e]);
+        if n == ABSENT || e >= path.len() {
+            return n;
+        }
+        at = e + 1;
+    }
+    ABSENT
+}
+
+/// Whether the node's value token lies inside `data`.
+fn has_token(data: &[u8], n: Node) -> bool
+    ensures result ==> n.start < n.end && n.end <= data.len()
+{
+    n.start < n.end && n.end <= data.len()
+}
+
+pub fn string_into(data: &[u8], nodes: &[Node], n: usize, rules: u8, out: &mut [u8]) -> usize {
+    if n >= nodes.len() {
+        return ABSENT;
+    }
+    let x: Node = nodes[n];
+    if x.kind != tomlv1_tree::KIND_STRING || !has_token(&data, x) || data.len() > 9223372036854775807 {
+        return ABSENT;
+    }
+    let e: usize = tomlv1_text::decode(&data, x.start, x.end, rules, &mut out, 0);
+    e
+}
+
+/// Appends the characters of the token `data[start..end]`.
+fn append(data: &[u8], start: usize, end: usize, rules: u8, out: &mut Vec<u8>) -> bool
+    uses alloc
+    requires start <= end && end <= data.len()
+{
+    if data.len() > 9223372036854775807 {
+        return false;
+    }
+    let mut none: [u8; 1] = [0u8; 1];
+    let need: usize = tomlv1_text::decode(&data, start, end, rules, &mut none, 0);
+    let base: usize = out.len();
+    let grown: bool = tomlv1_text::grow(&mut out, need);
+    let now: usize = out.len();
+    if !grown || now < base || now - base != need {
+        return false;
+    }
+    let wrote: usize = tomlv1_text::decode(&data, start, end, rules, &mut out[base..now], 0);
+    wrote == need
+}
+
+pub fn string_vec(data: &[u8], nodes: &[Node], n: usize, rules: u8, out: &mut Vec<u8>) -> bool {
+    if n >= nodes.len() {
+        return false;
+    }
+    let x: Node = nodes[n];
+    if x.kind != tomlv1_tree::KIND_STRING || !has_token(&data, x) {
+        return false;
+    }
+    let ok: bool = append(&data, x.start, x.end, rules, &mut out);
+    ok
+}
+
+pub fn string_is(data: &[u8], nodes: &[Node], n: usize, text: &[u8]) -> bool {
+    if n >= nodes.len() {
+        return false;
+    }
+    let x: Node = nodes[n];
+    x.kind == tomlv1_tree::KIND_STRING && has_token(&data, x)
+        && tomlv1_text::is_text(&data, x.start, x.end, &text)
+}
+
+/// `m` as an `i64`, negated when `negative`.
+fn signed(m: u128, negative: bool) -> Option<i64>
+    ensures match result {
+        Some(v) => if negative { v == 0 - m } else { v == m },
+        None => true,
+    }
+{
+    if m <= 9223372036854775807 {
+        let v: i64 = m as i64;
+        return Some(if negative { 0 - v } else { v });
+    }
+    if negative && m == 9223372036854775808 {
+        return Some(-9223372036854775808);
+    }
+    None
+}
+
+pub fn token_integer(data: &[u8], start: usize, end: usize) -> Option<i64> {
+    let b: u8 = data[start];
+    if b == 45 || b == 43 {
+        let m: u128 = tomlv1_scan::magnitude(&data, start + 1, end, 10);
+        return signed(m, b == 45);
+    }
+    if b == 48 && end - start > 2 {
+        let r: u8 = data[start + 1];
+        let radix: u8 = if r == 120 { 16 } else { if r == 111 { 8 } else { 2 } };
+        let m: u128 = tomlv1_scan::magnitude(&data, start + 2, end, radix);
+        return signed(m, false);
+    }
+    let m: u128 = tomlv1_scan::magnitude(&data, start, end, 10);
+    signed(m, false)
+}
+
+pub fn integer(data: &[u8], nodes: &[Node], n: usize) -> Option<i64> {
+    if n >= nodes.len() {
+        return None;
+    }
+    let x: Node = nodes[n];
+    if x.kind != tomlv1_tree::KIND_INTEGER || !has_token(&data, x) {
+        return None;
+    }
+    token_integer(&data, x.start, x.end)
+}
+
+pub fn boolean(data: &[u8], nodes: &[Node], n: usize) -> Option<bool> {
+    if n >= nodes.len() {
+        return None;
+    }
+    let x: Node = nodes[n];
+    if x.kind != tomlv1_tree::KIND_BOOLEAN || !has_token(&data, x) {
+        return None;
+    }
+    Some(data[x.start] == 116)
+}
+
+/// A link of the table as an index: 0 ends a list.
+fn followed(nodes: &[Node], n: usize) -> usize
+    ensures result < nodes.len() || result == ABSENT
+{
+    if n == 0 || n >= nodes.len() { ABSENT } else { n }
+}
+
+pub fn first(nodes: &[Node], n: usize) -> usize {
+    if n >= nodes.len() {
+        return ABSENT;
+    }
+    followed(&nodes, nodes[n].first)
+}
+
+pub fn next(nodes: &[Node], n: usize) -> usize {
+    if n >= nodes.len() {
+        return ABSENT;
+    }
+    followed(&nodes, nodes[n].next)
+}
+
+pub fn is_string_array(nodes: &[Node], n: usize) -> bool {
+    if !is_array(&nodes, n) {
+        return false;
+    }
+    let mut c: usize = first(&nodes, n);
+    let mut left: usize = nodes.len();
+    while c != ABSENT && left > 0
+        decreases left
+    {
+        if !is_string(&nodes, c) {
+            return false;
+        }
+        c = next(&nodes, c);
+        left -= 1;
+    }
+    c == ABSENT
+}
+
+pub fn key_vec(data: &[u8], nodes: &[Node], n: usize, out: &mut Vec<u8>) -> bool {
+    if n >= nodes.len() {
+        return false;
+    }
+    let x: Node = nodes[n];
+    if x.key >= x.key_end || x.key_end > data.len() {
+        return false;
+    }
+    let ok: bool = append(&data, x.key, x.key_end, tomlv1_scan::RULES_08, &mut out);
+    ok
+}

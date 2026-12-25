@@ -20,6 +20,11 @@ Replaces the Rust `p256` 0.13 crate, `ring`'s `ECDSA_P256_*` and the ES256 paths
   the edit (48 of 49 and 13 of 14 functions; only `adrp` page values differ), and
   `sign_core` differs only where the two zero tests became calls. Diff base:
   `target/p256.pre-ct.mkt.bak`.
+- **Landed by the coordinator on 2026-12-23 at 08:35** (guarded copy; previous file in
+  `target/backup/p256.mkt.pre-contract`; coordinator's run afterwards on the frozen compiler:
+  check 2467 obligations, 116 of 116 native, no example differing; `ct_check` and the
+  generated-code comparison below are the lane's of 12-19, not re-run). What follows is the
+  staging entry as written on 12-19.
 - **Staged, not landed (2026-12-19 14:30): a contract for `sig_half_is_zero`.** In
   `target/staged/p256/src/p256.mkt` (patch: `target/staged/p256-limbs-zero-contract.patch`):
   a private `spec fn limbs_zero(a: Fe) -> bool { (a[0] | a[1] | a[2] | a[3]) == 0u64 }`

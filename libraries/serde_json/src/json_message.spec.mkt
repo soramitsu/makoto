@@ -1,0 +1,235 @@
+// serde_json 1.0.151 error message texts (error.rs) and the serde_core
+// 1.0.229 `de::Error` texts serde_json builds on (de/mod.rs), written into a
+// caller buffer. See json_message.mkt for what a 0 result leaves in `out`.
+//
+// Syntax error codes are json_scan's `SE_` numbers: 32 EofWhileParsingList,
+// 33 EofWhileParsingObject, 34 EofWhileParsingString, 35
+// EofWhileParsingValue, 36 ExpectedColon, 37 ExpectedListCommaOrEnd, 38
+// ExpectedObjectCommaOrEnd, 39 ExpectedSomeIdent, 40 ExpectedSomeValue, 41
+// ExpectedDoubleQuote, 42 InvalidEscape, 43 InvalidNumber, 44
+// NumberOutOfRange, 45 InvalidUnicodeCodePoint, 46
+// ControlCharacterWhileParsingString, 47 KeyMustBeAString, 48
+// ExpectedNumericKey, 49 FloatKeyMustBeFinite, 50
+// LoneLeadingSurrogateInHexEscape, 51 TrailingComma, 52 TrailingCharacters,
+// 53 UnexpectedEndOfHexEscape, 54 RecursionLimitExceeded.
+
+/// `serde::de::Unexpected` kinds for `put_unexpected`, `invalid_type` and
+/// `invalid_value`, with what `bits` and `text` carry. Kinds not named as
+/// using `bits` or `text` ignore them.
+/// `Bool`: `bits` is 0 (false) or 1 (true); other values are refused.
+pub const UNEXPECTED_BOOL: u8 = 1;
+/// `Unsigned`: `bits` is the u64.
+pub const UNEXPECTED_UNSIGNED: u8 = 2;
+/// `Signed`: `bits` is the i64's two's complement bit pattern.
+pub const UNEXPECTED_SIGNED: u8 = 3;
+/// `Float`: `bits` is the f64 bit pattern, printed as zmij does; an
+/// infinity or NaN is refused.
+pub const UNEXPECTED_FLOAT: u8 = 4;
+/// `Str`: `text` is the decoded string (UTF-8), printed with Debug escaping.
+pub const UNEXPECTED_STR: u8 = 5;
+/// `Unit`, which serde_json prints as `null`.
+pub const UNEXPECTED_UNIT: u8 = 6;
+pub const UNEXPECTED_SEQ: u8 = 7;
+pub const UNEXPECTED_MAP: u8 = 8;
+pub const UNEXPECTED_UNIT_VARIANT: u8 = 9;
+/// `Other("number")`: what serde_json gives for a number under
+/// `arbitrary_precision`.
+pub const UNEXPECTED_NUMBER: u8 = 10;
+pub const UNEXPECTED_NEWTYPE_VARIANT: u8 = 11;
+pub const UNEXPECTED_TUPLE_VARIANT: u8 = 12;
+pub const UNEXPECTED_STRUCT_VARIANT: u8 = 13;
+/// `Other(text)`: `text` (UTF-8) printed as it is.
+pub const UNEXPECTED_OTHER: u8 = 14;
+/// `Char`: `bits` is a Unicode scalar value, printed as its UTF-8 bytes;
+/// surrogates and values above U+10FFFF are refused.
+pub const UNEXPECTED_CHAR: u8 = 15;
+pub const UNEXPECTED_BYTES: u8 = 16;
+pub const UNEXPECTED_OPTION: u8 = 17;
+pub const UNEXPECTED_NEWTYPE_STRUCT: u8 = 18;
+pub const UNEXPECTED_ENUM: u8 = 19;
+
+/// Writes the `ErrorCode` Display text of the syntax error `code` (32 to
+/// 54) at `out[at..]`; 0 for any other code or when it does not fit. The
+/// longest text has 62 bytes.
+pub fn code_text(code: u8, out: &mut [u8], at: usize) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 62)
+    ensures code < 32 || code > 54 ==> result == 0
+    ensures 32 <= code && code <= 54 && at <= out.len() && out.len() - at >= 62 ==> result != 0
+    ensures out.len() == old(out).len();
+
+/// The line of serde index `index` in `data` (`SliceRead::position_of_index`):
+/// one plus the number of LF bytes before it. An index above `data.len()`
+/// counts as `data.len()`.
+pub fn line_of(data: &[u8], index: usize) -> usize
+    ensures 1 <= result && result - 1 <= index && result - 1 <= data.len();
+
+/// The column of serde index `index` in `data`: the number of bytes between
+/// the last LF before it (or the start) and it. An index above `data.len()`
+/// counts as `data.len()`.
+pub fn column_of(data: &[u8], index: usize) -> usize
+    ensures result <= index && result <= data.len();
+
+/// Writes " at line L column C" for serde index `index` in `data`.
+pub fn put_position(data: &[u8], index: usize, out: &mut [u8], at: usize) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 57)
+    ensures at <= out.len() && out.len() - at >= 57 ==> result != 0
+    ensures out.len() == old(out).len();
+
+/// Writes the Display of serde_json's syntax error `code` at serde index
+/// `index` of `data`: `code_text` followed by `put_position`.
+pub fn syntax_message(data: &[u8], code: u8, index: usize, out: &mut [u8], at: usize) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 119)
+    ensures code < 32 || code > 54 ==> result == 0
+    ensures 32 <= code && code <= 54 && at <= out.len() && out.len() - at >= 119 ==> result != 0
+    ensures out.len() == old(out).len();
+
+/// Copies `text` (any bytes, not checked) to `out[at..]`. An empty `text`
+/// is refused (0), so that a result is never `at`.
+pub fn put_text(out: &mut [u8], at: usize, text: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at == text.len())
+    ensures text.len() == 0 ==> result == 0
+    ensures text.len() > 0 && at <= out.len() && out.len() - at >= text.len() ==> result == at + text.len()
+    ensures at <= out.len() && out.len() - at < text.len() ==> result == 0
+    ensures out.len() == old(out).len();
+
+/// Writes `v` in decimal (Rust's Display of a u64).
+pub fn put_u64(out: &mut [u8], at: usize, v: u64) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 20)
+    ensures v < 10 ==> result == 0 || result - at == 1
+    ensures v <= 9999999999999999999 ==> result == 0 || result - at <= 19
+    ensures at <= out.len() && out.len() - at >= 20 ==> result != 0
+    ensures v <= 9999999999999999999 && at <= out.len() && out.len() - at >= 19 ==> result != 0
+    ensures out.len() == old(out).len();
+
+/// Writes `v` in decimal (Rust's Display of an i64).
+pub fn put_i64(out: &mut [u8], at: usize, v: i64) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 20)
+    ensures at <= out.len() && out.len() - at >= 20 ==> result != 0
+    ensures out.len() == old(out).len();
+
+/// Writes serde_json's `JsonUnexpected` Display for the `Unexpected` of
+/// kind `kind` with payload `bits` / `text` (see the `UNEXPECTED_`
+/// constants). Refuses unknown kinds, invalid payloads, a `text` that is not
+/// UTF-8 (for `Str` and `Other`), and an empty `Other` text (which would
+/// print nothing).
+pub fn put_unexpected(out: &mut [u8], at: usize, kind: u8, bits: u64, text: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 41 + 6 * text.len())
+    ensures kind == 0 || kind > 19 ==> result == 0
+    ensures kind == UNEXPECTED_OTHER && text.len() == 0 ==> result == 0
+    ensures kind == UNEXPECTED_BOOL && bits > 1 ==> result == 0
+    ensures kind == UNEXPECTED_FLOAT && bits % 9223372036854775808 >= 9218868437227405312 ==> result == 0
+    ensures kind == UNEXPECTED_CHAR && (bits > 1114111 || (55296 <= bits && bits <= 57343)) ==> result == 0
+    ensures out.len() == old(out).len();
+
+/// Writes "invalid type: {unexpected}, expected {expected}" (serde_json's
+/// `de::Error::invalid_type`). `expected` must be UTF-8.
+pub fn invalid_type(out: &mut [u8], at: usize, kind: u8, bits: u64, text: &[u8], expected: &[u8]) -> usize
+    ensures result == 0
+        || (at < result && result <= out.len() && result - at <= 66 + 6 * text.len() + expected.len())
+    ensures kind == 0 || kind > 19 ==> result == 0
+    ensures kind == UNEXPECTED_BOOL && bits > 1 ==> result == 0
+    ensures kind == UNEXPECTED_FLOAT && bits % 9223372036854775808 >= 9218868437227405312 ==> result == 0
+    ensures kind == UNEXPECTED_CHAR && (bits > 1114111 || (55296 <= bits && bits <= 57343)) ==> result == 0
+    ensures out.len() == old(out).len();
+
+/// Writes "invalid value: {unexpected}, expected {expected}" (serde_json's
+/// `de::Error::invalid_value`). `expected` must be UTF-8.
+pub fn invalid_value(out: &mut [u8], at: usize, kind: u8, bits: u64, text: &[u8], expected: &[u8]) -> usize
+    ensures result == 0
+        || (at < result && result <= out.len() && result - at <= 67 + 6 * text.len() + expected.len())
+    ensures kind == 0 || kind > 19 ==> result == 0
+    ensures kind == UNEXPECTED_BOOL && bits > 1 ==> result == 0
+    ensures kind == UNEXPECTED_FLOAT && bits % 9223372036854775808 >= 9218868437227405312 ==> result == 0
+    ensures kind == UNEXPECTED_CHAR && (bits > 1114111 || (55296 <= bits && bits <= 57343)) ==> result == 0
+    ensures out.len() == old(out).len();
+
+/// Writes "invalid length {len}, expected {expected}" (serde_core
+/// `Error::invalid_length`). `expected` must be UTF-8.
+pub fn invalid_length(out: &mut [u8], at: usize, len: u64, expected: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 46 + expected.len())
+    ensures out.len() == old(out).len();
+
+/// Writes "missing field `{field}`" (serde_core `Error::missing_field`).
+/// `field` must be UTF-8; it is printed as it is.
+pub fn missing_field(out: &mut [u8], at: usize, field: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at == 16 + field.len())
+    ensures out.len() == old(out).len();
+
+/// Writes "duplicate field `{field}`" (serde_core `Error::duplicate_field`).
+/// `field` must be UTF-8; it is printed as it is.
+pub fn duplicate_field(out: &mut [u8], at: usize, field: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at == 18 + field.len())
+    ensures out.len() == old(out).len();
+
+/// Writes serde_core's `OneOf` Display for the names in `names`, a list of
+/// UTF-8 names separated by NUL bytes: "`a`", "`a` or `b`", "one of `a`,
+/// `b`, `c`". An empty slice is the empty list and is refused (serde
+/// panics on it); a list of one empty name cannot be written.
+pub fn one_of(out: &mut [u8], at: usize, names: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= 4 * names.len() + 9)
+    ensures names.len() == 0 ==> result == 0
+    ensures out.len() == old(out).len();
+
+/// Writes "unknown field `{field}`, expected {one_of(names)}", or
+/// "unknown field `{field}`, there are no fields" for an empty list
+/// (serde_core `Error::unknown_field`).
+pub fn unknown_field(out: &mut [u8], at: usize, field: &[u8], names: &[u8]) -> usize
+    ensures result == 0
+        || (at < result && result <= out.len() && result - at <= 37 + field.len() + 4 * names.len())
+    ensures out.len() == old(out).len();
+
+/// Writes "unknown variant `{variant}`, expected {one_of(names)}", or
+/// "unknown variant `{variant}`, there are no variants" for an empty list
+/// (serde_core `Error::unknown_variant`).
+pub fn unknown_variant(out: &mut [u8], at: usize, variant: &[u8], names: &[u8]) -> usize
+    ensures result == 0
+        || (at < result && result <= out.len() && result - at <= 41 + variant.len() + 4 * names.len())
+    ensures out.len() == old(out).len();
+
+/// Writes the Display of `de::Error::custom(msg)` after `fix_position` at
+/// serde index `index` of `data`: `make_error` strips a trailing " at line
+/// L column C" (digit runs, the numbers fit in a usize) and keeps L and C;
+/// a message without one, or with L = 0, gets the position of `index`.
+/// `msg` must be UTF-8.
+pub fn custom_message(msg: &[u8], data: &[u8], index: usize, out: &mut [u8], at: usize) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= msg.len() + 57)
+    ensures out.len() == old(out).len();
+
+example code_text(32, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [69, 79, 70, 32, 119, 104, 105, 108, 101, 32, 112, 97, 114, 115, 105, 110, 103, 32, 97, 32, 108, 105, 115, 116], 0) == 24;
+example code_text(31, [0, 0, 0] => [0, 0, 0], 0) != 1;
+example line_of(b"a\nb\n", 3) == 2;
+example line_of(b"a\nb", 3) != 0;
+example column_of(b"a\nbc", 4) == 2;
+example column_of(b"ab", 1) != 2;
+example put_position(b"[\n1", 2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [32, 97, 116, 32, 108, 105, 110, 101, 32, 50, 32, 99, 111, 108, 117, 109, 110, 32, 48], 0) == 19;
+example put_position(b"", 0, [0, 0, 0] => [0, 0, 0], 0) != 4;
+example syntax_message(b"[1,", 35, 3, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [69, 79, 70, 32, 119, 104, 105, 108, 101, 32, 112, 97, 114, 115, 105, 110, 103, 32, 97, 32, 118, 97, 108, 117, 101, 32, 97, 116, 32, 108, 105, 110, 101, 32, 49, 32, 99, 111, 108, 117, 109, 110, 32, 51], 0) == 44;
+example syntax_message(b"[1,", 60, 3, [0, 0] => [0, 0], 0) != 1;
+example put_text([0, 0, 0] => [104, 105, 0], 0, b"hi") == 2;
+example put_text([0, 0, 0] => [0, 0, 0], 0, b"") != 1;
+example put_u64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [49, 56, 52, 52, 54, 55, 52, 52, 48, 55, 51, 55, 48, 57, 53, 53, 49, 54, 49, 53], 0, 18446744073709551615) == 20;
+example put_u64([0, 0] => [0, 0], 0, 7) != 2;
+example put_i64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56], 0, -9223372036854775808) == 20;
+example put_i64([0, 0, 0] => [0, 0, 0], 0, -1) != 4;
+example put_unexpected([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [115, 116, 114, 105, 110, 103, 32, 34, 97, 92, 34, 98, 34], 0, 5, 0, b"a\"b") == 13;
+example put_unexpected([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 102, 108, 111, 97, 116, 105, 110, 103, 32, 112, 111, 105, 110, 116, 32, 96, 49, 46, 53, 96], 1, 4, 4609434218613702656, b"") == 21;
+example put_unexpected([0, 0] => [0, 0], 0, 20, 0, b"") != 1;
+example invalid_type([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [105, 110, 118, 97, 108, 105, 100, 32, 116, 121, 112, 101, 58, 32, 105, 110, 116, 101, 103, 101, 114, 32, 96, 53, 96, 44, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 115, 116, 114, 105, 110, 103], 0, 2, 5, b"", b"a string") == 44;
+example invalid_type([0, 0] => [0, 0], 0, 0, 0, b"", b"x") != 1;
+example invalid_value([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [105, 110, 118, 97, 108, 105, 100, 32, 118, 97, 108, 117, 101, 58, 32, 115, 116, 114, 105, 110, 103, 32, 34, 120, 34, 44, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 117, 117, 105, 100], 0, 5, 0, b"x", b"a uuid") == 42;
+example invalid_value([0, 0] => [0, 0], 0, 1, 2, b"", b"x") != 1;
+example invalid_length([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [105, 110, 118, 97, 108, 105, 100, 32, 108, 101, 110, 103, 116, 104, 32, 50, 44, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 116, 117, 112, 108, 101, 32, 111, 102, 32, 115, 105, 122, 101, 32, 51], 0, 2, b"a tuple of size 3") == 44;
+example invalid_length([0, 0] => [0, 0], 0, 2, b"x") != 3;
+example missing_field([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [109, 105, 115, 115, 105, 110, 103, 32, 102, 105, 101, 108, 100, 32, 96, 105, 100, 96], 0, b"id") == 18;
+example missing_field([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, b"id") != 17;
+example duplicate_field([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 102, 105, 101, 108, 100, 32, 96, 105, 100, 96], 0, b"id") == 20;
+example duplicate_field([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, b"id") != 19;
+example one_of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [111, 110, 101, 32, 111, 102, 32, 96, 97, 96, 44, 32, 96, 98, 96, 44, 32, 96, 99, 96], 0, b"a\x00b\x00c") == 20;
+example one_of([0, 0] => [0, 0], 0, b"") != 1;
+example unknown_field([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [117, 110, 107, 110, 111, 119, 110, 32, 102, 105, 101, 108, 100, 32, 96, 120, 96, 44, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 96, 97, 96, 32, 111, 114, 32, 96, 98, 96], 0, b"x", b"a\x00b") == 38;
+example unknown_field([0, 0] => [0, 0], 0, b"x", b"") != 3;
+example unknown_variant([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [117, 110, 107, 110, 111, 119, 110, 32, 118, 97, 114, 105, 97, 110, 116, 32, 96, 68, 111, 103, 96, 44, 32, 116, 104, 101, 114, 101, 32, 97, 114, 101, 32, 110, 111, 32, 118, 97, 114, 105, 97, 110, 116, 115], 0, b"Dog", b"") == 44;
+example unknown_variant([0, 0] => [0, 0], 0, b"Dog", b"") != 3;
+example custom_message(b"bad at line 3 column 04", b"", 0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [98, 97, 100, 32, 97, 116, 32, 108, 105, 110, 101, 32, 51, 32, 99, 111, 108, 117, 109, 110, 32, 52], 0) == 22;
+example custom_message(b"oops", b"{\n}", 2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [111, 111, 112, 115, 32, 97, 116, 32, 108, 105, 110, 101, 32, 50, 32, 99, 111, 108, 117, 109, 110, 32, 48], 0) == 23;
+example custom_message(b"x", b"", 0, [0, 0] => [0, 0], 0) != 3;

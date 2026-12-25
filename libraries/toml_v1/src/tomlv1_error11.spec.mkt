@@ -1,0 +1,44 @@
+// The error of toml 1.1.8 as text: what `toml::de::Error`'s `Display` prints
+// for a document that `tomlv1_doc::parse(data, RULES_11, ..)` refuses. Iroha's
+// `Config::load` puts this text into its own error, so the tools print it.
+//
+// The crate reports in passes: the structure of the whole document; then keys,
+// scalars and table conflicts in order; then numbers out of range, tables in
+// the byte order of their keys. `fault_of` finds the first report.
+
+use tomlv1_fault::Fault;
+use tomlv1_tree::Node;
+
+/// The report the crate shows for the UTF-8 document `data`; `NO_FAULT` when it
+/// accepts it. `nodes` is scratch space: `tomlv1_tree::nodes_needed(data)`
+/// nodes are always enough.
+pub fn fault_of(data: &[u8], nodes: &mut [Node]) -> Fault
+    ensures nodes.len() == old(nodes).len()
+    ensures result.start <= result.end && result.end <= data.len();
+
+/// Writes the text of `fault`, as much as fits in `out`, and returns its whole
+/// length.
+pub fn display(data: &[u8], fault: Fault, out: &mut [u8]) -> usize
+    requires fault.start <= fault.end && fault.end <= data.len()
+    ensures out.len() == old(out).len()
+    ensures 0 < result;
+
+/// Appends the text of the crate's report on `data` to `out`; false when memory
+/// runs out. `nodes` is scratch space, as for `fault_of`.
+pub fn display_vec(data: &[u8], nodes: &mut [Node], out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures nodes.len() == old(nodes).len()
+    ensures result ==> 0 < out.len();
+
+example fault_of(b"a = 1", [tomlv1_tree::EMPTY_NODE] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+]) == tomlv1_fault::NO_FAULT;
+example fault_of(b"[b", [] => []) == Fault { what: 4, wants: 6, start: 2, end: 2 };
+example fault_of(b"[b", [] => []) != Fault { what: 4, wants: 6, start: 2, end: 3 };
+
+example display_vec(b"[b", [] => [], [] => [84, 79, 77, 76, 32, 112, 97, 114, 115, 101, 32, 101, 114, 114, 111, 114, 32, 97, 116, 32, 108, 105, 110, 101, 32, 49, 44, 32, 99, 111, 108, 117, 109, 110, 32, 51, 10, 32, 32, 124, 10, 49, 32, 124, 32, 91, 98, 10, 32, 32, 124, 32, 32, 32, 94, 10, 117, 110, 99, 108, 111, 115, 101, 100, 32, 116, 97, 98, 108, 101, 44, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 96, 93, 96, 10]) == true;
+example display_vec(b"[b", [] => [], [] => []) != true;
+
+example display(b"[b", Fault { what: 4, wants: 6, start: 2, end: 2 }, [0, 0, 0, 0] => [84, 79, 77, 76]) == 85;
+example display(b"[b", Fault { what: 61, wants: 0, start: 0, end: 0 }, [0, 0, 0, 0] => [114, 101, 99, 117]) == 16;
+example display(b"[b", Fault { what: 61, wants: 0, start: 0, end: 0 }, [0, 0, 0, 0] => [114, 101, 99, 117]) != 0;

@@ -1,16 +1,87 @@
 # jsonwebtoken (Makoto): notes
 
-Status (2026-12-19 15:15 JST): **DONE** for everything in `src/`, pending
-the coordinator's re-run; one change is **staged, not landed**: "Decode's Ok
-by construction", which moves public functions and seals `Decoded` (section
-"Renames and signature changes"). It passes check, native tests,
-conformance, the bypass tests and the machine-code check in
-`target/stage/jsonwebtoken`, **but must not land as it stands**: it adds
-three Core types, and with it fi_core's native tests and two of its drivers
-stop at C0712 on the frozen compiler (section "Consumer probes of the
-staged copy", which also proposes a type-neutral version). p256's
-machine-code check on the ES256 signing driver passes. Taken over on
-2026-12-19 from a lane cut off on 2026-12-18 at about 23:15.
+Status (2026-12-23): everything in `src/` is **DONE**. "Decode's Ok by
+construction" (B2, the type-neutral version) **landed on 2026-12-23 at
+19:26:45**: the coordinator ran this lane's `target/land_b2.sh` (6 files
+replaced, 3 added; the live files are byte-identical to
+`target/stage-n/jsonwebtoken`; the previous six are in
+`target/backup/pre-b2/`). No compiler was reading the library at that moment.
+The coordinator runs the in-place set (check, `test --native`, driver build,
+conformance, bypass, `ct_check.py`) with their own witness store; logs:
+`makoto/target/services-build/coord/logs/jwt-*.log`. **Until they say it has
+ended, do not touch `conformance/target` and start no run in place.** The
+last row of the table below has what was done by 19:57; the rest belongs there.
+
+Copies under `target/`: `stage/` is the B2 of 12-19 (three more nominal
+types in every consumer; never landed), `stage-n/` the one that landed,
+`stage-sj/` the 12-19 one beside the new serde_json. All three are stale now.
+
+Runs of 12-23 (frozen compiler; logs in `target/runs/`; the machine's load
+average is 150 to 950, so times say nothing). "Staged serde_json" is
+`serde_json/target/work/serde_json`; it landed at 09:42 and the live copy is
+byte-identical (`diff -r`), so those results hold for the landed one. p256's
+contract landed at 08:35: `base1223-check`, `base1223-test`, `b2-sj-*`,
+`n1-check` and `n1-test` used the p256 before it, everything else the new
+one.
+
+| Sources | check | test --native | conformance |
+|---|---|---|---|
+| `src/` before B2, live siblings | `base1223-check`: passed, 10,020 obligations, 560 functions, 120 spec functions, 18 lemmas, 548 examples | `base1223-test`: 571 agree, 0 disagree, 0 not run, 0 `differs` | `base1223-conf`: PASS, 8073 records (4709 through `decode`), every category matches (M, totp, 992 of 992; N 784 of 784); OpenSSL cross-check 1635 agree, 0 disagree, 19 skipped |
+| 12-19 B2, staged serde_json | `b2-sj-check`: passed, 12,625 obligations, 714 functions, 137 spec functions, 700 examples | `b2-sj-test`: 723 agree, 0 disagree, 0 not run, 0 `differs` | not run |
+| type-neutral B2, staged serde_json | `n1-check`: passed, 12,630 obligations, 714 functions, 138 spec functions, 18 lemmas, 703 examples | `n1-test`: 726 agree, 0 disagree, 0 not run, 0 `differs` | `n1-bypass`: all 17 refusal cases refused as expected, the control and `service_contract` pass, call sites and `decode`'s order as listed. `n1-drv` (driver build): passed, 13,460 obligations; `n1-conf`: PASS, 8073 records, every category matches (M 992 of 992, N 784 of 784); OpenSSL 1637 agree, 0 disagree, 18 skipped (the EC keys are new on every run: a hybrid `06` encoding is a valid key only for an even y, so the one known difference shows in some runs only); `n1-ct`: PASS on the driver built from B2, the tool's self-test passes |
+| type-neutral B2, landed serde_json and p256 | `n2-check` (19:04, after the comment reflow): passed, 12,637 obligations, 714 functions, 139 spec functions, 18 lemmas, 703 examples | (`n1-test`) | (`n1-*`) |
+| `src/` since 19:26:45 (B2 landed), coordinator's run in place (as read at 19:57) | `jwt-check.log`: passed, 12,637 obligations, 12,142 of them searched afresh in the coordinator's own store, 714 functions, 139 spec functions, 18 lemmas, 703 examples | `jwt-test.log`: 726 agree, 0 disagree, 0 not run, 0 `differs` | `jwt-driver-build.log`: passed, 13,460 obligations, the driver has the same sha256 (`fbc97ecc..`) as the one `n1-conf` ran on; `jwt-compare.log` running since 19:51; bypass and `ct_check.py` not started |
+
+Consumer probes of the type-neutral B2 ran with
+`target/consumers/probe2.py` (fi_auth and og_service: `pA.out`, `pB.out`
+there; the others: `target/runs/probe-*.log`).
+
+Every compiler run goes through the shared limiter
+`makoto/target/services-build/slot/run.sh`, one at a time per lane (AGENTS.md).
+`target/serial-land.sh` runs the lines of `target/jobs-land.txt` in order that
+way (progress `target/serial-land.out`, logs `target/runs/land-*.log`): the
+whole in-place set, should this lane have to run it. The Mac restarted at
+11:18; the run it killed (`probe-kv_service.died-1118.log`) was repeated.
+
+Left to do after the coordinator's run has ended: fill in the last row above;
+remove `target/stage`, `target/stage-sj`, `target/stage-n` and
+`target/consumers/staged/*/store`. The copies of the 12-19 probes were removed
+on 12-23; their logs and records are in `target/consumers/old-logs/`, those of
+12-23 in `target/consumers/runs2/`.
+
+After `n1-test` one doc comment of the staged `jwt_claims.spec.mkt` was
+reflowed (no code); `n2-check` is the check of the staged copy as it is now.
+
+**serde_json's landing moves type 128 in fi_core.** The staged serde_json
+has five more nominal types than the live one (11 against 6), all numbered
+before `jwt_*`. In fi_core today (`emit-core`, 08:26) type 128 is `enum
+pem::Error`; five later it is today's type 123, `struct oneshot::Got`, so
+C0712. fi_core's `fic_layout` has only 18 padding enums, tuned to today's
+count. 129 there end the problem for good, since the module starts at type
+34. The other consumers have 129 padding enums. Told the coordinator at
+08:28; `emit-core` with the staged serde_json confirmed it at 08:41 (type 128
+= `struct oneshot::Got`). By 09:12 the fi_core lane had 129 enums in
+`fic_layout`. This is independent of B2.
+
+**B2 is type-neutral, measured on fi_core** (`emit-core`, type counts): live
+jsonwebtoken + staged serde_json 256; type-neutral B2 + staged serde_json 367
+with fi_core's 111 new padding enums, so 256 without them.
+
+Consumer probes, type-neutral B2 + staged serde_json, `check`:
+
+| Consumer | Result |
+|---|---|
+| services/fi_auth | passed, 35,890 obligations |
+| services/operator_gateway/service | passed, 34,614 obligations |
+| services/fi_core/service | passed, 30,091 obligations (landed serde_json) |
+| services/core | passed, 53,901 obligations (landed serde_json) |
+| services/kyc_vault/service | passed, 35,234 obligations (landed serde_json) |
+| services/operator_gateway/server | passed, 37,246 obligations (landed serde_json) |
+
+These six are every manifest that names `jsonwebtoken`. Not run with B2: any
+native test or build of a consumer, and the packages that reach it through one
+of these six (services/fi_core, whose `emit-core` alone was run,
+kyc_vault/server, and the conformance drivers).
 
 Reference: jsonwebtoken **10.4.0**, features `use_pem` and `aws_lc_rs`
 (every service `Cargo.lock` locks 10.4.0 with aws-lc-rs 1.18.2 or 1.19.0 and
@@ -20,46 +91,48 @@ sources next to it.
 
 ## Renames and signature changes
 
-**Staged 2026-12-19 13:00-13:35 in `target/stage/jsonwebtoken`, not landed
-(waiting for the coordinator to warn consumers).**
+**Landed 2026-12-23 19:26:45: "Decode's Ok by construction" (B2).** The table
+was compared by script with the public items of the sources before and after:
+five functions moved, the rest is new, no other signature changed; `Decoded`
+gained one private field.
 
-| Old (in `src/` now) | New (staged) |
+| Before | Since 2026-12-23 19:26:45 |
 |---|---|
-| `jwt_verify::ed_key_canonical(key: &[u8]) -> bool` | `jwt_sig::ed_key_canonical(key: &[u8]) -> bool` (moved; signature, contract and examples unchanged) |
-| `jwt_verify::verify_eddsa(key, message, signature: &[u8]) -> bool` | `jwt_sig::verify_eddsa(..)` (moved, unchanged) |
-| `jwt_verify::verify_es256(key, message, signature: &[u8]) -> bool` | `jwt_sig::verify_es256(..)` (moved, unchanged) |
-| `jwt_verify::verify_rs256(n, e, message, signature: &[u8]) -> bool` | `jwt_sig::verify_rs256(..)` (moved, unchanged) |
-| `jwt_verify::verify_signature(alg: u8, family: u8, key, exponent, message, signature: &[u8]) -> bool` | `jwt_sig::verify_signature(..)` (moved, unchanged) |
-| `pub struct jwt_verify::Decoded { 15 pub fields }` | the same 15 pub fields plus a private `sealed: bool`. Reading the fields is unchanged; a `Decoded { .. }` literal outside `jwt_verify` no longer compiles (E0333 with `sealed`, E0506 without) |
-| — | new module `jwt_sig` (in `modules` before `jwt_verify`): `pub struct Verified` (private fields), `verified(alg, family, key, exponent, message, signature) -> Verified`, `refused(code: u8) -> Verified`, `code_of(s) -> u8`, `alg_of(s) -> u8`, spec `verified_code`, `verified_alg`, `verified_family`, `verified_message_len` |
-| — | in `jwt_claims`: `pub struct Passed` (private fields), `passed(data, v, iss, aud, sub, now) -> Passed`, `refused(code: u8) -> Passed`, `code_of(p) -> u8`, `fields(p) -> PassedFields`, `pub struct PassedFields` (pub fields), spec `passed_code`, `passed_len`, `passed_exp_state`, `passed_exp`, `passed_nbf_state`, `passed_nbf`, `passed_sub_state`, `passed_iss_state`, `passed_aud_state`, `passed_required`, `passed_exp_ok`, `passed_nbf_ok`, `passed_aud_ok` |
+| `jwt_verify::ed_key_canonical(key)` | `jwt_sig::ed_key_canonical(key)` (moved; signature, contract and examples unchanged) |
+| `jwt_verify::verify_eddsa(key, message, signature)` | `jwt_sig::verify_eddsa(..)` (moved, unchanged) |
+| `jwt_verify::verify_es256(key, message, signature)` | `jwt_sig::verify_es256(..)` (moved, unchanged) |
+| `jwt_verify::verify_rs256(n, e, message, signature)` | `jwt_sig::verify_rs256(..)` (moved, unchanged) |
+| `jwt_verify::verify_signature(alg, family, key, exponent, message, signature)` | `jwt_sig::verify_signature(..)` (moved, unchanged) |
+| `struct jwt_verify::Decoded`, 15 public fields | the same 15 public fields and a private `sealed: bool`. Reading fields and passing the value are unchanged. A `Decoded { .. }` literal outside `jwt_verify` no longer compiles (E0506, or E0333 with `sealed`) |
+| none | new module `jwt_sig`: `struct Verified` (private fields), `verified(alg, family, key, exponent, message, signature) -> Verified`, `refused(code) -> Verified`, `code_of(s) -> u8`, `alg_of(s) -> u8`; spec `verified_code`, `verified_alg`, `verified_family`, `verified_message_len` |
+| none | in `jwt_claims`: `struct Passed` (private fields), `passed(data, v, iss, aud, sub, now) -> Passed`, `refused(code) -> Passed`, `code_of(p) -> u8`, `len_of(p) -> usize`, `view_of(p) -> ClaimsView`; spec `passed_code`, `passed_len`, `passed_exp_state`, `passed_exp`, `passed_nbf_state`, `passed_nbf`, `passed_sub_state`, `passed_iss_state`, `passed_aud_state`, `passed_spans`, `passed_required`, `passed_exp_ok`, `passed_nbf_ok`, `passed_aud_ok` |
 
-Unchanged: `jwt_verify::decode` (signature and contract; its doc comment
-gained two sentences), `decode_header`, `segment`, `position`,
-`first_other_family`, `HeaderOnly`, every other module's public API.
-Consumers: at 12:45 no service package under `niue-makoto/services` and no
-other library calls a moved function or builds a `Decoded`; the conformance
-driver calls only `decode` and `decode_header`.
+Unchanged: `jwt_verify::decode`, `decode_header`, `segment`, `position`,
+`first_other_family`, `HeaderOnly`, `spans_ok`, `states_ok`, `times_ok`, and
+every public item of the other modules.
 
-Landing, in one step from `libraries/jsonwebtoken` (the staged `src/` holds
-every source file; those not listed above are identical to `src/`):
+No consumer has to change: over every `.mkt` file under
+`niue-makoto/services` (12-23 at 19:30, `target/` folders left out), none
+calls a moved function or writes a `jwt_verify::Decoded` literal, and no
+library but this one names jsonwebtoken.
+`check` passed on copies of all six packages whose manifest names it. The
+nominal type count of a consumer does not change (measured on fi_core), so no
+type outside the `jwt_*` modules changes its number.
 
-```
-cp target/stage/jsonwebtoken/Kamotsu.toml Kamotsu.toml && cp target/stage/jsonwebtoken/src/*.mkt src/ && cp target/stage/jsonwebtoken/conformance/bypass.py conformance/bypass.py
-```
+(The table and the paragraphs above are the text for AGENTS.md.)
 
-then the check below. To undo: `rm src/jwt_sig.mkt src/jwt_sig.spec.mkt`
-and copy back `target/pre-witness/{Kamotsu.toml,jwt_verify.mkt,jwt_verify.spec.mkt,jwt_claims.mkt,jwt_claims.spec.mkt}`
-(the sources as they are in `src/` now).
+Differences from the 12-19 staged copy (`target/stage/`), all to add no
+nominal type: `Passed` holds the 15 fields of `ClaimsView` itself, so
+`PassedFields` and `fields(p)` are gone and `len_of` and `view_of` replace
+them; `check_payload` matches on the result of `segment` directly, so the
+private `SegmentStep` is gone; `jwt_header`'s private `Text`, which had the
+fields of `Member`, is merged into `Member`. The count: +`Verified` +`Passed`
+-`PayloadStep` -`Text` = 0.
 
-**Not to be landed as staged (consumer probes, 2026-12-19 14:14-15:15):**
-the staged copy has three more Core types than `src/` (`jwt_sig::Verified`,
-`jwt_claims::Passed`, `jwt_claims::PassedFields`; `SegmentStep` replaces
-`PayloadStep`), so every consumer's type numbering past `jwt_*` moves by
-three, and `fi_core`, whose native tests build on the frozen compiler with
-`src/`, stops at C0712 with the staged copy (section "Consumer probes of
-the staged copy"). A type-neutral version (the same design with no net new
-type) is proposed there; it is not built.
+Files: `Kamotsu.toml`, `src/jwt_sig.{mkt,spec.mkt}` (new),
+`src/jwt_claims.{mkt,spec.mkt}`, `src/jwt_verify.{mkt,spec.mkt}`,
+`src/jwt_header.mkt`, `conformance/bypass.py` (new). To undo: remove the
+three new files and copy the other six back from `target/backup/pre-b2/`.
 
 **Landed 2026-12-19 about 12:15, contracts only, no signature changed**
 (section "Writers leave `out` unchanged on refusal"): `jwt_header::put_string`,
@@ -71,12 +144,15 @@ gained clauses; none lost one. New public spec functions
 
 `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`
 
+(Results of 12-19, before B2 landed; those of 12-23 are in the status table
+at the top. "The staged copy" is `target/stage/`.)
+
 | What | Command | Last result on `src/` (2026-12-19) | Last result on the staged copy |
 |---|---|---|---|
 | check | `XDG_CACHE_HOME=$PWD/target/xdg-cache $K --package . check` | 12:37: passed, 10020 obligations, 560 functions, 120 spec functions, 18 lemmas, 548 examples (whole closure), nothing open | 13:25: passed, 10117 obligations, 569 functions, 137 spec functions, 18 lemmas, 570 examples, nothing open |
 | native tests | `XDG_CACHE_HOME=$PWD/target/xdg-cache $K --package . test --native` | 13:31: 571 agree with the interpreter, 0 disagree, 0 not run; `grep -c differs` on the log: 0 | 13:29: 593 agree, 0 disagree, 0 not run; `differs`: 0 |
 | conformance | `/opt/homebrew/bin/python3.12 conformance/compare.py --kamotsu $K` | 13:32-13:40: PASS, 8073 records (4709 through `decode`), every category matches (N 784 of 784); OpenSSL cross-check 1631 agree, 0 disagree, 18 skipped, 1 known difference; 620 OpenSSL signatures; 449 s on the loaded machine | 13:50-14:00: PASS, 8073 records (4709 through `decode`), every category matches (N 784 of 784); OpenSSL 1628 agree, 0 disagree, 18 skipped, 1 known difference; 578 s |
-| bypass tests | `/opt/homebrew/bin/python3.12 -B conformance/bypass.py --kamotsu $K` (`--cache DIR` for another witness store, `--only a,b` for some cases) | (the file lands with the change) | 14:36-14:38 (private copy of the store): all 17 refusal cases refused as expected (16 with exactly one error; `service_contract_pub` with O0913, then O0914 and K0208), the control and `service_contract` pass, the call sites are as listed, `decode`'s order and arguments as expected; 122 s |
+| bypass tests | `/opt/homebrew/bin/python3.12 -B conformance/bypass.py --kamotsu $K` (`--cache DIR` for another witness store, `--only a,b` for some cases) | (the file landed with B2 on 12-23) | 14:36-14:38 (private copy of the store): all 17 refusal cases refused as expected (16 with exactly one error; `service_contract_pub` with O0913, then O0914 and K0208), the control and `service_contract` pass, the call sites are as listed, `decode`'s order and arguments as expected; 122 s |
 | constant time (ES256 signing) | `PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME=$PWD/conformance/target/xdg-cache /opt/homebrew/bin/python3.12 -B ../p256/conformance/ct_check.py --root $PWD/conformance --work $PWD/target/ct-driver` | 13:43-13:46 (after p256 changed `ct_check.py` at 12:50): RESULT: PASS (the r = 0 / s = 0 findings are gone) | 14:17-14:19 (store copied to `target/consumers/ct/xdg-cache`, work `target/consumers/ct/ct-driver-stage`): RESULT: PASS; the report equals the 13:43 report on `src/` line for line once function numbers and addresses are blanked (same 16 functions, instruction, branch and indexed-access counts, frames, declassifications) |
 
 Run each from the package directory (`libraries/jsonwebtoken` for `src/`,
@@ -109,7 +185,7 @@ Expected `iss`/`aud` sets are raw UTF-8 names separated by NUL bytes.
 | operator_gateway `pending_jsonwebtoken_decode_claims` | `decode::<OperatorClaims>` under `Validation::new(EdDSA)`, leeway 0, `validate_nbf`, issuer and audience | `jwt_verify::decode(.., FAMILY_ED, &key, &[], &[EDDSA], v, ..)` as for core |
 | fi_core `pending_jsonwebtoken` (user, workload and OAuth tokens) | `decode` with EdDSA keys (sessions, workload tokens), RS256/ES256 keys from Google/Apple JWKS; `encode` for sessions; `EncodingKey::from_ec_pem` + `encode(ES256)` for the Apple client secret | `jwt_verify::decode`; `jwt_verify::decode_header` (kid), `jwt_jwk::jwks_check`, `jwk_with_kid`, `member_is` (kty), `member_base64` (n, e), `ec_point` (x, y → SEC1) for the JWKS keys; `jwt_encode::encode_eddsa`; `jwt_key::ec_private_pem` + `jwt_encode::encode_es256(b"<kid>", true, ..)`; device-proof `jkt` (device_proof.rs `validate_device_proof_jwk`, RFC 7638 over crv/kty/x/y): `jwt_jwk::ec_thumbprint` |
 | fi_auth `pending_token_library` / `pending_token_library_verify` | `decode_jwt_claims` (2988), `verify_google_id_token` (3177), `verify_apple_id_token` (3225) | as fi_core's OAuth path: `decode_header` → `jwks_check` → `jwk_with_kid` → `member_base64`/`ec_point` → `decode(.., FAMILY_RSA, n, e, &[RS256], ..)` or `decode(.., FAMILY_EC, point, &[], &[ES256], ..)`; Google: `has_iss` with both issuers, `has_aud` with the client ids |
-| fi_bank `pending_token(purpose)` | session token: `decode::<Value>` under `Validation::new(EdDSA)` (backend auth.rs 122) | `jwt_verify::decode(.., FAMILY_ED, &key, &[], &[EDDSA], jwt_claims::new_validation(), &[], &[], &[], now)` |
+| fi_bank `pending_token(purpose)` | `b"session"`: fi_auth's authenticator (auth.rs 2988-3033 and the registry); `b"retail-limit-policy"`: `issue_core_request` (workload_auth.rs 387-415) | section "For services: the calls that replace the placeholders" |
 
 Placeholder names: the three operator-gateway names of the brief are in the
 gateway's inherited `target/main.inherited.mkt`; its current
@@ -152,18 +228,17 @@ the header JSON); `states_ok(d, v)` (required claims `PARSED`, validated
 expected audience); `times_ok(d, v, now)` (the exp/nbf windows with the
 crate's wrapping clock sums); both buffers keep their length.
 
-In `src/` (landed), not stated by any contract: that `Ok` means the
+Not stated by any contract: that `Ok` means the
 signature verified, and that the `iss`, `aud` (membership) and `sub` checks
-passed. `check_signature` states only its result codes and the verifiers
-state lengths, the canonical Ed key, the family and the algorithm, not the
+passed. `check_signature` states the algorithm, family and message length of
+an accepted signature, and the verifiers state lengths, the canonical Ed key, the family and the algorithm, not the
 cryptographic verdict (which comes from ed25519_dalek, p256 and rsa);
 `validate`'s contract gives the outcome lists for the comparisons (section
 "Required claims and expected values") but not membership itself.
 
-The staged change makes both true by construction, section "Decode's Ok by
-construction".
+Both hold by construction since B2 landed (12-23), next section.
 
-## Decode's Ok by construction (staged, not landed)
+## Decode's Ok by construction (landed 2026-12-23 19:26:45)
 
 - `jwt_sig::Verified` and `jwt_claims::Passed` are decision records with
   private fields, so no other module can build one, change a field or read
@@ -174,7 +249,9 @@ construction".
   (code `OK` only when `validate` returned `OK`; the record carries the
   claims length and the accepted states and values), called only by
   `jwt_claims::passed` after parsing and viewing, and `jwt_claims::refused`
-  (never `OK`).
+  (never `OK`). `code_of`, `len_of` and `view_of` read a `Passed`; `view_of`
+  returns an ordinary `ClaimsView`, which anyone may build and which proves
+  nothing by itself.
 - `Decoded` has a private field `sealed`, so it is built only in
   `jwt_verify`, and there only in `assemble`, which takes a `Verified` and a
   `Passed` by value and requires both codes `OK` and its scalars equal to
@@ -217,9 +294,146 @@ construction".
   the same token to both steps is visible in its eleven lines, not
   checked).
 
-## For services: stating "Ok means the signature verified" (staged change)
+## For services: the calls that replace the placeholders (2026-12-23)
 
-Once the staged change lands, "`decode` returned `Ok(d)`, so the signature
+Rust lines are niue-payments HEAD of 12-23 under `niue-fi-core/backend/src/`
+unless a path is given. `auth.rs`, `workload_auth.rs` and `apple_signin.rs`
+there, the gateway and the vault have not changed since `d3111b8`; the
+changes to the two `main.rs` files touch no token code. Every call below
+exists in `src/`; none of them changed when B2 landed.
+The two signing calls are compiled in `target/stage-n/snippets`: `check`
+passes; its one successful-signature example is over the interpreter's limit
+of 10,000,000 steps, so the token bytes rest on the conformance corpus.
+Service lanes wire them; this lane edits no service.
+
+Rules for all of them:
+
+- The library allocates nothing. `header_buf` and `payload_buf` must hold the
+  decoded segments (3/4 of the segment's length); a short buffer is `BUFFER`,
+  a refusal. After `Ok(d)` the claims JSON is `payload_buf[0..d.payload_len]`.
+- `iss` and `aud` take the expected values as raw UTF-8, NUL-separated when
+  there are several. `has_iss` / `has_aud` mean "a value is expected",
+  `require_*` mean "must be present". They are separate on purpose (section
+  "Required claims and expected values"). Do not add a `require_*` the Rust
+  does not have.
+- `now` is Unix seconds from the caller's clock. The crate reads its own.
+- `decode` checks the registered claims only. The Rust's claims type is
+  deserialized by the caller from the payload; a failure there has the same
+  answer as a `decode` error.
+- Seeds and scalars from `jwt_key` belong to the caller: wipe them with
+  `zeroize::bytes` on every path, as `fia_keys` does.
+
+### fi_auth: `pending_token_library_verify`, `pending_token_library`
+
+The verification is already wired. `pending_token_library_verify`
+(`fia_tokens`) has no caller left, and `pending_token_library` is only named
+in a comment of `fia_tokens.spec.mkt`; both can go. What each call does:
+
+| Rust | Call | Key | Checks | Errors to answers |
+|---|---|---|---|---|
+| `decode_jwt_claims` 2988-3033 | `fia_jwt::verify_session` → `jwt_verify::decode(token, hb, pb, FAMILY_ED, &key, b"", &[EDDSA], v, issuer, audience, b"", now)`; wired in `fia_http::auth_from_request` | the 32 bytes `jwt_key::ed_public_pem` gave at start-up | `new_validation()` with `validate_nbf`; leeway 60; required {exp}, plus iss when an issuer is configured and aud when an audience is | header not `Bearer`/`DPoP` + one token (2995-3004): 401 `UNAUTHORIZED` "Authorization header must use Bearer or DPoP", before the library. Any `Err`, or a claims type that does not deserialize (3029-3031): 401 `UNAUTHORIZED` "invalid JWT". 3021-3027 ("invalid JWT key config: ..") cannot happen once start-up has parsed the key |
+| `validate_eddsa_jwt_key_pair` 108-126 | `fia_keys::validate_eddsa_jwt_key_pair` → `ed_public_pem`, `ed_private_pem`, `encode_eddsa(b"", false, {"exp":4102444800}, ..)`, `decode` | both PEMs | `new_validation()` | start-up ends with one of the four messages of 113, 115, 121, 123, in that order |
+| `verify_google_id_token` 3177-3220 | `fia_jwt::verify_oauth(false, ..)` → `decode_header`, `jwks_check`, `jwk_with_kid`, `member_is`, `member_base64` (n, e), `decode(.., FAMILY_RSA, n, e, &[RS256], v, "https://accounts.google.com\0accounts.google.com", client_ids, b"", now)` | the JWKS key with the token's kid: kty RSA, alg RS256, use sig | required {exp} only; issuer and audience expected, not required; no nbf; leeway 60 | every error: 401 `UNAUTHORIZED` "invalid google token" (4912-4917). The step messages are never sent |
+| `verify_apple_id_token` 3225-3277 | `fia_jwt::verify_oauth(true, ..)` → as Google, or `ec_point` and `decode(.., FAMILY_EC, point, b"", &[ES256], ..)` | RS256 with an RSA key, or ES256 with a P-256 key; use sig | as Google, with `https://appleid.apple.com` and the one client id | every error: 401 `UNAUTHORIZED` "invalid apple token" (apple_signin.rs 320-326) |
+| `build_apple_client_secret` 3279-3309 | `fia_keys::build_apple_client_secret` → `ec_private_pem`, `encode_es256(key_id, true, claims, &scalar, out)` | the `.p8` PEM | none (signing) | at sign-in, every error: 503 `APPLE_AUTH_NOT_CONFIGURED` "apple sign-in unavailable" (apple_signin.rs 286-292); at token revocation, `RevocationError::NotConfigured` (497-498) |
+
+Still missing in fi_auth (nothing in its `src/` calls `encode_eddsa` for it):
+**issuing** the session token. `issue_access_token_with_binding` (main.rs
+2070-2135) and `issue_retail_token` (main.rs 2137-2174):
+
+```
+let mut seed: [u8; 32] = [0u8; 32];
+let k: u8 = jwt_key::ed_private_pem(&signing_pem, &mut seed);
+// k != jwt_alg::OK: wipe seed; 500 JWT_SIGNING_FAILED "invalid Ed25519 JWT signing key" (3039-3040, main.rs 2116-2118)
+let signed: Result<usize, u8> = jwt_encode::encode_eddsa(b"", false, &claims, &seed, &mut out);
+let _z = zeroize::bytes(&mut seed);
+// Err(_): 500 JWT_SIGNING_FAILED "failed to sign access token" (main.rs 2119-2125)
+```
+
+`claims` is the JSON `serde_json::to_vec` writes, in struct order:
+`sub, dataspace_id, roles, iat, nbf, exp`, then `iss`, `aud`, `device_id`,
+`client_app`, `cnf` (`{"jkt":..}`), each left out when `None` (main.rs
+2043-2060). The retail token is the same up to `aud`, with
+`"roles":["RETAIL_USER"]` (auth.rs 482-493). `iat == nbf`, `exp = iat +
+auth_token_ttl_seconds`. `out` needs `124 + ceil(4 * claims.len() / 3)`
+bytes: 36 for the header, 86 for the signature, two dots. The role refusals
+(401 `ROLE_REQUIRED`, 403 `ROLE_OUTSIDE_FI`, main.rs 2076-2089) come first.
+Ed25519 is deterministic, so the token equals the Rust one byte for byte.
+
+### fi_core: `pending_jsonwebtoken` (`service/src/fic_service.mkt`)
+
+- `user_auth_gate` (used by every user route): `auth_from_request` in Rust
+  is auth.rs 3359-3433. Call `fia_http::auth_from_request(state, d, now_ms)`
+  and return its refusal; do not call `jwt_verify` a second time. The gate
+  then waits only on `pending_fi_auth` (registry, device proof) and Kasumi.
+- `audit_ingest` (route 24): `fic_workload::verify(auth, &key, issuer,
+  audience, &binding, now, &mut hb, &mut pb)` already does all of
+  `AuditWorkloadVerifier::verify` (workload_auth.rs 149-230) on the library:
+  `decode_header` (alg EdDSA, typ `JWT`), then `decode` with leeway 5,
+  `validate_nbf`, required {sub, iss, aud, nbf, exp}, then the exact claims,
+  lifetime, jti and request binding. The key is `jwt_key::ed_public_pem` of
+  `KYC_AUDIT_WORKLOAD_PUBLIC_KEY_PATH` at start-up; a failure there ends
+  start-up with the message of 139-141. Any result but `W_OK`: 401
+  `UNAUTHORIZED` "invalid KYC audit workload authorization" (main.rs
+  4780-4792). The handler answers first, in this order: no
+  Authorization header, 401 `UNAUTHORIZED` "KYC audit workload authorization
+  is required" (4717-4723); the 400s for the other workload headers,
+  including the two UUIDv4 checks (4734-4768). So 154-158 of `verify` cannot
+  fail there. The gate then waits only on Kasumi.
+
+### fi_bank: `pending_token(purpose)` (`fib_pending`)
+
+- `b"session"` (`fib_routes::authenticated`, `fib_pending::route_ready`):
+  not a call to this library. It is fi_auth's authenticator, which checks the
+  token as above and then the user registry; fi_bank's NOTES say the same.
+  An earlier version of this file mapped it to auth.rs 122. That was wrong:
+  122 is the start-up key probe.
+- `b"retail-limit-policy"` (only in an example today) is issuing the Core
+  workload token, `issue_retail_limit_policy` → `issue_core_request`
+  (workload_auth.rs 317-324, 387-415):
+  `jwt_encode::encode_eddsa(b"ndb", true, &claims, &seed, &mut out)`. The kid
+  is the FI name; the header is `{"typ":"JWT","alg":"EdDSA","kid":"ndb"}`.
+  `claims` in struct order: `sub, iss, aud, scope, iat, nbf, exp, jti,
+  request_sha256`, with sub = iss = `niue-fi-core-ndb`, `iat == nbf`, `exp =
+  iat + 300`, a fresh UUIDv4 jti and the lower-case hex binding. The seed is
+  `jwt_key::ed_private_pem` of `NIUE_CORE_POLICY_WORKLOAD_PRIVATE_KEY_PATH`
+  at start-up (307-309). `Err(_)` is "could not sign Core policy workload
+  token", which the caller answers as its policy-unavailable response with
+  `core_policy_workload_token_signing_failed` (niue_requests.rs 371-378).
+  The KAGEMUSHA enrollment and time-anchor tokens (326-385) are the same
+  call with another aud, scope and binding.
+
+### Already on the library
+
+`services/core`, `operator_gateway/{server,service}` and
+`kyc_vault/{server,service}`. The vault expects iss and aud without requiring
+them, as its Rust does (auth.rs 93-101): an owner decision, below.
+
+### Signing ES256: what the service must check
+
+`encode_es256` (the Apple client secret) is the only secret-dependent path
+that reaches p256, and clang inlines differently in every program, so a check
+on another binary proves nothing for this one. Today no route reaches it:
+fi_auth's routes 45-47 are not written. `fi_auth/conformance/client` does
+reach it (op 52). When a route signs, the lane that builds the binary runs,
+from `libraries/p256`,
+
+```
+PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME=<store> /opt/homebrew/bin/python3.12 -B conformance/ct_check.py \
+    --root <package of the binary> --work <that package>/target/ct --self-test --only sign_core,sig_half_is_zero
+```
+
+and needs `RESULT: PASS` and `SELF-TEST: PASS` (the rule of AGENTS.md, p256
+entry). `--root` must be the package with the `main` that signs. If the
+report says of `p256::sign_rfc6979_entry` "not in this program" or "not
+called by this program", the wrong program was checked.
+Run it again after any change to p256, jsonwebtoken, the compiler or the C
+flags. The comment in `fia_keys.spec.mkt` that the checker fails on such
+programs is out of date: p256 fixed it on 12-19 at 12:50.
+
+## For services: stating "Ok means the signature verified"
+
+Since B2 landed (2026-12-23 19:26:45), "`decode` returned `Ok(d)`, so the signature
 verified and the claims passed" is a fact about the **type**
 `jwt_verify::Decoded`, not a predicate: a `Decoded` exists only on
 `decode`'s `Ok` path, and the logic has no model of the Ed25519, ECDSA or
@@ -274,6 +488,13 @@ latter.
 
 ## Consumer probes of the staged copy (2026-12-19 14:14-15:15)
 
+(History: the 12-19 copy, `target/stage/`, which never landed. The
+type-neutral version proposed at the end of this section was built and landed
+on 12-23; its probes are in the status section. Since 12-19
+core, fi_auth, kyc_vault and operator_gateway have gained 129 padding enums
+each, and fi_core on 12-23, so none of the consumers below depends on the
+exact type count.)
+
 How: `target/consumers/probe.py` (scratch) lays out, per consumer, the
 directory shape of `niue-makoto/services/pinned-run.py` (libraries at the
 committed tip of `fix/native-check`, else HEAD, by read-only `git archive`;
@@ -286,7 +507,7 @@ and fi_core/service: tokio's; `verify-all.toml` still names
 `fi_core/conformance/world.json`, which no longer exists). "Live pair" =
 the same layout with jsonwebtoken swapped back to `src/` (`--from-layout`),
 so the two runs differ in jsonwebtoken alone. Records of every source
-revision and digest: `target/consumers/<variant>/<name>/record.txt`; logs
+revision and digest: `target/consumers/<variant>/<name>/record.txt` (since 12-23 `target/consumers/old-logs/<name>/` for most of them); logs
 beside them.
 
 | Consumer | `check` (staged) | `test --native` / `build`, frozen compiler, staged | Same with `src/` (live pair) | Core type 128, staged → live |
@@ -338,7 +559,7 @@ package's own modules, then generic instances. So:
   compiler for native tests) and the staged copy: 2478 agree, 0 disagree,
   177 not run.
 
-Proposal for landing (not built): make the change type-neutral, so that no
+Proposal for landing (built and landed on 12-23): make the change type-neutral, so that no
 consumer's numbering moves at all, whatever its closure: `SegmentStep`
 becomes `Result<usize, u8>` (generic instances are numbered after every
 nominal type), `PassedFields` goes (`Passed` keeps a `ClaimsView`, an
@@ -713,8 +934,9 @@ Reproductions of the record and size limits are in `target/probe2` and
   allowance did not apply when clang inlined `sign_core`. p256's 12:50
   `ct_check.py` (declassifier `sig_half_is_zero` out of line) passes on this
   package's driver root (13:46).
-- **fi_core** (through the coordinator): with the staged jsonwebtoken as
-  it stands, `test --native` of `services/fi_core` and `build` of
+- **fi_core** (through the coordinator), out of date since 12-23 (B2
+  landed type-neutral, and `fic_layout` has 129 enums): with the jsonwebtoken
+  staged on 12-19, `test --native` of `services/fi_core` and `build` of
   `conformance/server` and `conformance/workload` stop at C0712 on the
   frozen compiler (they pass with `src/`). A dependency padding package
   whose module sorts first (like fi_cases' `aa_fcs_pad`) fixes the first
@@ -795,3 +1017,8 @@ in the commands table was produced after those times.
   staged copy as it stands moves consumers' type numbering by three and
   breaks fi_core's native build and two of its drivers on the frozen
   compiler; a type-neutral version is proposed, not built.
+- 2026-12-23 (new lane agent): baseline of both libraries; B2 rebuilt
+  type-neutral in `target/stage-n`; checked against the new serde_json and
+  p256; six consumers probed; section "For services: the calls that replace
+  the placeholders"; landed 19:26:45 by the coordinator with
+  `target/land_b2.sh`, who also runs the in-place set.

@@ -19,13 +19,19 @@
 // one stream each need N TLS handshakes and N server connections instead of one; the
 // services bound in-flight calls far below 64 (niue-core: 24 per state owner).
 //
-// Bounds: at most `MAX_WORKERS` connections and `MAX_QUEUE` waiting jobs per pool; a call
-// that finds every slot taken fails at once with RESOURCE_EXHAUSTED and nothing sent
-// (tonic's channel would make it wait for buffer room instead). No queue grows without
-// bound. A caller waits for a queued job only until the call's deadline, and for a running
-// one until the deadline plus `GRACE_MS` (the worker's own socket operations end at the
-// deadline); a job given up while running is marked abandoned and its slot is freed by
-// the worker when the call returns.
+// Bounds: at most `MAX_WORKERS` connections and `MAX_QUEUE` waiting jobs per pool. A call
+// that finds every slot taken waits for room until its deadline and then fails with
+// DEADLINE_EXCEEDED, nothing sent. The Rust channel waits too (tonic's tower `Buffer` of
+// 64 requests in front of a concurrency limit of 64, kasumi-transport lib.rs:679-680; its
+// callers block in `poll_ready`) and serves its waiters in arrival order. So does this one:
+// waiting callers stand in a line, a caller that has just finished a call goes to its end,
+// and a freed slot wakes the first. With `deadline::NEVER` the wait has no time bound, as in
+// the Rust: it ends when a slot frees or the pool is closed. The line is as long as the
+// number of tasks that call at once; the caller bounds that. A caller waits for a queued job
+// only until the call's deadline, and for a running one until the deadline plus
+// `GRACE_MS` (the worker's own socket operations end at the deadline); a job given up
+// while running is marked abandoned and its slot is freed by the worker when the call
+// returns.
 
 use tn_call::Outcome;
 use tn_call::Target;
@@ -70,6 +76,8 @@ pub struct Board {
     jobs: Vec<Job>,
     next_seq: u64,
     idle: Vec<u64>,
+    // Callers waiting for room, in the order they came.
+    line: Vec<u64>,
     closed: bool,
     workers: u64,
 }
@@ -128,11 +136,11 @@ pub fn call(
 example call(Pool { cell: None }, [47], [], false, [], 16, 0,
     Reply { body: [], message: [], details: [] } => Reply { body: [], message: [], details: [] })
     admits Outcome { ok: false, kind: 5, code: 14, sent: false, refused: false, fresh: false, h2: 0,
-        net: 0, http: 0, ended: false, status_zero: false, complete: false };
+        net: 0, http: 0, ended: false, status_zero: false, complete: false, framing: 0 };
 example call(Pool { cell: None }, [47], [], false, [], 16, 0,
     Reply { body: [], message: [], details: [] } => Reply { body: [], message: [], details: [] })
     forbids Outcome { ok: true, kind: 0, code: 0, sent: false, refused: false, fresh: false, h2: 0,
-        net: 0, http: 0, ended: false, status_zero: false, complete: false };
+        net: 0, http: 0, ended: false, status_zero: false, complete: false, framing: 0 };
 
 /// Stops the pool: new calls are refused, queued calls still run, then the workers close
 /// their connections and end.

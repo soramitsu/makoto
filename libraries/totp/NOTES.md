@@ -5,6 +5,11 @@ passes with nothing open; native tests agree; the conformance records run
 through the jsonwebtoken driver (category M). Taken over on 2026-12-19 from a
 lane cut off on 2026-12-18.
 
+Run again on 2026-12-23, sources unchanged (logs `target/runs/base1223-*`):
+`check` passed, 1913 obligations, 86 functions, 76 spec functions, 165
+examples; `test --native` 179 agree, 0 disagree, 0 not run, 0 `differs`. Conformance
+through the jsonwebtoken driver: category M, 992 of 992 match.
+
 ## Renames and signature changes
 
 - **2026-12-19 12:52 JST, contracts only, no signature changed.** `hotp`,

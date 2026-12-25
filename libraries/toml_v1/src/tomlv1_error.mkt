@@ -1,0 +1,507 @@
+use tomlv1_scan::Lexeme;
+
+pub fn text(out: &mut [u8], at: usize, word: &[u8]) -> usize {
+    let mut w: usize = at;
+    let mut k: usize = 0;
+    while k < word.len()
+        invariant k <= word.len() && at <= w
+        invariant at + word.len() <= 18446744073709551615 ==> w == at + k
+        invariant out.len() == old(out).len()
+        decreases word.len() - k
+    {
+        w = tomlv1_text::put(&mut out, w, word[k]);
+        k += 1;
+    }
+    w
+}
+
+/// Writes `b` `n` times.
+fn fill(out: &mut [u8], at: usize, b: u8, n: usize) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && at <= w
+        invariant out.len() == old(out).len()
+        decreases n - k
+    {
+        w = tomlv1_text::put(&mut out, w, b);
+        k += 1;
+    }
+    w
+}
+
+/// Writes `data[start..end]`.
+fn span(data: &[u8], start: usize, end: usize, out: &mut [u8], at: usize) -> usize
+    requires start <= end && end <= data.len()
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    let mut k: usize = start;
+    while k < end
+        invariant start <= k && k <= end && end <= data.len() && at <= w
+        invariant out.len() == old(out).len()
+        decreases end - k
+    {
+        w = tomlv1_text::put(&mut out, w, data[k]);
+        k += 1;
+    }
+    w
+}
+
+/// Writes `v` in decimal.
+fn number(out: &mut [u8], at: usize, v: usize) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut digits: [u8; 20] = [48u8; 20];
+    let mut x: usize = v;
+    let mut n: usize = 0;
+    while x > 0 && n < 20
+        invariant n <= 20
+        decreases 20 - n
+    {
+        digits[19 - n] = 48 + (x % 10) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    if n == 0 {
+        n = 1;
+    }
+    let a: usize = text(&mut out, at, &digits[20 - n..20]);
+    a
+}
+
+fn digit_count(v: usize) -> usize
+    ensures 1 <= result && result <= 21
+{
+    let mut x: usize = v / 10;
+    let mut n: usize = 1;
+    while x > 0 && n < 21
+        invariant 1 <= n && n <= 21
+        decreases 21 - n
+    {
+        x = x / 10;
+        n += 1;
+    }
+    n
+}
+
+/// Writes the characters of the key segment at `key`.
+fn key_text(data: &[u8], key: usize, quoted: bool, out: &mut [u8], at: usize) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    if key > data.len() {
+        return at;
+    }
+    let e: usize = tomlv1_text::segment_end(&data, key);
+    if e == 0 {
+        return at;
+    }
+    if quoted {
+        let q: usize = tomlv1_text::default_repr(&data, key, e, &mut out, at);
+        return q;
+    }
+    if data.len() > 9223372036854775807 || at > 4611686018427387904 {
+        return at;
+    }
+    let d: usize = tomlv1_text::decode(&data, key, e, tomlv1_scan::RULES_08, &mut out, at);
+    d
+}
+
+/// Writes the first `count` segments of the dotted key at `path`, joined by `.`.
+fn path_text(data: &[u8], path: usize, count: usize, out: &mut [u8], at: usize) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    let mut p: usize = path;
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && at <= w
+        invariant out.len() == old(out).len()
+        decreases count - i
+    {
+        if i > 0 {
+            w = tomlv1_text::put(&mut out, w, 46);
+        }
+        w = key_text(&data, p, false, &mut out, w);
+        if p > data.len() {
+            return w;
+        }
+        let e: usize = tomlv1_text::segment_end(&data, p);
+        let dot: usize = tomlv1_scan::ws_end(&data, e);
+        if e == 0 || dot >= data.len() {
+            return w;
+        }
+        p = tomlv1_scan::ws_end(&data, dot + 1);
+        i += 1;
+    }
+    w
+}
+
+pub fn put_kind(out: &mut [u8], at: usize, kind: u8) -> usize {
+    let mut w: usize = at;
+    if kind == tomlv1_tree::KIND_STRING {
+        w = text(&mut out, at, b"string");
+    } else if kind == tomlv1_tree::KIND_INTEGER {
+        w = text(&mut out, at, b"integer");
+    } else if kind == tomlv1_tree::KIND_FLOAT {
+        w = text(&mut out, at, b"float");
+    } else if kind == tomlv1_tree::KIND_BOOLEAN {
+        w = text(&mut out, at, b"boolean");
+    } else if kind == tomlv1_tree::KIND_DATETIME {
+        w = text(&mut out, at, b"datetime");
+    } else if kind == tomlv1_tree::KIND_ARRAY {
+        w = text(&mut out, at, b"array");
+    } else if kind == tomlv1_tree::KIND_INLINE {
+        w = text(&mut out, at, b"inline table");
+    } else if kind == tomlv1_tree::KIND_TABLES {
+        w = text(&mut out, at, b"array of tables");
+    } else {
+        w = text(&mut out, at, b"table");
+    }
+    w
+}
+
+/// What winnow calls the thing that is invalid.
+fn put_label(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_scan::CTX_KEY {
+        w = text(&mut out, at, b"key");
+    } else if c >= tomlv1_scan::CTX_HEADER && c <= tomlv1_scan::CTX_HEADER_END {
+        w = text(&mut out, at, b"table header");
+    } else if c == tomlv1_scan::CTX_BASIC {
+        w = text(&mut out, at, b"basic string");
+    } else if c == tomlv1_scan::CTX_LITERAL {
+        w = text(&mut out, at, b"literal string");
+    } else if c == tomlv1_scan::CTX_ML_BASIC {
+        w = text(&mut out, at, b"multiline basic string");
+    } else if c == tomlv1_scan::CTX_ML_LITERAL {
+        w = text(&mut out, at, b"multiline literal string");
+    } else if c == tomlv1_scan::CTX_ESCAPE {
+        w = text(&mut out, at, b"escape sequence");
+    } else if c == tomlv1_scan::CTX_HEX4 {
+        w = text(&mut out, at, b"unicode 4-digit hex code");
+    } else if c == tomlv1_scan::CTX_HEX8 {
+        w = text(&mut out, at, b"unicode 8-digit hex code");
+    } else {
+        w = put_value_label(&mut out, at, c);
+    }
+    w
+}
+
+fn put_value_label(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_scan::CTX_VALUE {
+        w = text(&mut out, at, b"string");
+    } else if c == tomlv1_scan::CTX_ARRAY {
+        w = text(&mut out, at, b"array");
+    } else if c == tomlv1_scan::CTX_INLINE {
+        w = text(&mut out, at, b"inline table");
+    } else if c >= tomlv1_scan::CTX_INTEGER && c <= tomlv1_scan::CTX_INTEGER_LEAD {
+        w = text(&mut out, at, b"integer");
+    } else if c == tomlv1_scan::CTX_HEX || c == tomlv1_scan::CTX_HEX_DIGIT {
+        w = text(&mut out, at, b"hexadecimal integer");
+    } else if c == tomlv1_scan::CTX_OCTAL || c == tomlv1_scan::CTX_OCTAL_DIGIT {
+        w = text(&mut out, at, b"octal integer");
+    } else if c == tomlv1_scan::CTX_BINARY || c == tomlv1_scan::CTX_BINARY_DIGIT {
+        w = text(&mut out, at, b"binary integer");
+    } else if c >= tomlv1_scan::CTX_FLOAT && c <= tomlv1_scan::CTX_FLOAT_LEAD {
+        w = text(&mut out, at, b"floating-point number");
+    } else if c == tomlv1_scan::CTX_DATE {
+        w = text(&mut out, at, b"date-time");
+    } else if c == tomlv1_scan::CTX_TIME {
+        w = text(&mut out, at, b"time");
+    } else {
+        w = text(&mut out, at, b"time offset");
+    }
+    w
+}
+
+/// What winnow expected instead; nothing for a context without an expectation.
+fn put_expected(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_scan::CTX_EQUALS {
+        w = text(&mut out, at, b"`.`, `=`");
+    } else if c == tomlv1_scan::CTX_LINE_END || c == tomlv1_scan::CTX_HEADER_END {
+        w = text(&mut out, at, b"newline, `#`");
+    } else if c == tomlv1_scan::CTX_HEADER_CLOSE {
+        w = text(&mut out, at, b"`.`, `]`");
+    } else if c == tomlv1_scan::CTX_HEADER_CLOSE2 {
+        w = text(&mut out, at, b"`.`, `]]`");
+    } else if c == tomlv1_scan::CTX_ESCAPE {
+        w = text(&mut out, at, b"`b`, `f`, `n`, `r`, `t`, `u`, `U`, `\\`, `\"`");
+    } else if c == tomlv1_scan::CTX_VALUE {
+        w = text(&mut out, at, b"`\"`, `'`");
+    } else if c == tomlv1_scan::CTX_ARRAY {
+        w = text(&mut out, at, b"`]`");
+    } else if c == tomlv1_scan::CTX_INLINE {
+        w = text(&mut out, at, b"`}`");
+    } else if c == tomlv1_scan::CTX_INTEGER_LEAD || c == tomlv1_scan::CTX_FLOAT_LEAD {
+        w = text(&mut out, at, b"leading digit");
+    } else if c == tomlv1_scan::CTX_FLOAT_DIGITS {
+        w = text(&mut out, at, b"digit, digit");
+    } else if c == tomlv1_scan::CTX_INTEGER_DIGIT || c == tomlv1_scan::CTX_HEX_DIGIT
+        || c == tomlv1_scan::CTX_OCTAL_DIGIT || c == tomlv1_scan::CTX_BINARY_DIGIT
+        || c == tomlv1_scan::CTX_FLOAT_DIGIT
+    {
+        w = text(&mut out, at, b"digit");
+    }
+    w
+}
+
+fn put_cause(data: &[u8], r: Report, out: &mut [u8], at: usize) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if r.cause == tomlv1_scan::CAUSE_RANGE {
+        w = text(&mut out, at, b"value is out of range");
+    } else if r.cause == tomlv1_scan::CAUSE_DEPTH {
+        w = text(&mut out, at, b"recursion limit exceeded");
+    } else if r.cause == tomlv1_scan::CAUSE_LARGE {
+        w = text(&mut out, at, b"number too large to fit in target type");
+    } else if r.cause == tomlv1_scan::CAUSE_SMALL {
+        w = text(&mut out, at, b"number too small to fit in target type");
+    } else if r.cause == tomlv1_scan::CAUSE_EXTEND {
+        w = text(&mut out, w, b"dotted key `");
+        w = path_text(&data, r.path, r.count, &mut out, w);
+        w = text(&mut out, w, b"` attempted to extend non-table type (");
+        w = put_kind(&mut out, w, r.kind);
+        w = text(&mut out, w, b")");
+    } else {
+        w = text(&mut out, w, b"duplicate key `");
+        w = key_text(&data, r.key, r.cause == tomlv1_scan::CAUSE_KEY_QUOTED_IN, &mut out, w);
+        w = text(&mut out, w, b"`");
+        if r.cause != tomlv1_scan::CAUSE_KEY {
+            if r.count == 0 {
+                w = text(&mut out, w, b" in document root");
+            } else {
+                w = text(&mut out, w, b" in table `");
+                w = path_text(&data, r.path, r.count, &mut out, w);
+                w = text(&mut out, w, b"`");
+            }
+        }
+    }
+    w
+}
+
+/// winnow's message: label, expectation and cause, one line each.
+fn put_message(data: &[u8], r: Report, out: &mut [u8], at: usize) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    let c: u8 = r.context;
+    let mut lines: bool = false;
+    if c != tomlv1_scan::CTX_NONE && c != tomlv1_scan::CTX_EQUALS && c != tomlv1_scan::CTX_LINE_END {
+        w = text(&mut out, w, b"invalid ");
+        w = put_label(&mut out, w, c);
+        lines = true;
+    }
+    let mut none: [u8; 1] = [0u8; 1];
+    let hint: usize = put_expected(&mut none, 0, c);
+    if hint > 0 {
+        if lines {
+            w = tomlv1_text::put(&mut out, w, 10);
+        }
+        w = text(&mut out, w, b"expected ");
+        w = put_expected(&mut out, w, c);
+        lines = true;
+    }
+    if r.cause != tomlv1_scan::CAUSE_NONE {
+        if lines {
+            w = tomlv1_text::put(&mut out, w, 10);
+        }
+        w = put_cause(&data, r, &mut out, w);
+    }
+    w
+}
+
+/// Whether a UTF-8 character starts at `i`, or the input ends there.
+fn boundary(data: &[u8], i: usize) -> bool {
+    i >= data.len() || data[i] < 128 || data[i] >= 192
+}
+
+/// The character that contains the byte at `at`; empty at the end of the input.
+fn char_span(data: &[u8], at: usize) -> Lexeme
+    requires at <= data.len()
+    ensures 0 <= result.end && result.end <= data.len()
+{
+    let mut e: usize = at;
+    if at < data.len() {
+        e = at + 1;
+    }
+    while e < data.len() && !boundary(&data, e)
+        invariant e <= data.len()
+        decreases data.len() - e
+    {
+        e += 1;
+    }
+    Lexeme { kind: 0, end: e }
+}
+
+fn char_start(data: &[u8], at: usize) -> usize
+    requires at <= data.len()
+    ensures result <= at
+{
+    let mut s: usize = at;
+    while s > 0 && !boundary(&data, s)
+        invariant s <= at && at <= data.len()
+        decreases s
+    {
+        s -= 1;
+    }
+    s
+}
+
+/// The offset after the last line feed in `data[..index]`, or 0.
+fn line_start(data: &[u8], index: usize) -> usize
+    requires index <= data.len()
+    ensures result <= index
+{
+    let mut i: usize = index;
+    while i > 0
+        invariant i <= index && index <= data.len()
+        decreases i
+    {
+        if data[i - 1] == 10 {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+fn line_stop(data: &[u8], start: usize) -> usize
+    requires start <= data.len()
+    ensures start <= result && result <= data.len()
+{
+    let mut i: usize = start;
+    while i < data.len()
+        invariant start <= i && i <= data.len()
+        decreases data.len() - i
+    {
+        if data[i] == 10 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// How many line feeds (`feeds`) or characters `data[start..end]` holds.
+fn count(data: &[u8], start: usize, end: usize, feeds: bool) -> usize
+    requires start <= end && end <= data.len()
+    ensures result <= end - start
+{
+    let mut n: usize = 0;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len() && n <= i - start
+        decreases end - i
+    {
+        if feeds {
+            if data[i] == 10 {
+                n += 1;
+            }
+        } else if boundary(&data, i) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// `translate_position`: the column of `at` in the line that starts at `start`,
+/// from 0. toml_edit counts characters up to and including the one at `at`,
+/// and bytes when that slice ends inside a character.
+fn column_of(data: &[u8], start: usize, index: usize) -> usize
+    requires start <= index && index < data.len()
+    ensures result <= data.len()
+{
+    if !boundary(&data, index + 1) {
+        return index - start;
+    }
+    let n: usize = count(&data, start, index + 1, false);
+    if n > 0 { n - 1 } else { 0 }
+}
+
+pub fn display(data: &[u8], report: Report, out: &mut [u8]) -> usize {
+    let at: usize = if report.at <= data.len() { report.at } else { data.len() };
+    let from: usize = char_start(&data, at);
+    let wide: usize = char_span(&data, at).end;
+    let mut w: usize = frame(&data, from, wide, &mut out);
+    w = put_message(&data, report, &mut out, w);
+    w = tomlv1_text::put(&mut out, w, 10);
+    w
+}
+
+pub fn frame(data: &[u8], from: usize, to: usize, out: &mut [u8]) -> usize {
+    // At the end of the input the position is one past the last byte.
+    let past: usize = if from == data.len() && from > 0 { 1 } else { 0 };
+    let index: usize = from - past;
+    let start: usize = line_start(&data, index);
+    let mut column: usize = 0;
+    if index < data.len() {
+        column = column_of(&data, start, index);
+    }
+    let shown: usize = if column <= 18446744073709551600 { column + past } else { column };
+    let line: usize = count(&data, 0, start, true);
+    let label: usize = if line <= 18446744073709551600 { line + 1 } else { line };
+    let gutter: usize = digit_count(label);
+    let stop: usize = line_stop(&data, start);
+    let mut w: usize = text(&mut out, 0, b"TOML parse error at line ");
+    w = number(&mut out, w, label);
+    w = text(&mut out, w, b", column ");
+    w = number(&mut out, w, if shown <= 18446744073709551600 { shown + 1 } else { shown });
+    w = text(&mut out, w, b"\n");
+    w = fill(&mut out, w, 32, gutter + 1);
+    w = text(&mut out, w, b"|\n");
+    w = number(&mut out, w, label);
+    w = text(&mut out, w, b" | ");
+    w = span(&data, start, stop, &mut out, w);
+    w = text(&mut out, w, b"\n");
+    w = fill(&mut out, w, 32, gutter + 1);
+    w = text(&mut out, w, b"|");
+    w = fill(&mut out, w, 32, if shown <= 18446744073709551600 { shown + 1 } else { shown });
+    w = fill(&mut out, w, 94, carets(to, from, stop - start, shown));
+    w = text(&mut out, w, b"\n");
+    w
+}
+
+/// How many carets stand under the character: its bytes, but not beyond the
+/// line's bytes after the column, and at least one.
+fn carets(end: usize, start: usize, line: usize, column: usize) -> usize {
+    let n: usize = if end > start { end - start } else { 0 };
+    let left: usize = if line > column { line - column } else { 0 };
+    let k: usize = if n < left { n } else { left };
+    if k > 1 { k } else { 1 }
+}
+
+pub fn display_vec(data: &[u8], report: Report, out: &mut Vec<u8>) -> bool {
+    let mut none: [u8; 1] = [0u8; 1];
+    let need: usize = display(&data, report, &mut none);
+    let base: usize = out.len();
+    let grown: bool = tomlv1_text::grow(&mut out, need);
+    let now: usize = out.len();
+    if !grown || now < base || now - base != need {
+        return false;
+    }
+    let wrote: usize = display(&data, report, &mut out[base..now]);
+    wrote == need && out.len() >= 25
+}

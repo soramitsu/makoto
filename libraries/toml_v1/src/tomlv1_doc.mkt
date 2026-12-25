@@ -1,0 +1,1117 @@
+use tomlv1_scan::Lexeme;
+
+/// A dotted key: where its first and last segments stand, how many there are,
+/// and the offset after it and its trailing blanks (0: refused).
+#[derive(Copy)]
+struct Key {
+    first: usize,
+    count: usize,
+    last: usize,
+    last_end: usize,
+    end: usize,
+}
+
+/// A value: its node, and the offset after it (0: refused).
+#[derive(Copy)]
+struct Placed {
+    node: usize,
+    end: usize,
+}
+
+/// What comes before a value: the value's offset, or the offset past the bracket
+/// that closes the array or table (both 0: refused), and the pair's key.
+#[derive(Copy)]
+struct Step {
+    value: usize,
+    close: usize,
+    key: Key,
+}
+
+/// The table that key lines go to, and the header that named it.
+#[derive(Copy)]
+struct State {
+    table: usize,
+    path: usize,
+    count: usize,
+    /// `RULES_TREE`: the conflict of an open `[[header]]`, which the crate
+    /// reports when that table ends (cause, kind and key of a `Report`).
+    owed: u8,
+    owed_kind: u8,
+    owed_key: usize,
+}
+
+const NO_KEY: Key = Key { first: 0, count: 0, last: 0, last_end: 0, end: 0 };
+const ROOT_STATE: State = State { table: 0, path: 0, count: 0, owed: 0, owed_kind: 0, owed_key: 0 };
+const NOT_PLACED: Placed = Placed { node: 0, end: 0 };
+
+/// `descend` found no table; the report says why.
+const NOWHERE: usize = 18446744073709551615;
+
+/// Who follows a path: a header, a dotted key of a line, one of an inline table.
+const BY_HEADER: u8 = 0;
+const BY_LINE: u8 = 1;
+const BY_INLINE: u8 = 2;
+
+fn refuse(report: &mut Report, at: usize, context: u8, cause: u8, soft: bool) {
+    report.status = tomlv1_scan::STATUS_REFUSED;
+    report.at = at;
+    report.context = context;
+    report.cause = cause;
+    report.soft = soft;
+}
+
+/// A refusal that names a key, a path of `count` segments, or both.
+fn refuse_key(report: &mut Report, at: usize, cause: u8, kind: u8, key: usize, path: usize, count: usize) {
+    refuse(&mut report, at, tomlv1_scan::CTX_NONE, cause, false);
+    report.kind = kind;
+    report.key = key;
+    report.path = path;
+    report.count = count;
+}
+
+/// For states that no input reaches.
+fn broken(report: &mut Report) {
+    report.status = tomlv1_scan::STATUS_NODES;
+    report.soft = false;
+}
+
+fn copy_of(r: &Report) -> Report {
+    Report {
+        used: r.used, status: r.status, soft: r.soft, at: r.at, context: r.context, cause: r.cause,
+        kind: r.kind, key: r.key, path: r.path, count: r.count,
+    }
+}
+
+/// Makes `report` the refusal `from`; the count of nodes stays.
+fn restore(report: &mut Report, from: Report) {
+    report.status = from.status;
+    report.at = from.at;
+    report.soft = false;
+    report.context = from.context;
+    report.cause = from.cause;
+    report.kind = from.kind;
+    report.key = from.key;
+    report.path = from.path;
+    report.count = from.count;
+}
+
+fn is_marked(n: Node, mark: u8) -> bool {
+    if mark == tomlv1_tree::MARK_IMPLICIT { n.marks % 2 == 1 } else { n.marks >= 2 }
+}
+
+fn new_node(kind: u8, marks: u8, key: usize, key_end: usize, start: usize, end: usize) -> Node {
+    Node { kind: kind, marks: marks, key: key, key_end: key_end, start: start, end: end, first: 0, last: 0, next: 0 }
+}
+
+fn set_end(nodes: &mut [Node], n: usize, end: usize)
+    ensures nodes.len() == old(nodes).len()
+{
+    if n < nodes.len() {
+        let mut x: Node = nodes[n];
+        x.end = end;
+        nodes[n] = x;
+    }
+}
+
+fn set_marks(nodes: &mut [Node], n: usize, marks: u8)
+    ensures nodes.len() == old(nodes).len()
+{
+    if n < nodes.len() {
+        let mut x: Node = nodes[n];
+        x.marks = marks;
+        nodes[n] = x;
+    }
+}
+
+fn set_key(nodes: &mut [Node], n: usize, key: usize, key_end: usize)
+    ensures nodes.len() == old(nodes).len()
+{
+    if n < nodes.len() {
+        let mut x: Node = nodes[n];
+        x.key = key;
+        x.key_end = key_end;
+        nodes[n] = x;
+    }
+}
+
+/// The end of the simple key at `pos`.
+fn segment(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && tomlv1_scan::text_run(data@, pos as int, result as int))
+{
+    if pos >= data.len() {
+        refuse(&mut report, pos, tomlv1_scan::CTX_KEY, tomlv1_scan::CAUSE_NONE, true);
+        return 0;
+    }
+    if data[pos] == 34 {
+        let e: usize = tomlv1_scan::basic_end(&data, pos, rules, &mut report);
+        return e;
+    }
+    if data[pos] == 39 {
+        let e: usize = tomlv1_scan::literal_end(&data, pos, &mut report);
+        return e;
+    }
+    let b: usize = tomlv1_scan::bare_end(&data, pos);
+    if b == pos {
+        refuse(&mut report, pos, tomlv1_scan::CTX_KEY, tomlv1_scan::CAUSE_NONE, true);
+        return 0;
+    }
+    b
+}
+
+/// The key, unless it has more segments than the crate allows.
+fn limited(k: Key, pos: usize, rules: u8, report: &mut Report) -> Key
+    ensures result.end == 0 || (result.end == k.end && result.first == k.first && result.last == k.last
+        && result.last_end == k.last_end)
+{
+    let most: usize = if rules != tomlv1_scan::RULES_08 { 80 } else { 79 };
+    if k.count > most {
+        refuse(&mut report, pos, tomlv1_scan::CTX_NONE, tomlv1_scan::CAUSE_DEPTH, true);
+        return NO_KEY;
+    }
+    k
+}
+
+/// The dotted key at `pos`, with the blanks around it.
+fn key_at(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> Key
+    requires pos <= data.len()
+    ensures result.end == 0 || (pos < result.end && result.end <= data.len()
+        && tomlv1_scan::text_run(data@, pos as int, result.end as int)
+        && result.first <= data.len() && result.last < result.last_end && result.last_end <= data.len())
+{
+    let mut p: usize = pos;
+    let mut first: usize = pos;
+    let mut last: usize = pos;
+    let mut last_end: usize = pos;
+    let mut end: usize = pos;
+    let mut count: usize = 0;
+    proof {
+        doc_empty(data, pos as int);
+    }
+    while p <= data.len()
+        invariant pos <= p && p <= data.len() && count <= p && first <= data.len()
+        invariant tomlv1_scan::text_run(data, pos as int, p as int)
+        invariant count > 0 ==> pos < end && end <= data.len() && last < last_end && last_end <= data.len()
+        invariant count > 0 ==> tomlv1_scan::text_run(data, pos as int, end as int)
+        decreases data.len() - p
+    {
+        let s: usize = tomlv1_scan::ws_end(&data, p);
+        let e: usize = segment(&data, s, rules, &mut report);
+        if e == 0 {
+            if count == 0 || !report.soft {
+                return NO_KEY;
+            }
+            // winnow gives the dot back: the key ends before it.
+            let k: Key = limited(Key { first: first, count: count, last: last, last_end: last_end, end: end }, pos, rules, &mut report);
+            return k;
+        }
+        let w: usize = tomlv1_scan::ws_end(&data, e);
+        proof {
+            doc_join(data, pos as int, p as int, s as int);
+            doc_join(data, pos as int, s as int, e as int);
+            doc_join(data, pos as int, e as int, w as int);
+        }
+        if count == 0 {
+            first = s;
+        }
+        count += 1;
+        last = s;
+        last_end = e;
+        end = w;
+        if w >= data.len() || data[w] != 46 {
+            let k: Key = limited(Key { first: first, count: count, last: last, last_end: last_end, end: end }, pos, rules, &mut report);
+            return k;
+        }
+        proof {
+            doc_push(data, pos as int, w as int);
+        }
+        p = w + 1;
+    }
+    NO_KEY
+}
+
+/// The segment after the one that ends at `e`, or 0.
+fn next_segment(data: &[u8], e: usize) -> usize
+    requires e <= data.len()
+    ensures result <= data.len()
+{
+    let w: usize = tomlv1_scan::ws_end(&data, e);
+    if w >= data.len() || data[w] != 46 {
+        return 0;
+    }
+    tomlv1_scan::ws_end(&data, w + 1)
+}
+
+/// One step of `descend`: the table that the existing node `c` gives, or `NOWHERE`.
+fn enter(c: usize, mode: u8, rules: u8, at: usize, key: usize, path: usize, count: usize, nodes: &mut [Node], report: &mut Report) -> usize
+    ensures nodes.len() == old(nodes).len()
+{
+    let n: Node = tomlv1_tree::node_at(&nodes, c);
+    if n.kind == tomlv1_tree::KIND_TABLES && mode != BY_INLINE {
+        if n.last == 0 {
+            broken(&mut report);
+            return NOWHERE;
+        }
+        return n.last;
+    }
+    let wanted: u8 = if mode == BY_INLINE { tomlv1_tree::KIND_INLINE } else { tomlv1_tree::KIND_TABLE };
+    if n.kind != wanted {
+        refuse_key(&mut report, at, tomlv1_scan::CAUSE_EXTEND, n.kind, key, path, count);
+        return NOWHERE;
+    }
+    if mode != BY_HEADER {
+        if !is_marked(n, tomlv1_tree::MARK_IMPLICIT) {
+            refuse_key(&mut report, at, tomlv1_scan::CAUSE_KEY, 0, key, 0, 0);
+            return NOWHERE;
+        }
+        // toml 1.1.8 only: the table now counts as made by a dotted key.
+        if rules != tomlv1_scan::RULES_08 {
+            set_marks(&mut nodes, c, 3);
+        }
+    }
+    c
+}
+
+/// The table that all segments of `key` but the last name, from `from` on;
+/// missing tables are made. `NOWHERE` when the path is refused at `at`.
+fn descend(data: &[u8], from: usize, key: Key, mode: u8, rules: u8, at: usize, nodes: &mut [Node], report: &mut Report) -> usize
+    requires key.first <= data.len()
+    ensures nodes.len() == old(nodes).len()
+{
+    let mut table: usize = from;
+    let mut p: usize = key.first;
+    let mut i: usize = 1;
+    while i < key.count
+        invariant p <= data.len() && 1 <= i
+        invariant nodes.len() == old(nodes).len()
+        decreases key.count - i
+    {
+        let e: usize = tomlv1_text::segment_end(&data, p);
+        if e == 0 {
+            broken(&mut report);
+            return NOWHERE;
+        }
+        let c: usize = tomlv1_tree::child(&data, &nodes, table, p, e);
+        if c == 0 {
+            let kind: u8 = if mode == BY_INLINE { tomlv1_tree::KIND_INLINE } else { tomlv1_tree::KIND_TABLE };
+            let marks: u8 = if mode == BY_HEADER { 1 } else { 3 };
+            let n: usize = tomlv1_tree::add(&mut nodes, &mut report, new_node(kind, marks, p, e, 0, 0));
+            if n == 0 {
+                return NOWHERE;
+            }
+            tomlv1_tree::link(&mut nodes, table, n);
+            table = n;
+        } else {
+            let t: usize = enter(c, mode, rules, at, p, key.first, i, &mut nodes, &mut report);
+            if t == NOWHERE {
+                return NOWHERE;
+            }
+            table = t;
+        }
+        p = next_segment(&data, e);
+        i += 1;
+    }
+    table
+}
+
+/// Puts node `value` under `key`, seen from `from`. `path` and `count` are the
+/// open header's, for the message.
+fn insert(data: &[u8], from: usize, key: Key, value: usize, mode: u8, rules: u8, at: usize, state: State, nodes: &mut [Node], report: &mut Report) -> bool
+    requires key.first <= data.len() && key.last < key.last_end && key.last_end <= data.len()
+    ensures nodes.len() == old(nodes).len()
+{
+    let table: usize = descend(&data, from, key, mode, rules, at, &mut nodes, &mut report);
+    if table == NOWHERE {
+        return false;
+    }
+    let t: Node = tomlv1_tree::node_at(&nodes, table);
+    let plain: bool = key.count == 1;
+    let mut mixed: bool = is_marked(t, tomlv1_tree::MARK_DOTTED) == plain;
+    if rules != tomlv1_scan::RULES_08 && mode == BY_LINE {
+        mixed = !plain && !is_marked(t, tomlv1_tree::MARK_IMPLICIT);
+    }
+    if mixed {
+        refuse_key(&mut report, at, tomlv1_scan::CAUSE_KEY, 0, key.last, 0, 0);
+        return false;
+    }
+    if tomlv1_tree::child(&data, &nodes, table, key.last, key.last_end) != 0 {
+        let cause: u8 = if mode == BY_LINE { tomlv1_scan::CAUSE_KEY_IN } else { tomlv1_scan::CAUSE_KEY };
+        refuse_key(&mut report, at, cause, 0, key.last, state.path, state.count);
+        return false;
+    }
+    set_key(&mut nodes, value, key.last, key.last_end);
+    tomlv1_tree::link(&mut nodes, table, value);
+    true
+}
+
+/// Whether the ASCII word `word` stands at `pos`.
+fn word_at(data: &[u8], pos: usize, word: &[u8]) -> bool
+    requires pos <= data.len()
+    ensures result ==> data.len() - pos >= word.len()
+        && tomlv1_scan::text_run(data@, pos as int, pos + word.len())
+{
+    if data.len() - pos < word.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    proof {
+        doc_empty(data, pos as int);
+    }
+    while k < word.len()
+        invariant k <= word.len() && word.len() <= data.len() - pos && pos <= data.len()
+        invariant tomlv1_scan::text_run(data, pos as int, pos + k)
+        decreases word.len() - k
+    {
+        let b: u8 = data[pos + k];
+        if b != word[k] || b < 97 || b > 122 {
+            return false;
+        }
+        proof {
+            doc_push(data, pos as int, pos + k);
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The kind and end of the value at `pos` that is no array or table; the kinds
+/// of a `Lexeme` and of a `Node` agree on numbers and dates.
+fn scalar(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> Lexeme
+    requires pos < data.len()
+    ensures result.end == 0 || (pos < result.end && result.end <= data.len()
+        && (rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data@, pos as int, result.end as int)))
+{
+    let b: u8 = data[pos];
+    if rules == tomlv1_scan::RULES_TREE && b != 34 && b != 39 {
+        let t: Lexeme = tomlv1_fault::scalar(&data, pos);
+        if t.end == 0 {
+            refuse(&mut report, pos, tomlv1_scan::CTX_VALUE, tomlv1_scan::CAUSE_NONE, false);
+            return Lexeme { kind: tomlv1_scan::LEX_REFUSED, end: 0 };
+        }
+        return t;
+    }
+    let mut context: u8 = tomlv1_scan::CTX_VALUE;
+    let mut soft: bool = true;
+    if b == 34 || b == 39 {
+        let e: usize = tomlv1_scan::string_end(&data, pos, rules, &mut report);
+        return Lexeme { kind: tomlv1_tree::KIND_STRING, end: e };
+    }
+    let n: Lexeme = tomlv1_scan::number(&data, pos, rules, &mut report);
+    if n.kind == tomlv1_scan::LEX_REFUSED {
+        return Lexeme { kind: n.kind, end: 0 };
+    }
+    if n.kind != tomlv1_scan::LEX_NONE {
+        return n;
+    }
+    if b == 116 {
+        if word_at(&data, pos, b"true") {
+            return Lexeme { kind: tomlv1_tree::KIND_BOOLEAN, end: pos + 4 };
+        }
+        soft = false;
+    } else if b == 102 {
+        if word_at(&data, pos, b"false") {
+            return Lexeme { kind: tomlv1_tree::KIND_BOOLEAN, end: pos + 5 };
+        }
+        soft = false;
+    } else if b == 105 || b == 110 {
+        if tomlv1_scan::special_ahead(&data, pos) {
+            return Lexeme { kind: tomlv1_tree::KIND_FLOAT, end: pos + 3 };
+        }
+    } else if b == 95 {
+        context = tomlv1_scan::CTX_INTEGER_LEAD;
+    } else if b == 46 {
+        context = tomlv1_scan::CTX_FLOAT_LEAD;
+    }
+    refuse(&mut report, pos, context, tomlv1_scan::CAUSE_NONE, soft);
+    Lexeme { kind: tomlv1_scan::LEX_REFUSED, end: 0 }
+}
+
+/// `scalar` with a node for it.
+fn scalar_at(data: &[u8], pos: usize, rules: u8, nodes: &mut [Node], report: &mut Report) -> Placed
+    requires pos < data.len()
+    ensures result.end <= data.len()
+    ensures result.end == 0 || (pos < result.end
+        && (rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data@, pos as int, result.end as int)))
+    ensures nodes.len() == old(nodes).len()
+{
+    let s: Lexeme = scalar(&data, pos, rules, &mut report);
+    if s.end == 0 {
+        return NOT_PLACED;
+    }
+    let n: usize = tomlv1_tree::add(&mut nodes, &mut report, new_node(s.kind, 0, 0, 0, pos, s.end));
+    if n == 0 {
+        return NOT_PLACED;
+    }
+    Placed { node: n, end: s.end }
+}
+
+/// The space inside an inline table: blanks in TOML 1.0, line breaks and
+/// comments too in TOML 1.1.
+fn gap_end(data: &[u8], p: usize, rules: u8, report: &mut Report) -> usize
+    requires 0 < p && p <= data.len()
+    ensures result == 0 || (p <= result && result <= data.len()
+        && tomlv1_scan::text_run(data@, p as int, result as int))
+{
+    if rules != tomlv1_scan::RULES_08 {
+        let t: usize = tomlv1_scan::trivia_end(&data, p, &mut report);
+        return t;
+    }
+    tomlv1_scan::ws_end(&data, p)
+}
+
+fn step(value: usize, close: usize, key: Key) -> Step
+    ensures result.value == value && result.close == close
+{
+    Step { value: value, close: close, key: key }
+}
+
+/// Inside an array, up to the next value or past the closing `]`.
+fn before_element(data: &[u8], p: usize, report: &mut Report) -> Step
+    requires 0 < p && p <= data.len()
+    ensures result.value == 0 || (p <= result.value && result.value <= data.len()
+        && tomlv1_scan::text_run(data@, p as int, result.value as int))
+    ensures result.close == 0 || (p < result.close && result.close <= data.len()
+        && tomlv1_scan::text_run(data@, p as int, result.close as int))
+{
+    let q: usize = tomlv1_scan::trivia_end(&data, p, &mut report);
+    if q == 0 {
+        report.soft = false;
+        return step(0, 0, NO_KEY);
+    }
+    if q < data.len() && data[q] == 93 {
+        proof {
+            doc_push(data, p as int, q as int);
+        }
+        return step(0, q + 1, NO_KEY);
+    }
+    step(q, 0, NO_KEY)
+}
+
+/// After an array's value: the space and the `,` or `]`, past which the result
+/// is. `start` is where the value was looked for: a backtracking error leaves
+/// the array looking for its `]` there.
+fn after_element(data: &[u8], start: usize, v: Placed, node: usize, nodes: &mut [Node], report: &mut Report) -> usize
+    requires v.end <= data.len()
+    ensures result == 0 || (0 < v.end && v.end < result && result <= data.len()
+        && tomlv1_scan::text_run(data@, v.end as int, result as int))
+    ensures nodes.len() == old(nodes).len()
+{
+    if v.end == 0 {
+        if report.soft {
+            refuse(&mut report, start, tomlv1_scan::CTX_ARRAY, tomlv1_scan::CAUSE_NONE, false);
+        }
+        return 0;
+    }
+    let r: usize = tomlv1_scan::trivia_end(&data, v.end, &mut report);
+    if r == 0 {
+        refuse(&mut report, start, tomlv1_scan::CTX_ARRAY, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    tomlv1_tree::link(&mut nodes, node, v.node);
+    if r >= data.len() || (data[r] != 44 && data[r] != 93) {
+        refuse(&mut report, r, tomlv1_scan::CTX_ARRAY, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    proof {
+        doc_push(data, v.end as int, r as int);
+    }
+    r + 1
+}
+
+/// The end of an inline table without its `}`: the first duplicate key, or `}`
+/// missing at `at`. toml_edit builds the table after it has read all pairs, so
+/// a duplicate gives way to a later error inside the pairs; `pending` keeps it.
+fn close_inline(at: usize, pending: &Report, report: &mut Report) {
+    if pending.status != tomlv1_scan::STATUS_OK {
+        let r: Report = copy_of(&pending);
+        restore(&mut report, r);
+    } else {
+        refuse(&mut report, at, tomlv1_scan::CTX_INLINE, tomlv1_scan::CAUSE_NONE, false);
+    }
+}
+
+/// `=` and the space around it: the offset of the value.
+fn assign_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && tomlv1_scan::text_run(data@, pos as int, result as int))
+{
+    let q: usize = gap_end(&data, pos, rules, &mut report);
+    if q == 0 {
+        return 0;
+    }
+    if q >= data.len() || data[q] != 61 {
+        refuse(&mut report, q, tomlv1_scan::CTX_EQUALS, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    let s: usize = gap_end(&data, q + 1, rules, &mut report);
+    if s == 0 {
+        return 0;
+    }
+    proof {
+        doc_push(data, pos as int, q as int);
+        doc_join(data, pos as int, q + 1, s as int);
+    }
+    s
+}
+
+/// Inside an inline table, up to the next value or past the closing `}`.
+/// `comma` is where the comma before this pair stands, 0 for the first pair.
+fn before_pair(data: &[u8], p: usize, rules: u8, comma: usize, pending: &Report, report: &mut Report) -> Step
+    requires 0 < p && p <= data.len()
+    ensures result.value == 0 || (p <= result.value && result.value <= data.len()
+        && tomlv1_scan::text_run(data@, p as int, result.value as int))
+    ensures result.close == 0 || (p < result.close && result.close <= data.len()
+        && tomlv1_scan::text_run(data@, p as int, result.close as int))
+{
+    let k: usize = gap_end(&data, p, rules, &mut report);
+    if k == 0 {
+        return step(0, 0, NO_KEY);
+    }
+    if k < data.len() && data[k] == 125 && (comma == 0 || rules != tomlv1_scan::RULES_08) {
+        if pending.status != tomlv1_scan::STATUS_OK {
+            close_inline(k, &pending, &mut report);
+            return step(0, 0, NO_KEY);
+        }
+        proof {
+            doc_push(data, p as int, k as int);
+        }
+        return step(0, k + 1, NO_KEY);
+    }
+    let key: Key = key_at(&data, k, rules, &mut report);
+    if key.end == 0 {
+        if rules == tomlv1_scan::RULES_TREE {
+            report.soft = false;
+        } else if report.soft {
+            close_inline(if comma == 0 { k } else { comma }, &pending, &mut report);
+        }
+        return step(0, 0, NO_KEY);
+    }
+    let s: usize = assign_end(&data, key.end, rules, &mut report);
+    if s == 0 {
+        return step(0, 0, NO_KEY);
+    }
+    proof {
+        doc_join(data, p as int, k as int, key.end as int);
+        doc_join(data, p as int, key.end as int, s as int);
+    }
+    step(s, 0, key)
+}
+
+/// Puts a pair into the inline table `node`; a duplicate goes to `pending`.
+/// False when the parse cannot go on.
+fn keep_pair(data: &[u8], key: Key, value: usize, node: usize, rules: u8, open: usize, pending: &mut Report, nodes: &mut [Node], report: &mut Report) -> bool
+    ensures nodes.len() == old(nodes).len()
+{
+    if pending.status != tomlv1_scan::STATUS_OK {
+        return true;
+    }
+    if key.first > data.len() || key.last >= key.last_end || key.last_end > data.len() {
+        broken(&mut report);
+        return false;
+    }
+    let ok: bool = insert(&data, node, key, value, BY_INLINE, rules, open, ROOT_STATE, &mut nodes, &mut report);
+    if ok {
+        return true;
+    }
+    if report.status != tomlv1_scan::STATUS_REFUSED {
+        return false;
+    }
+    if rules == tomlv1_scan::RULES_TREE {
+        return false;
+    }
+    let r: Report = copy_of(&report);
+    restore(&mut pending, r);
+    true
+}
+
+/// After an inline table's value: the space and the `,` or `}`, past which the
+/// result is. `open` is the offset after the table's `{`.
+fn after_pair(data: &[u8], key: Key, v: Placed, node: usize, rules: u8, open: usize, pending: &mut Report, nodes: &mut [Node], report: &mut Report) -> usize
+    requires v.end <= data.len()
+    ensures result == 0 || (0 < v.end && v.end < result && result <= data.len()
+        && tomlv1_scan::text_run(data@, v.end as int, result as int))
+    ensures nodes.len() == old(nodes).len()
+{
+    if v.end == 0 {
+        report.soft = false;
+        return 0;
+    }
+    let w: usize = gap_end(&data, v.end, rules, &mut report);
+    if w == 0 {
+        return 0;
+    }
+    let kept: bool = keep_pair(&data, key, v.node, node, rules, open, &mut pending, &mut nodes, &mut report);
+    if !kept {
+        return 0;
+    }
+    if w < data.len() && (data[w] == 44 || (data[w] == 125 && pending.status == tomlv1_scan::STATUS_OK)) {
+        proof {
+            doc_push(data, v.end as int, w as int);
+        }
+        return w + 1;
+    }
+    close_inline(w, &pending, &mut report);
+    0
+}
+
+/// The value at `pos`. `room` is how many more arrays and inline tables may open.
+fn value_at(data: &[u8], pos: usize, rules: u8, room: usize, nodes: &mut [Node], report: &mut Report) -> Placed
+    requires 0 < pos && pos <= data.len()
+    ensures result.end <= data.len()
+    ensures result.end == 0 || (pos < result.end
+        && (rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data@, pos as int, result.end as int)))
+    ensures nodes.len() == old(nodes).len()
+    decreases room
+{
+    if pos >= data.len() {
+        refuse(&mut report, pos, tomlv1_scan::CTX_NONE, tomlv1_scan::CAUSE_NONE, true);
+        return NOT_PLACED;
+    }
+    if data[pos] != 91 && data[pos] != 123 {
+        let f: Placed = scalar_at(&data, pos, rules, &mut nodes, &mut report);
+        return f;
+    }
+    if room == 0 {
+        refuse(&mut report, pos, tomlv1_scan::CTX_NONE, tomlv1_scan::CAUSE_DEPTH, false);
+        return NOT_PLACED;
+    }
+    let array: bool = data[pos] == 91;
+    let kind: u8 = if array { tomlv1_tree::KIND_ARRAY } else { tomlv1_tree::KIND_INLINE };
+    let n: usize = tomlv1_tree::add(&mut nodes, &mut report, new_node(kind, 0, 0, 0, pos, pos));
+    if n == 0 {
+        return NOT_PLACED;
+    }
+    let mut pending: Report = tomlv1_scan::BLANK_REPORT;
+    let mut comma: usize = 0;
+    let mut p: usize = pos + 1;
+    proof {
+        doc_empty(data, pos as int);
+        doc_push(data, pos as int, pos as int);
+    }
+    while p <= data.len()
+        invariant 0 < pos && pos < p && p <= data.len() && room > 0
+        invariant rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data, pos as int, p as int)
+        invariant nodes.len() == old(nodes).len()
+        decreases data.len() - p
+    {
+        let mut s: Step = step(0, 0, NO_KEY);
+        if array {
+            s = before_element(&data, p, &mut report);
+        } else {
+            s = before_pair(&data, p, rules, comma, &pending, &mut report);
+        }
+        if s.close != 0 {
+            proof {
+                if rules != tomlv1_scan::RULES_TREE {
+                    doc_join(data, pos as int, p as int, s.close as int);
+                }
+            }
+            set_end(&mut nodes, n, s.close);
+            return Placed { node: n, end: s.close };
+        }
+        if s.value == 0 {
+            return NOT_PLACED;
+        }
+        let v: Placed = value_at(&data, s.value, rules, room - 1, &mut nodes, &mut report);
+        let mut r: usize = 0;
+        if array {
+            r = after_element(&data, s.value, v, n, &mut nodes, &mut report);
+        } else {
+            r = after_pair(&data, s.key, v, n, rules, pos + 1, &mut pending, &mut nodes, &mut report);
+        }
+        if r == 0 {
+            return NOT_PLACED;
+        }
+        proof {
+            doc_order(data, pos as int, p as int, s.value as int, v.end as int, r as int);
+            if rules != tomlv1_scan::RULES_TREE {
+                doc_chain(data, pos as int, p as int, s.value as int, v.end as int, r as int);
+            }
+        }
+        if data[r - 1] != 44 {
+            set_end(&mut nodes, n, r);
+            return Placed { node: n, end: r };
+        }
+        comma = r - 1;
+        p = r;
+    }
+    NOT_PLACED
+}
+
+/// The rest of a line: blanks, a comment, and the line break or the end.
+fn line_end(data: &[u8], pos: usize, context: u8, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos <= result && result <= data.len()
+        && tomlv1_scan::text_run(data@, pos as int, result as int))
+{
+    let w: usize = tomlv1_scan::ws_end(&data, pos);
+    let mut c: usize = w;
+    proof {
+        doc_empty(data, w as int);
+    }
+    if w < data.len() && data[w] == 35 {
+        c = tomlv1_scan::comment_end(&data, w);
+    }
+    proof {
+        doc_join(data, pos as int, w as int, c as int);
+    }
+    if c >= data.len() {
+        return c;
+    }
+    let n: usize = tomlv1_scan::newline_end(&data, c);
+    if n == 0 {
+        refuse(&mut report, c, context, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    proof {
+        doc_join(data, pos as int, c as int, n as int);
+    }
+    n
+}
+
+/// A header was refused, `[[header]]` when `many`. Under `RULES_TREE` the latter is kept for
+/// the end of its table, whose lines go to a table apart; false when it stands.
+fn owe(many: bool, rules: u8, state: &mut State, nodes: &mut [Node], report: &mut Report) -> bool
+    ensures nodes.len() == old(nodes).len()
+{
+    if !many || rules != tomlv1_scan::RULES_TREE || report.status != tomlv1_scan::STATUS_REFUSED {
+        return false;
+    }
+    state.owed = report.cause;
+    state.owed_kind = report.kind;
+    state.owed_key = report.key;
+    report.status = tomlv1_scan::STATUS_OK;
+    let table: usize = tomlv1_tree::add(&mut nodes, &mut report, new_node(tomlv1_tree::KIND_TABLE, 0, 0, 0, 0, 0));
+    state.table = table;
+    table != 0
+}
+
+/// Whether a kept refusal is due, now that its table has ended.
+fn due(state: &State, at: usize, report: &mut Report) -> bool {
+    if state.owed == tomlv1_scan::CAUSE_NONE {
+        return false;
+    }
+    refuse_key(&mut report, at, state.owed, state.owed_kind, state.owed_key, 0, 0);
+    true
+}
+
+/// Opens the table of a header whose key is `key`; false when it is refused.
+fn open_table(data: &[u8], at: usize, key: Key, many: bool, rules: u8, state: &mut State, nodes: &mut [Node], report: &mut Report) -> bool
+    requires key.first <= data.len() && key.last < key.last_end && key.last_end <= data.len()
+    ensures nodes.len() == old(nodes).len()
+{
+    let parent: usize = descend(&data, 0, key, BY_HEADER, rules, at, &mut nodes, &mut report);
+    if parent == NOWHERE {
+        let kept: bool = owe(many, rules, &mut state, &mut nodes, &mut report);
+        return kept;
+    }
+    let mut entry: usize = tomlv1_tree::child(&data, &nodes, parent, key.last, key.last_end);
+    let was: Node = tomlv1_tree::node_at(&nodes, entry);
+    let fits: bool = if many { was.kind == tomlv1_tree::KIND_TABLES } else {
+        was.kind == tomlv1_tree::KIND_TABLE && is_marked(was, tomlv1_tree::MARK_IMPLICIT)
+            && !is_marked(was, tomlv1_tree::MARK_DOTTED)
+    };
+    if entry != 0 && !fits {
+        let above: usize = if key.count > 0 { key.count - 1 } else { 0 };
+        refuse_key(&mut report, at, tomlv1_scan::CAUSE_KEY_QUOTED_IN, 0, key.last, key.first, above);
+        let kept: bool = owe(many, rules, &mut state, &mut nodes, &mut report);
+        return kept;
+    }
+    if entry == 0 {
+        let kind: u8 = if many { tomlv1_tree::KIND_TABLES } else { tomlv1_tree::KIND_TABLE };
+        entry = tomlv1_tree::add(&mut nodes, &mut report, new_node(kind, 0, key.last, key.last_end, 0, 0));
+        if entry == 0 {
+            return false;
+        }
+        tomlv1_tree::link(&mut nodes, parent, entry);
+    }
+    if many {
+        let element: usize = tomlv1_tree::add(&mut nodes, &mut report, new_node(tomlv1_tree::KIND_TABLE, 0, 0, 0, 0, 0));
+        if element == 0 {
+            return false;
+        }
+        tomlv1_tree::link(&mut nodes, entry, element);
+        entry = element;
+    } else {
+        set_marks(&mut nodes, entry, 0);
+    }
+    state.table = entry;
+    state.path = key.first;
+    state.count = key.count;
+    true
+}
+
+/// `]` or `]]` after a header's key, and the rest of the line.
+fn header_end(data: &[u8], pos: usize, many: bool, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && tomlv1_scan::text_run(data@, pos as int, result as int))
+{
+    let n: usize = if many { 2 } else { 1 };
+    let context: u8 = if many { tomlv1_scan::CTX_HEADER_CLOSE2 } else { tomlv1_scan::CTX_HEADER_CLOSE };
+    if data.len() - pos < n || data[pos] != 93 || data[pos + n - 1] != 93 {
+        refuse(&mut report, pos, context, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    let e: usize = line_end(&data, pos + n, tomlv1_scan::CTX_HEADER_END, &mut report);
+    if e == 0 {
+        return 0;
+    }
+    proof {
+        doc_empty(data, pos as int);
+        doc_push(data, pos as int, pos as int);
+        if n == 2 {
+            doc_push(data, pos as int, pos + 1);
+        }
+        doc_join(data, pos as int, pos + n, e as int);
+    }
+    e
+}
+
+/// The header line at `pos`.
+fn header_at(data: &[u8], pos: usize, rules: u8, state: &mut State, nodes: &mut [Node], report: &mut Report) -> usize
+    requires pos < data.len() && data[pos as int] == 91
+    ensures result == 0 || (pos < result && result <= data.len()
+        && tomlv1_scan::text_run(data@, pos as int, result as int))
+    ensures nodes.len() == old(nodes).len()
+{
+    if data.len() - pos < 2 {
+        refuse(&mut report, pos, tomlv1_scan::CTX_HEADER, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    let many: bool = data[pos + 1] == 91;
+    let k: usize = if many { pos + 2 } else { pos + 1 };
+    proof {
+        doc_empty(data, pos as int);
+        doc_push(data, pos as int, pos as int);
+        if many {
+            doc_push(data, pos as int, pos + 1);
+        }
+    }
+    let key: Key = key_at(&data, k, rules, &mut report);
+    if key.end == 0 {
+        if report.context == tomlv1_scan::CTX_NONE {
+            report.context = tomlv1_scan::CTX_HEADER;
+        }
+        report.soft = false;
+        return 0;
+    }
+    let e: usize = header_end(&data, key.end, many, &mut report);
+    if e == 0 {
+        return 0;
+    }
+    let ok: bool = open_table(&data, pos, key, many, rules, &mut state, &mut nodes, &mut report);
+    if !ok {
+        report.context = tomlv1_scan::CTX_HEADER;
+        return 0;
+    }
+    proof {
+        doc_join(data, pos as int, k as int, key.end as int);
+        doc_join(data, pos as int, key.end as int, e as int);
+    }
+    e
+}
+
+/// The `key = value` line at `pos`.
+fn line_at(data: &[u8], pos: usize, rules: u8, state: &State, nodes: &mut [Node], report: &mut Report) -> usize
+    requires pos < data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && (rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data@, pos as int, result as int)))
+    ensures nodes.len() == old(nodes).len()
+{
+    let key: Key = key_at(&data, pos, rules, &mut report);
+    if key.end == 0 {
+        report.soft = false;
+        return 0;
+    }
+    let s: usize = assign_end(&data, key.end, tomlv1_scan::RULES_08, &mut report);
+    if s == 0 {
+        return 0;
+    }
+    let room: usize = if rules != tomlv1_scan::RULES_08 { 80 } else { 79 };
+    let v: Placed = value_at(&data, s, rules, room, &mut nodes, &mut report);
+    if v.end == 0 {
+        report.soft = false;
+        return 0;
+    }
+    let e: usize = line_end(&data, v.end, tomlv1_scan::CTX_LINE_END, &mut report);
+    if e == 0 {
+        return 0;
+    }
+    let now: State = State { table: state.table, path: state.path, count: state.count, owed: 0, owed_kind: 0, owed_key: 0 };
+    let ok: bool = insert(&data, now.table, key, v.node, BY_LINE, rules, pos, now, &mut nodes, &mut report);
+    if !ok {
+        return 0;
+    }
+    proof {
+        if rules != tomlv1_scan::RULES_TREE {
+            doc_join(data, pos as int, key.end as int, s as int);
+            doc_join(data, pos as int, s as int, v.end as int);
+            doc_join(data, pos as int, v.end as int, e as int);
+        }
+    }
+    e
+}
+
+/// What stands at `pos`: a comment line, a line break, a header or a key line.
+fn item_at(data: &[u8], pos: usize, rules: u8, state: &mut State, nodes: &mut [Node], report: &mut Report) -> usize
+    requires pos < data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && (rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data@, pos as int, result as int)))
+    ensures nodes.len() == old(nodes).len()
+{
+    let b: u8 = data[pos];
+    if b == 91 {
+        let late: bool = due(&state, pos, &mut report);
+        if late {
+            return 0;
+        }
+        let h: usize = header_at(&data, pos, rules, &mut state, &mut nodes, &mut report);
+        return h;
+    }
+    if b != 35 && b != 10 && b != 13 {
+        let l: usize = line_at(&data, pos, rules, &state, &mut nodes, &mut report);
+        return l;
+    }
+    let mut c: usize = pos;
+    proof {
+        doc_empty(data, pos as int);
+    }
+    if b == 35 {
+        c = tomlv1_scan::comment_end(&data, pos);
+        if c >= data.len() {
+            return c;
+        }
+    }
+    let n: usize = tomlv1_scan::newline_end(&data, c);
+    if n == 0 {
+        refuse(&mut report, c, tomlv1_scan::CTX_NONE, tomlv1_scan::CAUSE_NONE, false);
+        return 0;
+    }
+    proof {
+        doc_join(data, pos as int, c as int, n as int);
+    }
+    n
+}
+
+/// Reads all of `data` into the root table; false when it is refused.
+fn document(data: &[u8], rules: u8, nodes: &mut [Node], report: &mut Report) -> bool
+    ensures nodes.len() == old(nodes).len()
+    ensures result && rules != tomlv1_scan::RULES_TREE ==> tomlv1_scan::text_run(data@, 0, data.len() as int)
+{
+    let mut state: State = ROOT_STATE;
+    let mut start: usize = 0;
+    proof {
+        doc_empty(data, 0);
+    }
+    if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 {
+        proof {
+            doc_push(data, 0, 0);
+            doc_push(data, 0, 1);
+            doc_push(data, 0, 2);
+        }
+        start = 3;
+    }
+    let mut p: usize = tomlv1_scan::ws_end(&data, start);
+    proof {
+        doc_join(data, 0, start as int, p as int);
+    }
+    while p < data.len()
+        invariant p <= data.len()
+        invariant rules == tomlv1_scan::RULES_TREE || tomlv1_scan::text_run(data, 0, p as int)
+        invariant nodes.len() == old(nodes).len()
+        decreases data.len() - p
+    {
+        let e: usize = item_at(&data, p, rules, &mut state, &mut nodes, &mut report);
+        if e == 0 {
+            return false;
+        }
+        let w: usize = tomlv1_scan::ws_end(&data, e);
+        proof {
+            if rules != tomlv1_scan::RULES_TREE {
+                doc_join(data, 0, p as int, e as int);
+                doc_join(data, 0, e as int, w as int);
+            }
+        }
+        p = w;
+    }
+    let late: bool = due(&state, p, &mut report);
+    !late
+}
+
+/// Whether a key is serde's marker for a date-time. toml's `Value` would read a
+/// table that starts with it as a date-time, or panic; this reader refuses it.
+fn has_private_key(data: &[u8], nodes: &[Node], used: usize) -> bool {
+    let mut i: usize = 0;
+    while i < used && i < nodes.len()
+        invariant i <= used
+        decreases used - i
+    {
+        let n: Node = nodes[i];
+        if n.key < n.key_end && n.key_end <= data.len()
+            && tomlv1_text::is_text(&data, n.key, n.key_end, b"$__toml_private_datetime")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A report whose position lies inside the document.
+fn settled(report: &Report, len: usize) -> Report
+    ensures result.at <= len && result.status != tomlv1_scan::STATUS_OK
+{
+    let mut r: Report = copy_of(&report);
+    if r.at > len {
+        r.at = len;
+    }
+    r.soft = false;
+    if r.status == tomlv1_scan::STATUS_OK {
+        r.status = tomlv1_scan::STATUS_NODES;
+    }
+    r
+}
+
+pub fn parse(data: &[u8], rules: u8, nodes: &mut [Node]) -> Report {
+    let mut report: Report = tomlv1_scan::BLANK_REPORT;
+    let good: usize = tomlv1_scan::utf8_prefix(&data);
+    if good < data.len() {
+        report.status = tomlv1_scan::STATUS_UTF8;
+        report.at = good;
+        return settled(&report, data.len());
+    }
+    tomlv1_tree::add(&mut nodes, &mut report, new_node(tomlv1_tree::KIND_TABLE, 0, 0, 0, 0, 0));
+    if report.status != tomlv1_scan::STATUS_OK {
+        return settled(&report, data.len());
+    }
+    let ok: bool = document(&data, rules, &mut nodes, &mut report);
+    let used: usize = report.used;
+    if !ok || used == 0 || used > nodes.len() {
+        return settled(&report, data.len());
+    }
+    if has_private_key(&data, &nodes, used) {
+        report.status = tomlv1_scan::STATUS_PRIVATE;
+        return settled(&report, data.len());
+    }
+    Report { used: used, status: tomlv1_scan::STATUS_OK, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0 }
+}
+
+pub fn parse_vec(data: &[u8], rules: u8, nodes: &mut Vec<Node>) -> Report {
+    let need: usize = tomlv1_tree::nodes_needed(&data);
+    let mut have: usize = nodes.len();
+    while have < need
+        decreases need - have
+    {
+        let room: bool = vec_try_reserve(&mut nodes, 1);
+        if !room {
+            return Report { used: 0, status: tomlv1_scan::STATUS_ROOM, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0 };
+        }
+        vec_push(&mut nodes, tomlv1_tree::EMPTY_NODE);
+        have += 1;
+    }
+    let r: Report = parse(&data, rules, &mut nodes);
+    r
+}

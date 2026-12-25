@@ -1,6 +1,6 @@
 """Differential harness: the Python reference against a driver for the port.
 
-    diff.py DRIVER [--cases N] [--seed S] [--max-print K]
+    diff.py DRIVER [--cases N] [--seed S] [--max-print K] [--funcs F1,F2,...]
     diff.py --reference-only [--cases N] [--seed S]
 
 DRIVER is one command line (split like a shell would, no shell is run). The
@@ -63,15 +63,24 @@ Cases, in this order:
      fields, revision and row-id changes, JSON mutations inside protobuf
      bytes fields; a fifth of them then run at the limit edges of one limit.
 
+`--funcs` keeps only the cases of the named functions (for a driver that ports some of
+them, e.g. the profile driver: `--funcs profile_load,profile_binding`).
+
 Each disagreement prints one line:
   DIFF <case> <kind> | <request line> | ref: <R line> | got: <R line>
-followed by a summary. Exit status: 0 all agree, 1 disagreement or reference
-crash, 2 driver protocol failure.
+followed by a summary. One difference is documented (NOTES.md, "Stricter than the
+Rust", 1) and prints STRICT-URL instead of DIFF: the reference accepts a profile, the
+port answers `invalid`, and the same profile with nothing changed but the characters of
+an endpoint's host that WHATWG allows and the `url` library's strict profile does not
+(`HOST_EXTRA`), each replaced by a letter, is accepted by both with the same answer.
+Exit status: 0 all agree but for those, 1 disagreement or reference crash, 2 driver
+protocol failure.
 """
 
 import argparse
 import os
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -94,6 +103,7 @@ REPLY_ARG = {
     "read_response": 1, "open_response": 1, "points_response": 2, "scan_response": 4,
     "query_request": 0, "query_response": 2, "collections_response": 0, "staged_decode": 0,
     "profile_load": 0, "profile_binding": 0, "profile_connection": 0,
+    "point_request": 1, "point_response": 2,
 }
 PROTOBUF_ARG = {("query_response", 2), ("collections_response", 0)}
 
@@ -562,6 +572,26 @@ class Driver:
             self.process.wait()
 
 
+# Printable ASCII that idna's AsciiDenyList::URL lets through in a host and the `url`
+# library's domain_ok does not (a double quote would end the JSON string first).
+HOST_EXTRA = b"!$&'()*+,;=`{}~"
+HOST = re.compile(b"(?<=https://)[A-Za-z0-9._" + re.escape(HOST_EXTRA) + b"-]+")
+
+
+def strict_url(driver, func, args, reference, got):
+    """The documented strict-url refusal, shown by its cause; see the module's text."""
+    if func not in ("profile_load", "profile_binding"):
+        return False
+    if reference.split(" ")[1] != "ok" or got.split(" ")[1:2] != ["invalid"]:
+        return False
+    plain = HOST.sub(lambda m: bytes(97 if c in HOST_EXTRA else c for c in m.group()), args[0])
+    if plain == args[0]:
+        return False
+    changed = [plain] + list(args[1:])
+    expected = response_line(run_ref(func, changed), func)
+    return expected.split(" ")[1] == "ok" and driver.ask(request_line(func, changed)) == expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("driver", nargs="?")
@@ -569,13 +599,20 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--max-print", type=int, default=200, help="disagreement lines to print")
+    parser.add_argument("--funcs", default="", help="comma-separated functions to keep")
     options = parser.parse_args()
     if not options.reference_only and not options.driver:
         parser.error("give a DRIVER command or --reference-only")
 
     cases = build_cases(options.cases, options.seed)
+    if options.funcs:
+        keep = set(options.funcs.split(","))
+        unknown = keep - set(api.FUNCTIONS)
+        if unknown:
+            parser.error("unknown functions: %s" % ", ".join(sorted(unknown)))
+        cases = [c for c in cases if c[2] in keep]
     driver = None if options.reference_only else Driver(options.driver)
-    agree = disagree = crashes = 0
+    agree = disagree = crashes = strict = 0
     by_func = Counter()
     by_kind = Counter()
     outcomes = Counter()
@@ -598,6 +635,9 @@ def main():
             got = driver.ask(line)
             if got == reference:
                 agree += 1
+            elif strict_url(driver, func, args, reference, got):
+                strict += 1
+                print("STRICT-URL %s %s | %s | ref: %s | got: %s" % (case_id, kind, line, reference, got))
             else:
                 disagree += 1
                 diff_by_func[func] += 1
@@ -621,7 +661,7 @@ def main():
     if crashes:
         print("  reference crashes: %d" % crashes)
     if driver is not None:
-        print("  agree=%d disagree=%d" % (agree, disagree))
+        print("  agree=%d documented(strict-url)=%d disagree=%d" % (agree, strict, disagree))
         if disagree:
             print("  disagreements by function: "
                   + ", ".join("%s=%d" % kv for kv in sorted(diff_by_func.items())))

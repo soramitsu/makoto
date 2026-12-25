@@ -19,14 +19,18 @@ pub struct Client {
 }
 
 /// Connection setup of `kasumi-transport::grpc_channel`: TCP connect and TLS 1.3
-/// handshake within 5 s, ALPN `h2` required, a client certificate when `cert_chain` and
-/// `key` are given (PEM), the server certificate verified against `roots` (PEM, never
-/// empty) for `server_name` and, when `pins` is not empty, its SHA-256 among `pins`
-/// (32 octets each). `authority` is the `:authority` (the origin's host, with the port
-/// unless 443). `workers` connections per pool (each carries one call at a time) and a
-/// queue of 64 per pool. `None` when an argument is refused (including a bearer token
-/// outside 1 to 32768 visible ASCII octets) or the pools cannot start; connections
-/// are opened by the first calls.
+/// handshake within 5 s, ALPN `h2` required, the client certificate `cert_chain` and
+/// `key` (PEM, both required, as `peer_client_config` presents an identity), the server
+/// certificate verified against `roots` (PEM, never empty) for `server_name` and its
+/// SHA-256 among `pins` (32 octets each, at least one: "peer certificate pins
+/// missing"). The Rust client derives the TCP host, the TLS name and the `:authority`
+/// from one https origin, so here `server_name` must equal `host` (a DNS name in lower
+/// case, as the URL parser leaves it, or an IP literal; an IPv6 literal without
+/// brackets) and `authority` must be the origin's host (IPv6 in brackets) followed by
+/// `:port` unless the port is 443. `workers` connections per pool (each carries one call
+/// at a time) and a queue of 64 per pool. `None` when an argument is refused (including
+/// a bearer token outside 1 to 32768 visible ASCII octets) or the pools cannot start;
+/// connections are opened by the first calls. The temporary copy of `key` is wiped.
 pub fn connect(
     host: &[u8],
     port: u16,
@@ -40,10 +44,54 @@ pub fn connect(
     workers: u64,
 ) -> Option<Client>
     uses alloc, net, time, thread
-    ensures roots.len() == 0 ==> match result { None => true, Some(_) => false };
+    ensures roots.len() == 0 ==> match result { None => true, Some(_) => false }
+    ensures pins.len() == 0 ==> match result { None => true, Some(_) => false }
+    ensures pins.len() % 32 != 0 ==> match result { None => true, Some(_) => false }
+    ensures cert_chain.len() == 0 || key.len() == 0 ==> match result { None => true, Some(_) => false }
+    ensures host.len() != server_name.len() ==> match result { None => true, Some(_) => false };
+
+/// A client over the same two pools as `c` that sends `token` instead. The Rust client takes
+/// the bearer as an argument of each call (`authorized`, lib.rs:901) and the services read it
+/// from its file for each operation (`profile.bearer()`), so a service makes one of these per
+/// operation with the bytes just read (`kc_files::fresh` does both). `None` when `c` has no
+/// pools, the token is not 1 to 32768 visible ASCII octets or memory runs out. Closing either
+/// client closes the pools of both. Wipe the short-lived one with `wipe_token` before
+/// dropping it.
+pub fn with_token(c: &Client, token: &[u8]) -> Option<Client>
+    uses alloc
+    ensures token.len() == 0 ==> match result { None => true, Some(_) => false };
+
+example with_token(Client { writes: None, reads: None, token: [97] }, []) == None;
+example with_token(Client { writes: None, reads: None, token: [97] }, [])
+    != Some(Client { writes: None, reads: None, token: [] });
+
+/// Overwrites the client's copy of the bearer token (a drop does not clear memory). Make no
+/// call with `c` afterwards. The copies a call made (its request field list, the HTTP/2 and
+/// TLS buffers) are not reached by this.
+pub fn wipe_token(c: &mut Client)
+    ensures c.token.len() == old(c).token.len()
+    ensures forall |k in 0..c.token.len()| c.token[k] == 0;
+
+example wipe_token(Client { writes: None, reads: None, token: [97] } => Client { writes: None, reads: None, token: [0] });
+example wipe_token(Client { writes: None, reads: None, token: [97] } => Client { writes: None, reads: None, token: [97] })
+    forbids ();
+
+/// Whether `host`, `port`, `server_name` and `authority` are what the Rust transport
+/// derives from one https origin (see `connect`).
+pub fn origin_ok(host: &[u8], port: u16, server_name: &[u8], authority: &[u8]) -> bool
+    ensures result ==> host.len() > 0 && host.len() == server_name.len() && port > 0;
+
+example origin_ok([107, 46, 105], 7443, [107, 46, 105], [107, 46, 105, 58, 55, 52, 52, 51]) == true;
+example origin_ok([107, 46, 105], 443, [107, 46, 105], [107, 46, 105]) == true;
+example origin_ok([107, 46, 105], 443, [107, 46, 106], [107, 46, 105]) == false;
+example origin_ok([75, 46, 105], 443, [75, 46, 105], [75, 46, 105]) == false;
+example origin_ok([107], 443, [], [107]) != true;
 
 example connect([108], 443, [108], [108], [], [], [], [], [97], 1) admits None;
 example connect([108], 443, [108], [108], [], [], [], [], [97], 1)
+    forbids Some(Client { writes: None, reads: None, token: [97] });
+example connect([108], 443, [108], [108], [1], [1], [1], [], [97], 1) admits None;
+example connect([108], 443, [108], [108], [1], [1], [1], [], [97], 1)
     forbids Some(Client { writes: None, reads: None, token: [97] });
 
 /// Stops both pools (queued calls still run).

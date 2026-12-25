@@ -1,0 +1,439 @@
+use njson_lex::byte;
+use njson_lex::hex_quad;
+use njson_lex::char_width;
+use njson_lex::simple_escape;
+use njson_lex::two_ok;
+use njson_lex::three_ok;
+use njson_lex::four_ok;
+
+fn simple_value(c: u32) -> i64
+    ensures result == simple_code(c as int)
+{
+    if c == 98 {
+        return 8;
+    }
+    if c == 102 {
+        return 12;
+    }
+    if c == 110 {
+        return 10;
+    }
+    if c == 114 {
+        return 13;
+    }
+    if c == 116 {
+        return 9;
+    }
+    c as i64
+}
+
+fn unicode_value(text: &[u8], i: usize) -> i64
+    requires i < text.len() && text.len() - i >= 2
+    ensures result == unicode_code(text@, i as int)
+{
+    let u = hex_quad(&text, i + 2);
+    if u >= 65536 {
+        return -2;
+    }
+    if u >= 55296 && u <= 56319 {
+        let b = byte(&text, i + 6);
+        if b != 92 {
+            return -2;
+        }
+        let c = byte(&text, i + 7);
+        if c != 117 {
+            return -2;
+        }
+        let l = hex_quad(&text, i + 8);
+        if l >= 56320 && l <= 57343 {
+            return 65536 + (u as i64 - 55296) * 1024 + (l as i64 - 56320);
+        }
+        return -2;
+    }
+    if u >= 56320 && u <= 57343 {
+        return -2;
+    }
+    u as i64
+}
+
+fn escape_value(text: &[u8], i: usize) -> i64
+    requires i < text.len()
+    ensures result == escape_code(text@, i as int)
+{
+    let c = byte(&text, i + 1);
+    if simple_escape(c) {
+        return simple_value(c);
+    }
+    if c == 117 {
+        return unicode_value(&text, i);
+    }
+    return -2;
+}
+
+fn utf8_value(text: &[u8], i: usize) -> i64
+    requires i < text.len()
+    ensures result == utf8_code(text@, i as int)
+{
+    let b = byte(&text, i);
+    let c = byte(&text, i + 1);
+    if two_ok(b, c) {
+        return (b as i64 - 192) * 64 + (c as i64 - 128);
+    }
+    if c >= 256 {
+        return -2;
+    }
+    let d = byte(&text, i + 2);
+    if three_ok(b, c, d) {
+        return (b as i64 - 224) * 4096 + (c as i64 - 128) * 64 + (d as i64 - 128);
+    }
+    if d >= 256 {
+        return -2;
+    }
+    let e = byte(&text, i + 3);
+    if four_ok(b, c, d, e) {
+        return (b as i64 - 240) * 262144 + (c as i64 - 128) * 4096 + (d as i64 - 128) * 64 + (e as i64 - 128);
+    }
+    return -2;
+}
+
+pub fn code_at(text: &[u8], i: usize) -> i64 {
+    let b = byte(&text, i);
+    if b == 92 {
+        return escape_value(&text, i);
+    }
+    if b < 32 {
+        return -2;
+    }
+    if b == 34 {
+        return -1;
+    }
+    if b < 128 {
+        return b as i64;
+    }
+    if b == 256 {
+        return -2;
+    }
+    utf8_value(&text, i)
+}
+
+pub fn key_cmp(text: &[u8], p: usize, q: usize) -> u32 {
+    let n = text.len();
+    let mut i = p;
+    let mut j = q;
+    while i < n
+        invariant p <= i && i <= n && j <= n && n == text.len()
+        invariant cmp(text@, text.len() as int, p as int, q as int) == cmp(text@, text.len() as int, i as int, j as int)
+        decreases n - i
+    {
+        let v = char_width(&text, i);
+        let w = char_width(&text, j);
+        let a = code_at(&text, i);
+        let b = code_at(&text, j);
+        if a < b {
+            return 0;
+        }
+        if a > b {
+            return 2;
+        }
+        if a < 0 {
+            return 1;
+        }
+        if v == 0 {
+            return 2;
+        }
+        i += v;
+        j += w;
+    }
+    2
+}
+
+/// Lists up to this long are compared pair by pair.
+const SMALL: usize = 24;
+
+fn order_at(text: &[u8], keys: &[usize], a: usize, b: usize) -> u32
+    requires a < keys.len() && b < keys.len()
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures result == order(text@, text.len() as int, nth(keys@, a as int), nth(keys@, b as int))
+{
+    proof {
+        inside_at(keys@, text.len() as int, keys.len() as int, a as int);
+        inside_at(keys@, text.len() as int, keys.len() as int, b as int);
+    }
+    let p = keys[a];
+    let q = keys[b];
+    key_cmp(&text, p + 1, q + 1)
+}
+
+/// Whether one of the first `t` keys equals key `b`.
+fn seen(text: &[u8], keys: &[usize], t: usize, b: usize) -> bool
+    requires t <= keys.len() && b < keys.len()
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures result == hit(text@, text.len() as int, keys@, t as int, nth(keys@, b as int))
+{
+    let mut a = t;
+    while a > 0
+        invariant a <= t && t <= keys.len() && b < keys.len()
+        invariant inside(keys@, text.len() as int, keys.len() as int)
+        invariant hit(text@, text.len() as int, keys@, t as int, nth(keys@, b as int))
+            == hit(text@, text.len() as int, keys@, a as int, nth(keys@, b as int))
+        decreases a
+    {
+        let c = order_at(&text, &keys, a - 1, b);
+        if c == 1 {
+            return true;
+        }
+        a -= 1;
+    }
+    false
+}
+
+/// Pair by pair: quadratic, no memory.
+fn distinct_slow(text: &[u8], keys: &[usize]) -> bool
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures result == distinct(text@, text.len() as int, keys@, keys.len() as int)
+{
+    let mut t = keys.len();
+    while t > 0
+        invariant t <= keys.len()
+        invariant inside(keys@, text.len() as int, keys.len() as int)
+        invariant distinct(text@, text.len() as int, keys@, keys.len() as int)
+            == distinct(text@, text.len() as int, keys@, t as int)
+        decreases t
+    {
+        let s = seen(&text, &keys, t - 1, t - 1);
+        if s {
+            return false;
+        }
+        t -= 1;
+    }
+    true
+}
+
+/// Whether entry `a` of the order must stand behind entry `b`. Only the sort uses it.
+fn behind(text: &[u8], keys: &[usize], a: usize, b: usize) -> bool
+    requires inside(keys@, text.len() as int, keys.len() as int)
+{
+    if a >= keys.len() || b >= keys.len() {
+        return false;
+    }
+    order_at(&text, &keys, a, b) == 2
+}
+
+/// Heap sort step. Nothing is claimed about the order: `distinct_sorted` checks it.
+fn sift(text: &[u8], keys: &[usize], ord: &mut [usize], from: usize, end: usize)
+    requires end <= ord.len() && from < end
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures ord.len() == old(ord).len()
+{
+    let len = ord.len();
+    let mut i = from;
+    while i < end - 1 - i
+        invariant i < end && end <= len && ord.len() == len
+        invariant inside(keys@, text.len() as int, keys.len() as int)
+        decreases end - i
+    {
+        let mut c = 2 * i + 1;
+        if c < end - 1 {
+            let u = ord[c + 1];
+            let v = ord[c];
+            let up = behind(&text, &keys, u, v);
+            if up {
+                c += 1;
+            }
+        }
+        let x = ord[c];
+        let y = ord[i];
+        let down = behind(&text, &keys, x, y);
+        if !down {
+            return;
+        }
+        ord[c] = y;
+        ord[i] = x;
+        i = c;
+    }
+}
+
+fn sort(text: &[u8], keys: &[usize], ord: &mut [usize])
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures ord.len() == old(ord).len()
+{
+    let len = ord.len();
+    let mut h = len / 2;
+    while h > 0
+        invariant h <= len && ord.len() == len
+        invariant inside(keys@, text.len() as int, keys.len() as int)
+        decreases h
+    {
+        h -= 1;
+        sift(&text, &keys, &mut ord, h, len);
+    }
+    let mut end = len;
+    while end > 1
+        invariant end <= len && ord.len() == len
+        invariant inside(keys@, text.len() as int, keys.len() as int)
+        decreases end
+    {
+        end -= 1;
+        let x = ord[0];
+        let y = ord[end];
+        ord[0] = y;
+        ord[end] = x;
+        sift(&text, &keys, &mut ord, 0, end);
+    }
+}
+
+/// Fills `rank` so that `ord[rank[a]]` is `a`. Checked by `placed_ok`.
+fn fill_rank(ord: &[usize], rank: &mut [usize])
+    ensures rank.len() == old(rank).len()
+{
+    let len = rank.len();
+    let mut r: usize = 0;
+    while r < ord.len()
+        invariant r <= ord.len() && rank.len() == len
+        decreases ord.len() - r
+    {
+        let a = ord[r];
+        if a < len {
+            rank[a] = r;
+        }
+        r += 1;
+    }
+}
+
+fn placed_ok(ord: &[usize], rank: &[usize]) -> bool
+    ensures result ==> placed(ord@, rank@, rank.len() as int)
+{
+    let mut t: usize = 0;
+    while t < rank.len()
+        invariant t <= rank.len()
+        invariant placed(ord@, rank@, t as int)
+        decreases rank.len() - t
+    {
+        let r = rank[t];
+        if r >= ord.len() {
+            return false;
+        }
+        if ord[r] != t {
+            return false;
+        }
+        t += 1;
+    }
+    true
+}
+
+/// 1: the keys are pairwise different. 0: two are equal. 2: `ord` is not sorted.
+fn sorted_verdict(text: &[u8], keys: &[usize], ord: &[usize], rank: &[usize]) -> u32
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    requires ord.len() == keys.len() && rank.len() == keys.len()
+    requires placed(ord@, rank@, rank.len() as int)
+    ensures result == 1 ==> distinct(text@, text.len() as int, keys@, keys.len() as int)
+    ensures result == 0 ==> !distinct(text@, text.len() as int, keys@, keys.len() as int)
+{
+    let len = keys.len();
+    let mut t: usize = 1;
+    while t < len
+        invariant 1 <= t && (t <= len || len == 0) && len == keys.len() && ord.len() == len
+        invariant inside(keys@, text.len() as int, keys.len() as int)
+        invariant rising(text@, text.len() as int, keys@, ord@, t as int)
+        decreases len - t
+    {
+        let a = ord[t - 1];
+        let b = ord[t];
+        if a >= len || b >= len {
+            return 2;
+        }
+        let c = order_at(&text, &keys, a, b);
+        if c == 1 {
+            if a < b {
+                proof {
+                    equal_not_distinct(text@, text.len() as int, keys@, len as int, a as int, b as int);
+                }
+                return 0;
+            }
+            if b < a {
+                let back = order_at(&text, &keys, b, a);
+                if back == 1 {
+                    proof {
+                        equal_not_distinct(text@, text.len() as int, keys@, len as int, b as int, a as int);
+                    }
+                    return 0;
+                }
+            }
+            return 2;
+        }
+        if c != 0 {
+            return 2;
+        }
+        t += 1;
+    }
+    proof {
+        rising_distinct(text@, text.len() as int, keys@, ord@, rank@, len as int, len as int);
+    }
+    1
+}
+
+/// Appends `0, 1, .. len - 1`, or zeros when `count` is false. False: no memory.
+fn fill(v: &mut Vec<usize>, len: usize, count: bool) -> bool
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut v, len);
+    if !ok {
+        return false;
+    }
+    for i in 0..len {
+        let room = vec_try_reserve(&mut v, 1);
+        if !room {
+            return false;
+        }
+        if count {
+            vec_push(&mut v, i);
+        } else {
+            vec_push(&mut v, 0);
+        }
+    }
+    true
+}
+
+/// `sorted_verdict` over an order made here; 2 also when there is no memory for it.
+fn distinct_sorted(text: &[u8], keys: &[usize]) -> u32
+    uses alloc
+    requires inside(keys@, text.len() as int, keys.len() as int)
+    ensures result == 1 ==> distinct(text@, text.len() as int, keys@, keys.len() as int)
+    ensures result == 0 ==> !distinct(text@, text.len() as int, keys@, keys.len() as int)
+{
+    let len = keys.len();
+    let mut ord: Vec<usize> = vec_new();
+    let mut rank: Vec<usize> = vec_new();
+    let a = fill(&mut ord, len, true);
+    if !a {
+        return 2;
+    }
+    let b = fill(&mut rank, len, false);
+    if !b {
+        return 2;
+    }
+    sort(&text, &keys, &mut ord);
+    fill_rank(&ord, &mut rank);
+    if ord.len() != len || rank.len() != len {
+        return 2;
+    }
+    let p = placed_ok(&ord, &rank);
+    if !p {
+        return 2;
+    }
+    sorted_verdict(&text, &keys, &ord, &rank)
+}
+
+pub fn all_distinct(text: &[u8], keys: &[usize]) -> bool {
+    if keys.len() <= SMALL {
+        return distinct_slow(&text, &keys);
+    }
+    let v = distinct_sorted(&text, &keys);
+    if v == 1 {
+        return true;
+    }
+    if v == 0 {
+        return false;
+    }
+    distinct_slow(&text, &keys)
+}

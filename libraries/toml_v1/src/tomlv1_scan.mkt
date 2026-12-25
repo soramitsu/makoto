@@ -1,0 +1,1454 @@
+/// Records a refusal. The functions below return 0 after calling it.
+fn refuse(report: &mut Report, at: usize, context: u8, cause: u8, soft: bool) {
+    report.status = STATUS_REFUSED;
+    report.at = at;
+    report.context = context;
+    report.cause = cause;
+    report.soft = soft;
+}
+
+fn is_blank(b: u8) -> bool
+    ensures result == blank_byte(b)
+{
+    b == 32 || b == 9
+}
+
+fn is_digit(b: u8) -> bool
+    ensures result == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+fn is_bare(b: u8) -> bool
+    ensures result == bare_byte(b)
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+fn is_comment(b: u8) -> bool
+    ensures result == comment_byte(b)
+{
+    b == 9 || (b >= 32 && b != 127)
+}
+
+/// A byte that stands for itself in a `"` string.
+fn is_basic(b: u8) -> bool
+    ensures result == (comment_byte(b) && b != 34 && b != 92)
+{
+    b == 9 || (b >= 32 && b != 34 && b != 92 && b != 127)
+}
+
+fn is_literal(b: u8) -> bool
+    ensures result == literal_byte(b)
+{
+    b == 9 || (b >= 32 && b != 39 && b != 127)
+}
+
+/// The value of `b` as a digit in base `radix`, or 16.
+fn digit_value(b: u8, radix: u8) -> u8
+    ensures result <= 16
+    ensures result < 16 ==> text_byte(b)
+    ensures radix == 10 ==> (result < 16) == (b >= 48 && b <= 57)
+{
+    let mut v: u8 = 16;
+    if b >= 48 && b <= 57 {
+        v = b - 48;
+    } else if b >= 65 && b <= 70 {
+        v = b - 55;
+    } else if b >= 97 && b <= 102 {
+        v = b - 87;
+    }
+    if v < radix && v < 16 { v } else { 16 }
+}
+
+pub fn ws_end(data: &[u8], pos: usize) -> usize {
+    let mut i: usize = pos;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while i < data.len()
+        invariant pos <= i && i <= data.len()
+        invariant forall |j in pos..i| blank_byte(data[j])
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if !is_blank(data[i]) {
+            return i;
+        }
+        proof {
+            run_push(data, pos as int, i as int);
+        }
+        i += 1;
+    }
+    i
+}
+
+pub fn comment_end(data: &[u8], pos: usize) -> usize {
+    let mut i: usize = pos;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while i < data.len()
+        invariant pos <= i && i <= data.len()
+        invariant forall |j in pos..i| comment_byte(data[j])
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if !is_comment(data[i]) {
+            return i;
+        }
+        proof {
+            run_push(data, pos as int, i as int);
+        }
+        i += 1;
+    }
+    i
+}
+
+pub fn bare_end(data: &[u8], pos: usize) -> usize {
+    let mut i: usize = pos;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while i < data.len()
+        invariant pos <= i && i <= data.len()
+        invariant forall |j in pos..i| bare_byte(data[j])
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if !is_bare(data[i]) {
+            return i;
+        }
+        proof {
+            run_push(data, pos as int, i as int);
+        }
+        i += 1;
+    }
+    i
+}
+
+pub fn newline_end(data: &[u8], pos: usize) -> usize {
+    if pos >= data.len() {
+        return 0;
+    }
+    if data[pos] == 10 {
+        proof {
+            run_empty(data, pos as int);
+            run_push(data, pos as int, pos as int);
+        }
+        return pos + 1;
+    }
+    if data[pos] == 13 && data.len() - pos >= 2 && data[pos + 1] == 10 {
+        proof {
+            run_empty(data, pos as int);
+            run_push(data, pos as int, pos as int);
+            run_push(data, pos as int, pos + 1);
+        }
+        return pos + 2;
+    }
+    0
+}
+
+/// Where winnow's stream stands after `newline` refused the byte at `pos`: past it.
+fn past(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures result <= data.len()
+{
+    if pos < data.len() { pos + 1 } else { pos }
+}
+
+pub fn trivia_end(data: &[u8], pos: usize, report: &mut Report) -> usize {
+    let mut i: usize = pos;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while i < data.len()
+        invariant 0 < pos && pos <= i && i <= data.len()
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        let b: u8 = data[i];
+        let mut from: usize = i;
+        proof {
+            run_empty(data, i as int);
+        }
+        if is_blank(b) {
+            proof {
+                run_push(data, pos as int, i as int);
+            }
+            i += 1;
+        } else {
+            if b == 35 {
+                from = comment_end(&data, i);
+            } else if b != 10 && b != 13 {
+                return i;
+            }
+            let e: usize = newline_end(&data, from);
+            if e == 0 {
+                let at: usize = past(&data, from);
+                refuse(&mut report, at, CTX_NONE, CAUSE_NONE, true);
+                return 0;
+            }
+            proof {
+                run_join(data, pos as int, i as int, from as int);
+                run_join(data, pos as int, from as int, e as int);
+            }
+            i = e;
+        }
+    }
+    i
+}
+
+/// Whether `n` hexadecimal digits stand at `pos`.
+fn hex_run(data: &[u8], pos: usize, n: usize) -> bool
+    requires pos <= data.len() && n <= 8
+    ensures result ==> data.len() - pos >= n && text_run(data@, pos as int, pos + n)
+{
+    if data.len() - pos < n {
+        return false;
+    }
+    let mut k: usize = 0;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while k < n
+        invariant k <= n && n <= data.len() - pos && pos <= data.len()
+        invariant text_run(data, pos as int, pos + k)
+        decreases n - k
+    {
+        if digit_value(data[pos + k], 16) == 16 {
+            return false;
+        }
+        proof {
+            run_push(data, pos as int, pos + k);
+        }
+        k += 1;
+    }
+    true
+}
+
+pub fn hex_value(data: &[u8], start: usize, end: usize) -> u32 {
+    let mut v: u32 = 0;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        invariant v <= 17825791
+        decreases end - i
+    {
+        let d: u8 = digit_value(data[i], 16);
+        if v <= 1114111 && d < 16 {
+            v = v * 16 + d as u32;
+        }
+        i += 1;
+    }
+    v
+}
+
+fn is_simple_escape(b: u8) -> bool
+    ensures result ==> text_byte(b)
+{
+    b == 98 || b == 102 || b == 110 || b == 114 || b == 116 || b == 92 || b == 34
+}
+
+/// The end of the escape sequence whose backslash is at `pos`.
+fn escape_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires pos < data.len() && data.len() - pos >= 2 && data[pos as int] == 92
+    ensures result == 0 || (result - pos >= 2 && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let b: u8 = data[pos + 1];
+    let mut n: usize = 0;
+    let mut context: u8 = CTX_ESCAPE;
+    if b == 117 {
+        n = 4;
+        context = CTX_HEX4;
+    } else if b == 85 {
+        n = 8;
+        context = CTX_HEX8;
+    } else if b == 120 && rules != RULES_08 {
+        n = 2;
+    } else if !(is_simple_escape(b) || (b == 101 && rules != RULES_08)) {
+        refuse(&mut report, pos + 2, CTX_ESCAPE, CAUSE_NONE, false);
+        return 0;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_push(data, pos as int, pos + 1);
+    }
+    if n == 0 {
+        return pos + 2;
+    }
+    if !hex_run(&data, pos + 2, n) {
+        refuse(&mut report, pos + 2, context, CAUSE_NONE, false);
+        return 0;
+    }
+    let v: u32 = hex_value(&data, pos + 2, pos + 2 + n);
+    if v > 1114111 || (v >= 55296 && v <= 57343) {
+        refuse(&mut report, pos + 2, context, CAUSE_RANGE, false);
+        return 0;
+    }
+    proof {
+        run_join(data, pos as int, pos + 2, pos + 2 + n);
+    }
+    pos + 2 + n
+}
+
+pub fn basic_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize {
+    let mut i: usize = pos + 1;
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+    }
+    while i < data.len()
+        invariant pos < i && i <= data.len()
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        let b: u8 = data[i];
+        if b == 34 {
+            proof {
+                run_push(data, pos as int, i as int);
+            }
+            return i + 1;
+        }
+        if b == 92 && data.len() - i >= 2 {
+            let e: usize = escape_end(&data, i, rules, &mut report);
+            if e == 0 {
+                return 0;
+            }
+            proof {
+                run_join(data, pos as int, i as int, e as int);
+            }
+            i = e;
+        } else {
+            if !is_basic(b) {
+                refuse(&mut report, i, CTX_BASIC, CAUSE_NONE, false);
+                return 0;
+            }
+            proof {
+                run_push(data, pos as int, i as int);
+            }
+            i += 1;
+        }
+    }
+    refuse(&mut report, i, CTX_BASIC, CAUSE_NONE, false);
+    0
+}
+
+pub fn literal_end(data: &[u8], pos: usize, report: &mut Report) -> usize {
+    let mut i: usize = pos + 1;
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+    }
+    while i < data.len()
+        invariant pos < i && i <= data.len()
+        invariant forall |j in pos + 1..i| literal_byte(data[j])
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        let b: u8 = data[i];
+        if b == 39 {
+            proof {
+                run_push(data, pos as int, i as int);
+            }
+            return i + 1;
+        }
+        if !is_literal(b) {
+            refuse(&mut report, i, CTX_LITERAL, CAUSE_NONE, false);
+            return 0;
+        }
+        proof {
+            run_push(data, pos as int, i as int);
+        }
+        i += 1;
+    }
+    refuse(&mut report, i, CTX_LITERAL, CAUSE_NONE, false);
+    0
+}
+
+/// The end of the run of at most five quotes `q` that starts at `pos`.
+fn quotes_end(data: &[u8], pos: usize, q: u8) -> usize
+    requires pos < data.len() && data[pos as int] == q && (q == 34 || q == 39)
+    ensures pos < result && result <= data.len() && result - pos <= 5
+    ensures data[result - 1] == q
+    ensures text_run(data@, pos as int, result as int)
+{
+    let mut i: usize = pos + 1;
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+    }
+    while i < data.len() && i - pos < 5 && data[i] == q
+        invariant pos < i && i <= data.len() && i - pos <= 5
+        invariant data[i - 1] == q && (q == 34 || q == 39)
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        proof {
+            run_push(data, pos as int, i as int);
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The end of `\`, blanks, a line break and all blanks and line breaks after it,
+/// when that stands at `pos`; otherwise 0.
+fn continuation_end(data: &[u8], pos: usize) -> usize
+    requires pos < data.len() && data[pos as int] == 92
+    ensures result == 0 || (result - pos >= 2 && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let w: usize = ws_end(&data, pos + 1);
+    let first: usize = newline_end(&data, w);
+    if first == 0 {
+        return 0;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_join(data, pos as int, pos + 1, w as int);
+        run_join(data, pos as int, w as int, first as int);
+    }
+    let mut i: usize = first;
+    while i < data.len()
+        invariant i <= data.len() && pos < data.len() && i - pos >= 2
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if is_blank(data[i]) {
+            proof {
+                run_push(data, pos as int, i as int);
+            }
+            i += 1;
+        } else {
+            let e: usize = newline_end(&data, i);
+            if e == 0 {
+                return i;
+            }
+            proof {
+                run_join(data, pos as int, i as int, e as int);
+            }
+            i = e;
+        }
+    }
+    i
+}
+
+/// One piece of a multi-line basic string's body: an escape, a line
+/// continuation, a line break or a plain byte.
+fn ml_piece_end(data: &[u8], i: usize, rules: u8, report: &mut Report) -> usize
+    requires i < data.len()
+    ensures result == 0 || (i < result && result <= data.len()
+        && text_run(data@, i as int, result as int))
+{
+    let b: u8 = data[i];
+    if b == 92 && data.len() - i >= 2 {
+        let c: usize = continuation_end(&data, i);
+        if c != 0 {
+            return c;
+        }
+        let e: usize = escape_end(&data, i, rules, &mut report);
+        return e;
+    }
+    if b == 10 || b == 13 {
+        let e: usize = newline_end(&data, i);
+        if e == 0 {
+            refuse(&mut report, i, CTX_ML_BASIC, CAUSE_NONE, false);
+        }
+        return e;
+    }
+    if !is_basic(b) {
+        refuse(&mut report, i, CTX_ML_BASIC, CAUSE_NONE, false);
+        return 0;
+    }
+    proof {
+        run_empty(data, i as int);
+        run_push(data, i as int, i as int);
+    }
+    i + 1
+}
+
+/// The end of the `"""` string that starts at `pos`.
+fn ml_basic_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires pos < data.len() && data.len() - pos >= 3 && data[pos as int] == 34
+        && data[pos + 1] == 34 && data[pos + 2] == 34
+    ensures result == 0 || (result - pos >= 6 && result <= data.len() && data[result - 1] == 34
+        && text_run(data@, pos as int, result as int))
+{
+    let mut i: usize = pos + 3;
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_push(data, pos as int, pos + 1);
+        run_push(data, pos as int, pos + 2);
+    }
+    while i < data.len()
+        invariant pos < data.len() && i <= data.len() && i - pos >= 3
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if data[i] == 34 {
+            let q: usize = quotes_end(&data, i, 34);
+            proof {
+                run_join(data, pos as int, i as int, q as int);
+            }
+            if q - i >= 3 {
+                return q;
+            }
+            if q >= data.len() {
+                refuse(&mut report, i, CTX_ML_BASIC, CAUSE_NONE, false);
+                return 0;
+            }
+            i = q;
+        } else {
+            let e: usize = ml_piece_end(&data, i, rules, &mut report);
+            if e == 0 {
+                return 0;
+            }
+            proof {
+                run_join(data, pos as int, i as int, e as int);
+            }
+            i = e;
+        }
+    }
+    refuse(&mut report, i, CTX_ML_BASIC, CAUSE_NONE, false);
+    0
+}
+
+/// One line break or plain byte of a `'''` string's body, or 0.
+fn ml_literal_piece(data: &[u8], i: usize) -> usize
+    requires i <= data.len()
+    ensures result == 0 || (i < result && result <= data.len()
+        && text_run(data@, i as int, result as int))
+{
+    if i >= data.len() {
+        return 0;
+    }
+    if is_literal(data[i]) {
+        proof {
+            run_empty(data, i as int);
+            run_push(data, i as int, i as int);
+        }
+        return i + 1;
+    }
+    let e: usize = newline_end(&data, i);
+    e
+}
+
+/// The end of the `'''` string that starts at `pos`.
+fn ml_literal_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires pos < data.len() && data.len() - pos >= 3 && data[pos as int] == 39
+        && data[pos + 1] == 39 && data[pos + 2] == 39
+    ensures result == 0 || (result - pos >= 6 && result <= data.len() && data[result - 1] == 39
+        && text_run(data@, pos as int, result as int))
+{
+    let mut i: usize = pos + 3;
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_push(data, pos as int, pos + 1);
+        run_push(data, pos as int, pos + 2);
+    }
+    while i < data.len()
+        invariant pos < data.len() && i <= data.len() && i - pos >= 3
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        let mut from: usize = i;
+        proof {
+            run_empty(data, i as int);
+        }
+        if data[i] == 39 {
+            from = quotes_end(&data, i, 39);
+            if from - i >= 3 {
+                proof {
+                    run_join(data, pos as int, i as int, from as int);
+                }
+                return from;
+            }
+        }
+        let e: usize = ml_literal_piece(&data, from);
+        if e == 0 {
+            // One or two quotes that no body byte follows end the body before them.
+            refuse(&mut report, i, CTX_ML_LITERAL, CAUSE_NONE, false);
+            return 0;
+        }
+        proof {
+            run_join(data, pos as int, i as int, from as int);
+            run_join(data, pos as int, from as int, e as int);
+        }
+        i = e;
+    }
+    refuse(&mut report, i, CTX_ML_LITERAL, CAUSE_NONE, false);
+    0
+}
+
+/// Whether three quotes `q` stand at `pos`.
+fn triple(data: &[u8], pos: usize, q: u8) -> bool
+    requires pos < data.len()
+    ensures result ==> data.len() - pos >= 3 && data[pos as int] == q && data[pos + 1] == q
+        && data[pos + 2] == q
+{
+    data.len() - pos >= 3 && data[pos] == q && data[pos + 1] == q && data[pos + 2] == q
+}
+
+pub fn string_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize {
+    if data[pos] == 34 {
+        if triple(&data, pos, 34) {
+            let m: usize = ml_basic_end(&data, pos, rules, &mut report);
+            return m;
+        }
+        let b: usize = basic_end(&data, pos, rules, &mut report);
+        return b;
+    }
+    if data[pos] == 39 {
+        if triple(&data, pos, 39) {
+            let m: usize = ml_literal_end(&data, pos, &mut report);
+            return m;
+        }
+        let l: usize = literal_end(&data, pos, &mut report);
+        return l;
+    }
+    refuse(&mut report, pos, CTX_VALUE, CAUSE_NONE, true);
+    0
+}
+
+/// The digits and `_` from `pos` on, after a first digit: `_` needs a digit after it.
+fn group_end(data: &[u8], pos: usize, radix: u8, context: u8, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos <= result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let mut i: usize = pos;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while i < data.len()
+        invariant 0 < pos && pos <= i && i <= data.len()
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if data[i] == 95 {
+            if data.len() - i < 2 || digit_value(data[i + 1], radix) == 16 {
+                refuse(&mut report, i + 1, context, CAUSE_NONE, false);
+                return 0;
+            }
+            proof {
+                run_push(data, pos as int, i as int);
+                run_push(data, pos as int, i + 1);
+            }
+            i += 2;
+        } else {
+            if digit_value(data[i], radix) == 16 {
+                return i;
+            }
+            proof {
+                run_push(data, pos as int, i as int);
+            }
+            i += 1;
+        }
+    }
+    i
+}
+
+/// A digit at `pos` and the group after it; `first` is the context when there is none.
+fn digits_end(data: &[u8], pos: usize, radix: u8, first: u8, context: u8, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    if pos >= data.len() || digit_value(data[pos], radix) == 16 {
+        refuse(&mut report, pos, first, CAUSE_NONE, false);
+        return 0;
+    }
+    let e: usize = group_end(&data, pos + 1, radix, context, &mut report);
+    if e == 0 {
+        return 0;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_join(data, pos as int, pos + 1, e as int);
+    }
+    e
+}
+
+/// The number that the decimal digits of `data[start..end]` write: exact up to
+/// 2^64 - 1, and above that when the number is.
+fn decimal_magnitude(data: &[u8], start: usize, end: usize) -> u128
+    requires start <= end && end <= data.len()
+    ensures result <= 295147905179352825872
+    ensures result <= 18446744073709551615 ==> result == decimal_value(data@, start as int, end - start)
+    ensures result > 18446744073709551615
+        ==> decimal_value(data@, start as int, end - start) > 18446744073709551615
+{
+    let mut v: u128 = 0;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        invariant v <= 295147905179352825872
+        invariant v <= 18446744073709551615 ==> v == decimal_value(data, start as int, i - start)
+        invariant v > 18446744073709551615
+            ==> decimal_value(data, start as int, i - start) > 18446744073709551615
+        decreases end - i
+    {
+        let b: u8 = data[i];
+        if b < 48 || b > 57 {
+            proof {
+                decimal_other(data, start as int, i - start);
+            }
+            i += 1;
+            continue;
+        }
+        proof {
+            decimal_digit(data, start as int, i - start);
+        }
+        if v <= 18446744073709551615 {
+            v = v * 10 + (b - 48) as u128;
+        }
+        i += 1;
+    }
+    v
+}
+
+pub fn magnitude(data: &[u8], start: usize, end: usize, radix: u8) -> u128 {
+    if radix == 10 {
+        return decimal_magnitude(&data, start, end);
+    }
+    let mut v: u128 = 0;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len() && radix != 10
+        invariant v <= 295147905179352825872
+        decreases end - i
+    {
+        let d: u8 = digit_value(data[i], radix);
+        if d < 16 && v <= 18446744073709551615 {
+            if radix == 16 {
+                v = v * 16 + d as u128;
+            } else if radix == 8 {
+                v = v * 8 + d as u128;
+            } else {
+                v = v * 2 + d as u128;
+            }
+        }
+        i += 1;
+    }
+    v
+}
+
+/// The two digits at `pos` as a number, or 100.
+fn two(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures result <= 100
+    ensures result < 100 ==> data.len() - pos >= 2 && text_run(data@, pos as int, pos + 2)
+{
+    if data.len() - pos < 2 {
+        return 100;
+    }
+    let a: u8 = data[pos];
+    let b: u8 = data[pos + 1];
+    if !is_digit(a) || !is_digit(b) {
+        return 100;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_push(data, pos as int, pos + 1);
+    }
+    (a - 48) as usize * 10 + (b - 48) as usize
+}
+
+/// The end of a two-digit field at `pos` that must lie in `low..=high`.
+fn field_end(data: &[u8], pos: usize, low: usize, high: usize, context: u8, report: &mut Report) -> usize
+    requires pos <= data.len()
+    ensures result == 0 || (result == pos + 2 && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let v: usize = two(&data, pos);
+    if v == 100 {
+        refuse(&mut report, pos, context, CAUSE_NONE, false);
+        return 0;
+    }
+    if v < low || v > high {
+        refuse(&mut report, pos, context, CAUSE_RANGE, false);
+        return 0;
+    }
+    pos + 2
+}
+
+/// The end of the byte `b` that must stand at `pos`.
+fn byte_end(data: &[u8], pos: usize, b: u8, context: u8, report: &mut Report) -> usize
+    requires pos <= data.len() && text_byte(b)
+    ensures result == 0 || (result == pos + 1 && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    if pos >= data.len() || data[pos] != b {
+        refuse(&mut report, pos, context, CAUSE_NONE, false);
+        return 0;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+    }
+    pos + 1
+}
+
+fn month_days(year: usize, month: usize) -> usize {
+    if month == 2 {
+        let leap: bool = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        return if leap { 29 } else { 28 };
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Whether four digits and `-` stand at `pos`.
+fn year_ahead(data: &[u8], pos: usize) -> bool
+    requires pos <= data.len()
+    ensures result ==> data.len() - pos >= 5 && text_run(data@, pos as int, pos + 5)
+{
+    if data.len() - pos < 5 || data[pos + 4] != 45 {
+        return false;
+    }
+    let a: usize = two(&data, pos);
+    let b: usize = two(&data, pos + 2);
+    if a == 100 || b == 100 {
+        return false;
+    }
+    proof {
+        run_join(data, pos as int, pos + 2, pos + 4);
+        run_push(data, pos as int, pos + 4);
+    }
+    true
+}
+
+/// The end of the date at `pos`, which starts with a year and `-`.
+fn date_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires pos <= data.len() && data.len() - pos >= 5 && text_run(data@, pos as int, pos + 5)
+    ensures result == 0 || (result == pos + 10 && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let m: usize = field_end(&data, pos + 5, 1, 12, CTX_DATE, &mut report);
+    if m == 0 {
+        return 0;
+    }
+    let h: usize = byte_end(&data, m, 45, CTX_DATE, &mut report);
+    if h == 0 {
+        return 0;
+    }
+    let year: usize = two(&data, pos) * 100 + two(&data, pos + 2);
+    let most: usize = month_days(year, two(&data, pos + 5));
+    let d: usize = field_end(&data, h, 1, most, CTX_DATE, &mut report);
+    if d == 0 {
+        return 0;
+    }
+    proof {
+        run_join(data, pos as int, pos + 5, m as int);
+        run_join(data, pos as int, m as int, h as int);
+        run_join(data, pos as int, h as int, d as int);
+    }
+    d
+}
+
+/// Whether an hour and `:` stand at `pos`.
+fn hour_ahead(data: &[u8], pos: usize) -> bool
+    requires pos <= data.len()
+    ensures result ==> data.len() - pos >= 3 && text_run(data@, pos as int, pos + 3)
+{
+    if data.len() - pos < 3 || data[pos + 2] != 58 {
+        return false;
+    }
+    if two(&data, pos) > 23 {
+        return false;
+    }
+    proof {
+        run_push(data, pos as int, pos + 2);
+    }
+    true
+}
+
+/// The digits from `pos` on.
+fn plain_digits_end(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures pos <= result && result <= data.len() && text_run(data@, pos as int, result as int)
+{
+    let mut i: usize = pos;
+    proof {
+        run_empty(data, pos as int);
+    }
+    while i < data.len()
+        invariant pos <= i && i <= data.len()
+        invariant text_run(data, pos as int, i as int)
+        decreases data.len() - i
+    {
+        if !is_digit(data[i]) {
+            return i;
+        }
+        proof {
+            run_push(data, pos as int, i as int);
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The seconds after `:` at `pos` and their fraction.
+fn second_end(data: &[u8], pos: usize, context: u8, report: &mut Report) -> usize
+    requires pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let c: usize = byte_end(&data, pos, 58, context, &mut report);
+    if c == 0 {
+        return 0;
+    }
+    let s: usize = field_end(&data, c, 0, 60, context, &mut report);
+    if s == 0 {
+        return 0;
+    }
+    proof {
+        run_join(data, pos as int, c as int, s as int);
+    }
+    if s < data.len() && data[s] == 46 {
+        let f: usize = plain_digits_end(&data, s + 1);
+        if f > s + 1 {
+            proof {
+                run_push(data, pos as int, s as int);
+                run_join(data, pos as int, s + 1, f as int);
+            }
+            return f;
+        }
+    }
+    s
+}
+
+/// The end of the time at `pos`, which starts with an hour and `:`.
+fn time_end(data: &[u8], pos: usize, rules: u8, context: u8, report: &mut Report) -> usize
+    requires pos <= data.len() && data.len() - pos >= 3 && text_run(data@, pos as int, pos + 3)
+    ensures result == 0 || (pos < result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let m: usize = field_end(&data, pos + 3, 0, 59, context, &mut report);
+    if m == 0 {
+        return 0;
+    }
+    proof {
+        run_join(data, pos as int, pos + 3, m as int);
+    }
+    if rules != RULES_08 && (m >= data.len() || data[m] != 58) {
+        return m;
+    }
+    let s: usize = second_end(&data, m, context, &mut report);
+    if s == 0 {
+        return 0;
+    }
+    proof {
+        run_join(data, pos as int, m as int, s as int);
+    }
+    s
+}
+
+/// The end of the optional UTC offset at `pos` (`pos` itself when there is none).
+fn offset_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures result == 0 || (pos <= result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    proof {
+        run_empty(data, pos as int);
+    }
+    if pos >= data.len() {
+        return pos;
+    }
+    let b: u8 = data[pos];
+    if b == 90 || b == 122 {
+        proof {
+            run_push(data, pos as int, pos as int);
+        }
+        return pos + 1;
+    }
+    if b != 43 && b != 45 {
+        return pos;
+    }
+    let h: usize = field_end(&data, pos + 1, 0, 23, CTX_OFFSET, &mut report);
+    if h == 0 {
+        return 0;
+    }
+    let c: usize = byte_end(&data, h, 58, CTX_OFFSET, &mut report);
+    if c == 0 {
+        return 0;
+    }
+    let m: usize = field_end(&data, c, 0, 59, CTX_OFFSET, &mut report);
+    if m == 0 {
+        return 0;
+    }
+    proof {
+        run_push(data, pos as int, pos as int);
+        run_join(data, pos as int, pos + 1, h as int);
+        run_join(data, pos as int, h as int, c as int);
+        run_join(data, pos as int, c as int, m as int);
+    }
+    m
+}
+
+/// The end of the date, or date and time, at `pos`.
+fn date_time_end(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> usize
+    requires pos <= data.len() && data.len() - pos >= 5 && text_run(data@, pos as int, pos + 5)
+    ensures result == 0 || (pos < result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let d: usize = date_end(&data, pos, &mut report);
+    if d == 0 {
+        return 0;
+    }
+    if d >= data.len() {
+        return d;
+    }
+    let b: u8 = data[d];
+    if !(b == 84 || b == 116 || b == 32) || !hour_ahead(&data, d + 1) {
+        return d;
+    }
+    let t: usize = time_end(&data, d + 1, rules, CTX_DATE, &mut report);
+    if t == 0 {
+        return 0;
+    }
+    let o: usize = offset_end(&data, t, &mut report);
+    if o == 0 {
+        return 0;
+    }
+    proof {
+        run_push(data, pos as int, d as int);
+        run_join(data, pos as int, d + 1, t as int);
+        run_join(data, pos as int, t as int, o as int);
+    }
+    o
+}
+
+/// The end of the exponent whose `e` is at `pos`.
+fn exponent_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires pos < data.len() && (data[pos as int] == 101 || data[pos as int] == 69)
+    ensures result == 0 || (pos < result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let mut s: usize = pos + 1;
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+    }
+    if s < data.len() && (data[s] == 43 || data[s] == 45) {
+        proof {
+            run_push(data, pos as int, s as int);
+        }
+        s += 1;
+    }
+    let e: usize = digits_end(&data, s, 10, CTX_FLOAT, CTX_FLOAT_DIGIT, &mut report);
+    if e == 0 {
+        return 0;
+    }
+    proof {
+        run_join(data, pos as int, s as int, e as int);
+    }
+    e
+}
+
+/// The end of the fraction whose `.` is at `pos`, with the exponent after it.
+fn fraction_end(data: &[u8], pos: usize, report: &mut Report) -> usize
+    requires pos < data.len() && data[pos as int] == 46
+    ensures result == 0 || (pos < result && result <= data.len()
+        && text_run(data@, pos as int, result as int))
+{
+    let f: usize = digits_end(&data, pos + 1, 10, CTX_FLOAT_DIGIT, CTX_FLOAT_DIGITS, &mut report);
+    if f == 0 {
+        return 0;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_join(data, pos as int, pos + 1, f as int);
+    }
+    if f < data.len() && (data[f] == 101 || data[f] == 69) {
+        let e: usize = exponent_end(&data, f, &mut report);
+        if e == 0 {
+            return 0;
+        }
+        proof {
+            run_join(data, pos as int, f as int, e as int);
+        }
+        return e;
+    }
+    f
+}
+
+/// The digits of 2^1024 - 2^970, the least value that rounds to infinity.
+const LIMIT_DIGITS: [u8; 309] = [
+    49, 55, 57, 55, 54, 57, 51, 49, 51, 52, 56, 54, 50, 51, 49, 53, 56, 48, 55, 57,
+    51, 55, 50, 56, 57, 55, 49, 52, 48, 53, 51, 48, 51, 52, 49, 53, 48, 55, 57, 57,
+    51, 52, 49, 51, 50, 55, 49, 48, 48, 51, 55, 56, 50, 54, 57, 51, 54, 49, 55, 51,
+    55, 55, 56, 57, 56, 48, 52, 52, 52, 57, 54, 56, 50, 57, 50, 55, 54, 52, 55, 53,
+    48, 57, 52, 54, 54, 52, 57, 48, 49, 55, 57, 55, 55, 53, 56, 55, 50, 48, 55, 48,
+    57, 54, 51, 51, 48, 50, 56, 54, 52, 49, 54, 54, 57, 50, 56, 56, 55, 57, 49, 48,
+    57, 52, 54, 53, 53, 53, 53, 52, 55, 56, 53, 49, 57, 52, 48, 52, 48, 50, 54, 51,
+    48, 54, 53, 55, 52, 56, 56, 54, 55, 49, 53, 48, 53, 56, 50, 48, 54, 56, 49, 57,
+    48, 56, 57, 48, 50, 48, 48, 48, 55, 48, 56, 51, 56, 51, 54, 55, 54, 50, 55, 51,
+    56, 53, 52, 56, 52, 53, 56, 49, 55, 55, 49, 49, 53, 51, 49, 55, 54, 52, 52, 55,
+    53, 55, 51, 48, 50, 55, 48, 48, 54, 57, 56, 53, 53, 53, 55, 49, 51, 54, 54, 57,
+    53, 57, 54, 50, 50, 56, 52, 50, 57, 49, 52, 56, 49, 57, 56, 54, 48, 56, 51, 52,
+    57, 51, 54, 52, 55, 53, 50, 57, 50, 55, 49, 57, 48, 55, 52, 49, 54, 56, 52, 52,
+    52, 51, 54, 53, 53, 49, 48, 55, 48, 52, 51, 52, 50, 55, 49, 49, 53, 53, 57, 54,
+    57, 57, 53, 48, 56, 48, 57, 51, 48, 52, 50, 56, 56, 48, 49, 55, 55, 57, 48, 52,
+    49, 55, 52, 52, 57, 55, 55, 57, 50,
+];
+
+/// How the significant digits of `data[start..end]` compare with the digits of
+/// the limit: 0 less, 1 not less; 2 when every digit is zero.
+fn compare_limit(data: &[u8], start: usize, end: usize) -> u8
+    requires start <= end && end <= data.len()
+    ensures start == end ==> result == 2
+{
+    let mut i: usize = start;
+    let mut k: usize = 0;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len() && k <= 309 && k <= i - start
+        decreases end - i
+    {
+        let b: u8 = data[i];
+        if is_digit(b) && (k > 0 || b != 48) {
+            if k >= 309 {
+                return 1;
+            }
+            if b < LIMIT_DIGITS[k] {
+                return 0;
+            }
+            if b > LIMIT_DIGITS[k] {
+                return 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    if k == 0 {
+        return 2;
+    }
+    if k == 309 { 1 } else { 0 }
+}
+
+/// The offset of the first byte of `data[start..end]` that is `a` or `b`, or `end`.
+fn find_either(data: &[u8], start: usize, end: usize, a: u8, b: u8) -> usize
+    requires start <= end && end <= data.len()
+    ensures start <= result && result <= end
+{
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        if data[i] == a || data[i] == b {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// How many digits `data[start..end]` holds from its first nonzero digit on
+/// (`leading` false), or how many zeros before that digit (`leading` true).
+fn count_digits(data: &[u8], start: usize, end: usize, leading: bool) -> usize
+    requires start <= end && end <= data.len()
+    ensures result <= end - start
+{
+    let mut i: usize = start;
+    let mut zeros: usize = 0;
+    let mut rest: usize = 0;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        invariant zeros <= i - start && rest <= i - start
+        decreases end - i
+    {
+        let b: u8 = data[i];
+        if is_digit(b) {
+            if rest > 0 || b != 48 {
+                if leading {
+                    return zeros;
+                }
+                rest += 1;
+            } else {
+                zeros += 1;
+            }
+        }
+        i += 1;
+    }
+    if leading { zeros } else { rest }
+}
+
+/// The exponent's digits as Rust reads them: no growth once it is 65536 or more.
+fn exponent_value(data: &[u8], start: usize, end: usize) -> usize
+    requires start <= end && end <= data.len()
+    ensures result <= 655359
+{
+    let mut v: usize = 0;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len() && v <= 655359
+        decreases end - i
+    {
+        if is_digit(data[i]) && v < 65536 {
+            v = v * 10 + (data[i] - 48) as usize;
+        }
+        i += 1;
+    }
+    v
+}
+
+pub fn overflows(data: &[u8], start: usize, end: usize) -> bool {
+    let e: usize = find_either(&data, start, end, 101, 69);
+    let dot: usize = find_either(&data, start, e, 46, 46);
+    let c: u8 = compare_limit(&data, start, e);
+    if c == 2 {
+        return false;
+    }
+    // The value is 0.d1d2... times ten to the power `up - down`.
+    let mut up: u128 = count_digits(&data, start, dot, false) as u128;
+    let mut down: u128 = 309;
+    if up == 0 {
+        down += count_digits(&data, dot, e, true) as u128;
+    }
+    let x: u128 = exponent_value(&data, e, end) as u128;
+    if end - e >= 2 && data[e + 1] == 45 {
+        down += x;
+    } else {
+        up += x;
+    }
+    up > down || (up == down && c == 1)
+}
+
+fn lexeme(kind: u8, end: usize) -> Lexeme
+    ensures result.kind == kind && result.end == end
+{
+    Lexeme { kind: kind, end: end }
+}
+
+/// The float at `pos` whose digits are `data[s..end]`: refused when it overflows.
+fn check_float(data: &[u8], pos: usize, s: usize, end: usize, rules: u8, report: &mut Report) -> Lexeme
+    requires pos <= s && s < end && end <= data.len() && text_run(data@, pos as int, end as int)
+    ensures result.kind == LEX_REFUSED || (result.kind == LEX_FLOAT && result.end == end)
+{
+    // The crate refuses `+inf` from digits only; `-1e400` is minus infinity.
+    if data[pos] != 45 || rules != RULES_08 {
+        if overflows(&data, s, end) {
+            refuse(&mut report, pos, CTX_FLOAT, CAUSE_NONE, false);
+            return lexeme(LEX_REFUSED, 0);
+        }
+    }
+    lexeme(LEX_FLOAT, end)
+}
+
+/// The integer at `pos` with digits `data[s..end]` in base `radix`: refused
+/// when it does not fit an `i64`.
+fn check_integer(data: &[u8], pos: usize, s: usize, end: usize, radix: u8, report: &mut Report) -> Lexeme
+    requires pos <= s && s < end && end <= data.len() && text_run(data@, pos as int, end as int)
+    ensures result.kind == LEX_REFUSED || (result.kind == LEX_INTEGER && result.end == end)
+{
+    let m: u128 = magnitude(&data, s, end, radix);
+    if data[pos] == 45 {
+        if m > 9223372036854775808 {
+            refuse(&mut report, pos, CTX_NONE, CAUSE_SMALL, false);
+            return lexeme(LEX_REFUSED, 0);
+        }
+    } else if m > 9223372036854775807 {
+        refuse(&mut report, pos, CTX_NONE, CAUSE_LARGE, false);
+        return lexeme(LEX_REFUSED, 0);
+    }
+    lexeme(LEX_INTEGER, end)
+}
+
+/// The integer with a radix prefix at `pos`.
+fn radix_integer(data: &[u8], pos: usize, radix: u8, first: u8, context: u8, report: &mut Report) -> Lexeme
+    requires pos < data.len() && data.len() - pos >= 2 && text_run(data@, pos as int, pos + 2)
+    ensures result.kind == LEX_REFUSED || (result.kind == LEX_INTEGER && pos < result.end
+        && result.end <= data.len() && text_run(data@, pos as int, result.end as int))
+{
+    let e: usize = digits_end(&data, pos + 2, radix, first, context, &mut report);
+    if e == 0 {
+        return lexeme(LEX_REFUSED, 0);
+    }
+    proof {
+        run_join(data, pos as int, pos + 2, e as int);
+    }
+    let t: Lexeme = check_integer(&data, pos, pos + 2, e, radix, &mut report);
+    t
+}
+
+/// The decimal integer or float at `pos` whose first digit is at `s`.
+fn decimal(data: &[u8], pos: usize, s: usize, rules: u8, report: &mut Report) -> Lexeme
+    requires pos <= s && s < data.len() && data[s as int] >= 48 && data[s as int] <= 57
+        && text_run(data@, pos as int, s as int)
+    ensures result.kind == LEX_REFUSED || ((result.kind == LEX_INTEGER || result.kind == LEX_FLOAT)
+        && pos < result.end && result.end <= data.len() && text_run(data@, pos as int, result.end as int))
+{
+    let mut e: usize = s + 1;
+    proof {
+        run_push(data, pos as int, s as int);
+    }
+    if data[s] != 48 {
+        let g: usize = group_end(&data, s + 1, 10, CTX_INTEGER_DIGIT, &mut report);
+        if g == 0 {
+            return lexeme(LEX_REFUSED, 0);
+        }
+        proof {
+            run_join(data, pos as int, s + 1, g as int);
+        }
+        e = g;
+    }
+    if e < data.len() && (data[e] == 101 || data[e] == 69 || data[e] == 46) {
+        let mut x: usize = 0;
+        if data[e] == 46 {
+            x = fraction_end(&data, e, &mut report);
+        } else {
+            x = exponent_end(&data, e, &mut report);
+        }
+        if x == 0 {
+            return lexeme(LEX_REFUSED, 0);
+        }
+        proof {
+            run_join(data, pos as int, e as int, x as int);
+        }
+        let f: Lexeme = check_float(&data, pos, s, x, rules, &mut report);
+        return f;
+    }
+    let t: Lexeme = check_integer(&data, pos, s, e, 10, &mut report);
+    t
+}
+
+/// Whether `inf` or `nan` stands at `pos`.
+pub fn special_ahead(data: &[u8], pos: usize) -> bool {
+    if data.len() - pos < 3 {
+        return false;
+    }
+    let a: u8 = data[pos];
+    let b: u8 = data[pos + 1];
+    let c: u8 = data[pos + 2];
+    if !((a == 105 && b == 110 && c == 102) || (a == 110 && b == 97 && c == 110)) {
+        return false;
+    }
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+        run_push(data, pos as int, pos + 1);
+        run_push(data, pos as int, pos + 2);
+    }
+    true
+}
+
+/// The number at `pos` that is no date or time.
+fn plain_number(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> Lexeme
+    requires pos < data.len() && text_byte(data[pos as int])
+    ensures result.kind == LEX_REFUSED || ((result.kind == LEX_INTEGER || result.kind == LEX_FLOAT)
+        && pos < result.end && result.end <= data.len() && text_run(data@, pos as int, result.end as int))
+{
+    let b: u8 = data[pos];
+    proof {
+        run_empty(data, pos as int);
+        run_push(data, pos as int, pos as int);
+    }
+    if b == 48 && data.len() - pos >= 2 && (data[pos + 1] == 120 || data[pos + 1] == 111 || data[pos + 1] == 98) {
+        let r: u8 = data[pos + 1];
+        proof {
+            run_push(data, pos as int, pos + 1);
+        }
+        let mut t: Lexeme = lexeme(LEX_REFUSED, 0);
+        if r == 120 {
+            t = radix_integer(&data, pos, 16, CTX_HEX, CTX_HEX_DIGIT, &mut report);
+        } else if r == 111 {
+            t = radix_integer(&data, pos, 8, CTX_OCTAL, CTX_OCTAL_DIGIT, &mut report);
+        } else {
+            t = radix_integer(&data, pos, 2, CTX_BINARY, CTX_BINARY_DIGIT, &mut report);
+        }
+        return t;
+    }
+    let signed: bool = b == 43 || b == 45;
+    let s: usize = if signed { pos + 1 } else { pos };
+    if s < data.len() && is_digit(data[s]) {
+        let d: Lexeme = decimal(&data, pos, s, rules, &mut report);
+        return d;
+    }
+    if special_ahead(&data, s) {
+        proof {
+            run_join(data, pos as int, s as int, s + 3);
+        }
+        return lexeme(LEX_FLOAT, s + 3);
+    }
+    refuse(&mut report, s, CTX_INTEGER, CAUSE_NONE, true);
+    lexeme(LEX_REFUSED, 0)
+}
+
+pub fn number(data: &[u8], pos: usize, rules: u8, report: &mut Report) -> Lexeme {
+    let b: u8 = data[pos];
+    if !(is_digit(b) || b == 43 || b == 45) {
+        return lexeme(LEX_NONE, 0);
+    }
+    let mut e: usize = 0;
+    if year_ahead(&data, pos) {
+        e = date_time_end(&data, pos, rules, &mut report);
+    } else if hour_ahead(&data, pos) {
+        e = time_end(&data, pos, rules, CTX_TIME, &mut report);
+    } else {
+        let t: Lexeme = plain_number(&data, pos, rules, &mut report);
+        return t;
+    }
+    if e == 0 {
+        return lexeme(LEX_REFUSED, 0);
+    }
+    lexeme(LEX_DATETIME, e)
+}
+
+/// The length of the well-formed UTF-8 sequence at `pos`, or 0.
+fn sequence(data: &[u8], pos: usize) -> usize
+    requires pos < data.len()
+    ensures result <= 4 && result <= data.len() - pos
+{
+    let a: u8 = data[pos];
+    if a < 128 {
+        return 1;
+    }
+    let left: usize = data.len() - pos;
+    if a < 194 || a > 244 || left < 2 {
+        return 0;
+    }
+    let b: u8 = data[pos + 1];
+    let low: u8 = if a == 224 { 160 } else { if a == 240 { 144 } else { 128 } };
+    let high: u8 = if a == 237 { 159 } else { if a == 244 { 143 } else { 191 } };
+    if b < low || b > high {
+        return 0;
+    }
+    if a < 224 {
+        return 2;
+    }
+    if left < 3 || data[pos + 2] < 128 || data[pos + 2] > 191 {
+        return 0;
+    }
+    if a < 240 {
+        return 3;
+    }
+    if left < 4 || data[pos + 3] < 128 || data[pos + 3] > 191 {
+        return 0;
+    }
+    4
+}
+
+pub fn utf8_prefix(data: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len()
+        decreases data.len() - i
+    {
+        let n: usize = sequence(&data, i);
+        if n == 0 {
+            return i;
+        }
+        i += n;
+    }
+    i
+}

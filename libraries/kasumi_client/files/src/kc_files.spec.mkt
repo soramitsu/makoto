@@ -1,0 +1,174 @@
+// The files of an installed Kasumi client profile: `read_file` of `kasumi-client/src/
+// profile.rs:242-279`, the bearer file of `kasumi-transport/src/credentials.rs`, and the
+// functions of `ClientProfile` that read them.
+//
+// WHAT THIS MODULE RELIES ON FROM THE HOST. The checker knows only that `os_open` returns a
+// handle or a negative error; what the handle stands for is the host runtime's code, not a
+// proof. This module relies on `os_open(path, n, mode)` doing the following, which can be
+// read in `crates/makoto-cgen/src/host_io.c`, function `open_run`, at makoto d5d61bd (the
+// frozen compiler, `target/head-d5d61bd`):
+//   1. no symbolic link is followed in the last component (`O_NOFOLLOW`, every mode);
+//   2. a FIFO or device does not block the open and the descriptor is not inherited
+//      (`O_NONBLOCK`, `O_CLOEXEC`, every mode);
+//   3. the opened object is a regular file (`S_ISREG`, every mode but 2), else -EINVAL;
+//   4. in mode 4 the owner is the effective user (`st_uid == geteuid()`) and no group or
+//      other permission bit is set (`(st_mode & 0077) == 0`), else -EACCES;
+// and that 3 and 4 are read with `fstat` from the opened descriptor, not from the path, so a
+// file swapped between the check and the read cannot pass. It also relies on
+// `os_file_snapshot` (`mk_os_file_snapshot`, same file) giving, from `fstat` of the handle,
+// the size in bytes 24 to 31 and the modification time in bytes 32 to 47.
+// `conformance/files.py` runs these cases against the built library.
+//
+// The table of the Rust checks beside the host lines, and what neither side checks, is in
+// ../NOTES.md, "The file checks".
+
+use kc_profile::Profile;
+use kc_rpc::Client;
+
+/// `ProfileTlsFiles::load` and `connection`: the bound on each PEM file.
+pub const MAX_PEM_BYTES: usize = 1048576;
+/// `credentials::MAX_CREDENTIAL_BYTES`, the bound on the bearer file.
+pub const MAX_CREDENTIAL_BYTES: usize = 65536;
+/// `credentials::token`'s bound on the token itself (credentials.rs:106).
+pub const MAX_BEARER_BYTES: usize = 16384;
+
+/// Why a file was refused, for the service's start-up refusal. `errno` is the host's
+/// negative code for `OPEN_FAILED` and `READ_FAILED`, else 0. `file` says which file.
+/// Never holds a path or any content.
+#[derive(Copy)]
+pub struct FileError {
+    pub code: u8,
+    pub file: u8,
+    pub errno: i64,
+}
+
+/// "client profile paths must be absolute" (the empty path too).
+pub const NOT_ABSOLUTE: u8 = 1;
+/// The open or its checks failed; `errno` tells them apart: -ELOOP a symbolic link
+/// ("opening ..."), -EINVAL not a regular file ("client profile input must be a regular
+/// file") or a path with NUL, -EACCES a private file with another owner or a group or other
+/// bit ("client profile private file must be owned by this user with owner-only
+/// permissions") or one the user may not open, otherwise the operating system's code.
+pub const OPEN_FAILED: u8 = 2;
+/// Empty, or longer than the limit ("client profile input exceeds byte limit").
+pub const BYTE_LIMIT: u8 = 3;
+/// Shorter or longer than its size said, or its size or modification time changed
+/// ("client profile input changed during read").
+pub const CHANGED: u8 = 4;
+/// A read or `fstat` failed.
+pub const READ_FAILED: u8 = 5;
+/// The buffer could not be reserved.
+pub const NO_MEMORY: u8 = 6;
+/// The profile's bytes were refused (`kc_profile::load`).
+pub const PROFILE_REFUSED: u8 = 7;
+/// "credential token is empty or malformed" (or "credential is not UTF-8").
+pub const TOKEN_MALFORMED: u8 = 8;
+/// `kc_rpc::connect` refused the material or could not start its workers, or the client
+/// has no pools.
+pub const NOT_CONNECTED: u8 = 9;
+
+/// Values of `FileError.file`.
+pub const F_NONE: u8 = 0;
+pub const F_PROFILE: u8 = 1;
+pub const F_CERTIFICATE: u8 = 2;
+pub const F_PRIVATE_KEY: u8 = 3;
+pub const F_SERVER_CA: u8 = 4;
+pub const F_BEARER: u8 = 5;
+
+/// An absolute path (`Path::is_absolute` on Unix).
+pub spec fn absolute(path: Seq<u8>) -> bool {
+    path.len() > 0 && path[0] == 47
+}
+
+/// The Rust `read_file(path, maximum, private)`: an absolute path, opened as the header
+/// describes (mode 4 when `private`, else mode 0), 1 to `maximum` bytes, all of them read,
+/// no byte after them, and the size and modification time the same after the read as before.
+/// What was read is wiped on every refusal; the caller wipes what it gets.
+pub fn read_file(path: &[u8], maximum: usize, private: bool) -> Result<Vec<u8>, FileError>
+    uses fs, alloc
+    ensures is_ok(result) ==> 0 < unwrap_spec(result).len() && unwrap_spec(result).len() <= maximum
+    ensures !absolute(path@) ==> result == Err(FileError { code: NOT_ABSOLUTE, file: F_NONE, errno: 0 });
+
+example read_file([112], 16, true) == Err(FileError { code: 1, file: 0, errno: 0 });
+example read_file([112], 16, true) != Ok([1]);
+example read_file([], 16, false) == Err(FileError { code: 1, file: 0, errno: 0 });
+
+/// The result is the refusal `NOT_ABSOLUTE` of `file`.
+pub spec fn relative_refusal(e: FileError, file: u8) -> bool {
+    e.code == NOT_ABSOLUTE && e.file == file && e.errno == 0
+}
+
+/// `ClientProfile::load_with_sha256(path)`: the owner-only profile file of at most
+/// `kc_profile::MAX_PROFILE_BYTES`, then `kc_profile::load` on exactly the bytes read.
+/// Compare `sha256` with the signed runtime digest, then call `kc_profile::require_binding`.
+pub fn load_file(path: &[u8]) -> Result<Profile, FileError>
+    uses fs, alloc
+    ensures match result { Ok(p) => absolute(path@), Err(e) => !absolute(path@) ==> relative_refusal(e, F_PROFILE) };
+
+example load_file([112]) == Err(FileError { code: 1, file: 1, errno: 0 });
+example load_file([112]) != Err(FileError { code: 2, file: 1, errno: 0 });
+
+/// `ClientProfile::bearer`: the owner-only bearer file of at most `MAX_CREDENTIAL_BYTES`,
+/// read again on each call, one final `\n` or `\r\n` removed, then 1 to `MAX_BEARER_BYTES`
+/// visible ASCII bytes. The caller wipes the result.
+pub fn bearer(p: &Profile) -> Result<Vec<u8>, FileError>
+    uses fs, alloc
+    ensures is_ok(result) ==> 0 < unwrap_spec(result).len() && unwrap_spec(result).len() <= MAX_BEARER_BYTES
+    ensures match result { Ok(t) => absolute(p.bearer_file@), Err(e) => !absolute(p.bearer_file@) ==> relative_refusal(e, F_BEARER) };
+
+example bearer(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [98], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}) == Err(FileError { code: 1, file: 5, errno: 0 });
+example bearer(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [98], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}) != Ok([97]);
+
+/// `ClientProfile::connection(false)` and the connect that follows it: the certificate, the
+/// owner-only private key, the server CA (in the Rust's order), then the bearer, and
+/// `kc_profile::connect_with_unchecked_material` with them. The key and the bearer read here
+/// are wiped before the return. The first call opens the connection (the Rust connects at
+/// once, so a wrong pin fails there at start-up and here at the first call).
+pub fn connect(p: &Profile, workers: u64) -> Result<Client, FileError>
+    uses fs, alloc, net, time, thread
+    ensures match result { Ok(c) => absolute(p.certificate@), Err(e) => !absolute(p.certificate@) ==> relative_refusal(e, F_CERTIFICATE) };
+
+example connect(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [99], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}, 1) == Err(FileError { code: 1, file: 2, errno: 0 });
+example connect(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [99], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}, 1) != Err(FileError { code: 9, file: 0, errno: 0 });
+
+/// A client over the pools of `c` that carries the bearer as the file has it now
+/// (`bearer`, then `kc_rpc::with_token`). The Rust services call `profile.bearer()` once per
+/// operation; call this once per operation, use the result for that operation and its
+/// retries, then `kc_rpc::wipe_token` it. A refused file refuses the operation: the last
+/// good token is never used again.
+pub fn fresh(c: &Client, p: &Profile) -> Result<Client, FileError>
+    uses fs, alloc
+    ensures match result { Ok(x) => absolute(p.bearer_file@), Err(e) => !absolute(p.bearer_file@) ==> relative_refusal(e, F_BEARER) };
+
+example fresh(Client { writes: None, reads: None, token: [97] }, Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [98], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}) == Err(FileError { code: 1, file: 5, errno: 0 });
+example fresh(Client { writes: None, reads: None, token: [97] }, Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [98], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}) != Err(FileError { code: 9, file: 0, errno: 0 });

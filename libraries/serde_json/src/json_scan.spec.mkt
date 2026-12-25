@@ -6,6 +6,18 @@
 // offset 0, so 0 is free as the failure mark. On failure they record the
 // error kind and byte offset in `fault` and leave it alone otherwise.
 // Higher layers wrap them into `Result<_, JsonError>`.
+//
+// What a failure offset means (serde_json 1.0.151 `from_slice`, 2026-12-19):
+// - The `serde_` functions, `ignore_end` and `serde_parse` report serde's own
+//   ErrorCode (`SE_`) and serde's index: the `SliceRead` index whose
+//   `position_of_index` is the "line L column C" serde prints
+//   (`json_message::put_position`). They scan to `data.len()`, as serde's
+//   reader sees the whole body.
+// - Every other function reports the coarse `ERR_` kind and the byte serde
+//   blames: the last byte its reader consumed (`error`), the byte it peeked
+//   at (`peek_error`), or `end` when the input ended. serde's index is
+//   `min(offset + 1, data.len())`. The size limit, `ERR_TYPE`, `ERR_SPAN` and
+//   the other reader kinds are this library's own.
 
 /// A half-open byte interval `[start, end)` of the input.
 #[derive(Copy)]
@@ -150,7 +162,12 @@ pub fn skip_ws(data: &[u8], pos: usize, end: usize) -> usize
     ensures pos <= result && result <= end;
 
 /// The end of the string token whose opening quote is at `pos`. Checks
-/// escapes, surrogate pairs, UTF-8 and control characters. 0 on failure.
+/// escapes, surrogate pairs, UTF-8 and control characters. 0 on failure, in
+/// serde's order: the first failure its reader meets, and invalid UTF-8 only
+/// at the closing quote (read.rs `as_str`). Escape failures are blamed on
+/// the byte serde stops at: the letter after the backslash, the fourth hex
+/// digit, the byte after a leading surrogate, or `end` (`ERR_EOF`) when the
+/// input ends inside the escape.
 pub fn string_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize
     requires pos <= end && end <= data.len()
     ensures result == 0 || (pos < result && result <= end);
@@ -165,6 +182,63 @@ pub fn number_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) ->
 pub fn value_end(data: &[u8], pos: usize, end: usize, max_depth: usize, fault: &mut JsonError) -> usize
     requires pos <= end && end <= data.len()
     ensures result == 0 || (pos < result && result <= end);
+
+/// The coarse `ERR_` kind of a serde code (`SE_`); other kinds unchanged.
+pub fn coarse(kind: u8) -> u8
+    ensures kind < 32 || kind == 55 || kind > 56 ==> result == kind
+    ensures 32 <= kind && kind <= 35 ==> result == ERR_EOF
+    ensures kind == SE_EXPECTED_COLON || kind == SE_EXPECTED_LIST_COMMA_OR_END
+        || kind == SE_EXPECTED_OBJECT_COMMA_OR_END || kind == SE_EXPECTED_IDENT
+        || kind == SE_EXPECTED_VALUE || kind == SE_EXPECTED_DOUBLE_QUOTE
+        || kind == SE_KEY_MUST_BE_A_STRING || kind == SE_EXPECTED_NUMERIC_KEY
+        || kind == SE_FLOAT_KEY_MUST_BE_FINITE || kind == SE_TRAILING_COMMA
+        ==> result == ERR_SYNTAX
+    ensures kind == SE_INVALID_ESCAPE ==> result == ERR_ESCAPE
+    ensures kind == SE_INVALID_NUMBER || kind == SE_NUMBER_OUT_OF_RANGE || kind == 56 ==> result == ERR_NUMBER
+    ensures kind == SE_INVALID_UNICODE ==> result == ERR_UTF8
+    ensures kind == SE_CONTROL ==> result == ERR_CONTROL
+    ensures kind == SE_LONE_LEADING_SURROGATE || kind == SE_UNEXPECTED_END_OF_HEX_ESCAPE ==> result == ERR_SURROGATE
+    ensures kind == SE_TRAILING_CHARACTERS ==> result == ERR_TRAILING
+    ensures kind == SE_RECURSION_LIMIT ==> result == ERR_DEPTH;
+
+/// The end of the string token whose quote is at `pos`, as serde reads it:
+/// read.rs `parse_str` (`lenient` false: keys, typed strings, `Value`) or
+/// `ignore_str` (`lenient` true: values serde skips; bytes and surrogates
+/// unchecked). 0 on failure with serde's code and index in `fault`.
+pub fn serde_string_end(data: &[u8], pos: usize, lenient: bool, fault: &mut JsonError) -> usize
+    ensures result == 0 || (pos < result && result <= data.len())
+    ensures result == 0 ==> fault.offset <= data.len();
+
+/// The end of the number token at `pos` (a minus or a digit), with de.rs
+/// `scan_integer` codes (`lenient` false) or `ignore_integer`'s (`lenient`
+/// true). No range check: that is the typed reader's (`json_serde`).
+pub fn serde_number_end(data: &[u8], pos: usize, lenient: bool, fault: &mut JsonError) -> usize
+    ensures result == 0 || (pos < result && result <= data.len())
+    ensures result == 0 ==> fault.offset <= data.len();
+
+/// The end of the value after the whitespace at `pos`, as de.rs
+/// `deserialize_any` reads a `serde_json::Value` with `arbitrary_precision`
+/// (numbers are not range checked). `room` is the number of containers that
+/// may still open (`SERDE_DEPTH` at the root, one less per enclosing
+/// container; capped at `MAX_DEPTH`).
+pub fn serde_value_end(data: &[u8], pos: usize, room: usize, fault: &mut JsonError) -> usize
+    ensures result == 0 || (pos < result && result <= data.len())
+    ensures result == 0 ==> fault.offset <= data.len();
+
+/// The end of the value after the whitespace at `pos`, as de.rs
+/// `ignore_value` skips it (`IgnoredAny`, unknown fields, `RawValue`):
+/// lenient strings and numbers, its own codes after a comma, and no nesting
+/// limit. `ERR_ALLOC` (offset: the bracket) if its frame stack cannot grow.
+pub fn ignore_end(data: &[u8], pos: usize, fault: &mut JsonError) -> usize
+    uses alloc
+    ensures result == 0 || (pos < result && result <= data.len());
+
+/// `serde_json::from_slice::<Value>`: the span of the root value, or serde's
+/// code and index.
+pub fn serde_parse(data: &[u8]) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start < unwrap_spec(result).end
+            && unwrap_spec(result).end <= data.len();
 
 /// Decodes the string-body character at `pos`: a raw UTF-8 sequence or an
 /// escape (a surrogate pair escape gives one code point). It does not treat
@@ -205,6 +279,56 @@ pub fn parse(data: &[u8], max_depth: usize, max_size: usize) -> Result<Span, Jso
             && unwrap_spec(result).end <= data.len()
     ensures is_ok(result) ==> data.len() <= max_size;
 
+example coarse(40) == 4;
+example coarse(7) != 8;
+example serde_string_end(
+    b"\"\\u12\"",
+    0,
+    false,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 34, offset: 6 },
+) == 0;
+example serde_string_end(
+    b"\"a\"",
+    0,
+    false,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 0, offset: 0 },
+) != 4;
+example serde_number_end(
+    b"-",
+    0,
+    false,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 35, offset: 1 },
+) == 0;
+example serde_number_end(
+    b"12",
+    0,
+    false,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 0, offset: 0 },
+) != 3;
+example serde_value_end(
+    b" [1,]",
+    0,
+    127,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 51, offset: 5 },
+) == 0;
+example serde_value_end(
+    b"[1] ",
+    0,
+    127,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 0, offset: 0 },
+) != 5;
+example ignore_end(
+    b"[1,]",
+    0,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 40, offset: 4 },
+) == 0;
+example ignore_end(
+    b"{\"a\":[1,{}]} x",
+    0,
+    JsonError { kind: 0, offset: 0 } => JsonError { kind: 0, offset: 0 },
+) != 15;
+example serde_parse(b"[1] x") == Err(JsonError { kind: 52, offset: 5 });
+example serde_parse(b"[1]") != Ok(Span { start: 0, end: 4 });
 example skip_ws(b" \t1", 0, 3) == 2;
 example skip_ws(b" \t1", 0, 3) != 4;
 example string_end(

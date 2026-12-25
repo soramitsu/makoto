@@ -1,0 +1,310 @@
+// Conformance driver for toml_v1. Reads records from standard input and prints
+// one line per record; compare.py builds the records and checks the lines.
+//
+// Record: path length (two bytes big-endian), document length (four bytes
+// big-endian), the path (`account.domain`), the document. The line:
+//
+//   <0.8.23> <1.1.8> <residual> <value at the path>
+//
+//   0.8.23:  `=<dump>` | `!<message in hex>` | `?<status>`
+//   1.1.8:   the same
+//   residual: the number `residual` gives
+//   value:   `-` absent, else kind letter and value as in a dump, or `t`, `a`
+//
+//   dump: table `{<key hex>:<value>,...}`, array `[<value>,...]`, string
+//   `s<hex>`, integer `i<decimal>`, float `f<token hex>`, boolean `b0`/`b1`,
+//   date-time `d<token hex>`.
+
+use tomlv1_scan::Report;
+use tomlv1_tree::Node;
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+
+fn print_hex(data: &[u8])
+    uses io
+{
+    let mut text: [u8; 64] = [0u8; 64];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len() && n < 32
+        decreases data.len() - i
+    {
+        text[2 * n] = HEX[(data[i] / 16) as usize];
+        text[2 * n + 1] = HEX[(data[i] % 16) as usize];
+        n += 1;
+        if n == 32 {
+            print_bytes(&text[0..64]);
+            n = 0;
+        }
+        i += 1;
+    }
+    print_bytes(&text[0..2 * n]);
+}
+
+fn letter(b: u8)
+    uses io
+{
+    let one: [u8; 1] = [b; 1];
+    print_bytes(&one[0..1]);
+}
+
+fn print_integer(v: i64)
+    uses io
+{
+    if v >= 0 {
+        print_uint(v as u64);
+        return;
+    }
+    print_str("-");
+    let m: i64 = 0 - (v + 1);
+    print_uint((m as u64) + 1);
+}
+
+fn print_token(data: &[u8], n: Node)
+    uses io
+{
+    if n.start <= n.end && n.end <= data.len() {
+        print_hex(&data[n.start..n.end]);
+    } else {
+        print_str("?");
+    }
+}
+
+/// A value that has no children.
+fn dump_scalar(data: &[u8], nodes: &[Node], n: usize, rules: u8)
+    uses io, alloc
+{
+    let k: u8 = tomlv1_read::kind(&nodes, n);
+    if k == tomlv1_tree::KIND_STRING {
+        let mut text: Vec<u8> = vec_new();
+        let ok: bool = tomlv1_read::string_vec(&data, &nodes, n, rules, &mut text);
+        let mut small: [u8; 8] = [0u8; 8];
+        let length: usize = tomlv1_read::string_into(&data, &nodes, n, rules, &mut small);
+        if !ok || length != text.len() {
+            print_str("?");
+            return;
+        }
+        if rules == tomlv1_scan::RULES_08 && !tomlv1_read::string_is(&data, &nodes, n, &text) {
+            print_str("?");
+        }
+        print_str("s");
+        let m: usize = text.len();
+        print_hex(&text[0..m]);
+    } else if k == tomlv1_tree::KIND_INTEGER {
+        match tomlv1_read::integer(&data, &nodes, n) {
+            Some(v) => {
+                print_str("i");
+                print_integer(v);
+            },
+            None => print_str("?"),
+        }
+    } else if k == tomlv1_tree::KIND_BOOLEAN {
+        match tomlv1_read::boolean(&data, &nodes, n) {
+            Some(v) => {
+                letter(98);
+                letter(if v { 49 } else { 48 });
+            },
+            None => print_str("?"),
+        }
+    } else {
+        letter(if k == tomlv1_tree::KIND_FLOAT { 102 } else { if k == tomlv1_tree::KIND_DATETIME { 100 } else { 63 } });
+        print_token(&data, tomlv1_tree::node_at(&nodes, n));
+    }
+}
+
+fn dump(data: &[u8], nodes: &[Node], n: usize, rules: u8, room: usize)
+    uses io, alloc
+    decreases room
+{
+    let table: bool = tomlv1_read::is_table(&nodes, n);
+    if !table && !tomlv1_read::is_array(&nodes, n) {
+        dump_scalar(&data, &nodes, n, rules);
+        return;
+    }
+    if room == 0 {
+        print_str("?");
+        return;
+    }
+    letter(if table { 123 } else { 91 });
+    let mut c: usize = tomlv1_read::first(&nodes, n);
+    let mut left: usize = nodes.len();
+    while c != tomlv1_read::ABSENT && left > 0
+        invariant room > 0
+        decreases left
+    {
+        if table {
+            let mut key: Vec<u8> = vec_new();
+            let ok: bool = tomlv1_read::key_vec(&data, &nodes, c, &mut key);
+            if !ok {
+                print_str("?");
+            }
+            let m: usize = key.len();
+            print_hex(&key[0..m]);
+            print_str(":");
+        }
+        dump(&data, &nodes, c, rules, room - 1);
+        print_str(",");
+        c = tomlv1_read::next(&nodes, c);
+        left -= 1;
+    }
+    letter(if table { 125 } else { 93 });
+}
+
+fn show_text(text: &[u8], ok: bool)
+    uses io
+{
+    print_str("!");
+    if !ok {
+        print_str("?");
+    }
+    print_hex(&text);
+}
+
+fn show(data: &[u8], nodes: &[Node], r: Report, rules: u8)
+    uses io, alloc
+{
+    if r.status == tomlv1_scan::STATUS_OK {
+        print_str("=");
+        dump(&data, &nodes, tomlv1_read::ROOT, rules, 400);
+    } else if r.status == tomlv1_scan::STATUS_REFUSED {
+        let mut text: Vec<u8> = vec_new();
+        let ok: bool = tomlv1_error::display_vec(&data, r, &mut text);
+        show_text(&text, ok);
+    } else {
+        print_str("?");
+        print_uint(r.status as u64);
+    }
+}
+
+fn show_value(data: &[u8], nodes: &[Node], n: usize)
+    uses io, alloc
+{
+    if n == tomlv1_read::ABSENT {
+        print_str("-");
+    } else if tomlv1_read::is_table(&nodes, n) {
+        print_str("t");
+    } else if tomlv1_read::is_array(&nodes, n) {
+        letter(97);
+        if tomlv1_read::is_string_array(&nodes, n) {
+            letter(115);
+        }
+    } else {
+        dump_scalar(&data, &nodes, n, tomlv1_scan::RULES_08);
+    }
+}
+
+fn record(path: &[u8], data: &[u8])
+    uses io, alloc
+{
+    let mut nodes: Vec<Node> = vec_new();
+    let second: Report = tomlv1_doc::parse_vec(&data, tomlv1_scan::RULES_11, &mut nodes);
+    let mut held: Vec<Node> = vec_new();
+    let first: Report = tomlv1_doc::parse_vec(&data, tomlv1_scan::RULES_08, &mut held);
+    show(&data, &held, first, tomlv1_scan::RULES_08);
+    print_str(" ");
+    if second.status == tomlv1_scan::STATUS_REFUSED {
+        let mut text: Vec<u8> = vec_new();
+        let ok: bool = tomlv1_error11::display_vec(&data, &mut nodes, &mut text);
+        show_text(&text, ok);
+    } else {
+        show(&data, &nodes, second, tomlv1_scan::RULES_11);
+    }
+    print_str(" ");
+    let place: u8 = tomlv1_residual::residual(&data, &mut nodes);
+    print_uint(place as u64);
+    print_str(" ");
+    if first.status == tomlv1_scan::STATUS_OK {
+        show_value(&data, &held, tomlv1_read::find(&data, &held, &path));
+    } else {
+        print_str("-");
+    }
+    println();
+}
+
+fn push(v: &mut Vec<u8>, b: u8)
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut v, 1);
+    if ok {
+        vec_push(&mut v, b);
+    }
+}
+
+fn read_into(v: &mut Vec<u8>, n: usize) -> bool
+    uses io, alloc
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        match read_byte() {
+            Some(b) => push(&mut v, b),
+            None => {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `width` bytes, big-endian.
+fn read_number(width: usize) -> Option<usize>
+    uses io
+{
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    while i < width
+        invariant i <= width
+        decreases width - i
+    {
+        let b: usize = match read_byte() {
+            Some(x) => x as usize,
+            None => {
+                return None;
+            }
+        };
+        if v > 16777216 {
+            return None;
+        }
+        v = v * 256 + b;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut r: usize = 0;
+    while r < 1048576
+        decreases 1048576 - r
+    {
+        let plen: usize = match read_number(2) {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let dlen: usize = match read_number(4) {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let mut path: Vec<u8> = vec_new();
+        let path_ok: bool = read_into(&mut path, plen);
+        let mut data: Vec<u8> = vec_new();
+        let data_ok: bool = read_into(&mut data, dlen);
+        if !path_ok || !data_ok || data.len() != dlen {
+            return 1;
+        }
+        let p: usize = path.len();
+        let n: usize = data.len();
+        record(&path[0..p], &data[0..n]);
+        r += 1;
+    }
+    1
+}

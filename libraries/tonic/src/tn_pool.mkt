@@ -23,6 +23,11 @@ const QUEUED: u8 = 1;
 const RUNNING: u8 = 2;
 const DONE: u8 = 3;
 const ABANDONED: u8 = 4;
+// Held by a caller between `reserve` and `fill`; no worker looks at it.
+const RESERVED: u8 = 5;
+// A caller waiting for room is woken when it is first in line and a slot is freed; it also
+// looks again after this long, which is how it sees a pool closed meanwhile.
+const ROOM_POLL_MS: u64 = 20;
 
 // Lock-body outcomes (callers branch on them at run time).
 const GOT: u8 = 0;
@@ -52,7 +57,7 @@ fn failure_h2(code: u32, h2: u32, refused: bool) -> Outcome
 {
     Outcome {
         ok: false, kind: KIND_PROTOCOL, code: code, sent: true, refused: refused, fresh: false,
-        h2: h2, net: 0, http: 0, ended: false, status_zero: false, complete: false,
+        h2: h2, net: 0, http: 0, ended: false, status_zero: false, complete: false, framing: 0,
     }
 }
 
@@ -65,13 +70,13 @@ fn net_failure(e: socket::NetError, sent: bool, bound: bool) -> Outcome
         return Outcome {
             ok: false, kind: KIND_TIMEOUT, code: tn_status::DEADLINE_EXCEEDED, sent: sent,
             refused: false, fresh: false, h2: 0, net: e.status, http: 0, ended: false,
-            status_zero: false, complete: false,
+            status_zero: false, complete: false, framing: 0,
         };
     }
     let code: u32 = if sent { tn_status::UNKNOWN } else { tn_status::UNAVAILABLE };
     Outcome {
         ok: false, kind: KIND_TRANSPORT, code: code, sent: sent, refused: false, fresh: false,
-        h2: 0, net: e.status, http: 0, ended: false, status_zero: false, complete: false,
+        h2: 0, net: e.status, http: 0, ended: false, status_zero: false, complete: false, framing: 0,
     }
 }
 
@@ -83,7 +88,7 @@ fn success(http: u32, ended: bool, zero: bool, complete: bool) -> Outcome
 {
     Outcome {
         ok: true, kind: KIND_OK, code: 0, sent: true, refused: false, fresh: false, h2: 0,
-        net: 0, http: http, ended: ended, status_zero: zero, complete: complete,
+        net: 0, http: http, ended: ended, status_zero: zero, complete: complete, framing: 0,
     }
 }
 
@@ -95,7 +100,7 @@ fn checked(o: Outcome, fresh: bool) -> Outcome
     let r: Outcome = Outcome {
         ok: o.ok, kind: o.kind, code: o.code, sent: o.sent, refused: o.refused, fresh: fresh,
         h2: o.h2, net: o.net, http: o.http, ended: o.ended, status_zero: o.status_zero,
-        complete: o.complete,
+        complete: o.complete, framing: o.framing,
     };
     if r.ok && r.kind == KIND_OK && r.code == 0 && r.ended && r.status_zero && r.complete {
         return r;
@@ -336,7 +341,9 @@ fn on_data(l: &Link, r: &Resp, e: conn::Event, a: &mut Asm, reply: &mut Reply, m
     }
     if fed != tn_body::FEED_OK {
         stop(&mut f, cancel);
-        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+        let mut o: Outcome = failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+        o.framing = fed;
+        return o;
     }
     if e.end_stream {
         // The stream ended without trailers, so without grpc-status.
@@ -1034,6 +1041,9 @@ struct Taken {
 struct Collected {
     code: u8,
     done: Done,
+    // The caller first in line for the slot this look freed.
+    wake: bool,
+    caller: u64,
 }
 
 struct Finished {
@@ -1062,12 +1072,70 @@ fn empty_job() -> Job
     Job { state: FREE, seq: 0, caller: 0, work: no_work(), done: no_done() }
 }
 
-/// Puts `w` into a free slot (lock body). Each slot is replaced as a whole, once.
-fn submit(b: &mut Board, me: u64, w: Work) -> Submitted
+/// The caller first in line for room, to be woken when a slot is freed (lock body).
+fn first_in_line(b: &Board) -> Finished {
+    if b.line.len() > 0 {
+        return Finished { wake: true, caller: b.line[0] };
+    }
+    Finished { wake: false, caller: 0 }
+}
+
+/// Puts caller `me` at the end of the line for room unless it stands there already (lock
+/// body): `FULL`, or `LOST` when memory runs out.
+fn wait_in_line(b: &mut Board, me: u64) -> Submitted
+    uses alloc
+{
+    let k: usize = b.line.len();
+    let mut j: usize = 0;
+    while j < k
+        invariant j <= k && k == b.line.len()
+        decreases k - j
+    {
+        if b.line[j] == me {
+            return Submitted { code: FULL, slot: 0, wake: false, worker: 0 };
+        }
+        j = j + 1;
+    }
+    let ok: bool = vec_try_reserve(&mut b.line, 1);
+    if !ok {
+        return Submitted { code: LOST, slot: 0, wake: false, worker: 0 };
+    }
+    vec_push(&mut b.line, me);
+    Submitted { code: FULL, slot: 0, wake: false, worker: 0 }
+}
+
+/// Takes caller `me`, which gives up, out of the line; the others keep their order (lock
+/// body). Answers who is first now: `me` may have been woken for a slot it does not take.
+fn leave_line(b: &mut Board, me: u64) -> Finished {
+    let k: usize = b.line.len();
+    let mut j: usize = 0;
+    while j < k
+        invariant j <= k && k == b.line.len()
+        decreases k - j
+    {
+        if b.line[j] == me {
+            let gone: u64 = vec_remove(&mut b.line, j);
+            return first_in_line(&b);
+        }
+        j = j + 1;
+    }
+    first_in_line(&b)
+}
+
+/// Holds a free slot for caller `me` (lock body): `GOT` with the slot, `FULL` when every
+/// slot is in use or others came first, `SHUT` once the pool is closed, `LOST` when memory
+/// runs out. Callers get room in the order they came, as from the Rust channel's buffer: one
+/// that has just finished a call does not overtake those already waiting. Nothing is moved
+/// in, so a caller that has to wait keeps its work. With `GOT`, `worker` is the caller now
+/// first in line, woken in case a second slot is free.
+fn reserve(b: &mut Board, me: u64) -> Submitted
     uses alloc
 {
     if b.closed {
         return Submitted { code: SHUT, slot: 0, wake: false, worker: 0 };
+    }
+    if b.line.len() > 0 && b.line[0] != me {
+        return wait_in_line(&mut b, me);
     }
     let n: usize = b.jobs.len();
     let mut i: usize = 0;
@@ -1076,21 +1144,45 @@ fn submit(b: &mut Board, me: u64, w: Work) -> Submitted
         decreases n - i
     {
         if b.jobs[i].state == FREE {
-            let job: Job = Job { state: QUEUED, seq: b.next_seq, caller: me, work: w, done: no_done() };
+            let job: Job = Job { state: RESERVED, seq: 0, caller: me, work: no_work(), done: no_done() };
             let prev: Job = mem_replace(&mut b.jobs[i], job);
-            if b.next_seq < 18446744073709551615 {
-                b.next_seq = b.next_seq + 1;
+            if b.line.len() > 0 {
+                let gone: u64 = vec_remove(&mut b.line, 0);
             }
-            let k: usize = b.idle.len();
-            if k > 0 {
-                let worker: u64 = vec_remove(&mut b.idle, k - 1);
-                return Submitted { code: GOT, slot: i, wake: true, worker: worker };
-            }
-            return Submitted { code: GOT, slot: i, wake: false, worker: 0 };
+            let next: Finished = first_in_line(&b);
+            return Submitted { code: GOT, slot: i, wake: next.wake, worker: next.caller };
         }
         i = i + 1;
     }
-    Submitted { code: FULL, slot: 0, wake: false, worker: 0 }
+    wait_in_line(&mut b, me)
+}
+
+/// Puts `w` into the slot `reserve` held for `me` and queues it (lock body). A pool
+/// closed in between frees the slot and answers `SHUT`.
+fn fill(b: &mut Board, slot: usize, me: u64, w: Work) -> Submitted
+    uses alloc
+{
+    if slot >= b.jobs.len() {
+        return Submitted { code: SHUT, slot: 0, wake: false, worker: 0 };
+    }
+    if b.jobs[slot].state != RESERVED || b.jobs[slot].caller != me {
+        return Submitted { code: SHUT, slot: 0, wake: false, worker: 0 };
+    }
+    if b.closed {
+        let freed: Job = mem_replace(&mut b.jobs[slot], empty_job());
+        return Submitted { code: SHUT, slot: 0, wake: false, worker: 0 };
+    }
+    let job: Job = Job { state: QUEUED, seq: b.next_seq, caller: me, work: w, done: no_done() };
+    let prev: Job = mem_replace(&mut b.jobs[slot], job);
+    if b.next_seq < 18446744073709551615 {
+        b.next_seq = b.next_seq + 1;
+    }
+    let k: usize = b.idle.len();
+    if k > 0 {
+        let worker: u64 = vec_remove(&mut b.idle, k - 1);
+        return Submitted { code: GOT, slot: slot, wake: true, worker: worker };
+    }
+    Submitted { code: GOT, slot: slot, wake: false, worker: 0 }
 }
 
 /// Registers worker `me` as idle once (lock body helper).
@@ -1153,7 +1245,8 @@ fn take_job(b: &mut Board, me: u64) -> Taken
     Taken { code: IDLE, slot: 0, work: no_work() }
 }
 
-/// Stores the response of the job in `slot` (lock body).
+/// Stores the response of the job in `slot` (lock body); answers whom to wake: its caller, or
+/// the first in line when the caller has given it up and the slot is free.
 fn finish_job(b: &mut Board, slot: usize, d: Done) -> Finished
     uses alloc
 {
@@ -1170,6 +1263,7 @@ fn finish_job(b: &mut Board, slot: usize, d: Done) -> Finished
     }
     if st == ABANDONED {
         let prev: Job = mem_replace(&mut b.jobs[slot], empty_job());
+        return first_in_line(&b);
     }
     Finished { wake: false, caller: 0 }
 }
@@ -1180,30 +1274,32 @@ fn collect(b: &mut Board, slot: usize, mode: u8) -> Collected
     uses alloc
 {
     if slot >= b.jobs.len() {
-        return Collected { code: LOST, done: no_done() };
+        return Collected { code: LOST, done: no_done(), wake: false, caller: 0 };
     }
     let st: u8 = b.jobs[slot].state;
     if st == DONE {
         let prior: Job = mem_replace(&mut b.jobs[slot], empty_job());
         let mut j: Job = prior;
         let d: Done = mem_replace(&mut j.done, no_done());
-        return Collected { code: GOT, done: d };
+        let next: Finished = first_in_line(&b);
+        return Collected { code: GOT, done: d, wake: next.wake, caller: next.caller };
     }
     if st == QUEUED && mode != LOOK {
         let prior: Job = mem_replace(&mut b.jobs[slot], empty_job());
-        return Collected { code: GAVE_UP_QUEUED, done: no_done() };
+        let next: Finished = first_in_line(&b);
+        return Collected { code: GAVE_UP_QUEUED, done: no_done(), wake: next.wake, caller: next.caller };
     }
     if st == RUNNING && mode == ABANDON {
         let caller: u64 = b.jobs[slot].caller;
         let seq: u64 = b.jobs[slot].seq;
         let job: Job = Job { state: ABANDONED, seq: seq, caller: caller, work: no_work(), done: no_done() };
         let prior: Job = mem_replace(&mut b.jobs[slot], job);
-        return Collected { code: GAVE_UP_RUNNING, done: no_done() };
+        return Collected { code: GAVE_UP_RUNNING, done: no_done(), wake: false, caller: 0 };
     }
     if st == QUEUED || st == RUNNING {
-        return Collected { code: WAITING, done: no_done() };
+        return Collected { code: WAITING, done: no_done(), wake: false, caller: 0 };
     }
-    Collected { code: LOST, done: no_done() }
+    Collected { code: LOST, done: no_done(), wake: false, caller: 0 }
 }
 
 /// Marks the board closed and hands back the idle workers to wake (lock body).
@@ -1275,6 +1371,13 @@ fn copy_target(t: &Target) -> Option<Target>
 }
 
 /// The worker task: owns one connection and serves jobs until the pool closes.
+/// Wipes the worker's copy of the client key before it is released, as the Rust
+/// transport's `TlsIdentity` does when it is dropped.
+fn forget_key(t: Target) {
+    let mut gone: Target = t;
+    let w: i64 = os_wipe(&mut gone.key);
+}
+
 fn worker(cell: Shared<Mutex<Board>>, t: Target)
     uses alloc, net, time, thread
 {
@@ -1285,6 +1388,7 @@ fn worker(cell: Shared<Mutex<Board>>, t: Target)
         None => {
             // Without buffers this worker serves nothing; it leaves the board.
             let gone: u64 = lock_leave(&cell);
+            forget_key(t);
             return;
         }
     };
@@ -1320,6 +1424,7 @@ fn worker(cell: Shared<Mutex<Board>>, t: Target)
         }
     }
     shutdown(live);
+    forget_key(t);
 }
 
 fn lock_leave(cell: &Shared<Mutex<Board>>) -> u64
@@ -1376,7 +1481,7 @@ pub fn start(t: &Target, workers: u64, queue: u64) -> Option<Pool> {
     if !ok2 {
         return None;
     }
-    let board: Board = Board { jobs: jobs, next_seq: 0, idle: idle, closed: false, workers: 0 };
+    let board: Board = Board { jobs: jobs, next_seq: 0, idle: idle, line: vec_new(), closed: false, workers: 0 };
     let made: Option<Shared<Mutex<Board>>> = shared_try_new(Mutex::new(board));
     let cell: Shared<Mutex<Board>> = match made {
         Some(c) => c,
@@ -1462,19 +1567,53 @@ fn call_cell(
             Some(tv) => Work { path: pv, token: tv, msg: msg, timed: timed, max_recv: max_recv, deadline: deadline },
         },
     };
-    let sb: Submitted = cell.with_lock(move |b: &mut Board| submit(&mut b, me, w));
-    if sb.code == SHUT {
-        return failure(KIND_LOCAL, tn_status::UNAVAILABLE, false);
+    // A full queue makes the caller wait in line for room until its deadline, as the Rust
+    // client's tower buffer does; nothing is sent meanwhile.
+    let mut clk: deadline::Clock = deadline::clock();
+    let mut slot: usize = 0;
+    let mut held: bool = false;
+    let mut waits: u64 = 0;
+    while waits < ROUNDS && !held
+        decreases ROUNDS - waits
+    {
+        waits = waits + 1;
+        let r: Submitted = cell.with_lock(move |b: &mut Board| reserve(&mut b, me));
+        if r.code == SHUT {
+            return failure(KIND_LOCAL, tn_status::UNAVAILABLE, false);
+        }
+        if r.code == LOST {
+            return failure(KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, false);
+        }
+        if r.code == GOT {
+            slot = r.slot;
+            held = true;
+            if r.wake {
+                task_unpark(r.worker);
+            }
+        } else {
+            let now: u64 = clk.now();
+            if deadline::expired(deadline, now) {
+                let next: Finished = cell.with_lock(move |b: &mut Board| leave_line(&mut b, me));
+                if next.wake {
+                    task_unpark(next.caller);
+                }
+                return failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, false);
+            }
+            let until: u64 = deadline::earliest(deadline, deadline::after(now, ROOM_POLL_MS));
+            let parked: i64 = task_park(until);
+        }
     }
+    if !held {
+        return failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, false);
+    }
+    let sb: Submitted = cell.with_lock(move |b: &mut Board| fill(&mut b, slot, me, w));
     if sb.code != GOT {
-        return failure(KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, false);
+        return failure(KIND_LOCAL, tn_status::UNAVAILABLE, false);
     }
     if sb.wake {
         task_unpark(sb.worker);
     }
-    let slot: usize = sb.slot;
     let hard: u64 = deadline::after(deadline, GRACE_MS);
-    let mut clk: deadline::Clock = deadline::clock();
     let mut rounds: u64 = 0;
     while rounds < ROUNDS
         decreases ROUNDS - rounds
@@ -1488,6 +1627,9 @@ fn call_cell(
             mode = UNQUEUE;
         }
         let col: Collected = cell.with_lock(move |b: &mut Board| collect(&mut b, slot, mode));
+        if col.wake {
+            task_unpark(col.caller);
+        }
         if col.code == GOT {
             return deliver(collected_done(col), &mut reply);
         }

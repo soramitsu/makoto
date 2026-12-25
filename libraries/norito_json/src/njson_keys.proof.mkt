@@ -1,0 +1,181 @@
+/// The order is transitive.
+pub lemma cmp_trans(s: Seq<u8>, n: int, p: int, q: int, r: int)
+    requires cmp(s, n, p, q) == 0 && cmp(s, n, q, r) == 0
+    ensures cmp(s, n, p, r) == 0
+    decreases n - p
+{
+    if p < n && code(s, p) == code(s, q) && code(s, q) == code(s, r) {
+        cmp_trans(s, n, p + char_len(s, p), q + char_len(s, q), r + char_len(s, r));
+    }
+}
+
+/// The order asked the other way round.
+pub lemma cmp_flip(s: Seq<u8>, n: int, p: int, q: int)
+    requires cmp(s, n, p, q) == 0
+    ensures cmp(s, n, q, p) == 2
+    decreases n - p
+{
+    if p < n && code(s, p) == code(s, q) {
+        cmp_flip(s, n, p + char_len(s, p), q + char_len(s, q));
+    }
+}
+
+pub lemma inside_at(k: Seq<usize>, n: int, t: int, a: int)
+    requires inside(k, n, t) && 0 <= a && a < t
+    ensures nth(k, a) < n
+    decreases t
+{
+    if a < t - 1 {
+        inside_at(k, n, t - 1, a);
+    }
+}
+
+pub lemma placed_at(o: Seq<usize>, r: Seq<usize>, t: int, a: int)
+    requires placed(o, r, t) && 0 <= a && a < t
+    ensures nth(r, a) < o.len() && nth(o, nth(r, a)) == a
+    decreases t
+{
+    if a < t - 1 {
+        placed_at(o, r, t - 1, a);
+    }
+}
+
+/// In a rising chain an earlier key precedes every later one.
+pub lemma rising_pair(s: Seq<u8>, n: int, k: Seq<usize>, o: Seq<usize>, t: int, a: int, b: int)
+    requires rising(s, n, k, o, t) && 0 <= a && a < b && b < t
+    ensures order(s, n, nth(k, nth(o, a)), nth(k, nth(o, b))) == 0
+    decreases t
+{
+    if b < t - 1 {
+        rising_pair(s, n, k, o, t - 1, a, b);
+    } else if a < b - 1 {
+        rising_pair(s, n, k, o, t - 1, a, b - 1);
+        cmp_trans(s, n, nth(k, nth(o, a)) + 1, nth(k, nth(o, b - 1)) + 1, nth(k, nth(o, b)) + 1);
+    }
+}
+
+/// Keys that stand at two different places of a rising chain differ.
+pub lemma placed_differ(s: Seq<u8>, n: int, k: Seq<usize>, o: Seq<usize>, r: Seq<usize>, t: int, a: int, b: int)
+    requires rising(s, n, k, o, t) && placed(o, r, t) && o.len() == t
+    requires 0 <= a && a < b && b < t
+    ensures order(s, n, nth(k, a), nth(k, b)) != 1
+{
+    placed_at(o, r, t, a);
+    placed_at(o, r, t, b);
+    if nth(r, a) < nth(r, b) {
+        rising_pair(s, n, k, o, t, nth(r, a), nth(r, b));
+    } else {
+        rising_pair(s, n, k, o, t, nth(r, b), nth(r, a));
+        cmp_flip(s, n, nth(k, b) + 1, nth(k, a) + 1);
+    }
+}
+
+pub lemma placed_no_hit(s: Seq<u8>, n: int, k: Seq<usize>, o: Seq<usize>, r: Seq<usize>, t: int, a: int, b: int)
+    requires rising(s, n, k, o, t) && placed(o, r, t) && o.len() == t
+    requires 0 <= a && a <= b && b < t
+    ensures !hit(s, n, k, a, nth(k, b))
+    decreases a
+{
+    if a >= 1 {
+        placed_differ(s, n, k, o, r, t, a - 1, b);
+        placed_no_hit(s, n, k, o, r, t, a - 1, b);
+    }
+}
+
+/// A rising chain that names every key proves the keys pairwise different.
+pub lemma rising_distinct(s: Seq<u8>, n: int, k: Seq<usize>, o: Seq<usize>, r: Seq<usize>, t: int, a: int)
+    requires rising(s, n, k, o, t) && placed(o, r, t) && o.len() == t
+    requires 0 <= a && a <= t
+    ensures distinct(s, n, k, a)
+    decreases a
+{
+    if a >= 1 {
+        placed_no_hit(s, n, k, o, r, t, a - 1, a - 1);
+        rising_distinct(s, n, k, o, r, t, a - 1);
+    }
+}
+
+/// An earlier equal key is a hit.
+pub lemma equal_hit(s: Seq<u8>, n: int, k: Seq<usize>, t: int, a: int, q: int)
+    requires 0 <= a && a < t && order(s, n, nth(k, a), q) == 1
+    ensures hit(s, n, k, t, q)
+    decreases t
+{
+    if a < t - 1 {
+        equal_hit(s, n, k, t - 1, a, q);
+    }
+}
+
+/// Two equal keys prove the list not distinct.
+pub lemma equal_not_distinct(s: Seq<u8>, n: int, k: Seq<usize>, t: int, a: int, b: int)
+    requires 0 <= a && a < b && b < t && order(s, n, nth(k, a), nth(k, b)) == 1
+    ensures !distinct(s, n, k, t)
+    decreases t
+{
+    if b < t - 1 {
+        equal_not_distinct(s, n, k, t - 1, a, b);
+    } else {
+        equal_hit(s, n, k, b, a, nth(k, b));
+    }
+}
+
+/// What an appended offset does to the entries.
+pub lemma nth_push(k: Seq<usize>, x: usize, t: int)
+    requires 0 <= t && t < k.len()
+    ensures nth(k.push(x), t) == nth(k, t)
+{
+    assert k.push(x).len() == k.len() + 1;
+    assert k.push(x)[t] == k[t];
+}
+
+pub lemma nth_pushed(k: Seq<usize>, x: usize)
+    ensures nth(k.push(x), k.len()) == x as int
+{
+    assert k.push(x).len() == k.len() + 1;
+    assert k.push(x)[k.len()] == x;
+}
+
+/// Appending an offset leaves the answers about the earlier ones alone.
+pub lemma hit_push(s: Seq<u8>, n: int, k: Seq<usize>, x: usize, t: int, q: int)
+    requires t <= k.len()
+    ensures hit(s, n, k.push(x), t, q) == hit(s, n, k, t, q)
+    decreases t
+{
+    if t >= 1 {
+        nth_push(k, x, t - 1);
+        hit_push(s, n, k, x, t - 1, q);
+    }
+}
+
+pub lemma distinct_push(s: Seq<u8>, n: int, k: Seq<usize>, x: usize, t: int)
+    requires t <= k.len()
+    ensures distinct(s, n, k.push(x), t) == distinct(s, n, k, t)
+    decreases t
+{
+    if t >= 1 {
+        nth_push(k, x, t - 1);
+        hit_push(s, n, k, x, t - 1, nth(k, t - 1));
+        distinct_push(s, n, k, x, t - 1);
+    }
+}
+
+pub lemma inside_push(k: Seq<usize>, n: int, x: usize, t: int)
+    requires t <= k.len() && inside(k, n, t)
+    ensures inside(k.push(x), n, t)
+    decreases t
+{
+    if t >= 1 {
+        nth_push(k, x, t - 1);
+        inside_push(k, n, x, t - 1);
+    }
+}
+
+/// A list of offsets inside the text stays one when an offset inside it is appended.
+pub lemma inside_grows(k: Seq<usize>, n: int, x: usize)
+    requires inside(k, n, k.len()) && x as int < n
+    ensures inside(k.push(x), n, k.push(x).len())
+{
+    inside_push(k, n, x, k.len());
+    nth_pushed(k, x);
+    assert k.push(x).len() == k.len() + 1;
+}

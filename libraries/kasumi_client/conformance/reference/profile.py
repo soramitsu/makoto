@@ -191,6 +191,16 @@ def load(profile_bytes):
         return (refused.outcome, None)
 
 
+def endpoints(profile_bytes):
+    """(outcome, native_endpoint, mcp_endpoint): the two `String` fields as UTF-8, as serde_json
+    decodes them; `ClientProfile` keeps them and never replaces them by a parsed URL."""
+    try:
+        p, _ = _load(profile_bytes)
+        return (OK, p["native_endpoint"].encode("utf-8"), p["mcp_endpoint"].encode("utf-8"))
+    except Refused as refused:
+        return (refused.outcome, None, None)
+
+
 def _text(value):
     if isinstance(value, str):
         return value

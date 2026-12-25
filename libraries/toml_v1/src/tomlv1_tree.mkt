@@ -1,0 +1,89 @@
+pub fn nodes_needed(data: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len() && n <= i
+        decreases data.len() - i
+    {
+        let b: u8 = data[i];
+        if b == 61 || b == 46 || b == 44 || b == 91 {
+            n += 1;
+        }
+        i += 1;
+    }
+    if n < 18446744073709551615 { n + 1 } else { n }
+}
+
+pub fn node_at(nodes: &[Node], n: usize) -> Node {
+    if n < nodes.len() { nodes[n] } else { EMPTY_NODE }
+}
+
+pub fn add(nodes: &mut [Node], report: &mut Report, node: Node) -> usize {
+    let n: usize = report.used;
+    if n >= nodes.len() {
+        report.status = tomlv1_scan::STATUS_ROOM;
+        report.soft = false;
+        return 0;
+    }
+    nodes[n] = node;
+    report.used = n + 1;
+    n
+}
+
+pub fn link(nodes: &mut [Node], parent: usize, child: usize) -> bool {
+    if parent >= nodes.len() || child >= nodes.len() {
+        return false;
+    }
+    let mut p: Node = nodes[parent];
+    if p.first == 0 {
+        p.first = child;
+    } else if p.last < nodes.len() {
+        let mut l: Node = nodes[p.last];
+        l.next = child;
+        nodes[p.last] = l;
+    }
+    // `last` is never `parent`, so the copy in `p` is still current.
+    p.last = child;
+    nodes[parent] = p;
+    true
+}
+
+/// The key token of a node, when it lies inside `data`.
+fn has_key(data: &[u8], n: Node) -> bool
+    ensures result ==> n.key < n.key_end && n.key_end <= data.len()
+{
+    n.key < n.key_end && n.key_end <= data.len()
+}
+
+pub fn child(data: &[u8], nodes: &[Node], table: usize, key: usize, key_end: usize) -> usize {
+    let mut at: usize = node_at(&nodes, table).first;
+    let mut left: usize = nodes.len();
+    while left > 0 && at != 0 && at < nodes.len()
+        invariant key <= key_end && key_end <= data.len()
+        decreases left
+    {
+        let n: Node = nodes[at];
+        if has_key(&data, n) && tomlv1_text::same_text(&data, n.key, n.key_end, key, key_end) {
+            return at;
+        }
+        at = n.next;
+        left -= 1;
+    }
+    0
+}
+
+pub fn child_named(data: &[u8], nodes: &[Node], table: usize, name: &[u8]) -> usize {
+    let mut at: usize = node_at(&nodes, table).first;
+    let mut left: usize = nodes.len();
+    while left > 0 && at != 0 && at < nodes.len()
+        decreases left
+    {
+        let n: Node = nodes[at];
+        if has_key(&data, n) && tomlv1_text::is_text(&data, n.key, n.key_end, &name) {
+            return at;
+        }
+        at = n.next;
+        left -= 1;
+    }
+    0
+}

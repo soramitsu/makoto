@@ -1,0 +1,56 @@
+// The TOML 1.0 document parser: the grammar and the table rules of the Rust
+// crate `toml` 0.8.23, with every refusal at the crate's position.
+//
+// `parse` fills a node table (`tomlv1_tree`) that the caller provides:
+// `tomlv1_tree::nodes_needed(data)` nodes are always enough. It recurses once
+// per open array or inline table and refuses beyond the crate's limit: 79 open
+// at once under `RULES_08`, 80 under the others.
+
+use tomlv1_scan::Report;
+use tomlv1_tree::Node;
+
+/// Reads the document `data`.
+///
+/// `STATUS_OK` means the crate accepts it and `nodes[0..used]` is its tree.
+/// Every byte of an accepted document is one that TOML allows: no document
+/// with a control character other than tab, LF and CR is ever accepted.
+/// (`RULES_TREE` leaves that to the search for numbers out of range: toml
+/// 1.1.8 takes `1_0` and a NUL after it for a number that overflows.)
+pub fn parse(data: &[u8], rules: u8, nodes: &mut [Node]) -> Report
+    ensures nodes.len() == old(nodes).len()
+    ensures result.status == tomlv1_scan::STATUS_OK && rules != tomlv1_scan::RULES_TREE
+        ==> tomlv1_scan::text_run(data@, 0, data.len() as int)
+    ensures result.status == tomlv1_scan::STATUS_OK ==> 0 < result.used && result.used <= nodes.len()
+    ensures result.at <= data.len();
+
+/// `parse` into a vector, which first grows to the nodes it needs.
+/// `STATUS_ROOM` when memory runs out.
+pub fn parse_vec(data: &[u8], rules: u8, nodes: &mut Vec<Node>) -> Report
+    uses alloc
+    ensures result.status == tomlv1_scan::STATUS_OK && rules != tomlv1_scan::RULES_TREE
+        ==> tomlv1_scan::text_run(data@, 0, data.len() as int)
+    ensures result.status == tomlv1_scan::STATUS_OK ==> 0 < result.used
+    ensures result.at <= data.len();
+
+example parse(b"a = 1\n", tomlv1_scan::RULES_08, [tomlv1_tree::EMPTY_NODE, tomlv1_tree::EMPTY_NODE] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 4, marks: 0, key: 0, key_end: 1, start: 4, end: 5, first: 0, last: 0, next: 0 },
+]) == Report { used: 2, status: 0, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0 };
+
+example parse(b"a = 1\na = 2", tomlv1_scan::RULES_08, [
+    tomlv1_tree::EMPTY_NODE, tomlv1_tree::EMPTY_NODE, tomlv1_tree::EMPTY_NODE,
+] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 },
+    Node { kind: 4, marks: 0, key: 0, key_end: 1, start: 4, end: 5, first: 0, last: 0, next: 0 },
+    Node { kind: 4, marks: 0, key: 0, key_end: 0, start: 10, end: 11, first: 0, last: 0, next: 0 },
+]) == Report { used: 3, status: 1, soft: false, at: 6, context: 0, cause: 6, kind: 0, key: 6, path: 0, count: 0 };
+
+example parse(b"\x01", tomlv1_scan::RULES_08, [tomlv1_tree::EMPTY_NODE] => [tomlv1_tree::EMPTY_NODE])
+    != Report { used: 1, status: 0, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0 };
+
+example parse_vec(b"", tomlv1_scan::RULES_08, [] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+]) == Report { used: 1, status: 0, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0 };
+
+example parse_vec(b"", tomlv1_scan::RULES_08, [] => [])
+    != Report { used: 0, status: 0, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0 };

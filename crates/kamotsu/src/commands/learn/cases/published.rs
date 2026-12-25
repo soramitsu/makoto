@@ -38,6 +38,133 @@ fn publish(root: &Path, out: &Path, args: &[&str]) -> Value {
     result
 }
 
+fn reject_warm_start(root: &Path, out: &Path, args: &[&str]) {
+    let args = [args, &["--out", out.to_str().unwrap()]].concat();
+    check(root, &args, FAILURE);
+    assert!(!out.exists());
+}
+
+#[test]
+fn constant_warm_start_must_improve_the_complete_search() {
+    let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let root = fixture(&tmp, "warm-start");
+    let out = tmp.path().join("output");
+    let path = tmp.path().join("rows.json");
+    let args = [
+        "--item",
+        "x::y",
+        "--warm-start",
+        "--selection",
+        "static",
+        "--architecture",
+        "constant",
+        "--inputs",
+        path.to_str().unwrap(),
+    ];
+    // Zero is already a valid solution for every input.
+    fs::write(&path, "[[0,0],[2,2],[3,255],[1,9]]").unwrap();
+    reject_warm_start(&root, &out, &args);
+
+    // A constant guess can save work even when it needs further updates.
+    let rows: Vec<_> = (0..20).map(|target| [254, target]).collect();
+    fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    let report = publish(&root, &out, &args);
+    let v = &report["validation"];
+    assert!(v["candidate_steps"].as_u64().unwrap() < v["teacher_steps"].as_u64().unwrap());
+    let selected = v["selection_rows"].as_array().unwrap();
+    assert_eq!(selected.len(), 4);
+    for row in selected {
+        let target = row["input"][1].as_i64().unwrap();
+        assert!(254 - row["result"].as_i64().unwrap() <= target);
+    }
+}
+
+#[test]
+fn wide_warm_start_keeps_adjacent_signed_targets_distinct_through_selection() {
+    let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let root = fixture(&tmp, "warm-start-wide");
+    let out = tmp.path().join("output");
+    let path = tmp.path().join("rows.json");
+    // The targets differ below floating-point precision. Vary the initial
+    // gaps independently so fitting a constant offset cannot solve the task.
+    let base = num_bigint::BigInt::from(-1) << 320usize;
+    let rows: Vec<_> = (0..15u32)
+        .map(|i| {
+            [
+                (&base + 256u32 + i * i).to_string(),
+                (&base + i).to_string(),
+            ]
+        })
+        .collect();
+    fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    let args = [
+        "--item",
+        "wide::trim_signed",
+        "--warm-start",
+        "--selection",
+        "static",
+        "--inputs",
+        path.to_str().unwrap(),
+        "--probes",
+        "10",
+        "--max-error",
+        "0",
+    ];
+    let constant = [&args[..], &["--architecture", "constant"]].concat();
+    reject_warm_start(&root, &out, &constant);
+
+    let report = publish(&root, &out, &args);
+    assert_eq!(report["generated_target"]["contract"], "teacher");
+    let v = &report["validation"];
+    assert_eq!(v["probes"]["pool_size"], rows.len());
+    assert_eq!(v["inputs"], 10);
+    assert_eq!(v["seed"]["inputs"], 8);
+    assert_eq!(v["seed"]["exact"], 8);
+    let selected = v["selection_rows"].as_array().unwrap();
+    assert_eq!(selected.len(), 2);
+    for row in selected {
+        assert!(rows.iter().any(|input| row["input"] == json!(input)));
+        assert_eq!(row["teacher"], row["input"][1]);
+        assert_eq!(row["result"], row["teacher"]);
+    }
+}
+
+#[test]
+fn generated_warm_start_respects_both_unsigned_bounds() {
+    let tmp = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let root = fixture(&tmp, "warm-start-wide");
+    let report = publish(
+        &root,
+        &tmp.path().join("output"),
+        &[
+            "--item",
+            "wide::trim_unsigned",
+            "--warm-start",
+            "--selection",
+            "static",
+            "--samples",
+            "32",
+            "--max-error",
+            "0",
+        ],
+    );
+    let v = &report["validation"];
+    assert_eq!(v["sampling"], "generated");
+    assert_eq!(v["seed"]["exact"], 25);
+    let selected = v["selection_rows"].as_array().unwrap();
+    assert_eq!(selected.len(), 7);
+    for row in selected {
+        let input = |i: usize| {
+            row["input"][i]
+                .as_str()
+                .unwrap()
+                .parse::<num_bigint::BigUint>()
+                .unwrap()
+        };
+        assert_eq!(row["result"], input(0).min(input(1)).to_string());
+    }
+}
+
 fn sequence(
     length: &str,
     shape: &str,

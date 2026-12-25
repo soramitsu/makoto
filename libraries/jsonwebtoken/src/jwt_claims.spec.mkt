@@ -747,3 +747,261 @@ example check_claims(b"{\"exp\":100}", Validation {
     leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
     validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
 }, [], [], [], 100) != 16;
+
+/// The claim decision of `decode`, as a witness: `code` is `OK` only when
+/// `validate` accepted the claims, and then `payload_len` is the length of
+/// the claims JSON and the other fields are the `ClaimsView` it accepted
+/// (held field by field: one more struct would move every consumer's type
+/// numbering, NOTES.md). Private fields: no other module can build or change
+/// one (E0333, conformance/bypass.py). Built only by `passed` and by
+/// `refused`, whose code is never `OK`; so a `Passed` with code `OK` exists
+/// only after `validate` returned `OK`. `jwt_verify::decode` cannot return
+/// `Ok` without one (its `decoded_result` takes it by value and requires code
+/// `OK`).
+#[derive(Copy)]
+pub struct Passed {
+    code: u8,
+    payload_len: usize,
+    exp_state: u8,
+    exp: u64,
+    nbf_state: u8,
+    nbf: u64,
+    sub_state: u8,
+    sub_start: usize,
+    sub_end: usize,
+    iss_state: u8,
+    iss_multiple: bool,
+    iss_start: usize,
+    iss_end: usize,
+    aud_state: u8,
+    aud_multiple: bool,
+    aud_start: usize,
+    aud_end: usize,
+}
+
+pub spec fn passed_code(p: Passed) -> u8 {
+    p.code
+}
+
+pub spec fn passed_len(p: Passed) -> usize {
+    p.payload_len
+}
+
+pub spec fn passed_exp_state(p: Passed) -> u8 {
+    p.exp_state
+}
+
+pub spec fn passed_exp(p: Passed) -> u64 {
+    p.exp
+}
+
+pub spec fn passed_nbf_state(p: Passed) -> u8 {
+    p.nbf_state
+}
+
+pub spec fn passed_nbf(p: Passed) -> u64 {
+    p.nbf
+}
+
+pub spec fn passed_sub_state(p: Passed) -> u8 {
+    p.sub_state
+}
+
+pub spec fn passed_iss_state(p: Passed) -> u8 {
+    p.iss_state
+}
+
+pub spec fn passed_aud_state(p: Passed) -> u8 {
+    p.aud_state
+}
+
+/// `c` has the `sub`, `iss` and `aud` spans of `p`.
+pub spec fn passed_spans(p: Passed, c: ClaimsView) -> bool {
+    c.sub_start == p.sub_start
+        && c.sub_end == p.sub_end
+        && c.iss_multiple == p.iss_multiple
+        && c.iss_start == p.iss_start
+        && c.iss_end == p.iss_end
+        && c.aud_multiple == p.aud_multiple
+        && c.aud_start == p.aud_start
+        && c.aud_end == p.aud_end
+}
+
+/// What a `Passed` with code `OK` states about the claims accepted under `v`
+/// at `now`, in four parts (the required-claim, time and audience parts of
+/// `validate`'s contract; the issuer, audience and subject comparisons are
+/// in `validate`'s contract and the corpus). Every required registered claim
+/// is `PARSED`:
+pub spec fn passed_required(p: Passed, v: Validation) -> bool {
+    (!v.require_exp || p.exp_state == PARSED)
+        && (!v.require_nbf || p.nbf_state == PARSED)
+        && (!v.require_sub || p.sub_state == PARSED)
+        && (!v.require_iss || p.iss_state == PARSED)
+        && (!v.require_aud || p.aud_state == PARSED)
+}
+
+/// A validated `exp` is not `FAILED`, and when `PARSED` it is at least
+/// `reject_tokens_expiring_in_less_than` and `exp - reject >= now - leeway`:
+pub spec fn passed_exp_ok(p: Passed, v: Validation, now: u64) -> bool {
+    (v.validate_exp ==> p.exp_state != FAILED)
+        && (v.validate_exp && p.exp_state == PARSED
+            ==> p.exp >= v.reject_tokens_expiring_in_less_than
+                && p.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway)
+}
+
+/// A validated `nbf` is not `FAILED`, and when `PARSED` at most
+/// `now + leeway`:
+pub spec fn passed_nbf_ok(p: Passed, v: Validation, now: u64) -> bool {
+    (v.validate_nbf ==> p.nbf_state != FAILED)
+        && (v.validate_nbf && p.nbf_state == PARSED ==> p.nbf <= now +% v.leeway)
+}
+
+/// A `PARSED` `aud` under `validate_aud` had an expected audience:
+pub spec fn passed_aud_ok(p: Passed, v: Validation) -> bool {
+    v.validate_aud && p.aud_state == PARSED ==> v.has_aud
+}
+
+/// `check_claims` as a witness: the claims `data` parsed, viewed and
+/// validated. Code `OK` only when `validate` returned `OK`, with what it
+/// accepted; otherwise `check_claims`'s code (`JSON` or the failing kind).
+pub fn passed(data: &[u8], v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> Passed
+    ensures passed_code(result) == jwt_alg::OK ==> passed_len(result) == data.len()
+    ensures passed_code(result) == jwt_alg::OK ==> passed_required(result, v)
+    ensures passed_code(result) == jwt_alg::OK ==> passed_exp_ok(result, v, now)
+    ensures passed_code(result) == jwt_alg::OK ==> passed_nbf_ok(result, v, now)
+    ensures passed_code(result) == jwt_alg::OK ==> passed_aud_ok(result, v);
+
+example passed(b"{\"exp\":100}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 100) == Passed {
+    code: 0, payload_len: 11, exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example passed(b"{\"exp\":100}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 161) == Passed {
+    code: 5, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example passed(b"{\"exp\":100,\"iss\":\"a\"}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: true, has_aud: false, has_sub: false,
+}, [97u8], [], [], 100) == Passed {
+    code: 0, payload_len: 21, exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 2, iss_multiple: false, iss_start: 17, iss_end: 20,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example passed(b"{\"exp\":100,\"iss\":\"b\"}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: true, has_aud: false, has_sub: false,
+}, [97u8], [], [], 100) == Passed {
+    code: 6, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example passed(b"{\"exp\":[1]}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 100) == Passed {
+    code: 15, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example passed(b"{\"exp\":100}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 161) != Passed {
+    code: 0, payload_len: 11, exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+
+/// A refusal decided before the claims could be validated (the payload did
+/// not decode): `code`, or `JSON` if `code` is `OK`. Never `OK`.
+pub fn refused(code: u8) -> Passed
+    ensures passed_code(result) != jwt_alg::OK
+    ensures code != jwt_alg::OK ==> passed_code(result) == code;
+
+example refused(14) == Passed {
+    code: 14, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example refused(0) == Passed {
+    code: 15, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example refused(0) != Passed {
+    code: 0, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+
+/// The decision code of `p`.
+pub fn code_of(p: Passed) -> u8
+    ensures result == passed_code(p);
+
+example code_of(Passed {
+    code: 14, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+}) == 14;
+example code_of(Passed {
+    code: 14, payload_len: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+}) != 0;
+
+/// The length of the claims JSON of `p`.
+pub fn len_of(p: Passed) -> usize
+    ensures result == passed_len(p);
+
+example len_of(Passed {
+    code: 14, payload_len: 9, exp_state: 2, exp: 7, nbf_state: 0, nbf: 0,
+    sub_state: 2, sub_start: 3, sub_end: 6, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+}) == 9;
+example len_of(Passed {
+    code: 14, payload_len: 9, exp_state: 2, exp: 7, nbf_state: 0, nbf: 0,
+    sub_state: 2, sub_start: 3, sub_end: 6, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+}) != 0;
+
+/// The `ClaimsView` of `p`: for code `OK`, the one `validate` accepted. Anyone
+/// may build a `ClaimsView`; it proves nothing, unlike `Passed`.
+pub fn view_of(p: Passed) -> ClaimsView
+    ensures result.exp_state == passed_exp_state(p) && result.exp == passed_exp(p)
+        && result.nbf_state == passed_nbf_state(p) && result.nbf == passed_nbf(p)
+        && result.sub_state == passed_sub_state(p) && result.iss_state == passed_iss_state(p)
+        && result.aud_state == passed_aud_state(p)
+    ensures passed_spans(p, result);
+
+example view_of(Passed {
+    code: 14, payload_len: 9, exp_state: 2, exp: 7, nbf_state: 0, nbf: 0,
+    sub_state: 2, sub_start: 3, sub_end: 6, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+}) == ClaimsView {
+    exp_state: 2, exp: 7, nbf_state: 0, nbf: 0, sub_state: 2, sub_start: 3, sub_end: 6,
+    iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
+example view_of(Passed {
+    code: 14, payload_len: 9, exp_state: 2, exp: 7, nbf_state: 0, nbf: 0,
+    sub_state: 2, sub_start: 3, sub_end: 6, iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+}) != ClaimsView {
+    exp_state: 2, exp: 7, nbf_state: 0, nbf: 0, sub_state: 2, sub_start: 3, sub_end: 7,
+    iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+};
