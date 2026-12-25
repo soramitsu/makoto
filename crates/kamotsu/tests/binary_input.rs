@@ -51,9 +51,10 @@ io = true
 }
 
 /// How long to wait for a line before the child counts as hung. The first line also covers
-/// the interpreter's start, in which it checks the package again. A loaded machine can take
-/// longer than 20 seconds for that. A response that is held back never arrives, because the
-/// input stays open.
+/// the interpreter's start, in which it proves the package again. A check without stored
+/// witnesses took five seconds on a heavily loaded machine. A start that also trimmed the
+/// user's witness store took more than five minutes, so the interpreter here uses no store.
+/// A response that is held back never arrives, because the input stays open.
 const HUNG: Duration = Duration::from_secs(300);
 
 fn exercise_command(mut command: Command) {
@@ -105,17 +106,23 @@ fn interpreter_streams_binary_bytes() {
     let dir = package(ECHO);
     let checked = kamotsu(dir.path(), &["check"]);
     assert_eq!(checked.code, 0, "{}", checked.summary());
+    // Without a setting, the interpreter would use the witness store below this directory.
+    let user_cache = dir.path().join("user-cache");
     let interpreter = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kamotsu"));
         command
             .current_dir(dir.path())
             .env("ELAN_HOME", dir.path().join("absent-elan"))
+            .env("KAMOTSU_EVIDENCE_CACHE", "off")
+            .env("XDG_CACHE_HOME", &user_cache)
             .arg("run");
         command
     };
     exercise_command(interpreter());
     #[cfg(unix)]
     read_error(interpreter(), &dir);
+    // A run creates the store it uses, even if it finds or keeps no witness there.
+    assert!(!user_cache.exists(), "the interpreter used the user's witness store");
 }
 
 /// The two tests that build an executable are reported as ignored or as failed on a host
