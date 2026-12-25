@@ -84,6 +84,12 @@ placeholder sites. `ProgramBuilder::new` inserts the five intrinsic records as `
 7. **Spec function recursion.** A spec function may call itself only in its body (not in its
    `requires` or measure); `recursive` must equal "the body calls itself".
 8. **Measures** may have type `int` or `nat`.
+9. **Lapsed checks.** `Init` keeps one fact per checked index and range end of a `Vec` and
+   one per checked variant. A fact ends when a write, exclusive loan or drop may reach its
+   place, whatever the indices on the way are called, and when an index local in it is
+   written. No obligation repeats these checks, so a fact kept too long is a soundness
+   defect of the native certificate. `tests/stale_index.rs` in `kamotsu` covers them
+   from source.
 
 ## Requests
 

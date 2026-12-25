@@ -79,6 +79,36 @@ fn public_library_exports_preserve_loan_modes_and_namespace_the_aggregate_types(
 }
 
 #[test]
+fn a_library_exports_methods_under_c_identifiers() {
+    let source = br#"
+        pub enum Side { Left, Right }
+        impl Side {
+            pub fn code(&self) -> u8 { match self { Side::Left => 7u8, Side::Right => 9u8 } }
+        }
+        pub fn code(n: u8) -> u8 { n }
+        pub fn Side_code(n: u8) -> u8 { n }
+        fn main() {}
+    "#;
+    let options = makoto_front::Options { package: "cgen-tests".into(), granted: None };
+    let p = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2, &[("src/main.mkt", source)], &options, &[],
+    ).unwrap_or_else(|e| panic!("{e:?}")).program;
+    let modules = BTreeSet::from(["main".into()]);
+    let prefix = "makoto_x10_6367656e2d7465737473_4main_";
+    for mode in [Mode::Checked, Mode::Release] {
+        let (c, header) = emit_library_pair(&p, mode, &modules).unwrap();
+        for name in ["4main4Side_code", "code", "Side_code"] {
+            let symbol = format!(" {prefix}{name}(");
+            assert_eq!((c.matches(&symbol).count(), header.matches(&symbol).count()), (1, 1), "{name}\n{header}");
+        }
+        assert!(!c.contains("::") && !header.contains("::"));
+        let host = format!("{c}\nint main(void) {{ mk_e0 right = {{ .tag = 1 }}; return {prefix}4main4Side_code(&right) != 9; }}\n");
+        let run = super::core02::native(&host, &[], true);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+}
+
+#[test]
 fn wide_literals_read_byte_and_signed_print_emit_only_the_needed_support() {
     let p = program(
         r#"

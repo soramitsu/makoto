@@ -70,6 +70,7 @@ if !big_integers && (lifted(&cert.translation) || cert.components.iter().any(lif
  || cert.steps.iter().any(|s|matches!(s,derivation::Step::By(t) if lifted(t)))) {return Err(FAIL.into());}
 let selected=obligation.for_model_proof(symbolic);
 let obligation=selected.as_ref();
+single_scope(&obligation.goal)?;
 let prepared_goal;
 let goal=if contracts {
  prepared_goal=linear4::prepare_contract_cases(&obligation.goal,definitions)?;
@@ -159,6 +160,7 @@ let goal=if contracts {
  prepared_goal=linear4::prepare(&obligation.goal,definitions)?;
  &prepared_goal
 } else {&obligation.goal};
+single_scope(goal)?;
 if !matches!(cert.translation,Translation::Pruned)&&!cert.cuts.is_empty(){return Err(FAIL.into());}
 if !matches!(cert.translation,Translation::Tree)&&!cert.steps.is_empty(){return Err(FAIL.into());}
 let branches=if matches!(cert.translation,Translation::Tree){
@@ -406,6 +408,30 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     return lean, (selectors, step, cert, encode, check, replay, limit[0], "\n".join([profile[0], *extra, version])), names, tags
 
 
+def first(body, statement):
+    want = tokens(statement)
+    if tokens(body)[:len(want)] != want:
+        raise ValueError("a rule reads a goal before its scope check: " + body[:100])
+
+
+def scope_check():
+    # Each rule reads a variable by its identity, so every goal that reaches a rule must
+    # give an identity to one variable at a place. The decision itself is Ukehi's.
+    module, derivation = MODULE.read_text(), DERIVATION.read_text()
+    check = block(module, "fn single_scope(goal: &ukehi::Goal) -> Result<(), String> {")
+    require(inner(check), """
+        if goal.repeats_identity() {
+            return Err("a bound variable repeats the identity of a variable in scope".into());
+        }
+        Ok(())
+    """)
+    # These two and `expand` receive each subgoal before any rule reads it.
+    for name in ("matrices", "component_goals"):
+        first(inner(item(module, name)), "single_scope(goal)?;")
+    first(inner(item(derivation, "expand")), "super::single_scope(g)?;")
+    return check.replace("goal.repeats_identity()", "ukehi::repeats_identity(goal)")
+
+
 def symbolic_projection():
     # Keep the erasure boundary in sync with Ukehi and exercise it in the
     # compiled dispatcher harness. The provenance of each marker and the
@@ -572,6 +598,7 @@ def main():
     opts=parser.parse_args()
     source_writer()
     contract_projections()
+    scope_check()
     lean, items, names, tags=extract(MODULE.read_text(), DERIVATION.read_text())
     path=HERE/"EvidenceSource.lean"
     if opts.write: path.write_text(lean)
@@ -774,6 +801,13 @@ def services_cases(names, tags):
     add("ordinary-symbolic", profile=identity_rules.SYMBOLIC_MODELS, prepared=True, weights=[[117]])
     add("symbolic-declined", "prepare(2122)", profile=identity_rules.SYMBOLIC_MODELS, prepared=True,
         weights=[[2122]])
+    # In goal 23 a bound variable repeats an identity. Its weights are valid, so only a
+    # scope check refuses it. Without preparation either check does. A preparation could
+    # remove the repetition, so the first check must come before it.
+    add("scope-repeated", weights=[[23]])
+    add("scope-prepared", prepared=True, weights=[[123]])
+    # Preparing goal 24 repeats an identity. The pruned route has no other check of its goal.
+    add("scope-copied", "prepare(24)", prepared=True, translation="pruned", cuts=[0], weights=[[144]])
     add("v3", profile=identity_rules.PROFILE)
     add("explicit-false", prepared=False)
     add("integer", prepared=1)
@@ -823,6 +857,8 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_symbolic_models(obligation, definitions)?", "obligation.goal", "v4-symbolic-unprepared-weight"),
         ("linear4::prepare_symbolic_models(obligation, definitions)?", "linear4::prepare(&obligation.goal, definitions)?", "v4-ordinary-symbolic"),
         ("linear4::prepare_symbolic_models(obligation, definitions)?", "linear4::prepare_symbolic_models(obligation, definitions).unwrap_or(obligation.goal)", "v4-symbolic-declined"),
+        ("single_scope(&obligation.goal)?;", "", "v4-scope-prepared"),
+        ("single_scope(goal)?;", "", "v4-scope-copied"),
         ("obligation.for_model_proof(symbolic)", "obligation.for_model_proof(symbolic || !cert.prepared)", "v4-symbolic-plain-leak"),
         ("obligation.for_model_proof(symbolic)", "obligation.for_model_proof(cert.prepared)", "v4-symbolic-leak-prepare"),
         ("RECORD_SEQUENCES && version == Version::V4 && cert.prepared", "RECORD_SEQUENCES && version == Version::V4", "v4-sequences-no-flag"),
@@ -945,6 +981,7 @@ def replay_cases(items, names, tags):
     harness=harness.replace("// SCHEMA","\n".join([limit,profile,selectors,cert,encode]))
     symbolic = item(MODULE.with_name("linear4.rs").read_text(), "prepare_symbolic_models")
     harness=harness.replace("// SYMBOLIC", symbolic).replace("// PROJECTION", symbolic_projection())
+    harness=harness.replace("// SCOPE", scope_check())
     harness=harness.replace("// STEPS",step).replace("// CHECKERS","\n".join(functions))
     harness=harness.replace("/* RUNNERS */",",".join(wrappers))
     libs = rust_dependencies()

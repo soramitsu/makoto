@@ -65,7 +65,7 @@ ITEMS = {
 # of jumps out of nested loops and the ban on loops in compressed folds. A
 # fold descends only through a Variant/Deref projection excluded by rules 1.
 MODULES = ['ukehi/src/symex/initialization.rs', 'makoto-interp/src/exec/fold.rs']
-SHAPE = '8a01d55446f9b3ff2212a802d692e99c4eeb883e14121fda221b05a06ab55383'
+SHAPE = 'df5c4f69814e1bb5380b6d31e3d07b0dbd1d8a04565c6b42f8811eee07a763c5'
 
 # The WithLock arm repeats the loan walk. Mutate just the ordinary call
 # arm so its flags keep their original meaning for the rules-1 theorem.

@@ -56,7 +56,9 @@ impl Lean {
     /// Write and compile `MakotoPkg/Defs.lean` and `MakotoPkg/Goals.lean`; any diagnostic is
     /// a failure (A1 §1).
     fn package(&self, name: &str, b: &LeanBundle) -> Result<PathBuf, String> {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ukehi-lean").join(name);
+        // Two tests may use the same program at once.
+        let test = std::thread::current().name().unwrap_or("main").to_owned();
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ukehi-lean").join(test).join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("MakotoPkg")).unwrap();
         std::fs::write(dir.join("MakotoPkg/Defs.lean"), &b.defs).unwrap();
@@ -148,7 +150,7 @@ fn refute(b: &LeanBundle, id: &str, values: &[(&str, &str)]) -> String {
 }
 
 fn proof_file(l: &Lean, body: &str) -> String {
-    let import = if l.auto { "import Makoto.Proof.Auto\n" } else { "" };
+    let import = if l.auto { "import Makoto.Proof.Auto\n" } else { "import Makoto.Proof.Seq\n" };
     format!("{import}import MakotoPkg.Goals\n{CM}\n{body}")
 }
 

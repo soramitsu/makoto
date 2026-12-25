@@ -1619,7 +1619,8 @@ impl<'p> Exec<'p> {
         let mut prefixes: Vec<&[Proj]> = Vec::new();
         for path in paths {
             for k in (0..path.len()).rev() {
-                if !prefixes.contains(&&path[..k]) {
+                // The payload record after a `Variant` step is not a value with a type.
+                if !matches!(path[..k].last(), Some(Proj::Variant(_))) && !prefixes.contains(&&path[..k]) {
                     prefixes.push(&path[..k]);
                 }
             }

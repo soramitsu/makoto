@@ -2538,9 +2538,10 @@ struct Init {
     holes: Vec<Hole>,
     /// [0.2] `VariantCheck` facts in force: the place holds the variant (E0920).
     variants: Vec<(Place, u32)>,
-    /// [0.2] `Vec` places whose length has not changed since a `BoundsCheck` or `RangeCheck`
-    /// of them (a checked index or range of a `Vec` is valid only while this holds).
-    vec_lens: Vec<Place>,
+    /// [0.2] The checked indices and range ends of a `Vec` whose length has not changed since
+    /// the `BoundsCheck` or `RangeCheck` that bound them. A later check of the same `Vec` says
+    /// nothing about an index that was checked against an earlier length.
+    vec_lens: Vec<(Place, LocalId)>,
 }
 
 impl Init {
@@ -2577,16 +2578,27 @@ impl Init {
         }
         self.holes.retain(|h| h.place.local != l);
         self.variants.retain(|(p, _)| p.local != l && !mentions_index(p, l));
-        self.vec_lens.retain(|p| p.local != l && !mentions_index(p, l));
+        self.vec_lens.retain(|(p, i)| p.local != l && *i != l && !mentions_index(p, l));
     }
 
-    /// The place `q` was overwritten, dropped or lent exclusively: facts about `q` and the
-    /// places below it no longer hold. With `elements_only`, `q` itself keeps its length (a
-    /// `Vec` lent at a slice formal).
+    /// The place `q` was overwritten, dropped or lent exclusively: facts about every place
+    /// that may be `q` or lie below it no longer hold. With `elements_only`, `q` itself keeps
+    /// its length (a `Vec` lent at a slice formal). The elements of a lent range do not.
     fn clobber(&mut self, q: &Place, elements_only: bool) {
-        let hit = |p: &Place| is_prefix(q, p) && !(elements_only && p.proj.len() == q.proj.len());
+        let keeps = elements_only && !matches!(q.proj.last(), Some(Proj::Range(..)));
+        let hit = |p: &Place| may_contain(q, p) && !(keeps && p.proj.len() == q.proj.len());
         self.variants.retain(|(p, _)| !hit(p));
-        self.vec_lens.retain(|p| !hit(p));
+        self.vec_lens.retain(|(p, _)| !hit(p));
+    }
+
+    /// `i` was bound by a check of `place`, a `Vec`.
+    fn measured(&mut self, place: &Place, i: LocalId) {
+        self.vec_lens.push((place.clone(), i));
+    }
+
+    /// Whether the `Vec` at `place` still has the length against which `i` was checked.
+    fn in_length(&self, place: &Place, i: LocalId) -> bool {
+        self.vec_lens.iter().any(|(p, k)| p == place && *k == i)
     }
 
     /// The state where two paths meet.
@@ -2617,6 +2629,13 @@ fn join(a: Option<Init>, b: Option<Init>) -> Option<Init> {
 /// Whether place `a` is a prefix of, or equal to, place `b`.
 fn is_prefix(a: &Place, b: &Place) -> bool {
     a.local == b.local && a.proj.len() <= b.proj.len() && b.proj[..a.proj.len()] == a.proj[..]
+}
+
+/// Whether place `b` may be place `a` or lie below it in some run. Two index or range steps of
+/// one container may name the same element, whatever locals they use.
+fn may_contain(a: &Place, b: &Place) -> bool {
+    let apart = |x: &Proj, y: &Proj| x != y && matches!((x, y), (Proj::Field(_), Proj::Field(_)) | (Proj::Variant(_), Proj::Variant(_)));
+    a.local == b.local && a.proj.len() <= b.proj.len() && !a.proj.iter().zip(&b.proj).any(|(x, y)| apart(x, y))
 }
 
 /// Whether a place uses `l` as an index or range end.
@@ -3028,7 +3047,7 @@ impl<'a, 'p> Body<'a, 'p> {
                             if !checked {
                                 let pp = self.pname(&prefix);
                                 self.serr(E_BOUNDS, s, format!("index {} is not a checked index for `{pp}` (it must be bound only by `BoundsCheck` statements of exactly that place)", self.lname(*l)));
-                            } else if matches!(base, Ty::Vec(_)) && !st.vec_lens.contains(&prefix) {
+                            } else if matches!(base, Ty::Vec(_)) && !st.in_length(&prefix, *l) {
                                 let pp = self.pname(&prefix);
                                 self.serr(E_BOUNDS, s, format!("the length of `{pp}` may have changed since the bounds check of index {}", self.lname(*l)));
                             }
@@ -3074,7 +3093,7 @@ impl<'a, 'p> Body<'a, 'p> {
                     if !checked {
                         let pp = self.pname(&prefix);
                         self.serr(E_RANGE_PROVENANCE, s, format!("{}..{} are not the checked ends of one `RangeCheck` of exactly `{pp}`", self.lname(*lo), self.lname(*hi)));
-                    } else if matches!(base, Ty::Vec(_)) && !st.vec_lens.contains(&prefix) {
+                    } else if matches!(base, Ty::Vec(_)) && !(st.in_length(&prefix, *lo) && st.in_length(&prefix, *hi)) {
                         let pp = self.pname(&prefix);
                         self.serr(E_RANGE_PROVENANCE, s, format!("the length of `{pp}` may have changed since its range check"));
                     }
@@ -3439,14 +3458,11 @@ impl<'a, 'p> Body<'a, 'p> {
                     self.mismatch(s, "the index", &t, &Ty::Int(IntTy::Usize));
                 }
                 self.root_init(s, place, &st);
+                let mut vec = false;
                 if let Some(t) = self.place_ty(s, place, &st) {
                     match self.v.strip(&t) {
                         Ty::Array(..) | Ty::Slice(_) => {}
-                        Ty::Vec(_) => {
-                            if !st.vec_lens.contains(place) {
-                                st.vec_lens.push(place.clone());
-                            }
-                        }
+                        Ty::Vec(_) => vec = true,
                         _ => self.serr(E_BOUNDS, s, "a bounds check of a place that is not an array, slice or Vec".into()),
                     }
                 }
@@ -3457,6 +3473,9 @@ impl<'a, 'p> Body<'a, 'p> {
                     }
                 }
                 Self::set_init(&mut st, *dst, true);
+                if vec {
+                    st.measured(place, *dst);
+                }
                 Some(st)
             }
             StmtKind::RangeCheck { place, lo, hi, lo_dst, hi_dst } => {
@@ -3466,14 +3485,11 @@ impl<'a, 'p> Body<'a, 'p> {
                     }
                 }
                 self.root_init(s, place, &st);
+                let mut vec = false;
                 if let Some(t) = self.place_ty(s, place, &st) {
                     match self.v.strip(&t) {
                         Ty::Array(..) | Ty::Slice(_) => {}
-                        Ty::Vec(_) => {
-                            if !st.vec_lens.contains(place) {
-                                st.vec_lens.push(place.clone());
-                            }
-                        }
+                        Ty::Vec(_) => vec = true,
                         _ => self.serr(E_RANGE_PROVENANCE, s, "a range check of a place that is not an array, slice or Vec".into()),
                     }
                 }
@@ -3488,6 +3504,10 @@ impl<'a, 'p> Body<'a, 'p> {
                         }
                     }
                     Self::set_init(&mut st, d, true);
+                }
+                if vec {
+                    st.measured(place, *lo_dst);
+                    st.measured(place, *hi_dst);
                 }
                 Some(st)
             }
@@ -3527,7 +3547,7 @@ impl<'a, 'p> Body<'a, 'p> {
                     if let (Some(pt), Some(t)) = (&pt, &t) {
                         self.mismatch(s, "the stored value", t, pt);
                     }
-                    if let Some(h) = st.holes.iter().map(|h| &h.place).find(|h| h.proj.len() < place.proj.len() && is_prefix(h, place)) {
+                    if let Some(h) = st.holes.iter().map(|h| &h.place).find(|h| h.proj.len() < place.proj.len() && may_contain(h, place)) {
                         let hn = self.pname(h);
                         self.serr(E_INIT, s, format!("a write into `{hn}`, which was dropped"));
                     } else if let Some(k) = st.holes.iter().position(|h| h.place == *place) {

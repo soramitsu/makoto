@@ -50,6 +50,12 @@ io = true
     dir
 }
 
+/// How long to wait for a line before the child counts as hung. The first line also covers
+/// the interpreter's start, in which it checks the package again. A loaded machine can take
+/// longer than 20 seconds for that. A response that is held back never arrives, because the
+/// input stays open.
+const HUNG: Duration = Duration::from_secs(300);
+
 fn exercise_command(mut command: Command) {
     let mut child = command
         .stdin(Stdio::piped())
@@ -71,12 +77,12 @@ fn exercise_command(mut command: Command) {
         // Wait for a complete response before sending another byte. Closing the
         // writer here would hide a buffered println or an eager read to EOF.
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(20)).unwrap(),
+            rx.recv_timeout(HUNG).unwrap(),
             format!("{byte} {} {}", 10_000_000_000_000_000_000u64 + u64::from(byte), i64::MIN + i64::from(byte))
         );
     }
     drop(input);
-    assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), "end");
+    assert_eq!(rx.recv_timeout(HUNG).unwrap(), "end");
     reader.join().unwrap();
     assert!(rx.try_recv().is_err());
     assert!(child.wait().unwrap().success());

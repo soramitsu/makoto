@@ -632,9 +632,8 @@ canonical name among instances of one declaration.
 - **Tags and variant checks.** `Tag(p)` reads the variant index of the enum or `Option`
   at place `p` without moving it. `VariantCheck { place, variant }` faults with class
   `variant` unless the place holds that variant. A `Proj::Variant(k)` on place `p` is
-  valid only where a `VariantCheck { place: p, variant: k }` dominates it. The relation
-  is the one between `BoundsCheck` and `Index` in §3, and no assignment to the root of
-  `p` may intervene. The front end lowers `match` on a non-moved place to `Tag`, a
+  valid only where a `VariantCheck { place: p, variant: k }` dominates it and has not
+  lapsed (§6.3). The front end lowers `match` on a non-moved place to `Tag`, a
   `Switch` on the tag, and a `VariantCheck` at the head of each arm that projects. Ukehi
   discharges the check from the arm's fact. Checked native builds keep the guard, with
   exit status 106, and release builds erase it.
@@ -659,7 +658,9 @@ canonical name among instances of one declaration.
   rangeable by `RangeCheck` and `Range` like a slice. A `Vec(T)` place lent to a `[T]`
   formal lends its elements (unsizing). Its length cannot change during that loan. An
   `Arg::Mut` of a `Vec(T)` place at a `Vec(T)` formal lends the vector itself, and the
-  callee may change its length.
+  callee may change its length. A checked index or range end of a `Vec(T)` place is
+  valid only where, on every path from its own check, no statement may have changed the
+  vector's length (§6.3, *Lapsed checks*).
 - **Constant loans.** `Arg::Const(n)` lends package constant `n` (`Program.consts[n]`)
   for reading. Its formal is `&T` at the constant's type, or `&[T]`, or `&str`
   (ch. 01 §8.6). The constant is stored once in read-only data. `ConstDef` stops being
@@ -732,6 +733,17 @@ These extend §3. The validator code range is `E0920`–`E0939` (ch. 05 §11.7).
 - **Variant provenance.** As stated in §6.2. A violation is `E0920`.
 - **Range provenance.** The checked ends of `Range` name the `lo_dst` and `hi_dst` of a
   dominating `RangeCheck` for exactly the place projected (`E0921`).
+- **Lapsed checks.** A variant check, and the length of a `Vec` seen by a bounds or range
+  check, hold until a statement may change them. An assignment to a place `q`, an
+  exclusive loan of `q` and a drop of `q` end every fact about a place that `q` may
+  contain. Different fields and different variants never overlap. Two index or range
+  steps below one container may name the same element, whichever locals they use. An
+  exclusive loan of a vector's elements keeps the vector's length, and ends the facts
+  about those elements. A write to an index local ends the facts whose place mentions
+  it. A bounds or range check of a vector establishes a fact for its own operands. It
+  does not renew an index that an earlier check established. A projection without its
+  fact is `E0916`, `E0920` or `E0921`. When every violation of a program is a check that
+  the program itself let lapse, the front end reports `E0668` (ch. 01 §8.4).
 - **Loop exits.** `Break` and `Continue` depths name an enclosing `While` of the same body
   and do not occur in that loop's `head` (`E0922`). `Exits` in §3 treats both as never
   completing normally.

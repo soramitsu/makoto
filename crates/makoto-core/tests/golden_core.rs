@@ -4,10 +4,11 @@
 //! same bytes and the same Core digest.
 //!
 //! `golden/<package>.core.json` is the output of `makotoc emit-core` of the 0.1 baseline
-//! toolchain (master `69633f3`) for `examples/<package>`, and for `norito` for
-//! `libraries/norito` at its pinned revision with two `sha2::compress` examples added so that
-//! the package passes `check`. `golden/digests.txt` holds the Core digests that the same runs
-//! reported. The front-end side of the fixture (the 0.2 front end lowers the same sources to
+//! toolchain (master `69633f3`) for `examples/<package>`. The file for `norito` is the output
+//! of the 0.1 `makotoc` of commit `90a2dd10` for the sources that
+//! `python3 libraries/checkout.py --export-release norito NEW_DIRECTORY` writes. Its patch adds
+//! the `sha2::compress` examples that `check` requires. `golden/digests.txt` holds the Core
+//! digests that the same runs reported. The front-end side of the fixture (the 0.2 front end lowers the same sources to
 //! the same bytes) is `crates/kamotsu/tests/core_golden.rs`.
 
 use makoto_base::{digest, DigestKind};

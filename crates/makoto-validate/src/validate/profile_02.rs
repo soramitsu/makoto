@@ -839,3 +839,218 @@ fn the_profile_01_gate_refuses_the_shapes_that_0_2_relaxes() {
     accepts(&p);
     require_profile_01(&p).unwrap();
 }
+
+/// Two checked indices of one container may be equal at run time. Every fact about an element
+/// lapses when any element of the container may have changed, whatever its index is called.
+#[test]
+fn facts_about_an_element_lapse_when_an_aliasing_element_may_change() {
+    let option = |t: Ty| Ty::Option(bx(t));
+    let cell = || Ty::Box(bx(U8));
+    let two = |t: Ty| Ty::Array(bx(t), 2);
+    let mut b = ProgramBuilder::new("aliases");
+    let pair = b.add_payload_enum("main", "Pair", &[("Both", vec![option(U8), option(U8)]), ("Neither", vec![])]);
+    // Each callee may change every part of what it borrows.
+    let mut f = FnBuilder::new("main", "clear", Ty::Unit);
+    f.param("s", Ty::Slice(bx(option(U8))), ParamMode::RefMut);
+    let clear = b.add_fn(f.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "empty", Ty::Unit);
+    f.param("s", Ty::Slice(bx(Ty::Vec(bx(U8)))), ParamMode::RefMut);
+    let empty = b.add_fn(f.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "set", Ty::Unit);
+    f.param("s", option(U8), ParamMode::RefMut);
+    let set = b.add_fn(f.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "bytes", Ty::Unit);
+    f.param("s", Ty::Slice(bx(U8)), ParamMode::RefMut);
+    let bytes = b.add_fn(f.finish(vec![ret_unit()]));
+    let base = b.finish();
+    // `act` over an array `l` with checked indices `x` and `y` and the checked range `lo..hi`.
+    struct Act {
+        f: FnBuilder,
+        l: LocalId,
+        x: LocalId,
+        y: LocalId,
+        lo: LocalId,
+        hi: LocalId,
+        extra: LocalId,
+        head: Block,
+    }
+    let open = |elem: Ty, extra: Ty| {
+        let mut f = FnBuilder::new("main", "act", U8);
+        let a = f.param("a", two(elem.clone()), ParamMode::Value);
+        let (i, j) = (f.param("i", USIZE, ParamMode::Value), f.param("j", USIZE, ParamMode::Value));
+        let extra = f.param("extra", extra, ParamMode::Value);
+        let l = f.local_mut("l", two(elem.clone()));
+        let (x, y, lo, hi) = (f.temp(USIZE), f.temp(USIZE), f.temp(USIZE), f.temp(USIZE));
+        let from = if elem == option(U8) || elem == Ty::Enum(pair) { copy(a) } else { mov(a) };
+        let head = vec![
+            let_(l, use_(from)),
+            bounds_check(x, copy(i), pl(l)),
+            bounds_check(y, copy(j), pl(l)),
+            range_check(pl(l), copy(i), copy(j), lo, hi),
+        ];
+        Act { f, l, x, y, lo, hi, extra, head }
+    };
+    let program = |f: FnBuilder, code: Block| {
+        let mut p = base.clone();
+        p.fns.push(f.finish(code));
+        p
+    };
+    let stale = |p: &Program| rejects(p, E_VARIANT_PROVENANCE, "or the place was written since");
+
+    // A write of one element, read or written below the check of the other.
+    for write in [false, true] {
+        for same in [false, true] {
+            let Act { mut f, l, x, y, extra, mut head, .. } = open(option(U8), option(U8));
+            let r = f.temp(U8);
+            let below = pl_payload(pl_index(pl(l), x), 1, 0);
+            head.extend([variant_check(pl_index(pl(l), x), 1), assign(pl_index(pl(l), if same { x } else { y }), copy(extra))]);
+            if write {
+                head.push(assign(below, cint(9, IntTy::U8)));
+                head.push(ret(cint(0, IntTy::U8)));
+            } else {
+                head.extend([let_(r, Rvalue::Load(below)), ret(copy(r))]);
+            }
+            stale(&program(f, head));
+        }
+    }
+    // The same through a loan of an element, of a range of elements or of the whole array.
+    let lent: [&dyn Fn(&Act) -> (FnId, Place); 4] = [
+        &|a| (set, pl_index(pl(a.l), a.y)),
+        &|a| (clear, pl_range(pl(a.l), a.lo, a.hi)),
+        &|a| (clear, pl(a.l)),
+        &|a| (set, pl_index(pl(a.l), a.x)),
+    ];
+    for of in lent {
+        let act = open(option(U8), option(U8));
+        let (callee, place) = of(&act);
+        let Act { mut f, l, x, mut head, .. } = act;
+        let r = f.temp(U8);
+        head.extend([
+            variant_check(pl_index(pl(l), x), 1),
+            call(None, callee, vec![Arg::Mut(place)]),
+            let_(r, Rvalue::Load(pl_payload(pl_index(pl(l), x), 1, 0))),
+            ret(copy(r)),
+        ]);
+        stale(&program(f, head));
+    }
+    // A box freed through the other index.
+    let Act { mut f, l, x, y, extra, mut head, .. } = open(option(cell()), option(cell()));
+    let r = f.temp(U8);
+    head.extend([
+        variant_check(pl_index(pl(l), x), 1),
+        drop_(pl_index(pl(l), y)),
+        assign(pl_index(pl(l), y), mov(extra)),
+        let_(r, Rvalue::Load(pl_deref(pl_payload(pl_index(pl(l), x), 1, 0)))),
+        drop_(pl(l)),
+        ret(copy(r)),
+    ]);
+    stale(&program(f, head));
+    // A write below an element that was dropped through the other index.
+    let Act { mut f, l, x, y, extra, mut head, .. } = open(cell(), cell());
+    let r = f.temp(U8);
+    head.extend([
+        drop_(pl_index(pl(l), x)),
+        assign(pl_deref(pl_index(pl(l), y)), cint(77, IntTy::U8)),
+        assign(pl_index(pl(l), x), mov(extra)),
+        let_(r, Rvalue::Load(pl_deref(pl_index(pl(l), y)))),
+        drop_(pl(l)),
+        ret(copy(r)),
+    ]);
+    rejects(&program(f, head), E_INIT, "which was dropped");
+    // The length of a `Vec` element, after a replacement or a loan of a range of elements.
+    for range in [false, true] {
+        let list = || Ty::Vec(bx(U8));
+        let Act { mut f, l, x, y, lo, hi, extra, mut head } = open(list(), list());
+        let (z, r) = (f.temp(USIZE), f.temp(U8));
+        head.push(bounds_check(z, copy(LocalId(1)), pl_index(pl(l), x)));
+        if range {
+            head.push(call(None, empty, vec![Arg::Mut(pl_range(pl(l), lo, hi))]));
+            head.push(drop_(pl(extra)));
+        } else {
+            head.extend([drop_(pl_index(pl(l), y)), assign(pl_index(pl(l), y), mov(extra))]);
+        }
+        head.extend([let_(r, Rvalue::Load(pl_index(pl_index(pl(l), x), z))), drop_(pl(l)), ret(copy(r))]);
+        rejects(&program(f, head), E_BOUNDS, "may have changed since the bounds check");
+    }
+
+    // A loan of a `Vec` element as a slice keeps every length. Different fields never overlap.
+    let list = || Ty::Vec(bx(U8));
+    let Act { mut f, l, x, y, extra, mut head, .. } = open(list(), list());
+    let (z, r) = (f.temp(USIZE), f.temp(U8));
+    head.extend([
+        bounds_check(z, copy(LocalId(1)), pl_index(pl(l), x)),
+        call(None, bytes, vec![Arg::Mut(pl_index(pl(l), y))]),
+        let_(r, Rvalue::Load(pl_index(pl_index(pl(l), x), z))),
+        drop_(pl(l)),
+        drop_(pl(extra)),
+        ret(copy(r)),
+    ]);
+    accepts(&program(f, head));
+    let Act { mut f, l, x, y, extra, mut head, .. } = open(Ty::Enum(pair), option(U8));
+    let r = f.temp(U8);
+    let part = |i: LocalId, k: u32| pl_payload(pl_index(pl(l), i), 0, k);
+    head.extend([
+        variant_check(pl_index(pl(l), x), 0),
+        variant_check(pl_index(pl(l), y), 0),
+        variant_check(part(x, 0), 1),
+        assign(part(y, 1), copy(extra)),
+        let_(r, Rvalue::Load(pl_payload(part(x, 0), 1, 0))),
+        ret(copy(r)),
+    ]);
+    accepts(&program(f, head));
+}
+
+/// A later bounds check of a `Vec` must not revive an index checked against an earlier length.
+/// The front end checks the index of `v[i] = e` before it evaluates `e`, so a source program
+/// reaches this when `e` replaces `v` and then indexes it.
+#[test]
+fn a_new_bounds_check_does_not_revive_an_older_index() {
+    let list = || Ty::Vec(bx(U8));
+    let mut b = ProgramBuilder::new("lengths");
+    let mut f = FnBuilder::new("main", "bytes", Ty::Unit);
+    f.param("s", Ty::Slice(bx(U8)), ParamMode::RefMut);
+    let bytes = b.add_fn(f.finish(vec![ret_unit()]));
+    let mut f = FnBuilder::new("main", "resize", Ty::Unit);
+    f.param("s", list(), ParamMode::RefMut);
+    let resize = b.add_fn(f.finish(vec![ret_unit()]));
+    let base = b.finish();
+    // Check `v` at `i` and as `i..j`, run `change`, then use the older index or range.
+    let program = |change: &dyn Fn(LocalId, LocalId, [LocalId; 3]) -> Block, range: bool| {
+        let mut f = FnBuilder::new("main", "act", U8);
+        let v = f.param("v", list(), ParamMode::RefMut);
+        let (i, j, c) = (f.param("i", USIZE, ParamMode::Value), f.param("j", USIZE, ParamMode::Value), f.param("c", Ty::Bool, ParamMode::Value));
+        let (x, lo, hi, r) = (f.temp(USIZE), f.temp(USIZE), f.temp(USIZE), f.temp(U8));
+        let again = [f.temp(USIZE), f.temp(USIZE), f.temp(USIZE)];
+        let mut code = vec![bounds_check(x, copy(i), pl(v)), range_check(pl(v), copy(i), copy(j), lo, hi)];
+        code.extend(change(v, c, again));
+        if range {
+            code.extend([call(None, bytes, vec![Arg::Mut(pl_range(pl(v), lo, hi))]), ret(cint(0, IntTy::U8))]);
+        } else {
+            code.extend([let_(r, Rvalue::Load(pl_index(pl(v), x))), ret(copy(r))]);
+        }
+        let mut p = base.clone();
+        p.fns.push(f.finish(code));
+        p
+    };
+    let first = || cint(0, IntTy::Usize);
+    let shrink = |v| call(None, resize, vec![Arg::Mut(pl(v))]);
+    for range in [false, true] {
+        let refused = |p: &Program| {
+            let (code, message) = if range { (E_RANGE_PROVENANCE, "since its range check") } else { (E_BOUNDS, "may have changed since the bounds check") };
+            rejects(p, code, message);
+        };
+        refused(&program(&|v, _, _| vec![shrink(v)], range));
+        refused(&program(&|v, _, [y, ..]| vec![shrink(v), bounds_check(y, first(), pl(v))], range));
+        refused(&program(&|v, _, [_, lo, hi]| vec![shrink(v), range_check(pl(v), first(), first(), lo, hi)], range));
+        // The change on one path only, with a new check on both.
+        refused(&program(
+            &|v, c, [y, z, _]| vec![if_(copy(c), vec![shrink(v), bounds_check(y, first(), pl(v))], vec![bounds_check(z, first(), pl(v))])],
+            range,
+        ));
+        // Writes and loans of elements keep the length.
+        accepts(&program(
+            &|v, _, [y, ..]| vec![bounds_check(y, first(), pl(v)), assign(pl_index(pl(v), y), cint(9, IntTy::U8)), call(None, bytes, vec![Arg::Mut(pl(v))])],
+            range,
+        ));
+    }
+}

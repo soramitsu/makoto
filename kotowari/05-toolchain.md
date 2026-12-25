@@ -2920,6 +2920,9 @@ incremental route for calling proved kernels from existing native programs (D-19
   whose functions have effects ⊆ {`io`}, the 0.2 header is byte-identical to the 0.1
   header, and the emitted functions have the same ABI. Kernels exported today keep
   working unchanged (fixture X-1, ch. 09 §7).
+- **Methods.** For a public method, `<function>` is `<type>_<method>`. Each part of the type's
+  path is written with its length first, as in `makoto_6amount_6amount_6amount11AmountError_code`
+  for `AmountError::code`. No function name begins with a digit, so the names stay distinct.
 - **What 0.2 exports.** Public, monomorphic, total functions whose effects are ⊆ {`io`,
   `alloc`}. A generic kernel is exported through a monomorphic public wrapper. Parameters
   may be 0.1 types, `u128`/`i128`, tuples, and payload enums and structs of these, all by
