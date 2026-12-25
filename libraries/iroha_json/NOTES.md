@@ -4,6 +4,39 @@ New 0.2 library (plain directory, no repository yet) for NIUE-SURFACE.md
 item 15: the Norito JSON forms of the Iroha identifier and numeric types
 Niue serialises, over `serde_json`.
 
+## State at the usage stop (2026-12-23)
+
+Lane D (Iroha). T is `libraries/ivm_abi/target/lane-d`; the whole lane's state
+is in the same section of `ivm_abi/NOTES.md`.
+
+1. **Live**: `src/` unchanged on 12-23; only this file was edited. **Staged
+   only**: `call_arguments_json` with `conformance/contract_calls/`, in
+   `T/devjson/iroha_json`. It has never been compiled.
+2. **Runs**: none queued.
+3. **Landed but not verified in place**: nothing.
+4. **Next step**: after `call_arguments` of `ivm_abi` is proved (`bash T/num.sh
+   check3`): `bash T/next.sh 0 T/logs/js/check1.log bash T/js.sh check1 check`,
+   then `bash T/js.sh d1 driver` (231 cases). It lands only after lane A's
+   `account_commitment`.
+
+## Which Rust revision each module matches (2026-12-23)
+
+The specification is now niue-payments HEAD with Iroha `8ad73c5c`
+(`rust-sibling-pins.env` since niue-payments a0dee4c, 12-21); this port was
+written against Iroha `db4e1e46`, an ancestor 1,495 commits earlier. Read with
+`git diff db4e1e46 8ad73c5c -- <path>`; "unchanged" means an empty diff.
+Modules verified against `db4e1e46` are kept as they are; new forms are added
+beside them.
+
+| Module | At `8ad73c5c` |
+| --- | --- |
+| `account_id_json` | Changed: the I105 literal encodes the 50 ID bytes of a commitment; the text codec (sentinel, alphabet, checksum) is the same. A literal of the embedded form is refused in Rust. Waits for lane A's commitment module; this module stays the embedded form. |
+| `asset_id_json` | Changed through its account part only; the `<definition>#<account>` form and the `#dataspace:<id>` suffix are the same (`asset/id.rs` changed its binary writer, same bytes). |
+| `numeric_json` | Same texts accepted and written (`parse_canonical_number` replaces the parse-and-compare in `numeric.rs`). |
+| `hash_json` | Unchanged text and JSON forms (`hash.rs` changed its binary writer, same bytes). |
+| `public_key_json` | `multihash.rs` unchanged. |
+| `asset_definition_id_json`, `chain_id_json`, `data_space_id_json`, `name_json`, `network_id_json`, `proposal_id_json` | Unchanged (`chain.rs`, `topology.rs`, `name.rs`, `domain.rs`, `id.rs`, `occurrence.rs` have empty diffs; `asset/id.rs` changed only for AssetId). |
+
 ## Why a separate library
 
 The brief asked for `<type>_json` modules in the libraries that own the
@@ -57,6 +90,14 @@ Differences from Rust (all stricter: Rust accepts, the port refuses):
   (`bls_small`), GOST and Aigis keys are refused.
 - `name_json` takes ASCII only: Rust admits non-ASCII names already in NFC
   and IDNA domain labels (`例え.テスト` reads as `xn--r8jz45g.xn--zckzah`).
+  The rule stands in one place, `iroha_data_model::ledger_literal::name`:
+  1 to 255 bytes, each `!` to `~`, none of `@`, `#` and `$`. For ASCII that is
+  exactly `Name::validate_canonical` (iroha_model_base name.rs at 8ad73c5c:
+  no control, bidirectional or white-space character, the same three
+  forbidden, and every ASCII text is in NFC). What it refuses beyond the Rust
+  is every name with a byte over 127, so no name is read as another one.
+  Also used by `isi_transparent`, `identifier_commitment` and
+  `ledger_metadata` there (search of 2026-12-23).
 
 ## Where Iroha types cross JSON in the Niue services (survey 2026-12-19)
 

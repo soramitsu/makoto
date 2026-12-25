@@ -9,6 +9,132 @@
   No existing public function, constant or struct changed its name, signature or
   contract.
 
+## State at the usage stop (2026-12-23)
+
+Written 20:40. Nothing is half-landed and nothing was committed.
+
+1. **Live**: the library as of 12-19 (`src/`, `conformance/`); only this file changed. **Staged**:
+   `target/v5/kagemusha`, the package to land (seven new modules, four suites). Its `check` and
+   native tests passed today; its suites decide the landing.
+2. **Runs** (started in the background, logs stay):
+   - step 1b, `target/runs/steps/1b-library.sh`, running at 20:40; it stops at its first failure and
+     decides whether the library may land:
+  - `target/runs/kg_policy-build.log`: 11:08, last line: `Wed Dec 23 11:08:37 JST 2026`
+  - `target/runs/kg_policy-db4e1e46.log`: 19:40, last line: `Wed Dec 23 19:40:15 JST 2026`
+  - `target/runs/kg_policy-8ad73c5c.log`: 20:13, last line: `Wed Dec 23 20:13:18 JST 2026`
+  - `target/runs/kg_asset_evidence-build.log`: 20:21, last line: `Wed Dec 23 20:21:50 JST 2026`
+  - `target/runs/kg_asset_evidence-db4e1e46.log`: 20:23, last line: `Wed Dec 23 20:23:14 JST 2026`
+  - `target/runs/kg_asset_evidence-8ad73c5c.log`: 20:24, last line: `Wed Dec 23 20:24:42 JST 2026`
+  - `target/runs/kg_marker-build.log`: 20:39, last line: `run.sh: machine guard: 419 GB disk free, 32341 MB swap in use; waiting (pid 9906)`
+  - `target/runs/kg_marker-db4e1e46.log`: no log yet
+  - `target/runs/kg_marker-8ad73c5c.log`: no log yet
+  - `target/runs/kg_v5-build.log`: no log yet
+  - `target/runs/kg_v5-db4e1e46.log`: no log yet
+  - `target/runs/kg_v5-8ad73c5c.log`: no log yet
+     Read at 20:45: `kg_policy` and `kg_asset_evidence` passed for both revisions with every wrong
+     reference reported (11 of 11, 23 of 23). `kg_marker` and `kg_v5` were still to come.
+   - `target/runs/steps/after-1b.sh`, log `target/runs/steps/after-1b.log`: waits for step 1b, then
+     runs steps 2 to 6 of the table below one by one and lands nothing. One `end <script> exit <n>`
+     line per step; it is finished at `chain complete`.
+3. **Landed but not verified in place**: nothing.
+4. **Next**, from this directory: read `target/runs/steps/after-1b.log`, then
+   `/opt/homebrew/bin/python3.12 -I target/runs/steps/land-library.py` (dry run: names what is
+   missing or failed). If it names nothing, the same with `--go`, then check, native tests and the
+   live conformance in place. If a suite failed, fix `target/v5/kagemusha` and run
+   `sh target/runs/steps/1b-library.sh` in the background, output to a file under `target/runs/`.
+
+## In progress (2026-12-23, 19:10): read this to take over
+
+The Mac restarted at 11:18 and every run died. Surveyed at 18:42 (`target/runs/steps/survey.py`):
+552 source, notes and manifest files whole, none empty or cut. Finished before the restart, on
+the package to land: `check` 10,962 obligations (579 functions, 186 spec functions, 15 lemmas,
+846 examples); `test --native` 858 agree, 0 disagree, 0 not run natively, no `differs`; the
+`kg_policy` driver built (its code signature still verifies; the sha256 in a build log never
+equals the file's, so do not compare it).
+
+One lane holds this library, `iroha_core_zk/enrollment` and
+`niue-makoto/services/core_kagemusha`. Its runs are scripts in `target/runs/steps/`, started
+one at a time in the shell tool's background mode; each compiler run in them goes through the
+shared limiter and writes the log named below. A script ends at its first failure.
+
+| step | script | logs | on success | on failure |
+|---|---|---|---|---|
+| 1, **resumed 18:46** | `1b-library.sh` (the four suites; check and native had passed) | `target/runs/<suite>-build.log`, `<suite>-<revision>.log` | land the package below | fix in `target/v5/kagemusha`, run again |
+| 2 | `2-service-baseline.sh` | `core_kagemusha/target/runs/base23b-check.log`, `base23-conformance.log`, `base23-native.log` | the totals go into its NOTES and to the coordinator (README row) | the live package broke under a library that moved: report it |
+| 3 | `3-enrollment-dev.sh` | `enrollment/target/v5/check4.log` | step 4 | fix in `v5/dev/src`, copy the same files to `v5/enrollment/src` |
+| 4 | `4-enrollment.sh` | `enrollment/target/v5/combined-check.log`, `driver-build.log`, `compare*.log` | native tests, then "Takeover" in `iroha_core_zk/NOTES.md` says what stops the landing | fix there |
+| 5 | `5-service-dev.sh` | `core_kagemusha/target/v5/{input-check,input-build,input-conformance,ta-check}.log` | check the whole `target/v5/pkg`, land it | fix in `input_dev`/`ta_dev`; `ckg_wire` and `ckg_time_anchor` must stay equal in all three copies |
+| 6 | `6-other-baselines.sh` | `fi_transport/target/runs/base23-*.log`, `enrollment/target/runs/base23-*.log` | totals into NOTES | report it |
+
+**The package to land** is `target/v5/kagemusha`: the live files, byte-equal, and seven modules
+(`kg_app_policy`, `kg_enrollment_policy`, `kg_asset_scope`, `kg_evidence`, `kg_marker`,
+`kg_account_v5`, `kg_originals_v5`) with four suites in `conformance/<suite>/`. Without the two
+`_v5` modules it passed `check` today (10,401 obligations). To land: `python3.12 -I
+target/runs/steps/land-library.py` says what stands in the way (a missing or failed log of step
+1, a live file that changed since), and with `--go` copies the 14 source files and the four
+suites and writes the module list. Then run check, native tests and the live conformance again
+in place, and write "Changes for consumers". `v5/gen_spec.py` must not be run again: the files it wrote
+were edited after it.
+
+No new module is written before the compiler has checked the staged ones.
+
+19:10: the coordinator's `-0` check is done: no difference in the port, one in the live enrollment
+Python reference, corrected ("Minus zero" in `core_kagemusha/NOTES.md` and in
+`iroha_core_zk/NOTES.md`). Both live comparisons passed on the drivers of 12-19; steps 2 and 6
+repeat them with drivers built today, now expecting 7325 and 12,959 records. This library reads
+no JSON. Step 1 is still in its first comparison (`kg_policy`, `db4e1e46`): a load of 200 makes it slow, not hung.
+
+Disk, 2026-12-23 18:55: removed by explicit path `target/v5/{dev,xdg-cache}` (its two modules are
+byte-equal in the package to land) and lane E's stores under
+`enrollment/target/lane-e-kg-*/.../xdg-cache` (merged before into `target/merge23/xdg-cache`,
+which step 1 uses). Lane E's sources stay. After the landing `target/merge23` and `target/v5` can
+go, once `conformance_v5/compare.py` and `compare_request.py` in the enrollment staging name the
+live `kagemusha/conformance/{kg_policy,kg_marker}/compare.py` instead of `merge23`.
+`target/runs/steps/audit.py <spec files>` lists public functions without both kinds of example.
+
+## Drift: Iroha `db4e1e46` to `8ad73c5c` (compared 2026-12-23)
+
+The modules below were written against `db4e1e46`. The current revision is
+`8ad73c5c`. Compared with `git diff db4e1e46 8ad73c5c -- <source>`; no Rust was
+built or run. Nothing here was deleted: a form that changed gets a new module or
+function whose name ends in `_v5`, and the old one keeps its name.
+
+| Module | Between the two revisions |
+|---|---|
+| kg_bytes | no Rust source: unchanged |
+| kg_crc64 | unchanged (CRC-64/XZ) |
+| kg_frame | unchanged for every frame this module writes: the header, the schema hashes and the flag rule are the same. The rule itself matters now, see "The flag byte" below |
+| kg_keys, kg_time_anchor, kg_certificate, kg_scheme, kg_credential, kg_digest, kg_refusal, kg_verify | unchanged: no byte of `kagemusha_wallet_v1/{keys,policy,identity,digest,poseidon,enrollment_refusal}.rs` differs |
+| kg_challenge | unchanged code; its `account_digest` is an opaque 32 bytes here, but the VALUE changes for every account, because the account frame changed |
+| kg_permit | the 713-byte permit is unchanged; `originals_digest` (seven frames) is the `db4e1e46` form. `8ad73c5c` takes eight |
+
+What did change in the files these modules come from: `kagemusha_enrollment_permit_v1.rs`
+(seven originals became eight) and `ledger_finality.rs` (not ported). What changed
+under them: `AccountId`. At `db4e1e46` an account holds its key (79-byte payload); at
+`8ad73c5c` it is a 50-byte commitment (58-byte payload), so the key travels beside it as
+a `PublicKey` original.
+
+`fixtures/kagemusha/wallet_v1_vectors.json` changed values, not structure: the account,
+the challenge and every id, marker and signature derived from them.
+`wallet_enrollment_policy_v1_vectors.json` is byte-identical at both revisions.
+
+### The flag byte of an AccountId frame is 0x00
+
+norito `core.rs` `finalized_encode_flags` keeps the compact-length flag `0x02` only when
+the payload emitted a compact length. The `8ad73c5c` AccountId payload is a count and 50
+raw bytes, so its frame carries flags `0x00`; the Rust payer account frame in
+`wallet_v1_vectors.json` shows it (98 bytes, byte 39 zero). `kg_frame::check_header` and
+`seal` know only `0x02`: they refuse, or write wrongly, such a frame. Anyone who frames an
+AccountId at `8ad73c5c` needs this. The `PublicKey` frame keeps `0x02`.
+
+### The owner's commits `cfee8fe` and `8680a1c` (niue-payments, 2026-12-23)
+
+They hold no middleware. `cfee8fe` adds a command-line tool that encodes the wallet scheme
+registration (`niue-deploy/native-tools/src/bin/kagemusha-scheme-frames.rs`); `8680a1c` adds
+the Python steps that register it (`niue-deploy/scripts/taira-kagemusha-scheme.py` and its
+test). No service links either, so this port does not cover them. Judged from the messages
+and file lists; the 341 and 229 lines themselves were not reviewed.
+
 ## Poseidon (iroha_pasta): used here since 2026-12-19 13:12
 
 `kg_verify` calls `iroha_pasta` (`pasta_hash::fp_hash_packed_bytes`,
