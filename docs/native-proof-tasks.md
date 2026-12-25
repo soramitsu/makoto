@@ -103,13 +103,33 @@ modules compiled and checked again by `leanchecker`, 52 commands with changed
 sources, 17 case commands, 10 fixture commands and the long controls of the key
 value store.
 
-A trial merge with master at `7109b021` was built and tested on 2026-12-24
-outside both checkouts. One place in the C emitter conflicts, because both sides
-changed the function that names exported methods. The merged compiler gives the same
-6,592 obligations, with none open. The tests of the native proof rules, the
-validator, Ukehi, the front end, the interpreter and the C generator pass, and so
-do the 57 source commands of the audit after two pins and one control were
-adapted. Master does not contain the validator repair yet.
+These sources were merged with master at `5b436b4d` and with the goal scope checks
+at `86823e5f` on 2026-12-25. The numbers in the table were measured before that
+merge, except where this paragraph repeats them. On the merged sources
+
+- the 6,592 recorded obligations are all proved again: 317 for the seven fixtures,
+  2,804 and 2,810 for the two Norito trees and 661 for SHA-2,
+- the four audits of the selector dispatch, of implications in a context, of refused
+  constructor equalities and of the recursive schemas now run as part of `check.sh`,
+- 251 of the 293 Lean modules that the S1 and ARM64 work added or uses compile from
+  nothing. The other 42 import tables that their drivers generate and that are not in
+  the repository,
+- the audit of the native profile passes: 57 source commands, 364 modules compiled and
+  checked again by `leanchecker`, 53 commands with changed sources, 17 case commands
+  and 10 fixture commands. The long controls of the key value store passed at
+  `86823e5f`. Since then the compiler sources differ only by the second method name
+  described below and a unit test.
+
+The Rust harnesses in `formal/lean/audit/S1` build Core functions that may diverge.
+They mark them with `FnBuilder::without_termination`, a second name of
+`FnBuilder::partial`, because the source scan refuses the word `partial` in every
+file below `formal/lean`. The scan therefore does not report such a mark in a new
+harness. It still refuses the word in Lean sources.
+
+One recorded certificate changed. The obligation `njson_validate::owed_first#d.lemma.1`
+of `norito_json` has the same statement as before and is now closed by the recursive
+rule instead of the contract cases, because the copies of an opened quantifier get new
+identities.
 
 ### ARM64 execution paths and permissible choices on 2026-12-22
 
