@@ -69,6 +69,118 @@ fn eq_range(a: &[u8], s: usize, e: usize, b: &[u8]) -> bool {
     true
 }
 
+/// Whether `a[s..s+b.len())` is `b`.
+fn same_at(a: &[u8], s: usize, b: &[u8]) -> bool {
+    if s > a.len() || a.len() - s < b.len() {
+        return false;
+    }
+    let n: usize = b.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == b.len() && s + n <= a.len()
+        decreases n - i
+    {
+        if a[s + i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The decimal digits of `port` into `d` (most significant first); returns how many.
+fn port_digits(port: u16, d: &mut [u8; 5]) -> usize
+    ensures 1 <= result && result <= 5
+{
+    let mut v: u64 = port as u64;
+    let mut tmp: [u8; 5] = [0u8; 5];
+    let mut n: usize = 0;
+    while n < 5
+        invariant n <= 5
+        decreases 5 - n
+    {
+        tmp[n] = 48 + ((v % 10) as u8);
+        v = v / 10;
+        n = n + 1;
+        if v == 0 {
+            break;
+        }
+    }
+    if n == 0 {
+        n = 1;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 5
+        decreases n - i
+    {
+        d[i] = tmp[n - 1 - i];
+        i = i + 1;
+    }
+    n
+}
+
+pub fn origin_ok(host: &[u8], port: u16, server_name: &[u8], authority: &[u8]) -> bool {
+    if host.len() == 0 || port == 0 || host.len() != server_name.len() || host.len() > 253 {
+        return false;
+    }
+    if !same_at(&server_name, 0, &host) {
+        return false;
+    }
+    let kind: u8 = tls_names::host_kind(&host);
+    if kind == tls_names::HOST_INVALID {
+        return false;
+    }
+    // The URL parser lowercases a DNS host; an upper-case one cannot come from an origin.
+    let mut i: usize = 0;
+    while i < host.len()
+        invariant i <= host.len()
+        decreases host.len() - i
+    {
+        if 65 <= host[i] && host[i] <= 90 {
+            return false;
+        }
+        i = i + 1;
+    }
+    let v6: bool = kind == tls_names::HOST_IPV6;
+    let mut at: usize = 0;
+    if v6 {
+        if authority.len() < 1 || authority[0] != 91 {
+            return false;
+        }
+        at = 1;
+    }
+    if !same_at(&authority, at, &host) {
+        return false;
+    }
+    at = at + host.len();
+    if v6 {
+        if at >= authority.len() || authority[at] != 93 {
+            return false;
+        }
+        at = at + 1;
+    }
+    if port == 443 {
+        return at == authority.len();
+    }
+    if at >= authority.len() || authority[at] != 58 {
+        return false;
+    }
+    at = at + 1;
+    let mut d: [u8; 5] = [0u8; 5];
+    let n: usize = port_digits(port, &mut d);
+    if authority.len() - at != n {
+        return false;
+    }
+    same_at(&authority, at, &d[0..n])
+}
+
+/// Wipes the temporary target's key copy, as the Rust `TlsIdentity` drop does.
+fn forget_key(t: tn_call::Target) {
+    let mut gone: tn_call::Target = t;
+    let w: i64 = os_wipe(&mut gone.key);
+}
+
 pub fn connect(
     host: &[u8],
     port: u16,
@@ -81,7 +193,13 @@ pub fn connect(
     token: &[u8],
     workers: u64,
 ) -> Option<Client> {
-    if roots.len() == 0 {
+    if roots.len() == 0 || pins.len() == 0 || pins.len() % 32 != 0 {
+        return None;
+    }
+    if cert_chain.len() == 0 || key.len() == 0 {
+        return None;
+    }
+    if !origin_ok(&host, port, &server_name, &authority) {
         return None;
     }
     if !kasumi_grpc::bearer_token_ok(&token) || workers == 0 || workers > tn_pool::MAX_WORKERS {
@@ -101,8 +219,20 @@ pub fn connect(
         max_send: MAX_ENCODED,
     };
     let writes: Option<tn_pool::Pool> = tn_pool::start(&t, workers, QUEUE);
-    let w: tn_pool::Pool = writes?;
     let reads: Option<tn_pool::Pool> = tn_pool::start(&t, workers, QUEUE);
+    forget_key(t);
+    let w: tn_pool::Pool = match writes {
+        Some(p) => p,
+        None => {
+            match reads {
+                Some(r) => {
+                    let closed: bool = tn_pool::close(&r);
+                }
+                None => {}
+            }
+            return None;
+        }
+    };
     match reads {
         None => {
             let closed: bool = tn_pool::close(&w);
@@ -110,6 +240,22 @@ pub fn connect(
         }
         Some(r) => Some(Client { writes: Some(w), reads: Some(r), token: copy(&token)? }),
     }
+}
+
+pub fn with_token(c: &Client, token: &[u8]) -> Option<Client> {
+    if token.len() == 0 || !kasumi_grpc::bearer_token_ok(&token) {
+        return None;
+    }
+    let writes: Option<tn_pool::Pool> = match c.writes { Some(p) => tn_pool::share(&p), None => None };
+    let reads: Option<tn_pool::Pool> = match c.reads { Some(p) => tn_pool::share(&p), None => None };
+    let w: tn_pool::Pool = writes?;
+    let r: tn_pool::Pool = reads?;
+    let t: Vec<u8> = copy(&token)?;
+    Some(Client { writes: Some(w), reads: Some(r), token: t })
+}
+
+pub fn wipe_token(c: &mut Client) {
+    let w: i64 = os_wipe(&mut c.token);
 }
 
 pub fn close(c: &Client) -> bool {
@@ -161,6 +307,10 @@ fn from_outcome(o: tn_call::Outcome, details: &[u8]) -> Answer
         // The reply announced more than the decoding limit (tonic's OutOfRange).
         return fail(A_INVALID, kc_check::G_OUT_OF_RANGE, 0, o.sent);
     }
+    if o.kind == tn_call::KIND_PROTOCOL && o.framing != 0 {
+        // A compressed flag, another flag or a second message (tonic's Internal).
+        return fail(A_INVALID, kc_check::G_INTERNAL, 0, o.sent);
+    }
     let code: u32 = if 1 <= o.code && o.code <= 16 { o.code } else { kc_check::G_UNKNOWN };
     let db: u8 = kc_check::database_code(&details);
     let mut a: Answer = fail(A_RPC, code, db, o.sent);
@@ -205,12 +355,22 @@ fn unary(c: &Client, read: bool, path: &[u8], msg: Vec<u8>, max_recv: usize, tim
 
 /// A bounded read (`snapshot_decode::transport::receive`) refuses a reply over its byte
 /// limit as ResourceExhausted without a Kasumi code, which niue-core retries as capacity.
+/// The bounded read path also normalizes (`resources::normalize`): a request over its
+/// byte limit is ResourceExhausted before anything is sent (`snapshot_decode::encode`,
+/// `RequestTooLarge`), and a compressed flag, another flag or a second message is
+/// DataLoss (`transport::Framing::accept`).
 fn bounded(a: Answer) -> Answer
     requires kc_check::answer_ok(a)
     ensures kc_check::answer_ok(result)
 {
     if !a.ok && a.kind == A_INVALID && a.grpc == kc_check::G_OUT_OF_RANGE {
         return fail(A_INVALID, kc_check::G_RESOURCE_EXHAUSTED, 0, a.sent);
+    }
+    if !a.ok && a.kind == A_LOCAL && a.grpc == kc_check::G_OUT_OF_RANGE {
+        return fail(A_LOCAL, kc_check::G_RESOURCE_EXHAUSTED, 0, false);
+    }
+    if !a.ok && a.kind == A_INVALID && a.grpc == kc_check::G_INTERNAL && a.db == 0 {
+        return fail(A_INVALID, kc_check::G_DATA_LOSS, 0, a.sent);
     }
     a
 }

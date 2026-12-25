@@ -147,7 +147,12 @@ def deliberate_reason(doc):
 
 # ---- the dump format of the driver ---------------------------------------
 
-def mask(v):
+def mask(v, text=""):
+    """Which typed readers accept the integer: u64, i64, u128, i128. serde's
+    typed readers refuse `-0` except i128 (de.rs 517-521: parse_integer makes
+    it -0.0; do_deserialize_u128 refuses any minus; "-0".parse::<i128>() is 0)."""
+    if text.startswith("-") and v == 0:
+        return "0001"
     bits = [0 <= v < 2**64, -2**63 <= v < 2**63, 0 <= v < 2**128, -2**127 <= v < 2**127]
     return "".join("1" if b else "0" for b in bits)
 
@@ -168,9 +173,9 @@ def dump(v):
         elif isinstance(x, Int):
             n = int(x.text)
             if -2**127 <= n < 2**128:
-                out.append(f"i{n}/{mask(n)}")
+                out.append(f"i{n}/{mask(n, x.text)}")
             else:
-                out.append(f"I{x.text}/{mask(n)}")
+                out.append(f"I{x.text}/{mask(n, x.text)}")
         elif isinstance(x, Float):
             out.append(f"n{x.text}/F")
         elif isinstance(x, str):

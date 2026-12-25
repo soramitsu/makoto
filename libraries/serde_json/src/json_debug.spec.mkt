@@ -1,0 +1,96 @@
+// Rust's `format!("{:?}", s)` for a `&str` s, byte for byte as Rust 1.99.1
+// writes it (`impl Debug for str`, core/src/fmt/mod.rs 2916-2962), for the
+// serde messages that quote a string: `invalid type: string "a\"b\n",
+// expected u64` (serde_core de/mod.rs 410: `write!(formatter, "string {:?}", s)`).
+//
+// The text is `"`, then each character of s as `char::escape_debug_ext` gives
+// it with grapheme extenders escaped, the single quote not and the double
+// quote escaped (char/methods.rs 478-505), then `"`:
+//
+// * `"` `\` LF TAB CR NUL become `\"` `\\` `\n` `\t` `\r` `\0`;
+// * printable ASCII (0x20..=0x7E) and U+FF9E, U+FF9F are written as they are;
+// * a character that is a control (Cc), private use (Co), White_Space,
+//   Grapheme_Extend, Default_Ignorable_Code_Point or format control (Cf), or
+//   is unassigned in Unicode 17.0.0, becomes `\u{h..h}` (lowercase hex, no
+//   leading zeros; escape.rs `escape_unicode`);
+// * every other character is written as its UTF-8 bytes.
+//
+// Every function is total, allocation-free and bounded.
+
+/// Longer input ranges are refused by `debug_str_len` (so that its result
+/// cannot overflow); no slice on a real machine is that long.
+pub const MAX_TEXT: usize = 1152921504606846975;
+
+/// Whether `impl Debug for str` writes the character `code` as `\u{..}`.
+/// False for the characters written with a two-byte backslash escape (`"`,
+/// `\`, LF, TAB, CR, NUL), for characters written as they are, and for values
+/// that are not Unicode scalar values (surrogates, above U+10FFFF).
+pub fn escapes(code: u32) -> bool
+    ensures code > 1114111 ==> !result
+    ensures 55296 <= code && code <= 57343 ==> !result
+    ensures code < 32 && code != 0 && code != 9 && code != 10 && code != 13 ==> result
+    ensures code == 0 || code == 9 || code == 10 || code == 13 ==> !result
+    ensures 32 <= code && code <= 126 ==> !result
+    ensures 127 <= code && code <= 159 ==> result
+    ensures 57344 <= code && code <= 63743 ==> result
+    ensures 983040 <= code && code <= 1048573 ==> result
+    ensures 1048576 <= code && code <= 1114109 ==> result
+    ensures code == 65438 || code == 65439 ==> !result;
+
+/// The number of bytes `debug_str` writes for `text[from..to]`, both quotes
+/// included. 0 when the range lies outside `text`, is longer than
+/// `MAX_TEXT`, or is not well-formed UTF-8 (shortest forms, no surrogates, at
+/// most U+10FFFF).
+pub fn debug_str_len(text: &[u8], from: usize, to: usize) -> usize
+    ensures result == 0 || (2 <= result && result - 2 <= 6 * (to - from))
+    ensures from > to || to > text.len() ==> result == 0
+    ensures from == to && to <= text.len() ==> result == 2;
+
+/// Writes `format!("{:?}", s)` for the string `s = text[from..to]` at
+/// `out[at..]` and returns the offset after the closing quote. Returns 0 when
+/// the range lies outside `text`, is not well-formed UTF-8 or longer than
+/// `MAX_TEXT`, or the text does not fit in `out[at..]`; it then writes
+/// nothing. At most 6 bytes are written per input byte (`\u{1f}` for an
+/// ASCII control), plus the two quotes.
+pub fn debug_str(text: &[u8], from: usize, to: usize, out: &mut [u8], at: usize) -> usize
+    ensures result == 0
+        || (at < result && result <= out.len() && 2 <= result - at && result - at - 2 <= 6 * (to - from))
+    ensures from > to || to > text.len() ==> result == 0
+    ensures out.len() == old(out).len();
+
+example escapes(127) == true;
+example escapes(65) != true;
+example escapes(173) == true;
+example escapes(1114112) != true;
+example escapes(233) == false;
+example escapes(65438) == false;
+example debug_str_len(b"a\"b\n", 0, 4) == 8;
+example debug_str_len(b"a\"b\n", 0, 4) != 27;
+example debug_str_len(b"\xc3", 0, 1) == 0;
+example debug_str_len(b"x", 1, 0) != 2;
+example debug_str(
+    b"a\"b",
+    0,
+    3,
+    [0, 0, 0, 0, 0, 0, 0] => [34, 97, 92, 34, 98, 34, 0],
+    0,
+) == 6;
+example debug_str(
+    b"a\"b",
+    0,
+    3,
+    [0, 0, 0, 0, 0, 0, 0] => [34, 97, 92, 34, 98, 34, 0],
+    0,
+) != 8;
+example debug_str(
+    b"\x01\xe2\x80\x8b\xc3\xa9",
+    0,
+    6,
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [
+        0, 34, 92, 117, 123, 49, 125, 92, 117, 123, 50, 48, 48, 98, 125, 195, 169, 34, 0,
+    ],
+    1,
+) == 18;
+example debug_str(b"ab", 0, 2, [0, 0, 0] => [0, 0, 0], 0) == 0;
+example debug_str(b"ab", 0, 2, [0, 0, 0] => [0, 0, 0], 0) != 4;
+example debug_str(b"\xed\xa0\x80", 0, 3, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0) == 0;

@@ -1,0 +1,141 @@
+// The installed native client profile of `kasumi-client/src/profile.rs` (format 2): what the
+// Rust computes from the profile's bytes. Nothing here opens a file, so this module needs no
+// `fs` capability. The owner-only file reads (`load_file`, `bearer`, `connect`) are in the
+// companion package `kasumi_client/files`, module `kc_files`, for the binary that starts a
+// service.
+//
+// `load` is `ClientProfile::load_with_sha256` after the file read: 1 to 128 KiB, the
+// SHA-256 of the exact bytes, `serde_json::from_slice` of the derived structs (every
+// struct `deny_unknown_fields`, every field required, each struct also in serde's
+// positional array form, `resource` the internally tagged `CredentialResource`,
+// `administrative_members` a map with unique canonical decimal `u64` keys, certificate
+// pins a set of strings), then `validate`: format 2 and a non-nil family UUID, tenant and
+// principal names (1 to 256 bytes, no control character), a non-nil resource identity
+// (an authority partition below 1024), the native endpoint an https origin (no
+// credentials, path `/`, no query or fragment), the MCP endpoint a credential-free https
+// URL, absolute identity, CA and bearer paths, a `sha256` pin of 64 hex digits, and 1 to
+// 64 non-zero members with distinct origins and 1 to 8 pins each.
+//
+// URLs are parsed by the `url` library's strict profile, which refuses some inputs the
+// WHATWG parser of the Rust `url` crate accepts (IDNA and other non-ASCII hosts, IPv4
+// shorthand, ports with leading zeros, dot segments, characters it would percent-encode,
+// inputs over 4096 bytes): such a profile is refused here and accepted by the Rust. It
+// never accepts one the Rust refuses (the `url` library's comparison, and this module's
+// differential, see NOTES).
+
+use kc_rpc::Client;
+
+pub const MAX_PROFILE_BYTES: usize = 131072;
+
+/// `CredentialResource` kinds.
+pub const DATABASE: u8 = 1;
+pub const CONTROL: u8 = 2;
+pub const AUTHORITY: u8 = 3;
+pub const CUSTODY: u8 = 4;
+
+/// A validated profile. `identity` is the resource's incarnation (its `authority_id` for an
+/// authority, whose partition is `partition`). `host`, `port` and `authority` are what the
+/// Rust transport derives from the native endpoint (`kasumi_transport::grpc_channel`): the
+/// host of its serialization without IPv6 brackets (TCP host and TLS name), the port or
+/// 443 (0 is accepted here, as by the Rust, and refused by `kc_rpc::connect`), and the
+/// serialization's authority (`:authority`). The four paths are absolute.
+/// `native_endpoint` and `mcp_endpoint` are the two texts exactly as the profile gives them,
+/// byte for byte: the value of the JSON string (its escapes decoded, as in the Rust
+/// `String`), never the URL parser's serialization, so nothing is lower-cased, no default
+/// port is dropped and no `/` is added. A service compares them with the listeners its
+/// deployment allots (the vault's `validate_kasumi_endpoints`, FI Core's
+/// `validate_public_kasumi_profile`).
+/// `pin` is the native certificate pin. `members` counts the administrative members
+/// (validated; the administrative connections are not ported). `sha256` is the lower-case
+/// hex SHA-256 of the exact profile bytes, for the caller's signed runtime digest.
+pub struct Profile {
+    pub family_id: [u8; 16],
+    pub tenant: Vec<u8>,
+    pub principal: Vec<u8>,
+    pub resource: u8,
+    pub identity: [u8; 16],
+    pub partition: u16,
+    pub native_endpoint: Vec<u8>,
+    pub mcp_endpoint: Vec<u8>,
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub authority: Vec<u8>,
+    pub certificate: Vec<u8>,
+    pub private_key: Vec<u8>,
+    pub server_ca: Vec<u8>,
+    pub bearer_file: Vec<u8>,
+    pub pin: [u8; 32],
+    pub members: u64,
+    pub sha256: [u8; 64],
+}
+
+/// `ClientProfile::load_with_sha256` on the bytes read: `None` when the Rust returns an
+/// error (or memory runs out).
+pub fn load(bytes: &[u8]) -> Option<Profile>
+    uses alloc
+    ensures bytes.len() == 0 || bytes.len() > MAX_PROFILE_BYTES ==> match result { None => true, Some(_) => false }
+    ensures match result {
+        None => true,
+        Some(p) => p.host.len() > 0 && p.authority.len() > 0
+            && p.native_endpoint.len() > 0 && p.mcp_endpoint.len() > 0
+            && p.tenant.len() > 0 && p.tenant.len() <= 256 && p.principal.len() > 0 && p.principal.len() <= 256
+            && p.resource >= 1 && p.resource <= 4 && p.members >= 1 && p.members <= 64,
+    };
+
+example load([]) == None;
+example load([]) != Some(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+});
+
+/// `require_database_binding(tenant, incarnation, principal, family_id)` for a profile from
+/// `load`: the tenant and principal equal, the family UUID non-nil and equal, and the
+/// resource a database credential of that incarnation. `incarnation` and `family_id` are
+/// UUID text in any form `Uuid::parse_str` accepts; text it refuses gives false.
+pub fn require_binding(p: &Profile, tenant: &[u8], incarnation: &[u8], principal: &[u8], family_id: &[u8]) -> bool
+    ensures result ==> p.resource == DATABASE && p.tenant.len() == tenant.len() && p.principal.len() == principal.len();
+
+example require_binding(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 2, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}, [116], [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+        48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 50], [112],
+    [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+        48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49]) == false;
+example require_binding(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}, [117, 117], [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+        48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 50], [112],
+    [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+        48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49]) != true;
+
+/// `kc_rpc::connect` to the profile's native endpoint with its one pin, using PEM and a
+/// bearer token the caller passes in. It reads no file and makes NONE of the Rust's file
+/// checks (profile.rs:242-280: `O_NOFOLLOW`, a regular file, owner-only mode and this
+/// user's uid for the private key and the bearer, the size bound, unchanged during the
+/// read): the caller vouches for where the material came from. A service uses
+/// `kc_files::connect`, which makes them and then calls this; drivers and loopback tests
+/// may call it directly.
+pub fn connect_with_unchecked_material(p: &Profile, roots: &[u8], cert_chain: &[u8], key: &[u8], token: &[u8], workers: u64) -> Option<Client>
+    uses alloc, net, time, thread
+    ensures roots.len() == 0 || cert_chain.len() == 0 || key.len() == 0 ==> match result { None => true, Some(_) => false };
+
+example connect_with_unchecked_material(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}, [], [1], [1], [97], 1) == None;
+example connect_with_unchecked_material(Profile {
+    family_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], tenant: [116], principal: [112],
+    resource: 1, identity: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], partition: 0,
+    native_endpoint: [104], mcp_endpoint: [104], host: [104], port: 443, authority: [104], certificate: [47], private_key: [47], server_ca: [47],
+    bearer_file: [47], pin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], members: 1, sha256: [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+}, [], [1], [1], [97], 1) forbids Some(Client { writes: None, reads: None, token: [97] });

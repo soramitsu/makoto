@@ -1,0 +1,97 @@
+// The signature step of `decode`: bodies. Contracts are in jwt_sig.spec.mkt.
+
+pub fn verify_eddsa(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    if !ed_key_canonical(&key) {
+        return false;
+    }
+    let mut k = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32 && key.len() == 32
+        invariant forall |m in 0..i| k[m] == key[m]
+        decreases 32 - i
+    {
+        k[i] = key[i];
+        i += 1;
+    }
+    let mut sg = [0u8; 64];
+    let mut j: usize = 0;
+    while j < 64
+        invariant j <= 64 && signature.len() == 64
+        invariant forall |m in 0..j| sg[m] == signature[m]
+        decreases 64 - j
+    {
+        sg[j] = signature[j];
+        j += 1;
+    }
+    ed25519_dalek::verify_strict(&k, &sg, &message)
+}
+
+pub fn ed_key_canonical(key: &[u8]) -> bool {
+    // A public key: no need for constant time.
+    if key[31] % 128 != 127 || key[0] < 237 {
+        return true;
+    }
+    if !(key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 && key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255) {
+        return true;
+    }
+    if !(key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 && key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255) {
+        return true;
+    }
+    if !(key[21] == 255 && key[22] == 255 && key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 && key[29] == 255 && key[30] == 255) {
+        return true;
+    }
+    false
+}
+
+pub fn verify_es256(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let digest = sha2::digest(&message);
+    p256::verify_prehashed_raw(&key, &digest, &signature)
+}
+
+pub fn verify_rs256(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    rsa::verify_pkcs1v15_sha256(&n, &e, &message, &signature)
+}
+
+pub fn verify_signature(alg: u8, family: u8, key: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if jwt_alg::family(alg) != family {
+        return false;
+    }
+    if alg == jwt_alg::EDDSA {
+        return verify_eddsa(&key, &message, &signature);
+    }
+    if alg == jwt_alg::ES256 {
+        return verify_es256(&key, &message, &signature);
+    }
+    if alg == jwt_alg::RS256 {
+        return verify_rs256(&key, &exponent, &message, &signature);
+    }
+    false
+}
+
+pub fn verified(alg: u8, family: u8, key: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> Verified {
+    let ok = verify_signature(alg, family, &key, &exponent, &message, &signature);
+    if !ok {
+        return refused(jwt_alg::INVALID_SIGNATURE);
+    }
+    Verified { code: jwt_alg::OK, alg: alg, family: family, message_len: message.len() }
+}
+
+pub fn refused(code: u8) -> Verified {
+    let mut k = code;
+    if k == jwt_alg::OK {
+        k = jwt_alg::INVALID_SIGNATURE;
+    }
+    Verified { code: k, alg: 0, family: 0, message_len: 0 }
+}
+
+pub fn code_of(s: Verified) -> u8 {
+    s.code
+}
+
+pub fn alg_of(s: Verified) -> u8 {
+    s.alg
+}

@@ -11,7 +11,9 @@ Result kinds (after the outcome)
   i   integer or None          b   bytes or None
 """
 
-from common import EXHAUSTED, INVALID_ARGUMENT, OK, Refused, check_limits, limits_from
+import json
+
+from common import EXHAUSTED, INVALID_ARGUMENT, OK, Limits, Refused, check_limits, limits_from
 import collections_reply
 import profile
 import query
@@ -57,6 +59,48 @@ def encode_value(value_json, limits):
         return (refused.outcome,)
 
 
+# ---------------------------------------------------------------------------
+# niue-core point reads (kasumi_state.rs:53-63, 530-571) over the snapshot checks
+# ---------------------------------------------------------------------------
+
+MAX_POINT_READ_BYTES = 64 << 20
+
+
+def point_limits(maximum):
+    """niue-core point_limits(maximum)."""
+    return Limits(16 << 10, maximum, maximum, 64, 262144, maximum, 4096, 1000,
+                  min(maximum * 2, (1 << 64) - 1))
+
+
+def point_request_json(collection, id_):
+    """The ReadSnapshotRequest of one point, as serde_json writes it."""
+    return json.dumps({"documents": [{"collection": collection, "id": id_}], "queries": [],
+                       "time_bounds": None}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def point_request(collection, id_, limits):
+    """(outcome,): prepare_read of the point request under `limits`."""
+    return snapshot.read_request(point_request_json(collection, id_), limits)
+
+
+def point_response(collection, id_, response_json, maximum, incarnation_text):
+    """(outcome, revision, version): point_with_native_evidence_limit's checks of one
+    reply. version is 0 when the point has no document."""
+    if not isinstance(maximum, int) or maximum == 0 or maximum > MAX_POINT_READ_BYTES:
+        return (INVALID_ARGUMENT, None, None)
+    outcome, revision = snapshot.read_response(point_request_json(collection, id_), response_json,
+                                               point_limits(maximum), incarnation_text)
+    if outcome != OK:
+        return (outcome, None, None)
+    # read_response accepted it, so these typed reads succeed.
+    outer = sjson.from_slice(bytes(response_json), snapshot.t_read_outer)
+    point = snapshot.typed(outer["documents"].items[0], snapshot.t_point)
+    if point["document"] is None:
+        return (OK, revision, 0)
+    document = snapshot.typed(point["document"], snapshot.t_document)
+    return (OK, revision, document["version"])
+
+
 FUNCTIONS = {
     "tokens_admit": (tokens_admit, ("b", "L"), ()),
     "tokens_literal": (tokens_literal, ("b", "L"), ()),
@@ -73,6 +117,8 @@ FUNCTIONS = {
     "profile_load": (lambda data: _profile_load(data), ("b",), ("b",)),
     "profile_binding": (profile.require_binding, ("b", "s", "s", "s", "s"), ()),
     "profile_connection": (profile.connection, ("b", "i"), ("b", "b", "b", "b", "b")),
+    "point_request": (point_request, ("s", "s", "L"), ()),
+    "point_response": (point_response, ("s", "s", "b", "i", "s"), ("i", "i")),
 }
 
 

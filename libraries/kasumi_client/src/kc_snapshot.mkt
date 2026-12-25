@@ -1,0 +1,960 @@
+// Bodies of the point-read checks; contracts in `kc_snapshot.spec.mkt`.
+
+use json_scan::JsonError;
+use json_write::Writer;
+
+const EOF: u16 = 256;
+const U64_MAX: u64 = 18446744073709551615;
+const U32_MAX: u64 = 4294967295;
+
+/// The scan's position and its running node count and charge (tokens.rs `Scan`).
+struct Scan {
+    i: usize,
+    nodes: u64,
+    charge: u64,
+}
+
+pub fn point_limits(maximum: u64) -> Limits {
+    let decoded: u64 = if maximum > U64_MAX / 2 { U64_MAX } else { maximum * 2 };
+    Limits {
+        request: 16384,
+        wire: maximum,
+        json: maximum,
+        depth: 64,
+        nodes: 262144,
+        string: maximum,
+        number: 4096,
+        rows: 1000,
+        decoded: decoded,
+    }
+}
+
+pub fn limits_ok(l: Limits) -> u8 {
+    if l.request == 0 || l.wire == 0 || l.wire > U32_MAX || l.json == 0 || l.json > l.wire {
+        return INVALID_ARGUMENT;
+    }
+    if l.depth == 0 || l.depth > 120 || l.nodes == 0 || l.rows == 0 || l.string == 0 {
+        return INVALID_ARGUMENT;
+    }
+    if l.number == 0 || l.decoded == 0 {
+        return INVALID_ARGUMENT;
+    }
+    if l.request > U64_MAX / 4 || l.decoded > U64_MAX / 2 {
+        return EXHAUSTED;
+    }
+    let a: u64 = l.wire * 4;
+    let b: u64 = l.request * 4;
+    let c: u64 = l.decoded * 2;
+    if b > U64_MAX - a {
+        return EXHAUSTED;
+    }
+    if c > U64_MAX - (a + b) {
+        return EXHAUSTED;
+    }
+    if 262144 > U64_MAX - (a + b + c) {
+        return EXHAUSTED;
+    }
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// Token admission (tokens.rs)
+// ---------------------------------------------------------------------------
+
+fn peek(data: &[u8], i: usize) -> u16
+    ensures result <= 256
+    ensures result < 256 ==> i < data.len()
+{
+    if i < data.len() {
+        return data[i] as u16;
+    }
+    EOF
+}
+
+fn is_digit(c: u16) -> bool {
+    c >= 48 && c <= 57
+}
+
+/// `Scan::charge`: adds `count` charged bytes.
+fn charge(s: &mut Scan, count: u64, l: Limits) -> u8
+    ensures s.i == old(s).i
+    ensures result <= 2
+{
+    if count > l.decoded || s.charge > l.decoded - count {
+        return EXHAUSTED;
+    }
+    s.charge = s.charge + count;
+    OK
+}
+
+/// `Scan::node`: one more node, charged 512 bytes.
+fn node(s: &mut Scan, l: Limits) -> u8
+    ensures s.i == old(s).i
+    ensures result <= 2
+{
+    if s.nodes >= l.nodes {
+        return EXHAUSTED;
+    }
+    s.nodes = s.nodes + 1;
+    let r: u8 = charge(&mut s, 512, l);
+    r
+}
+
+fn space(data: &[u8], s: &mut Scan)
+    ensures s.i >= old(s).i
+    ensures old(s).i <= data.len() ==> s.i <= data.len()
+{
+    let n: usize = data.len();
+    while s.i < n
+        invariant s.i >= old(s).i && (old(s).i <= n ==> s.i <= n) && n == data.len()
+        decreases n - s.i
+    {
+        let c: u8 = data[s.i];
+        if c != 32 && c != 13 && c != 10 && c != 9 {
+            return;
+        }
+        s.i = s.i + 1;
+    }
+}
+
+/// The value of four hex digits at `p`, or 65536 when they are not there.
+fn hex4(data: &[u8], p: usize) -> u32
+    ensures result < 65536 ==> p < data.len() && data.len() - p >= 4
+{
+    if p >= data.len() || data.len() - p < 4 {
+        return 65536;
+    }
+    let mut v: u32 = 0;
+    let mut k: usize = 0;
+    while k < 4
+        invariant k <= 4 && v < 65536 && p < data.len() && data.len() - p >= 4
+        decreases 4 - k
+    {
+        let c: u8 = data[p + k];
+        let d: u32 = if c >= 48 && c <= 57 {
+            (c - 48) as u32
+        } else if c >= 97 && c <= 102 {
+            (c - 87) as u32
+        } else if c >= 65 && c <= 70 {
+            (c - 55) as u32
+        } else {
+            return 65536;
+        };
+        if v >= 4096 {
+            return 65536;
+        }
+        v = v * 16 + d;
+        k = k + 1;
+    }
+    v
+}
+
+/// The escape at `s.i` (a backslash): its decoded length (1 to 4), and the position
+/// after it in `s.i`; 0 when it is malformed (`DATA_LOSS`).
+fn escape(data: &[u8], s: &mut Scan) -> u64
+    ensures result <= 4
+    ensures result > 0 ==> s.i > old(s).i && s.i <= data.len()
+{
+    let n: usize = data.len();
+    if s.i >= n || n - s.i < 2 {
+        return 0;
+    }
+    let e: u8 = data[s.i + 1];
+    if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+        s.i = s.i + 2;
+        return 1;
+    }
+    if e != 117 {
+        return 0;
+    }
+    let first: u32 = hex4(&data, s.i + 2);
+    if first > 65535 {
+        return 0;
+    }
+    if first >= 55296 && first <= 56319 {
+        if n - s.i < 12 || data[s.i + 6] != 92 || data[s.i + 7] != 117 {
+            return 0;
+        }
+        let second: u32 = hex4(&data, s.i + 8);
+        if second < 56320 || second > 57343 {
+            return 0;
+        }
+        s.i = s.i + 12;
+        return 4;
+    }
+    if first >= 56320 && first <= 57343 {
+        return 0;
+    }
+    s.i = s.i + 6;
+    if first < 128 {
+        return 1;
+    }
+    if first < 2048 {
+        return 2;
+    }
+    3
+}
+
+/// `Scan::string` at `s.i`.
+fn string(data: &[u8], s: &mut Scan, l: Limits) -> u8
+    ensures result == OK ==> s.i > old(s).i && s.i <= data.len()
+    ensures result <= 2
+{
+    let n: usize = data.len();
+    if s.i >= n || data[s.i] != 34 {
+        return DATA_LOSS;
+    }
+    let start: usize = s.i;
+    s.i = s.i + 1;
+    let mut decoded: u64 = 0;
+    while s.i < n
+        invariant s.i > start && decoded <= l.string
+        decreases n - s.i
+    {
+        let c: u8 = data[s.i];
+        if c == 34 {
+            s.i = s.i + 1;
+            return OK;
+        }
+        let mut count: u64 = 1;
+        if c == 92 {
+            let before: usize = s.i;
+            count = escape(&data, &mut s);
+            if count == 0 {
+                return DATA_LOSS;
+            }
+            if s.i <= before {
+                return DATA_LOSS;
+            }
+        } else if c <= 31 {
+            return DATA_LOSS;
+        } else {
+            s.i = s.i + 1;
+        }
+        if count > l.string - decoded {
+            return EXHAUSTED;
+        }
+        decoded = decoded + count;
+        let r: u8 = charge(&mut s, count * 8, l);
+        if r != OK {
+            return r;
+        }
+    }
+    DATA_LOSS
+}
+
+/// `Scan::numeric_byte`: one more byte of the number that started at `start`.
+/// `n` is the input length: the byte is always there (the callers looked at it), so the
+/// guard below never refuses.
+fn numeric_byte(s: &mut Scan, start: usize, l: Limits, n: usize) -> u8
+    requires start <= s.i
+    ensures s.i >= old(s).i && start <= s.i
+    ensures result == OK ==> s.i == old(s).i + 1 && s.i <= n
+    ensures result <= 2
+{
+    if s.i >= n {
+        return DATA_LOSS;
+    }
+    if ((s.i - start) as u64) >= l.number {
+        return EXHAUSTED;
+    }
+    s.i = s.i + 1;
+    OK
+}
+
+/// The digits at `s.i`, each a numeric byte.
+fn digits(data: &[u8], s: &mut Scan, start: usize, l: Limits) -> u8
+    requires start <= s.i
+    ensures s.i >= old(s).i
+    ensures result == OK && old(s).i <= data.len() ==> s.i <= data.len()
+    ensures result <= 2
+{
+    let n: usize = data.len();
+    while s.i < n
+        invariant s.i >= old(s).i && start <= s.i && (old(s).i <= n ==> s.i <= n) && n == data.len()
+        decreases n - s.i
+    {
+        if !is_digit(data[s.i] as u16) {
+            return OK;
+        }
+        let r: u8 = numeric_byte(&mut s, start, l, n);
+        if r != OK {
+            return r;
+        }
+    }
+    OK
+}
+
+/// The fraction or exponent part after its first byte was taken: an optional sign
+/// (exponent only), then at least one digit.
+fn number_part(data: &[u8], s: &mut Scan, start: usize, l: Limits, signed: bool) -> u8
+    requires start <= s.i
+    ensures s.i >= old(s).i
+    ensures result == OK && old(s).i <= data.len() ==> s.i <= data.len()
+    ensures result <= 2
+{
+    let r: u8 = numeric_byte(&mut s, start, l, data.len());
+    if r != OK {
+        return r;
+    }
+    if signed {
+        let p: u16 = peek(&data, s.i);
+        if p == 43 || p == 45 {
+            let q: u8 = numeric_byte(&mut s, start, l, data.len());
+            if q != OK {
+                return q;
+            }
+        }
+    }
+    if !is_digit(peek(&data, s.i)) {
+        return DATA_LOSS;
+    }
+    let d: u8 = digits(&data, &mut s, start, l);
+    d
+}
+
+/// `Scan::number` at `s.i`.
+fn number(data: &[u8], s: &mut Scan, l: Limits) -> u8
+    ensures result == OK ==> s.i > old(s).i && s.i <= data.len()
+    ensures result <= 2
+{
+    let n: usize = data.len();
+    let start: usize = s.i;
+    if start >= n {
+        return DATA_LOSS;
+    }
+    if data[s.i] == 45 {
+        s.i = s.i + 1;
+    }
+    let c: u16 = peek(&data, s.i);
+    if c == 48 {
+        s.i = s.i + 1;
+    } else if c >= 49 && c <= 57 {
+        let r: u8 = digits(&data, &mut s, start, l);
+        if r != OK {
+            return r;
+        }
+    } else {
+        return DATA_LOSS;
+    }
+    if peek(&data, s.i) == 46 {
+        let r: u8 = number_part(&data, &mut s, start, l, false);
+        if r != OK {
+            return r;
+        }
+    }
+    let e: u16 = peek(&data, s.i);
+    if e == 101 || e == 69 {
+        let r: u8 = number_part(&data, &mut s, start, l, true);
+        if r != OK {
+            return r;
+        }
+    }
+    if s.i <= start || s.i > n {
+        return DATA_LOSS;
+    }
+    let length: u64 = (s.i - start) as u64;
+    if length > l.number || length > U64_MAX / 8 {
+        return EXHAUSTED;
+    }
+    let r: u8 = charge(&mut s, length * 8, l);
+    r
+}
+
+/// `Scan::literal`: `word` at `s.i`.
+fn word(data: &[u8], s: &mut Scan, w: &[u8]) -> u8
+    requires w.len() > 0
+    ensures result == OK ==> s.i > old(s).i && s.i <= data.len()
+    ensures result <= 2
+{
+    let n: usize = data.len();
+    let m: usize = w.len();
+    if s.i >= n || n - s.i < m {
+        return DATA_LOSS;
+    }
+    let mut k: usize = 0;
+    while k < m
+        invariant k <= m && m == w.len() && s.i < n && n - s.i >= m && n == data.len()
+        decreases m - k
+    {
+        if data[s.i + k] != w[k] {
+            return DATA_LOSS;
+        }
+        k = k + 1;
+    }
+    s.i = s.i + m;
+    OK
+}
+
+/// A scalar value at `s.i` whose first byte is `c` (its node already counted).
+fn scalar(data: &[u8], s: &mut Scan, l: Limits, c: u16) -> u8
+    ensures result == OK ==> s.i > old(s).i && s.i <= data.len()
+    ensures result <= 2
+{
+    if c == 34 {
+        let r: u8 = string(&data, &mut s, l);
+        return r;
+    }
+    if c == 110 {
+        let r: u8 = word(&data, &mut s, b"null");
+        return r;
+    }
+    if c == 116 {
+        let r: u8 = word(&data, &mut s, b"true");
+        return r;
+    }
+    if c == 102 {
+        let r: u8 = word(&data, &mut s, b"false");
+        return r;
+    }
+    if c == 45 || is_digit(c) {
+        let r: u8 = number(&data, &mut s, l);
+        return r;
+    }
+    DATA_LOSS
+}
+
+const VALUE: u8 = 0;
+const KEY: u8 = 1;
+const AFTER: u8 = 2;
+
+/// The member key, its colon and the space around it, at `s.i` (`Scan::value`'s object
+/// loop before each value).
+fn member_key(data: &[u8], s: &mut Scan, l: Limits) -> u8
+    ensures result == OK ==> s.i > old(s).i && s.i <= data.len()
+    ensures result <= 2
+{
+    let r: u8 = node(&mut s, l);
+    if r != OK {
+        return r;
+    }
+    let q: u8 = string(&data, &mut s, l);
+    if q != OK {
+        return q;
+    }
+    space(&data, &mut s);
+    if peek(&data, s.i) != 58 {
+        return DATA_LOSS;
+    }
+    s.i = s.i + 1;
+    space(&data, &mut s);
+    OK
+}
+
+/// The scan of tokens.rs:73-277, iterative: `stack[d]` is 1 for an object at depth `d`.
+fn scan(data: &[u8], l: Limits) -> u8
+    ensures result <= 2
+{
+    let n: usize = data.len();
+    if n == 18446744073709551615 {
+        return EXHAUSTED;
+    }
+    let mut s: Scan = Scan { i: 0, nodes: 0, charge: 0 };
+    space(&data, &mut s);
+    let mut stack: [u8; 128] = [0u8; 128];
+    let mut depth: usize = 0;
+    let mut phase: u8 = VALUE;
+    let mut rounds: usize = 0;
+    while rounds <= n
+        invariant depth < 128 && s.i <= n && n == data.len()
+        decreases n + 1 - rounds
+    {
+        rounds = rounds + 1;
+        if phase == VALUE {
+            let r: u8 = node(&mut s, l);
+            if r != OK {
+                return r;
+            }
+            let c: u16 = peek(&data, s.i);
+            if c == 123 || c == 91 {
+                if (depth as u64) >= l.depth || depth >= 127 {
+                    return EXHAUSTED;
+                }
+                s.i = s.i + 1;
+                space(&data, &mut s);
+                let close: u16 = if c == 123 { 125 } else { 93 };
+                if peek(&data, s.i) == close {
+                    s.i = s.i + 1;
+                    phase = AFTER;
+                } else {
+                    stack[depth] = if c == 123 { 1 } else { 0 };
+                    depth = depth + 1;
+                    phase = if c == 123 { KEY } else { VALUE };
+                }
+            } else {
+                let q: u8 = scalar(&data, &mut s, l, c);
+                if q != OK {
+                    return q;
+                }
+                phase = AFTER;
+            }
+        } else if phase == KEY {
+            let r: u8 = member_key(&data, &mut s, l);
+            if r != OK {
+                return r;
+            }
+            phase = VALUE;
+        } else {
+            space(&data, &mut s);
+            if depth == 0 {
+                if s.i == n {
+                    return OK;
+                }
+                return DATA_LOSS;
+            }
+            let object: bool = stack[depth - 1] == 1;
+            let close: u16 = if object { 125 } else { 93 };
+            let c: u16 = peek(&data, s.i);
+            if c == close {
+                s.i = s.i + 1;
+                depth = depth - 1;
+            } else if c == 44 {
+                s.i = s.i + 1;
+                space(&data, &mut s);
+                phase = if object { KEY } else { VALUE };
+            } else {
+                return DATA_LOSS;
+            }
+        }
+    }
+    DATA_LOSS
+}
+
+pub fn admit(data: &[u8], l: Limits) -> u8 {
+    if (data.len() as u64) > l.json {
+        return EXHAUSTED;
+    }
+    if !json_scan::utf8_valid(&data) {
+        return DATA_LOSS;
+    }
+    scan(&data, l)
+}
+
+// ---------------------------------------------------------------------------
+// The point request (request.rs walk, mod.rs encode, semantic.rs Expected::read)
+// ---------------------------------------------------------------------------
+
+/// The structural walk of the point request (request.rs:20-321): 12 nodes at depth at
+/// most 3, `39 + |collection| + |id|` string bytes, every string within `l.string`.
+fn walk_ok(c: usize, i: usize, l: Limits) -> bool {
+    if (c as u64) > l.string || (i as u64) > l.string || l.string < 11 {
+        return false;
+    }
+    if l.nodes < 12 || l.depth < 3 {
+        return false;
+    }
+    if c > 1048576 || i > 1048576 {
+        return false;
+    }
+    let bytes: u64 = 39 + (c as u64) + (i as u64);
+    if bytes > l.request {
+        return false;
+    }
+    6144 + bytes * 8 <= l.decoded
+}
+
+pub fn point_request(collection: &[u8], id: &[u8], l: Limits, out: &mut Vec<u8>) -> u8 {
+    if !json_scan::utf8_valid(&collection) || !json_scan::utf8_valid(&id) {
+        return INVALID_ARGUMENT;
+    }
+    let lim: u8 = limits_ok(l);
+    if lim != OK {
+        return lim;
+    }
+    if !walk_ok(collection.len(), id.len(), l) {
+        return EXHAUSTED;
+    }
+    let mut w: Writer = json_write::new(false);
+    let mut ok: bool = json_write::begin_object_vec(&mut w, &mut out);
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"documents"); }
+    if ok { ok = json_write::begin_array_vec(&mut w, &mut out); }
+    if ok { ok = json_write::begin_object_vec(&mut w, &mut out); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"collection"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, &collection); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"id"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, &id); }
+    if ok { ok = json_write::end_object_vec(&mut w, &mut out); }
+    if ok { ok = json_write::end_array_vec(&mut w, &mut out); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"queries"); }
+    if ok { ok = json_write::begin_array_vec(&mut w, &mut out); }
+    if ok { ok = json_write::end_array_vec(&mut w, &mut out); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"time_bounds"); }
+    if ok { ok = json_write::null_vec(&mut w, &mut out); }
+    if ok { ok = json_write::end_object_vec(&mut w, &mut out); }
+    if !ok {
+        return EXHAUSTED;
+    }
+    if (out.len() as u64) > l.request {
+        return EXHAUSTED;
+    }
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// The reply (transport.rs sizes, then semantic.rs validation)
+// ---------------------------------------------------------------------------
+
+fn varint_len(v: u64) -> u64
+    ensures 1 <= result && result <= 10
+{
+    let mut x: u64 = v;
+    let mut k: u64 = 1;
+    while x >= 128 && k < 10
+        invariant 1 <= k && k <= 10
+        decreases 10 - k
+    {
+        x = x / 128;
+        k = k + 1;
+    }
+    k
+}
+
+fn refused(code: u8) -> Point
+    ensures result.code == code && !result.present && result.version == 0 && result.revision == 0
+    ensures result.body.start == 0 && result.body.end == 0
+{
+    Point {
+        code: code,
+        revision: 0,
+        policy_epoch: 0,
+        schema_epoch: 0,
+        present: false,
+        version: 0,
+        body: Span { start: 0, end: 0 },
+    }
+}
+
+/// An unsigned integer as serde reads one straight from serde_json (`-0`, fractions,
+/// exponents and values past `u64::MAX` are floats there and refused).
+fn unsigned(data: &[u8], s: Span) -> Option<u64> {
+    if json_read::kind(&data, s) != json_read::KIND_NUMBER {
+        return None;
+    }
+    let t: Result<Span, JsonError> = json_read::number_text(&data, s);
+    match t {
+        Ok(ts) => {
+            if data[ts.start] == 45 {
+                return None;
+            }
+        }
+        Err(_) => {
+            return None;
+        }
+    }
+    let v: Result<u64, JsonError> = json_read::u64_value(&data, s);
+    match v {
+        Ok(x) => Some(x),
+        Err(_) => None,
+    }
+}
+
+/// Whether `s` is a string token that decodes to exactly `text`.
+fn is_text(data: &[u8], s: Span, text: &[u8]) -> bool {
+    json_read::kind(&data, s) == json_read::KIND_STRING && json_read::string_equals(&data, s, &text)
+}
+
+/// The form of a serde_derive struct with `n` fields: `Some(true)` for the sequence form
+/// (exactly `n` elements), `Some(false)` for a map whose keys are among `names` without
+/// repeats and include the first `k` names, where `required` is `2^k - 1`; `None`
+/// otherwise.
+fn shape(data: &[u8], node: Span, names: &[u8], n: usize, required: u64) -> Option<bool>
+    requires required <= 255
+{
+    let k: u8 = json_read::kind(&data, node);
+    if k == json_read::KIND_ARRAY {
+        let c: Result<usize, JsonError> = json_read::count(&data, node);
+        return match c {
+            Ok(m) => if m == n { Some(true) } else { None },
+            Err(_) => None,
+        };
+    }
+    if k != json_read::KIND_OBJECT {
+        return None;
+    }
+    let bits: Result<u64, JsonError> = json_read::check_object(&data, node, &names);
+    match bits {
+        Ok(b) => if b % (required + 1) == required { Some(false) } else { None },
+        Err(_) => None,
+    }
+}
+
+/// Field `index`, named `name`, of a struct in the form `shape` found; for a map, an
+/// absent field is the empty span (only optional fields may be absent).
+fn field(data: &[u8], node: Span, seq: bool, index: usize, name: &[u8]) -> Option<Span> {
+    if seq {
+        let e: Result<Span, JsonError> = json_read::element(&data, node, index);
+        return match e {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        };
+    }
+    let r: Result<Span, JsonError> = json_read::get(&data, node, &name);
+    match r {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+/// An empty array or an empty object.
+fn empty(data: &[u8], s: Span, kind: u8) -> bool {
+    if json_read::kind(&data, s) != kind {
+        return false;
+    }
+    let c: Result<usize, JsonError> = json_read::count(&data, s);
+    match c {
+        Ok(m) => m == 0,
+        Err(_) => false,
+    }
+}
+
+const OUTER_NAMES: [u8; 105] = b"revision\x00incarnation\x00policy_epoch\x00schema_epoch\x00trusted_leader_time_ms\x00collection_epochs\x00documents\x00queries";
+const POINT_NAMES: [u8; 12] = b"key\x00document";
+const KEY_NAMES: [u8; 13] = b"collection\x00id";
+const DOCUMENT_NAMES: [u8; 15] = b"id\x00version\x00body";
+
+/// The one `DocumentKey` asked.
+fn key_ok(data: &[u8], k: Span, collection: &[u8], id: &[u8]) -> bool {
+    let names: [u8; 13] = KEY_NAMES;
+    let form: Option<bool> = shape(&data, k, &names, 2, 3);
+    let seq: bool = match form { Some(b) => b, None => { return false; } };
+    let c: Option<Span> = field(&data, k, seq, 0, b"collection");
+    let i: Option<Span> = field(&data, k, seq, 1, b"id");
+    match c {
+        None => false,
+        Some(cs) => match i {
+            None => false,
+            Some(is) => is_text(&data, cs, &collection) && is_text(&data, is, &id),
+        },
+    }
+}
+
+/// The checked `Document` of the point: `(version, body)`.
+struct Doc {
+    ok: bool,
+    version: u64,
+    body: Span,
+}
+
+fn no_doc() -> Doc
+    ensures !result.ok
+{
+    Doc { ok: false, version: 0, body: Span { start: 0, end: 0 } }
+}
+
+fn document(data: &[u8], d: Span, id: &[u8], revision: u64) -> Doc
+    ensures result.ok ==> 1 <= result.version && result.version <= revision
+    ensures result.ok ==> result.body.start <= result.body.end && result.body.end <= data.len()
+{
+    let names: [u8; 15] = DOCUMENT_NAMES;
+    let form: Option<bool> = shape(&data, d, &names, 3, 7);
+    let seq: bool = match form { Some(b) => b, None => { return no_doc(); } };
+    let i: Option<Span> = field(&data, d, seq, 0, b"id");
+    let v: Option<Span> = field(&data, d, seq, 1, b"version");
+    let b: Option<Span> = field(&data, d, seq, 2, b"body");
+    let is: Span = match i { Some(x) => x, None => { return no_doc(); } };
+    let vs: Span = match v { Some(x) => x, None => { return no_doc(); } };
+    let bs: Span = match b { Some(x) => x, None => { return no_doc(); } };
+    if !is_text(&data, is, &id) {
+        return no_doc();
+    }
+    let version: u64 = match unsigned(&data, vs) { Some(x) => x, None => { return no_doc(); } };
+    if version == 0 || version > revision {
+        return no_doc();
+    }
+    let raw: Result<Span, JsonError> = json_read::raw(&data, bs, 128);
+    match raw {
+        Ok(r) => {
+            if r.start > r.end || r.end > data.len() {
+                return no_doc();
+            }
+            Doc { ok: true, version: version, body: r }
+        }
+        Err(_) => no_doc(),
+    }
+}
+
+/// The 36-octet canonical text of `incarnation`, or `None` when it is not 16 octets or nil.
+fn canonical(incarnation: &[u8]) -> Option<[u8; 36]> {
+    if incarnation.len() != 16 {
+        return None;
+    }
+    let mut zero: bool = true;
+    let mut k: usize = 0;
+    while k < 16
+        invariant k <= 16 && incarnation.len() == 16
+        decreases 16 - k
+    {
+        if incarnation[k] != 0 {
+            zero = false;
+        }
+        k = k + 1;
+    }
+    if zero {
+        return None;
+    }
+    let mut text: [u8; 36] = [0u8; 36];
+    let ok: bool = uuid::format_hyphenated(&incarnation, &mut text);
+    if !ok {
+        return None;
+    }
+    Some(text)
+}
+
+/// semantic.rs:103-204 for one point, no queries and no time bounds.
+fn validate(data: &[u8], collection: &[u8], id: &[u8], text: &[u8]) -> Point
+    ensures result.code == OK || result.code == DATA_LOSS
+    ensures result.code == OK && result.present ==> 1 <= result.version && result.version <= result.revision
+    ensures result.code == OK ==> result.body.start <= result.body.end && result.body.end <= data.len()
+    ensures result.code == OK && !result.present ==> result.version == 0
+{
+    let parsed: Result<Span, JsonError> = json_scan::parse(&data, 128, data.len());
+    let root: Span = match parsed { Ok(r) => r, Err(_) => { return refused(DATA_LOSS); } };
+    let names: [u8; 105] = OUTER_NAMES;
+    let form: Option<bool> = shape(&data, root, &names, 8, 255);
+    let seq: bool = match form { Some(b) => b, None => { return refused(DATA_LOSS); } };
+    let f0: Option<Span> = field(&data, root, seq, 0, b"revision");
+    let f1: Option<Span> = field(&data, root, seq, 1, b"incarnation");
+    let f2: Option<Span> = field(&data, root, seq, 2, b"policy_epoch");
+    let f3: Option<Span> = field(&data, root, seq, 3, b"schema_epoch");
+    let f4: Option<Span> = field(&data, root, seq, 4, b"trusted_leader_time_ms");
+    let f5: Option<Span> = field(&data, root, seq, 5, b"collection_epochs");
+    let f6: Option<Span> = field(&data, root, seq, 6, b"documents");
+    let f7: Option<Span> = field(&data, root, seq, 7, b"queries");
+    let s0: Span = match f0 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s1: Span = match f1 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s2: Span = match f2 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s3: Span = match f3 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s4: Span = match f4 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s5: Span = match f5 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s6: Span = match f6 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let s7: Span = match f7 { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let revision: u64 = match unsigned(&data, s0) { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let policy: u64 = match unsigned(&data, s2) { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let schema: u64 = match unsigned(&data, s3) { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    if !json_read::is_null(&data, s4) {
+        return refused(DATA_LOSS);
+    }
+    if !is_text(&data, s1, &text) {
+        return refused(DATA_LOSS);
+    }
+    if json_read::kind(&data, s6) != json_read::KIND_ARRAY {
+        return refused(DATA_LOSS);
+    }
+    let count: Result<usize, JsonError> = json_read::count(&data, s6);
+    match count {
+        Ok(m) => {
+            if m != 1 {
+                return refused(DATA_LOSS);
+            }
+        }
+        Err(_) => {
+            return refused(DATA_LOSS);
+        }
+    }
+    let p: Span = match json_read::element(&data, s6, 0) { Ok(x) => x, Err(_) => { return refused(DATA_LOSS); } };
+    let pnames: [u8; 12] = POINT_NAMES;
+    let pform: Option<bool> = shape(&data, p, &pnames, 2, 1);
+    let pseq: bool = match pform { Some(b) => b, None => { return refused(DATA_LOSS); } };
+    let k: Option<Span> = field(&data, p, pseq, 0, b"key");
+    let d: Option<Span> = field(&data, p, pseq, 1, b"document");
+    let ks: Span = match k { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    let ds: Span = match d { Some(x) => x, None => { return refused(DATA_LOSS); } };
+    if !key_ok(&data, ks, &collection, &id) {
+        return refused(DATA_LOSS);
+    }
+    let mut present: bool = false;
+    let mut version: u64 = 0;
+    let mut body: Span = Span { start: 0, end: 0 };
+    if json_read::present(ds) && !json_read::is_null(&data, ds) {
+        let doc: Doc = document(&data, ds, &id, revision);
+        if !doc.ok {
+            return refused(DATA_LOSS);
+        }
+        present = true;
+        version = doc.version;
+        body = doc.body;
+    }
+    if !empty(&data, s7, json_read::KIND_ARRAY) || !empty(&data, s5, json_read::KIND_OBJECT) {
+        return refused(DATA_LOSS);
+    }
+    Point {
+        code: OK,
+        revision: revision,
+        policy_epoch: policy,
+        schema_epoch: schema,
+        present: present,
+        version: version,
+        body: body,
+    }
+}
+
+pub fn point_reply(data: &[u8], collection: &[u8], id: &[u8], incarnation: &[u8], l: Limits) -> Point {
+    if incarnation.len() != 16 {
+        return refused(INVALID_ARGUMENT);
+    }
+    let text: [u8; 36] = match canonical(&incarnation) {
+        Some(t) => t,
+        None => {
+            return refused(INVALID_ARGUMENT);
+        }
+    };
+    let n: u64 = data.len() as u64;
+    if n == 0 {
+        return refused(DATA_LOSS);
+    }
+    let head: u64 = 1 + varint_len(n);
+    if n > U64_MAX - head || head + n > l.wire || n > l.json {
+        return refused(EXHAUSTED);
+    }
+    let a: u8 = admit(&data, l);
+    if a != OK {
+        return refused(a);
+    }
+    validate(&data, &collection, &id, &text)
+}
+
+pub fn point_read_set(collection: &[u8], id: &[u8], incarnation: &[u8], policy_epoch: u64,
+    schema_epoch: u64, version: u64, out: &mut Vec<u8>) -> bool
+{
+    if incarnation.len() != 16 {
+        return false;
+    }
+    let mut text: [u8; 36] = [0u8; 36];
+    let f: bool = uuid::format_hyphenated(&incarnation, &mut text);
+    if !f {
+        return false;
+    }
+    let mut w: Writer = json_write::new(false);
+    let mut ok: bool = json_write::begin_array_vec(&mut w, &mut out);
+    if ok { ok = json_write::begin_object_vec(&mut w, &mut out); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"kind"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, b"snapshot"); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"incarnation"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, &text); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"policy_epoch"); }
+    if ok { ok = json_write::unsigned_vec(&mut w, &mut out, policy_epoch as u128); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"schema_epoch"); }
+    if ok { ok = json_write::unsigned_vec(&mut w, &mut out, schema_epoch as u128); }
+    if ok { ok = json_write::end_object_vec(&mut w, &mut out); }
+    if ok { ok = json_write::begin_object_vec(&mut w, &mut out); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"kind"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, b"document"); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"collection"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, &collection); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"id"); }
+    if ok { ok = json_write::string_vec(&mut w, &mut out, &id); }
+    if ok { ok = json_write::key_vec(&mut w, &mut out, b"expected"); }
+    if ok {
+        if version == 0 {
+            ok = json_write::string_vec(&mut w, &mut out, b"absent");
+        } else {
+            ok = json_write::begin_object_vec(&mut w, &mut out);
+            if ok { ok = json_write::key_vec(&mut w, &mut out, b"version"); }
+            if ok { ok = json_write::unsigned_vec(&mut w, &mut out, version as u128); }
+            if ok { ok = json_write::end_object_vec(&mut w, &mut out); }
+        }
+    }
+    if ok { ok = json_write::end_object_vec(&mut w, &mut out); }
+    if ok { ok = json_write::end_array_vec(&mut w, &mut out); }
+    ok
+}

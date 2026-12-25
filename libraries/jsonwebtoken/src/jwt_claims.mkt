@@ -625,3 +625,109 @@ pub fn check_claims(data: &[u8], v: Validation, iss: &[u8], aud: &[u8], sub: &[u
     };
     validate(&data, c, v, &iss, &aud, &sub, now)
 }
+
+pub fn passed(data: &[u8], v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> Passed {
+    let parsed = json_scan::parse(&data, json_scan::SERDE_DEPTH, data.len());
+    let root = match parsed {
+        Ok(r) => r,
+        Err(_) => {
+            return refused(jwt_alg::JSON);
+        }
+    };
+    let viewed = claims_view(&data, root);
+    let c = match viewed {
+        Ok(c) => c,
+        Err(_) => {
+            return refused(jwt_alg::JSON);
+        }
+    };
+    accept(&data, c, v, &iss, &aud, &sub, now)
+}
+
+/// `validate` of the view `c` of `data`, as a `Passed`. Called only by
+/// `passed`.
+fn accept(data: &[u8], c: ClaimsView, v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> Passed
+    ensures passed_code(result) == jwt_alg::OK ==> passed_len(result) == data.len()
+    ensures passed_code(result) == jwt_alg::OK ==> passed_required(result, v)
+    ensures passed_code(result) == jwt_alg::OK ==> passed_exp_ok(result, v, now)
+    ensures passed_code(result) == jwt_alg::OK ==> passed_nbf_ok(result, v, now)
+    ensures passed_code(result) == jwt_alg::OK ==> passed_aud_ok(result, v)
+{
+    let code = validate(&data, c, v, &iss, &aud, &sub, now);
+    if code != jwt_alg::OK {
+        return refused(code);
+    }
+    Passed {
+        code: jwt_alg::OK,
+        payload_len: data.len(),
+        exp_state: c.exp_state,
+        exp: c.exp,
+        nbf_state: c.nbf_state,
+        nbf: c.nbf,
+        sub_state: c.sub_state,
+        sub_start: c.sub_start,
+        sub_end: c.sub_end,
+        iss_state: c.iss_state,
+        iss_multiple: c.iss_multiple,
+        iss_start: c.iss_start,
+        iss_end: c.iss_end,
+        aud_state: c.aud_state,
+        aud_multiple: c.aud_multiple,
+        aud_start: c.aud_start,
+        aud_end: c.aud_end,
+    }
+}
+
+pub fn refused(code: u8) -> Passed {
+    let mut k = code;
+    if k == jwt_alg::OK {
+        k = jwt_alg::JSON;
+    }
+    Passed {
+        code: k,
+        payload_len: 0,
+        exp_state: 0,
+        exp: 0,
+        nbf_state: 0,
+        nbf: 0,
+        sub_state: 0,
+        sub_start: 0,
+        sub_end: 0,
+        iss_state: 0,
+        iss_multiple: false,
+        iss_start: 0,
+        iss_end: 0,
+        aud_state: 0,
+        aud_multiple: false,
+        aud_start: 0,
+        aud_end: 0,
+    }
+}
+
+pub fn code_of(p: Passed) -> u8 {
+    p.code
+}
+
+pub fn len_of(p: Passed) -> usize {
+    p.payload_len
+}
+
+pub fn view_of(p: Passed) -> ClaimsView {
+    ClaimsView {
+        exp_state: p.exp_state,
+        exp: p.exp,
+        nbf_state: p.nbf_state,
+        nbf: p.nbf,
+        sub_state: p.sub_state,
+        sub_start: p.sub_start,
+        sub_end: p.sub_end,
+        iss_state: p.iss_state,
+        iss_multiple: p.iss_multiple,
+        iss_start: p.iss_start,
+        iss_end: p.iss_end,
+        aud_state: p.aud_state,
+        aud_multiple: p.aud_multiple,
+        aud_start: p.aud_start,
+        aud_end: p.aud_end,
+    }
+}

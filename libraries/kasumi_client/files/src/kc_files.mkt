@@ -1,0 +1,340 @@
+// Bodies of the profile's file reads; contracts and the host behaviour they rest on are in
+// `kc_files.spec.mkt`.
+
+// `os_open` modes (host_io.c `open_run`): 0 reads a regular file, 4 an owner-only one.
+const MODE_READ: u8 = 0;
+const MODE_PRIVATE_READ: u8 = 4;
+
+fn refusal(code: u8, errno: i64) -> FileError
+    ensures result.code == code && result.file == F_NONE && result.errno == errno
+{
+    FileError { code: code, file: F_NONE, errno: errno }
+}
+
+/// `e` naming the file it is about.
+fn about(e: FileError, file: u8) -> FileError
+    ensures result.code == e.code && result.file == file && result.errno == e.errno
+{
+    FileError { code: e.code, file: file, errno: e.errno }
+}
+
+/// The refusal of a path that is not absolute.
+fn not_absolute(file: u8) -> FileError
+    ensures relative_refusal(result, file)
+{
+    FileError { code: NOT_ABSOLUTE, file: file, errno: 0 }
+}
+
+fn is_absolute(path: &[u8]) -> bool
+    ensures result == absolute(path@)
+{
+    path.len() > 0 && path[0] == 47
+}
+
+/// The size word of a snapshot; one of 2^32 bytes or more is reported as `usize::MAX`-like
+/// (over every limit here).
+fn size_of(s: &[u8; 64]) -> usize {
+    if s[28] != 0 || s[29] != 0 || s[30] != 0 || s[31] != 0 {
+        return 4294967295;
+    }
+    (s[24] as usize) + (s[25] as usize) * 256 + (s[26] as usize) * 65536 + (s[27] as usize) * 16777216
+}
+
+/// Same size and modification time (`before.len() == after.len() && before.modified()? ==
+/// after.modified()?`): bytes 24 to 47 of two snapshots.
+fn unchanged(a: &[u8; 64], b: &[u8; 64]) -> bool {
+    let mut i: usize = 24;
+    while i < 48
+        invariant 24 <= i && i <= 48
+        decreases 48 - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// `n` zero bytes, or `None` when memory runs out. Callers check the length they receive.
+fn zeros(n: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && v.len() < vec_capacity(&v)
+        decreases n - i
+    {
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+/// Fills `out` from `h` and checks that nothing follows (`read_observed`): 0, or a refusal
+/// code with the host's error in `errno`.
+fn fill(h: i64, out: &mut [u8]) -> FileError
+    uses fs
+{
+    let n: usize = out.len();
+    let mut got: usize = 0;
+    while got < n
+        invariant got <= n && n == out.len()
+        decreases n - got
+    {
+        let r: i64 = os_read(h, &mut out, got, n - got);
+        if r < 0 {
+            return refusal(READ_FAILED, r);
+        }
+        if r == 0 {
+            return refusal(CHANGED, 0);
+        }
+        got = got + (r as usize);
+    }
+    let mut extra: [u8; 1] = [0u8; 1];
+    let r: i64 = os_read(h, &mut extra, 0, 1);
+    let w: i64 = zeroize::bytes(&mut extra);
+    if r < 0 {
+        return refusal(READ_FAILED, r);
+    }
+    if r > 0 {
+        return refusal(CHANGED, 0);
+    }
+    refusal(0, 0)
+}
+
+/// `read_file` after the open; the caller closes `h`.
+fn read_open(h: i64, maximum: usize) -> Result<Vec<u8>, FileError>
+    uses fs, alloc
+    ensures is_ok(result) ==> 0 < unwrap_spec(result).len() && unwrap_spec(result).len() <= maximum
+{
+    let mut before: [u8; 64] = [0u8; 64];
+    let r: i64 = os_file_snapshot(h, &mut before);
+    if r < 0 {
+        return Err(refusal(READ_FAILED, r));
+    }
+    let size: usize = size_of(&before);
+    if size == 0 || size > maximum {
+        return Err(refusal(BYTE_LIMIT, 0));
+    }
+    let made: Option<Vec<u8>> = zeros(size);
+    let mut data: Vec<u8> = match made {
+        Some(v) => v,
+        None => {
+            return Err(refusal(NO_MEMORY, 0));
+        }
+    };
+    if data.len() != size {
+        return Err(refusal(NO_MEMORY, 0));
+    }
+    let e: FileError = fill(h, &mut data);
+    if e.code != 0 {
+        let w: i64 = zeroize::bytes(&mut data);
+        return Err(e);
+    }
+    let mut after: [u8; 64] = [0u8; 64];
+    let r2: i64 = os_file_snapshot(h, &mut after);
+    if r2 < 0 {
+        let w: i64 = zeroize::bytes(&mut data);
+        return Err(refusal(READ_FAILED, r2));
+    }
+    if !unchanged(&before, &after) {
+        let w: i64 = zeroize::bytes(&mut data);
+        return Err(refusal(CHANGED, 0));
+    }
+    if data.len() == 0 || data.len() > maximum {
+        let w: i64 = zeroize::bytes(&mut data);
+        return Err(refusal(BYTE_LIMIT, 0));
+    }
+    Ok(data)
+}
+
+pub fn read_file(path: &[u8], maximum: usize, private: bool) -> Result<Vec<u8>, FileError> {
+    if path.len() == 0 || path[0] != 47 {
+        return Err(FileError { code: NOT_ABSOLUTE, file: F_NONE, errno: 0 });
+    }
+    let mode: u8 = if private { MODE_PRIVATE_READ } else { MODE_READ };
+    let h: i64 = os_open(&path, path.len(), mode);
+    if h < 0 {
+        return Err(refusal(OPEN_FAILED, h));
+    }
+    let got: Result<Vec<u8>, FileError> = read_open(h, maximum);
+    let c: i64 = os_close(h);
+    got
+}
+
+pub fn load_file(path: &[u8]) -> Result<Profile, FileError> {
+    if !is_absolute(&path) {
+        return Err(not_absolute(F_PROFILE));
+    }
+    let read: Result<Vec<u8>, FileError> = read_file(&path, kc_profile::MAX_PROFILE_BYTES, true);
+    match read {
+        Err(e) => Err(about(e, F_PROFILE)),
+        Ok(bytes) => {
+            let loaded: Option<Profile> = kc_profile::load(&bytes);
+            match loaded {
+                Some(p) => Ok(p),
+                None => Err(FileError { code: PROFILE_REFUSED, file: F_PROFILE, errno: 0 }),
+            }
+        }
+    }
+}
+
+/// How many of `file`'s bytes are the token: all but one final `\n` or `\r\n`.
+fn token_len(file: &[u8]) -> usize
+    ensures result <= file.len()
+{
+    let n: usize = file.len();
+    if n > 0 && file[n - 1] == 10 {
+        if n > 1 && file[n - 2] == 13 {
+            return n - 2;
+        }
+        return n - 1;
+    }
+    n
+}
+
+/// 1 to `MAX_BEARER_BYTES` visible ASCII bytes in `file[0..n)`.
+fn token_ok(file: &[u8], n: usize) -> bool
+    requires n <= file.len()
+    ensures result ==> 0 < n && n <= MAX_BEARER_BYTES
+{
+    if n == 0 || n > MAX_BEARER_BYTES {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= file.len()
+        decreases n - i
+    {
+        if file[i] < 33 || file[i] > 126 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// `file[0..n)` as a buffer of its own; `None` when memory runs out.
+fn head(file: &[u8], n: usize) -> Option<Vec<u8>>
+    uses alloc
+    requires n <= file.len()
+{
+    let made: Option<Vec<u8>> = zeros(n);
+    let mut v: Vec<u8> = match made { Some(x) => x, None => { return None; } };
+    if v.len() != n {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= file.len() && v.len() == n
+        decreases n - i
+    {
+        v[i] = file[i];
+        i = i + 1;
+    }
+    Some(v)
+}
+
+pub fn bearer(p: &Profile) -> Result<Vec<u8>, FileError> {
+    if !is_absolute(&p.bearer_file) {
+        return Err(not_absolute(F_BEARER));
+    }
+    let read: Result<Vec<u8>, FileError> = read_file(&p.bearer_file, MAX_CREDENTIAL_BYTES, true);
+    let mut file: Vec<u8> = match read {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(about(e, F_BEARER));
+        }
+    };
+    let n: usize = token_len(&file);
+    if !token_ok(&file, n) {
+        let w: i64 = zeroize::bytes(&mut file);
+        return Err(FileError { code: TOKEN_MALFORMED, file: F_BEARER, errno: 0 });
+    }
+    let made: Option<Vec<u8>> = head(&file, n);
+    let w: i64 = zeroize::bytes(&mut file);
+    let mut token: Vec<u8> = match made {
+        Some(t) => t,
+        None => {
+            return Err(FileError { code: NO_MEMORY, file: F_BEARER, errno: 0 });
+        }
+    };
+    if token.len() == 0 || token.len() > MAX_BEARER_BYTES {
+        let w2: i64 = zeroize::bytes(&mut token);
+        return Err(FileError { code: TOKEN_MALFORMED, file: F_BEARER, errno: 0 });
+    }
+    Ok(token)
+}
+
+/// `connect` once the certificate and the key are read.
+fn connect_with(p: &Profile, chain: &[u8], key: &[u8], workers: u64) -> Result<Client, FileError>
+    uses fs, alloc, net, time, thread
+{
+    let ca: Result<Vec<u8>, FileError> = read_file(&p.server_ca, MAX_PEM_BYTES, false);
+    let roots: Vec<u8> = match ca {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(about(e, F_SERVER_CA));
+        }
+    };
+    let read: Result<Vec<u8>, FileError> = bearer(&p);
+    let mut token: Vec<u8> = match read {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let made: Option<Client> = kc_profile::connect_with_unchecked_material(&p, &roots, &chain, &key, &token, workers);
+    let w: i64 = zeroize::bytes(&mut token);
+    match made {
+        Some(c) => Ok(c),
+        None => Err(FileError { code: NOT_CONNECTED, file: F_NONE, errno: 0 }),
+    }
+}
+
+pub fn connect(p: &Profile, workers: u64) -> Result<Client, FileError> {
+    if !is_absolute(&p.certificate) {
+        return Err(not_absolute(F_CERTIFICATE));
+    }
+    let cert: Result<Vec<u8>, FileError> = read_file(&p.certificate, MAX_PEM_BYTES, false);
+    let chain: Vec<u8> = match cert {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(about(e, F_CERTIFICATE));
+        }
+    };
+    let private: Result<Vec<u8>, FileError> = read_file(&p.private_key, MAX_PEM_BYTES, true);
+    let mut key: Vec<u8> = match private {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(about(e, F_PRIVATE_KEY));
+        }
+    };
+    let made: Result<Client, FileError> = connect_with(&p, &chain, &key, workers);
+    let w: i64 = zeroize::bytes(&mut key);
+    made
+}
+
+pub fn fresh(c: &Client, p: &Profile) -> Result<Client, FileError> {
+    if !is_absolute(&p.bearer_file) {
+        return Err(not_absolute(F_BEARER));
+    }
+    let read: Result<Vec<u8>, FileError> = bearer(&p);
+    let mut token: Vec<u8> = match read {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let made: Option<Client> = kc_rpc::with_token(&c, &token);
+    let w: i64 = zeroize::bytes(&mut token);
+    match made {
+        Some(x) => Ok(x),
+        None => Err(FileError { code: NOT_CONNECTED, file: F_BEARER, errno: 0 }),
+    }
+}

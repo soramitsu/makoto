@@ -1,13 +1,17 @@
 // Conformance driver for kasumi_client, driven line by line by conformance/run.py.
 //
-//   kasumi_client_conformance HOST PORT CA CERT KEY TOKEN
+//   kasumi_client_conformance HOST PORT CA CERT KEY TOKEN PINS
+// (CA, CERT, KEY and PINS are file names, `-` for none; PINS holds raw 32-octet digests)
 //
 // Commands (tokens separated by single spaces; TARGETS is a comma-separated list of
 // canonical target paths, `-` for none):
 //   S rpc|state CASE MAX_JSON      read_snapshot
 //   Q rpc|state CASE LIMIT         query
+//   P ID                           kc_state::point of collection `c`, incarnation ...0002
 //   G ID                           get of collection `c`
 //   M rpc|state|cond CASE TARGETS  mutate (Original: key CASE, scope t/inc-1/p, digest d)
+//   W KEY DIGEST TARGETS BATCH     kc_state::mutate of BATCH (JSON without spaces) under
+//                                  scope t/...0002/p, for peer.js
 //   R CASE TARGETS                 receipt (5 s deadline)
 //   A rpc|state CASE               admit_capacity (tenant t, digest d)
 //   O RPC                          other(RPC, "{}")
@@ -110,6 +114,18 @@ fn read_file(path: &[u8]) -> Vec<u8>
     }
     let c: i64 = os_close(h);
     out
+}
+
+/// Appends `s` to `v`; false when memory runs out.
+fn append(v: &mut Vec<u8>, s: &[u8]) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut v, s.len());
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut v, &s);
+    true
 }
 
 #[derive(Copy)]
@@ -341,6 +357,24 @@ fn original(case: &[u8], targets: &[u8]) -> kc_state::Original
     kc_state::Original { idempotency_key: key, tenant: tenant, incarnation: inc, principal: principal, digest: digest, targets: t }
 }
 
+fn own(s: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = append(&mut v, &s);
+    v
+}
+
+/// The original invocation `W` keeps: its key, digest and targets under peer.js's scope.
+fn peer_original(key: &[u8], digest: &[u8], targets: &[u8]) -> kc_state::Original
+    uses alloc
+{
+    kc_state::Original {
+        idempotency_key: own(&key), tenant: own(b"t"), incarnation: own(b"00000000-0000-0000-0000-000000000002"),
+        principal: own(b"p"), digest: own(&digest), targets: own(&targets),
+    }
+}
+
 fn run(c: &kc_rpc::Client, line: &[u8], len: usize)
     uses io, alloc, net, time, thread, rand
     requires len <= line.len() && len > 0
@@ -369,6 +403,11 @@ fn run(c: &kc_rpc::Client, line: &[u8], len: usize)
             kc_rpc::query(&c, &case, limit, 1048576, in_ms(5000), &mut out)
         };
         show(a, t0, out.len());
+    } else if cmd == 80 {
+        let id: Vec<u8> = tok(&line, len, 1, false);
+        let inc: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let a: kc_check::Answer = kc_state::point(&c, b"c", &id, kc_snapshot::POINT_BYTES, &inc, &mut out);
+        show(a, t0, out.len());
     } else if cmd == 71 {
         let id: Vec<u8> = tok(&line, len, 1, false);
         let a: kc_check::Answer = kc_rpc::get(&c, b"c", &id, in_ms(5000), &mut out);
@@ -384,6 +423,14 @@ fn run(c: &kc_rpc::Client, line: &[u8], len: usize)
         } else {
             kc_rpc::mutate(&c, &case, &targets, in_ms(5000), &mut out)
         };
+        show(a, t0, out.len());
+    } else if cmd == 87 {
+        let key: Vec<u8> = tok(&line, len, 1, false);
+        let digest: Vec<u8> = tok(&line, len, 2, false);
+        let targets: Vec<u8> = tok(&line, len, 3, true);
+        let batch: Vec<u8> = tok(&line, len, 4, false);
+        let o: kc_state::Original = peer_original(&key, &digest, &targets);
+        let a: kc_check::Answer = kc_state::mutate(&c, &batch, &o, &mut out);
         show(a, t0, out.len());
     } else if cmd == 82 {
         let case: Vec<u8> = tok(&line, len, 1, false);
@@ -421,23 +468,24 @@ partial fn main() -> u8
     let cert: Vec<u8> = read_file(&cert_path);
     let key: Vec<u8> = read_file(&key_path);
     let token: Vec<u8> = arg_bytes(6);
-    if port == 0 || port > 65535 {
-        print_str("usage: kasumi_client_conformance HOST PORT CA CERT KEY TOKEN");
+    let pins_path: Vec<u8> = arg_bytes(7);
+    let pins: Vec<u8> = read_file(&pins_path);
+    if port == 0 || port > 65535 || host.len() > 253 {
+        print_str("usage: kasumi_client_conformance HOST PORT CA CERT KEY TOKEN PINS");
         println();
         return 2;
     }
+    // The Rust client derives the TCP host, the TLS name and `:authority` from one https
+    // origin (kasumi-transport lib.rs:658-667), so the host is also the server name.
     let mut authority: Vec<u8> = vec_new();
-    let ok: bool = vec_try_reserve(&mut authority, 16);
-    if ok && port_text.len() <= 6 {
-        let local: [u8; 10] = b"localhost:";
-        vec_extend_from_slice(&mut authority, &local);
-        if port_text.len() <= vec_capacity(&authority) - authority.len() {
-            vec_extend_from_slice(&mut authority, &port_text);
-        }
+    let a0: bool = append(&mut authority, &host);
+    let a1: bool = append(&mut authority, b":");
+    let a2: bool = append(&mut authority, &port_text);
+    if !(a0 && a1 && a2) {
+        return 4;
     }
-    let empty: [u8; 0] = [];
-    let made: Option<kc_rpc::Client> = kc_rpc::connect(&host, port as u16, b"localhost", &authority, &roots,
-        &cert, &key, &empty, &token, 2);
+    let made: Option<kc_rpc::Client> = kc_rpc::connect(&host, port as u16, &host, &authority, &roots,
+        &cert, &key, &pins, &token, 2);
     let c: kc_rpc::Client = match made {
         Some(c) => c,
         None => {

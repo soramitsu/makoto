@@ -654,9 +654,30 @@ fn magnitude(data: &[u8], from: usize, to: usize, bound: u128) -> u128
     v
 }
 
-/// Reads the integer token `s`: its sign, and its magnitude capped at
-/// `bound + 1`. `fault` is set and 0 returned for a non-integer.
-fn integer(data: &[u8], s: Span, bound: u128, negative: &mut bool, fault: &mut JsonError) -> u128
+/// The end of the integer part of the number text `[from, to)`: the first
+/// `.`, `e` or `E`, or `to`.
+fn integer_part_end(data: &[u8], from: usize, to: usize) -> usize
+    requires from <= to && to <= data.len()
+    ensures from <= result && result <= to
+{
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len()
+        decreases to - i
+    {
+        let b = data[i];
+        if b == 46 || b == 101 || b == 69 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Reads the number token `s`: its sign, the end of its integer part, and the
+/// magnitude of the integer part capped at `bound + 1`. `fault` is set
+/// (`ERR_TYPE` at `s.start`) and 0 returned when `s` is not one number token.
+fn integer(data: &[u8], s: Span, bound: u128, negative: &mut bool, int_end: &mut usize, fault: &mut JsonError) -> u128
     requires bound < 340282366920938463463374607431768211455u128
     ensures result <= bound + 1
 {
@@ -665,33 +686,47 @@ fn integer(data: &[u8], s: Span, bound: u128, negative: &mut bool, fault: &mut J
         fault.offset = s.start;
         return 0;
     }
-    if !integer_digits(&data, s.start, s.end) {
-        fault.kind = json_scan::ERR_FLOAT;
-        fault.offset = s.start;
-        return 0;
-    }
     let mut from = s.start;
     if data[from] == 45 {
         negative = true;
         from += 1;
     }
-    let v = magnitude(&data, from, s.end, bound);
+    let ie = integer_part_end(&data, from, s.end);
+    int_end = ie;
+    let v = magnitude(&data, from, ie, bound);
     v
+}
+
+/// The byte serde blames for a data error on the token `s` (the index after
+/// the token is serde's position): its last byte.
+fn last_byte(s: Span) -> usize {
+    if s.end > s.start {
+        return s.end - 1;
+    }
+    s.start
 }
 
 pub fn u64_value(data: &[u8], s: Span) -> Result<u64, JsonError> {
     let mut fault = no_error();
     let mut negative = false;
+    let mut ie: usize = 0;
     let bound: u128 = 18446744073709551615;
-    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    let v = integer(&data, s, bound, &mut negative, &mut ie, &mut fault);
     if fault.kind != json_scan::ERR_NONE {
         return Err(fault);
     }
     if !inside(&data, s) {
         return Err(err(json_scan::ERR_TYPE, s.start));
     }
-    if v > bound || (negative && v != 0) {
-        return Err(err(json_scan::ERR_RANGE, s.start));
+    let last = last_byte(s);
+    if ie < s.end || v > bound {
+        return Err(err(json_scan::ERR_FLOAT, last));
+    }
+    if negative {
+        if v == 0 || v > 9223372036854775808 {
+            return Err(err(json_scan::ERR_FLOAT, last));
+        }
+        return Err(err(json_scan::ERR_RANGE, last));
     }
     Ok(v as u64)
 }
@@ -699,50 +734,72 @@ pub fn u64_value(data: &[u8], s: Span) -> Result<u64, JsonError> {
 pub fn i64_value(data: &[u8], s: Span) -> Result<i64, JsonError> {
     let mut fault = no_error();
     let mut negative = false;
-    let bound: u128 = 9223372036854775808;
-    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    let mut ie: usize = 0;
+    let bound: u128 = 18446744073709551615;
+    let v = integer(&data, s, bound, &mut negative, &mut ie, &mut fault);
     if fault.kind != json_scan::ERR_NONE {
         return Err(fault);
     }
     if !inside(&data, s) {
         return Err(err(json_scan::ERR_TYPE, s.start));
     }
-    if v > bound || (!negative && v == bound) {
-        return Err(err(json_scan::ERR_RANGE, s.start));
+    let last = last_byte(s);
+    if ie < s.end || v > bound {
+        return Err(err(json_scan::ERR_FLOAT, last));
     }
-    if v == bound {
-        return Ok(i64::MIN);
-    }
-    let m = v as i64;
     if negative {
+        if v == 0 || v > 9223372036854775808 {
+            return Err(err(json_scan::ERR_FLOAT, last));
+        }
+        if v == 9223372036854775808 {
+            return Ok(i64::MIN);
+        }
+        let m = v as i64;
         return Ok(0 - m);
     }
-    Ok(m)
+    if v > 9223372036854775807 {
+        return Err(err(json_scan::ERR_RANGE, last));
+    }
+    Ok(v as i64)
+}
+
+/// The byte serde blames for NumberOutOfRange after the integer digits that
+/// end at `ie`: the last digit.
+fn last_digit(s: Span, ie: usize) -> usize {
+    if ie > s.start {
+        return ie - 1;
+    }
+    s.start
 }
 
 pub fn u128_value(data: &[u8], s: Span) -> Result<u128, JsonError> {
     let mut fault = no_error();
     let mut negative = false;
+    let mut ie: usize = 0;
     let bound: u128 = 340282366920938463463374607431768211454;
-    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    let v = integer(&data, s, bound, &mut negative, &mut ie, &mut fault);
     if fault.kind != json_scan::ERR_NONE {
         return Err(fault);
     }
     if !inside(&data, s) {
         return Err(err(json_scan::ERR_TYPE, s.start));
     }
-    if negative && v != 0 {
+    if negative {
         return Err(err(json_scan::ERR_RANGE, s.start));
     }
+    let mut value = v;
     if v > bound {
         // Exactly u128::MAX is the one value the capped magnitude cannot
         // tell from an overflow; read it by comparing the text.
-        if is_u128_max(&data, s) {
-            return Ok(340282366920938463463374607431768211455u128);
+        if !is_u128_max(&data, Span { start: s.start, end: ie }) {
+            return Err(err(json_scan::ERR_RANGE, last_digit(s, ie)));
         }
-        return Err(err(json_scan::ERR_RANGE, s.start));
+        value = 340282366920938463463374607431768211455u128;
     }
-    Ok(v)
+    if ie < s.end {
+        return Err(err(json_scan::ERR_FLOAT, ie));
+    }
+    Ok(value)
 }
 
 /// Whether `s` is the decimal text of `u128::MAX`.
@@ -753,8 +810,9 @@ fn is_u128_max(data: &[u8], s: Span) -> bool {
 pub fn i128_value(data: &[u8], s: Span) -> Result<i128, JsonError> {
     let mut fault = no_error();
     let mut negative = false;
+    let mut ie: usize = 0;
     let bound: u128 = 170141183460469231731687303715884105728;
-    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    let v = integer(&data, s, bound, &mut negative, &mut ie, &mut fault);
     if fault.kind != json_scan::ERR_NONE {
         return Err(fault);
     }
@@ -762,7 +820,10 @@ pub fn i128_value(data: &[u8], s: Span) -> Result<i128, JsonError> {
         return Err(err(json_scan::ERR_TYPE, s.start));
     }
     if v > bound || (!negative && v == bound) {
-        return Err(err(json_scan::ERR_RANGE, s.start));
+        return Err(err(json_scan::ERR_RANGE, last_digit(s, ie)));
+    }
+    if ie < s.end {
+        return Err(err(json_scan::ERR_FLOAT, ie));
     }
     if v == bound {
         return Ok(i128::MIN);

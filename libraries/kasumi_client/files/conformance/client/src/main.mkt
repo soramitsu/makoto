@@ -1,0 +1,260 @@
+// Conformance driver for kasumi_client_files, driven by conformance/files.py.
+//
+//   kasumi_client_files_conformance read PATH MAXIMUM 0|1    read_file (1: private)
+//   kasumi_client_files_conformance profile PATH             load_file
+//   kasumi_client_files_conformance bearer PROFILE           load_file, then bearer
+//   kasumi_client_files_conformance serve PROFILE            load_file, connect, then commands
+//
+// `read` and `bearer` print `OK n sha256` (n the byte count), `profile` prints
+// `OK members sha256 native_endpoint mcp_endpoint`, and each of the three prints
+// `ERR code file errno` with errno positive when refused. `serve` prints `READY` or
+// `ERR ...`, then answers each line of standard input:
+//   P ID   `fresh`, then a point read of collection `c` with that client: `A kind grpc db sent
+//          revision count` or `ERR ...`
+//   X      closes the client, prints BYE
+use hex::LetterCase;
+use kc_files::FileError;
+use kc_profile::Profile;
+use kc_rpc::Client;
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// A decimal number of at most nine digits, else 0.
+fn number(s: &[u8]) -> usize {
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() && i < 9
+        invariant i <= s.len() && i <= 9 && v < 1000000000
+        decreases s.len() - i
+    {
+        if s[i] < 48 || s[i] > 57 || v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((s[i] - 48) as usize);
+        i = i + 1;
+    }
+    v
+}
+
+fn print_hex(d: &[u8; 32])
+    uses io
+{
+    let mut out: [u8; 64] = [48u8; 64];
+    let ok: bool = hex::encode(&d, &mut out, LetterCase::Lower);
+    print_bytes(&out);
+}
+
+fn show_error(e: FileError)
+    uses io
+{
+    print_str("ERR ");
+    print_uint(e.code as u64);
+    print_str(" ");
+    print_uint(e.file as u64);
+    print_str(" ");
+    let mut n: u64 = 0;
+    if e.errno < 0 && e.errno > -10000 {
+        n = (0 - e.errno) as u64;
+    }
+    print_uint(n);
+    println();
+}
+
+fn show_bytes(r: Result<Vec<u8>, FileError>)
+    uses io, alloc
+{
+    match r {
+        Err(e) => {
+            show_error(e);
+        }
+        Ok(v) => {
+            print_str("OK ");
+            print_uint(v.len() as u64);
+            print_str(" ");
+            let d: [u8; 32] = sha2::digest(&v);
+            print_hex(&d);
+            println();
+        }
+    }
+}
+
+/// One line of standard input into `buf` (a longer one is cut); `None` at the end of input.
+fn read_line(buf: &mut [u8; 256]) -> Option<usize>
+    uses io
+    ensures match result { Some(n) => n <= 256, None => true }
+{
+    let mut n: usize = 0;
+    let mut rounds: u64 = 0;
+    while rounds < 100000
+        invariant n <= 256
+        decreases 100000 - rounds
+    {
+        rounds = rounds + 1;
+        let b: Option<u8> = read_byte();
+        match b {
+            None => {
+                return if n == 0 { None } else { Some(n) };
+            }
+            Some(x) => {
+                if x == 10 {
+                    return Some(n);
+                }
+                if n < 256 {
+                    buf[n] = x;
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    Some(n)
+}
+
+fn b2u(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn point(c: &Client, p: &Profile, id: &[u8])
+    uses io, alloc, fs, time, thread, rand
+{
+    let made: Result<Client, FileError> = kc_files::fresh(&c, &p);
+    let mut now: Client = match made {
+        Ok(x) => x,
+        Err(e) => {
+            show_error(e);
+            return;
+        }
+    };
+    let mut out: Vec<u8> = vec_new();
+    let inc: [u8; 16] = p.identity;
+    let a: kc_check::Answer = kc_state::point(&now, b"c", &id, kc_snapshot::POINT_BYTES, &inc, &mut out);
+    kc_rpc::wipe_token(&mut now);
+    print_str("A ");
+    print_uint(a.kind as u64);
+    print_str(" ");
+    print_uint(a.grpc as u64);
+    print_str(" ");
+    print_uint(a.db as u64);
+    print_str(" ");
+    print_uint(b2u(a.sent));
+    print_str(" ");
+    print_uint(a.revision);
+    print_str(" ");
+    print_uint(a.count);
+    println();
+}
+
+fn serve(p: &Profile)
+    uses io, alloc, fs, net, time, thread, rand
+{
+    let made: Result<Client, FileError> = kc_files::connect(&p, 1);
+    let c: Client = match made {
+        Ok(x) => x,
+        Err(e) => {
+            show_error(e);
+            return;
+        }
+    };
+    print_str("READY");
+    println();
+    let mut buf: [u8; 256] = [0u8; 256];
+    let mut rounds: u64 = 0;
+    while rounds < 1000000
+        decreases 1000000 - rounds
+    {
+        rounds = rounds + 1;
+        let ln: Option<usize> = read_line(&mut buf);
+        let n: usize = match ln { Some(k) => k, None => { break; } };
+        if n > 256 || n == 0 || buf[0] == 88 {
+            break;
+        }
+        if n > 2 && buf[0] == 80 {
+            point(&c, &p, &buf[2..n]);
+        } else {
+            print_str("E");
+            println();
+        }
+    }
+    let closed: bool = kc_rpc::close(&c);
+    print_str("BYE");
+    println();
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread, rand
+{
+    let cmd: Vec<u8> = arg_bytes(1);
+    let path: Vec<u8> = arg_bytes(2);
+    if same(&cmd, b"read") {
+        let max_text: Vec<u8> = arg_bytes(3);
+        let private: Vec<u8> = arg_bytes(4);
+        let r: Result<Vec<u8>, FileError> = kc_files::read_file(&path, number(&max_text), same(&private, b"1"));
+        show_bytes(r);
+        return 0;
+    }
+    let loaded: Result<Profile, FileError> = kc_files::load_file(&path);
+    let p: Profile = match loaded {
+        Ok(x) => x,
+        Err(e) => {
+            show_error(e);
+            return 0;
+        }
+    };
+    if same(&cmd, b"profile") {
+        print_str("OK ");
+        print_uint(p.members);
+        print_str(" ");
+        print_bytes(&p.sha256);
+        print_str(" ");
+        print_bytes(&p.native_endpoint);
+        print_str(" ");
+        print_bytes(&p.mcp_endpoint);
+        println();
+        return 0;
+    }
+    if same(&cmd, b"bearer") {
+        let r: Result<Vec<u8>, FileError> = kc_files::bearer(&p);
+        show_bytes(r);
+        return 0;
+    }
+    if same(&cmd, b"serve") {
+        serve(&p);
+        return 0;
+    }
+    print_str("usage");
+    println();
+    2
+}

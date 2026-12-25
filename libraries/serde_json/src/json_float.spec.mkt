@@ -1,0 +1,62 @@
+// IEEE-754 binary64 numbers carried as their u64 bit patterns (Makoto has no
+// floating point), for the two places where serde_json touches `f64` on the
+// services' paths:
+//
+// * `from_parts`: serde_json 1.0.151's `f64_from_parts` as built without the
+//   `float_roundtrip` feature (de.rs 638-672): the significand rounded to a
+//   double, then one correctly rounded multiplication or division by
+//   `POW10[|e|]` (with repeated divisions by 1e308 for exponents below -308).
+// * `shortest`: the text zmij 1.0.23 `Buffer::format` prints for a finite
+//   double, which serde_json puts into `invalid type: floating point `X``
+//   messages (error.rs 465-479).
+//
+// Every function is total, allocation-free and bounded.
+
+/// The `from_parts` result that stands for serde_json's
+/// `ErrorCode::NumberOutOfRange` (the bits of +infinity; serde never returns
+/// an infinity).
+pub const OUT_OF_RANGE: u64 = 9218868437227405312;
+
+/// The sign bit of a binary64 bit pattern.
+pub const SIGN_BIT: u64 = 9223372036854775808;
+
+/// The longest text `shortest` writes ("-1.2345678901234567e-308").
+pub const SHORTEST_MAX: usize = 24;
+
+/// serde_json's `f64_from_parts(positive, significand, exponent)` without
+/// `float_roundtrip`: the bits of the double it returns, or `OUT_OF_RANGE`
+/// when it fails with NumberOutOfRange. Never a NaN or an infinity otherwise.
+pub fn from_parts(positive: bool, significand: u64, exponent: i32) -> u64
+    ensures result <= OUT_OF_RANGE
+        || (SIGN_BIT <= result && result - SIGN_BIT < OUT_OF_RANGE)
+    ensures positive ==> result <= OUT_OF_RANGE
+    ensures !positive && result != OUT_OF_RANGE ==> result >= SIGN_BIT
+    ensures significand == 0 && positive ==> result == 0
+    ensures significand == 0 && !positive ==> result == SIGN_BIT;
+
+/// Writes at `out[at..]` the text zmij 1.0.23 prints for the finite double
+/// with bits `bits` (shortest round-trip digits, fixed notation for decimal
+/// exponents -5 to 15, otherwise `d.ddde±x`) and returns the offset after it.
+/// Returns 0, writing nothing, when the text does not fit or `bits` is an
+/// infinity or a NaN.
+pub fn shortest(bits: u64, out: &mut [u8], at: usize) -> usize
+    ensures result == 0 || (at < result && result <= out.len() && result - at <= SHORTEST_MAX)
+    ensures (OUT_OF_RANGE <= bits && bits < SIGN_BIT)
+        || (SIGN_BIT <= bits && bits - SIGN_BIT >= OUT_OF_RANGE)
+        ==> result == 0
+    ensures out.len() == old(out).len();
+
+example from_parts(true, 15, -1) == 4609434218613702656;
+example from_parts(true, 15, -1) != 18446744073709551615;
+example from_parts(false, 0, 400) == 9223372036854775808;
+example from_parts(false, 0, 400) != 0;
+example from_parts(true, 17976931348623157, 292) == 9218868437227405311;
+example from_parts(true, 17976931348623159, 292) == 9218868437227405312;
+example from_parts(true, 1, 309) == 9218868437227405312;
+example shortest(4609434218613702656, [0, 0, 0, 0] => [49, 46, 53, 0], 0) == 3;
+example shortest(4609434218613702656, [0, 0, 0, 0] => [49, 46, 53, 0], 0) != 5;
+example shortest(1, [0, 0, 0, 0, 0, 0, 0] => [0, 53, 101, 45, 51, 50, 52], 1) == 7;
+example shortest(14069741636278059008, [0, 0, 0, 0, 0, 0] => [45, 49, 101, 43, 49, 54], 0) == 6;
+example shortest(14069741636278059008, [0, 0, 0, 0, 0] => [0, 0, 0, 0, 0], 0) == 0;
+example shortest(9218868437227405312, [0, 0, 0, 0, 0] => [0, 0, 0, 0, 0], 0) == 0;
+example shortest(9218868437227405312, [0, 0, 0, 0, 0] => [0, 0, 0, 0, 0], 0) != 1;

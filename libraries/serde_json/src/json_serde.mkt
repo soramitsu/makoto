@@ -1,0 +1,971 @@
+const U64_MAX: u64 = 18446744073709551615;
+/// u64::MAX / 10, for de.rs `overflow!(significand * 10 + digit, u64::MAX)`.
+const SIG_CAP: u64 = 1844674407370955161;
+/// i32::MAX / 10, for `overflow!(exp * 10 + digit, i32::MAX)`.
+const EXP_CAP: i64 = 214748364;
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+/// u128::MAX / 10.
+const U128_CAP: u128 = 34028236692093846346337460743176821145;
+
+fn se(code: u8, index: usize) -> JsonError
+    ensures result.kind == code && result.offset == index
+{
+    JsonError { kind: code, offset: index }
+}
+
+/// read.rs `peek_position`: the index after the peeked byte at `i`, capped.
+fn peek_at(n: usize, i: usize) -> usize
+    ensures result <= n
+{
+    if i >= n {
+        return n;
+    }
+    i + 1
+}
+
+fn is_digit(b: u8) -> bool
+    ensures result == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+/// The first index at or after `i` that does not hold a digit, or `n`.
+fn digits_to(data: &[u8], i: usize, n: usize) -> usize
+    requires i <= n && n <= data.len()
+    ensures i <= result && result <= n
+{
+    let mut k = i;
+    while k < n
+        invariant i <= k && k <= n && n <= data.len()
+        decreases n - k
+    {
+        if !is_digit(data[k]) {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// `Ok` of the token `[start, end)` of kind `kind` with payload `bits`.
+fn token(kind: u8, bits: u64, start: usize, end: usize) -> Result<Unexpected, JsonError>
+    ensures is_ok(result)
+    ensures unwrap_spec(result).start == start && unwrap_spec(result).end == end
+    ensures unwrap_spec(result).kind == kind && unwrap_spec(result).bits == bits
+{
+    Ok(Unexpected { kind: kind, bits: bits, start: start, end: end })
+}
+
+pub fn peek_error(data: &[u8], pos: usize, code: u8) -> JsonError {
+    se(code, peek_at(data.len(), pos))
+}
+
+pub fn peek(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    Ok(p)
+}
+
+pub fn open(data: &[u8], pos: usize, room: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let b = data[pos];
+    if b != 91 && b != 123 {
+        return Err(se(json_scan::SE_EXPECTED_VALUE, peek_at(n, pos)));
+    }
+    if room == 0 {
+        return Err(se(json_scan::SE_RECURSION_LIMIT, peek_at(n, pos)));
+    }
+    Ok(pos + 1)
+}
+
+pub fn next_element(data: &[u8], pos: usize, first: bool) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_LIST, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_LIST, n));
+    }
+    let b = data[p];
+    if b == 93 || first {
+        return Ok(p);
+    }
+    if b != 44 {
+        return Err(se(json_scan::SE_EXPECTED_LIST_COMMA_OR_END, p + 1));
+    }
+    let q = json_scan::skip_ws(&data, p + 1, n);
+    if q >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    if data[q] == 93 {
+        return Err(se(json_scan::SE_TRAILING_COMMA, q + 1));
+    }
+    Ok(q)
+}
+
+pub fn next_key(data: &[u8], pos: usize, first: bool) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let b = data[p];
+    if b == 125 {
+        return Ok(p);
+    }
+    if first {
+        if b == 34 {
+            return Ok(p);
+        }
+        return Err(se(json_scan::SE_KEY_MUST_BE_A_STRING, p + 1));
+    }
+    if b != 44 {
+        return Err(se(json_scan::SE_EXPECTED_OBJECT_COMMA_OR_END, p + 1));
+    }
+    let q = json_scan::skip_ws(&data, p + 1, n);
+    if q >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let c = data[q];
+    if c == 34 {
+        return Ok(q);
+    }
+    if c == 125 {
+        return Err(se(json_scan::SE_TRAILING_COMMA, q + 1));
+    }
+    Err(se(json_scan::SE_KEY_MUST_BE_A_STRING, q + 1))
+}
+
+pub fn string(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let mut fault = JsonError { kind: json_scan::ERR_NONE, offset: 0 };
+    let e = json_scan::serde_string_end(&data, pos, false, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    Ok(e)
+}
+
+pub fn colon(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    if data[p] != 58 {
+        return Err(se(json_scan::SE_EXPECTED_COLON, p + 1));
+    }
+    Ok(p + 1)
+}
+
+pub fn close_seq(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_LIST, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_LIST, n));
+    }
+    let b = data[p];
+    if b == 93 {
+        return Ok(p + 1);
+    }
+    if b == 44 {
+        let q = json_scan::skip_ws(&data, p + 1, n);
+        if q < n && data[q] == 93 {
+            return Err(se(json_scan::SE_TRAILING_COMMA, q + 1));
+        }
+        return Err(se(json_scan::SE_TRAILING_CHARACTERS, peek_at(n, q)));
+    }
+    Err(se(json_scan::SE_TRAILING_CHARACTERS, p + 1))
+}
+
+pub fn close_map(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let b = data[p];
+    if b == 125 {
+        return Ok(p + 1);
+    }
+    if b == 44 {
+        return Err(se(json_scan::SE_TRAILING_COMMA, p + 1));
+    }
+    Err(se(json_scan::SE_TRAILING_CHARACTERS, p + 1))
+}
+
+pub fn after_seq(data: &[u8], pos: usize) -> usize {
+    let n = data.len();
+    if pos > n {
+        return n;
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return n;
+    }
+    let b = data[p];
+    if b == 93 {
+        return p + 1;
+    }
+    if b == 44 {
+        let q = json_scan::skip_ws(&data, p + 1, n);
+        return q;
+    }
+    p
+}
+
+pub fn after_map(data: &[u8], pos: usize) -> usize {
+    let n = data.len();
+    if pos > n {
+        return n;
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return n;
+    }
+    if data[p] == 125 {
+        return p + 1;
+    }
+    p
+}
+
+pub fn end(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Ok(n);
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p < n {
+        return Err(se(json_scan::SE_TRAILING_CHARACTERS, p + 1));
+    }
+    Ok(n)
+}
+
+/// de.rs `parse_ident` for the rest `w` of a literal whose first byte, at
+/// `pos`, was consumed.
+fn ident(data: &[u8], pos: usize, w: &[u8]) -> Result<usize, JsonError>
+    requires pos < data.len()
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len()
+{
+    let n = data.len();
+    let mut i = pos + 1;
+    let mut k: usize = 0;
+    while k < w.len()
+        invariant k <= w.len() && pos < i && i <= n && n == data.len()
+        decreases w.len() - k
+    {
+        if i >= n {
+            return Err(se(json_scan::SE_EOF_VALUE, n));
+        }
+        if data[i] != w[k] {
+            return Err(se(json_scan::SE_EXPECTED_IDENT, i + 1));
+        }
+        i += 1;
+        k += 1;
+    }
+    Ok(i)
+}
+
+pub fn literal(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let b = data[pos];
+    if b == 110 {
+        let r = ident(&data, pos, b"ull");
+        return r;
+    }
+    if b == 116 {
+        let r = ident(&data, pos, b"rue");
+        return r;
+    }
+    if b == 102 {
+        let r = ident(&data, pos, b"alse");
+        return r;
+    }
+    Err(se(json_scan::SE_EXPECTED_IDENT, pos + 1))
+}
+
+/// `f64_from_parts` at serde index `at`: NumberOutOfRange there, or `at`
+/// with the value in `bits`. The exponent saturates to i32, as de.rs
+/// `saturating_add`/`saturating_sub` do.
+fn float_at(positive: bool, sig: u64, exponent: i64, at: usize, bits: &mut u64) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) == at
+{
+    let mut e = exponent;
+    if e > I32_MAX {
+        e = I32_MAX;
+    }
+    if e < I32_MIN {
+        e = I32_MIN;
+    }
+    let f = json_float::from_parts(positive, sig, e as i32);
+    if f == json_float::OUT_OF_RANGE {
+        return Err(se(json_scan::SE_NUMBER_OUT_OF_RANGE, at));
+    }
+    bits = f;
+    Ok(at)
+}
+
+/// The exponent digits from `j` (de.rs `parse_exponent` after the sign):
+/// 0 with their end in `at` and their value in `exp`; when the value passes
+/// i32::MAX, `exp` is `I32_MAX + 1` and `at` is just after the digit that
+/// made it pass (where serde raises NumberOutOfRange). Otherwise serde's
+/// error code, with its index in `at`.
+fn exponent_digits(data: &[u8], j: usize, exp: &mut i64, at: &mut usize) -> u8
+    requires j <= data.len()
+    ensures result == 0 ==> j < at && at <= data.len() && 0 <= exp && exp <= I32_MAX + 1
+{
+    let n = data.len();
+    if j >= n {
+        at = n;
+        return json_scan::SE_EOF_VALUE;
+    }
+    let c = data[j];
+    let mut k = j + 1;
+    if c < 48 || c > 57 {
+        at = k;
+        return json_scan::SE_INVALID_NUMBER;
+    }
+    let mut v: i64 = (c - 48) as i64;
+    while k < n
+        invariant j < k && k <= n && n == data.len() && 0 <= v && v <= I32_MAX
+        decreases n - k
+    {
+        let b = data[k];
+        if b < 48 || b > 57 {
+            break;
+        }
+        let d = (b - 48) as i64;
+        k += 1;
+        if v >= EXP_CAP && (v > EXP_CAP || d > 7) {
+            exp = I32_MAX + 1;
+            at = k;
+            return 0;
+        }
+        v = v * 10 + d;
+    }
+    exp = v;
+    at = k;
+    0
+}
+
+/// de.rs `parse_exponent` (and `parse_exponent_overflow`) at the `e` at `i`:
+/// the end of the number, its f64 in `bits`.
+fn exponent_part(data: &[u8], i: usize, positive: bool, sig: u64, starting: i64, bits: &mut u64) -> Result<usize, JsonError>
+    requires i < data.len() && data.len() <= 2147483647
+    requires -4294967296 <= starting && starting <= 4294967296
+    ensures is_ok(result) ==> i < unwrap_spec(result) && unwrap_spec(result) <= data.len()
+{
+    let n = data.len();
+    let mut j = i + 1;
+    let mut negative_exp = false;
+    if j < n {
+        let sign = data[j];
+        if sign == 43 {
+            j += 1;
+        } else if sign == 45 {
+            j += 1;
+            negative_exp = true;
+        }
+    }
+    let mut exp: i64 = 0;
+    let mut e: usize = j;
+    let code = exponent_digits(&data, j, &mut exp, &mut e);
+    if code != 0 {
+        return Err(se(code, e));
+    }
+    if exp > I32_MAX {
+        if sig != 0 && !negative_exp {
+            return Err(se(json_scan::SE_NUMBER_OUT_OF_RANGE, e));
+        }
+        let k = digits_to(&data, e, n);
+        let z = zero_bits(positive);
+        bits = z;
+        return Ok(k);
+    }
+    let mut total = starting + exp;
+    if negative_exp {
+        total = starting - exp;
+    }
+    let f = float_at(positive, sig, total, e, &mut bits);
+    f
+}
+
+/// The bits of 0.0 or -0.0.
+fn zero_bits(positive: bool) -> u64 {
+    if positive {
+        return 0;
+    }
+    json_float::SIGN_BIT
+}
+
+/// de.rs `parse_decimal` (and `parse_decimal_overflow`) at the `.` at `i`.
+fn decimal_part(data: &[u8], i: usize, positive: bool, sig: u64, before: i64, bits: &mut u64) -> Result<usize, JsonError>
+    requires i < data.len() && data.len() <= 2147483647
+    requires 0 <= before && before <= 2147483647
+    ensures is_ok(result) ==> i < unwrap_spec(result) && unwrap_spec(result) <= data.len()
+{
+    let n = data.len();
+    let mut j = i + 1;
+    let mut s = sig;
+    let mut over = false;
+    while j < n
+        invariant i < j && j <= n && n == data.len()
+        decreases n - j
+    {
+        let b = data[j];
+        if !is_digit(b) {
+            break;
+        }
+        let d = (b - 48) as u64;
+        if s >= SIG_CAP && (s > SIG_CAP || d > 5) {
+            over = true;
+            break;
+        }
+        j += 1;
+        s = s * 10 + d;
+    }
+    let taken = (j - i - 1) as i64;
+    let mut k = j;
+    if over {
+        k = digits_to(&data, j, n);
+    } else if j == i + 1 {
+        if j < n {
+            return Err(se(json_scan::SE_INVALID_NUMBER, j + 1));
+        }
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    if k < n && (data[k] == 101 || data[k] == 69) {
+        let r = exponent_part(&data, k, positive, s, before - taken, &mut bits);
+        return r;
+    }
+    let r = float_at(positive, s, before - taken, k, &mut bits);
+    r
+}
+
+/// de.rs `parse_long_integer`, from the digit at `i` that no longer fits.
+fn long_integer(data: &[u8], i: usize, positive: bool, sig: u64, bits: &mut u64) -> Result<usize, JsonError>
+    requires i <= data.len() && data.len() <= 2147483647
+    ensures is_ok(result) ==> i <= unwrap_spec(result) && unwrap_spec(result) <= data.len()
+{
+    let n = data.len();
+    let k = digits_to(&data, i, n);
+    let dropped = (k - i) as i64;
+    if k < n && data[k] == 46 {
+        let r = decimal_part(&data, k, positive, sig, dropped, &mut bits);
+        return r;
+    }
+    if k < n && (data[k] == 101 || data[k] == 69) {
+        let r = exponent_part(&data, k, positive, sig, dropped, &mut bits);
+        return r;
+    }
+    let r = float_at(positive, sig, dropped, k, &mut bits);
+    r
+}
+
+/// The float token `[start, e)` for the end `e` a float reader returned.
+fn float_token(r: Result<usize, JsonError>, bits: u64, start: usize, floor: usize, limit: usize) -> Result<Unexpected, JsonError>
+    requires is_ok(r) ==> floor < unwrap_spec(r) && unwrap_spec(r) <= limit
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == start && floor < unwrap_spec(result).end
+            && unwrap_spec(result).end <= limit
+{
+    let e = match r {
+        Ok(e) => e,
+        Err(f) => {
+            return Err(f);
+        },
+    };
+    let t = token(json_message::UNEXPECTED_FLOAT, bits, start, e);
+    t
+}
+
+pub fn number(data: &[u8], pos: usize) -> Result<Unexpected, JsonError> {
+    let n = data.len();
+    if n > MAX_INPUT {
+        return Err(se(json_scan::ERR_SIZE, 0));
+    }
+    if pos >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let mut i = pos;
+    let mut positive = true;
+    if data[i] == 45 {
+        positive = false;
+        i += 1;
+    }
+    if i >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let c = data[i];
+    i += 1;
+    let mut sig: u64 = 0;
+    let mut long = false;
+    if c == 48 {
+        if i < n && is_digit(data[i]) {
+            return Err(se(json_scan::SE_INVALID_NUMBER, peek_at(n, i)));
+        }
+    } else if c >= 49 && c <= 57 {
+        sig = (c - 48) as u64;
+        while i < n
+            invariant pos < i && i <= n && n == data.len() && n <= MAX_INPUT
+            decreases n - i
+        {
+            let b = data[i];
+            if !is_digit(b) {
+                break;
+            }
+            let d = (b - 48) as u64;
+            if sig >= SIG_CAP && (sig > SIG_CAP || d > 5) {
+                long = true;
+                break;
+            }
+            i += 1;
+            sig = sig * 10 + d;
+        }
+    } else {
+        return Err(se(json_scan::SE_INVALID_NUMBER, i));
+    }
+    let mut bits: u64 = 0;
+    if long {
+        let r = long_integer(&data, i, positive, sig, &mut bits);
+        let t = float_token(r, bits, pos, pos, n);
+        return t;
+    }
+    if i < n && data[i] == 46 {
+        let r = decimal_part(&data, i, positive, sig, 0, &mut bits);
+        let t = float_token(r, bits, pos, pos, n);
+        return t;
+    }
+    if i < n && (data[i] == 101 || data[i] == 69) {
+        let r = exponent_part(&data, i, positive, sig, 0, &mut bits);
+        let t = float_token(r, bits, pos, pos, n);
+        return t;
+    }
+    if positive {
+        let r = token(json_message::UNEXPECTED_UNSIGNED, sig, pos, i);
+        return r;
+    }
+    if sig == 0 {
+        let r = token(json_message::UNEXPECTED_FLOAT, json_float::SIGN_BIT, pos, i);
+        return r;
+    }
+    if sig <= 9223372036854775808 {
+        let m = 0u64 -% sig;
+        let r = token(json_message::UNEXPECTED_SIGNED, m, pos, i);
+        return r;
+    }
+    let r = float_at(false, sig, 0, i, &mut bits);
+    let t = float_token(r, bits, pos, pos, n);
+    t
+}
+
+/// de.rs `parse_any_number` with `arbitrary_precision`: `scan_integer`, then
+/// the text as u64 (positive) or i64 (negative; `-0` is 0), else "number".
+fn any_number(data: &[u8], pos: usize) -> Result<Unexpected, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == pos && pos < unwrap_spec(result).end
+            && unwrap_spec(result).end <= data.len()
+{
+    let n = data.len();
+    let mut fault = JsonError { kind: json_scan::ERR_NONE, offset: 0 };
+    let e = json_scan::serde_number_end(&data, pos, false, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    if e > n || pos >= e {
+        return Err(se(json_scan::SE_INVALID_NUMBER, n));
+    }
+    let mut i = pos;
+    let negative = data[pos] == 45;
+    if negative {
+        i += 1;
+    }
+    let mut v: u128 = 0;
+    let mut fits = true;
+    while i < e
+        invariant pos <= i && i <= e && e <= data.len() && v <= 18446744073709551616
+            && (fits ==> v <= 18446744073709551615)
+        decreases e - i
+    {
+        let b = data[i];
+        if !is_digit(b) {
+            fits = false;
+            break;
+        }
+        v = v * 10 + ((b - 48) as u128);
+        if v > 18446744073709551615 {
+            fits = false;
+            v = 18446744073709551616;
+            break;
+        }
+        i += 1;
+    }
+    if fits && !negative {
+        let r = token(json_message::UNEXPECTED_UNSIGNED, v as u64, pos, e);
+        return r;
+    }
+    if fits && negative && v <= 9223372036854775808 {
+        let bits = 0u64 -% (v as u64);
+        let r = token(json_message::UNEXPECTED_SIGNED, bits, pos, e);
+        return r;
+    }
+    let r = token(json_message::UNEXPECTED_NUMBER, 0, pos, e);
+    return r;
+}
+
+pub fn invalid_type(data: &[u8], pos: usize, arbitrary: bool) -> Result<Unexpected, JsonError> {
+    let n = data.len();
+    if pos >= n {
+        return Err(se(json_scan::SE_EXPECTED_VALUE, n));
+    }
+    let b = data[pos];
+    if b == 110 || b == 116 || b == 102 {
+        let r = literal(&data, pos);
+        let end = match r {
+            Ok(end) => end,
+            Err(f) => {
+                return Err(f);
+            },
+        };
+        let mut kind = json_message::UNEXPECTED_BOOL;
+        let mut bits: u64 = 0;
+        if b == 110 {
+            kind = json_message::UNEXPECTED_UNIT;
+        } else if b == 116 {
+            bits = 1;
+        }
+        let r = token(kind, bits, pos, end);
+        return r;
+    }
+    if b == 45 || is_digit(b) {
+        if arbitrary {
+            let r = any_number(&data, pos);
+            return r;
+        }
+        let r = number(&data, pos);
+        return r;
+    }
+    if b == 34 {
+        let r = string(&data, pos);
+        let end = match r {
+            Ok(end) => end,
+            Err(f) => {
+                return Err(f);
+            },
+        };
+        let r = token(json_message::UNEXPECTED_STR, 0, pos, end);
+        return r;
+    }
+    if b == 91 {
+        let r = token(json_message::UNEXPECTED_SEQ, 0, pos, pos);
+        return r;
+    }
+    if b == 123 {
+        let r = token(json_message::UNEXPECTED_MAP, 0, pos, pos);
+        return r;
+    }
+    Err(se(json_scan::SE_EXPECTED_VALUE, pos + 1))
+}
+
+pub fn visit_unsigned(u: Unexpected, max: u64) -> u8 {
+    if u.kind == json_message::UNEXPECTED_UNSIGNED {
+        if u.bits <= max {
+            return VISIT_OK;
+        }
+        return VISIT_INVALID_VALUE;
+    }
+    if u.kind == json_message::UNEXPECTED_SIGNED {
+        if u.bits <= max && u.bits < 9223372036854775808 {
+            return VISIT_OK;
+        }
+        return VISIT_INVALID_VALUE;
+    }
+    VISIT_INVALID_TYPE
+}
+
+pub fn visit_signed(u: Unexpected, min: i64, max: i64) -> u8 {
+    if u.kind == json_message::UNEXPECTED_UNSIGNED {
+        if max >= 0 && u.bits <= (max as u64) {
+            return VISIT_OK;
+        }
+        return VISIT_INVALID_VALUE;
+    }
+    if u.kind == json_message::UNEXPECTED_SIGNED {
+        let v = u.bits as% i64;
+        if min <= v && v <= max {
+            return VISIT_OK;
+        }
+        return VISIT_INVALID_VALUE;
+    }
+    VISIT_INVALID_TYPE
+}
+
+pub fn float_bits(u: Unexpected) -> u64 {
+    if u.kind == json_message::UNEXPECTED_UNSIGNED {
+        let f = json_float::from_parts(true, u.bits, 0);
+        return f;
+    }
+    if u.kind == json_message::UNEXPECTED_SIGNED {
+        if u.bits < 9223372036854775808 {
+            let f = json_float::from_parts(true, u.bits, 0);
+            return f;
+        }
+        let m = 0u64 -% u.bits;
+        let f = json_float::from_parts(false, m, 0);
+        return f;
+    }
+    u.bits
+}
+
+/// de.rs `scan_integer128` from `p`: the end of the digits, with their
+/// value in `value` capped at `cap + 1` (the caller refuses a value above
+/// `cap` with NumberOutOfRange after the digits: `buf.parse()` failing), or
+/// serde's syntax error.
+fn integer128(data: &[u8], p: usize, cap: u128, value: &mut u128) -> Result<usize, JsonError>
+    requires 9 <= cap && cap < 340282366920938463463374607431768211455u128
+    ensures is_ok(result) ==> p < unwrap_spec(result) && unwrap_spec(result) <= data.len() && value <= cap + 1
+{
+    let n = data.len();
+    if p >= n {
+        return Err(se(json_scan::SE_INVALID_NUMBER, n));
+    }
+    let c = data[p];
+    let mut i = p + 1;
+    if c == 48 {
+        if i < n && is_digit(data[i]) {
+            return Err(se(json_scan::SE_INVALID_NUMBER, peek_at(n, i)));
+        }
+        value = 0;
+        return Ok(i);
+    }
+    if c < 49 || c > 57 {
+        return Err(se(json_scan::SE_INVALID_NUMBER, i));
+    }
+    let mut v: u128 = (c - 48) as u128;
+    while i < n
+        invariant p < i && i <= n && n == data.len() && v <= cap + 1
+        decreases n - i
+    {
+        let b = data[i];
+        if b < 48 || b > 57 {
+            break;
+        }
+        let d = (b - 48) as u128;
+        i += 1;
+        if v <= cap {
+            if v > U128_CAP || (v == U128_CAP && d > 5) {
+                v = cap + 1;
+            } else {
+                let t = v * 10 + d;
+                if t > cap {
+                    v = cap + 1;
+                } else {
+                    v = t;
+                }
+            }
+        }
+    }
+    value = v;
+    Ok(i)
+}
+
+pub fn u128_value(data: &[u8], pos: &mut usize) -> Result<u128, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    if data[p] == 45 {
+        return Err(se(json_scan::SE_NUMBER_OUT_OF_RANGE, p + 1));
+    }
+    let mut v: u128 = 0;
+    let r = integer128(&data, p, 340282366920938463463374607431768211454u128, &mut v);
+    let e = match r {
+        Ok(e) => e,
+        Err(f) => {
+            return Err(f);
+        },
+    };
+    if v <= 340282366920938463463374607431768211454u128 {
+        pos = e;
+        return Ok(v);
+    }
+    if !is_u128_max(&data, p, e) {
+        return Err(se(json_scan::SE_NUMBER_OUT_OF_RANGE, e));
+    }
+    pos = e;
+    Ok(340282366920938463463374607431768211455u128)
+}
+
+/// Whether `data[from..to]` is the text `w`.
+fn same_text(data: &[u8], from: usize, to: usize, w: &[u8]) -> bool
+    ensures result ==> from + w.len() == to && to <= data.len()
+{
+    if to > data.len() || from > to || to - from != w.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < w.len()
+        invariant k <= w.len() && from + w.len() == to && to <= data.len()
+        decreases w.len() - k
+    {
+        if data[from + k] != w[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether `data[from..to]` is the decimal text of `u128::MAX`.
+fn is_u128_max(data: &[u8], from: usize, to: usize) -> bool
+    ensures result ==> from < to && to <= data.len()
+{
+    let r = same_text(&data, from, to, b"340282366920938463463374607431768211455");
+    r
+}
+
+/// The i128 of magnitude `v` (at most 2^127), negated when `negative`.
+fn signed128(v: u128, negative: bool) -> i128
+    requires v <= 170141183460469231731687303715884105728u128
+    requires !negative ==> v < 170141183460469231731687303715884105728u128
+{
+    if v == 170141183460469231731687303715884105728u128 {
+        return i128::MIN;
+    }
+    let m = v as i128;
+    if negative {
+        return 0 - m;
+    }
+    m
+}
+
+pub fn i128_value(data: &[u8], pos: &mut usize) -> Result<i128, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let mut p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let negative = data[p] == 45;
+    if negative {
+        p += 1;
+    }
+    let bound: u128 = 170141183460469231731687303715884105728u128;
+    let mut v: u128 = 0;
+    let r = integer128(&data, p, bound, &mut v);
+    let e = match r {
+        Ok(e) => e,
+        Err(f) => {
+            return Err(f);
+        },
+    };
+    if v > bound || (!negative && v == bound) {
+        return Err(se(json_scan::SE_NUMBER_OUT_OF_RANGE, e));
+    }
+    pos = e;
+    let out = signed128(v, negative);
+    Ok(out)
+}
+
+pub fn value_end(data: &[u8], pos: usize, room: usize) -> Result<usize, JsonError> {
+    let mut fault = JsonError { kind: json_scan::ERR_NONE, offset: 0 };
+    let e = json_scan::serde_value_end(&data, pos, room, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    Ok(e)
+}
+
+pub fn ignore(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let mut fault = JsonError { kind: json_scan::ERR_NONE, offset: 0 };
+    let e = json_scan::ignore_end(&data, pos, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    Ok(e)
+}
+
+pub fn raw_end(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    let mut fault = JsonError { kind: json_scan::ERR_NONE, offset: 0 };
+    let e = json_scan::ignore_end(&data, p, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    if e > n || p > e {
+        return Err(se(json_scan::SE_EOF_VALUE, n));
+    }
+    if !json_scan::utf8_valid(&data[p..e]) {
+        return Err(se(json_scan::SE_INVALID_UNICODE, e));
+    }
+    Ok(e)
+}
+
+pub fn variant_key(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let b = data[p];
+    if b == 34 {
+        return Ok(p);
+    }
+    if b == 125 {
+        return Err(se(json_scan::SE_EXPECTED_VALUE, p + 1));
+    }
+    Err(se(json_scan::SE_KEY_MUST_BE_A_STRING, p + 1))
+}
+
+pub fn close_enum(data: &[u8], pos: usize) -> Result<usize, JsonError> {
+    let n = data.len();
+    if pos > n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    let p = json_scan::skip_ws(&data, pos, n);
+    if p >= n {
+        return Err(se(json_scan::SE_EOF_OBJECT, n));
+    }
+    if data[p] == 125 {
+        return Ok(p + 1);
+    }
+    Err(se(json_scan::SE_EXPECTED_VALUE, p))
+}

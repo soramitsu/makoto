@@ -5,8 +5,10 @@
 //
 // Prints `PORT p`. The case is chosen by the request: field 1 of the request message
 // (request_json, batch_json, idempotency key; for Get the id, field 2; for capacity
-// admission the JSON member `batch.case`). Standard input: `reset` clears the per-case
-// call counters, `stats` prints `STATS {json}`, `quit` exits.
+// admission the JSON member `batch.case`; a ReadSnapshot whose request_json is JSON is a
+// point read and the document id picks the case). Standard input: `reset` clears the
+// per-case call counters, `stats` prints `STATS {json}`, `mark KEY` clears one key's arrival
+// times, `token T` makes T the bearer that is accepted from then on, `quit` exits.
 'use strict';
 const http2 = require('http2');
 const fs = require('fs');
@@ -15,9 +17,29 @@ const readline = require('readline');
 
 const dir = process.argv[2];
 const pem = (f) => fs.readFileSync(path.join(dir, f));
-const TOKEN = 'Bearer conformance-token';
+let TOKEN = 'Bearer conformance-token';
 const CONTRACT = 'kasumi.write-receipt.v1';
-const stats = { calls: {}, bad_auth: 0, timeouts: {} };
+const stats = { calls: {}, bad_auth: 0, timeouts: {}, arrivals: {} };
+
+// grpc-timeout ("<digits><unit>") in milliseconds, or null when absent or malformed.
+function timeoutMs(v) {
+  const m = /^([0-9]{1,8})([HMSmun])$/.exec(v || '');
+  if (!m) return null;
+  const scale = { H: 3600000, M: 60000, S: 1000, m: 1, u: 0.001, n: 0.000001 }[m[2]];
+  return Number(m[1]) * scale;
+}
+
+// When each attempt of a key arrived and the smallest grpc-timeout it carried, so that the
+// harness can show that no attempt of a retry loop starts after the loop's deadline.
+function arrive(key, headers) {
+  const now = Date.now();
+  const a = stats.arrivals[key] || (stats.arrivals[key] = { first: now, last: now, n: 0, min_timeout_ms: null, untimed: 0 });
+  a.last = now;
+  a.n++;
+  const t = timeoutMs(headers['grpc-timeout']);
+  if (t === null) a.untimed++;
+  else if (a.min_timeout_ms === null || t < a.min_timeout_ms) a.min_timeout_ms = t;
+}
 
 // ---- protobuf writing
 function varint(n) {
@@ -88,10 +110,44 @@ function count(name) {
   return stats.calls[name];
 }
 
+// A point read: the reply `kc_snapshot::point_reply` checks, whole or with one thing wrong.
+const INCARNATION = '00000000-0000-0000-0000-000000000002';
+function point(stream, text) {
+  let q;
+  try { q = JSON.parse(text); } catch (e) { return status(stream, 3, 'INVALID_ARGUMENT'); }
+  const id = q.documents && q.documents[0] && q.documents[0].id;
+  // serde_json's form of the request, byte for byte.
+  const want = JSON.stringify({ documents: [{ collection: 'c', id }], queries: [], time_bounds: null });
+  if (text !== want) { stats.bad_point = (stats.bad_point || 0) + 1; return status(stream, 3, 'INVALID_ARGUMENT'); }
+  const n = count('point:' + id);
+  const doc = { body: { a: 1 }, id, version: 5 };
+  const r = { collection_epochs: {}, documents: [{ document: doc, key: { collection: 'c', id } }], incarnation: INCARNATION,
+    policy_epoch: 3, queries: [], revision: 10, schema_epoch: 4, trusted_leader_time_ms: null };
+  switch (id) {
+    case 'doc': break;
+    case 'none': r.documents[0].document = null; break;
+    case 'otherkey': r.documents[0].key.id = 'zzz'; break;
+    case 'otherid': doc.id = 'zzz'; break;
+    case 'newer': doc.version = 11; break;
+    case 'version0': doc.version = 0; break;
+    case 'otherinc': r.incarnation = '00000000-0000-0000-0000-000000000003'; break;
+    case 'unknown': r.extra = 1; break;
+    case 'leadertime': r.trusted_leader_time_ms = 5; break;
+    case 'two': r.documents.push(r.documents[0]); break;
+    case 'nodocs': r.documents = []; break;
+    case 'cap1': if (n <= 1) return capacity(stream); break;
+    case 'deep': doc.body = JSON.parse('['.repeat(70) + ']'.repeat(70)); if (n > 1) return status(stream, 14, 'UNAVAILABLE'); break;
+    default: return status(stream, 12, null);
+  }
+  return reply(stream, bytesField(1, JSON.stringify(r)));
+}
+
 const handlers = {
-  ReadSnapshot(stream, req) {
+  ReadSnapshot(stream, req, headers) {
     const c = field(req, 1).toString();
+    if (c.startsWith('{')) return point(stream, c);
     const n = count('snap:' + c);
+    arrive('snap:' + c, headers);
     const json = (s) => reply(stream, bytesField(1, s));
     switch (c) {
       case 'ok': return json('{"revision":1}');
@@ -231,5 +287,7 @@ server.listen(0, '127.0.0.1', () => console.log('PORT ' + server.address().port)
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (line === 'reset') { stats.calls = {}; console.log('RESET'); }
   if (line === 'stats') console.log('STATS ' + JSON.stringify(stats));
+  if (line.startsWith('mark ')) { delete stats.arrivals[line.slice(5)]; console.log('MARKED'); }
+  if (line.startsWith('token ')) { TOKEN = 'Bearer ' + line.slice(6); console.log('TOKEN'); }
   if (line === 'quit') process.exit(0);
 }).on('close', () => process.exit(0));

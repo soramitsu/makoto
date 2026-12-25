@@ -1,0 +1,236 @@
+// serde_json 1.0.151's deserializer as a service decoder drives it: the
+// steps of de.rs that a derived `Deserialize` calls, each with serde's error
+// code and position, so a hand-written decoder can follow serde's order
+// without scanning the body twice (NOTES.md "Error positions", rule S2).
+//
+// Positions: every `pos` argument and every `usize` result is serde's
+// `SliceRead` index into the whole body `data`; a `JsonError` carries a
+// `json_scan::SE_` code and serde's index of the error (the "line L column C"
+// that `json_message::put_position` prints). A data error the caller raises
+// itself (missing, unknown or duplicate field, an invalid type or value) has
+// no code here: the caller writes its text with `json_message` and positions
+// it with the index the matching rule in NOTES.md names (`after_map`,
+// `after_seq`, `Unexpected.end`).
+//
+// `arbitrary_precision`: all four Rust services build serde_json with it
+// (NOTES.md "Which wording is mine"); it changes only `invalid_type`, which
+// takes the choice as an argument. `float_roundtrip` is off in all of them;
+// `number` is the conversion without it.
+
+use json_scan::JsonError;
+
+/// Inputs longer than this are refused by `number` (`ERR_SIZE`), so that
+/// decimal exponents stay inside i32 as serde's do.
+pub const MAX_INPUT: usize = 2147483647;
+
+/// `visit_unsigned` / `visit_signed` results: serde_core's primitive
+/// visitors accept the number, or fail with "invalid type" (a float) or
+/// "invalid value" (an integer out of the type's range).
+pub const VISIT_OK: u8 = 0;
+pub const VISIT_INVALID_TYPE: u8 = 1;
+pub const VISIT_INVALID_VALUE: u8 = 2;
+
+/// What serde saw where a value of another type was expected, or a parsed
+/// number: `kind` is a `json_message::UNEXPECTED_` kind, `bits` its payload
+/// (as `json_message::put_unexpected` takes it), `[start, end)` the token
+/// (for a string the quotes included: decode it with `json_read::string`).
+/// `end` is serde's index for the error (`fix_position` after the token); for
+/// an array or object nothing is consumed and `end == start`.
+#[derive(Copy)]
+pub struct Unexpected {
+    pub kind: u8,
+    pub bits: u64,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `peek_error(code)` for the byte at `pos`: serde's index `pos + 1`, capped
+/// at the length.
+pub fn peek_error(data: &[u8], pos: usize, code: u8) -> JsonError
+    ensures result.kind == code && result.offset <= data.len();
+
+/// de.rs `parse_whitespace` before a value: the index of the next byte, or
+/// EofWhileParsingValue.
+pub fn peek(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos <= unwrap_spec(result) && unwrap_spec(result) < data.len();
+
+/// `check_recursion!` and `eat_char` at the `[` or `{` at `pos`. `room` is
+/// the number of containers that may still open: `json_scan::SERDE_DEPTH`
+/// for the root container, one less for each enclosing one.
+pub fn open(data: &[u8], pos: usize, room: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) == pos + 1 && unwrap_spec(result) <= data.len();
+
+/// `SeqAccess::has_next_element`: the index of the next element, or of the
+/// `]` that ends the array (the caller tests `data[result] == b']'`).
+pub fn next_element(data: &[u8], pos: usize, first: bool) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos <= unwrap_spec(result) && unwrap_spec(result) < data.len();
+
+/// `MapAccess::has_next_key`: the index of the next key's quote, or of the
+/// `}` that ends the object.
+pub fn next_key(data: &[u8], pos: usize, first: bool) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos <= unwrap_spec(result) && unwrap_spec(result) < data.len();
+
+/// read.rs `parse_str` for the string whose quote is at `pos` (keys, string
+/// fields): the index after its closing quote.
+pub fn string(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// de.rs `parse_object_colon`: the index after the `:`.
+pub fn colon(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// de.rs `end_seq`: the index after the `]`.
+pub fn close_seq(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// de.rs `end_map`: the index after the `}`.
+pub fn close_map(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// Where serde's index stands after `end_seq` ran, whatever it returned: the
+/// position of a data error the sequence visitor raised (`fix_position`).
+pub fn after_seq(data: &[u8], pos: usize) -> usize
+    ensures result <= data.len();
+
+/// The same after `end_map`: the position of a missing, unknown or
+/// duplicate field error.
+pub fn after_map(data: &[u8], pos: usize) -> usize
+    ensures result <= data.len();
+
+/// `Deserializer::end`: only whitespace may follow the root value.
+pub fn end(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) == data.len();
+
+/// The literal `null`, `true` or `false` whose first byte is at `pos`
+/// (`eat_char` then `parse_ident`): the index after it.
+pub fn literal(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// de.rs `deserialize_number` / `parse_integer` from the `-` or digit at
+/// `pos`, without `float_roundtrip`: `UNEXPECTED_UNSIGNED` (u64),
+/// `UNEXPECTED_SIGNED` (a negative i64) or `UNEXPECTED_FLOAT` (f64 bits:
+/// fractions, exponents, integers beyond u64, negatives beyond i64, and `-0`,
+/// which is -0.0). A typed integer field takes it through `visit_unsigned` /
+/// `visit_signed`; an f64 field through `float_bits`. Errors: InvalidNumber,
+/// EofWhileParsingValue, NumberOutOfRange, at serde's indices.
+pub fn number(data: &[u8], pos: usize) -> Result<Unexpected, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == pos && pos < unwrap_spec(result).end
+            && unwrap_spec(result).end <= data.len();
+
+/// de.rs `peek_invalid_type` at `pos`: what serde reports when the value
+/// there does not have the type asked for. It parses a literal, number or
+/// string token (a syntax error inside it wins, as in serde); `[` and `{` are
+/// not consumed. `arbitrary` is `arbitrary_precision`: with it a float or an
+/// integer beyond u64/i64 is `UNEXPECTED_NUMBER` ("number") and never fails
+/// a range check; without it numbers go through `number`.
+pub fn invalid_type(data: &[u8], pos: usize, arbitrary: bool) -> Result<Unexpected, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == pos && pos <= unwrap_spec(result).end
+            && unwrap_spec(result).end <= data.len();
+
+/// serde_core's visitor for an unsigned field whose maximum is `max`
+/// (u8 255 ... u64 u64::MAX).
+pub fn visit_unsigned(u: Unexpected, max: u64) -> u8
+    ensures result <= 2
+    ensures u.kind == json_message::UNEXPECTED_FLOAT ==> result == VISIT_INVALID_TYPE
+    ensures u.kind == json_message::UNEXPECTED_UNSIGNED && u.bits <= max ==> result == VISIT_OK;
+
+/// serde_core's visitor for a signed field with range `[min, max]`.
+pub fn visit_signed(u: Unexpected, min: i64, max: i64) -> u8
+    ensures result <= 2
+    ensures u.kind != json_message::UNEXPECTED_UNSIGNED && u.kind != json_message::UNEXPECTED_SIGNED
+        ==> result == VISIT_INVALID_TYPE;
+
+/// The f64 an f64 field gets from `number`'s result (`visit_u64`/`visit_i64`
+/// convert with `as f64`).
+pub fn float_bits(u: Unexpected) -> u64
+    ensures u.kind == json_message::UNEXPECTED_FLOAT ==> result == u.bits;
+
+/// de.rs `do_deserialize_u128` after the whitespace at `pos`: any minus is
+/// NumberOutOfRange at it; only the integer digits are read (a fraction is
+/// left for the enclosing value to refuse). `pos` moves past the digits.
+pub fn u128_value(data: &[u8], pos: &mut usize) -> Result<u128, JsonError>
+    ensures is_ok(result) ==> old(pos) < pos && pos <= data.len();
+
+/// de.rs `do_deserialize_i128`: `-0` is 0.
+pub fn i128_value(data: &[u8], pos: &mut usize) -> Result<i128, JsonError>
+    ensures is_ok(result) ==> old(pos) < pos && pos <= data.len();
+
+/// A `serde_json::Value` field after the whitespace at `pos`
+/// (`json_scan::serde_value_end`; `room` as for `open`).
+pub fn value_end(data: &[u8], pos: usize, room: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// A value serde skips (`IgnoredAny`; an unknown field without
+/// `deny_unknown_fields`): `json_scan::ignore_end`.
+pub fn ignore(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    uses alloc
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// A `Box<RawValue>` field (`deserialize_raw_value`): `ignore_value`, then
+/// the captured text must be UTF-8, else InvalidUnicodeCodePoint after it.
+pub fn raw_end(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    uses alloc
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+/// `VariantAccess::variant_seed` after the `{` of an externally tagged enum:
+/// the index of the variant name's quote.
+pub fn variant_key(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos <= unwrap_spec(result) && unwrap_spec(result) < data.len();
+
+/// The `}` after an enum variant's content (de.rs `deserialize_enum`; note
+/// serde reports ExpectedSomeValue with `error`, at the byte, not after it).
+pub fn close_enum(data: &[u8], pos: usize) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> pos < unwrap_spec(result) && unwrap_spec(result) <= data.len();
+
+example peek_error(b"ab", 1, 52) == JsonError { kind: 52, offset: 2 };
+example peek_error(b"ab", 1, 52) != JsonError { kind: 51, offset: 2 };
+example peek(b"  x", 0) == Ok(2);
+example peek(b" x", 0) != Ok(2);
+example open(b"[1]", 0, 127) == Ok(1);
+example open(b"[1]", 0, 127) != Ok(2);
+example next_element(b"[1 ,2]", 2, false) == Ok(4);
+example next_element(b"[]", 1, true) != Ok(2);
+example next_key(b"{\"a\":1}", 1, true) == Ok(1);
+example next_key(b"{}", 1, true) != Ok(2);
+example string(b"\"ab\" ", 0) == Ok(4);
+example string(b"\"ab\"", 0) != Ok(5);
+example colon(b"\"a\" : 1", 3) == Ok(5);
+example colon(b":", 0) != Ok(2);
+example close_seq(b"[1 ]", 2) == Ok(4);
+example close_seq(b"]", 0) != Ok(2);
+example close_map(b"{} ", 1) == Ok(2);
+example close_map(b"}", 0) != Ok(2);
+example after_seq(b"[1, ]", 2) == 4;
+example after_seq(b"]", 0) != 2;
+example after_map(b"{\"a\" :1}", 4) == 5;
+example after_map(b"}", 0) != 2;
+example end(b"1 ", 1) == Ok(2);
+example end(b"1 ", 1) != Ok(1);
+example literal(b"true,", 0) == Ok(4);
+example literal(b"null", 0) != Ok(5);
+example number(b"-0", 0) == Ok(Unexpected { kind: 4, bits: 9223372036854775808, start: 0, end: 2 });
+example number(b"12", 0) != Ok(Unexpected { kind: 2, bits: 12, start: 0, end: 3 });
+example invalid_type(b"[1]", 0, true) == Ok(Unexpected { kind: 7, bits: 0, start: 0, end: 0 });
+example invalid_type(b"[1]", 0, true) != Ok(Unexpected { kind: 7, bits: 0, start: 1, end: 1 });
+example visit_unsigned(Unexpected { kind: 2, bits: 300, start: 0, end: 3 }, 255) == 2;
+example visit_unsigned(Unexpected { kind: 4, bits: 0, start: 0, end: 1 }, 255) != 0;
+example visit_signed(Unexpected { kind: 3, bits: 18446744073709551615, start: 0, end: 2 }, -128, 127) == 0;
+example visit_signed(Unexpected { kind: 4, bits: 0, start: 0, end: 1 }, -1, 1) != 0;
+example float_bits(Unexpected { kind: 2, bits: 1, start: 0, end: 1 }) == 4607182418800017408;
+example float_bits(Unexpected { kind: 4, bits: 7, start: 0, end: 1 }) != 8;
+example u128_value(b" 7", 0 => 2) == Ok(7);
+example u128_value(b"7", 0 => 5) != Ok(7);
+example i128_value(b"-0", 0 => 2) == Ok(0);
+example i128_value(b"7", 0 => 5) != Ok(7);
+example value_end(b" [1] ", 0, 127) == Ok(4);
+example value_end(b"1", 0, 127) != Ok(2);
+example ignore(b"[1,{\"a\":2}] ", 0) == Ok(11);
+example ignore(b"1", 0) != Ok(2);
+example raw_end(b" \"x\"", 0) == Ok(4);
+example raw_end(b"1", 0) != Ok(2);
+example variant_key(b"{ \"A\":1}", 1) == Ok(2);
+example variant_key(b"\"", 0) != Ok(1);
+example close_enum(b"{\"A\":1 }", 6) == Ok(8);
+example close_enum(b"}", 0) != Ok(2);

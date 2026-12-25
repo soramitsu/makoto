@@ -1,0 +1,1060 @@
+// Bodies of the profile functions. Contracts are in `kc_profile.spec.mkt`.
+
+use json_scan::Span;
+use json_scan::JsonError;
+use hex::LetterCase;
+use hex::DecodeError;
+use json_read::Entry;
+
+/// The decoded value of the JSON string `s`, at most `max` bytes.
+fn text(data: &[u8], s: Span, max: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    if json_read::kind(&data, s) != json_read::KIND_STRING {
+        return None;
+    }
+    let n: Result<usize, JsonError> = json_read::string_len(&data, s);
+    match n {
+        Ok(m) => {
+            if m > max {
+                return None;
+            }
+        }
+        Err(_) => {
+            return None;
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    let got: Result<usize, JsonError> = json_read::string_vec(&data, s, &mut out);
+    match got {
+        Ok(_) => Some(out),
+        Err(_) => None,
+    }
+}
+
+/// An unsigned integer as serde reads one from serde_json: a number token without
+/// fraction or exponent and without a sign (`-0` is a float to serde_json).
+fn unsigned(data: &[u8], s: Span) -> Option<u64> {
+    if json_read::kind(&data, s) != json_read::KIND_NUMBER {
+        return None;
+    }
+    let t: Result<Span, JsonError> = json_read::number_text(&data, s);
+    match t {
+        Ok(ts) => {
+            if data[ts.start] == 45 {
+                return None;
+            }
+        }
+        Err(_) => {
+            return None;
+        }
+    }
+    let v: Result<u64, JsonError> = json_read::u64_value(&data, s);
+    match v {
+        Ok(x) => Some(x),
+        Err(_) => None,
+    }
+}
+
+/// An unsigned integer as serde reads one from buffered `Content` (an internally tagged
+/// enum's fields): the Kasumi workspace builds serde_json with `arbitrary_precision`, whose
+/// `deserialize_any` reads `-0` as `I64(0)`, so `-0` is 0 here; any other sign, fraction or
+/// exponent is refused.
+fn content_unsigned(data: &[u8], s: Span) -> Option<u64> {
+    if json_read::kind(&data, s) != json_read::KIND_NUMBER {
+        return None;
+    }
+    let t: Result<Span, JsonError> = json_read::number_text(&data, s);
+    let ts: Span = match t {
+        Ok(x) => x,
+        Err(_) => {
+            return None;
+        }
+    };
+    if data[ts.start] == 45 {
+        if ts.end - ts.start == 2 && data[ts.start + 1] == 48 {
+            return Some(0);
+        }
+        return None;
+    }
+    let v: Result<u64, JsonError> = json_read::u64_value(&data, s);
+    match v {
+        Ok(x) => Some(x),
+        Err(_) => None,
+    }
+}
+
+/// A `Uuid` read from the JSON string `s` (`Uuid::parse_str` of the decoded text).
+fn uuid_at(data: &[u8], s: Span) -> Option<[u8; 16]> {
+    if json_read::kind(&data, s) != json_read::KIND_STRING {
+        return None;
+    }
+    let mut buf: [u8; 64] = [0u8; 64];
+    let got: Result<usize, JsonError> = json_read::string(&data, s, &mut buf);
+    let n: usize = match got {
+        Ok(m) => m,
+        Err(_) => {
+            return None;
+        }
+    };
+    uuid_text(&buf[0..n])
+}
+
+/// `Uuid::parse_str` of `t`, as uuid 1.26.0 (the Kasumi workspace's lock) accepts it: the
+/// URN prefix in lower case only.
+fn uuid_text(t: &[u8]) -> Option<[u8; 16]> {
+    let mut out: [u8; 16] = [0u8; 16];
+    let parsed: bool = uuid::parse_into_v1_26(&t, &mut out);
+    if parsed {
+        return Some(out);
+    }
+    None
+}
+
+fn nil(u: [u8; 16]) -> bool {
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        if u[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn same16(a: [u8; 16], b: [u8; 16]) -> bool {
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// `a == b` as byte strings.
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len()
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// `kasumi_types::validate_name`: 1 to 256 bytes and no control character (`char::is_control`:
+/// U+0000..U+001F, U+007F..U+009F). `v` is well-formed UTF-8, so U+0080..U+009F is
+/// `C2 80`..`C2 9F`.
+fn name_ok(v: &[u8]) -> bool
+    ensures result ==> v.len() > 0 && v.len() <= 256
+{
+    if v.len() == 0 || v.len() > 256 {
+        return false;
+    }
+    let n: usize = v.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == v.len()
+        decreases n - i
+    {
+        let b: u8 = v[i];
+        if b < 32 || b == 127 {
+            return false;
+        }
+        if b == 194 && i + 1 < n && v[i + 1] >= 128 && v[i + 1] <= 159 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// `Path::is_absolute` on Unix.
+fn absolute(v: &[u8]) -> bool {
+    v.len() > 0 && v[0] == 47
+}
+
+/// `parse_pin`: a string of exactly 64 bytes that `hex::decode` reads (either case).
+fn pin_at(data: &[u8], s: Span) -> Option<[u8; 32]> {
+    if json_read::kind(&data, s) != json_read::KIND_STRING {
+        return None;
+    }
+    let mut buf: [u8; 64] = [0u8; 64];
+    let got: Result<usize, JsonError> = json_read::string(&data, s, &mut buf);
+    match got {
+        Ok(n) => {
+            if n != 64 {
+                return None;
+            }
+        }
+        Err(_) => {
+            return None;
+        }
+    }
+    let mut out: [u8; 32] = [0u8; 32];
+    let bad: Option<DecodeError> = hex::decode(&buf, &mut out);
+    match bad {
+        None => Some(out),
+        Some(_) => None,
+    }
+}
+
+/// serde_derive's shape of a struct with `deny_unknown_fields` and `n` required fields:
+/// an object whose keys are exactly `names` (NUL-separated; `want` has bit i for name i),
+/// none repeated, or an array of exactly `n` elements. `Some(true)` for the array form.
+fn shape(data: &[u8], node: Span, names: &[u8], n: usize, want: u64) -> Option<bool> {
+    let k: u8 = json_read::kind(&data, node);
+    if k == json_read::KIND_ARRAY {
+        let c: Result<usize, JsonError> = json_read::count(&data, node);
+        return match c {
+            Ok(m) => if m == n { Some(true) } else { None },
+            Err(_) => None,
+        };
+    }
+    if k != json_read::KIND_OBJECT {
+        return None;
+    }
+    let bits: Result<u64, JsonError> = json_read::check_object(&data, node, &names);
+    match bits {
+        Ok(b) => if b == want { Some(false) } else { None },
+        Err(_) => None,
+    }
+}
+
+/// Field `index`, named `name`, of a struct in the form `shape` found.
+fn field(data: &[u8], node: Span, seq: bool, index: usize, name: &[u8]) -> Option<Span> {
+    if seq {
+        let e: Result<Span, JsonError> = json_read::element(&data, node, index);
+        return match e {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        };
+    }
+    let r: Result<Span, JsonError> = json_read::required(&data, node, &name);
+    match r {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+/// A zeroed buffer for a URL serialization of `n` input bytes.
+fn url_buffer(n: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    if n > url::MAX_INPUT {
+        return None;
+    }
+    let size: usize = 3 * n + 64;
+    let mut out: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut out, size);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < size
+        invariant i <= size
+        decreases size - i
+    {
+        if out.len() >= vec_capacity(&out) {
+            return None;
+        }
+        vec_push(&mut out, 0);
+        i = i + 1;
+    }
+    Some(out)
+}
+
+/// The parts of an https origin (`origin` in profile.rs): the serialization, host, port
+/// and authority as the transport derives them.
+struct Origin {
+    ok: bool,
+    serial: Vec<u8>,
+    host: Vec<u8>,
+    port: u16,
+    authority: Vec<u8>,
+}
+
+fn no_origin() -> Origin
+    uses alloc
+{
+    Origin { ok: false, serial: vec_new(), host: vec_new(), port: 0, authority: vec_new() }
+}
+
+/// A copy of `s[a..b)`.
+fn piece(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    if a > b || b > s.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut out, b - a);
+    if !ok {
+        return None;
+    }
+    vec_extend_from_slice(&mut out, &s[a..b]);
+    Some(out)
+}
+
+/// `origin(value)`: an https URL with a host, no credentials, path `/`, no query and no
+/// fragment.
+fn origin(value: &[u8]) -> Origin
+    uses alloc
+{
+    let made: Option<Vec<u8>> = url_buffer(value.len());
+    let mut buf: Vec<u8> = match made {
+        Some(b) => b,
+        None => {
+            return no_origin();
+        }
+    };
+    let u: url::Url = url::parse(&value, &mut buf);
+    if !u.ok || u.scheme != url::HTTPS || u.has_query || u.has_fragment {
+        return no_origin();
+    }
+    if u.path_end != u.path_start + 1 || u.len > buf.len() {
+        return no_origin();
+    }
+    let mut hs: usize = u.host_start;
+    let mut he: usize = u.host_end;
+    if u.host_kind == url::IPV6 {
+        if he < hs + 2 {
+            return no_origin();
+        }
+        hs = hs + 1;
+        he = he - 1;
+    }
+    let serial: Option<Vec<u8>> = piece(&buf, 0, u.len);
+    let host: Option<Vec<u8>> = piece(&buf, hs, he);
+    let authority: Option<Vec<u8>> = piece(&buf, u.host_start, u.path_start);
+    let port: u16 = url::port_or_default(u);
+    match serial {
+        None => no_origin(),
+        Some(sv) => match host {
+            None => no_origin(),
+            Some(hv) => match authority {
+                None => no_origin(),
+                Some(av) => {
+                    // Port 0 is a valid URL port; the Rust refuses it only when it connects,
+                    // and so does `kc_rpc::connect`.
+                    if hv.len() == 0 || av.len() == 0 {
+                        return no_origin();
+                    }
+                    Origin { ok: true, serial: sv, host: hv, port: port, authority: av }
+                }
+            },
+        },
+    }
+}
+
+/// The MCP endpoint rule: an https URL with a host, no credentials, no query, no fragment.
+fn credential_free_https(value: &[u8]) -> bool
+    uses alloc
+{
+    let made: Option<Vec<u8>> = url_buffer(value.len());
+    let mut buf: Vec<u8> = match made {
+        Some(b) => b,
+        None => {
+            return false;
+        }
+    };
+    let u: url::Url = url::parse(&value, &mut buf);
+    u.ok && u.scheme == url::HTTPS && !u.has_query && !u.has_fragment
+}
+
+/// A canonical non-zero decimal `u64` object key (`deserialize_u64_map`, then the non-zero
+/// member rule): `key` is the key token, quotes included.
+fn member_key_ok(data: &[u8], key: Span) -> bool {
+    let mut buf: [u8; 20] = [0u8; 20];
+    let got: Result<usize, JsonError> = json_read::string(&data, key, &mut buf);
+    let n: usize = match got {
+        Ok(m) => m,
+        Err(_) => {
+            return false;
+        }
+    };
+    if n == 0 || buf[0] < 49 || buf[0] > 57 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 20
+        decreases n - i
+    {
+        if buf[i] < 48 || buf[i] > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if n < 20 {
+        return true;
+    }
+    let max: [u8; 20] = b"18446744073709551615";
+    let mut j: usize = 0;
+    while j < 20
+        invariant j <= 20
+        decreases 20 - j
+    {
+        if buf[j] < max[j] {
+            return true;
+        }
+        if buf[j] > max[j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+/// Whether `pins` (64-byte strings, concatenated) already holds the 64 bytes `p`.
+fn has_pin(pins: &[u8], p: &[u8; 64]) -> bool {
+    let n: usize = pins.len() / 64;
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n * 64 <= pins.len()
+        decreases n - k
+    {
+        let mut same_all: bool = true;
+        let mut i: usize = 0;
+        while i < 64
+            invariant i <= 64 && k < n && n * 64 <= pins.len()
+            decreases 64 - i
+        {
+            if pins[k * 64 + i] != p[i] {
+                same_all = false;
+            }
+            i = i + 1;
+        }
+        if same_all {
+            return true;
+        }
+        k = k + 1;
+    }
+    false
+}
+
+/// One certificate pin string, checked and added to `pins` unless already there (the
+/// `BTreeSet<String>` merges equal strings). False when it is not a pin or would be the
+/// ninth distinct one.
+fn add_pin(data: &[u8], s: Span, pins: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    if json_read::kind(&data, s) != json_read::KIND_STRING {
+        return false;
+    }
+    let mut buf: [u8; 64] = [0u8; 64];
+    let got: Result<usize, JsonError> = json_read::string(&data, s, &mut buf);
+    match got {
+        Ok(n) => {
+            if n != 64 {
+                return false;
+            }
+        }
+        Err(_) => {
+            return false;
+        }
+    }
+    let mut raw: [u8; 32] = [0u8; 32];
+    let bad: Option<DecodeError> = hex::decode(&buf, &mut raw);
+    match bad {
+        None => {}
+        Some(_) => {
+            return false;
+        }
+    }
+    if has_pin(&pins, &buf) {
+        return true;
+    }
+    if pins.len() >= 8 * 64 {
+        return false;
+    }
+    let ok: bool = vec_try_reserve(&mut pins, 64);
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut pins, &buf);
+    true
+}
+
+/// `certificate_pins`: a JSON array (a set has no map form) of 1 to 8 distinct pin strings.
+fn pins_ok(data: &[u8], s: Span) -> bool
+    uses alloc
+{
+    if json_read::kind(&data, s) != json_read::KIND_ARRAY {
+        return false;
+    }
+    let mut pins: Vec<u8> = vec_new();
+    let mut cursor: usize = s.start;
+    let mut rounds: usize = 0;
+    let limit: usize = data.len();
+    while rounds < limit
+        decreases limit - rounds
+    {
+        rounds = rounds + 1;
+        let e: Entry = json_read::entry(&data, s, cursor);
+        if e.status == json_read::ENTRY_END {
+            return pins.len() >= 64;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        let added: bool = add_pin(&data, e.value, &mut pins);
+        if !added {
+            return false;
+        }
+        cursor = e.next;
+    }
+    false
+}
+
+/// Whether `serial` is already among the serializations in `seen` (each preceded by its
+/// length as two bytes, big-endian).
+fn seen_before(seen: &[u8], serial: &[u8]) -> bool {
+    let mut at: usize = 0;
+    let mut rounds: usize = 0;
+    let limit: usize = seen.len();
+    while rounds < limit && at < seen.len() && seen.len() - at >= 2
+        decreases limit - rounds
+    {
+        rounds = rounds + 1;
+        let n: usize = (seen[at] as usize) * 256 + (seen[at + 1] as usize);
+        at = at + 2;
+        if n > seen.len() - at {
+            return false;
+        }
+        if n == serial.len() {
+            let mut same_all: bool = true;
+            let mut i: usize = 0;
+            while i < n
+                invariant i <= n && at + n <= seen.len() && n == serial.len()
+                decreases n - i
+            {
+                if seen[at + i] != serial[i] {
+                    same_all = false;
+                }
+                i = i + 1;
+            }
+            if same_all {
+                return true;
+            }
+        }
+        at = at + n;
+    }
+    false
+}
+
+/// One administrative member `{endpoint, certificate_pins}` (or its array form): an https
+/// origin whose serialization is not in `seen` (it is added), and its pins.
+fn member_ok(data: &[u8], value: Span, seen: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    let names: [u8; 25] = b"endpoint\x00certificate_pins";
+    let form: Option<bool> = shape(&data, value, &names, 2, 3);
+    let seq: bool = match form {
+        Some(f) => f,
+        None => {
+            return false;
+        }
+    };
+    let n_endpoint: [u8; 8] = b"endpoint";
+    let n_pins: [u8; 16] = b"certificate_pins";
+    let es: Option<Span> = field(&data, value, seq, 0, &n_endpoint);
+    let ps: Option<Span> = field(&data, value, seq, 1, &n_pins);
+    let e: Span = match es { Some(x) => x, None => { return false; } };
+    let p: Span = match ps { Some(x) => x, None => { return false; } };
+    let endpoint: Option<Vec<u8>> = text(&data, e, MAX_PROFILE_BYTES);
+    let ev: Vec<u8> = match endpoint { Some(x) => x, None => { return false; } };
+    if !pins_ok(&data, p) {
+        return false;
+    }
+    let o: Origin = origin(&ev);
+    if !o.ok || o.serial.len() > 65535 {
+        return false;
+    }
+    if seen_before(&seen, &o.serial) {
+        return false;
+    }
+    let ok: bool = vec_try_reserve(&mut seen, o.serial.len() + 2);
+    if !ok {
+        return false;
+    }
+    let len_hi: u8 = (o.serial.len() / 256) as u8;
+    let len_lo: u8 = (o.serial.len() % 256) as u8;
+    if seen.len() >= vec_capacity(&seen) {
+        return false;
+    }
+    vec_push(&mut seen, len_hi);
+    if seen.len() >= vec_capacity(&seen) {
+        return false;
+    }
+    vec_push(&mut seen, len_lo);
+    if o.serial.len() > vec_capacity(&seen) - seen.len() {
+        return false;
+    }
+    vec_extend_from_slice(&mut seen, &o.serial);
+    true
+}
+
+/// `administrative_members` and `validate_members`: an object (a map has no array form)
+/// with 1 to 64 unique canonical non-zero decimal keys, each member valid, their origins
+/// distinct. Returns the member count, or 0 when refused.
+fn members_ok(data: &[u8], s: Span) -> u64
+    uses alloc
+{
+    if json_read::kind(&data, s) != json_read::KIND_OBJECT {
+        return 0;
+    }
+    let c: Result<usize, JsonError> = json_read::count(&data, s);
+    let n: usize = match c {
+        Ok(m) => m,
+        Err(_) => {
+            return 0;
+        }
+    };
+    if n == 0 || n > 64 {
+        return 0;
+    }
+    let mut scratch: [usize; 64] = [0usize; 64];
+    let unique: Result<usize, JsonError> = json_read::unique_keys(&data, s, &mut scratch[0..n]);
+    match unique {
+        Ok(_) => {}
+        Err(_) => {
+            return 0;
+        }
+    }
+    let mut seen: Vec<u8> = vec_new();
+    let mut cursor: usize = s.start;
+    let mut count: u64 = 0;
+    let mut rounds: usize = 0;
+    while rounds < 65
+        decreases 65 - rounds
+    {
+        rounds = rounds + 1;
+        let e: Entry = json_read::entry(&data, s, cursor);
+        if e.status == json_read::ENTRY_END {
+            return count;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return 0;
+        }
+        if !member_key_ok(&data, e.key) {
+            return 0;
+        }
+        let fine: bool = member_ok(&data, e.value, &mut seen);
+        if !fine {
+            return 0;
+        }
+        if count < 64 {
+            count = count + 1;
+        }
+        cursor = e.next;
+    }
+    0
+}
+
+/// The resource: `CredentialResource`, internally tagged by `kind`, `deny_unknown_fields`;
+/// in the map form the tag anywhere, in the array form first.
+struct Resource {
+    ok: bool,
+    kind: u8,
+    identity: [u8; 16],
+    partition: u16,
+}
+
+fn no_resource() -> Resource {
+    Resource { ok: false, kind: 0, identity: [0u8; 16], partition: 0 }
+}
+
+/// The variant named by the JSON string `s`, or 0.
+fn variant(data: &[u8], s: Span) -> u8 {
+    if json_read::kind(&data, s) != json_read::KIND_STRING {
+        return 0;
+    }
+    if json_read::string_equals(&data, s, b"database") {
+        return DATABASE;
+    }
+    if json_read::string_equals(&data, s, b"control") {
+        return CONTROL;
+    }
+    if json_read::string_equals(&data, s, b"authority") {
+        return AUTHORITY;
+    }
+    if json_read::string_equals(&data, s, b"custody") {
+        return CUSTODY;
+    }
+    0
+}
+
+fn resource(data: &[u8], s: Span) -> Resource {
+    let k: u8 = json_read::kind(&data, s);
+    let seq: bool = k == json_read::KIND_ARRAY;
+    if !seq && k != json_read::KIND_OBJECT {
+        return no_resource();
+    }
+    let tag_at: Result<Span, JsonError> = if seq {
+        json_read::element(&data, s, 0)
+    } else {
+        json_read::get(&data, s, b"kind")
+    };
+    let tag: Span = match tag_at {
+        Ok(t) => t,
+        Err(_) => {
+            return no_resource();
+        }
+    };
+    if !json_read::present(tag) {
+        return no_resource();
+    }
+    let v: u8 = variant(&data, tag);
+    if v == 0 {
+        return no_resource();
+    }
+    if v == AUTHORITY {
+        return authority_resource(&data, s, seq);
+    }
+    // database, control, custody: { kind, incarnation }
+    if seq {
+        let c: Result<usize, JsonError> = json_read::count(&data, s);
+        match c {
+            Ok(m) => {
+                if m != 2 {
+                    return no_resource();
+                }
+            }
+            Err(_) => {
+                return no_resource();
+            }
+        }
+    } else {
+        let names: [u8; 16] = b"kind\x00incarnation";
+        let bits: Result<u64, JsonError> = json_read::check_object(&data, s, &names);
+        match bits {
+            Ok(b) => {
+                if b != 3 {
+                    return no_resource();
+                }
+            }
+            Err(_) => {
+                return no_resource();
+            }
+        }
+    }
+    let n_inc: [u8; 11] = b"incarnation";
+    let at: Option<Span> = field(&data, s, seq, 1, &n_inc);
+    let is: Span = match at { Some(x) => x, None => { return no_resource(); } };
+    let id: Option<[u8; 16]> = uuid_at(&data, is);
+    match id {
+        Some(u) => Resource { ok: true, kind: v, identity: u, partition: 0 },
+        None => no_resource(),
+    }
+}
+
+fn authority_resource(data: &[u8], s: Span, seq: bool) -> Resource {
+    if seq {
+        let c: Result<usize, JsonError> = json_read::count(&data, s);
+        match c {
+            Ok(m) => {
+                if m != 3 {
+                    return no_resource();
+                }
+            }
+            Err(_) => {
+                return no_resource();
+            }
+        }
+    } else {
+        let names: [u8; 27] = b"kind\x00authority_id\x00partition";
+        let bits: Result<u64, JsonError> = json_read::check_object(&data, s, &names);
+        match bits {
+            Ok(b) => {
+                if b != 7 {
+                    return no_resource();
+                }
+            }
+            Err(_) => {
+                return no_resource();
+            }
+        }
+    }
+    let n_id: [u8; 12] = b"authority_id";
+    let n_part: [u8; 9] = b"partition";
+    let ia: Option<Span> = field(&data, s, seq, 1, &n_id);
+    let pa: Option<Span> = field(&data, s, seq, 2, &n_part);
+    let is: Span = match ia { Some(x) => x, None => { return no_resource(); } };
+    let ps: Span = match pa { Some(x) => x, None => { return no_resource(); } };
+    let id: Option<[u8; 16]> = uuid_at(&data, is);
+    let part: Option<u64> = content_unsigned(&data, ps);
+    match id {
+        None => no_resource(),
+        Some(u) => match part {
+            None => no_resource(),
+            Some(p) => {
+                if p > 65535 {
+                    return no_resource();
+                }
+                Resource { ok: true, kind: AUTHORITY, identity: u, partition: p as u16 }
+            }
+        },
+    }
+}
+
+/// The SHA-256 of `bytes` as 64 lower-case hex digits.
+fn digest_hex(bytes: &[u8]) -> [u8; 64] {
+    let d: [u8; 32] = sha2::digest(&bytes);
+    let mut out: [u8; 64] = [48u8; 64];
+    let ok: bool = hex::encode(&d, &mut out, LetterCase::Lower);
+    out
+}
+
+/// The identity paths: `{certificate, private_key}` (or its array form), both absolute.
+struct Paths {
+    ok: bool,
+    certificate: Vec<u8>,
+    private_key: Vec<u8>,
+}
+
+fn identity_paths(data: &[u8], s: Span) -> Paths
+    uses alloc
+{
+    let names: [u8; 23] = b"certificate\x00private_key";
+    let form: Option<bool> = shape(&data, s, &names, 2, 3);
+    let seq: bool = match form {
+        Some(f) => f,
+        None => {
+            return Paths { ok: false, certificate: vec_new(), private_key: vec_new() };
+        }
+    };
+    let n_cert: [u8; 11] = b"certificate";
+    let n_key: [u8; 11] = b"private_key";
+    let cs: Option<Span> = field(&data, s, seq, 0, &n_cert);
+    let ks: Option<Span> = field(&data, s, seq, 1, &n_key);
+    let c: Option<Vec<u8>> = match cs { Some(x) => text(&data, x, MAX_PROFILE_BYTES), None => None };
+    let k: Option<Vec<u8>> = match ks { Some(x) => text(&data, x, MAX_PROFILE_BYTES), None => None };
+    match c {
+        None => Paths { ok: false, certificate: vec_new(), private_key: vec_new() },
+        Some(cv) => match k {
+            None => Paths { ok: false, certificate: vec_new(), private_key: vec_new() },
+            Some(kv) => {
+                let ok: bool = absolute(&cv) && absolute(&kv);
+                Paths { ok: ok, certificate: cv, private_key: kv }
+            }
+        },
+    }
+}
+
+/// The twelve top-level fields of `ClientProfile`, in declaration order.
+const TOP_NAMES: [u8; 148] = b"format\x00family_id\x00tenant\x00principal\x00resource\x00native_endpoint\x00administrative_members\x00mcp_endpoint\x00identity\x00server_ca\x00native_certificate_pin\x00bearer_file";
+
+/// The spans of the twelve fields, or `None` when the root is not a `ClientProfile` shape.
+fn top_fields(data: &[u8], root: Span, out: &mut [Span; 12]) -> bool {
+    let names: [u8; 148] = TOP_NAMES;
+    let form: Option<bool> = shape(&data, root, &names, 12, 4095);
+    let seq: bool = match form {
+        Some(f) => f,
+        None => {
+            return false;
+        }
+    };
+    let n0: [u8; 6] = b"format";
+    let n1: [u8; 9] = b"family_id";
+    let n2: [u8; 6] = b"tenant";
+    let n3: [u8; 9] = b"principal";
+    let n4: [u8; 8] = b"resource";
+    let n5: [u8; 15] = b"native_endpoint";
+    let a0: Option<Span> = field(&data, root, seq, 0, &n0);
+    let a1: Option<Span> = field(&data, root, seq, 1, &n1);
+    let a2: Option<Span> = field(&data, root, seq, 2, &n2);
+    let a3: Option<Span> = field(&data, root, seq, 3, &n3);
+    let a4: Option<Span> = field(&data, root, seq, 4, &n4);
+    let a5: Option<Span> = field(&data, root, seq, 5, &n5);
+    match a0 { Some(x) => { out[0] = x; } None => { return false; } }
+    match a1 { Some(x) => { out[1] = x; } None => { return false; } }
+    match a2 { Some(x) => { out[2] = x; } None => { return false; } }
+    match a3 { Some(x) => { out[3] = x; } None => { return false; } }
+    match a4 { Some(x) => { out[4] = x; } None => { return false; } }
+    match a5 { Some(x) => { out[5] = x; } None => { return false; } }
+    top_fields_rest(&data, root, seq, &mut out)
+}
+
+fn top_fields_rest(data: &[u8], root: Span, seq: bool, out: &mut [Span; 12]) -> bool {
+    let n6: [u8; 22] = b"administrative_members";
+    let n7: [u8; 12] = b"mcp_endpoint";
+    let n8: [u8; 8] = b"identity";
+    let n9: [u8; 9] = b"server_ca";
+    let n10: [u8; 22] = b"native_certificate_pin";
+    let n11: [u8; 11] = b"bearer_file";
+    let a6: Option<Span> = field(&data, root, seq, 6, &n6);
+    let a7: Option<Span> = field(&data, root, seq, 7, &n7);
+    let a8: Option<Span> = field(&data, root, seq, 8, &n8);
+    let a9: Option<Span> = field(&data, root, seq, 9, &n9);
+    let a10: Option<Span> = field(&data, root, seq, 10, &n10);
+    let a11: Option<Span> = field(&data, root, seq, 11, &n11);
+    match a6 { Some(x) => { out[6] = x; } None => { return false; } }
+    match a7 { Some(x) => { out[7] = x; } None => { return false; } }
+    match a8 { Some(x) => { out[8] = x; } None => { return false; } }
+    match a9 { Some(x) => { out[9] = x; } None => { return false; } }
+    match a10 { Some(x) => { out[10] = x; } None => { return false; } }
+    match a11 { Some(x) => { out[11] = x; } None => { return false; } }
+    true
+}
+
+/// The scalar part of the profile: format 2, a non-nil family, valid names and a valid
+/// resource. Returns the resource (not `ok` when refused).
+fn head_ok(data: &[u8], f: &[Span; 12]) -> Resource {
+    let format: Option<u64> = unsigned(&data, f[0]);
+    match format {
+        Some(v) => {
+            if v != 2 {
+                return no_resource();
+            }
+        }
+        None => {
+            return no_resource();
+        }
+    }
+    let r: Resource = resource(&data, f[4]);
+    if !r.ok || nil(r.identity) {
+        return no_resource();
+    }
+    if r.kind == AUTHORITY && r.partition >= 1024 {
+        return no_resource();
+    }
+    r
+}
+
+pub fn load(bytes: &[u8]) -> Option<Profile> {
+    if bytes.len() == 0 || bytes.len() > MAX_PROFILE_BYTES {
+        return None;
+    }
+    let parsed: Result<Span, JsonError> = json_scan::parse(&bytes, 128, MAX_PROFILE_BYTES);
+    let root: Span = match parsed {
+        Ok(s) => s,
+        Err(_) => {
+            return None;
+        }
+    };
+    let mut f: [Span; 12] = [Span { start: 0, end: 0 }; 12];
+    let found: bool = top_fields(&bytes, root, &mut f);
+    if !found {
+        return None;
+    }
+    // Deserialization: every field must have its type before `validate` runs; both are
+    // refusals, so they are checked together.
+    let family: Option<[u8; 16]> = uuid_at(&bytes, f[1]);
+    let fam: [u8; 16] = match family { Some(u) => u, None => { return None; } };
+    if nil(fam) {
+        return None;
+    }
+    let r: Resource = head_ok(&bytes, &f);
+    if !r.ok {
+        return None;
+    }
+    let tenant: Option<Vec<u8>> = text(&bytes, f[2], 256);
+    let principal: Option<Vec<u8>> = text(&bytes, f[3], 256);
+    let tv: Vec<u8> = match tenant { Some(x) => x, None => { return None; } };
+    let pv: Vec<u8> = match principal { Some(x) => x, None => { return None; } };
+    if !name_ok(&tv) || !name_ok(&pv) {
+        return None;
+    }
+    let native: Option<Vec<u8>> = text(&bytes, f[5], MAX_PROFILE_BYTES);
+    let nv: Vec<u8> = match native { Some(x) => x, None => { return None; } };
+    let mut o: Origin = origin(&nv);
+    if !o.ok {
+        return None;
+    }
+    let mcp: Option<Vec<u8>> = text(&bytes, f[7], MAX_PROFILE_BYTES);
+    let mv: Vec<u8> = match mcp { Some(x) => x, None => { return None; } };
+    if !credential_free_https(&mv) {
+        return None;
+    }
+    let mut ids: Paths = identity_paths(&bytes, f[8]);
+    if !ids.ok {
+        return None;
+    }
+    let ca: Option<Vec<u8>> = text(&bytes, f[9], MAX_PROFILE_BYTES);
+    let bf: Option<Vec<u8>> = text(&bytes, f[11], MAX_PROFILE_BYTES);
+    let cav: Vec<u8> = match ca { Some(x) => x, None => { return None; } };
+    let bfv: Vec<u8> = match bf { Some(x) => x, None => { return None; } };
+    if !absolute(&cav) || !absolute(&bfv) {
+        return None;
+    }
+    let pin: Option<[u8; 32]> = pin_at(&bytes, f[10]);
+    let pn: [u8; 32] = match pin { Some(x) => x, None => { return None; } };
+    let members: u64 = members_ok(&bytes, f[6]);
+    if members == 0 || members > 64 {
+        return None;
+    }
+    if o.host.len() == 0 || o.authority.len() == 0 || nv.len() == 0 || mv.len() == 0 {
+        return None;
+    }
+    if r.kind < 1 || r.kind > 4 {
+        return None;
+    }
+    let host: Vec<u8> = mem_replace(&mut o.host, vec_new());
+    let authority: Vec<u8> = mem_replace(&mut o.authority, vec_new());
+    let certificate: Vec<u8> = mem_replace(&mut ids.certificate, vec_new());
+    let private_key: Vec<u8> = mem_replace(&mut ids.private_key, vec_new());
+    if host.len() == 0 || authority.len() == 0 {
+        return None;
+    }
+    Some(Profile {
+        family_id: fam,
+        tenant: tv,
+        principal: pv,
+        resource: r.kind,
+        identity: r.identity,
+        partition: r.partition,
+        native_endpoint: nv,
+        mcp_endpoint: mv,
+        host: host,
+        port: o.port,
+        authority: authority,
+        certificate: certificate,
+        private_key: private_key,
+        server_ca: cav,
+        bearer_file: bfv,
+        pin: pn,
+        members: members,
+        sha256: digest_hex(&bytes),
+    })
+}
+
+pub fn require_binding(p: &Profile, tenant: &[u8], incarnation: &[u8], principal: &[u8], family_id: &[u8]) -> bool {
+    let inc: Option<[u8; 16]> = uuid_text(&incarnation);
+    let fam: Option<[u8; 16]> = uuid_text(&family_id);
+    let iv: [u8; 16] = match inc { Some(u) => u, None => { return false; } };
+    let fv: [u8; 16] = match fam { Some(u) => u, None => { return false; } };
+    if p.resource != DATABASE || nil(fv) || nil(p.family_id) {
+        return false;
+    }
+    if !same16(p.family_id, fv) || !same16(p.identity, iv) {
+        return false;
+    }
+    same(&p.tenant, &tenant) && same(&p.principal, &principal)
+}
+
+pub fn connect_with_unchecked_material(p: &Profile, roots: &[u8], cert_chain: &[u8], key: &[u8], token: &[u8], workers: u64) -> Option<Client> {
+    if roots.len() == 0 || cert_chain.len() == 0 || key.len() == 0 {
+        return None;
+    }
+    let pin: [u8; 32] = p.pin;
+    kc_rpc::connect(&p.host, p.port, &p.host, &p.authority, &roots, &cert_chain, &key, &pin, &token, workers)
+}

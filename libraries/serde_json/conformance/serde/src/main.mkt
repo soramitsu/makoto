@@ -1,0 +1,1717 @@
+// Typed conformance driver: decodes each record's body as one fixed Rust type
+// the way serde_json 1.0.151 and serde_derive do (rule S2 in NOTES.md), using
+// only `json_serde` and `json_message`, and prints serde's result.
+// compare_serde.py builds the records and checks every line against
+// serde_oracle.py.
+//
+// Record: type (one byte), flags (one byte: bit 0 = arbitrary_precision),
+// body length (four bytes big-endian), body. Output line:
+//   `ok <value>` for a scalar type, `ok` for the others, or
+//   `err <serde_json Display text>`.
+//
+// Types: 1 u8, 2 u16, 3 u32, 4 u64, 5 i8, 6 i16, 7 i32, 8 i64, 9 f64,
+// 10 bool, 11 String, 12 (), 13 u128, 14 i128, 15 Value, 16 IgnoredAny,
+// 17 Box<RawValue>, 20 Option<u64>, 21 Vec<i32>, 22 BTreeMap<String, u8>,
+// 23 Req, 24 Strict, 25 Op, 26 Outer:
+//   struct Req { amount: u64, memo: String, tag: Option<bool> }
+//   #[serde(deny_unknown_fields)] struct Strict { id: u32, name: String }
+//   enum Op { Stop, Move(i64), Pair(u8, u8), Rect { w: u32, h: u32 } }
+//   struct Outer { items: Vec<Strict>, kind: Op, note: Option<String> }
+
+use json_scan::Span;
+use json_scan::JsonError;
+use json_serde::Unexpected;
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+const BIT: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+const T_U8: u8 = 1;
+const T_U16: u8 = 2;
+const T_U32: u8 = 3;
+const T_U64: u8 = 4;
+const T_I8: u8 = 5;
+const T_I16: u8 = 6;
+const T_I32: u8 = 7;
+const T_I64: u8 = 8;
+const T_F64: u8 = 9;
+const T_BOOL: u8 = 10;
+const T_STRING: u8 = 11;
+const T_UNIT: u8 = 12;
+const T_U128: u8 = 13;
+const T_I128: u8 = 14;
+const T_VALUE: u8 = 15;
+const T_IGNORED: u8 = 16;
+const T_RAW: u8 = 17;
+const T_OPTION: u8 = 20;
+const T_VEC: u8 = 21;
+const T_MAP: u8 = 22;
+const T_REQ: u8 = 23;
+const T_STRICT: u8 = 24;
+const T_OP: u8 = 25;
+
+// Field codes inside a struct beyond the scalar T_ codes.
+const F_OPT_BOOL: u8 = 30;
+const F_OPT_STRING: u8 = 31;
+const F_VEC_STRICT: u8 = 32;
+
+// `expecting` texts beyond the scalar T_ codes.
+const E_SEQ: u8 = 40;
+const E_MAP: u8 = 41;
+const E_REQ: u8 = 42;
+const E_STRICT: u8 = 43;
+const E_OUTER: u8 = 44;
+const E_RECT: u8 = 45;
+const E_PAIR: u8 = 46;
+const E_NEWTYPE: u8 = 47;
+const E_TUPLE: u8 = 48;
+const E_STRUCT_VARIANT: u8 = 49;
+
+/// A decoding failure. `code` is a `json_scan::SE_` code (a syntax error at
+/// serde index `index`) or 0 for a data error whose text is `msg[0..len]`.
+/// A data error is positioned at `index` when `placed`; otherwise `index` is
+/// where decoding stopped and an enclosing struct, map or sequence places it
+/// (serde's `fix_position` after `end_map`/`end_seq`).
+#[derive(Copy)]
+struct Fail {
+    code: u8,
+    index: usize,
+    len: usize,
+    placed: bool,
+}
+
+fn syn(e: JsonError) -> Fail {
+    Fail { code: e.kind, index: e.offset, len: 0, placed: true }
+}
+
+fn data_fail(len: usize, index: usize, placed: bool) -> Fail {
+    Fail { code: 0, index: index, len: len, placed: placed }
+}
+
+/// serde's `fix_position` for an error that leaves a map or struct.
+fn place_map(data: &[u8], f: Fail) -> Fail {
+    if f.placed {
+        return f;
+    }
+    let at = json_serde::after_map(&data, f.index);
+    data_fail(f.len, at, true)
+}
+
+/// The same for a sequence.
+fn place_seq(data: &[u8], f: Fail) -> Fail {
+    if f.placed {
+        return f;
+    }
+    let at = json_serde::after_seq(&data, f.index);
+    data_fail(f.len, at, true)
+}
+
+/// `invalid_type`, or `invalid_value` when `value`, expecting `exp`.
+fn say(msg: &mut [u8], value: bool, kind: u8, bits: u64, text: &[u8], exp: &[u8]) -> usize {
+    if value {
+        let n = json_message::invalid_value(&mut msg, 0, kind, bits, &text, &exp);
+        return n;
+    }
+    let n = json_message::invalid_type(&mut msg, 0, kind, bits, &text, &exp);
+    n
+}
+
+/// The same with the expecting text of code `ety`.
+fn message(msg: &mut [u8], value: bool, kind: u8, bits: u64, text: &[u8], ety: u8) -> usize {
+    if ety == T_U8 {
+        return say(&mut msg, value, kind, bits, &text, b"u8");
+    }
+    if ety == T_U16 {
+        return say(&mut msg, value, kind, bits, &text, b"u16");
+    }
+    if ety == T_U32 {
+        return say(&mut msg, value, kind, bits, &text, b"u32");
+    }
+    if ety == T_U64 {
+        return say(&mut msg, value, kind, bits, &text, b"u64");
+    }
+    if ety == T_I8 {
+        return say(&mut msg, value, kind, bits, &text, b"i8");
+    }
+    if ety == T_I16 {
+        return say(&mut msg, value, kind, bits, &text, b"i16");
+    }
+    if ety == T_I32 {
+        return say(&mut msg, value, kind, bits, &text, b"i32");
+    }
+    if ety == T_I64 {
+        return say(&mut msg, value, kind, bits, &text, b"i64");
+    }
+    if ety == T_F64 {
+        return say(&mut msg, value, kind, bits, &text, b"f64");
+    }
+    if ety == T_BOOL {
+        return say(&mut msg, value, kind, bits, &text, b"a boolean");
+    }
+    if ety == T_STRING {
+        return say(&mut msg, value, kind, bits, &text, b"a string");
+    }
+    if ety == T_UNIT {
+        return say(&mut msg, value, kind, bits, &text, b"unit");
+    }
+    if ety == E_SEQ {
+        return say(&mut msg, value, kind, bits, &text, b"a sequence");
+    }
+    if ety == E_MAP {
+        return say(&mut msg, value, kind, bits, &text, b"a map");
+    }
+    if ety == E_REQ {
+        return say(&mut msg, value, kind, bits, &text, b"struct Req");
+    }
+    if ety == E_STRICT {
+        return say(&mut msg, value, kind, bits, &text, b"struct Strict");
+    }
+    if ety == E_OUTER {
+        return say(&mut msg, value, kind, bits, &text, b"struct Outer");
+    }
+    if ety == E_RECT {
+        return say(&mut msg, value, kind, bits, &text, b"struct variant Op::Rect");
+    }
+    if ety == E_PAIR {
+        return say(&mut msg, value, kind, bits, &text, b"tuple variant Op::Pair");
+    }
+    if ety == E_NEWTYPE {
+        return say(&mut msg, value, kind, bits, &text, b"newtype variant");
+    }
+    if ety == E_TUPLE {
+        return say(&mut msg, value, kind, bits, &text, b"tuple variant");
+    }
+    say(&mut msg, value, kind, bits, &text, b"struct variant")
+}
+
+/// "invalid length {len}, expected {...}" for the struct or tuple `ety`.
+fn length_message(msg: &mut [u8], len: u64, ety: u8) -> usize {
+    if ety == E_REQ {
+        let n = json_message::invalid_length(&mut msg, 0, len, b"struct Req with 3 elements");
+        return n;
+    }
+    if ety == E_STRICT {
+        let n1 = json_message::invalid_length(&mut msg, 0, len, b"struct Strict with 2 elements");
+        return n1;
+    }
+    if ety == E_OUTER {
+        let n2 = json_message::invalid_length(&mut msg, 0, len, b"struct Outer with 3 elements");
+        return n2;
+    }
+    if ety == E_RECT {
+        let n3 = json_message::invalid_length(&mut msg, 0, len, b"struct variant Op::Rect with 2 elements");
+        return n3;
+    }
+    let n4 = json_message::invalid_length(&mut msg, 0, len, b"tuple variant Op::Pair with 2 elements");
+    n4
+}
+
+/// `peek_invalid_type` at `p` for a value whose expecting text is `ety`:
+/// always an error, positioned after the token (at the bracket for `[`/`{`).
+fn wrong_type(data: &[u8], p: usize, arbitrary: bool, ety: u8, msg: &mut [u8]) -> Fail {
+    let r = json_serde::invalid_type(&data, p, arbitrary);
+    let u = match r {
+        Ok(u) => u,
+        Err(e) => {
+            return syn(e);
+        },
+    };
+    let mut text: [u8; 1024] = [0u8; 1024];
+    let mut tl: usize = 0;
+    if u.kind == json_message::UNEXPECTED_STR {
+        let d = json_read::string(&data, Span { start: u.start, end: u.end }, &mut text);
+        match d {
+            Ok(k) => {
+                tl = k;
+            },
+            Err(_) => {},
+        }
+    }
+    if tl > 1024 {
+        tl = 0;
+    }
+    let n = message(&mut msg, false, u.kind, u.bits, &text[0..tl], ety);
+    data_fail(n, u.end, true)
+}
+
+/// serde_core's visitor for the integer type `ty`.
+fn visit(u: Unexpected, ty: u8) -> u8 {
+    if ty == T_U8 {
+        return json_serde::visit_unsigned(u, 255);
+    }
+    if ty == T_U16 {
+        return json_serde::visit_unsigned(u, 65535);
+    }
+    if ty == T_U32 {
+        return json_serde::visit_unsigned(u, 4294967295);
+    }
+    if ty == T_U64 {
+        return json_serde::visit_unsigned(u, 18446744073709551615);
+    }
+    if ty == T_I8 {
+        return json_serde::visit_signed(u, -128, 127);
+    }
+    if ty == T_I16 {
+        return json_serde::visit_signed(u, -32768, 32767);
+    }
+    if ty == T_I32 {
+        return json_serde::visit_signed(u, -2147483648, 2147483647);
+    }
+    json_serde::visit_signed(u, -9223372036854775808, 9223372036854775807)
+}
+
+/// A typed integer (`deserialize_number` and serde_core's visitor).
+fn integer(data: &[u8], i: usize, ty: u8, arbitrary: bool, val: &mut u64, msg: &mut [u8]) -> Result<usize, Fail> {
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let b = data[p];
+    if b != 45 && (b < 48 || b > 57) {
+        let f = wrong_type(&data, p, arbitrary, ty, &mut msg);
+        return Err(f);
+    }
+    let r2 = json_serde::number(&data, p);
+    let u = match r2 {
+        Ok(u) => u,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let verdict = visit(u, ty);
+    if verdict == json_serde::VISIT_OK {
+        val = u.bits;
+        return Ok(u.end);
+    }
+    let value = verdict != json_serde::VISIT_INVALID_TYPE;
+    let n = message(&mut msg, value, u.kind, u.bits, b"", ty);
+    Err(data_fail(n, u.end, true))
+}
+
+/// f64, bool, String and () values.
+fn simple(data: &[u8], i: usize, ty: u8, arbitrary: bool, val: &mut u64, msg: &mut [u8]) -> Result<usize, Fail> {
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let b = data[p];
+    if ty == T_F64 {
+        if b != 45 && (b < 48 || b > 57) {
+            let f = wrong_type(&data, p, arbitrary, ty, &mut msg);
+            return Err(f);
+        }
+        let r2 = json_serde::number(&data, p);
+        let u = match r2 {
+            Ok(u) => u,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        val = json_serde::float_bits(u);
+        return Ok(u.end);
+    }
+    let mut good = false;
+    if ty == T_BOOL {
+        good = b == 116 || b == 102;
+    } else if ty == T_UNIT {
+        good = b == 110;
+    } else {
+        good = b == 34;
+    }
+    if !good {
+        let f1 = wrong_type(&data, p, arbitrary, ty, &mut msg);
+        return Err(f1);
+    }
+    val = 0;
+    if b == 116 {
+        val = 1;
+    }
+    if ty == T_STRING {
+        let r3 = json_serde::string(&data, p);
+        match r3 {
+            Ok(e) => {
+                return Ok(e);
+            },
+            Err(e) => {
+                return Err(syn(e));
+            },
+        }
+    }
+    let r4 = json_serde::literal(&data, p);
+    match r4 {
+        Ok(e) => Ok(e),
+        Err(e) => Err(syn(e)),
+    }
+}
+
+/// The key token at `k`: its end, with the decoded key in `key[0..klen]`.
+fn key_at(data: &[u8], k: usize, key: &mut [u8], klen: &mut usize) -> Result<usize, Fail> {
+    let r = json_serde::string(&data, k);
+    let e = match r {
+        Ok(e) => e,
+        Err(f) => {
+            return Err(syn(f));
+        },
+    };
+    klen = 0;
+    let d = json_read::string(&data, Span { start: k, end: e }, &mut key);
+    match d {
+        Ok(n) => {
+            klen = n;
+        },
+        Err(_) => {},
+    }
+    Ok(e)
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant i <= a.len() && a.len() == b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `Option<T>` for T = u64, bool or String (`ty`): `null` is None.
+fn option(data: &[u8], i: usize, ty: u8, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail> {
+    let n = data.len();
+    let mut p = i;
+    if p <= n {
+        p = json_scan::skip_ws(&data, i, n);
+    }
+    if p < n && data[p] == 110 {
+        let r = json_serde::literal(&data, p);
+        match r {
+            Ok(e) => {
+                return Ok(e);
+            },
+            Err(e) => {
+                return Err(syn(e));
+            },
+        }
+    }
+    let mut v: u64 = 0;
+    if ty == T_U64 {
+        let r2 = integer(&data, i, ty, arbitrary, &mut v, &mut msg);
+        return r2;
+    }
+    let r3 = simple(&data, i, ty, arbitrary, &mut v, &mut msg);
+    r3
+}
+
+/// `Vec<i32>` (`deserialize_seq`, `VecVisitor`).
+fn vec_i32(data: &[u8], i: usize, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail> {
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if data[p] != 91 {
+        let f = wrong_type(&data, p, arbitrary, E_SEQ, &mut msg);
+        return Err(f);
+    }
+    let r1 = json_serde::open(&data, p, room);
+    let mut j = match r1 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let mut first = true;
+    let mut fuel = data.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let r2 = json_serde::next_element(&data, j, first);
+        let k = match r2 {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        first = false;
+        if data[k] == 93 {
+            let r3 = json_serde::close_seq(&data, k);
+            match r3 {
+                Ok(e) => {
+                    return Ok(e);
+                },
+                Err(e) => {
+                    return Err(syn(e));
+                },
+            }
+        }
+        let mut v: u64 = 0;
+        let r4 = integer(&data, k, T_I32, arbitrary, &mut v, &mut msg);
+        j = match r4 {
+            Ok(e) => e,
+            Err(f) => {
+                return Err(place_seq(&data, f));
+            },
+        };
+    }
+    Err(data_fail(0, j, true))
+}
+
+/// `BTreeMap<String, u8>` (`deserialize_map`).
+fn map_u8(data: &[u8], i: usize, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail> {
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if data[p] != 123 {
+        let f = wrong_type(&data, p, arbitrary, E_MAP, &mut msg);
+        return Err(f);
+    }
+    let r1 = json_serde::open(&data, p, room);
+    let mut j = match r1 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let mut first = true;
+    let mut fuel = data.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let r2 = json_serde::next_key(&data, j, first);
+        let k = match r2 {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        first = false;
+        if data[k] == 125 {
+            let r3 = json_serde::close_map(&data, k);
+            match r3 {
+                Ok(e) => {
+                    return Ok(e);
+                },
+                Err(e) => {
+                    return Err(syn(e));
+                },
+            }
+        }
+        let r4 = json_serde::string(&data, k);
+        let e1 = match r4 {
+            Ok(e) => e,
+            Err(f) => {
+                return Err(syn(f));
+            },
+        };
+        let r5 = json_serde::colon(&data, e1);
+        let c = match r5 {
+            Ok(c) => c,
+            Err(f) => {
+                return Err(syn(f));
+            },
+        };
+        let mut v: u64 = 0;
+        let r6 = integer(&data, c, T_U8, arbitrary, &mut v, &mut msg);
+        j = match r6 {
+            Ok(e2) => e2,
+            Err(f) => {
+                return Err(place_map(&data, f));
+            },
+        };
+    }
+    Err(data_fail(0, j, true))
+}
+
+/// A scalar or Option field value of field code `ty`.
+fn field_flat(data: &[u8], c: usize, ty: u8, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    let mut v: u64 = 0;
+    if ty == T_U64 || ty == T_U32 || ty == T_I64 || ty == T_U8 {
+        let r = integer(&data, c, ty, arbitrary, &mut v, &mut msg);
+        return r;
+    }
+    if ty == T_STRING || ty == T_UNIT {
+        let r1 = simple(&data, c, ty, arbitrary, &mut v, &mut msg);
+        return r1;
+    }
+    if ty == F_OPT_BOOL {
+        let r2 = option(&data, c, T_BOOL, arbitrary, &mut msg);
+        return r2;
+    }
+    if ty == F_OPT_STRING {
+        let r3 = option(&data, c, T_STRING, arbitrary, &mut msg);
+        return r3;
+    }
+    Err(data_fail(0, c, true))
+}
+
+/// The `n`-th NUL-separated name in `names`, as `names[from..to]`.
+fn name_span(names: &[u8], n: usize, from: &mut usize, to: &mut usize) -> bool {
+    let mut k: usize = 0;
+    let mut s: usize = 0;
+    let mut i: usize = 0;
+    while i < names.len()
+        invariant i <= names.len() && s <= i
+        decreases names.len() - i
+    {
+        if names[i] == 0 {
+            if k == n {
+                from = s;
+                to = i;
+                return true;
+            }
+            if k < n {
+                k += 1;
+            }
+            s = i + 1;
+        }
+        i += 1;
+    }
+    if k == n {
+        from = s;
+        to = names.len();
+        return true;
+    }
+    false
+}
+
+/// A struct (`deserialize_struct`: `[` or `{`, then `end_seq`/`end_map` and
+/// `fix_position`). `names` NUL-separated, `types` their field codes,
+/// `optional` a bit per Option field (None when absent in map form only),
+/// `deny` for `deny_unknown_fields`, `ety` the struct's expecting code.
+fn structure(
+    data: &[u8],
+    i: usize,
+    room: usize,
+    arbitrary: bool,
+    names: &[u8],
+    types: &[u8],
+    optional: u8,
+    deny: bool,
+    ety: u8,
+    msg: &mut [u8],
+) -> Result<usize, Fail>
+    uses alloc
+{
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let b = data[p];
+    if b != 91 && b != 123 {
+        let f = wrong_type(&data, p, arbitrary, ety, &mut msg);
+        return Err(f);
+    }
+    let r1 = json_serde::open(&data, p, room);
+    let start = match r1 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if b == 91 {
+        let r2 = struct_seq(&data, start, room, arbitrary, &types, ety, &mut msg);
+        match r2 {
+            Ok(e) => {
+                return Ok(e);
+            },
+            Err(f) => {
+                return Err(place_seq(&data, f));
+            },
+        }
+    }
+    let r3 = struct_map(&data, start, room, arbitrary, &names, &types, optional, deny, &mut msg);
+    match r3 {
+        Ok(e) => Ok(e),
+        Err(f) => Err(place_map(&data, f)),
+    }
+}
+
+/// serde_derive's `visit_seq` for a struct, then `end_seq`. `room` is the
+/// struct's own; its fields get one less.
+fn struct_seq(data: &[u8], start: usize, room: usize, arbitrary: bool, types: &[u8], ety: u8, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    if room == 0 {
+        return Err(data_fail(0, start, true));
+    }
+    let mut j = start;
+    let mut f: usize = 0;
+    while f < types.len()
+        invariant f <= types.len()
+        decreases types.len() - f
+    {
+        let r = json_serde::next_element(&data, j, f == 0);
+        let k = match r {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        if data[k] == 93 {
+            let n = length_message(&mut msg, f as u64, ety);
+            return Err(data_fail(n, k, false));
+        }
+        let r2 = field(&data, k, types[f], room - 1, arbitrary, &mut msg);
+        j = match r2 {
+            Ok(e) => e,
+            Err(x) => {
+                return Err(x);
+            },
+        };
+        f += 1;
+    }
+    let r3 = json_serde::close_seq(&data, j);
+    match r3 {
+        Ok(e) => Ok(e),
+        Err(e) => Err(syn(e)),
+    }
+}
+
+/// The first required field (no bit in `optional`) not in `seen`, or 255.
+fn first_missing(count: usize, seen: u8, optional: u8) -> usize {
+    let mut f: usize = 0;
+    while f < count && f < 8
+        invariant f <= count
+        decreases count - f
+    {
+        let bit = BIT[f];
+        if (seen & bit) == 0 && (optional & bit) == 0 {
+            return f;
+        }
+        f += 1;
+    }
+    255
+}
+
+/// The field whose name is `key`, or 255.
+fn field_index(names: &[u8], count: usize, key: &[u8]) -> usize {
+    let mut f: usize = 0;
+    while f < count && f < 8
+        invariant f <= count
+        decreases count - f
+    {
+        let mut a: usize = 0;
+        let mut z: usize = 0;
+        let found = name_span(&names, f, &mut a, &mut z);
+        if found && a <= z && z <= names.len() {
+            if same(&names[a..z], &key) {
+                return f;
+            }
+        }
+        f += 1;
+    }
+    255
+}
+
+/// serde_derive's `visit_map` for a struct, then `end_map`.
+fn struct_map(
+    data: &[u8],
+    start: usize,
+    room: usize,
+    arbitrary: bool,
+    names: &[u8],
+    types: &[u8],
+    optional: u8,
+    deny: bool,
+    msg: &mut [u8],
+) -> Result<usize, Fail>
+    uses alloc
+{
+    if room == 0 {
+        return Err(data_fail(0, start, true));
+    }
+    let mut seen: u8 = 0;
+    let mut j = start;
+    let mut first = true;
+    let mut key: [u8; 256] = [0u8; 256];
+    let mut fuel = data.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let r = json_serde::next_key(&data, j, first);
+        let k = match r {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        first = false;
+        if data[k] == 125 {
+            let m = first_missing(types.len(), seen, optional);
+            if m != 255 {
+                let mut a: usize = 0;
+                let mut z: usize = 0;
+                let found = name_span(&names, m, &mut a, &mut z);
+        if found && a <= z && z <= names.len() {
+                    let n = json_message::missing_field(&mut msg, 0, &names[a..z]);
+                    return Err(data_fail(n, k, false));
+                }
+                return Err(data_fail(0, k, false));
+            }
+            let r2 = json_serde::close_map(&data, k);
+            match r2 {
+                Ok(e) => {
+                    return Ok(e);
+                },
+                Err(e) => {
+                    return Err(syn(e));
+                },
+            }
+        }
+        let mut klen: usize = 0;
+        let r3 = key_at(&data, k, &mut key, &mut klen);
+        let e = match r3 {
+            Ok(e) => e,
+            Err(x) => {
+                return Err(x);
+            },
+        };
+        if klen > 256 {
+            return Err(data_fail(0, e, true));
+        }
+        let which = field_index(&names, types.len(), &key[0..klen]);
+        if which >= types.len() || which >= 8 {
+            if deny {
+                let n1 = json_message::unknown_field(&mut msg, 0, &key[0..klen], &names);
+                return Err(data_fail(n1, e, false));
+            }
+            let r4 = json_serde::colon(&data, e);
+            let c = match r4 {
+                Ok(c) => c,
+                Err(x) => {
+                    return Err(syn(x));
+                },
+            };
+            let r5 = json_serde::ignore(&data, c);
+            j = match r5 {
+                Ok(v) => v,
+                Err(x) => {
+                    return Err(syn(x));
+                },
+            };
+        } else {
+            let bit = BIT[which];
+            if (seen & bit) != 0 {
+                let n2 = json_message::duplicate_field(&mut msg, 0, &key[0..klen]);
+                return Err(data_fail(n2, e, false));
+            }
+            seen = seen | bit;
+            let r6 = json_serde::colon(&data, e);
+            let c1 = match r6 {
+                Ok(c) => c,
+                Err(x) => {
+                    return Err(syn(x));
+                },
+            };
+            let r7 = field(&data, c1, types[which], room - 1, arbitrary, &mut msg);
+            j = match r7 {
+                Ok(v) => v,
+                Err(x) => {
+                    return Err(x);
+                },
+            };
+        }
+    }
+    Err(data_fail(0, j, true))
+}
+
+/// A struct (`deserialize_struct`: `[` or `{`, then `end_seq`/`end_map` and
+/// `fix_position`). `names` NUL-separated, `types` their field codes,
+/// `optional` a bit per Option field (None when absent in map form only),
+/// `deny` for `deny_unknown_fields`, `ety` the struct's expecting code.
+fn structure_flat(
+    data: &[u8],
+    i: usize,
+    room: usize,
+    arbitrary: bool,
+    names: &[u8],
+    types: &[u8],
+    optional: u8,
+    deny: bool,
+    ety: u8,
+    msg: &mut [u8],
+) -> Result<usize, Fail>
+    uses alloc
+{
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let b = data[p];
+    if b != 91 && b != 123 {
+        let f = wrong_type(&data, p, arbitrary, ety, &mut msg);
+        return Err(f);
+    }
+    let r1 = json_serde::open(&data, p, room);
+    let start = match r1 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if b == 91 {
+        let r2 = struct_seq_flat(&data, start, room, arbitrary, &types, ety, &mut msg);
+        match r2 {
+            Ok(e) => {
+                return Ok(e);
+            },
+            Err(f) => {
+                return Err(place_seq(&data, f));
+            },
+        }
+    }
+    let r3 = struct_map_flat(&data, start, room, arbitrary, &names, &types, optional, deny, &mut msg);
+    match r3 {
+        Ok(e) => Ok(e),
+        Err(f) => Err(place_map(&data, f)),
+    }
+}
+
+
+/// serde_derive's `visit_seq` for a struct, then `end_seq`. `room` is the
+/// struct's own; its fields get one less.
+fn struct_seq_flat(data: &[u8], start: usize, room: usize, arbitrary: bool, types: &[u8], ety: u8, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    if room == 0 {
+        return Err(data_fail(0, start, true));
+    }
+    let mut j = start;
+    let mut f: usize = 0;
+    while f < types.len()
+        invariant f <= types.len()
+        decreases types.len() - f
+    {
+        let r = json_serde::next_element(&data, j, f == 0);
+        let k = match r {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        if data[k] == 93 {
+            let n = length_message(&mut msg, f as u64, ety);
+            return Err(data_fail(n, k, false));
+        }
+        let r2 = field_flat(&data, k, types[f], room - 1, arbitrary, &mut msg);
+        j = match r2 {
+            Ok(e) => e,
+            Err(x) => {
+                return Err(x);
+            },
+        };
+        f += 1;
+    }
+    let r3 = json_serde::close_seq(&data, j);
+    match r3 {
+        Ok(e) => Ok(e),
+        Err(e) => Err(syn(e)),
+    }
+}
+
+
+/// serde_derive's `visit_map` for a struct, then `end_map`.
+fn struct_map_flat(
+    data: &[u8],
+    start: usize,
+    room: usize,
+    arbitrary: bool,
+    names: &[u8],
+    types: &[u8],
+    optional: u8,
+    deny: bool,
+    msg: &mut [u8],
+) -> Result<usize, Fail>
+    uses alloc
+{
+    if room == 0 {
+        return Err(data_fail(0, start, true));
+    }
+    let mut seen: u8 = 0;
+    let mut j = start;
+    let mut first = true;
+    let mut key: [u8; 256] = [0u8; 256];
+    let mut fuel = data.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let r = json_serde::next_key(&data, j, first);
+        let k = match r {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        first = false;
+        if data[k] == 125 {
+            let m = first_missing(types.len(), seen, optional);
+            if m != 255 {
+                let mut a: usize = 0;
+                let mut z: usize = 0;
+                let found = name_span(&names, m, &mut a, &mut z);
+        if found && a <= z && z <= names.len() {
+                    let n = json_message::missing_field(&mut msg, 0, &names[a..z]);
+                    return Err(data_fail(n, k, false));
+                }
+                return Err(data_fail(0, k, false));
+            }
+            let r2 = json_serde::close_map(&data, k);
+            match r2 {
+                Ok(e) => {
+                    return Ok(e);
+                },
+                Err(e) => {
+                    return Err(syn(e));
+                },
+            }
+        }
+        let mut klen: usize = 0;
+        let r3 = key_at(&data, k, &mut key, &mut klen);
+        let e = match r3 {
+            Ok(e) => e,
+            Err(x) => {
+                return Err(x);
+            },
+        };
+        if klen > 256 {
+            return Err(data_fail(0, e, true));
+        }
+        let which = field_index(&names, types.len(), &key[0..klen]);
+        if which >= types.len() || which >= 8 {
+            if deny {
+                let n1 = json_message::unknown_field(&mut msg, 0, &key[0..klen], &names);
+                return Err(data_fail(n1, e, false));
+            }
+            let r4 = json_serde::colon(&data, e);
+            let c = match r4 {
+                Ok(c) => c,
+                Err(x) => {
+                    return Err(syn(x));
+                },
+            };
+            let r5 = json_serde::ignore(&data, c);
+            j = match r5 {
+                Ok(v) => v,
+                Err(x) => {
+                    return Err(syn(x));
+                },
+            };
+        } else {
+            let bit = BIT[which];
+            if (seen & bit) != 0 {
+                let n2 = json_message::duplicate_field(&mut msg, 0, &key[0..klen]);
+                return Err(data_fail(n2, e, false));
+            }
+            seen = seen | bit;
+            let r6 = json_serde::colon(&data, e);
+            let c1 = match r6 {
+                Ok(c) => c,
+                Err(x) => {
+                    return Err(syn(x));
+                },
+            };
+            let r7 = field_flat(&data, c1, types[which], room - 1, arbitrary, &mut msg);
+            j = match r7 {
+                Ok(v) => v,
+                Err(x) => {
+                    return Err(x);
+                },
+            };
+        }
+    }
+    Err(data_fail(0, j, true))
+}
+
+
+/// One field value of `Outer` (field code `ty`); `room` as for
+/// `json_serde::open`.
+fn field(data: &[u8], c: usize, ty: u8, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    if ty == F_VEC_STRICT {
+        let r = vec_strict(&data, c, room, arbitrary, &mut msg);
+        return r;
+    }
+    if ty == T_OP {
+        let r1 = op(&data, c, room, arbitrary, &mut msg);
+        return r1;
+    }
+    let r2 = field_flat(&data, c, ty, room, arbitrary, &mut msg);
+    r2
+}
+
+
+fn strict(data: &[u8], i: usize, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    let r = structure_flat(&data, i, room, arbitrary, b"id\0name", b"\x03\x0b", 0, true, E_STRICT, &mut msg);
+    r
+}
+
+/// `Vec<Strict>`.
+fn vec_strict(data: &[u8], i: usize, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if data[p] != 91 {
+        let f = wrong_type(&data, p, arbitrary, E_SEQ, &mut msg);
+        return Err(f);
+    }
+    let r1 = json_serde::open(&data, p, room);
+    let mut j = match r1 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if room == 0 {
+        return Err(data_fail(0, j, true));
+    }
+    let mut first = true;
+    let mut fuel = data.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let r2 = json_serde::next_element(&data, j, first);
+        let k = match r2 {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        first = false;
+        if data[k] == 93 {
+            let r3 = json_serde::close_seq(&data, k);
+            match r3 {
+                Ok(e) => {
+                    return Ok(e);
+                },
+                Err(e) => {
+                    return Err(syn(e));
+                },
+            }
+        }
+        let r4 = strict(&data, k, room - 1, arbitrary, &mut msg);
+        j = match r4 {
+            Ok(e) => e,
+            Err(f) => {
+                return Err(place_seq(&data, f));
+            },
+        };
+    }
+    Err(data_fail(0, j, true))
+}
+
+/// Which of Op's variants the decoded name `key` is: 0 Stop, 1 Move,
+/// 2 Pair, 3 Rect, 255 none.
+fn variant(key: &[u8]) -> u8 {
+    if same(&key, b"Stop") {
+        return 0;
+    }
+    if same(&key, b"Move") {
+        return 1;
+    }
+    if same(&key, b"Pair") {
+        return 2;
+    }
+    if same(&key, b"Rect") {
+        return 3;
+    }
+    255
+}
+
+/// `Op::Pair(u8, u8)`: `deserialize_seq` with the tuple variant's visitor.
+fn pair(data: &[u8], i: usize, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail> {
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    if data[p] != 91 {
+        let f = wrong_type(&data, p, arbitrary, E_PAIR, &mut msg);
+        return Err(f);
+    }
+    let r1 = json_serde::open(&data, p, room);
+    let start = match r1 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let mut j = start;
+    let mut f: usize = 0;
+    while f < 2
+        invariant f <= 2
+        decreases 2 - f
+    {
+        let r2 = json_serde::next_element(&data, j, f == 0);
+        let k = match r2 {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(syn(e));
+            },
+        };
+        if data[k] == 93 {
+            let n = length_message(&mut msg, f as u64, E_PAIR);
+            return Err(place_seq(&data, data_fail(n, k, false)));
+        }
+        let mut v: u64 = 0;
+        let r3 = integer(&data, k, T_U8, arbitrary, &mut v, &mut msg);
+        j = match r3 {
+            Ok(e) => e,
+            Err(x) => {
+                return Err(place_seq(&data, x));
+            },
+        };
+        f += 1;
+    }
+    let r4 = json_serde::close_seq(&data, j);
+    match r4 {
+        Ok(e) => Ok(e),
+        Err(e) => Err(syn(e)),
+    }
+}
+
+/// The content of Op's variant `v` after its colon (externally tagged map
+/// form). `room` is the enum's own.
+fn content(data: &[u8], c: usize, v: u8, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    let mut val: u64 = 0;
+    if v == 0 {
+        let r = simple(&data, c, T_UNIT, arbitrary, &mut val, &mut msg);
+        return r;
+    }
+    if v == 1 {
+        let r1 = integer(&data, c, T_I64, arbitrary, &mut val, &mut msg);
+        return r1;
+    }
+    if room == 0 {
+        return Err(data_fail(0, c, true));
+    }
+    if v == 2 {
+        let r2 = pair(&data, c, room - 1, arbitrary, &mut msg);
+        return r2;
+    }
+    let r3 = structure_flat(&data, c, room - 1, arbitrary, b"w\0h", b"\x03\x03", 0, false, E_RECT, &mut msg);
+    r3
+}
+
+/// `Op` (`deserialize_enum`, externally tagged).
+fn op(data: &[u8], i: usize, room: usize, arbitrary: bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    let r = json_serde::peek(&data, i);
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let b = data[p];
+    let mut key: [u8; 256] = [0u8; 256];
+    let mut klen: usize = 0;
+    if b == 34 {
+        let r1 = key_at(&data, p, &mut key, &mut klen);
+        let e = match r1 {
+            Ok(e) => e,
+            Err(x) => {
+                return Err(x);
+            },
+        };
+        if klen > 256 {
+            return Err(data_fail(0, e, true));
+        }
+        let v = variant(&key[0..klen]);
+        if v == 0 {
+            return Ok(e);
+        }
+        if v == 255 {
+            let n = json_message::unknown_variant(&mut msg, 0, &key[0..klen], b"Stop\0Move\0Pair\0Rect");
+            return Err(data_fail(n, e, true));
+        }
+        let mut ety = E_NEWTYPE;
+        if v == 2 {
+            ety = E_TUPLE;
+        }
+        if v == 3 {
+            ety = E_STRUCT_VARIANT;
+        }
+        let n1 = message(&mut msg, false, json_message::UNEXPECTED_UNIT_VARIANT, 0, b"", ety);
+        return Err(data_fail(n1, e, false));
+    }
+    if b != 123 {
+        return Err(syn(json_serde::peek_error(&data, p, json_scan::SE_EXPECTED_VALUE)));
+    }
+    let r2 = json_serde::open(&data, p, room);
+    let j = match r2 {
+        Ok(j) => j,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let r3 = json_serde::variant_key(&data, j);
+    let k = match r3 {
+        Ok(k) => k,
+        Err(e) => {
+            return Err(syn(e));
+        },
+    };
+    let r4 = key_at(&data, k, &mut key, &mut klen);
+    let e1 = match r4 {
+        Ok(e) => e,
+        Err(x) => {
+            return Err(x);
+        },
+    };
+    if klen > 256 {
+        return Err(data_fail(0, e1, true));
+    }
+    let v1 = variant(&key[0..klen]);
+    if v1 == 255 {
+        let n2 = json_message::unknown_variant(&mut msg, 0, &key[0..klen], b"Stop\0Move\0Pair\0Rect");
+        return Err(data_fail(n2, e1, true));
+    }
+    let r5 = json_serde::colon(&data, e1);
+    let c = match r5 {
+        Ok(c) => c,
+        Err(x) => {
+            return Err(syn(x));
+        },
+    };
+    let r6 = content(&data, c, v1, room, arbitrary, &mut msg);
+    let after = match r6 {
+        Ok(x) => x,
+        Err(x) => {
+            return Err(x);
+        },
+    };
+    let r7 = json_serde::close_enum(&data, after);
+    match r7 {
+        Ok(x) => Ok(x),
+        Err(x) => Err(syn(x)),
+    }
+}
+
+fn syn_result(r: Result<usize, JsonError>) -> Result<usize, Fail> {
+    match r {
+        Ok(e) => Ok(e),
+        Err(e) => Err(syn(e)),
+    }
+}
+
+/// Decodes the root value as type `ty`: the index after it. Scalars leave
+/// their value in `val` (u128/i128 magnitude in `wide`, sign in `negative`).
+fn root(data: &[u8], ty: u8, arbitrary: bool, val: &mut u64, wide: &mut u128, negative: &mut bool, msg: &mut [u8]) -> Result<usize, Fail>
+    uses alloc
+{
+    let room = json_scan::SERDE_DEPTH;
+    if ty >= T_U8 && ty <= T_I64 {
+        let r = integer(&data, 0, ty, arbitrary, &mut val, &mut msg);
+        return r;
+    }
+    if ty >= T_F64 && ty <= T_UNIT {
+        let r1 = simple(&data, 0, ty, arbitrary, &mut val, &mut msg);
+        return r1;
+    }
+    if ty == T_U128 {
+        let mut pos: usize = 0;
+        let x = json_serde::u128_value(&data, &mut pos);
+        match x {
+            Ok(v) => {
+                wide = v;
+                return Ok(pos);
+            },
+            Err(e) => {
+                return Err(syn(e));
+            },
+        }
+    }
+    if ty == T_I128 {
+        let mut pos1: usize = 0;
+        let x1 = json_serde::i128_value(&data, &mut pos1);
+        match x1 {
+            Ok(v) => {
+                if v < 0 {
+                    negative = true;
+                    let m = 0 - (v + 1);
+                    wide = (m as u128) + 1;
+                } else {
+                    wide = v as u128;
+                }
+                return Ok(pos1);
+            },
+            Err(e) => {
+                return Err(syn(e));
+            },
+        }
+    }
+    if ty == T_VALUE {
+        let x2 = json_serde::value_end(&data, 0, room);
+        return syn_result(x2);
+    }
+    if ty == T_IGNORED {
+        let x3 = json_serde::ignore(&data, 0);
+        return syn_result(x3);
+    }
+    if ty == T_RAW {
+        let x4 = json_serde::raw_end(&data, 0);
+        return syn_result(x4);
+    }
+    if ty == T_OPTION {
+        let r2 = option(&data, 0, T_U64, arbitrary, &mut msg);
+        return r2;
+    }
+    if ty == T_VEC {
+        let r3 = vec_i32(&data, 0, room, arbitrary, &mut msg);
+        return r3;
+    }
+    if ty == T_MAP {
+        let r4 = map_u8(&data, 0, room, arbitrary, &mut msg);
+        return r4;
+    }
+    if ty == T_REQ {
+        let r5 = structure_flat(&data, 0, room, arbitrary, b"amount\0memo\0tag", b"\x04\x0b\x1e", 4, false, E_REQ, &mut msg);
+        return r5;
+    }
+    if ty == T_STRICT {
+        let r6 = strict(&data, 0, room, arbitrary, &mut msg);
+        return r6;
+    }
+    if ty == T_OP {
+        let r7 = op(&data, 0, room, arbitrary, &mut msg);
+        return r7;
+    }
+    let r8 = structure(&data, 0, room, arbitrary, b"items\0kind\0note", b"\x20\x19\x1f", 4, false, E_OUTER, &mut msg);
+    r8
+}
+
+fn print_word(v: u64)
+    uses io
+{
+    let mut text: [u8; 16] = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let shift = (60 - 4 * i) as u32;
+        text[i] = HEX[((v >> shift) % 16) as usize];
+        i += 1;
+    }
+    print_bytes(&text[0..16]);
+}
+
+fn print_hex(data: &[u8])
+    uses io
+{
+    let mut text: [u8; 64] = [0u8; 64];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len() && n < 32
+        decreases data.len() - i
+    {
+        text[2 * n] = HEX[(data[i] / 16) as usize];
+        text[2 * n + 1] = HEX[(data[i] % 16) as usize];
+        n += 1;
+        if n == 32 {
+            print_bytes(&text[0..64]);
+            n = 0;
+        }
+        i += 1;
+    }
+    print_bytes(&text[0..2 * n]);
+}
+
+fn print_u128(v: u128)
+    uses io
+{
+    let mut digits: [u8; 40] = [0u8; 40];
+    let mut n: usize = 0;
+    let mut x = v;
+    while n < 39
+        invariant n <= 39
+        decreases 39 - n
+    {
+        digits[39 - n] = 48 + (x % 10) as u8;
+        n += 1;
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    print_bytes(&digits[40 - n..40]);
+}
+
+/// Prints the value of a successful decode.
+fn print_ok(data: &[u8], ty: u8, end: usize, val: u64, wide: u128, negative: bool)
+    uses io, alloc
+{
+    print_str("ok");
+    if ty == T_U8 || ty == T_U16 || ty == T_U32 || ty == T_U64 {
+        print_str(" ");
+        print_uint(val);
+    } else if ty >= T_I8 && ty <= T_I64 {
+        print_str(" ");
+        let s = val as% i64;
+        if s < 0 {
+            print_str("-");
+            let m = 0 - (s + 1);
+            print_u128((m as u128) + 1);
+        } else {
+            print_uint(val);
+        }
+    } else if ty == T_U128 || ty == T_I128 {
+        print_str(" ");
+        if negative {
+            print_str("-");
+        }
+        print_u128(wide);
+    } else if ty == T_F64 {
+        print_str(" f");
+        print_word(val);
+    } else if ty == T_BOOL {
+        if val == 1 {
+            print_str(" true");
+        } else {
+            print_str(" false");
+        }
+    } else if ty == T_UNIT {
+        print_str(" null");
+    } else if ty == T_STRING {
+        print_str(" s");
+        let mut text: Vec<u8> = vec_new();
+        let p = json_scan::skip_ws(&data, 0, data.len());
+        let d = json_read::string_vec(&data, Span { start: p, end: end }, &mut text);
+        match d {
+            Ok(_) => {
+                let m = text.len();
+                print_hex(&text[0..m]);
+            },
+            Err(_) => print_str("?"),
+        }
+    } else if ty == T_RAW {
+        print_str(" r");
+        let q = json_scan::skip_ws(&data, 0, data.len());
+        if q <= end && end <= data.len() {
+            print_hex(&data[q..end]);
+        }
+    }
+}
+
+/// Prints `text` with LF, CR and backslash escaped (`\\n`, `\\r`, `\\\\`),
+/// so that one record stays one line.
+fn print_escaped(text: &[u8])
+    uses io
+{
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant start <= i && i <= text.len()
+        decreases text.len() - i
+    {
+        let b = text[i];
+        if b == 10 || b == 13 || b == 92 {
+            print_bytes(&text[start..i]);
+            if b == 10 {
+                print_str("\\n");
+            } else if b == 13 {
+                print_str("\\r");
+            } else {
+                print_str("\\\\");
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    print_bytes(&text[start..text.len()]);
+}
+
+/// Prints serde_json's Display of the failure.
+fn print_fail(data: &[u8], f: Fail, msg: &[u8])
+    uses io
+{
+    print_str("err ");
+    if f.code != 0 {
+        let mut text: [u8; 160] = [0u8; 160];
+        let n = json_message::syntax_message(&data, f.code, f.index, &mut text, 0);
+        if n == 0 || n > 160 {
+            print_str("?syntax");
+            return;
+        }
+        print_escaped(&text[0..n]);
+        return;
+    }
+    if f.len == 0 || f.len > msg.len() {
+        print_str("?data");
+        return;
+    }
+    print_escaped(&msg[0..f.len]);
+    if f.placed {
+        let mut pos: [u8; 64] = [0u8; 64];
+        let m = json_message::put_position(&data, f.index, &mut pos, 0);
+        if m == 0 || m > 64 {
+            print_str("?position");
+            return;
+        }
+        print_bytes(&pos[0..m]);
+    }
+}
+
+/// Decodes one body and prints its line.
+fn run(data: &[u8], ty: u8, arbitrary: bool)
+    uses io, alloc
+{
+    let mut msg: [u8; 4096] = [0u8; 4096];
+    let mut val: u64 = 0;
+    let mut wide: u128 = 0;
+    let mut negative = false;
+    let r = root(&data, ty, arbitrary, &mut val, &mut wide, &mut negative, &mut msg[0..4096]);
+    let e = match r {
+        Ok(e) => e,
+        Err(f) => {
+            print_fail(&data, f, &msg[0..4096]);
+            println();
+            return;
+        },
+    };
+    let t = json_serde::end(&data, e);
+    match t {
+        Ok(_) => {},
+        Err(x) => {
+            print_fail(&data, syn(x), &msg[0..4096]);
+            println();
+            return;
+        },
+    }
+    print_ok(&data, ty, e, val, wide, negative);
+    println();
+}
+
+fn push(v: &mut Vec<u8>, b: u8)
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut v, 1);
+    if ok {
+        vec_push(&mut v, b);
+    }
+}
+
+fn read_into(v: &mut Vec<u8>, n: usize) -> bool
+    uses io, alloc
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        match read_byte() {
+            Some(b) => push(&mut v, b),
+            None => {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_length() -> Option<usize>
+    uses io
+{
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let b = match read_byte() {
+            Some(x) => x as usize,
+            None => {
+                return None;
+            }
+        };
+        if v > 16777215 {
+            return None;
+        }
+        v = v * 256 + b;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut r: usize = 0;
+    while r < 16777216
+        decreases 16777216 - r
+    {
+        let ty = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let flags = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let dlen = match read_length() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let mut data: Vec<u8> = vec_new();
+        let ok = read_into(&mut data, dlen);
+        if !ok || data.len() != dlen {
+            return 1;
+        }
+        let n = data.len();
+        run(&data[0..n], ty, (flags % 2) == 1);
+        r += 1;
+    }
+    1
+}

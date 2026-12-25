@@ -36,32 +36,100 @@ fn digits_end(data: &[u8], pos: usize, end: usize) -> usize
     i
 }
 
-pub fn number_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize {
+/// Internal code: the input ended inside a number. serde reports it as
+/// EofWhileParsingValue; the coarse kind stays `ERR_NUMBER`, as `number_end`
+/// always reported it.
+const NUMBER_EOF: u8 = 56;
+
+pub fn coarse(kind: u8) -> u8 {
+    if kind >= 32 && kind <= 35 {
+        return ERR_EOF;
+    }
+    if kind == SE_INVALID_ESCAPE {
+        return ERR_ESCAPE;
+    }
+    if kind == SE_INVALID_NUMBER || kind == SE_NUMBER_OUT_OF_RANGE || kind == NUMBER_EOF {
+        return ERR_NUMBER;
+    }
+    if kind == SE_INVALID_UNICODE {
+        return ERR_UTF8;
+    }
+    if kind == SE_CONTROL {
+        return ERR_CONTROL;
+    }
+    if kind == SE_LONE_LEADING_SURROGATE || kind == SE_UNEXPECTED_END_OF_HEX_ESCAPE {
+        return ERR_SURROGATE;
+    }
+    if kind == SE_TRAILING_CHARACTERS {
+        return ERR_TRAILING;
+    }
+    if kind == SE_RECURSION_LIMIT {
+        return ERR_DEPTH;
+    }
+    if kind >= 36 && kind <= 54 {
+        return ERR_SYNTAX;
+    }
+    kind
+}
+
+/// Turns an internal fine code into the coarse kind (old entry points).
+fn to_coarse(fault: &mut JsonError) {
+    fault.kind = coarse(fault.kind);
+}
+
+/// Turns an internal failure into serde's code and index: the internal offset
+/// is the byte serde blames, serde's index is the one after it, capped at the
+/// input length (an end-of-input failure is recorded at the length).
+fn to_serde(n: usize, fault: &mut JsonError)
+    ensures fault.offset <= n
+{
+    if fault.kind == NUMBER_EOF {
+        fault.kind = SE_EOF_VALUE;
+    }
+    if fault.offset >= n {
+        fault.offset = n;
+    } else {
+        fault.offset = fault.offset + 1;
+    }
+}
+
+/// A number token. `lenient` gives serde's `ignore_integer` codes (every
+/// failure InvalidNumber); otherwise `scan_integer`'s (the input ending inside
+/// the number is EofWhileParsingValue).
+fn number_scan(data: &[u8], pos: usize, end: usize, lenient: bool, fault: &mut JsonError) -> usize
+    requires pos <= end && end <= data.len()
+    ensures result == 0 || (pos < result && result <= end)
+{
+    let eof_code: u8 = if lenient { SE_INVALID_NUMBER } else { NUMBER_EOF };
     let mut i = pos;
     if i < end && data[i] == 45 {
         i += 1;
     }
     if i >= end {
-        fail(&mut fault, ERR_NUMBER, i);
+        fail(&mut fault, eof_code, end);
         return 0;
     }
     let b = data[i];
     if b == 48 {
         i += 1;
         if i < end && data[i] >= 48 && data[i] <= 57 {
-            fail(&mut fault, ERR_NUMBER, i);
+            fail(&mut fault, SE_INVALID_NUMBER, i);
             return 0;
         }
     } else if b >= 49 && b <= 57 {
         i = digits_end(&data, i + 1, end);
     } else {
-        fail(&mut fault, ERR_NUMBER, i);
+        fail(&mut fault, SE_INVALID_NUMBER, i);
         return 0;
     }
     if i < end && data[i] == 46 {
         let f = digits_end(&data, i + 1, end);
         if f == i + 1 {
-            fail(&mut fault, ERR_NUMBER, f);
+            if f >= end {
+                fail(&mut fault, eof_code, end);
+            } else {
+                fail(&mut fault, SE_INVALID_NUMBER, f);
+            }
             return 0;
         }
         i = f;
@@ -73,12 +141,24 @@ pub fn number_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) ->
         }
         let f = digits_end(&data, j, end);
         if f == j {
-            fail(&mut fault, ERR_NUMBER, f);
+            if j >= end {
+                fail(&mut fault, eof_code, end);
+            } else {
+                fail(&mut fault, SE_INVALID_NUMBER, j);
+            }
             return 0;
         }
         i = f;
     }
     i
+}
+
+pub fn number_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize {
+    let e = number_scan(&data, pos, end, false, &mut fault);
+    if e == 0 {
+        to_coarse(&mut fault);
+    }
+    e
 }
 
 /// Width of the UTF-8 sequence led by `b`, or 0 when `b` cannot lead one.
@@ -127,19 +207,18 @@ fn utf8_high(b: u8) -> u8
     191
 }
 
-fn utf8_end(data: &[u8], i: usize, end: usize, fault: &mut JsonError) -> usize
+/// The end of the well-formed UTF-8 sequence at `i`, or 0.
+fn utf8_next(data: &[u8], i: usize, end: usize) -> usize
     requires i < end && end <= data.len()
     ensures result == 0 || (i < result && result <= end)
 {
     let b = data[i];
     let width = utf8_width(b);
     if width == 0 || end - i < width {
-        fail(&mut fault, ERR_UTF8, i);
         return 0;
     }
     let c = data[i + 1];
     if c < utf8_low(b) || c > utf8_high(b) {
-        fail(&mut fault, ERR_UTF8, i);
         return 0;
     }
     let mut k: usize = 2;
@@ -149,7 +228,6 @@ fn utf8_end(data: &[u8], i: usize, end: usize, fault: &mut JsonError) -> usize
     {
         let d = data[i + k];
         if d < 128 || d > 191 {
-            fail(&mut fault, ERR_UTF8, i);
             return 0;
         }
         k += 1;
@@ -192,12 +270,15 @@ fn hex4(data: &[u8], at: usize, end: usize) -> u32
     a * 4096 + b * 256 + c * 16 + d
 }
 
-fn escape_end(data: &[u8], i: usize, end: usize, fault: &mut JsonError) -> usize
+/// The escape at `i` (a backslash), with read.rs `parse_escape` /
+/// `parse_unicode_escape` positions (validate) or `ignore_escape` (lenient:
+/// four hex digits, surrogates unchecked).
+fn escape_scan(data: &[u8], i: usize, end: usize, lenient: bool, fault: &mut JsonError) -> usize
     requires i < end && end <= data.len()
     ensures result == 0 || (i < result && result <= end)
 {
     if end - i < 2 {
-        fail(&mut fault, ERR_EOF, end);
+        fail(&mut fault, SE_EOF_STRING, end);
         return 0;
     }
     let c = data[i + 1];
@@ -208,46 +289,77 @@ fn escape_end(data: &[u8], i: usize, end: usize, fault: &mut JsonError) -> usize
         return i + 2;
     }
     if c != 117 {
-        fail(&mut fault, ERR_ESCAPE, i);
+        fail(&mut fault, SE_INVALID_ESCAPE, i + 1);
+        return 0;
+    }
+    if end - i < 6 {
+        fail(&mut fault, SE_EOF_STRING, end);
         return 0;
     }
     let u = hex4(&data, i + 2, end);
     if u > 65535 {
-        fail(&mut fault, ERR_ESCAPE, i);
+        fail(&mut fault, SE_INVALID_ESCAPE, i + 5);
         return 0;
     }
+    if lenient {
+        return i + 6;
+    }
     if u >= 56320 && u <= 57343 {
-        fail(&mut fault, ERR_SURROGATE, i);
+        fail(&mut fault, SE_LONE_LEADING_SURROGATE, i + 5);
         return 0;
     }
     if u < 55296 || u > 56319 {
         return i + 6;
     }
-    if end - i < 12 {
-        fail(&mut fault, ERR_SURROGATE, i);
+    if end - i < 7 {
+        fail(&mut fault, SE_EOF_STRING, end);
         return 0;
     }
-    if data[i + 6] != 92 || data[i + 7] != 117 {
-        fail(&mut fault, ERR_SURROGATE, i);
+    if data[i + 6] != 92 {
+        fail(&mut fault, SE_UNEXPECTED_END_OF_HEX_ESCAPE, i + 6);
+        return 0;
+    }
+    if end - i < 8 {
+        fail(&mut fault, SE_EOF_STRING, end);
+        return 0;
+    }
+    if data[i + 7] != 117 {
+        fail(&mut fault, SE_UNEXPECTED_END_OF_HEX_ESCAPE, i + 7);
+        return 0;
+    }
+    if end - i < 12 {
+        fail(&mut fault, SE_EOF_STRING, end);
         return 0;
     }
     let l = hex4(&data, i + 8, end);
+    if l > 65535 {
+        fail(&mut fault, SE_INVALID_ESCAPE, i + 11);
+        return 0;
+    }
     if l < 56320 || l > 57343 {
-        fail(&mut fault, ERR_SURROGATE, i);
+        fail(&mut fault, SE_LONE_LEADING_SURROGATE, i + 11);
         return 0;
     }
     i + 12
 }
 
-pub fn string_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize {
+/// The string token whose quote is at `pos`, with read.rs `parse_str`
+/// semantics (validate: a control character fails at once, invalid UTF-8 only
+/// at the closing quote, `as_str`) or `ignore_str` (lenient: bytes are not
+/// checked, and a control character is reported before it is consumed).
+fn string_scan(data: &[u8], pos: usize, end: usize, lenient: bool, fault: &mut JsonError) -> usize
+    requires pos <= end && end <= data.len()
+    ensures result == 0 || (pos < result && result <= end)
+{
     if pos >= end {
-        fail(&mut fault, ERR_EOF, end);
+        fail(&mut fault, SE_EOF_STRING, end);
         return 0;
     }
     if data[pos] != 34 {
-        fail(&mut fault, ERR_SYNTAX, pos);
+        fail(&mut fault, SE_EXPECTED_DOUBLE_QUOTE, pos);
         return 0;
     }
+    let mut bad = false;
     let mut i = pos + 1;
     while i < end
         invariant pos < i && i <= end && end <= data.len()
@@ -255,29 +367,47 @@ pub fn string_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) ->
     {
         let b = data[i];
         if b == 34 {
+            if bad {
+                fail(&mut fault, SE_INVALID_UNICODE, i);
+                return 0;
+            }
             return i + 1;
         }
         if b == 92 {
-            let e = escape_end(&data, i, end, &mut fault);
+            let e = escape_scan(&data, i, end, lenient, &mut fault);
             if e == 0 {
                 return 0;
             }
             i = e;
         } else if b < 32 {
-            fail(&mut fault, ERR_CONTROL, i);
+            if lenient {
+                fail(&mut fault, SE_CONTROL, i - 1);
+            } else {
+                fail(&mut fault, SE_CONTROL, i);
+            }
             return 0;
-        } else if b < 128 {
+        } else if b < 128 || lenient {
             i += 1;
         } else {
-            let e = utf8_end(&data, i, end, &mut fault);
+            let e = utf8_next(&data, i, end);
             if e == 0 {
-                return 0;
+                bad = true;
+                i += 1;
+            } else {
+                i = e;
             }
-            i = e;
         }
     }
-    fail(&mut fault, ERR_EOF, end);
+    fail(&mut fault, SE_EOF_STRING, end);
     0
+}
+
+pub fn string_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize {
+    let e = string_scan(&data, pos, end, false, &mut fault);
+    if e == 0 {
+        to_coarse(&mut fault);
+    }
+    e
 }
 
 /// The end of the literal `w` at `pos`.
@@ -291,11 +421,11 @@ fn word_end(data: &[u8], pos: usize, end: usize, w: &[u8], fault: &mut JsonError
         decreases w.len() - k
     {
         if k >= end - pos {
-            fail(&mut fault, ERR_EOF, end);
+            fail(&mut fault, SE_EOF_VALUE, end);
             return 0;
         }
         if data[pos + k] != w[k] {
-            fail(&mut fault, ERR_SYNTAX, pos + k);
+            fail(&mut fault, SE_EXPECTED_IDENT, pos + k);
             return 0;
         }
         k += 1;
@@ -303,24 +433,25 @@ fn word_end(data: &[u8], pos: usize, end: usize, w: &[u8], fault: &mut JsonError
     pos + w.len()
 }
 
-/// The recursive value scanner. `room` is the number of containers that may
-/// still open.
+/// The recursive value scanner, de.rs `deserialize_any` for `Value` with
+/// `arbitrary_precision`. `room` is the number of containers that may still
+/// open (`check_recursion!`).
 fn scan(data: &[u8], pos: usize, end: usize, room: usize, fault: &mut JsonError) -> usize
     requires pos <= end && end <= data.len()
     ensures result == 0 || (pos < result && result <= end)
     decreases room
 {
     if pos >= end {
-        fail(&mut fault, ERR_EOF, end);
+        fail(&mut fault, SE_EOF_VALUE, end);
         return 0;
     }
     let b = data[pos];
     if b == 34 {
-        let e = string_end(&data, pos, end, &mut fault);
+        let e = string_scan(&data, pos, end, false, &mut fault);
         return e;
     }
     if b == 45 || (b >= 48 && b <= 57) {
-        let e = number_end(&data, pos, end, &mut fault);
+        let e = number_scan(&data, pos, end, false, &mut fault);
         return e;
     }
     if b == 116 {
@@ -336,17 +467,23 @@ fn scan(data: &[u8], pos: usize, end: usize, room: usize, fault: &mut JsonError)
         return e;
     }
     if b != 91 && b != 123 {
-        fail(&mut fault, ERR_SYNTAX, pos);
+        fail(&mut fault, SE_EXPECTED_VALUE, pos);
         return 0;
     }
     if room == 0 {
-        fail(&mut fault, ERR_DEPTH, pos);
+        fail(&mut fault, SE_RECURSION_LIMIT, pos);
         return 0;
     }
     let object = b == 123;
     let close: u8 = if object { 125 } else { 93 };
+    let eof_code: u8 = if object { SE_EOF_OBJECT } else { SE_EOF_LIST };
+    let next_code: u8 = if object { SE_EXPECTED_OBJECT_COMMA_OR_END } else { SE_EXPECTED_LIST_COMMA_OR_END };
     let mut i = skip_ws(&data, pos + 1, end);
-    if i < end && data[i] == close {
+    if i >= end {
+        fail(&mut fault, eof_code, end);
+        return 0;
+    }
+    if data[i] == close {
         return i + 1;
     }
     while i < end
@@ -356,20 +493,20 @@ fn scan(data: &[u8], pos: usize, end: usize, room: usize, fault: &mut JsonError)
         let mut v = i;
         if object {
             if data[i] != 34 {
-                fail(&mut fault, ERR_SYNTAX, i);
+                fail(&mut fault, SE_KEY_MUST_BE_A_STRING, i);
                 return 0;
             }
-            let k = string_end(&data, i, end, &mut fault);
+            let k = string_scan(&data, i, end, false, &mut fault);
             if k == 0 {
                 return 0;
             }
             let c = skip_ws(&data, k, end);
             if c >= end {
-                fail(&mut fault, ERR_EOF, end);
+                fail(&mut fault, SE_EOF_OBJECT, end);
                 return 0;
             }
             if data[c] != 58 {
-                fail(&mut fault, ERR_SYNTAX, c);
+                fail(&mut fault, SE_EXPECTED_COLON, c);
                 return 0;
             }
             v = skip_ws(&data, c + 1, end);
@@ -380,26 +517,266 @@ fn scan(data: &[u8], pos: usize, end: usize, room: usize, fault: &mut JsonError)
         }
         let j = skip_ws(&data, e, end);
         if j >= end {
-            fail(&mut fault, ERR_EOF, end);
+            fail(&mut fault, eof_code, end);
             return 0;
         }
         if data[j] == close {
             return j + 1;
         }
         if data[j] != 44 {
-            fail(&mut fault, ERR_SYNTAX, j);
+            fail(&mut fault, next_code, j);
             return 0;
         }
         i = skip_ws(&data, j + 1, end);
+        if i >= end {
+            fail(&mut fault, SE_EOF_VALUE, end);
+            return 0;
+        }
+        if data[i] == close {
+            fail(&mut fault, SE_TRAILING_COMMA, i);
+            return 0;
+        }
     }
-    fail(&mut fault, ERR_EOF, end);
+    fail(&mut fault, eof_code, end);
     0
 }
 
 pub fn value_end(data: &[u8], pos: usize, end: usize, max_depth: usize, fault: &mut JsonError) -> usize {
     let room = if max_depth > MAX_DEPTH { MAX_DEPTH } else { max_depth };
     let e = scan(&data, pos, end, room, &mut fault);
+    if e == 0 {
+        to_coarse(&mut fault);
+    }
     e
+}
+
+/// A scalar for `ignore_end`: a literal, a number or a string, lenient.
+fn ignore_scalar(data: &[u8], j: usize, end: usize, fault: &mut JsonError) -> usize
+    requires j < end && end <= data.len()
+    ensures result == 0 || (j < result && result <= end)
+{
+    let b = data[j];
+    if b == 110 {
+        let e = word_end(&data, j, end, b"null", &mut fault);
+        return e;
+    }
+    if b == 116 {
+        let e = word_end(&data, j, end, b"true", &mut fault);
+        return e;
+    }
+    if b == 102 {
+        let e = word_end(&data, j, end, b"false", &mut fault);
+        return e;
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        let e = number_scan(&data, j, end, true, &mut fault);
+        return e;
+    }
+    if b == 34 {
+        let e = string_scan(&data, j, end, true, &mut fault);
+        return e;
+    }
+    fail(&mut fault, SE_EXPECTED_VALUE, j);
+    0
+}
+
+const IG_VALUE: u8 = 0;
+const IG_KEY: u8 = 1;
+const IG_OPEN: u8 = 2;
+const IG_AFTER: u8 = 3;
+
+/// de.rs `ignore_value`: the value after the whitespace at `pos`, lenient,
+/// with no nesting limit. The open frames live in a heap stack, as serde
+/// keeps them in its scratch buffer; `ERR_ALLOC` when it cannot grow.
+fn ignore_scan(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize
+    uses alloc
+    requires pos <= end && end <= data.len()
+    ensures result == 0 || (pos < result && result <= end)
+{
+    let mut stack: Vec<u8> = vec_new();
+    let mut top: u8 = 0;
+    let mut state: u8 = IG_VALUE;
+    let mut i = pos;
+    while i <= end
+        invariant pos <= i && i <= end && end <= data.len() && state <= 3
+        decreases 4 * (end - i) + (state as usize)
+    {
+        let j = skip_ws(&data, i, end);
+        let object = top == 123;
+        let close: u8 = if object { 125 } else { 93 };
+        if state == IG_VALUE {
+            if j >= end {
+                fail(&mut fault, SE_EOF_VALUE, end);
+                return 0;
+            }
+            let b = data[j];
+            if b == 91 || b == 123 {
+                if top != 0 {
+                    let room = vec_try_reserve(&mut stack, 1);
+                    if !room {
+                        fail(&mut fault, ERR_ALLOC, j);
+                        return 0;
+                    }
+                    vec_push(&mut stack, top);
+                }
+                top = b;
+                i = j + 1;
+                state = IG_OPEN;
+            } else {
+                let e = ignore_scalar(&data, j, end, &mut fault);
+                if e == 0 {
+                    return 0;
+                }
+                if top == 0 {
+                    return e;
+                }
+                i = e;
+                state = IG_AFTER;
+            }
+        } else if state == IG_KEY {
+            if j >= end {
+                fail(&mut fault, SE_EOF_OBJECT, end);
+                return 0;
+            }
+            if data[j] != 34 {
+                fail(&mut fault, SE_KEY_MUST_BE_A_STRING, j);
+                return 0;
+            }
+            let k = string_scan(&data, j, end, true, &mut fault);
+            if k == 0 {
+                return 0;
+            }
+            let c = skip_ws(&data, k, end);
+            if c >= end {
+                fail(&mut fault, SE_EOF_OBJECT, end);
+                return 0;
+            }
+            if data[c] != 58 {
+                fail(&mut fault, SE_EXPECTED_COLON, c);
+                return 0;
+            }
+            i = c + 1;
+            state = IG_VALUE;
+        } else {
+            if j >= end {
+                if object {
+                    fail(&mut fault, SE_EOF_OBJECT, end);
+                } else {
+                    fail(&mut fault, SE_EOF_LIST, end);
+                }
+                return 0;
+            }
+            let c = data[j];
+            if c == close {
+                i = j + 1;
+                if stack.len() == 0 {
+                    return i;
+                }
+                let last = stack.len() - 1;
+                top = vec_remove(&mut stack, last);
+                state = IG_AFTER;
+            } else if state == IG_OPEN {
+                i = j;
+                if object {
+                    state = IG_KEY;
+                } else {
+                    state = IG_VALUE;
+                }
+            } else if c == 44 {
+                i = j + 1;
+                if object {
+                    state = IG_KEY;
+                } else {
+                    state = IG_VALUE;
+                }
+            } else {
+                if object {
+                    fail(&mut fault, SE_EXPECTED_OBJECT_COMMA_OR_END, j);
+                } else {
+                    fail(&mut fault, SE_EXPECTED_LIST_COMMA_OR_END, j);
+                }
+                return 0;
+            }
+        }
+    }
+    fail(&mut fault, SE_EOF_VALUE, end);
+    0
+}
+
+pub fn serde_string_end(data: &[u8], pos: usize, lenient: bool, fault: &mut JsonError) -> usize {
+    let n = data.len();
+    if pos > n {
+        fault.kind = SE_EOF_STRING;
+        fault.offset = n;
+        return 0;
+    }
+    let e = string_scan(&data, pos, n, lenient, &mut fault);
+    if e == 0 {
+        to_serde(n, &mut fault);
+    }
+    e
+}
+
+pub fn serde_number_end(data: &[u8], pos: usize, lenient: bool, fault: &mut JsonError) -> usize {
+    let n = data.len();
+    if pos > n {
+        fault.kind = SE_EOF_VALUE;
+        fault.offset = n;
+        return 0;
+    }
+    let e = number_scan(&data, pos, n, lenient, &mut fault);
+    if e == 0 {
+        to_serde(n, &mut fault);
+    }
+    e
+}
+
+pub fn serde_value_end(data: &[u8], pos: usize, room: usize, fault: &mut JsonError) -> usize {
+    let n = data.len();
+    if pos > n {
+        fault.kind = SE_EOF_VALUE;
+        fault.offset = n;
+        return 0;
+    }
+    let r = if room > MAX_DEPTH { MAX_DEPTH } else { room };
+    let s = skip_ws(&data, pos, n);
+    let e = scan(&data, s, n, r, &mut fault);
+    if e == 0 {
+        to_serde(n, &mut fault);
+    }
+    e
+}
+
+pub fn ignore_end(data: &[u8], pos: usize, fault: &mut JsonError) -> usize {
+    let n = data.len();
+    if pos > n {
+        fault.kind = SE_EOF_VALUE;
+        fault.offset = n;
+        return 0;
+    }
+    let e = ignore_scan(&data, pos, n, &mut fault);
+    if e == 0 {
+        if fault.kind != ERR_ALLOC {
+            to_serde(n, &mut fault);
+        }
+    }
+    e
+}
+
+pub fn serde_parse(data: &[u8]) -> Result<Span, JsonError> {
+    let n = data.len();
+    let s = skip_ws(&data, 0, n);
+    let mut fault = JsonError { kind: ERR_NONE, offset: 0 };
+    let e = scan(&data, s, n, SERDE_DEPTH, &mut fault);
+    if e == 0 {
+        to_serde(n, &mut fault);
+        return Err(fault);
+    }
+    let t = skip_ws(&data, e, n);
+    if t < n {
+        return Err(JsonError { kind: SE_TRAILING_CHARACTERS, offset: t + 1 });
+    }
+    Ok(Span { start: s, end: e })
 }
 
 fn bad_char() -> Char
@@ -527,7 +904,6 @@ pub fn char_at(data: &[u8], pos: usize, end: usize) -> Char {
 }
 
 pub fn utf8_valid(text: &[u8]) -> bool {
-    let mut fault = JsonError { kind: ERR_NONE, offset: 0 };
     let n = text.len();
     let mut i: usize = 0;
     while i < n
@@ -537,7 +913,7 @@ pub fn utf8_valid(text: &[u8]) -> bool {
         if text[i] < 128 {
             i += 1;
         } else {
-            let e = utf8_end(&text, i, n, &mut fault);
+            let e = utf8_next(&text, i, n);
             if e == 0 {
                 return false;
             }
@@ -711,10 +1087,10 @@ fn scalar_token(data: &[u8], s: usize) -> Token
     let mut e: usize = 0;
     if b == 34 {
         kind = TOKEN_STRING;
-        e = string_end(&data, s, n, &mut fault);
+        e = string_scan(&data, s, n, false, &mut fault);
     } else if b == 45 || (b >= 48 && b <= 57) {
         kind = TOKEN_NUMBER;
-        e = number_end(&data, s, n, &mut fault);
+        e = number_scan(&data, s, n, false, &mut fault);
     } else if b == 116 {
         kind = TOKEN_TRUE;
         e = word_end(&data, s, n, b"true", &mut fault);
@@ -725,10 +1101,10 @@ fn scalar_token(data: &[u8], s: usize) -> Token
         kind = TOKEN_NULL;
         e = word_end(&data, s, n, b"null", &mut fault);
     } else {
-        fail(&mut fault, ERR_SYNTAX, s);
+        fail(&mut fault, SE_EXPECTED_VALUE, s);
     }
     if e == 0 {
-        return Token { kind: TOKEN_ERROR, span: Span { start: fault.offset, end: fault.offset }, fault: fault.kind };
+        return Token { kind: TOKEN_ERROR, span: Span { start: fault.offset, end: fault.offset }, fault: coarse(fault.kind) };
     }
     Token { kind: kind, span: Span { start: s, end: e }, fault: ERR_NONE }
 }

@@ -1,0 +1,174 @@
+// The client-side checks of a point read (`ReadSnapshot` of one document, no queries, no
+// time bounds), ported from kasumi-client `src/snapshot_decode` (resources.rs limits,
+// request.rs walk, tokens.rs admission, semantic.rs validation, transport.rs sizes) and
+// niue-core `kasumi_state.rs` (`point_limits`, `point_with_native_evidence_limit`,
+// `read_assertions`). The Python reference is `conformance/reference/snapshot.py` and
+// `tokens.py`; `conformance/ref_diff` compares the two.
+//
+// Outcome codes: `OK`, `EXHAUSTED` (the Rust `DecodeRejected` ResourceExhausted without a
+// database code, which niue-core asks again until its deadline), `DATA_LOSS`
+// (`InvalidResponse` and serde errors, never asked again) and `INVALID_ARGUMENT` (refused
+// before anything is sent: what the Rust types cannot hold, nil incarnations, invalid
+// limits).
+
+use json_scan::Span;
+
+pub const OK: u8 = 0;
+pub const EXHAUSTED: u8 = 1;
+pub const DATA_LOSS: u8 = 2;
+pub const INVALID_ARGUMENT: u8 = 3;
+
+/// niue-core `MAX_POINT_READ_BYTES`.
+pub const MAX_POINT_BYTES: u64 = 67108864;
+/// niue-core `KasumiState::point`'s bound.
+pub const POINT_BYTES: u64 = 2097152;
+
+/// `ClientDecodeLimits`, in the reference protocol's order.
+#[derive(Copy)]
+pub struct Limits {
+    pub request: u64,
+    pub wire: u64,
+    pub json: u64,
+    pub depth: u64,
+    pub nodes: u64,
+    pub string: u64,
+    pub number: u64,
+    pub rows: u64,
+    pub decoded: u64,
+}
+
+/// A checked point reply: `revision`, the epochs and, when `present`, the document's
+/// `version` (1 to `revision`) and its body `[body.start, body.end)` in the reply JSON.
+#[derive(Copy)]
+pub struct Point {
+    pub code: u8,
+    pub revision: u64,
+    pub policy_epoch: u64,
+    pub schema_epoch: u64,
+    pub present: bool,
+    pub version: u64,
+    pub body: Span,
+}
+
+/// niue-core `point_limits(maximum)`: 16 KiB request, `maximum` wire, JSON and string
+/// bytes, twice `maximum` decoded (saturating), the rest `ClientDecodeLimits::default()`.
+pub fn point_limits(maximum: u64) -> Limits
+    ensures result.request == 16384 && result.wire == maximum && result.json == maximum
+    ensures result.string == maximum && result.depth == 64 && result.nodes == 262144
+    ensures result.number == 4096 && result.rows == 1000
+    ensures maximum <= 9223372036854775807 ==> result.decoded == maximum * 2;
+
+example point_limits(1) == Limits { request: 16384, wire: 1, json: 1, depth: 64, nodes: 262144,
+    string: 1, number: 4096, rows: 1000, decoded: 2 };
+example point_limits(1) != Limits { request: 16384, wire: 1, json: 1, depth: 64, nodes: 262144,
+    string: 1, number: 4096, rows: 1000, decoded: 1 };
+
+/// `ClientDecodeLimits::accounted_bytes` (resources.rs:95-120): `INVALID_ARGUMENT` for a
+/// zero limit, a wire limit over `u32::MAX`, JSON over wire or depth over 120; `EXHAUSTED`
+/// when the accounting overflows; `OK` otherwise.
+pub fn limits_ok(l: Limits) -> u8
+    ensures result == OK || result == EXHAUSTED || result == INVALID_ARGUMENT
+    ensures result == OK ==> 1 <= l.depth && l.depth <= 120 && l.json <= l.wire && l.json >= 1;
+
+example limits_ok(Limits { request: 16384, wire: 1, json: 1, depth: 64, nodes: 262144,
+    string: 1, number: 4096, rows: 1000, decoded: 2 }) == 0;
+example limits_ok(Limits { request: 16384, wire: 1, json: 2, depth: 64, nodes: 262144,
+    string: 1, number: 4096, rows: 1000, decoded: 2 }) == 3;
+example limits_ok(Limits { request: 16384, wire: 1, json: 2, depth: 64, nodes: 262144,
+    string: 1, number: 4096, rows: 1000, decoded: 2 }) != 0;
+
+/// `tokens::admit` (tokens.rs:39-277) of one whole reply JSON under limits that pass
+/// `limits_ok`: over `l.json` bytes `EXHAUSTED`, invalid UTF-8 `DATA_LOSS`, then one scan
+/// in which a value past `l.nodes` nodes, `l.depth` nesting, `l.string` decoded string
+/// bytes, `l.number` number bytes or `l.decoded` charged bytes (8 per byte, 512 per node) is
+/// `EXHAUSTED` and anything that is not exactly one JSON value is `DATA_LOSS`, whichever
+/// comes first in the text.
+pub fn admit(data: &[u8], l: Limits) -> u8
+    ensures result <= 2
+    ensures (data.len() as u64) > l.json ==> result == EXHAUSTED;
+
+example admit(b"{}", Limits { request: 16384, wire: 9, json: 9, depth: 64, nodes: 262144,
+    string: 9, number: 4096, rows: 1000, decoded: 18000 }) == 0;
+example admit(b"{", Limits { request: 16384, wire: 9, json: 9, depth: 64, nodes: 262144,
+    string: 9, number: 4096, rows: 1000, decoded: 18000 }) == 2;
+example admit(b"{}", Limits { request: 16384, wire: 9, json: 1, depth: 64, nodes: 262144,
+    string: 9, number: 4096, rows: 1000, decoded: 18000 }) != 0;
+
+/// The point request `{"documents":[{"collection":..,"id":..}],"queries":[],
+/// "time_bounds":null}` (serde_json's form) written to `out`, and its admission
+/// (snapshot_decode `prepare_read`): text that is not UTF-8 and limits refused by
+/// `limits_ok` are `INVALID_ARGUMENT` (or `EXHAUSTED`), a request whose structural walk or
+/// JSON exceeds the limits is `EXHAUSTED` (niue-core asks that again until its deadline).
+/// `out` holds the JSON when the result is `OK`.
+pub fn point_request(collection: &[u8], id: &[u8], l: Limits, out: &mut Vec<u8>) -> u8
+    uses alloc
+    ensures result <= 3
+    ensures result == OK ==> (out.len() as u64) <= l.request;
+
+example point_request([97], [98], Limits { request: 16384, wire: 9000, json: 9000, depth: 64,
+    nodes: 262144, string: 9000, number: 4096, rows: 1000, decoded: 18000 }, [] =>
+    [
+        123, 34, 100, 111, 99, 117, 109, 101, 110, 116, 115, 34, 58, 91, 123, 34, 99, 111, 108, 108,
+        101, 99, 116, 105, 111, 110, 34, 58, 34, 97, 34, 44, 34, 105, 100, 34, 58, 34, 98, 34,
+        125, 93, 44, 34, 113, 117, 101, 114, 105, 101, 115, 34, 58, 91, 93, 44, 34, 116, 105, 109,
+        101, 95, 98, 111, 117, 110, 100, 115, 34, 58, 110, 117, 108, 108, 125
+    ]) == 0;
+example point_request([97], [98], Limits { request: 16384, wire: 9, json: 9, depth: 64,
+    nodes: 262144, string: 9, number: 4096, rows: 1000, decoded: 18 }, [] => []) == 1;
+example point_request([97], [98], Limits { request: 1, wire: 9000, json: 9000, depth: 64,
+    nodes: 262144, string: 9000, number: 4096, rows: 1000, decoded: 18000 }, [] => [1, 2, 3]) != 0;
+
+/// The reply checks of a point read of `collection`/`id` (`data` is the reply JSON, the
+/// envelope already removed): the transport sizes (empty `DATA_LOSS`; an envelope longer
+/// than `l.wire` or JSON longer than `l.json` `EXHAUSTED`), `admit`, then
+/// `Expected::decode`'s validation (semantic.rs:103-204), every failure `DATA_LOSS`: the
+/// `SnapshotReadResponse` struct (map or sequence form, no unknown or repeated field, every
+/// field present), `trusted_leader_time_ms` null, `incarnation` the canonical text of
+/// `incarnation` (16 octets, not nil, else `INVALID_ARGUMENT`), exactly one point whose
+/// key is the one asked and whose document, when present, carries `id`, a version from 1
+/// to `revision` and a body, `queries` an empty array and `collection_epochs` an empty
+/// object. (The literal re-scan of each body cannot fail once the whole reply passed
+/// `admit` with the same limits: it starts from an empty budget at depth 0.)
+pub fn point_reply(data: &[u8], collection: &[u8], id: &[u8], incarnation: &[u8], l: Limits) -> Point
+    uses alloc
+    ensures result.code <= 3
+    ensures result.code == OK && result.present ==> 1 <= result.version && result.version <= result.revision
+    ensures result.code == OK ==> result.body.start <= result.body.end && result.body.end <= data.len()
+    ensures result.code == OK && !result.present ==> result.version == 0
+    ensures incarnation.len() != 16 ==> result.code == INVALID_ARGUMENT;
+
+example point_reply(b"{}", [97], [98], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+    Limits { request: 16384, wire: 9000, json: 9000, depth: 64, nodes: 262144, string: 9000,
+    number: 4096, rows: 1000, decoded: 18000 })
+    == Point { code: 2, revision: 0, policy_epoch: 0, schema_epoch: 0, present: false, version: 0,
+        body: Span { start: 0, end: 0 } };
+example point_reply(b"{}", [97], [98], [2],
+    Limits { request: 16384, wire: 9000, json: 9000, depth: 64, nodes: 262144, string: 9000,
+    number: 4096, rows: 1000, decoded: 18000 })
+    != Point { code: 0, revision: 0, policy_epoch: 0, schema_epoch: 0, present: false, version: 0,
+        body: Span { start: 0, end: 0 } };
+
+/// `SnapshotReadResponse::read_assertions()` of a checked point, as serde_json writes the
+/// `Vec<ReadAssertion>`: the snapshot assertion (the canonical text of `incarnation`, the
+/// epochs) and the document assertion (`"absent"` when `version` is 0, else
+/// `{"version":N}`), appended to `out`. False when `incarnation` is not 16 octets, a name
+/// is not UTF-8 or memory runs out.
+pub fn point_read_set(collection: &[u8], id: &[u8], incarnation: &[u8], policy_epoch: u64,
+    schema_epoch: u64, version: u64, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures incarnation.len() != 16 ==> !result;
+
+example point_read_set([97], [98], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 1, 2, 0, [] =>
+    [
+        91, 123, 34, 107, 105, 110, 100, 34, 58, 34, 115, 110, 97, 112, 115, 104, 111, 116, 34, 44,
+        34, 105, 110, 99, 97, 114, 110, 97, 116, 105, 111, 110, 34, 58, 34, 48, 48, 48, 48, 48,
+        48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 48,
+        48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 50, 34, 44, 34, 112, 111, 108, 105, 99, 121,
+        95, 101, 112, 111, 99, 104, 34, 58, 49, 44, 34, 115, 99, 104, 101, 109, 97, 95, 101, 112,
+        111, 99, 104, 34, 58, 50, 125, 44, 123, 34, 107, 105, 110, 100, 34, 58, 34, 100, 111, 99,
+        117, 109, 101, 110, 116, 34, 44, 34, 99, 111, 108, 108, 101, 99, 116, 105, 111, 110, 34, 58,
+        34, 97, 34, 44, 34, 105, 100, 34, 58, 34, 98, 34, 44, 34, 101, 120, 112, 101, 99, 116,
+        101, 100, 34, 58, 34, 97, 98, 115, 101, 110, 116, 34, 125, 93
+    ]) == true;
+example point_read_set([97], [98], [2], 1, 2, 0, [] => []) == false;
+example point_read_set([97], [98], [2], 1, 2, 0, [] => []) != true;

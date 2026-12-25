@@ -91,6 +91,116 @@ pub fn read_snapshot(c: &Client, request_json: &[u8], max_json: usize, out: &mut
     a
 }
 
+/// The largest reply JSON `kc_rpc::read_snapshot` accepts (its 16 MiB message limit less
+/// the envelope head).
+const POINT_JSON_CAP: u64 = 16777205;
+
+fn not_sent_invalid() -> Answer
+    ensures kc_check::answer_ok(result) && !result.ok
+{
+    fail(A_INVALID, kc_check::G_INTERNAL, 0, false)
+}
+
+/// One `ReadSnapshot` of the point request and the checks of its reply.
+fn point_once(c: &Client, request: &[u8], collection: &[u8], id: &[u8], incarnation: &[u8], l: Limits,
+    deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result)
+    ensures result.ok ==> result.count <= 1 && (result.count == 0 ==> result.revision == 0)
+    ensures result.ok && result.count == 1 ==> result.revision >= 1
+{
+    let max_json: usize = if l.json > POINT_JSON_CAP { POINT_JSON_CAP as usize } else { l.json as usize };
+    let a: Answer = kc_rpc::read_snapshot(&c, &request, max_json, deadline, &mut out);
+    if !a.ok {
+        return a;
+    }
+    let s: usize = a.start;
+    let e: usize = a.end;
+    if s > e || e > out.len() {
+        return fail(A_INVALID, kc_check::G_DATA_LOSS, 0, true);
+    }
+    let p: Point = kc_snapshot::point_reply(&out[s..e], &collection, &id, &incarnation, l);
+    if p.code == kc_snapshot::EXHAUSTED {
+        return fail(A_INVALID, kc_check::G_RESOURCE_EXHAUSTED, 0, true);
+    }
+    if p.code != kc_snapshot::OK {
+        return fail(A_INVALID, kc_check::G_DATA_LOSS, 0, true);
+    }
+    if p.body.start > p.body.end || p.body.end > e - s {
+        return fail(A_INVALID, kc_check::G_DATA_LOSS, 0, true);
+    }
+    let count: u64 = if p.present { 1 } else { 0 };
+    let version: u64 = if p.present { p.version } else { 0 };
+    if p.present && version == 0 {
+        return fail(A_INVALID, kc_check::G_DATA_LOSS, 0, true);
+    }
+    let mut d: Answer = done(version, count, s + p.body.start, s + p.body.end);
+    d.policy_epoch = p.policy_epoch;
+    d.schema_epoch = p.schema_epoch;
+    d
+}
+
+pub fn point(c: &Client, collection: &[u8], id: &[u8], max_bytes: u64, incarnation: &[u8], out: &mut Vec<u8>) -> Answer {
+    if max_bytes == 0 || max_bytes > kc_snapshot::MAX_POINT_BYTES {
+        return not_sent_invalid();
+    }
+    if incarnation.len() != 16 {
+        return not_sent_invalid();
+    }
+    let mut zero: bool = true;
+    let mut k: usize = 0;
+    while k < 16
+        invariant k <= 16 && incarnation.len() == 16
+        decreases 16 - k
+    {
+        if incarnation[k] != 0 {
+            zero = false;
+        }
+        k = k + 1;
+    }
+    if zero {
+        return not_sent_invalid();
+    }
+    let l: Limits = kc_snapshot::point_limits(max_bytes);
+    let mut request: Vec<u8> = vec_new();
+    let built: u8 = kc_snapshot::point_request(&collection, &id, l, &mut request);
+    if built != kc_snapshot::OK && built != kc_snapshot::EXHAUSTED {
+        return not_sent_invalid();
+    }
+    let has: bool = match c.reads { Some(_) => true, None => false };
+    if !has {
+        return fail(A_LOCAL, kc_check::G_UNAVAILABLE, 0, false);
+    }
+    let deadline: u64 = deadline::after(now(), DEADLINE_MS);
+    let mut attempt: u64 = 0;
+    let mut a: Answer = fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    while attempt < ROUNDS
+        invariant kc_check::answer_ok(a)
+        invariant a.ok ==> a.count <= 1 && (a.count == 0 ==> a.revision == 0)
+        invariant a.ok && a.count == 1 ==> a.revision >= 1
+        decreases ROUNDS - attempt
+    {
+        if built == kc_snapshot::EXHAUSTED {
+            a = fail(A_LOCAL, kc_check::G_RESOURCE_EXHAUSTED, 0, false);
+        } else {
+            a = point_once(&c, &request, &collection, &id, &incarnation, l, deadline, &mut out);
+        }
+        if a.ok || !(kc_check::is_capacity(a, true) || kc_check::is_audit_capacity(a)) {
+            return a;
+        }
+        let p: u64 = pause(attempt, deadline);
+        if p == 0 {
+            return a;
+        }
+        sleep_ms(p);
+        attempt = attempt + 1;
+    }
+    if a.ok {
+        return fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    }
+    a
+}
+
 pub fn query(c: &Client, request_json: &[u8], limit: u64, max_wire: usize, out: &mut Vec<u8>) -> Answer {
     if limit == 0 || limit > 501 {
         return fail(A_INVALID, kc_check::G_INTERNAL, 0, false);

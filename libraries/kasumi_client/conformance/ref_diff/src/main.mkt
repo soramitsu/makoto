@@ -1,0 +1,582 @@
+// Differential driver for kc_profile and kc_snapshot, speaking the line protocol of
+// conformance/reference/diff.py (run with `--funcs profile_load,profile_binding,
+// tokens_admit,point_request,point_response`):
+//   profile_load HEX                              -> R ok SHA256HEX | R invalid -
+//   profile_endpoints HEX                         -> R ok NATIVEHEX MCPHEX | R invalid - -
+//   profile_binding HEX TENANT INC PRINCIPAL FAM  -> R ok | R invalid | R invalid_argument
+//   tokens_admit HEX L1..L9                       -> R outcome
+//   point_request COLLECTION ID L1..L9            -> R outcome
+//   point_response COLLECTION ID JSON MAX INC     -> R outcome REVISION VERSION | R outcome - -
+// (L1..L9 the decode limits in decimal, MAX decimal; the rest hex.)
+// Bytes are lower-case hex, `=` empty, `-` absent. A tenant or principal that is not
+// UTF-8, or UUID text `Uuid::parse_str` refuses, cannot be a Rust `&str` or `Uuid`
+// argument: the reference calls that the caller's error (`invalid_argument`), and so
+// does this driver before calling `require_binding`.
+
+const LINE_CAP: usize = 8000000;
+
+fn hexval(c: u8) -> u8 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    255
+}
+
+/// The bytes of the hex field `line[a..e)` (`=` empty); `None` for `-` or bad hex.
+fn field_bytes(line: &[u8], a: usize, e: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    if a > e || e > line.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    if e - a == 1 && line[a] == 61 {
+        return Some(out);
+    }
+    if (e - a) % 2 != 0 {
+        return None;
+    }
+    let n: usize = (e - a) / 2;
+    let ok: bool = vec_try_reserve(&mut out, n);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && a + 2 * n == e && e <= line.len()
+        decreases n - i
+    {
+        let h: u8 = hexval(line[a + 2 * i]);
+        let l: u8 = hexval(line[a + 2 * i + 1]);
+        if h > 15 || l > 15 {
+            return None;
+        }
+        if out.len() >= vec_capacity(&out) {
+            return None;
+        }
+        vec_push(&mut out, h * 16 + l);
+        i = i + 1;
+    }
+    Some(out)
+}
+
+/// The start of the field after the one that ends at `e`.
+fn after(e: usize, len: usize) -> usize {
+    if e < len { e + 1 } else { len }
+}
+
+/// The end of the field that starts at `a` (the next space or `len`).
+fn field_end(line: &[u8], a: usize, len: usize) -> usize
+    ensures result <= len
+{
+    if len > line.len() {
+        return 0;
+    }
+    let mut i: usize = a;
+    if i > len {
+        return len;
+    }
+    while i < len
+        invariant i <= len && len <= line.len()
+        decreases len - i
+    {
+        if line[i] == 32 {
+            return i;
+        }
+        i = i + 1;
+    }
+    len
+}
+
+#[derive(Copy)]
+struct Line {
+    len: usize,
+    eof: bool,
+}
+
+fn read_line(buf: &mut [u8]) -> Line
+    uses io
+    ensures result.len <= buf.len()
+{
+    let cap: usize = buf.len();
+    let mut n: usize = 0;
+    let mut rounds: u64 = 0;
+    while rounds < 100000000
+        invariant n <= cap && cap == buf.len()
+        decreases 100000000 - rounds
+    {
+        rounds = rounds + 1;
+        let b: Option<u8> = read_byte();
+        match b {
+            None => {
+                return Line { len: n, eof: n == 0 };
+            }
+            Some(x) => {
+                if x == 10 {
+                    return Line { len: n, eof: false };
+                }
+                if n < cap {
+                    buf[n] = x;
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    Line { len: n, eof: false }
+}
+
+fn starts(line: &[u8], len: usize, word: &[u8]) -> bool {
+    if word.len() > len || len > line.len() {
+        return false;
+    }
+    let n: usize = word.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == word.len() && n <= len && len <= line.len()
+        decreases n - i
+    {
+        if line[i] != word[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn uuid_ok(t: &[u8]) -> bool {
+    let mut out: [u8; 16] = [0u8; 16];
+    let r: bool = uuid::parse_into_v1_26(&t, &mut out);
+    r
+}
+
+fn load_case(line: &[u8], len: usize)
+    uses io, alloc
+{
+    let a: usize = 13;
+    let e: usize = field_end(&line, a, len);
+    let bytes: Option<Vec<u8>> = field_bytes(&line, a, e);
+    match bytes {
+        None => {
+            print_str("E");
+        }
+        Some(b) => {
+            let p: Option<kc_profile::Profile> = kc_profile::load(&b);
+            match p {
+                None => {
+                    print_str("R invalid -");
+                }
+                Some(q) => {
+                    print_str("R ok ");
+                    print_bytes(&q.sha256);
+                }
+            }
+        }
+    }
+    println();
+}
+
+/// `v` in lower-case hex, `=` when empty.
+fn show_hex(v: &[u8])
+    uses io
+{
+    if v.len() == 0 {
+        print_str("=");
+        return;
+    }
+    let digits: [u8; 16] = b"0123456789abcdef";
+    let mut i: usize = 0;
+    while i < v.len()
+        decreases v.len() - i
+    {
+        let two: [u8; 2] = [digits[(v[i] / 16) as usize], digits[(v[i] % 16) as usize]];
+        print_bytes(&two);
+        i = i + 1;
+    }
+}
+
+fn endpoints_case(line: &[u8], len: usize)
+    uses io, alloc
+{
+    let a: usize = 18;
+    let e: usize = field_end(&line, a, len);
+    let bytes: Option<Vec<u8>> = field_bytes(&line, a, e);
+    match bytes {
+        None => {
+            print_str("E");
+        }
+        Some(b) => {
+            let p: Option<kc_profile::Profile> = kc_profile::load(&b);
+            match p {
+                None => {
+                    print_str("R invalid - -");
+                }
+                Some(q) => {
+                    print_str("R ok ");
+                    show_hex(&q.native_endpoint);
+                    print_str(" ");
+                    show_hex(&q.mcp_endpoint);
+                }
+            }
+        }
+    }
+    println();
+}
+
+fn binding_case(line: &[u8], len: usize)
+    uses io, alloc
+{
+    let a0: usize = 16;
+    let e0: usize = field_end(&line, a0, len);
+    let s1: usize = after(e0, len);
+    let e1: usize = field_end(&line, s1, len);
+    let s2: usize = after(e1, len);
+    let e2: usize = field_end(&line, s2, len);
+    let s3: usize = after(e2, len);
+    let e3: usize = field_end(&line, s3, len);
+    let s4: usize = after(e3, len);
+    let e4: usize = field_end(&line, s4, len);
+    let b: Option<Vec<u8>> = field_bytes(&line, a0, e0);
+    let t: Option<Vec<u8>> = field_bytes(&line, s1, e1);
+    let i: Option<Vec<u8>> = field_bytes(&line, s2, e2);
+    let p: Option<Vec<u8>> = field_bytes(&line, s3, e3);
+    let f: Option<Vec<u8>> = field_bytes(&line, s4, e4);
+    match b {
+        None => { print_str("E"); }
+        Some(bv) => match t {
+            None => { print_str("E"); }
+            Some(tv) => match i {
+                None => { print_str("E"); }
+                Some(iv) => match p {
+                    None => { print_str("E"); }
+                    Some(pv) => match f {
+                        None => { print_str("E"); }
+                        Some(fv) => {
+                            binding_run(&bv, &tv, &iv, &pv, &fv);
+                        }
+                    },
+                },
+            },
+        },
+    }
+    println();
+}
+
+fn binding_run(b: &[u8], t: &[u8], i: &[u8], p: &[u8], f: &[u8])
+    uses io, alloc
+{
+    if !json_scan::utf8_valid(&t) || !json_scan::utf8_valid(&p) || !uuid_ok(&i) || !uuid_ok(&f) {
+        print_str("R invalid_argument");
+        return;
+    }
+    let loaded: Option<kc_profile::Profile> = kc_profile::load(&b);
+    match loaded {
+        None => {
+            print_str("R invalid");
+        }
+        Some(q) => {
+            if kc_profile::require_binding(&q, &t, &i, &p, &f) {
+                print_str("R ok");
+            } else {
+                print_str("R invalid");
+            }
+        }
+    }
+}
+
+/// The decimal field `line[a..e)`; `None` when it is not one or exceeds `u64`.
+fn decimal(line: &[u8], a: usize, e: usize) -> Option<u64> {
+    if a >= e || e > line.len() || e - a > 20 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = a;
+    while i < e
+        invariant a <= i && i <= e && e <= line.len()
+        decreases e - i
+    {
+        let c: u8 = line[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        let d: u64 = (c - 48) as u64;
+        if v > (18446744073709551615 - d) / 10 {
+            return None;
+        }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    Some(v)
+}
+
+/// Splits `line[0..len)` at spaces: the starts and ends of up to 16 fields; the count.
+fn split(line: &[u8], len: usize, starts: &mut [usize; 16], ends: &mut [usize; 16]) -> usize {
+    if len > line.len() {
+        return 0;
+    }
+    let mut n: usize = 0;
+    let mut a: usize = 0;
+    let mut rounds: usize = 0;
+    while a <= len && n < 16 && rounds < 16
+        invariant n <= 16 && len <= line.len()
+        decreases 16 - rounds
+    {
+        rounds = rounds + 1;
+        let e: usize = field_end(&line, a, len);
+        if e < a {
+            return n;
+        }
+        starts[n] = a;
+        ends[n] = e;
+        n = n + 1;
+        if e >= len {
+            return n;
+        }
+        a = e + 1;
+    }
+    n
+}
+
+fn outcome_name(code: u8)
+    uses io
+{
+    if code == kc_snapshot::OK {
+        print_str("ok");
+    } else if code == kc_snapshot::EXHAUSTED {
+        print_str("resource_exhausted");
+    } else if code == kc_snapshot::DATA_LOSS {
+        print_str("data_loss");
+    } else {
+        print_str("invalid_argument");
+    }
+}
+
+/// The nine limits in fields `first..first+9`.
+fn limits_at(line: &[u8], starts: &[usize; 16], ends: &[usize; 16], first: usize) -> Option<kc_snapshot::Limits> {
+    if first > 7 {
+        return None;
+    }
+    let mut v: [u64; 9] = [0u64; 9];
+    let mut k: usize = 0;
+    while k < 9
+        invariant k <= 9 && first <= 7
+        decreases 9 - k
+    {
+        let d: Option<u64> = decimal(&line, starts[first + k], ends[first + k]);
+        match d {
+            None => {
+                return None;
+            }
+            Some(x) => {
+                v[k] = x;
+            }
+        }
+        k = k + 1;
+    }
+    Some(kc_snapshot::Limits { request: v[0], wire: v[1], json: v[2], depth: v[3], nodes: v[4],
+        string: v[5], number: v[6], rows: v[7], decoded: v[8] })
+}
+
+fn admit_case(line: &[u8], len: usize)
+    uses io, alloc
+{
+    let mut st: [usize; 16] = [0usize; 16];
+    let mut en: [usize; 16] = [0usize; 16];
+    let n: usize = split(&line, len, &mut st, &mut en);
+    if n != 11 {
+        print_str("E");
+        println();
+        return;
+    }
+    let data: Option<Vec<u8>> = field_bytes(&line, st[1], en[1]);
+    let lim: Option<kc_snapshot::Limits> = limits_at(&line, &st, &en, 2);
+    match data {
+        None => { print_str("E"); }
+        Some(d) => match lim {
+            None => { print_str("R invalid_argument"); }
+            Some(l) => {
+                let ok: u8 = kc_snapshot::limits_ok(l);
+                print_str("R ");
+                if ok != kc_snapshot::OK {
+                    outcome_name(ok);
+                } else {
+                    outcome_name(kc_snapshot::admit(&d, l));
+                }
+            }
+        },
+    }
+    println();
+}
+
+fn request_case(line: &[u8], len: usize)
+    uses io, alloc
+{
+    let mut st: [usize; 16] = [0usize; 16];
+    let mut en: [usize; 16] = [0usize; 16];
+    let n: usize = split(&line, len, &mut st, &mut en);
+    if n != 12 {
+        print_str("E");
+        println();
+        return;
+    }
+    let c: Option<Vec<u8>> = field_bytes(&line, st[1], en[1]);
+    let i: Option<Vec<u8>> = field_bytes(&line, st[2], en[2]);
+    let lim: Option<kc_snapshot::Limits> = limits_at(&line, &st, &en, 3);
+    match c {
+        None => { print_str("E"); }
+        Some(cv) => match i {
+            None => { print_str("E"); }
+            Some(iv) => match lim {
+                None => { print_str("R invalid_argument"); }
+                Some(l) => {
+                    let mut out: Vec<u8> = vec_new();
+                    let r: u8 = kc_snapshot::point_request(&cv, &iv, l, &mut out);
+                    print_str("R ");
+                    outcome_name(r);
+                }
+            },
+        },
+    }
+    println();
+}
+
+fn response_run(c: &[u8], i: &[u8], data: &[u8], max: u64, inc_text: &[u8])
+    uses io, alloc
+{
+    if !json_scan::utf8_valid(&c) || !json_scan::utf8_valid(&i) || !json_scan::utf8_valid(&inc_text) {
+        print_str("R invalid_argument - -");
+        return;
+    }
+    if max == 0 || max > kc_snapshot::MAX_POINT_BYTES {
+        print_str("R invalid_argument - -");
+        return;
+    }
+    let mut inc: [u8; 16] = [0u8; 16];
+    let parsed: bool = uuid::parse_into_v1_26(&inc_text, &mut inc);
+    let mut zero: bool = true;
+    let mut k: usize = 0;
+    while k < 16
+        invariant k <= 16
+        decreases 16 - k
+    {
+        if inc[k] != 0 {
+            zero = false;
+        }
+        k = k + 1;
+    }
+    if !parsed || zero {
+        print_str("R invalid_argument - -");
+        return;
+    }
+    let l: kc_snapshot::Limits = kc_snapshot::point_limits(max);
+    let mut request: Vec<u8> = vec_new();
+    let r: u8 = kc_snapshot::point_request(&c, &i, l, &mut request);
+    if r != kc_snapshot::OK {
+        print_str("R ");
+        outcome_name(r);
+        print_str(" - -");
+        return;
+    }
+    let p: kc_snapshot::Point = kc_snapshot::point_reply(&data, &c, &i, &inc, l);
+    print_str("R ");
+    outcome_name(p.code);
+    if p.code != kc_snapshot::OK {
+        print_str(" - -");
+        return;
+    }
+    print_str(" ");
+    print_uint(p.revision);
+    print_str(" ");
+    print_uint(p.version);
+}
+
+fn response_case(line: &[u8], len: usize)
+    uses io, alloc
+{
+    let mut st: [usize; 16] = [0usize; 16];
+    let mut en: [usize; 16] = [0usize; 16];
+    let n: usize = split(&line, len, &mut st, &mut en);
+    if n != 6 {
+        print_str("E");
+        println();
+        return;
+    }
+    let c: Option<Vec<u8>> = field_bytes(&line, st[1], en[1]);
+    let i: Option<Vec<u8>> = field_bytes(&line, st[2], en[2]);
+    let d: Option<Vec<u8>> = field_bytes(&line, st[3], en[3]);
+    let m: Option<u64> = decimal(&line, st[4], en[4]);
+    let t: Option<Vec<u8>> = field_bytes(&line, st[5], en[5]);
+    match c {
+        None => { print_str("E"); }
+        Some(cv) => match i {
+            None => { print_str("E"); }
+            Some(iv) => match d {
+                None => { print_str("E"); }
+                Some(dv) => match t {
+                    None => { print_str("E"); }
+                    Some(tv) => match m {
+                        None => { print_str("R invalid_argument - -"); }
+                        Some(mv) => {
+                            response_run(&cv, &iv, &dv, mv, &tv);
+                        }
+                    },
+                },
+            },
+        },
+    }
+    println();
+}
+
+partial fn main() -> u8
+    uses io, alloc
+{
+    let mut buf: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut buf, LINE_CAP);
+    if !ok {
+        return 3;
+    }
+    let mut z: usize = 0;
+    while z < LINE_CAP
+        invariant z <= LINE_CAP
+        decreases LINE_CAP - z
+    {
+        if buf.len() >= vec_capacity(&buf) {
+            return 3;
+        }
+        vec_push(&mut buf, 0);
+        z = z + 1;
+    }
+    let mut rounds: u64 = 0;
+    while rounds < 100000000
+        decreases 100000000 - rounds
+    {
+        rounds = rounds + 1;
+        let ln: Line = read_line(&mut buf);
+        if ln.eof {
+            break;
+        }
+        let len: usize = ln.len;
+        if len > buf.len() {
+            break;
+        }
+        if starts(&buf, len, b"profile_load ") {
+            load_case(&buf, len);
+        } else if starts(&buf, len, b"profile_endpoints ") {
+            endpoints_case(&buf, len);
+        } else if starts(&buf, len, b"profile_binding ") {
+            binding_case(&buf, len);
+        } else if starts(&buf, len, b"tokens_admit ") {
+            admit_case(&buf, len);
+        } else if starts(&buf, len, b"point_request ") {
+            request_case(&buf, len);
+        } else if starts(&buf, len, b"point_response ") {
+            response_case(&buf, len);
+        } else {
+            print_str("E");
+            println();
+        }
+    }
+    0
+}
