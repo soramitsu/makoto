@@ -469,7 +469,8 @@ def toolchain(version, root):
         if path.suffix == ".lean" or path.name in ("lakefile.toml","lake-manifest.json","lean-toolchain"):
             add(path)
     walk(saniwa/"Saniwa",lambda p: p.suffix == ".lean")
-    for folder in (root/"std",root/"std/text/src",root/"std/collections/src"):
+    # The packages that `std_identity` embeds next to the files directly in std/.
+    for folder in (root/"std",*(root/"std"/name/"src" for name in ("text","collections","uint","bigint"))):
         for path in folder.iterdir():
             if path.suffix == ".mkt" and not path.name.startswith(".") and not path.is_symlink():
                 add(path,"std/"+path.name)
