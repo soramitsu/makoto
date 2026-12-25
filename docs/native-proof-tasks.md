@@ -47,7 +47,7 @@ fn replace(v: &mut Vec<u64>, w: Vec<u64>, at: usize) {
 
 Its release wrote eight bytes past a heap block. Facts about an element also
 survived a change made through an index with another name. For a payload binding
-this gave a proved release that wrote through a null pointer, once a second
+this could give a proved release that writes through a null pointer, once a second
 defect was removed: Ukehi refused every write below a payload with `U0002`.
 Both parts are repaired together. The rules are now stated in
 [ch. 03 §6.3](../kotowari/03-core.md) and the front end reports `E0668`.

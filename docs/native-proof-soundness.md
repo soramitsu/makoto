@@ -485,6 +485,13 @@ release wrote eight bytes outside its heap block. The rules are stated in
 Replay a certificate that was made before this repair with the repaired
 compiler, which validates the Core again.
 
+Ordinary source reached one of the three errors. An error in Ukehi, which refused
+all writes below a payload, hid another. No source program is known for the third.
+The [ledger](assurance-ledger.md) records them as NP-06 and NP-07. No released
+Norito, SHA-2 or fixture goal changed. The
+[program search](../formal/search/README.md) looks for further errors of this kind
+in the front end, the validator, Ukehi and the goal translation.
+
 ```sh
 cargo test --locked --offline -p makoto-validate --lib
 cargo test --release --locked --offline -p kamotsu --test stale_index
@@ -518,8 +525,9 @@ python3 -B formal/lean/audit/NativeProof/evidence_decoder.py --wire
 Ukehi refused each write below an in-place payload binding with the internal error
 `U0002`, because it asked for the type of the payload record itself. It now raises the
 refinement obligations of the components on the path and skips that record. The change
-depends on the validator repair above. With the older validator, a proved release wrote
-through a null pointer after another index had removed the payload.
+depends on the validator repair above. With the older validator, a proved release
+could write through a null pointer after another index had removed the payload.
+The tests check that such programs are refused. They do not repeat the write.
 
 ## Pure contract models under profile 4
 
@@ -3846,20 +3854,6 @@ The source-matched conjunction and disjunction builders have the expected semant
 The [well-formedness extractor](../formal/lean/audit/NativeProof/well_formed_types.py) reads Ukehi’s `wf` branches and Core’s width, sign and integer bound functions. The [domain theorem](../formal/lean/audit/NativeProof/WellFormedDomain.lean) identifies each of the eleven integer domains with the representable bit patterns, including signed and unsigned 128-bit words. It relates quantified indices to stored elements for arrays, sequences, slices and vectors. It checks the vector capacity, erased wrappers, options, refinements, record projections and the payloads of the active enum variant.
 
 The theorem takes the result of `wide_slices(p)` as an input. It covers the original byte and non-byte slice limits and the extended limit of 2⁶⁴ − 1. The program classification, name resolution, discriminant tests, projections and source refinements remain premises. The theorem only applies to successfully expanded type shapes. Recursive expansion failures and rejected carriers supply no such shape.
-
-The Core validator is part of the trusted base of a native certificate. Ukehi
-raises an obligation at a bounds, range or variant check, and none at the later
-projection, because validated Core keeps a check only while its place cannot have
-changed. On 2026-12-22 three errors in that rule were found and repaired. Each
-accepted Core that could use a place after it was gone. Ordinary source reached
-one of them. An error in Ukehi, which refused all writes below a payload, hid
-another. No source program is known for the third. The
-[ledger](assurance-ledger.md) records them as NP-06 and NP-07. No released
-Norito, SHA-2 or fixture goal changed. A certificate for another package that was
-made before the repair should be replayed with the repaired compiler, which
-validates the Core again. The [program search](../formal/search/README.md) looks
-for further errors of this kind in the front end, the validator, Ukehi and the goal
-translation.
 
 ## Verification record
 

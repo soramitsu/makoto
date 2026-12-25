@@ -23,7 +23,7 @@ This is a read-through by the same agent that maintains the assurance branch, on
 
 **Evaluation order in `vec_insert` is not observable.** The emitted code evaluates the inserted value after it has moved the tail. In Core a value argument is a whole local or a constant, and the validator refuses one that shares a root with an exclusive loan in the same call (`E0905`). The front end refuses `vec_insert(&mut v, 1, v[2])` with `E0652`. A value read from the vector is therefore copied before the call.
 
-**An exported method had no valid C name.** `emit-c --library` wrote a method such as `Amount::code` as `makoto_…_Amount::code`, which no C compiler accepts. The [comparison with the interpreter](../formal/search/README.md) found it. A method name now carries the length of each part, as in `makoto_6amount_6amount_6amount11AmountError_code`. The names of plain functions did not change.
+**An exported method had no valid C name.** `emit-c --library` wrote a method such as `AmountError::code` as `makoto_…_AmountError::code`, which no C compiler accepts. The [comparison with the interpreter](../formal/search/README.md) found it. A method name now carries the length of each part, as in `makoto_6amount_6amount_6amount11AmountError_code`. The names of plain functions did not change.
 
 No other defect was found.
 

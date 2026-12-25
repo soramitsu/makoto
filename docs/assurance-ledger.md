@@ -9,9 +9,12 @@ stage of a release. Both profiles remain at S0 and `verified_codegen` remains
 unsatisfiable.
 
 The recorded results were measured on the assurance sources based on `75826d8b`,
-before they were merged with `0d7b89aa`. They have not been measured again on the
-merged sources. The drivers compare source digests, so on the merged sources
+before they were merged with master at `5b436b4d` and with the goal scope checks
+at `86823e5f`. Unless an entry says otherwise, they have not been measured again on
+the merged sources. The drivers compare source digests, so on the merged sources
 `--archive` reports `different sources` until the results are measured again.
+`assurance_packet.py` also checks a packet only against the sources it was made
+from and refuses later ones.
 
 Run `python3.12 -B formal/ledger/ledger.py --write` after editing the source
 file. The [task list](native-proof-tasks.md) holds the history and measured
@@ -223,7 +226,7 @@ python3.12 -OBS formal/native/reconciliation/runtime_replay_packet.py --evidence
 
 **Evidence:** All operators, casts, enums, Option and Switch for arbitrary operands and widths. Exact fault conditions. Box identities conserved at every reached store, also when a run is rejected. 37,756 runs of 72 programs matched the Rust interpreter, which is a test.
 
-**Negative controls:** 18 changed definitions, 6 changed interpreters and one changed program.
+**Negative controls:** 21 changed definitions, 6 changed interpreters and one changed program.
 
 **Reproduce:** [data_full.md](../formal/lean/audit/S1/data_full.md)
 
@@ -245,7 +248,7 @@ python3.12 -B formal/lean/audit/S1/data_full.py --archive target/services-02/dat
 
 **Evidence:** For every complete program of the one-frame fragment, all admissible arguments and every step budget. A run returns a complete value of the declared type, or stops with one of six named faults or the budget. No premise mentions reached stores.
 
-**Negative controls:** 31 changed definitions of the checker or its proof, five changed validators and three changed observations.
+**Negative controls:** 33 changed definitions of the checker or its proof, five changed validators and three changed observations.
 
 **Reproduce:** [data_static.md](../formal/lean/audit/S1/data_static.md)
 
@@ -417,7 +420,7 @@ bash formal/lean/audit/NativeProof/check.sh
 
 **Evidence:** The renderer began to accept two self links while the audit still pinned the one-link version. The audit now proves, for every tree of one emitted type, that the predicate checks every node and equals the unfolding used by the native checker.
 
-**Negative controls:** Eight changed declarations, nine changed choices and 95 changed source shapes.
+**Negative controls:** Eight changed declarations, nine changed choices and 100 changed source shapes.
 
 ```sh
 cd formal/lean && lake env python3 -B audit/NativeProof/carrier_defaults.py --mutations --declarations
@@ -489,7 +492,7 @@ cargo test --release --locked --offline -p kamotsu --test stale_index
 
 **Remaining:** The general statement belongs to S1-06.
 
-**Evidence:** Ukehi refused every write below an in-place payload binding with the internal error `U0002`, because it asked for the type of the payload record itself. That refusal also hid the variant half of NP-06: with the encoder repaired and the validator not, a proved release wrote through a null pointer. Both are repaired together. The refinement of each component on the path is still an obligation.
+**Evidence:** Ukehi refused every write below an in-place payload binding with the internal error `U0002`, because it asked for the type of the payload record itself. That refusal also hid the variant half of NP-06: with the encoder repaired and the validator not, a proved release could write through a null pointer. Both are repaired together. The refinement of each component on the path is still an obligation.
 
 **Negative controls:** A write that breaks a struct invariant below the payload stays open.
 

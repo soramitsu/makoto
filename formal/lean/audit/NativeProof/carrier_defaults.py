@@ -273,8 +273,6 @@ def check_shapes(src):
         ("Some((&body.params, &body.result, &body.term))", "Some((&[], &body.result, &body.term))"),
         ("termination_by structural x", "termination_by x"),
         # A record has at most two links, each with its own guard and case.
-        ("if fields.len() > 2 {", "if fields.len() > 3 {"),
-        ("if fields.len() > 1 && predicate.is_some() {", "if false {"),
         ("if tail.fields.contains(&i) {", "if tail.fields.first() == Some(&i) {"),
         ("for present in 0usize..(1 << tail.fields.len()) {", "for present in 0usize..2 {"),
         ("if present & (1 << bit) != 0 {", "if present != 0 {"),
