@@ -1,0 +1,159 @@
+// The characters of a key or string token, one at a time, and what is built on
+// that: comparison, decoding, and the crate's quoting of a key in a message.
+//
+// A token is given by its span `data[start..end]`, quotes included, as the
+// scanner found it. Every function is total on any span inside `data`.
+
+use tomlv1_scan::Report;
+
+/// The inside of a token: what stands between the quotes, without the line
+/// break that may follow the opening `"""` or `'''`.
+#[derive(Copy)]
+pub struct Body {
+    pub form: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// One character: its code point (or `NO_CHAR`) and the offset of the next one.
+#[derive(Copy)]
+pub struct Unit {
+    pub code: u32,
+    pub next: usize,
+}
+
+pub const FORM_BARE: u8 = 0;
+pub const FORM_BASIC: u8 = 1;
+pub const FORM_LITERAL: u8 = 2;
+pub const FORM_ML_BASIC: u8 = 3;
+pub const FORM_ML_LITERAL: u8 = 4;
+
+/// A line continuation stands for nothing.
+pub const NO_CHAR: u32 = 4294967295;
+
+/// How many bytes UTF-8 uses for `code`; none for `NO_CHAR`.
+pub spec fn width(code: u32) -> int {
+    if code > 1114111 { 0 } else if code <= 127 { 1 } else if code <= 2047 { 2 }
+    else if code <= 65535 { 3 } else { 4 }
+}
+
+pub fn body(data: &[u8], start: usize, end: usize) -> Body
+    requires start <= end && end <= data.len()
+    ensures start <= result.start && result.start <= result.end && result.end <= end
+    ensures result.form <= 4;
+
+/// The character at `pos` of a body of form `form` that ends at `end`. It never
+/// takes more bytes in UTF-8 than it takes in the source.
+pub fn unit(data: &[u8], pos: usize, end: usize, form: u8, rules: u8) -> Unit
+    requires pos < end && end <= data.len()
+    ensures pos < result.next && result.next <= end
+    ensures width(result.code) <= result.next - pos;
+
+/// The span `d[s..e]` starts with no quote: an unquoted key, whose characters are its bytes.
+pub spec fn bare_token(d: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && s < e && e <= d.len() && d[s] != 34 && d[s] != 39
+}
+
+/// The span `d[s..e]` holds exactly the bytes of `name`.
+pub spec fn span_is(d: Seq<u8>, s: int, e: int, name: Seq<u8>) -> bool {
+    0 <= s && s <= e && e <= d.len() && e - s == name.len()
+        && (forall |k in 0..name.len()| d[s + k] == name[k])
+}
+
+/// The spans `d[a..a_end]` and `d[b..b_end]` hold the same bytes.
+pub spec fn spans_equal(d: Seq<u8>, a: int, a_end: int, b: int, b_end: int) -> bool {
+    0 <= a && a <= a_end && a_end <= d.len() && 0 <= b && b <= b_end && b_end <= d.len()
+        && a_end - a == b_end - b && (forall |k in 0..a_end - a| d[a + k] == d[b + k])
+}
+
+/// Whether two tokens hold the same characters: keys are compared decoded, and
+/// for two unquoted keys that is equality of their bytes.
+pub fn same_text(data: &[u8], a: usize, a_end: usize, b: usize, b_end: usize) -> bool
+    requires a <= a_end && a_end <= data.len() && b <= b_end && b_end <= data.len()
+    ensures bare_token(data@, a as int, a_end as int) && bare_token(data@, b as int, b_end as int)
+        ==> result == spans_equal(data@, a as int, a_end as int, b as int, b_end as int);
+
+/// Whether a token's characters are `name`, given in UTF-8.
+pub fn is_text(data: &[u8], start: usize, end: usize, name: &[u8]) -> bool
+    requires start <= end && end <= data.len()
+    ensures bare_token(data@, start as int, end as int)
+        ==> result == span_is(data@, start as int, end as int, name@);
+
+/// Writes `b` at `at` when it fits; always counts it.
+pub fn put(out: &mut [u8], at: usize, b: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == (if at < 18446744073709551615 { at + 1 } else { at as int });
+
+/// Writes the UTF-8 form of `code`, as much as fits.
+pub fn put_char(out: &mut [u8], at: usize, code: u32) -> usize
+    requires at <= 18446744073709551611
+    ensures out.len() == old(out).len()
+    ensures result == at + width(code);
+
+/// The token's characters in UTF-8 from `at` on, as much as fits. The result is
+/// the offset after all of them: at most `at` plus the length of the token.
+pub fn decode(data: &[u8], start: usize, end: usize, rules: u8, out: &mut [u8], at: usize) -> usize
+    requires start <= end && end <= data.len() && at <= 18446744073709551611 - data.len()
+    ensures out.len() == old(out).len()
+    ensures at <= result && result - at <= end - start;
+
+/// A key as toml_write 0.1.2 writes it (`TomlKeyBuilder::as_default`).
+pub fn default_repr(data: &[u8], start: usize, end: usize, out: &mut [u8], at: usize) -> usize
+    requires start <= end && end <= data.len()
+    ensures out.len() == old(out).len()
+    ensures at <= result;
+
+/// The end of the key segment (`"..."`, `'...'` or bare) at `pos`, or 0.
+pub fn segment_end(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures result == 0 || (pos < result && result <= data.len());
+
+/// Appends `n` zero bytes; false when memory runs out.
+pub fn grow(out: &mut Vec<u8>, n: usize) -> bool
+    uses alloc
+    ensures n == 0 ==> result;
+
+example body(b"\"\"\"\nab\"\"\"", 0, 9) == Body { form: 3, start: 4, end: 6 };
+example body(b"\"\"\"\nab\"\"\"", 0, 9) != Body { form: 3, start: 4, end: 10 };
+example body(b"ab", 0, 2) == Body { form: 0, start: 0, end: 2 };
+
+example unit(b"\\u00e9x", 0, 7, FORM_BASIC, tomlv1_scan::RULES_08) == Unit { code: 233, next: 6 };
+example unit(b"\\u00e9x", 0, 7, FORM_BASIC, tomlv1_scan::RULES_08) != Unit { code: 233, next: 8 };
+example unit(b"\\\n  x", 0, 5, FORM_ML_BASIC, tomlv1_scan::RULES_08) == Unit { code: 4294967295, next: 4 };
+example unit(b"\r\n", 0, 2, FORM_ML_LITERAL, tomlv1_scan::RULES_08) == Unit { code: 10, next: 2 };
+example unit(b"\r\n", 0, 2, FORM_ML_LITERAL, tomlv1_scan::RULES_11) == Unit { code: 13, next: 1 };
+
+example same_text(b"a.\"\\u0061\"", 0, 1, 2, 10) == true;
+example same_text(b"a.'b'", 0, 1, 2, 5) == false;
+
+example same_text(b"a.b", 0, 1, 2, 3) != true;
+
+example is_text(b"ab", 0, 2, b"a") != true;
+example is_text(b"\"\"\"a\\\n b\"\"\"", 0, 11, b"ab") == true;
+example is_text(b"\"a\\tb\"", 0, 6, b"a\tb") == true;
+example is_text(b"ab", 0, 2, b"a") == false;
+
+example put([0] => [65], 0, 65) == 1;
+example put([0] => [0], 1, 65) == 2;
+example put([0] => [65], 0, 65) != 0;
+
+example put_char([0, 0] => [195, 169], 0, 233) == 2;
+example put_char([0, 0] => [195, 169], 0, 233) != 3;
+
+example decode(b"\"a\\n\\u00e9\"", 0, 11, tomlv1_scan::RULES_08, [0, 0, 0, 0] => [97, 10, 195, 169], 0) == 4;
+example decode(b"\"a\\n\\u00e9\"", 0, 11, tomlv1_scan::RULES_08, [0] => [97], 0) == 4;
+example decode(b"'ab'", 0, 4, tomlv1_scan::RULES_08, [0, 0] => [97, 98], 0) != 5;
+
+example default_repr(b"\"b c\"", 0, 5, [0, 0, 0, 0, 0] => [34, 98, 32, 99, 34], 0) == 5;
+example default_repr(b"'b'", 0, 3, [0, 0] => [98, 0], 0) == 1;
+example default_repr(b"'\"'", 0, 3, [0, 0, 0] => [39, 34, 39], 0) == 3;
+
+example default_repr(b"b", 0, 1, [0] => [0], 1) != 0;
+
+example segment_end(b"ab.c", 0) == 2;
+example segment_end(b"'a.b'.c", 0) == 5;
+example segment_end(b"=", 0) == 0;
+example segment_end(b"ab.c", 0) != 5;
+
+example grow([] => [0, 0], 2) == true;
+example grow([] => [], 0) != false;

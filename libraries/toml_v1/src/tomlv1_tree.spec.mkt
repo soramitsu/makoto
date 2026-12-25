@@ -1,0 +1,108 @@
+// The node table a parse fills, and the operations on it.
+//
+// Node 0 is the document's root table. A child is reached from its table or
+// array by `first` and `next`; 0 ends a list, since the root is nobody's child.
+// Keys and values are spans of the input, so the table is read together with
+// the bytes it was made from. Every operation checks the indices it follows
+// and visits at most `nodes.len()` nodes, whatever the table holds.
+
+use tomlv1_scan::Report;
+
+#[derive(Copy)]
+pub struct Node {
+    pub kind: u8,
+    /// `MARK_IMPLICIT`, `MARK_DOTTED`: how the crate came to make this table.
+    pub marks: u8,
+    /// The key token; empty for the root and for array elements.
+    pub key: usize,
+    pub key_end: usize,
+    /// The value token; empty for a table that headers or dotted keys made.
+    pub start: usize,
+    pub end: usize,
+    pub first: usize,
+    pub last: usize,
+    pub next: usize,
+}
+
+pub const EMPTY_NODE: Node = Node {
+    kind: 0, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0,
+};
+
+pub const KIND_NONE: u8 = 0;
+pub const KIND_TABLE: u8 = 1;
+/// A table written `{ ... }`, or made by a dotted key inside one.
+pub const KIND_INLINE: u8 = 2;
+pub const KIND_STRING: u8 = 3;
+pub const KIND_INTEGER: u8 = 4;
+pub const KIND_FLOAT: u8 = 5;
+pub const KIND_BOOLEAN: u8 = 6;
+pub const KIND_DATETIME: u8 = 7;
+pub const KIND_ARRAY: u8 = 8;
+/// An array whose elements `[[header]]` made.
+pub const KIND_TABLES: u8 = 9;
+
+/// Made on the way to a deeper table; a later header may still define it.
+pub const MARK_IMPLICIT: u8 = 1;
+/// Made by a dotted key.
+pub const MARK_DOTTED: u8 = 2;
+
+/// How many nodes a parse of `data` can need: one for the root and one for
+/// each `=`, `.`, `,` and `[`.
+pub fn nodes_needed(data: &[u8]) -> usize
+    ensures 1 <= result
+    ensures data.len() < 18446744073709551615 ==> result <= data.len() + 1;
+
+/// The node at `n`, or `EMPTY_NODE` outside the table.
+pub fn node_at(nodes: &[Node], n: usize) -> Node
+    ensures n >= nodes.len() ==> result == EMPTY_NODE;
+
+/// Takes the next free node; 0 with `STATUS_ROOM` in the report when none is left.
+pub fn add(nodes: &mut [Node], report: &mut Report, node: Node) -> usize
+    ensures nodes.len() == old(nodes).len()
+    ensures report.used <= nodes.len() || report.used == old(report).used
+    ensures result < nodes.len() || result == 0;
+
+/// Appends node `child` to the list of `parent`; false when one is not in the table.
+pub fn link(nodes: &mut [Node], parent: usize, child: usize) -> bool
+    ensures nodes.len() == old(nodes).len()
+    ensures result == (parent < nodes.len() && child < nodes.len());
+
+/// The child of `table` whose key has the characters of the token
+/// `data[key..key_end]`; 0 when there is none.
+pub fn child(data: &[u8], nodes: &[Node], table: usize, key: usize, key_end: usize) -> usize
+    requires key <= key_end && key_end <= data.len()
+    ensures result < nodes.len() || result == 0;
+
+/// The child of `table` whose key is `name` (UTF-8); 0 when there is none.
+pub fn child_named(data: &[u8], nodes: &[Node], table: usize, name: &[u8]) -> usize
+    ensures result < nodes.len() || result == 0;
+
+example nodes_needed(b"[a]\nb.c = 1\n") == 4;
+example nodes_needed(b"") == 1;
+example nodes_needed(b"") != 2;
+
+example node_at([], 0) == EMPTY_NODE;
+example node_at([], 0) != Node {
+    kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0,
+};
+
+example add([EMPTY_NODE] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+], tomlv1_scan::BLANK_REPORT => Report {
+    used: 1, status: 0, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}, Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 }) == 0;
+example add([] => [], tomlv1_scan::BLANK_REPORT => Report {
+    used: 0, status: 2, soft: false, at: 0, context: 0, cause: 0, kind: 0, key: 0, path: 0, count: 0,
+}, EMPTY_NODE) == 0;
+example add([EMPTY_NODE] => [EMPTY_NODE], tomlv1_scan::BLANK_REPORT => tomlv1_scan::BLANK_REPORT, EMPTY_NODE) != 1;
+
+example link([EMPTY_NODE, EMPTY_NODE] => [
+    Node { kind: 0, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 1, last: 1, next: 0 }, EMPTY_NODE,
+], 0, 1) == true;
+example link([EMPTY_NODE] => [EMPTY_NODE], 0, 1) == false;
+example link([EMPTY_NODE] => [EMPTY_NODE], 0, 1) != true;
+
+example child(b"a", [EMPTY_NODE], 0, 0, 1) == 0;
+example child(b"a", [EMPTY_NODE], 0, 0, 1) != 1;
+example child_named(b"a", [EMPTY_NODE], 0, b"a") == 0;
+example child_named(b"a", [EMPTY_NODE], 0, b"a") != 1;

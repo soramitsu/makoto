@@ -1,0 +1,47 @@
+// The residual set of the double parse: the documents that toml 0.8.23 and
+// toml 1.1.8 (which Iroha's `iroha_config_base` uses) do not read alike.
+// NOTES.md lists what is in it.
+
+use tomlv1_tree::Node;
+
+/// Both refuse, or both accept and read the same values.
+pub const RESIDUAL_NONE: u8 = 0;
+/// 0.8.23 accepts, 1.1.8 refuses.
+pub const RESIDUAL_ONLY_08: u8 = 1;
+/// 0.8.23 refuses, 1.1.8 accepts.
+pub const RESIDUAL_ONLY_11: u8 = 2;
+/// Both accept, but a multi-line string holds CR LF: 0.8.23 reads it as LF.
+pub const RESIDUAL_VALUE: u8 = 3;
+/// Not decided: too few nodes, bytes that are not UTF-8, or serde's marker key.
+pub const RESIDUAL_UNKNOWN: u8 = 4;
+
+/// Where `data` lies. It parses twice, in the caller's node table, which needs
+/// `tomlv1_tree::nodes_needed(data)` nodes and holds the 0.8.23 parse after.
+pub fn residual(data: &[u8], nodes: &mut [Node]) -> u8
+    ensures nodes.len() == old(nodes).len()
+    ensures result <= RESIDUAL_UNKNOWN
+    ensures result == RESIDUAL_ONLY_08 || result == RESIDUAL_ONLY_11 || result == RESIDUAL_VALUE
+        ==> tomlv1_scan::text_run(data@, 0, data.len() as int);
+
+/// Whether the string token `data[start..end]` reads differently: a multi-line
+/// string with CR LF in its text (not after a backslash or the opening quotes).
+pub fn reads_apart(data: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= data.len()
+    ensures result ==> start < end;
+
+example residual(b"a={b=1,}", [
+    tomlv1_tree::EMPTY_NODE, tomlv1_tree::EMPTY_NODE, tomlv1_tree::EMPTY_NODE, tomlv1_tree::EMPTY_NODE,
+] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+    Node { kind: 2, marks: 0, key: 0, key_end: 0, start: 2, end: 2, first: 2, last: 2, next: 0 },
+    Node { kind: 4, marks: 0, key: 3, key_end: 4, start: 5, end: 6, first: 0, last: 0, next: 0 },
+    tomlv1_tree::EMPTY_NODE,
+]) == RESIDUAL_ONLY_11;
+example residual(b"", [tomlv1_tree::EMPTY_NODE] => [
+    Node { kind: 1, marks: 0, key: 0, key_end: 0, start: 0, end: 0, first: 0, last: 0, next: 0 },
+]) == RESIDUAL_NONE;
+example residual(b"", [tomlv1_tree::EMPTY_NODE] => [tomlv1_tree::EMPTY_NODE]) != 5;
+
+example reads_apart(b"'''a\r\n'''", 0, 9) == true;
+example reads_apart(b"'''\r\na'''", 0, 9) == false;
+example reads_apart(b"", 0, 0) != true;

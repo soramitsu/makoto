@@ -1,0 +1,839 @@
+use tomlv1_scan::Report;
+use tomlv1_text::Body;
+use tomlv1_text::Unit;
+
+/// Decimal digits of a number, the least significant first.
+const PLACES: usize = 40;
+
+/// The mark of a number out of range and of everything that holds one.
+const MARK_BAD: u8 = 255;
+
+fn spanned(what: u8, wants: u8, start: usize, end: usize) -> Fault
+    requires start <= end
+    ensures result.start == start && result.end == end
+{
+    Fault { what: what, wants: wants, start: start, end: end }
+}
+
+/// A fault that covers the key segment at `key`.
+fn at_key(data: &[u8], what: u8, wants: u8, key: usize) -> Fault
+    ensures result.start <= result.end && result.end <= data.len()
+{
+    if key > data.len() {
+        return spanned(what, wants, 0, 0);
+    }
+    let e: usize = tomlv1_text::segment_end(&data, key);
+    spanned(what, wants, key, if e == 0 { key } else { e })
+}
+
+pub fn fault_of(data: &[u8], nodes: &mut [Node]) -> Fault {
+    let first: Fault = tomlv1_fault::first_fault(&data);
+    if first.what != tomlv1_fault::AT_NONE && first.what <= tomlv1_fault::AT_STRUCTURE {
+        return first;
+    }
+    let r: Report = tomlv1_doc::parse(&data, tomlv1_scan::RULES_TREE, &mut nodes);
+    if r.status == tomlv1_scan::STATUS_REFUSED {
+        if r.cause == tomlv1_scan::CAUSE_EXTEND {
+            return at_key(&data, tomlv1_fault::AT_EXTEND, r.kind, r.key);
+        }
+        if r.cause == tomlv1_scan::CAUSE_KEY || r.cause == tomlv1_scan::CAUSE_KEY_IN
+            || r.cause == tomlv1_scan::CAUSE_KEY_QUOTED_IN
+        {
+            return at_key(&data, tomlv1_fault::AT_DUPLICATE, tomlv1_fault::WANT_NONE, r.key);
+        }
+        if r.cause == tomlv1_scan::CAUSE_DEPTH {
+            return spanned(tomlv1_fault::AT_RECURSION, tomlv1_fault::WANT_NONE, 0, 0);
+        }
+    }
+    if first.what != tomlv1_fault::AT_NONE {
+        return first;
+    }
+    if r.status != tomlv1_scan::STATUS_OK && r.status != tomlv1_scan::STATUS_PRIVATE {
+        return first;
+    }
+    let late: Fault = range_fault(&data, &mut nodes, r.used);
+    late
+}
+
+// Numbers out of range.
+
+/// The value of a digit; 99 for any other byte.
+fn digit(b: u8) -> u8
+    ensures result <= 99
+{
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    99
+}
+
+/// `n = n * radix + d`; false when `n` has no room for it.
+fn push_digit(n: &mut [u8], radix: u8, d: u8) -> bool
+    requires radix <= 16 && d <= 99
+    ensures n.len() == old(n).len()
+{
+    let mut carry: usize = d as usize;
+    let mut k: usize = 0;
+    while k < n.len()
+        invariant k <= n.len() && n.len() == old(n).len() && carry <= 500 && radix <= 16
+        decreases n.len() - k
+    {
+        let x: usize = n[k] as usize * radix as usize + carry;
+        n[k] = (x % 10) as u8;
+        carry = x / 10;
+        k += 1;
+    }
+    carry == 0
+}
+
+/// Whether `n` is more than the number `limit` writes in `PLACES` digits.
+fn exceeds(n: &[u8], limit: &[u8]) -> bool {
+    let mut k: usize = 0;
+    while k < limit.len() && k < n.len()
+        invariant k <= n.len() && k <= limit.len()
+        decreases limit.len() - k
+    {
+        let a: u8 = n[n.len() - 1 - k];
+        let b: u8 = digit(limit[k]);
+        if a != b {
+            return a > b;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn radix_of(data: &[u8], start: usize, end: usize) -> u8
+    requires start <= end && end <= data.len()
+    ensures result == 10 || result == 16 || result == 8 || result == 2
+{
+    if end - start < 2 || data[start] != 48 {
+        return 10;
+    }
+    let b: u8 = data[start + 1];
+    if b == 120 {
+        return 16;
+    }
+    if b == 111 {
+        return 8;
+    }
+    if b == 98 { 2 } else { 10 }
+}
+
+/// Reads the integer token `data[start..end]` into `n`; false when it has a
+/// digit that its radix lacks, or none, or too many.
+fn read_integer(data: &[u8], start: usize, end: usize, n: &mut [u8]) -> bool
+    requires start <= end && end <= data.len()
+    ensures n.len() == old(n).len()
+{
+    let radix: u8 = radix_of(&data, start, end);
+    let mut i: usize = start;
+    if radix != 10 && end - start >= 2 {
+        i = start + 2;
+    } else if start < end && (data[start] == 43 || data[start] == 45) {
+        i = start + 1;
+    }
+    let mut some: bool = false;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len() && radix <= 16
+        invariant n.len() == old(n).len()
+        decreases end - i
+    {
+        if data[i] != 95 {
+            let d: u8 = digit(data[i]);
+            if d >= radix {
+                return false;
+            }
+            let fits: bool = push_digit(&mut n, radix, d);
+            if !fits {
+                return false;
+            }
+            some = true;
+        }
+        i += 1;
+    }
+    some
+}
+
+/// What the crate says of the integer token `data[start..end]`, whose digits go
+/// to `n`; `AT_NONE` when it fits an `i64`.
+fn integer_what(data: &[u8], start: usize, end: usize, n: &mut [u8]) -> u8
+    requires start <= end && end <= data.len()
+    ensures n.len() == old(n).len()
+{
+    let good: bool = read_integer(&data, start, end, &mut n);
+    if !good {
+        return tomlv1_fault::AT_OVERFLOW;
+    }
+    if start < end && data[start] == 45 {
+        if !exceeds(&n, b"0000000000000000000009223372036854775808") {
+            return tomlv1_fault::AT_NONE;
+        }
+        if exceeds(&n, b"0170141183460469231731687303715884105728") {
+            return tomlv1_fault::AT_OVERFLOW;
+        }
+        return tomlv1_fault::AT_I128;
+    }
+    if !exceeds(&n, b"0000000000000000000009223372036854775807") {
+        return tomlv1_fault::AT_NONE;
+    }
+    if !exceeds(&n, b"0000000000000000000018446744073709551615") {
+        return tomlv1_fault::AT_U64;
+    }
+    if !exceeds(&n, b"0170141183460469231731687303715884105727") {
+        return tomlv1_fault::AT_I128;
+    }
+    if !exceeds(&n, b"0340282366920938463463374607431768211455") {
+        return tomlv1_fault::AT_U128;
+    }
+    tomlv1_fault::AT_OVERFLOW
+}
+
+/// The range fault of a node, `AT_NONE` when it is no number or fits.
+fn node_what(data: &[u8], x: Node) -> u8 {
+    if x.start >= x.end || x.end > data.len() {
+        return tomlv1_fault::AT_NONE;
+    }
+    if x.kind == tomlv1_tree::KIND_INTEGER {
+        let mut n: [u8; 40] = [0u8; 40];
+        let what: u8 = integer_what(&data, x.start, x.end, &mut n);
+        return what;
+    }
+    if x.kind == tomlv1_tree::KIND_FLOAT {
+        let signed: bool = data[x.start] == 43 || data[x.start] == 45;
+        if tomlv1_scan::overflows(&data, if signed { x.start + 1 } else { x.start }, x.end) {
+            return tomlv1_fault::AT_FLOAT_RANGE;
+        }
+    }
+    tomlv1_fault::AT_NONE
+}
+
+/// Makes `last` of every child the index of its parent.
+fn set_parents(nodes: &mut [Node], used: usize)
+    ensures nodes.len() == old(nodes).len()
+{
+    let mut n: usize = 0;
+    while n < used && n < nodes.len()
+        invariant nodes.len() == old(nodes).len()
+        decreases used - n
+    {
+        let mut c: usize = nodes[n].first;
+        let mut left: usize = nodes.len();
+        while left > 0 && c != 0 && c < nodes.len()
+            invariant nodes.len() == old(nodes).len()
+            decreases left
+        {
+            let mut x: Node = nodes[c];
+            x.last = n;
+            nodes[c] = x;
+            c = x.next;
+            left -= 1;
+        }
+        n += 1;
+    }
+}
+
+/// Marks node `n` and all that hold it, up to one that is marked already.
+fn mark_up(nodes: &mut [Node], n: usize)
+    ensures nodes.len() == old(nodes).len()
+{
+    let mut c: usize = n;
+    let mut left: usize = nodes.len();
+    while left > 0 && c < nodes.len()
+        invariant nodes.len() == old(nodes).len()
+        decreases left
+    {
+        let mut x: Node = nodes[c];
+        if x.marks == MARK_BAD {
+            return;
+        }
+        x.marks = MARK_BAD;
+        nodes[c] = x;
+        if c == 0 {
+            return;
+        }
+        c = x.last;
+        left -= 1;
+    }
+}
+
+/// Whether the key of `a` comes before that of `b` in the order of their bytes,
+/// which for UTF-8 is the order of their characters.
+fn before(data: &[u8], a: Node, b: Node) -> bool {
+    if a.key > a.key_end || a.key_end > data.len() || b.key > b.key_end || b.key_end > data.len() {
+        return false;
+    }
+    let x: Body = tomlv1_text::body(&data, a.key, a.key_end);
+    let y: Body = tomlv1_text::body(&data, b.key, b.key_end);
+    let mut i: usize = x.start;
+    let mut j: usize = y.start;
+    while i < x.end && j < y.end
+        invariant i <= x.end && x.end <= data.len() && j <= y.end && y.end <= data.len()
+        decreases x.end - i
+    {
+        let u: Unit = tomlv1_text::unit(&data, i, x.end, x.form, tomlv1_scan::RULES_11);
+        let v: Unit = tomlv1_text::unit(&data, j, y.end, y.form, tomlv1_scan::RULES_11);
+        if u.code != v.code {
+            return u.code < v.code;
+        }
+        i = u.next;
+        j = v.next;
+    }
+    i >= x.end && j < y.end
+}
+
+/// The marked child of `n` that the crate visits first: an array's first one, a
+/// table's one with the least key. 0 when there is none.
+fn first_marked(data: &[u8], nodes: &[Node], n: usize) -> usize {
+    let from: Node = tomlv1_tree::node_at(&nodes, n);
+    let array: bool = from.kind == tomlv1_tree::KIND_ARRAY || from.kind == tomlv1_tree::KIND_TABLES;
+    let mut best: usize = 0;
+    let mut c: usize = from.first;
+    let mut left: usize = nodes.len();
+    while left > 0 && c != 0 && c < nodes.len()
+        decreases left
+    {
+        let x: Node = nodes[c];
+        if x.marks == MARK_BAD {
+            if array {
+                return c;
+            }
+            if best == 0 || before(&data, x, tomlv1_tree::node_at(&nodes, best)) {
+                best = c;
+            }
+        }
+        c = x.next;
+        left -= 1;
+    }
+    best
+}
+
+/// The first number out of range of the tree in `nodes[0..used]`, whose links
+/// and marks this uses up.
+fn range_fault(data: &[u8], nodes: &mut [Node], used: usize) -> Fault
+    ensures nodes.len() == old(nodes).len()
+    ensures result.start <= result.end && result.end <= data.len()
+{
+    set_parents(&mut nodes, used);
+    let mut n: usize = 0;
+    while n < used && n < nodes.len()
+        invariant nodes.len() == old(nodes).len()
+        decreases used - n
+    {
+        if node_what(&data, nodes[n]) != tomlv1_fault::AT_NONE {
+            mark_up(&mut nodes, n);
+        }
+        n += 1;
+    }
+    let mut at: usize = 0;
+    let mut left: usize = nodes.len();
+    while left > 0
+        invariant nodes.len() == old(nodes).len()
+        decreases left
+    {
+        at = first_marked(&data, &nodes, at);
+        if at == 0 {
+            return tomlv1_fault::NO_FAULT;
+        }
+        let x: Node = tomlv1_tree::node_at(&nodes, at);
+        let what: u8 = node_what(&data, x);
+        if what != tomlv1_fault::AT_NONE && x.start <= x.end && x.end <= data.len() {
+            return spanned(what, tomlv1_fault::WANT_NONE, x.start, x.end);
+        }
+        left -= 1;
+    }
+    tomlv1_fault::NO_FAULT
+}
+
+// The words.
+
+/// Writes `word`.
+fn say(out: &mut [u8], at: usize, word: &[u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let w: usize = tomlv1_error::text(&mut out, at, &word);
+    w
+}
+
+/// What is wrong with the structure.
+fn put_structure(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::AT_TABLE_OPEN {
+        w = say(&mut out, at, b"missing table open");
+    } else if c == tomlv1_fault::AT_PAIR {
+        w = say(&mut out, at, b"invalid key-value pair");
+    } else if c == tomlv1_fault::AT_UNCLOSED_TABLES {
+        w = say(&mut out, at, b"unclosed array table");
+    } else if c == tomlv1_fault::AT_UNCLOSED_TABLE {
+        w = say(&mut out, at, b"unclosed table");
+    } else if c == tomlv1_fault::AT_LINE_END {
+        w = say(&mut out, at, b"unexpected key or value");
+    } else if c == tomlv1_fault::AT_COMMENT {
+        w = say(&mut out, at, b"invalid comment character");
+    } else if c == tomlv1_fault::AT_NO_VALUE {
+        w = say(&mut out, at, b"key with no value");
+    } else if c == tomlv1_fault::AT_DOT_VALUE {
+        w = say(&mut out, at, b"missing value for key");
+    } else if c == tomlv1_fault::AT_EXTRA_EQUALS {
+        w = say(&mut out, at, b"extra `=`");
+    } else if c == tomlv1_fault::AT_INLINE_OPEN {
+        w = say(&mut out, at, b"missing inline table opening");
+    } else if c == tomlv1_fault::AT_ARRAY_OPEN {
+        w = say(&mut out, at, b"missing array opening");
+    } else if c == tomlv1_fault::AT_DEPTH {
+        w = say(&mut out, at, b"cannot recurse further; max recursion depth met");
+    } else {
+        w = put_nested(&mut out, at, c);
+    }
+    w
+}
+
+/// What is wrong inside an array or an inline table.
+fn put_nested(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::AT_ARRAY_COMMA {
+        w = say(&mut out, at, b"extra comma in array");
+    } else if c == tomlv1_fault::AT_ARRAY_EQUALS {
+        w = say(&mut out, at, b"unexpected `=` in array");
+    } else if c == tomlv1_fault::AT_ELEMENTS {
+        w = say(&mut out, at, b"missing comma between array elements");
+    } else if c == tomlv1_fault::AT_UNCLOSED_ARRAY {
+        w = say(&mut out, at, b"unclosed array");
+    } else if c == tomlv1_fault::AT_UNCLOSED_INLINE {
+        w = say(&mut out, at, b"unclosed inline table");
+    } else if c == tomlv1_fault::AT_INLINE_COMMA {
+        w = say(&mut out, at, b"extra comma in inline table");
+    } else if c == tomlv1_fault::AT_ASSIGN_EXTRA {
+        w = say(&mut out, at, b"extra assignment between key-value pairs");
+    } else if c == tomlv1_fault::AT_INLINE_KEY {
+        w = say(&mut out, at, b"missing key for inline table element");
+    } else if c == tomlv1_fault::AT_ASSIGN {
+        w = say(&mut out, at, b"missing assignment between key-value pairs");
+    } else if c == tomlv1_fault::AT_INLINE_ELEMENT {
+        w = say(&mut out, at, b"invalid inline table element");
+    } else if c == tomlv1_fault::AT_PAIRS {
+        w = say(&mut out, at, b"missing comma between key-value pairs");
+    } else if c == tomlv1_fault::AT_RETURN {
+        w = say(&mut out, at, b"carriage return must be followed by newline");
+    }
+    w
+}
+
+/// What is wrong with a key or a string.
+fn put_token(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::AT_KEY_EMPTY {
+        w = say(&mut out, at, b"unquoted keys cannot be empty");
+    } else if c == tomlv1_fault::AT_KEY_BARE {
+        w = say(&mut out, at, b"invalid unquoted key");
+    } else if c == tomlv1_fault::AT_KEY_ML_LITERAL {
+        w = say(&mut out, at, b"keys cannot be multi-line literal strings");
+    } else if c == tomlv1_fault::AT_KEY_ML_BASIC {
+        w = say(&mut out, at, b"keys cannot be multi-line basic strings");
+    } else if c == tomlv1_fault::AT_LITERAL {
+        w = say(&mut out, at, b"invalid literal string");
+    } else if c == tomlv1_fault::AT_BASIC {
+        w = say(&mut out, at, b"invalid basic string");
+    } else if c == tomlv1_fault::AT_ML_LITERAL {
+        w = say(&mut out, at, b"invalid multi-line literal string");
+    } else if c == tomlv1_fault::AT_ML_BASIC {
+        w = say(&mut out, at, b"invalid multi-line basic string");
+    } else if c == tomlv1_fault::AT_STRING_RETURN {
+        w = say(&mut out, at, b"carriage return must be followed by newline");
+    } else if c == tomlv1_fault::AT_ESCAPE {
+        w = say(&mut out, at, b"missing escaped value");
+    } else if c == tomlv1_fault::AT_HEX_SHORT {
+        w = say(&mut out, at, b"too few unicode value digits");
+    } else if c == tomlv1_fault::AT_HEX_VALUE {
+        w = say(&mut out, at, b"invalid value");
+    }
+    w
+}
+
+/// What is wrong with an unquoted scalar.
+fn put_scalar(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::AT_UNOPENED {
+        w = say(&mut out, at, b"missing opening quote");
+    } else if c == tomlv1_fault::AT_UNQUOTED {
+        w = say(&mut out, at, b"string values must be quoted");
+    } else if c == tomlv1_fault::AT_SIGN_TWICE {
+        w = say(&mut out, at, b"redundant numeric sign");
+    } else if c == tomlv1_fault::AT_BOOLEAN {
+        w = say(&mut out, at, b"invalid boolean");
+    } else if c == tomlv1_fault::AT_FLOAT {
+        w = say(&mut out, at, b"invalid float");
+    } else if c == tomlv1_fault::AT_RADIX_SIGNED {
+        w = say(&mut out, at, b"integers with a radix cannot be signed");
+    } else if c == tomlv1_fault::AT_RADIX_CASE {
+        w = say(&mut out, at, b"radix must be lowercase");
+    } else if c == tomlv1_fault::AT_RADIX_DECIMAL {
+        w = say(&mut out, at, b"redundant integer number prefix");
+    } else if c == tomlv1_fault::AT_SIGN {
+        w = say(&mut out, at, b"unexpected sign");
+    } else if c == tomlv1_fault::AT_HEX {
+        w = say(&mut out, at, b"invalid hexadecimal number");
+    } else if c == tomlv1_fault::AT_OCTAL {
+        w = say(&mut out, at, b"invalid octal number");
+    } else if c == tomlv1_fault::AT_BINARY {
+        w = say(&mut out, at, b"invalid binary number");
+    } else {
+        w = put_number(&mut out, at, c);
+    }
+    w
+}
+
+/// What is wrong with a decimal number, a date or a time.
+fn put_number(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::AT_LEADING_ZERO {
+        w = say(&mut out, at, b"unexpected leading zero");
+    } else if c == tomlv1_fault::AT_MANTISSA {
+        w = say(&mut out, at, b"invalid mantissa");
+    } else if c == tomlv1_fault::AT_FRACTION {
+        w = say(&mut out, at, b"invalid fraction");
+    } else if c == tomlv1_fault::AT_EXPONENT {
+        w = say(&mut out, at, b"invalid exponent");
+    } else if c == tomlv1_fault::AT_SEPARATOR {
+        w = say(&mut out, at, b"`_` may only go between digits");
+    } else if c == tomlv1_fault::AT_DATETIME {
+        w = say(&mut out, at, b"invalid datetime");
+    } else if c == tomlv1_fault::AT_DATE {
+        w = say(&mut out, at, b"invalid date");
+    } else if c == tomlv1_fault::AT_DATE_TIME {
+        w = say(&mut out, at, b"invalid date-time");
+    } else if c == tomlv1_fault::AT_TIME {
+        w = say(&mut out, at, b"invalid time");
+    } else if c == tomlv1_fault::AT_OFFSET {
+        w = say(&mut out, at, b"invalid offset");
+    }
+    w
+}
+
+/// Writes the integer token `data[start..end]` in decimal.
+fn put_decimal(data: &[u8], start: usize, end: usize, out: &mut [u8], at: usize) -> usize
+    requires start <= end && end <= data.len()
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut n: [u8; 40] = [0u8; 40];
+    let good: bool = read_integer(&data, start, end, &mut n);
+    let mut w: usize = at;
+    if good && start < end && data[start] == 45 {
+        w = tomlv1_text::put(&mut out, w, 45);
+    }
+    let mut some: bool = false;
+    let mut k: usize = PLACES;
+    while k > 0
+        invariant k <= PLACES && at <= w
+        invariant out.len() == old(out).len()
+        decreases k
+    {
+        k -= 1;
+        let d: u8 = n[k];
+        some = some || d != 0 || k == 0;
+        if some {
+            w = tomlv1_text::put(&mut out, w, 48 + d % 10);
+        }
+    }
+    w
+}
+
+/// The reports of the tree and of the range of numbers, which name no wish.
+fn put_late(data: &[u8], f: Fault, out: &mut [u8], at: usize) -> usize
+    requires f.start <= f.end && f.end <= data.len()
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    let c: u8 = f.what;
+    if c == tomlv1_fault::AT_DUPLICATE {
+        w = say(&mut out, at, b"duplicate key");
+    } else if c == tomlv1_fault::AT_EXTEND {
+        w = say(&mut out, at, b"cannot extend value of type ");
+        w = tomlv1_error::put_kind(&mut out, w, f.wants);
+        w = say(&mut out, w, b" with a dotted key");
+    } else if c == tomlv1_fault::AT_RECURSION {
+        w = say(&mut out, at, b"recursion limit");
+    } else if c == tomlv1_fault::AT_U64 {
+        w = say(&mut out, at, b"u64 value was too large");
+    } else if c == tomlv1_fault::AT_I128 || c == tomlv1_fault::AT_U128 {
+        w = say(&mut out, at, b"invalid type: integer `");
+        w = put_decimal(&data, f.start, f.end, &mut out, w);
+        w = tomlv1_text::put(&mut out, w, 96);
+        w = say(&mut out, w, b" as ");
+        w = tomlv1_text::put(&mut out, w, if c == tomlv1_fault::AT_I128 { 105 } else { 117 });
+        w = say(&mut out, w, b"128, expected any valid TOML value");
+    } else if c == tomlv1_fault::AT_OVERFLOW {
+        w = say(&mut out, at, b"integer number overflowed");
+    } else {
+        w = say(&mut out, at, b"floating-point number overflowed");
+    }
+    w
+}
+
+/// Punctuation that the structure or a string wants.
+fn put_mark(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::WANT_EQUALS {
+        w = say(&mut out, at, b"`=`");
+    } else if c == tomlv1_fault::WANT_COMMA {
+        w = say(&mut out, at, b"`,`");
+    } else if c == tomlv1_fault::WANT_SQUARE_OPEN {
+        w = say(&mut out, at, b"`[`");
+    } else if c == tomlv1_fault::WANT_SQUARE {
+        w = say(&mut out, at, b"`]`");
+    } else if c == tomlv1_fault::WANT_SQUARES {
+        w = say(&mut out, at, b"`]]`");
+    } else if c == tomlv1_fault::WANT_CURLY_OPEN {
+        w = say(&mut out, at, b"`{`");
+    } else if c == tomlv1_fault::WANT_CURLY {
+        w = say(&mut out, at, b"`}`");
+    } else if c == tomlv1_fault::WANT_LINE {
+        w = say(&mut out, at, b"newline, `#`");
+    } else if c == tomlv1_fault::WANT_NEWLINE {
+        w = say(&mut out, at, b"newline");
+    } else if c == tomlv1_fault::WANT_PRINTABLE {
+        w = say(&mut out, at, b"printable characters");
+    } else if c == tomlv1_fault::WANT_NOTHING {
+        w = say(&mut out, at, b"nothing");
+    } else if c == tomlv1_fault::WANT_KEY {
+        w = say(&mut out, at, b"key");
+    } else if c == tomlv1_fault::WANT_VALUE {
+        w = say(&mut out, at, b"value");
+    } else {
+        w = say(&mut out, at, b"value, `]`");
+    }
+    w
+}
+
+/// What a key or a string wants.
+fn put_characters(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::WANT_BARE {
+        w = say(&mut out, at, b"letters, numbers, `-`, `_`");
+    } else if c == tomlv1_fault::WANT_QUOTED_KEY {
+        w = say(&mut out, at, b"basic string, literal string");
+    } else if c == tomlv1_fault::WANT_APOSTROPHE {
+        w = say(&mut out, at, b"`'`");
+    } else if c == tomlv1_fault::WANT_QUOTE {
+        w = say(&mut out, at, b"`\"`");
+    } else if c == tomlv1_fault::WANT_NOT_APOSTROPHE {
+        w = say(&mut out, at, b"non-single-quote visible characters");
+    } else if c == tomlv1_fault::WANT_NOT_APOSTROPHE_ML {
+        w = say(&mut out, at, b"non-single-quote characters");
+    } else if c == tomlv1_fault::WANT_NOT_QUOTE {
+        w = say(&mut out, at, b"non-double-quote visible characters, `\\`");
+    } else if c == tomlv1_fault::WANT_CHARACTERS {
+        w = say(&mut out, at, b"`\\`, characters");
+    } else if c == tomlv1_fault::WANT_ESCAPE {
+        w = say(&mut out, at, b"`b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`");
+    } else if c == tomlv1_fault::WANT_HEX {
+        w = say(&mut out, at, b"unicode hexadecimal value");
+    } else if c == tomlv1_fault::WANT_APOSTROPHES {
+        w = say(&mut out, at, b"`'''`");
+    } else {
+        w = say(&mut out, at, b"`\"\"\"`");
+    }
+    w
+}
+
+/// What an unquoted scalar wants.
+fn put_literal(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::WANT_LITERAL {
+        w = say(&mut out, at, b"literal string");
+    } else if c == tomlv1_fault::WANT_TRUE {
+        w = say(&mut out, at, b"`true`");
+    } else if c == tomlv1_fault::WANT_FALSE {
+        w = say(&mut out, at, b"`false`");
+    } else if c == tomlv1_fault::WANT_INF {
+        w = say(&mut out, at, b"`inf`");
+    } else if c == tomlv1_fault::WANT_NAN {
+        w = say(&mut out, at, b"`nan`");
+    } else if c == tomlv1_fault::WANT_0X {
+        w = say(&mut out, at, b"`0x`");
+    } else if c == tomlv1_fault::WANT_0O {
+        w = say(&mut out, at, b"`0o`");
+    } else if c == tomlv1_fault::WANT_0B {
+        w = say(&mut out, at, b"`0b`");
+    } else {
+        w = say(&mut out, at, b"digits");
+    }
+    w
+}
+
+/// What a date wants.
+fn put_date(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::WANT_YEAR_OR_HOUR {
+        w = say(&mut out, at, b"year or hour");
+    } else if c == tomlv1_fault::WANT_MONTH {
+        w = say(&mut out, at, b"month");
+    } else if c == tomlv1_fault::WANT_DASH {
+        w = say(&mut out, at, b"`-` (MM-DD)");
+    } else if c == tomlv1_fault::WANT_DAY {
+        w = say(&mut out, at, b"day");
+    } else if c == tomlv1_fault::WANT_YEAR4 {
+        w = say(&mut out, at, b"a four-digit year (YYYY)");
+    } else if c == tomlv1_fault::WANT_MONTH2 {
+        w = say(&mut out, at, b"a two-digit month (MM)");
+    } else if c == tomlv1_fault::WANT_DAY2 {
+        w = say(&mut out, at, b"a two-digit day (DD)");
+    } else if c == tomlv1_fault::WANT_MONTH_RANGE {
+        w = say(&mut out, at, b"month between 01 and 12");
+    } else if c == tomlv1_fault::WANT_DAY_28 {
+        w = say(&mut out, at, b"day between 01 and 28");
+    } else if c == tomlv1_fault::WANT_DAY_29 {
+        w = say(&mut out, at, b"day between 01 and 29");
+    } else if c == tomlv1_fault::WANT_DAY_30 {
+        w = say(&mut out, at, b"day between 01 and 30");
+    } else {
+        w = say(&mut out, at, b"day between 01 and 31");
+    }
+    w
+}
+
+/// What a time or an offset wants.
+fn put_time(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::WANT_T {
+        w = say(&mut out, at, b"`T` between date and time");
+    } else if c == tomlv1_fault::WANT_HOUR {
+        w = say(&mut out, at, b"hour");
+    } else if c == tomlv1_fault::WANT_COLON {
+        w = say(&mut out, at, b"`:` (HH:MM)");
+    } else if c == tomlv1_fault::WANT_MINUTE {
+        w = say(&mut out, at, b"minute");
+    } else if c == tomlv1_fault::WANT_SECOND {
+        w = say(&mut out, at, b"second");
+    } else if c == tomlv1_fault::WANT_NANOSECOND {
+        w = say(&mut out, at, b"nanosecond");
+    } else if c == tomlv1_fault::WANT_HOUR2 {
+        w = say(&mut out, at, b"a two-digit hour (HH)");
+    } else if c == tomlv1_fault::WANT_MINUTE2 {
+        w = say(&mut out, at, b"a two-digit minute (MM)");
+    } else if c == tomlv1_fault::WANT_SECOND2 {
+        w = say(&mut out, at, b"a two-digit second (SS)");
+    } else {
+        w = put_time_range(&mut out, at, c);
+    }
+    w
+}
+
+fn put_time_range(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c == tomlv1_fault::WANT_HOUR_RANGE {
+        w = say(&mut out, at, b"hour between 00 and 23");
+    } else if c == tomlv1_fault::WANT_MINUTE_RANGE {
+        w = say(&mut out, at, b"minute between 00 and 59");
+    } else if c == tomlv1_fault::WANT_SECOND_RANGE {
+        w = say(&mut out, at, b"second between 00 and 60");
+    } else if c == tomlv1_fault::WANT_HOURS_RANGE {
+        w = say(&mut out, at, b"hours between 00 and 23");
+    } else if c == tomlv1_fault::WANT_MINUTES_RANGE {
+        w = say(&mut out, at, b"minutes between 00 and 59");
+    } else {
+        w = say(&mut out, at, b"`Z`, +OFFSET, -OFFSET");
+    }
+    w
+}
+
+fn put_wants(out: &mut [u8], at: usize, c: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let mut w: usize = at;
+    if c <= tomlv1_fault::WANT_VALUE_OR_SQUARE {
+        w = put_mark(&mut out, at, c);
+    } else if c <= tomlv1_fault::WANT_QUOTES {
+        w = put_characters(&mut out, at, c);
+    } else if c <= tomlv1_fault::WANT_DIGITS {
+        w = put_literal(&mut out, at, c);
+    } else if c <= tomlv1_fault::WANT_DAY_31 {
+        w = put_date(&mut out, at, c);
+    } else {
+        w = put_time(&mut out, at, c);
+    }
+    w
+}
+
+pub fn display(data: &[u8], fault: Fault, out: &mut [u8]) -> usize {
+    let c: u8 = fault.what;
+    let mut w: usize = 0;
+    if c != tomlv1_fault::AT_RECURSION {
+        w = tomlv1_error::frame(&data, fault.start, fault.end, &mut out);
+    }
+    if c > tomlv1_fault::AT_OFFSET {
+        w = put_late(&data, fault, &mut out, w);
+        w = tomlv1_text::put(&mut out, w, 10);
+        return w;
+    }
+    if c <= tomlv1_fault::AT_STRUCTURE {
+        w = put_structure(&mut out, w, c);
+    } else if c <= tomlv1_fault::AT_HEX_VALUE {
+        w = put_token(&mut out, w, c);
+    } else {
+        w = put_scalar(&mut out, w, c);
+    }
+    if fault.wants != tomlv1_fault::WANT_NONE {
+        w = say(&mut out, w, b", expected ");
+        w = put_wants(&mut out, w, fault.wants);
+    }
+    w = tomlv1_text::put(&mut out, w, 10);
+    w
+}
+
+pub fn display_vec(data: &[u8], nodes: &mut [Node], out: &mut Vec<u8>) -> bool {
+    let f: Fault = fault_of(&data, &mut nodes);
+    let mut none: [u8; 1] = [0u8; 1];
+    let need: usize = display(&data, f, &mut none);
+    let base: usize = out.len();
+    let grown: bool = tomlv1_text::grow(&mut out, need);
+    let now: usize = out.len();
+    if !grown || now < base || now - base != need {
+        return false;
+    }
+    let wrote: usize = display(&data, f, &mut out[base..now]);
+    wrote == need && out.len() > 0
+}

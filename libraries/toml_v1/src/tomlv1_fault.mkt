@@ -1,0 +1,1532 @@
+/// Where the walk is: the state, the offset, the end of the last token that is
+/// no blank, comment or line break, and how many brackets are open.
+#[derive(Copy)]
+struct Walk {
+    state: u8,
+    pos: usize,
+    last: usize,
+    depth: usize,
+}
+
+/// A dotted key as the tokens have it: the offset after it and the blank that
+/// follows, the end of its last token, and whether a segment came last.
+#[derive(Copy)]
+struct Keys {
+    end: usize,
+    last: usize,
+    whole: bool,
+}
+
+/// At the start of a line; after a line's `=`; after its value.
+const ON_LINE: u8 = 0;
+const ON_VALUE: u8 = 1;
+const ON_REST: u8 = 2;
+/// In an array, before an element and after one.
+const IN_ARRAY: u8 = 3;
+const IN_ARRAY_NEXT: u8 = 4;
+/// In an inline table: before a key, its `=`, the value, and after it.
+const IN_TABLE: u8 = 5;
+const IN_TABLE_EQUALS: u8 = 6;
+const IN_TABLE_VALUE: u8 = 7;
+const IN_TABLE_NEXT: u8 = 8;
+
+/// 80 brackets may be open; entry 0 of the stack is the line.
+const DEPTH: usize = 80;
+
+/// Keeps the first fault only.
+fn note(f: &mut Fault, what: u8, wants: u8, start: usize, end: usize) {
+    if f.what == AT_NONE {
+        f.what = what;
+        f.wants = wants;
+        f.start = start;
+        f.end = end;
+    }
+}
+
+fn is_digit(b: u8) -> bool
+    ensures result == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+fn is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn is_bare(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+}
+
+/// A byte that ends an atom: `.=,[]{}#`, a blank or a line break.
+fn ends_atom(b: u8) -> bool {
+    b == 46 || b == 61 || b == 44 || b == 91 || b == 93 || b == 123 || b == 125 || b == 32 || b == 9
+        || b == 35 || b == 13 || b == 10
+}
+
+/// A byte of a string that is not its quote, a backslash or a line break.
+fn plain_byte(b: u8, quote: u8) -> bool {
+    b == 9 || (b >= 32 && b != 127 && b != quote && !(quote == 34 && b == 92))
+}
+
+fn atom_end(data: &[u8], pos: usize) -> usize
+    requires pos < data.len()
+    ensures pos < result && result <= data.len()
+{
+    let mut i: usize = pos + 1;
+    while i < data.len() && !ends_atom(data[i])
+        invariant pos < i && i <= data.len()
+        decreases data.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// Whether `n` quotes `q` stand at `pos`.
+fn quotes_at(data: &[u8], pos: usize, q: u8, n: usize) -> bool
+    requires pos <= data.len()
+    ensures result ==> data.len() - pos >= n
+{
+    if data.len() - pos < n {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n <= data.len() - pos && pos <= data.len()
+        decreases n - k
+    {
+        if data[pos + k] != q {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The end of the quoted token at `pos`, closed or not: a one-line string stops
+/// at a line feed, a multi-line one takes up to two quotes more.
+fn quoted_end(data: &[u8], pos: usize, q: u8, many: bool) -> usize
+    requires pos < data.len()
+    ensures pos < result && result <= data.len()
+{
+    let n: usize = if many { 3 } else { 1 };
+    if data.len() - pos < n {
+        return data.len();
+    }
+    let mut i: usize = pos + n;
+    while i < data.len()
+        invariant pos < i && i <= data.len() && 1 <= n && n <= 3
+        decreases data.len() - i
+    {
+        let b: u8 = data[i];
+        if b == 10 && !many {
+            return i;
+        }
+        if quotes_at(&data, i, q, n) {
+            return with_more(&data, i + n, q, many);
+        }
+        i += 1;
+        if b == 92 && q == 34 && i < data.len() && (data[i] == 92 || data[i] == 34) {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn with_more(data: &[u8], pos: usize, q: u8, many: bool) -> usize
+    requires 0 < pos && pos <= data.len()
+    ensures pos <= result && result <= data.len()
+{
+    if !many || pos >= data.len() || data[pos] != q {
+        return pos;
+    }
+    if pos + 1 >= data.len() || data[pos + 1] != q {
+        return pos + 1;
+    }
+    pos + 2
+}
+
+fn lexeme(kind: u8, end: usize) -> Lexeme
+    ensures result.kind == kind && result.end == end
+{
+    Lexeme { kind: kind, end: end }
+}
+
+/// The kind of a one-byte token, or 0.
+fn mark(b: u8) -> u8
+    ensures result != TOKEN_END
+{
+    if b == 46 { return TOKEN_DOT; }
+    if b == 61 { return TOKEN_EQUALS; }
+    if b == 44 { return TOKEN_COMMA; }
+    if b == 91 { return TOKEN_SQUARE_OPEN; }
+    if b == 93 { return TOKEN_SQUARE; }
+    if b == 123 { return TOKEN_CURLY_OPEN; }
+    if b == 125 { return TOKEN_CURLY; }
+    if b == 10 { return TOKEN_NEWLINE; }
+    0
+}
+
+/// The end of the comment at `pos`: a line break or the end of the input.
+fn line_stop(data: &[u8], pos: usize) -> usize
+    requires pos < data.len()
+    ensures pos < result && result <= data.len()
+{
+    let mut i: usize = pos + 1;
+    while i < data.len() && data[i] != 10 && data[i] != 13
+        invariant pos < i && i <= data.len()
+        decreases data.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+pub fn token(data: &[u8], pos: usize) -> Lexeme {
+    if pos >= data.len() {
+        return lexeme(TOKEN_END, pos);
+    }
+    let b: u8 = data[pos];
+    let m: u8 = mark(b);
+    if m != 0 {
+        return lexeme(m, pos + 1);
+    }
+    if b == 32 || b == 9 {
+        let w: usize = tomlv1_scan::ws_end(&data, pos + 1);
+        return lexeme(TOKEN_BLANK, w);
+    }
+    if b == 35 {
+        return lexeme(TOKEN_COMMENT, line_stop(&data, pos));
+    }
+    if b == 13 {
+        let two: bool = pos + 1 < data.len() && data[pos + 1] == 10;
+        return lexeme(TOKEN_NEWLINE, if two { pos + 2 } else { pos + 1 });
+    }
+    if b == 34 || b == 39 {
+        return quoted(&data, pos, b);
+    }
+    lexeme(TOKEN_ATOM, atom_end(&data, pos))
+}
+
+fn quoted(data: &[u8], pos: usize, q: u8) -> Lexeme
+    requires pos < data.len()
+    ensures pos < result.end && result.end <= data.len() && result.kind != TOKEN_END
+{
+    let many: bool = quotes_at(&data, pos, q, 3);
+    let e: usize = quoted_end(&data, pos, q, many);
+    let one: u8 = if q == 34 { TOKEN_BASIC } else { TOKEN_LITERAL };
+    let more: u8 = if q == 34 { TOKEN_ML_BASIC } else { TOKEN_ML_LITERAL };
+    lexeme(if many { more } else { one }, e)
+}
+
+fn is_quoted(kind: u8) -> bool {
+    kind >= TOKEN_LITERAL && kind <= TOKEN_ML_BASIC
+}
+
+/// The end of the scalar that starts with the token at `pos`: a quoted token,
+/// or atoms, dots and single blanks between atoms.
+fn scalar_end(data: &[u8], pos: usize) -> usize
+    requires pos < data.len()
+    ensures pos < result && result <= data.len()
+{
+    let first: Lexeme = token(&data, pos);
+    if first.kind != TOKEN_DOT && first.kind != TOKEN_ATOM {
+        return first.end;
+    }
+    let mut e: usize = first.end;
+    while e < data.len()
+        invariant pos < e && e <= data.len()
+        decreases data.len() - e
+    {
+        let t: Lexeme = token(&data, e);
+        if t.kind == TOKEN_BLANK {
+            let u: Lexeme = token(&data, t.end);
+            if u.kind != TOKEN_ATOM {
+                return e;
+            }
+            e = u.end;
+        } else if t.kind == TOKEN_DOT || t.kind == TOKEN_ATOM {
+            e = t.end;
+        } else {
+            return e;
+        }
+    }
+    e
+}
+
+/// The offset of the first `a` or `b` in `data[start..end]`, or `end`.
+fn find(data: &[u8], start: usize, end: usize, a: u8, b: u8) -> usize
+    requires start <= end && end <= data.len()
+    ensures start <= result && result <= end
+{
+    let mut i: usize = start;
+    while i < end && data[i] != a && data[i] != b
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn digits_stop(data: &[u8], start: usize, end: usize) -> usize
+    requires start <= end && end <= data.len()
+    ensures start <= result && result <= end
+{
+    let mut i: usize = start;
+    while i < end && is_digit(data[i])
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The kind of an unquoted scalar that decodes.
+fn plain_kind(data: &[u8], start: usize, end: usize) -> u8
+    requires start < end && end <= data.len()
+    ensures 4 <= result && result <= 7
+{
+    let b: u8 = data[start];
+    if b == 116 || b == 84 || b == 102 || b == 70 {
+        return tomlv1_tree::KIND_BOOLEAN;
+    }
+    let mut p: usize = start;
+    if b == 43 || b == 45 {
+        p = start + 1;
+    }
+    if p >= end {
+        return tomlv1_tree::KIND_INTEGER;
+    }
+    if data[p] == 105 || data[p] == 110 {
+        return tomlv1_tree::KIND_FLOAT;
+    }
+    if data[p] == 48 && p + 1 < end && is_radix(data[p + 1]) {
+        return tomlv1_tree::KIND_INTEGER;
+    }
+    let d: usize = digits_stop(&data, p, end);
+    if d < end && (data[d] == 45 || data[d] == 58) {
+        return tomlv1_tree::KIND_DATETIME;
+    }
+    if is_float(&data, d, end) { tomlv1_tree::KIND_FLOAT } else { tomlv1_tree::KIND_INTEGER }
+}
+
+fn is_float(data: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= data.len()
+{
+    let dot: usize = find(&data, start, end, 46, 46);
+    let e: usize = find(&data, start, end, 101, 69);
+    dot < end || e < end
+}
+
+/// `x`, `o`, `b` or `d` in either case.
+fn is_radix(b: u8) -> bool {
+    b == 120 || b == 88 || b == 111 || b == 79 || b == 98 || b == 66 || b == 100 || b == 68
+}
+
+// Strings.
+
+/// The escape whose letter should stand at `i`; the offset after it, 0 for a fault.
+fn escape_fault(data: &[u8], i: usize, end: usize, f: &mut Fault) -> usize
+    requires i <= end && end <= data.len()
+    ensures result == 0 || (i < result && result <= end)
+{
+    let b: u8 = if i < end { data[i] } else { 0 };
+    if i < end && (b == 98 || b == 101 || b == 102 || b == 110 || b == 114 || b == 116 || b == 92 || b == 34) {
+        return i + 1;
+    }
+    let n: usize = if b == 120 { 2 } else { if b == 117 { 4 } else { if b == 85 { 8 } else { 0 } } };
+    if i >= end || n == 0 {
+        note(&mut f, AT_ESCAPE, WANT_ESCAPE, i, i);
+        return 0;
+    }
+    let mut k: usize = i + 1;
+    while k < end && k - i <= n && is_hex(data[k])
+        invariant i < k && k <= end && end <= data.len() && k - i <= n + 1 && n <= 8
+        decreases end - k
+    {
+        k += 1;
+    }
+    if k - i <= n {
+        note(&mut f, AT_HEX_SHORT, WANT_HEX, k, k);
+        return 0;
+    }
+    let v: u32 = tomlv1_scan::hex_value(&data, i + 1, k);
+    if v > 1114111 || (v >= 55296 && v <= 57343) {
+        note(&mut f, AT_HEX_VALUE, WANT_HEX, i + 1, i + 1);
+        return 0;
+    }
+    k
+}
+
+/// The end of the bytes from `i` on that a string of quote `q` cannot hold.
+fn bad_run(data: &[u8], i: usize, end: usize, q: u8, many: bool) -> usize
+    requires i < end && end <= data.len()
+    ensures i < result && result <= end
+{
+    let mut k: usize = i + 1;
+    while k < end && !plain_byte(data[k], q) && data[k] != 92 && !(many && (data[k] == q || data[k] == 10 || data[k] == 13))
+        invariant i < k && k <= end && end <= data.len()
+        decreases end - k
+    {
+        k += 1;
+    }
+    k
+}
+
+fn string_fault(data: &[u8], start: usize, end: usize, kind: u8, f: &mut Fault)
+    requires start < end && end <= data.len()
+{
+    let basic: bool = kind == TOKEN_BASIC || kind == TOKEN_ML_BASIC;
+    let many: bool = kind == TOKEN_ML_BASIC || kind == TOKEN_ML_LITERAL;
+    let q: u8 = if basic { 34 } else { 39 };
+    let n: usize = if many { 3 } else { 1 };
+    let mut s: usize = if end - start < n { end } else { start + n };
+    if many {
+        s = after_break(&data, s, end);
+    }
+    let what: u8 = if many { if basic { AT_ML_BASIC } else { AT_ML_LITERAL } } else { if basic { AT_BASIC } else { AT_LITERAL } };
+    if end - s < n || !quotes_at(&data, end - n, q, n) {
+        note(&mut f, what, if basic { WANT_QUOTE } else { WANT_APOSTROPHE }, end, end);
+        return;
+    }
+    if basic {
+        basic_fault(&data, s, end - n, many, &mut f);
+    } else {
+        literal_fault(&data, s, end - n, many, &mut f);
+    }
+}
+
+/// The offset after a line break at `s`, or `s`.
+fn after_break(data: &[u8], s: usize, end: usize) -> usize
+    requires s <= end && end <= data.len()
+    ensures s <= result && result <= end
+{
+    if s < end && data[s] == 10 {
+        return s + 1;
+    }
+    if end - s >= 2 && data[s] == 13 && data[s + 1] == 10 {
+        return s + 2;
+    }
+    s
+}
+
+fn literal_fault(data: &[u8], start: usize, end: usize, many: bool, f: &mut Fault)
+    requires start <= end && end <= data.len()
+{
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let b: u8 = data[i];
+        if many && b == 13 {
+            if i + 1 >= end || data[i + 1] != 10 {
+                note(&mut f, AT_STRING_RETURN, WANT_NEWLINE, i + 1, i + 1);
+                return;
+            }
+        } else if !plain_byte(b, 39) && !(many && (b == 39 || b == 10)) {
+            note(&mut f, if many { AT_ML_LITERAL } else { AT_LITERAL }, if many { WANT_NOT_APOSTROPHE_ML } else { WANT_NOT_APOSTROPHE }, i, i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn basic_fault(data: &[u8], start: usize, end: usize, many: bool, f: &mut Fault)
+    requires start <= end && end <= data.len()
+{
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let e: usize = basic_piece(&data, i, end, many, &mut f);
+        if e == 0 {
+            return;
+        }
+        i = e;
+    }
+}
+
+/// One character, escape or line break of a `"` string; 0 for a fault.
+fn basic_piece(data: &[u8], i: usize, end: usize, many: bool, f: &mut Fault) -> usize
+    requires i < end && end <= data.len()
+    ensures result == 0 || (i < result && result <= end)
+{
+    let b: u8 = data[i];
+    if plain_byte(b, 34) || (many && (b == 34 || b == 10)) {
+        return i + 1;
+    }
+    if b == 92 {
+        if many && i + 1 < end && is_space(data[i + 1]) {
+            let c: usize = continued_fault(&data, i + 1, end, &mut f);
+            return c;
+        }
+        let e: usize = escape_fault(&data, i + 1, end, &mut f);
+        return e;
+    }
+    if many && b == 13 {
+        if i + 1 < end && data[i + 1] == 10 {
+            return i + 2;
+        }
+        note(&mut f, AT_STRING_RETURN, WANT_NEWLINE, i + 1, i + 1);
+        return 0;
+    }
+    let k: usize = bad_run(&data, i, end, 34, many);
+    note(&mut f, if many { AT_ML_BASIC } else { AT_BASIC }, if many { WANT_CHARACTERS } else { WANT_NOT_QUOTE }, i, k);
+    0
+}
+
+fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+/// After a backslash at the end of a line: blanks, a line break, and all the
+/// white space that follows.
+fn continued_fault(data: &[u8], start: usize, end: usize, f: &mut Fault) -> usize
+    requires start < end && end <= data.len()
+    ensures result == 0 || (start < result && result <= end)
+{
+    let mut i: usize = start;
+    let mut broken: bool = false;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len() && start < end
+        invariant broken ==> start < i
+        decreases end - i
+    {
+        let b: u8 = data[i];
+        if b == 13 {
+            if i + 1 >= end || data[i + 1] != 10 {
+                note(&mut f, AT_STRING_RETURN, WANT_NEWLINE, i + 1, i + 1);
+                return 0;
+            }
+            i += 2;
+            broken = true;
+        } else if b == 10 {
+            i += 1;
+            broken = true;
+        } else if b == 32 || b == 9 {
+            i += 1;
+        } else {
+            if broken {
+                return i;
+            }
+            note(&mut f, AT_ML_BASIC, WANT_NEWLINE, i, i);
+            return 0;
+        }
+    }
+    if broken {
+        return i;
+    }
+    note(&mut f, AT_ML_BASIC, WANT_NEWLINE, i, i);
+    0
+}
+
+/// The key token `data[start..end]`; an empty span is a key that is not there.
+fn key_fault(data: &[u8], start: usize, end: usize, kind: u8, f: &mut Fault)
+    requires start <= end && end <= data.len()
+{
+    if start == end {
+        note(&mut f, AT_KEY_EMPTY, WANT_BARE, start, start);
+        return;
+    }
+    if kind == TOKEN_ML_LITERAL {
+        note(&mut f, AT_KEY_ML_LITERAL, WANT_QUOTED_KEY, start, end);
+        return;
+    }
+    if kind == TOKEN_ML_BASIC {
+        note(&mut f, AT_KEY_ML_BASIC, WANT_QUOTED_KEY, start, end);
+        return;
+    }
+    if kind == TOKEN_LITERAL || kind == TOKEN_BASIC {
+        string_fault(&data, start, end, kind, &mut f);
+        return;
+    }
+    let mut i: usize = start;
+    while i < end && is_bare(data[i])
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        i += 1;
+    }
+    if i < end {
+        let mut k: usize = i;
+        while k < end && !is_bare(data[k])
+            invariant i <= k && k <= end && end <= data.len()
+            decreases end - k
+        {
+            k += 1;
+        }
+        note(&mut f, AT_KEY_BARE, WANT_BARE, i, k);
+    }
+}
+
+// Unquoted scalars.
+
+fn ends_with(data: &[u8], start: usize, end: usize, q: u8, n: usize) -> bool
+    requires start <= end && end <= data.len()
+{
+    if end - start < n {
+        return false;
+    }
+    quotes_at(&data, end - n, q, n)
+}
+
+/// No scalar at all: it may be a string whose opening quote is missing.
+fn unquoted(data: &[u8], start: usize, end: usize, f: &mut Fault)
+    requires start <= end && end <= data.len()
+{
+    if ends_with(&data, start, end, 39, 3) {
+        note(&mut f, AT_UNOPENED, WANT_APOSTROPHES, start, start);
+        return;
+    }
+    if ends_with(&data, start, end, 34, 3) {
+        note(&mut f, AT_UNOPENED, WANT_QUOTES, start, start);
+        return;
+    }
+    if ends_with(&data, start, end, 39, 1) {
+        note(&mut f, AT_UNOPENED, WANT_APOSTROPHE, start, start);
+        return;
+    }
+    if ends_with(&data, start, end, 34, 1) {
+        note(&mut f, AT_UNOPENED, WANT_QUOTE, start, start);
+        return;
+    }
+    note(&mut f, AT_UNQUOTED, WANT_LITERAL, start, end);
+}
+
+/// Whether `data[start..end]` is `word`.
+fn is_word(data: &[u8], start: usize, end: usize, word: &[u8]) -> bool
+    requires start <= end && end <= data.len()
+{
+    if end - start != word.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < word.len()
+        invariant k <= word.len() && word.len() == end - start && start <= end && end <= data.len()
+        decreases word.len() - k
+    {
+        if data[start + k] != word[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn plain_fault(data: &[u8], start: usize, end: usize, f: &mut Fault)
+    requires start <= end && end <= data.len()
+{
+    if start == end {
+        note(&mut f, AT_UNQUOTED, WANT_LITERAL, start, start);
+        return;
+    }
+    let b: u8 = data[start];
+    let space: usize = find(&data, start, end, 32, 32);
+    if !is_digit(b) && space < end {
+        unquoted(&data, start, end, &mut f);
+        return;
+    }
+    if b == 43 || b == 45 {
+        signed_fault(&data, start, end, &mut f);
+    } else if is_digit(b) || b == 95 {
+        number_fault(&data, start, start, end, &mut f);
+    } else if b == 46 {
+        float_fault(&data, start, start, end, &mut f);
+    } else {
+        word_fault(&data, start, end, b, &mut f);
+    }
+}
+
+fn word_fault(data: &[u8], start: usize, end: usize, b: u8, f: &mut Fault)
+    requires start < end && end <= data.len()
+{
+    if b == 116 || b == 84 {
+        if !is_word(&data, start, end, b"true") {
+            note(&mut f, AT_BOOLEAN, WANT_TRUE, start, end);
+        }
+    } else if b == 102 || b == 70 {
+        if !is_word(&data, start, end, b"false") {
+            note(&mut f, AT_BOOLEAN, WANT_FALSE, start, end);
+        }
+    } else if b == 105 || b == 73 || b == 110 || b == 78 {
+        special_fault(&data, start, end, b, &mut f);
+    } else {
+        unquoted(&data, start, end, &mut f);
+    }
+}
+
+/// `inf` or `nan`, whichever its first letter `b` promises.
+fn special_fault(data: &[u8], start: usize, end: usize, b: u8, f: &mut Fault)
+    requires start < end && end <= data.len()
+{
+    if b == 105 || b == 73 {
+        if !is_word(&data, start, end, b"inf") {
+            note(&mut f, AT_FLOAT, WANT_INF, start, end);
+        }
+    } else if !is_word(&data, start, end, b"nan") {
+        note(&mut f, AT_FLOAT, WANT_NAN, start, end);
+    }
+}
+
+fn signed_fault(data: &[u8], start: usize, end: usize, f: &mut Fault)
+    requires start < end && end <= data.len()
+{
+    let p: usize = start + 1;
+    if p >= end {
+        unquoted(&data, start, end, &mut f);
+        return;
+    }
+    let b: u8 = data[p];
+    if b == 43 || b == 45 {
+        note(&mut f, AT_SIGN_TWICE, WANT_NOTHING, p, p + 1);
+    } else if is_digit(b) || b == 95 {
+        number_fault(&data, start, p, end, &mut f);
+    } else if b == 46 {
+        float_fault(&data, start, start, end, &mut f);
+    } else if b == 105 || b == 73 || b == 110 || b == 78 {
+        special_fault(&data, p, end, b, &mut f);
+    } else {
+        unquoted(&data, start, end, &mut f);
+    }
+}
+
+/// A number whose digits start at `s`; the token starts at `start`.
+fn number_fault(data: &[u8], start: usize, s: usize, end: usize, f: &mut Fault)
+    requires start <= s && s < end && end <= data.len()
+{
+    if data[s] == 48 && s + 1 < end && is_radix(data[s + 1]) {
+        radix_fault(&data, start, s, end, &mut f);
+        return;
+    }
+    if data[s] == 48 && s + 1 == end {
+        return;
+    }
+    let d: usize = digits_stop(&data, s, end);
+    if d < end && (data[d] == 45 || data[d] == 58) {
+        datetime_fault(&data, start, end, &mut f);
+        return;
+    }
+    let space: usize = find(&data, d, end, 32, 32);
+    if space < end {
+        unquoted(&data, start, end, &mut f);
+        return;
+    }
+    if is_float(&data, d, end) {
+        float_fault(&data, start, s, end, &mut f);
+        return;
+    }
+    if d < end && data[d] != 95 {
+        unquoted(&data, start, end, &mut f);
+        return;
+    }
+    if data[s] == 48 {
+        note(&mut f, AT_LEADING_ZERO, WANT_NOTHING, s, s + 1);
+        return;
+    }
+    separator_fault(&data, start, end, false, &mut f);
+}
+
+/// `0x`, `0o`, `0b` (and `0d`, which TOML does not have) at `s`.
+fn radix_fault(data: &[u8], start: usize, s: usize, end: usize, f: &mut Fault)
+    requires start <= s && end - s >= 2 && s < end && end <= data.len()
+{
+    let space: usize = find(&data, s, end, 32, 32);
+    if space < end {
+        unquoted(&data, start, end, &mut f);
+        return;
+    }
+    if s > start {
+        note(&mut f, AT_RADIX_SIGNED, WANT_NOTHING, start, start + 1);
+        return;
+    }
+    let b: u8 = data[s + 1];
+    if b == 100 || b == 68 {
+        note(&mut f, AT_RADIX_DECIMAL, WANT_NOTHING, s, s + 2);
+        return;
+    }
+    if b < 97 {
+        note(&mut f, AT_RADIX_CASE, if b == 88 { WANT_0X } else { if b == 79 { WANT_0O } else { WANT_0B } }, s, s + 2);
+        return;
+    }
+    if end - s > 2 && (data[s + 2] == 43 || data[s + 2] == 45) {
+        note(&mut f, AT_SIGN, WANT_NOTHING, s + 2, s + 3);
+        return;
+    }
+    let mut i: usize = s + 2;
+    while i < end && fits_radix(data[i], b)
+        invariant s < i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        i += 1;
+    }
+    if i < end {
+        note(&mut f, if b == 120 { AT_HEX } else { if b == 111 { AT_OCTAL } else { AT_BINARY } }, WANT_NONE, i, i);
+        return;
+    }
+    separator_fault(&data, s + 2, end, false, &mut f);
+}
+
+fn fits_radix(b: u8, radix: u8) -> bool {
+    if b == 95 {
+        return true;
+    }
+    if radix == 120 {
+        return is_hex(b);
+    }
+    b >= 48 && b <= (if radix == 111 { 55 } else { 49 })
+}
+
+/// Digits and `_` from `s` on; the offset after them, 0 for a fault. `lead`:
+/// a leading zero is a fault.
+fn digits_fault(data: &[u8], s: usize, end: usize, lead: bool, what: u8, f: &mut Fault) -> usize
+    requires 0 < end && s <= end && end <= data.len()
+    ensures result == 0 || (s < result && result <= end)
+{
+    let mut i: usize = s;
+    let mut n: usize = 0;
+    while i < end && (is_digit(data[i]) || data[i] == 95)
+        invariant s <= i && i <= end && end <= data.len() && n <= i - s
+        decreases end - i
+    {
+        if data[i] != 95 {
+            n += 1;
+        }
+        i += 1;
+    }
+    if n == 0 {
+        note(&mut f, what, WANT_DIGITS, s, s);
+        return 0;
+    }
+    if lead && n > 1 && data[s] == 48 {
+        note(&mut f, AT_LEADING_ZERO, WANT_NOTHING, s, s + 1);
+        return 0;
+    }
+    i
+}
+
+fn float_fault(data: &[u8], start: usize, s: usize, end: usize, f: &mut Fault)
+    requires start <= s && s < end && end <= data.len()
+{
+    let mut p: usize = digits_fault(&data, s, end, true, AT_MANTISSA, &mut f);
+    if p == 0 {
+        return;
+    }
+    if p < end && data[p] == 46 {
+        p = digits_fault(&data, p + 1, end, false, AT_FRACTION, &mut f);
+        if p == 0 {
+            return;
+        }
+    }
+    if p < end && (data[p] == 101 || data[p] == 69) {
+        let signed: bool = p + 1 < end && (data[p + 1] == 43 || data[p + 1] == 45);
+        p = digits_fault(&data, if signed { p + 2 } else { p + 1 }, end, false, AT_EXPONENT, &mut f);
+        if p == 0 {
+            return;
+        }
+    }
+    if p < end {
+        note(&mut f, AT_FLOAT, WANT_NOTHING, p, end);
+        return;
+    }
+    separator_fault(&data, start, end, true, &mut f);
+}
+
+/// The first `_` that does not stand between digits (in an integer the crate
+/// takes the hexadecimal ones for digits, whatever the radix).
+fn separator_fault(data: &[u8], start: usize, end: usize, float: bool, f: &mut Fault)
+    requires start <= end && end <= data.len()
+{
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        if data[i] == 95 {
+            let before: bool = i > start && (is_digit(data[i - 1]) || (!float && is_hex(data[i - 1])) || data[i - 1] == 95);
+            let after: bool = i + 1 < end && (is_digit(data[i + 1]) || (!float && is_hex(data[i + 1])));
+            if !before || !after {
+                note(&mut f, AT_SEPARATOR, WANT_NOTHING, i, i + 1);
+                return;
+            }
+        }
+        i += 1;
+    }
+}
+
+pub fn scalar(data: &[u8], pos: usize) -> Lexeme {
+    let e: usize = scalar_end(&data, pos);
+    let mut f: Fault = NO_FAULT;
+    plain_fault(&data, pos, e, &mut f);
+    if f.what != AT_NONE {
+        return lexeme(0, 0);
+    }
+    lexeme(plain_kind(&data, pos, e), e)
+}
+
+// Dates and times: a fault covers the whole scalar.
+
+/// Digits at `p`; the offset after them, or 0 when there are none.
+fn number_at(data: &[u8], p: usize, end: usize) -> usize
+    requires p <= end && end <= data.len()
+    ensures result == 0 || (p < result && result <= end)
+{
+    let e: usize = digits_stop(&data, p, end);
+    if e == p { 0 } else { e }
+}
+
+/// The two digits at `p` as a number, or 100 when `data[p..e]` is not two bytes.
+fn two(data: &[u8], p: usize, e: usize) -> usize
+    requires p <= e && e <= data.len()
+{
+    if e - p != 2 || !is_digit(data[p]) || !is_digit(data[p + 1]) {
+        return 100;
+    }
+    (data[p] - 48) as usize * 10 + (data[p + 1] - 48) as usize
+}
+
+fn byte_at(data: &[u8], p: usize, end: usize, b: u8) -> bool
+    requires end <= data.len()
+    ensures result ==> p < end
+{
+    p < end && data[p] == b
+}
+
+fn datetime_fault(data: &[u8], start: usize, end: usize, f: &mut Fault)
+    requires start < end && end <= data.len()
+{
+    let y: usize = number_at(&data, start, end);
+    if y == 0 {
+        note(&mut f, AT_DATETIME, WANT_YEAR_OR_HOUR, start, end);
+        return;
+    }
+    let mut p: usize = start;
+    let dated: bool = byte_at(&data, y, end, 45);
+    if dated {
+        p = date_fault(&data, start, y, end, &mut f);
+        if p == 0 || p >= end {
+            return;
+        }
+        if data[p] != 84 && data[p] != 116 && data[p] != 32 {
+            note(&mut f, AT_DATE_TIME, WANT_T, start, end);
+            return;
+        }
+        p += 1;
+    }
+    p = clock_fault(&data, start, p, end, &mut f);
+    if p == 0 {
+        return;
+    }
+    if dated && p < end {
+        p = zone_fault(&data, start, p, end, &mut f);
+        if p == 0 {
+            return;
+        }
+    }
+    if p < end {
+        note(&mut f, AT_DATETIME, WANT_NONE, start, end);
+    }
+}
+
+/// The date at `start`, whose year ends at `y`; the offset after it, 0 for a fault.
+fn date_fault(data: &[u8], start: usize, y: usize, end: usize, f: &mut Fault) -> usize
+    requires start < y && y < end && end <= data.len()
+    ensures result == 0 || (start < result && result <= end)
+{
+    let m: usize = number_at(&data, y + 1, end);
+    if m == 0 {
+        note(&mut f, AT_DATE, WANT_MONTH, start, end);
+        return 0;
+    }
+    if !byte_at(&data, m, end, 45) {
+        note(&mut f, AT_DATE, WANT_DASH, start, end);
+        return 0;
+    }
+    let d: usize = number_at(&data, m + 1, end);
+    if d == 0 {
+        note(&mut f, AT_DATE, WANT_DAY, start, end);
+        return 0;
+    }
+    if y - start != 4 {
+        note(&mut f, AT_DATE, WANT_YEAR4, start, end);
+        return 0;
+    }
+    let month: usize = two(&data, y + 1, m);
+    let day: usize = two(&data, m + 1, d);
+    let wants: u8 = day_fault(two(&data, start, start + 2), two(&data, start + 2, y), month, day);
+    if wants != WANT_NONE {
+        note(&mut f, AT_DATE, wants, start, end);
+        return 0;
+    }
+    d
+}
+
+/// What is wrong with a month and a day, `WANT_NONE` for nothing. The year is
+/// `century * 100 + year`.
+fn day_fault(century: usize, year: usize, month: usize, day: usize) -> u8 {
+    if month >= 100 {
+        return WANT_MONTH2;
+    }
+    if day >= 100 {
+        return WANT_DAY2;
+    }
+    if month < 1 || month > 12 {
+        return WANT_MONTH_RANGE;
+    }
+    let leap: bool = year % 4 == 0 && (year != 0 || century % 4 == 0);
+    let short: bool = month == 4 || month == 6 || month == 9 || month == 11;
+    if month == 2 {
+        if day >= 1 && day <= (if leap { 29 } else { 28 }) {
+            return WANT_NONE;
+        }
+        return if leap { WANT_DAY_29 } else { WANT_DAY_28 };
+    }
+    if day >= 1 && day <= (if short { 30 } else { 31 }) {
+        return WANT_NONE;
+    }
+    if short { WANT_DAY_30 } else { WANT_DAY_31 }
+}
+
+/// The time at `p`; the offset after it, 0 for a fault.
+fn clock_fault(data: &[u8], start: usize, p: usize, end: usize, f: &mut Fault) -> usize
+    requires start <= p && p <= end && end <= data.len()
+    ensures result == 0 || (p < result && result <= end)
+{
+    let h: usize = number_at(&data, p, end);
+    if h == 0 {
+        note(&mut f, AT_TIME, WANT_HOUR, start, end);
+        return 0;
+    }
+    if !byte_at(&data, h, end, 58) {
+        note(&mut f, AT_TIME, WANT_COLON, start, end);
+        return 0;
+    }
+    let m: usize = number_at(&data, h + 1, end);
+    if m == 0 {
+        note(&mut f, AT_TIME, WANT_MINUTE, start, end);
+        return 0;
+    }
+    let mut e: usize = m;
+    let mut second: usize = 0;
+    if byte_at(&data, m, end, 58) {
+        let s: usize = number_at(&data, m + 1, end);
+        if s == 0 {
+            note(&mut f, AT_TIME, WANT_SECOND, start, end);
+            return 0;
+        }
+        second = two(&data, m + 1, s);
+        e = s;
+        if byte_at(&data, s, end, 46) {
+            e = number_at(&data, s + 1, end);
+            if e == 0 {
+                note(&mut f, AT_TIME, WANT_NANOSECOND, start, end);
+                return 0;
+            }
+        }
+    }
+    let wants: u8 = clock_range(two(&data, p, h), two(&data, h + 1, m), second);
+    if wants != WANT_NONE {
+        note(&mut f, AT_TIME, wants, start, end);
+        return 0;
+    }
+    e
+}
+
+fn clock_range(hour: usize, minute: usize, second: usize) -> u8 {
+    if hour >= 100 {
+        return WANT_HOUR2;
+    }
+    if minute >= 100 {
+        return WANT_MINUTE2;
+    }
+    if second >= 100 {
+        return WANT_SECOND2;
+    }
+    if hour > 23 {
+        return WANT_HOUR_RANGE;
+    }
+    if minute > 59 {
+        return WANT_MINUTE_RANGE;
+    }
+    if second > 60 { WANT_SECOND_RANGE } else { WANT_NONE }
+}
+
+/// The offset from UTC at `p`; the offset after it, 0 for a fault.
+fn zone_fault(data: &[u8], start: usize, p: usize, end: usize, f: &mut Fault) -> usize
+    requires start <= p && p < end && end <= data.len()
+    ensures result == 0 || (p < result && result <= end)
+{
+    let b: u8 = data[p];
+    if b == 90 || b == 122 {
+        return p + 1;
+    }
+    if b != 43 && b != 45 {
+        note(&mut f, AT_OFFSET, WANT_ZONE, start, end);
+        return 0;
+    }
+    let h: usize = number_at(&data, p + 1, end);
+    if h == 0 {
+        note(&mut f, AT_OFFSET, WANT_HOUR, start, end);
+        return 0;
+    }
+    if !byte_at(&data, h, end, 58) {
+        note(&mut f, AT_OFFSET, WANT_COLON, start, end);
+        return 0;
+    }
+    let m: usize = number_at(&data, h + 1, end);
+    if m == 0 {
+        note(&mut f, AT_OFFSET, WANT_MINUTE, start, end);
+        return 0;
+    }
+    let hours: usize = two(&data, p + 1, h);
+    let minutes: usize = two(&data, h + 1, m);
+    let wants: u8 = if hours >= 100 { WANT_HOUR2 } else { if minutes >= 100 { WANT_MINUTE2 } else {
+        if hours > 23 { WANT_HOURS_RANGE } else { if minutes > 59 { WANT_MINUTES_RANGE } else { WANT_NONE } } } };
+    if wants != WANT_NONE {
+        note(&mut f, AT_OFFSET, wants, start, end);
+        return 0;
+    }
+    m
+}
+
+// The walk. `f` takes the fault of the structure, which ends it; `d` the first
+// fault of the decoding.
+
+/// The dotted key whose next token is at `pos`; `dotted`: after a dot, where a
+/// segment is due.
+fn keys_at(data: &[u8], pos: usize, dotted: bool, d: &mut Fault) -> Keys
+    requires pos <= data.len()
+    ensures pos <= result.end && result.end <= data.len() && result.last <= data.len()
+{
+    let mut due: bool = dotted;
+    let mut p: usize = pos;
+    let mut last: usize = pos;
+    while p < data.len()
+        invariant pos <= p && p <= data.len() && last <= data.len()
+        decreases data.len() - p
+    {
+        let t: Lexeme = token(&data, p);
+        if t.kind == TOKEN_DOT {
+            if due {
+                key_fault(&data, p, p, TOKEN_ATOM, &mut d);
+            }
+            due = true;
+            last = t.end;
+        } else if t.kind == TOKEN_ATOM || is_quoted(t.kind) {
+            if !due {
+                return Keys { end: p, last: last, whole: true };
+            }
+            key_fault(&data, p, t.end, t.kind, &mut d);
+            due = false;
+            last = t.end;
+        } else if t.kind != TOKEN_BLANK {
+            if due {
+                key_fault(&data, p, p, TOKEN_ATOM, &mut d);
+            }
+            return Keys { end: p, last: last, whole: !due };
+        }
+        p = t.end;
+    }
+    if due {
+        key_fault(&data, p, p, TOKEN_ATOM, &mut d);
+    }
+    Keys { end: p, last: last, whole: !due }
+}
+
+/// The comment or line break `data[p..e]`.
+fn trivia_fault(data: &[u8], p: usize, e: usize, kind: u8, f: &mut Fault)
+    requires p < e && e <= data.len()
+{
+    if kind == TOKEN_NEWLINE {
+        if data[e - 1] == 13 {
+            note(&mut f, AT_RETURN, WANT_NEWLINE, e, e);
+        }
+        return;
+    }
+    if kind == TOKEN_COMMENT {
+        let c: usize = tomlv1_scan::comment_end(&data, p);
+        if c < e {
+            note(&mut f, AT_COMMENT, WANT_PRINTABLE, c, c);
+        }
+    }
+}
+
+/// The header whose `[` is at `pos`: the offset after its brackets, or after
+/// the line when its key is not whole; `closed` tells which.
+fn header_walk(data: &[u8], pos: usize, closed: &mut bool, f: &mut Fault, d: &mut Fault) -> usize
+    requires pos < data.len()
+    ensures pos < result && result <= data.len()
+{
+    let many: bool = pos + 1 < data.len() && data[pos + 1] == 91;
+    let k: Keys = keys_at(&data, if many { pos + 2 } else { pos + 1 }, true, &mut d);
+    let q: usize = k.end;
+    if q < data.len() && data[q] == 93 {
+        closed = true;
+        if !many {
+            return q + 1;
+        }
+        if q + 1 < data.len() && data[q + 1] == 93 {
+            return q + 2;
+        }
+        note(&mut f, AT_UNCLOSED_TABLES, WANT_SQUARE, q + 1, q + 1);
+        return q + 1;
+    }
+    if k.whole {
+        note(&mut f, if many { AT_UNCLOSED_TABLES } else { AT_UNCLOSED_TABLE }, if many { WANT_SQUARES } else { WANT_SQUARE }, k.last, k.last);
+        return data.len();
+    }
+    closed = false;
+    let mut p: usize = q;
+    while p < data.len()
+        invariant pos < p && p <= data.len()
+        decreases data.len() - p
+    {
+        let t: Lexeme = token(&data, p);
+        if t.kind == TOKEN_NEWLINE {
+            return p;
+        }
+        trivia_fault(&data, p, t.end, t.kind, &mut f);
+        p = t.end;
+    }
+    p
+}
+
+/// At the start of a line: the token `kind` at `pos` that is no blank, comment
+/// or line break.
+fn line_walk(data: &[u8], w: &mut Walk, e: usize, kind: u8, f: &mut Fault, d: &mut Fault)
+{
+    let pos: usize = w.pos;
+    if pos >= data.len() || e <= pos || e > data.len() {
+        return;
+    }
+    if kind == TOKEN_SQUARE_OPEN {
+        let mut closed: bool = false;
+        let h: usize = header_walk(&data, pos, &mut closed, &mut f, &mut d);
+        w.pos = h;
+        w.state = if closed { ON_REST } else { ON_LINE };
+        return;
+    }
+    if kind == TOKEN_SQUARE {
+        note(&mut f, AT_TABLE_OPEN, WANT_SQUARE_OPEN, pos, pos);
+        return;
+    }
+    if kind == TOKEN_COMMA || kind == TOKEN_CURLY || kind == TOKEN_CURLY_OPEN {
+        note(&mut f, AT_PAIR, WANT_KEY, pos, pos);
+        return;
+    }
+    w.state = ON_VALUE;
+    if kind == TOKEN_EQUALS {
+        key_fault(&data, pos, pos, TOKEN_ATOM, &mut d);
+        w.pos = e;
+        return;
+    }
+    let q: usize = key_walk(&data, pos, kind, &mut d);
+    if q < data.len() && data[q] == 61 {
+        w.pos = q + 1;
+        return;
+    }
+    note(&mut f, if kind == TOKEN_DOT { AT_DOT_VALUE } else { AT_NO_VALUE }, WANT_EQUALS, q, q);
+}
+
+/// The key that starts with the token `kind` at `pos`, perhaps a dot.
+fn key_walk(data: &[u8], pos: usize, kind: u8, d: &mut Fault) -> usize
+    requires pos < data.len()
+    ensures pos <= result && result <= data.len()
+{
+    if kind == TOKEN_DOT {
+        key_fault(&data, pos, pos, TOKEN_ATOM, &mut d);
+    }
+    let k: Keys = keys_at(&data, pos, kind != TOKEN_DOT, &mut d);
+    k.end
+}
+
+/// After the value of a line, or its header.
+fn rest_walk(w: &mut Walk, e: usize, kind: u8, f: &mut Fault) {
+    if kind == TOKEN_NEWLINE {
+        w.state = ON_LINE;
+    } else if kind != TOKEN_BLANK && kind != TOKEN_COMMENT {
+        note(&mut f, AT_LINE_END, WANT_LINE, w.pos, w.pos);
+    }
+    w.pos = e;
+}
+
+/// The state after a value inside `stack[depth]`.
+fn state_after(stack: &[u8], depth: usize) -> u8 {
+    if depth == 0 || depth >= stack.len() {
+        return ON_REST;
+    }
+    if stack[depth] == 91 { IN_ARRAY_NEXT } else { IN_TABLE_NEXT }
+}
+
+fn open_walk(w: &mut Walk, stack: &mut [u8], e: usize, bracket: u8, f: &mut Fault)
+    ensures stack.len() == old(stack).len()
+{
+    if w.depth >= DEPTH || w.depth + 1 >= stack.len() {
+        note(&mut f, AT_DEPTH, WANT_NONE, w.pos, e);
+        return;
+    }
+    w.depth += 1;
+    stack[w.depth] = bracket;
+    w.state = if bracket == 91 { IN_ARRAY } else { IN_TABLE };
+    w.pos = e;
+}
+
+/// Where a value is due: the token `kind` at `w.pos` that is no blank.
+fn value_walk(data: &[u8], w: &mut Walk, stack: &mut [u8], e: usize, kind: u8, f: &mut Fault, d: &mut Fault)
+    ensures stack.len() == old(stack).len()
+{
+    let pos: usize = w.pos;
+    if pos >= data.len() {
+        return;
+    }
+    if kind == TOKEN_CURLY_OPEN || kind == TOKEN_SQUARE_OPEN {
+        open_walk(&mut w, &mut stack, e, data[pos], &mut f);
+        return;
+    }
+    if kind == TOKEN_CURLY {
+        note(&mut f, AT_INLINE_OPEN, WANT_CURLY_OPEN, pos, pos);
+        return;
+    }
+    if kind == TOKEN_SQUARE {
+        note(&mut f, AT_ARRAY_OPEN, WANT_SQUARE_OPEN, pos, pos);
+        return;
+    }
+    let s: usize = scalar_end(&data, pos);
+    if is_quoted(kind) {
+        string_fault(&data, pos, s, kind, &mut d);
+    } else {
+        plain_fault(&data, pos, s, &mut d);
+    }
+    w.pos = s;
+    w.state = state_after(&stack, w.depth);
+}
+
+/// After a line's `=`.
+fn first_value_walk(data: &[u8], w: &mut Walk, stack: &mut [u8], e: usize, kind: u8, f: &mut Fault, d: &mut Fault)
+    ensures stack.len() == old(stack).len()
+{
+    if kind == TOKEN_BLANK {
+        w.pos = e;
+        return;
+    }
+    if kind == TOKEN_EQUALS {
+        note(&mut f, AT_EXTRA_EQUALS, WANT_NOTHING, w.pos, e);
+        return;
+    }
+    if kind == TOKEN_COMMENT || kind == TOKEN_COMMA || kind == TOKEN_NEWLINE {
+        note(&mut d, AT_UNQUOTED, WANT_LITERAL, w.pos, w.pos);
+        w.state = ON_REST;
+        rest_walk(&mut w, e, kind, &mut f);
+        return;
+    }
+    value_walk(&data, &mut w, &mut stack, e, kind, &mut f, &mut d);
+}
+
+fn close_walk(w: &mut Walk, stack: &[u8], e: usize) {
+    if w.depth > 0 {
+        w.depth -= 1;
+    }
+    w.state = state_after(&stack, w.depth);
+    w.pos = e;
+}
+
+fn array_walk(data: &[u8], w: &mut Walk, stack: &mut [u8], e: usize, kind: u8, f: &mut Fault, d: &mut Fault)
+    ensures stack.len() == old(stack).len()
+{
+    let next: bool = w.state == IN_ARRAY_NEXT;
+    if kind == TOKEN_COMMA {
+        if !next {
+            note(&mut f, AT_ARRAY_COMMA, WANT_VALUE, w.pos, e);
+        }
+        w.state = IN_ARRAY;
+        w.pos = e;
+        return;
+    }
+    if kind == TOKEN_EQUALS {
+        note(&mut f, AT_ARRAY_EQUALS, WANT_VALUE_OR_SQUARE, w.pos, e);
+        return;
+    }
+    if kind == TOKEN_SQUARE {
+        close_walk(&mut w, &stack, e);
+        return;
+    }
+    if next {
+        note(&mut f, AT_ELEMENTS, WANT_COMMA, w.pos, w.pos);
+        return;
+    }
+    value_walk(&data, &mut w, &mut stack, e, kind, &mut f, &mut d);
+}
+
+/// What an inline table wants in `state`.
+fn state_wants(state: u8) -> u8 {
+    if state == IN_TABLE {
+        return WANT_KEY;
+    }
+    if state == IN_TABLE_EQUALS {
+        return WANT_EQUALS;
+    }
+    if state == IN_TABLE_VALUE { WANT_VALUE } else { WANT_COMMA }
+}
+
+/// `,`, `=` or `}` in an inline table.
+fn table_mark(data: &[u8], w: &mut Walk, stack: &[u8], e: usize, kind: u8, f: &mut Fault, d: &mut Fault) {
+    let s: u8 = w.state;
+    let pos: usize = w.pos;
+    if pos >= data.len() {
+        return;
+    }
+    if kind == TOKEN_COMMA {
+        if s != IN_TABLE_NEXT {
+            note(&mut f, AT_INLINE_COMMA, state_wants(s), pos, pos);
+        }
+        w.state = IN_TABLE;
+        w.pos = e;
+        return;
+    }
+    if kind == TOKEN_EQUALS {
+        if s == IN_TABLE_VALUE || s == IN_TABLE_NEXT {
+            note(&mut f, AT_ASSIGN_EXTRA, state_wants(s), pos, pos);
+        }
+        if s == IN_TABLE {
+            key_fault(&data, pos, pos, TOKEN_ATOM, &mut d);
+        }
+        w.state = IN_TABLE_VALUE;
+        w.pos = e;
+        return;
+    }
+    if s == IN_TABLE_EQUALS || s == IN_TABLE_VALUE {
+        // The crate puts an empty `'` string where the value is missing.
+        note(&mut d, AT_LITERAL, WANT_APOSTROPHE, pos, pos);
+    }
+    close_walk(&mut w, &stack, e);
+}
+
+fn table_walk(data: &[u8], w: &mut Walk, stack: &mut [u8], e: usize, kind: u8, f: &mut Fault, d: &mut Fault)
+    ensures stack.len() == old(stack).len()
+{
+    let s: u8 = w.state;
+    let pos: usize = w.pos;
+    if pos >= data.len() {
+        return;
+    }
+    if kind == TOKEN_COMMA || kind == TOKEN_EQUALS || kind == TOKEN_CURLY {
+        table_mark(&data, &mut w, &stack, e, kind, &mut f, &mut d);
+        return;
+    }
+    if s == IN_TABLE_VALUE {
+        value_walk(&data, &mut w, &mut stack, e, kind, &mut f, &mut d);
+        return;
+    }
+    if kind == TOKEN_SQUARE {
+        note(&mut f, AT_INLINE_ELEMENT, state_wants(s), pos, pos);
+        return;
+    }
+    if s == IN_TABLE_EQUALS {
+        note(&mut f, AT_ASSIGN, WANT_EQUALS, pos, pos);
+        return;
+    }
+    if kind == TOKEN_CURLY_OPEN || kind == TOKEN_SQUARE_OPEN {
+        note(&mut f, AT_INLINE_KEY, state_wants(s), pos, pos);
+        return;
+    }
+    if s == IN_TABLE_NEXT {
+        note(&mut f, AT_PAIRS, WANT_COMMA, pos, pos);
+        return;
+    }
+    let q: usize = key_walk(&data, pos, kind, &mut d);
+    w.pos = q;
+    w.state = IN_TABLE_EQUALS;
+}
+
+/// One token, or the few that belong to it.
+fn step(data: &[u8], w: &mut Walk, stack: &mut [u8], f: &mut Fault, d: &mut Fault)
+    ensures stack.len() == old(stack).len()
+{
+    let pos: usize = w.pos;
+    if pos >= data.len() {
+        return;
+    }
+    let t: Lexeme = token(&data, pos);
+    trivia_fault(&data, pos, t.end, t.kind, &mut f);
+    let trivia: bool = t.kind == TOKEN_BLANK || t.kind == TOKEN_COMMENT || t.kind == TOKEN_NEWLINE;
+    if w.state == ON_VALUE {
+        first_value_walk(&data, &mut w, &mut stack, t.end, t.kind, &mut f, &mut d);
+    } else if w.state == ON_REST {
+        rest_walk(&mut w, t.end, t.kind, &mut f);
+    } else if trivia {
+        w.pos = t.end;
+    } else if w.state == ON_LINE {
+        line_walk(&data, &mut w, t.end, t.kind, &mut f, &mut d);
+    } else if w.state == IN_ARRAY || w.state == IN_ARRAY_NEXT {
+        array_walk(&data, &mut w, &mut stack, t.end, t.kind, &mut f, &mut d);
+    } else {
+        table_walk(&data, &mut w, &mut stack, t.end, t.kind, &mut f, &mut d);
+    }
+}
+
+/// The end of the last token in `data[from..pos]` that is no blank, comment or
+/// line break, or `was`.
+fn last_of(data: &[u8], from: usize, pos: usize, was: usize) -> usize
+    requires from <= pos && pos <= data.len()
+{
+    let mut last: usize = was;
+    let mut p: usize = from;
+    while p < pos
+        invariant from <= p && p <= data.len() && pos <= data.len()
+        decreases data.len() - p
+    {
+        let t: Lexeme = token(&data, p);
+        if t.kind != TOKEN_BLANK && t.kind != TOKEN_COMMENT && t.kind != TOKEN_NEWLINE {
+            last = t.end;
+        }
+        if t.end <= p {
+            return last;
+        }
+        p = t.end;
+    }
+    last
+}
+
+fn settled(f: Fault, len: usize) -> Fault
+    ensures result.start <= result.end && result.end <= len
+    ensures result.what <= AT_OFFSET
+{
+    let end: usize = if f.end <= len { f.end } else { len };
+    let start: usize = if f.start <= end { f.start } else { end };
+    let what: u8 = if f.what <= AT_OFFSET { f.what } else { AT_OFFSET };
+    Fault { what: what, wants: f.wants, start: start, end: end }
+}
+
+pub fn first_fault(data: &[u8]) -> Fault {
+    let mut stack: [u8; 81] = [0u8; 81];
+    let mut f: Fault = NO_FAULT;
+    let mut d: Fault = NO_FAULT;
+    let marked: bool = data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191;
+    let mut w: Walk = Walk { state: ON_LINE, pos: if marked { 3 } else { 0 }, last: 0, depth: 0 };
+    let mut p: usize = w.pos;
+    while p < data.len()
+        invariant p <= data.len()
+        decreases data.len() - p
+    {
+        step(&data, &mut w, &mut stack, &mut f, &mut d);
+        if f.what != AT_NONE || w.pos <= p || w.pos > data.len() {
+            return settled(f, data.len());
+        }
+        if w.depth > 0 {
+            w.last = last_of(&data, p, w.pos, w.last);
+        }
+        p = w.pos;
+    }
+    if w.depth > 0 {
+        let array: bool = w.depth < 81 && stack[w.depth] == 91;
+        note(&mut f, if array { AT_UNCLOSED_ARRAY } else { AT_UNCLOSED_INLINE }, if array { WANT_SQUARE } else { WANT_CURLY }, w.last, w.last);
+        return settled(f, data.len());
+    }
+    if w.state == ON_VALUE {
+        note(&mut d, AT_UNQUOTED, WANT_LITERAL, p, p);
+    }
+    settled(d, data.len())
+}

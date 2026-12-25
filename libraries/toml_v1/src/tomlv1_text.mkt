@@ -1,0 +1,467 @@
+fn body_of(form: u8, start: usize, end: usize) -> Body
+    ensures result.form == form && result.start == start && result.end == end
+{
+    Body { form: form, start: start, end: end }
+}
+
+/// The offset after the line break at `pos`, if one stands there before `end`.
+fn skip_break(data: &[u8], pos: usize, end: usize) -> usize
+    requires pos <= end && end <= data.len()
+    ensures pos <= result && result <= end
+{
+    if pos < end && data[pos] == 10 {
+        return pos + 1;
+    }
+    if end - pos >= 2 && data[pos] == 13 && data[pos + 1] == 10 {
+        return pos + 2;
+    }
+    pos
+}
+
+pub fn body(data: &[u8], start: usize, end: usize) -> Body {
+    if end - start < 2 {
+        return body_of(FORM_BARE, start, end);
+    }
+    let q: u8 = data[start];
+    if q != 34 && q != 39 {
+        return body_of(FORM_BARE, start, end);
+    }
+    if end - start >= 6 && data[start + 1] == q && data[start + 2] == q {
+        let s: usize = skip_break(&data, start + 3, end - 3);
+        return body_of(if q == 34 { FORM_ML_BASIC } else { FORM_ML_LITERAL }, s, end - 3);
+    }
+    body_of(if q == 34 { FORM_BASIC } else { FORM_LITERAL }, start + 1, end - 1)
+}
+
+fn unit_of(code: u32, next: usize) -> Unit
+    ensures result.code == code && result.next == next
+{
+    Unit { code: code, next: next }
+}
+
+fn low_bits(b: u8) -> u32
+    ensures result <= 63
+{
+    if b >= 128 && b <= 191 { (b - 128) as u32 } else { 0 }
+}
+
+/// `code` when it is at most `most`, otherwise `NO_CHAR`.
+fn at_most(code: u32, most: u32) -> u32
+    ensures result <= most || result == NO_CHAR
+{
+    if code <= most { code } else { NO_CHAR }
+}
+
+/// A character that stands for itself. Bytes that are not UTF-8 stand for nothing.
+fn plain_unit(data: &[u8], pos: usize, end: usize) -> Unit
+    requires pos < end && end <= data.len()
+    ensures pos < result.next && result.next <= end
+    ensures width(result.code) <= result.next - pos
+{
+    let a: u8 = data[pos];
+    if a < 128 {
+        return unit_of(a as u32, pos + 1);
+    }
+    let left: usize = end - pos;
+    if a >= 194 && a <= 223 && left >= 2 {
+        let c: u32 = (a - 192) as u32 * 64 + low_bits(data[pos + 1]);
+        return unit_of(at_most(c, 2047), pos + 2);
+    }
+    if a >= 224 && a <= 239 && left >= 3 {
+        let c: u32 = (a - 224) as u32 * 4096 + low_bits(data[pos + 1]) * 64 + low_bits(data[pos + 2]);
+        return unit_of(at_most(c, 65535), pos + 3);
+    }
+    if a >= 240 && a <= 244 && left >= 4 {
+        let high: u32 = (a - 240) as u32 * 64 + low_bits(data[pos + 1]);
+        let low: u32 = low_bits(data[pos + 2]) * 64 + low_bits(data[pos + 3]);
+        return unit_of(at_most(high * 4096 + low, 1114111), pos + 4);
+    }
+    unit_of(NO_CHAR, pos + 1)
+}
+
+/// The code point of a one-letter escape, or `NO_CHAR`.
+fn simple_escape(b: u8) -> u32
+    ensures result <= 127 || result == NO_CHAR
+{
+    if b == 98 { return 8; }
+    if b == 101 { return 27; }
+    if b == 102 { return 12; }
+    if b == 110 { return 10; }
+    if b == 114 { return 13; }
+    if b == 116 { return 9; }
+    if b == 34 { return 34; }
+    if b == 92 { return 92; }
+    NO_CHAR
+}
+
+/// The offset of the first byte from `pos` on that is no blank or line break.
+fn skip_space(data: &[u8], pos: usize, end: usize) -> usize
+    requires pos <= end && end <= data.len()
+    ensures pos <= result && result <= end
+{
+    let mut i: usize = pos;
+    while i < end
+        invariant pos <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let b: u8 = data[i];
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The escape at `pos`, where a backslash stands.
+fn escape_unit(data: &[u8], pos: usize, end: usize) -> Unit
+    requires pos < end && end <= data.len()
+    ensures pos < result.next && result.next <= end
+    ensures width(result.code) <= result.next - pos
+{
+    if end - pos < 2 {
+        return unit_of(NO_CHAR, end);
+    }
+    let b: u8 = data[pos + 1];
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+        let e: usize = skip_space(&data, pos + 1, end);
+        return unit_of(NO_CHAR, e);
+    }
+    let n: usize = if b == 117 { 4 } else { if b == 85 { 8 } else { if b == 120 { 2 } else { 0 } } };
+    if n == 0 {
+        return unit_of(simple_escape(b), pos + 2);
+    }
+    if end - pos < 2 + n {
+        return unit_of(NO_CHAR, end);
+    }
+    let v: u32 = tomlv1_scan::hex_value(&data, pos + 2, pos + 2 + n);
+    if v > 1114111 || (n == 2 && v > 255) {
+        return unit_of(NO_CHAR, pos + 2 + n);
+    }
+    unit_of(v, pos + 2 + n)
+}
+
+pub fn unit(data: &[u8], pos: usize, end: usize, form: u8, rules: u8) -> Unit {
+    let b: u8 = data[pos];
+    if b == 92 && (form == FORM_BASIC || form == FORM_ML_BASIC) {
+        return escape_unit(&data, pos, end);
+    }
+    // toml 0.8.23 reads CR LF in a multi-line string as LF; 1.1.8 keeps it.
+    if b == 13 && rules == tomlv1_scan::RULES_08 && end - pos >= 2 && data[pos + 1] == 10 {
+        return unit_of(10, pos + 2);
+    }
+    plain_unit(&data, pos, end)
+}
+
+/// Whether the token starts with no quote.
+fn is_bare_token(data: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= data.len()
+    ensures result == bare_token(data@, start as int, end as int)
+{
+    start < end && data[start] != 34 && data[start] != 39
+}
+
+fn same_bytes(data: &[u8], a: usize, a_end: usize, b: usize, b_end: usize) -> bool
+    requires a <= a_end && a_end <= data.len() && b <= b_end && b_end <= data.len()
+    ensures result == spans_equal(data@, a as int, a_end as int, b as int, b_end as int)
+{
+    if a_end - a != b_end - b {
+        return false;
+    }
+    let n: usize = a_end - a;
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && a + n <= data.len() && b + n <= data.len()
+        invariant n == a_end - a && n == b_end - b && a <= a_end && b <= b_end
+        invariant forall |j in 0..k| data[a + j] == data[b + j]
+        decreases n - k
+    {
+        if data[a + k] != data[b + k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn holds(data: &[u8], start: usize, end: usize, name: &[u8]) -> bool
+    requires start <= end && end <= data.len()
+    ensures result == span_is(data@, start as int, end as int, name@)
+{
+    if end - start != name.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < name.len()
+        invariant k <= name.len() && start <= end && end <= data.len() && end - start == name.len()
+        invariant forall |j in 0..k| data[start + j] == name[j]
+        decreases name.len() - k
+    {
+        if data[start + k] != name[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+pub fn same_text(data: &[u8], a: usize, a_end: usize, b: usize, b_end: usize) -> bool {
+    if is_bare_token(&data, a, a_end) && is_bare_token(&data, b, b_end) {
+        return same_bytes(&data, a, a_end, b, b_end);
+    }
+    let x: Body = body(&data, a, a_end);
+    let y: Body = body(&data, b, b_end);
+    let mut i: usize = x.start;
+    let mut j: usize = y.start;
+    while i < x.end && j < y.end
+        invariant i <= x.end && x.end <= data.len() && j <= y.end && y.end <= data.len()
+        decreases x.end - i
+    {
+        let u: Unit = unit(&data, i, x.end, x.form, tomlv1_scan::RULES_08);
+        let v: Unit = unit(&data, j, y.end, y.form, tomlv1_scan::RULES_08);
+        if u.code != v.code {
+            return false;
+        }
+        i = u.next;
+        j = v.next;
+    }
+    i == x.end && j == y.end
+}
+
+pub fn is_text(data: &[u8], start: usize, end: usize, name: &[u8]) -> bool {
+    if is_bare_token(&data, start, end) {
+        return holds(&data, start, end, &name);
+    }
+    let x: Body = body(&data, start, end);
+    let mut i: usize = x.start;
+    let mut j: usize = 0;
+    while i < x.end
+        invariant i <= x.end && x.end <= data.len() && j <= name.len()
+        decreases x.end - i
+    {
+        let u: Unit = unit(&data, i, x.end, x.form, tomlv1_scan::RULES_08);
+        if u.code == NO_CHAR {
+            i = u.next;
+            continue;
+        }
+        if j >= name.len() {
+            return false;
+        }
+        let v: Unit = plain_unit(&name, j, name.len());
+        if u.code != v.code {
+            return false;
+        }
+        i = u.next;
+        j = v.next;
+    }
+    i == x.end && j == name.len()
+}
+
+pub fn put(out: &mut [u8], at: usize, b: u8) -> usize {
+    if at < out.len() {
+        out[at] = b;
+    }
+    if at < 18446744073709551615 { at + 1 } else { at }
+}
+
+/// `v` as a byte; callers keep it below 256.
+fn byte(v: u32) -> u8
+    ensures v <= 255 ==> result == v
+{
+    if v <= 255 { v as u8 } else { 255 }
+}
+
+pub fn put_char(out: &mut [u8], at: usize, code: u32) -> usize {
+    if code > 1114111 {
+        return at;
+    }
+    if code <= 127 {
+        let a: usize = put(&mut out, at, byte(code));
+        return a;
+    }
+    let last: u8 = byte(128 + code % 64);
+    if code <= 2047 {
+        let a: usize = put(&mut out, at, byte(192 + code / 64));
+        let b: usize = put(&mut out, a, last);
+        return b;
+    }
+    let third: u8 = byte(128 + code / 64 % 64);
+    if code <= 65535 {
+        let a: usize = put(&mut out, at, byte(224 + code / 4096));
+        let b: usize = put(&mut out, a, third);
+        let c: usize = put(&mut out, b, last);
+        return c;
+    }
+    let a: usize = put(&mut out, at, byte(240 + code / 262144));
+    let b: usize = put(&mut out, a, byte(128 + code / 4096 % 64));
+    let c: usize = put(&mut out, b, third);
+    let d: usize = put(&mut out, c, last);
+    d
+}
+
+pub fn decode(data: &[u8], start: usize, end: usize, rules: u8, out: &mut [u8], at: usize) -> usize {
+    let x: Body = body(&data, start, end);
+    let mut i: usize = x.start;
+    let mut w: usize = at;
+    while i < x.end
+        invariant start <= x.start && x.start <= i && i <= x.end && x.end <= end && end <= data.len()
+        invariant at <= w && w - at <= i - x.start
+        invariant at <= 18446744073709551611 - data.len()
+        invariant out.len() == old(out).len()
+        decreases x.end - i
+    {
+        let u: Unit = unit(&data, i, x.end, x.form, rules);
+        w = put_char(&mut out, w, u.code);
+        i = u.next;
+    }
+    w
+}
+
+/// What toml_write asks about a key: 1 it is bare, 2 it may stand in `"`
+/// without an escape, 3 it may stand in `'`, 4 it needs escapes.
+fn quoting(data: &[u8], x: Body) -> u8
+    requires x.start <= x.end && x.end <= data.len()
+{
+    let mut bare: bool = x.start < x.end;
+    let mut single: bool = false;
+    let mut double: bool = false;
+    let mut codes: bool = false;
+    let mut i: usize = x.start;
+    while i < x.end
+        invariant x.start <= i && i <= x.end && x.end <= data.len()
+        decreases x.end - i
+    {
+        let u: Unit = unit(&data, i, x.end, x.form, tomlv1_scan::RULES_08);
+        let c: u32 = u.code;
+        if c > 127 || !bare_char(byte(c)) {
+            bare = false;
+        }
+        if c == 39 {
+            single = true;
+        }
+        if c == 34 || c == 92 {
+            double = true;
+        }
+        if (c <= 31 && c != 9) || c == 127 {
+            codes = true;
+        }
+        i = u.next;
+    }
+    if bare {
+        return 1;
+    }
+    if !codes && !double {
+        return 2;
+    }
+    if !codes && !single { 3 } else { 4 }
+}
+
+fn bare_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+/// The letter that escapes `code` after a backslash, or 0.
+fn escape_letter(code: u32) -> u8 {
+    if code == 8 { return 98; }
+    if code == 9 { return 116; }
+    if code == 10 { return 110; }
+    if code == 12 { return 102; }
+    if code == 13 { return 114; }
+    if code == 34 { return 34; }
+    if code == 92 { return 92; }
+    0
+}
+
+fn hex_digit(v: u32) -> u8 {
+    if v < 10 { byte(48 + v) } else { if v < 16 { byte(55 + v) } else { 48 } }
+}
+
+/// One character of a key inside `"`.
+fn put_basic(out: &mut [u8], at: usize, code: u32) -> usize
+    ensures out.len() == old(out).len()
+    ensures at <= result
+{
+    let e: u8 = escape_letter(code);
+    if e != 0 {
+        let a: usize = put(&mut out, at, 92);
+        let b: usize = put(&mut out, a, e);
+        return b;
+    }
+    if code <= 31 || code == 127 {
+        let a: usize = put(&mut out, at, 92);
+        let b: usize = put(&mut out, a, 117);
+        let c: usize = put(&mut out, b, 48);
+        let d: usize = put(&mut out, c, 48);
+        let f: usize = put(&mut out, d, hex_digit(code / 16));
+        let g: usize = put(&mut out, f, hex_digit(code % 16));
+        return g;
+    }
+    if at > 18446744073709551611 {
+        return at;
+    }
+    let a: usize = put_char(&mut out, at, code);
+    a
+}
+
+pub fn default_repr(data: &[u8], start: usize, end: usize, out: &mut [u8], at: usize) -> usize {
+    let x: Body = body(&data, start, end);
+    let how: u8 = quoting(&data, x);
+    let q: u8 = if how == 3 { 39 } else { 34 };
+    let mut w: usize = at;
+    if how != 1 {
+        w = put(&mut out, w, q);
+    }
+    let mut i: usize = x.start;
+    while i < x.end
+        invariant x.start <= i && i <= x.end && x.end <= data.len() && at <= w
+        invariant out.len() == old(out).len()
+        decreases x.end - i
+    {
+        let u: Unit = unit(&data, i, x.end, x.form, tomlv1_scan::RULES_08);
+        if how == 2 || how == 4 {
+            w = put_basic(&mut out, w, u.code);
+        } else if w <= 18446744073709551611 {
+            w = put_char(&mut out, w, u.code);
+        }
+        i = u.next;
+    }
+    if how != 1 {
+        w = put(&mut out, w, q);
+    }
+    w
+}
+
+pub fn segment_end(data: &[u8], pos: usize) -> usize {
+    if pos >= data.len() {
+        return 0;
+    }
+    let mut scratch: Report = tomlv1_scan::BLANK_REPORT;
+    if data[pos] == 34 {
+        let e: usize = tomlv1_scan::basic_end(&data, pos, tomlv1_scan::RULES_11, &mut scratch);
+        return e;
+    }
+    if data[pos] == 39 {
+        let e: usize = tomlv1_scan::literal_end(&data, pos, &mut scratch);
+        return e;
+    }
+    let b: usize = tomlv1_scan::bare_end(&data, pos);
+    if b > pos { b } else { 0 }
+}
+
+pub fn grow(out: &mut Vec<u8>, n: usize) -> bool {
+    let zeros: [u8; 256] = [0u8; 256];
+    let mut done: usize = 0;
+    while done < n
+        invariant done <= n
+        decreases n - done
+    {
+        let k: usize = if n - done < 256 { n - done } else { 256 };
+        let room: bool = vec_try_reserve(&mut out, k);
+        if !room {
+            return false;
+        }
+        vec_extend_from_slice(&mut out, &zeros[0..k]);
+        done += k;
+    }
+    true
+}

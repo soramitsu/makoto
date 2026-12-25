@@ -1,0 +1,66 @@
+use tomlv1_scan::Report;
+use tomlv1_text::Body;
+use tomlv1_text::Unit;
+
+pub fn reads_apart(data: &[u8], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let x: Body = tomlv1_text::body(&data, start, end);
+    if x.form != tomlv1_text::FORM_ML_BASIC && x.form != tomlv1_text::FORM_ML_LITERAL {
+        return false;
+    }
+    let mut i: usize = x.start;
+    while i < x.end
+        invariant i <= x.end && x.end <= data.len()
+        decreases x.end - i
+    {
+        if data[i] == 13 {
+            return true;
+        }
+        let u: Unit = tomlv1_text::unit(&data, i, x.end, x.form, tomlv1_scan::RULES_08);
+        i = u.next;
+    }
+    false
+}
+
+/// Whether any string of the parsed document reads differently.
+fn any_apart(data: &[u8], nodes: &[Node], used: usize) -> bool {
+    let mut i: usize = 0;
+    while i < used && i < nodes.len()
+        invariant i <= used
+        decreases used - i
+    {
+        let n: Node = nodes[i];
+        if n.kind == tomlv1_tree::KIND_STRING && n.start < n.end && n.end <= data.len()
+            && reads_apart(&data, n.start, n.end)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a parse says what the crate does.
+fn decided(status: u8) -> bool {
+    status == tomlv1_scan::STATUS_OK || status == tomlv1_scan::STATUS_REFUSED
+}
+
+pub fn residual(data: &[u8], nodes: &mut [Node]) -> u8 {
+    let second: Report = tomlv1_doc::parse(&data, tomlv1_scan::RULES_11, &mut nodes);
+    let first: Report = tomlv1_doc::parse(&data, tomlv1_scan::RULES_08, &mut nodes);
+    if !decided(first.status) || !decided(second.status) {
+        return RESIDUAL_UNKNOWN;
+    }
+    if first.status == tomlv1_scan::STATUS_OK {
+        if second.status != tomlv1_scan::STATUS_OK {
+            return RESIDUAL_ONLY_08;
+        }
+        if any_apart(&data, &nodes, first.used) {
+            return RESIDUAL_VALUE;
+        }
+        return RESIDUAL_NONE;
+    }
+    if second.status == tomlv1_scan::STATUS_OK { RESIDUAL_ONLY_11 } else { RESIDUAL_NONE }
+}
