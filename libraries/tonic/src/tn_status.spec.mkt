@@ -200,14 +200,41 @@ example put_timeout([0, 0, 0, 0] => [53, 48, 48, 117], 0, Timeout { value: 500, 
 example put_timeout([0, 0] => [0, 0], 0, Timeout { value: 500, unit: 117 }) == 0;
 example put_timeout([0, 0, 0] => [48, 110, 0], 0, Timeout { value: 0, unit: 110 }) != 10;
 
+/// Whether `b` is an ASCII hexadecimal digit.
+pub spec fn hex_digit(b: u8) -> bool {
+    (48 <= b && b <= 57) || (65 <= b && b <= 70) || (97 <= b && b <= 102)
+}
+
+/// The number of octets `percent_decode` writes for `s[i..e)`: one per `%` with two
+/// hexadecimal digits (which consumes three input octets) and one per other octet.
+pub spec fn decoded_len(s: Seq<u8>, i: int, e: int) -> int
+    decreases e - i
+{
+    if i >= e {
+        0
+    } else if i < 0 || e > s.len() {
+        0
+    } else if s[i] == 37 && e - i >= 3 && hex_digit(s[i + 1]) && hex_digit(s[i + 2]) {
+        1 + decoded_len(s, i + 3, e)
+    } else {
+        1 + decoded_len(s, i + 1, e)
+    }
+}
+
 /// Percent-decodes `src[start..end)` into `out` as the `percent-encoding` crate does:
 /// `%` followed by two hexadecimal digits is that octet, any other octet (including a `%`
 /// not followed by two digits) is itself. Returns the octets written, or `None` when
-/// `out` is too short.
+/// `out` is too short. Decision (2026-12-19): a refusal writes nothing, so `out` is
+/// unchanged after `None`; the length is measured before the first octet is written.
 pub fn percent_decode(src: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize>
     requires start <= end && end <= src.len()
     ensures out.len() == old(out).len()
-    ensures match result { Some(n) => n <= out.len() && n <= end - start, None => true };
+    ensures match result {
+        Some(n) => n <= out.len() && n <= end - start
+            && n as int == decoded_len(src@, start as int, end as int),
+        None => out@ == old(out)@
+            && decoded_len(src@, start as int, end as int) > out.len() as int
+    };
 
 example percent_decode([97, 37, 50, 48, 98], 0, 5, [0, 0, 0, 0] => [97, 32, 98, 0]) == Some(3);
 example percent_decode([37, 50], 0, 2, [0, 0] => [37, 50]) == Some(2);

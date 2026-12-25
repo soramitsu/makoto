@@ -7,6 +7,64 @@ through `grpc-timeout` and a local deadline, reconnect after GOAWAY or a dropped
 connection, message size limits. Conformance against a Node `http2` gRPC test
 server on loopback; a 100,000-call run recording RSS and descriptors.
 
+## Renames and signature changes
+
+Second landing, staged 2026-12-19 to 2026-12-23, landed together with kasumi_client:
+
+| change | effect on a caller | what to do |
+| --- | --- | --- |
+| `tn_call::Outcome` has a new public field `framing: u8` (the `tn_body::FEED_*` refusal that ended the call, else 0) | code that writes an `Outcome` literal; none of the consumers does (core_fees, fi_cases, fi_registration, operator_gateway, fi_store, fi_bank searched) | add `framing: 0` |
+| a call that finds every pool slot taken **waits** for room until its deadline, then DEADLINE_EXCEEDED (kind TIMEOUT, `sent == false`, `fresh == false`); with `deadline::NEVER` it waits until a slot frees or the pool closes. Was RESOURCE_EXHAUSTED at once | a caller that matched on RESOURCE_EXHAUSTED for a full pool | match on DEADLINE_EXCEEDED with `sent == false` |
+| `tn_status::percent_decode` writes nothing when it refuses (`None`): `out` is unchanged | the one caller (`tn_pool`, grpc-message) never read `out` after `None` | nothing |
+| `tn_body::feed`: contract states the five prefix octets in `head` for a fresh assembly and that a compressed flag changes nothing else | none | |
+| worker key copies are wiped (`os_wipe`) when a worker forgets its target | none | |
+| `h2`'s module `frame` is `h2_frame` (h2's owner, already live; `flow`, `huffman`, `hpack`, `conn` keep their names) | a program can link tonic with `norito` and the Iroha libraries (before: K0003) | nothing |
+
+## Examples decided by the environment
+
+`tn_call::@example3` (`new_link() admits None`): `new_link` allocates its buffers, so
+`None` (memory exhausted) and `Some` are both outcomes the contract admits; which one an
+evaluation observes is decided by the environment, not the code. The test log's
+`differs` note for it ("Stated None, observed Some") is expected and stays.
+`tn_body::@example4` and `tn_status::@example20`, the other two `differs` notes of the
+first round, were decided in the contracts: `feed` now states the prefix octets (the
+example's `head[4]` is 1, as observed), and `percent_decode` writes nothing on a
+refusal (decision above; the example states `out` unchanged).
+
+## For the compiler lane
+
+1. **`check` accepts an unbounded `forall` in an `ensures` that the interpreter then
+   refuses.** `target/repro/forall_ensures` (frozen compiler head-d5d61bd):
+
+   ```
+   pub fn zero() -> u64
+       ensures result == 0
+       ensures forall |m: u64| result <= m;
+   example zero() == 0;
+   example zero() != 1;
+   ```
+
+   `check`: passed, 6 obligations (`check.log`). `test`: `rf::@example1 ... FAILED`,
+   K0504, `Unknown("unbounded quantifier over \`m\`")` (`test.log`, exit 1). Either
+   `check` should refuse the clause or the interpreter should evaluate it (u64 is
+   finite; the clause follows from `result == 0`). Found in `tn_body::fresh`, whose
+   clause was removed.
+2. **Internal compiler error on matching an enum with a linear payload (probe3):
+   not reproduced.** The original `target/probe3` hit `U0002: Ukehi cannot encode this
+   Core: a variant projection not followed by a payload field` at
+   `Wire::Open(s, e) => run(&s, &mut e, d)` (an enum holding a `socket::TlsStream` and
+   an h2 connection); its source was later overwritten, only `check.log` remains. Four
+   reconstructions on head-d5d61bd do not reproduce it: `target/repro/enum_linear` and
+   `enum_tls` (payload bound `mut e`) pass `check`; `enum_linear_nomut` and
+   `enum_tls_nomut` (`e` without `mut`, as in the log) are refused correctly with
+   E0653 (`e` is not declared `let mut`). Not worked around anywhere: tonic keeps the
+   linear stream in task locals for the reasons in `tn_pool.spec.mkt`.
+3. (withdrawn: kasumi_client's file reads do not need `os_file_stat`; `os_open` mode 4 of
+   head-d5d61bd makes the owner-only check. See its NOTES, "The file checks".)
+4. **`mk_s128` (C0712)**: kasumi_client's test program reached Core type 128 on a
+   struct after kc_snapshot and kc_profile joined it; worked around with the padding
+   package `kasumi_client/layout/aa_kc_pad` (AGENTS.md case 1b).
+
 ## The three commands (from `libraries/tonic`)
 
 ```
@@ -23,29 +81,16 @@ $K --package . test --native --world conformance/world.json
 sh conformance/run.sh --leak 100000
 ```
 
-## Status (2026-12-19)
+## State (2026-12-23, night)
 
-| What | Result | Log |
-| --- | --- | --- |
-| check | passed: 557 functions, 56 spec functions, 365 examples, 12 s warm | `target/check4.log` |
-| native tests | passed: interpreter 382 of 382; native 264 agree, 0 disagree, 118 not run natively; exit 0 | `target/test4.log` |
-| conformance + leak | 117 passed, 0 failed (109 cases, 8 leak verdicts); re-run after the `fresh` fix: 117 passed, 0 failed, 100,000 calls in 10.7 s | `target/conf3.log`, `target/conf4.log` |
+Landed over the live library together with `kasumi_client`; see that library's NOTES.
 
-The baseline this morning failed with E0370 (`unary` declared in
-`tn_call.spec.mkt` without a body). The previous agent's draft
-(`target/pool_extra.mkt`) is now merged into `src/tn_pool.mkt` as private
-functions: `unary`, `exchange`, `drain`, `handle` and the per-event handlers,
-`open` (TCP, TLS, ALPN and pin checks), `poll_idle`, `fill_data`, `flush_now`.
-`tn_call` keeps the shared types and `target_ok`; `call` is the only way to make
-a call, through a pool.
+## Status (second landing)
 
-Native test history: `target/test2.log` without a world file, 377 of 382 (the 4
-`tokio::deadline` clock examples need `--world`, one `tn_body::fresh` example
-has an unbounded quantifier the interpreter refuses). `target/test3.log` with
-the world file: 1 failure, `tn_body::fresh` (`ensures forall |max| asm_ok(...)`,
-"unbounded quantifier over `max`"). That clause was removed (nothing used it:
-`check` still passes); `target/check4.log` and `target/test4.log` are the runs
-after the fix.
+Frozen compiler, on the staged copy (logs in `../kasumi_client/target/lane/logs`): check 5,984
+obligations, 568 functions, 368 examples (`c-tn-check`); 385 of 385 in the interpreter, 267
+agree natively, 0 disagree, 118 not run (`c-tn-test`); conformance with `--leak 100000` 120
+passed, 0 failed (`c-tn-leak`). In place after the landing: not run yet (landed 2026-12-23 23:23:51 JST; the files are the staged ones byte for byte).
 
 ## Design
 
@@ -53,9 +98,16 @@ after the fix.
   non-empty trust list, host, server name, authority; certificate and key both or
   neither; pins a multiple of 32 octets; connect time > 0) and spawns `workers`
   tasks. Each owns one connection, opened lazily, and carries one call at a time.
-  `call` puts the work on a FIFO board; a full board is RESOURCE_EXHAUSTED at once
-  (tonic waits); a deadline that passes while queued is DEADLINE_EXCEEDED with
-  `sent == false, fresh == false`.
+  `call` puts the work on a FIFO board; when every slot is taken the caller waits for
+  room until its deadline, in a line kept in arrival order as in the Rust channel's
+  tower `Buffer` of 64: a freed slot wakes the first (`task_unpark`), and a caller that
+  just finished a call cannot overtake (`reserve`, `leave_line`). A deadline that passes
+  while waiting or queued is DEADLINE_EXCEEDED with `sent == false, fresh == false`.
+  (Until 2026-12-23 the staged copy polled every 2 ms without an order. Under load the
+  finishing caller took the freed slot again and again and others ran out their 5 s: of
+  15 rounds of 8 to 400 calls on one connection 7 had a failed call, while a 5 ms ticker
+  beside them was never more than 62 ms late. With the line, 40 rounds and no failed
+  call, on the same loaded Mac. `run.py` keeps the shape that failed most.)
 - A call on an idle connection first polls it without blocking, so a GOAWAY or a
   close that already arrived makes the worker reconnect before writing. A call is
   never sent twice: a GOAWAY that refuses our stream, or RST_STREAM REFUSED_STREAM,
@@ -82,12 +134,15 @@ Deliberate differences (owner may want to review):
 1. A second response message is refused (Internal); tonic decodes and drops it.
 2. Undecodable `grpc-status-details-bin` is Internal; tonic panics.
 3. A local deadline is DEADLINE_EXCEEDED (kind TIMEOUT); tonic reports Cancelled.
-4. A full pool refuses at once (RESOURCE_EXHAUSTED); tonic's buffer waits.
-5. N connections with one stream each instead of multiplexed channels.
-6. The response header list is limited to 16 KiB (hyper's default; the Rust Kasumi
+4. N connections with one stream each instead of multiplexed channels.
+5. The response header list is limited to 16 KiB (hyper's default; the Rust Kasumi
    client allows 64 KiB of metadata).
-7. Not available from the host runtime: TCP_NODELAY (the Rust transport sets it).
-   Key material copied into each worker's `Target` is not zeroized.
+6. Not available from the host runtime: TCP_NODELAY (the Rust transport sets it).
+   Key material copied into each worker's `Target` is wiped with `os_wipe` when the
+   worker forgets it.
+8. For h2: response header lists are capped at 16 KiB with no setting; the Rust
+   Kasumi client allows 64 KiB. The request to h2's owner is in kasumi_client's
+   NOTES ("For h2").
 
 ## Conformance (`conformance/`)
 
@@ -113,7 +168,10 @@ session destroy, connection refused, untrusted server, name mismatch, IP SAN,
 pin mismatch, no pins, empty trust list refused at start, certificate without key
 refused, server requiring a client certificate, no ALPN h2, handshake stall with
 call deadline (~1 s) and with the 5 s connect timeout, full pool, deadline while
-queued, 2000 calls on 16 tasks over 4 connections.
+queued, full pool waits for room (8 calls of 300 ms on 4 workers, all ok), the wait
+ends at the deadline (1 ok, 3 DEADLINE_EXCEEDED at about 500 ms), full pool without a
+deadline waits until room, no caller of a full pool is starved (200 calls of 5 ms from 8
+tasks on one connection with a 5 s deadline, all ok; fails without the line), 2000 calls on 16 tasks over 4 connections.
 
 Leak run (`target/conf3.log`): 100,000 echo calls of 256 B on 32 tasks over 8
 connections, all ok in 28.4 s; driver RSS 11,184-11,424 KiB from 20 % to the end
