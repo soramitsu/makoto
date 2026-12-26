@@ -300,19 +300,19 @@ python3.12 -B formal/lean/audit/S1/data_vec.py --archive target/services-02/data
 
 **Status:** open
 
-**Proof:** [drawn](../formal/lean/audit/S1/DataBoxOracle.lean), [progresses](../formal/lean/audit/S1/DataBoxOracleStep.lean), [fromBytes](../formal/lean/audit/S1/DataBoxOracleEntry.lean), [owners](../formal/lean/audit/S1/DataBoxOracleOwners.lean)
+**Proof:** [drawn](../formal/lean/audit/S1/DataBoxOracle.lean), [progresses](../formal/lean/audit/S1/DataBoxOracleStep.lean), [fromBytes](../formal/lean/audit/S1/DataBoxOracleEntry.lean), [owners](../formal/lean/audit/S1/DataBoxOracleOwners.lean), [exactOutcome](../formal/lean/audit/S1/HostBuffers.lean), [exactReply](../formal/lean/audit/S1/GateRandom.lean), [site6](../formal/lean/audit/S1/GateReleased.lean), [site13](../formal/lean/audit/S1/GateReleased.lean), [draw](../formal/lean/audit/S1/GateLoop.lean), [waitingIff](../formal/lean/audit/S1/GateLoop.lean)
 
-**Source:** [draw](../formal/lean/audit/S1/DataBoxOracle.lean), [main](../formal/lean/audit/S1/DataBoxOracleCases.lean)
+**Source:** [draw](../formal/lean/audit/S1/DataBoxOracle.lean), [main](../formal/lean/audit/S1/DataBoxOracleCases.lean), [Facts](../formal/lean/audit/S1/HostBuffers.lean), [run](../formal/lean/audit/S1/GateLoop.lean), [bind](../formal/lean/audit/S1/gate.py)
 
 **Depends on:** S1-02, S1-10
 
-**Remaining:** Allocation in nested blocks, calls and loops, Vec and Shared allocation with failure, SharedClone, general ghost state and byte strings, Arg::Const beyond read-only byte arrays, Spawn, WithLock, atomics and scheduling. The allocation proof still permits named language faults. S1-12 covers a restricted scratch call rule, immutable slice snapshots and constant byte loans, five console output forms and completed byte reads. Workspace exhaustion, blocking, output history, formatting, flushing and host errors remain open.
+**Remaining:** Allocation in nested blocks, calls and loops, Vec and Shared allocation with failure, SharedClone, general ghost state and byte strings, Arg::Const beyond read-only byte arrays, Spawn, WithLock, atomics and scheduling. The allocation proof still permits named language faults. S1-12 covers a restricted scratch call rule, immutable slice snapshots and constant byte loans, five console output forms and completed byte reads. Workspace exhaustion, blocking, output history, formatting, flushing and execution of arbitrary host calls in the general interpreter remain open.
 
-**Evidence:** The one-frame oracle proof permits a prefix of direct BoxTryNew calls followed by a checked continuation. Each success issues one fresh identity. Refusal retires the argument owners, and either outcome consumes one draw. Every ordinary return accounts for exactly the input owners and the fresh identities actually issued.
+**Evidence:** The one-frame oracle proof permits a prefix of direct BoxTryNew calls followed by a checked continuation. Each success issues one fresh identity. Refusal retires the argument owners, and either outcome consumes one draw. Every ordinary return accounts for exactly the input owners and the fresh identities actually issued. The abstract host outcomes agree exactly with integer-list buffer facts. Lean proved the two released gate bounds and the first nonzero successful result for the modeled draw loop over any admitted finite prefix.
 
-**Negative controls:** Ten successful oracle executions, eleven malformed variants, two invalid inputs and five resource limits.
+**Negative controls:** Ten successful oracle executions, eleven malformed variants, two invalid inputs and five resource limits. Host controls include short and failed writes, invalid windows, malformed witnesses, zero-only prefixes, nine reduced-premise counterexamples, seven release changes and four changed Core projections.
 
-**Reproduce:** [data_box_oracle.md](../formal/lean/audit/S1/data_box_oracle.md)
+**Reproduce:** [data_box_oracle.md](../formal/lean/audit/S1/data_box_oracle.md), [real_goals.md](../formal/lean/audit/S1/real_goals.md)
 
 ### S1-05 Scalar releases from bytes to total correctness
 

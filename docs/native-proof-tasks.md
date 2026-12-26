@@ -17985,6 +17985,38 @@ Norito remain 3,788/3,788. The 941 synthetic packages still agree on
 have 199 questions. They include host reads and writes, file handles,
 provider operations, sharing, tasks and refinement checks.
 
+### Abstract host buffers and the Windows gate loop (2026-12-26)
+
+Use the [fifteen-release inputs and gate audit](../formal/lean/audit/S1/real_goals.md#the-two-gate-bounds)
+from the same Windows qualification. With a fresh `data_package.py` proof
+directory, run the following commands.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/gate.py" --inputs /tmp/s1-releases/inputs \
+  --gate "$REVIEWED/gate.zip" --work /tmp/s1-gate
+LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
+  --run "$audit/GateInputs.lean" /tmp/s1-releases/inputs/gate.json
+```
+
+The independent gate audit checked 106 theorem declarations. Both released
+`main::draw` bounds statements at sites 6 and 13 match the goal digests
+and have kernel proofs. Nine counterexamples exercise the reduced
+hypotheses. Seven changes to the release binding and four to the decoded
+loop or callees were rejected. The finite loop model returns the first
+nonzero successful byte and can wait through arbitrarily many zeros.
+The proof assumes the host contract. It establishes no termination bound.
+
+[The buffer theorem](../formal/lean/audit/S1/HostBuffers.lean) characterizes
+all abstract host operations using integer sequences, including the status,
+writes on error, guarded splice and unchanged bytes outside the window. The
+host table comparison checked 51 records with 13 declaration and seven
+Rust controls. Linking the model to general Core calls, the actual Windows
+providers and Ukehi generation remains open. The direct gate proofs leave
+the general comparison at **54/74 bodies and 648/847 questions**. All five
+rules v2 packages still fail the whole-program check. See [S1-04, S1-06
+and S1-12](assurance-ledger.md). Windows remains at S0.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

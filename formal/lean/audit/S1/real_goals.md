@@ -186,3 +186,49 @@ done
 lean -j1 -s131072 -DwarningAsError=true --run "$audit/ConstantInputs.lean" \
   /tmp/s1-releases/inputs/echo.json
 ```
+
+## The two gate bounds
+
+Use the same `REVIEWED` directory as in the fifteen-release run. This audit
+checks two original rules v2 obligations that the general generator still
+refuses. They remain outside the 648 matches in the table.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/gate.py" --inputs /tmp/s1-releases/inputs \
+  --gate "$REVIEWED/gate.zip" --work /tmp/s1-gate
+LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
+  --run "$audit/GateInputs.lean" /tmp/s1-releases/inputs/gate.json
+```
+
+[The driver](gate.py) checks the Core and prelude digests, empty assumptions,
+rules number and ordered inventory against the archive. It recomputes both
+goal digests from the exact theorem statements in [GateReleased](GateReleased.lean)
+using the release definitions digest. It refuses seven changes to this
+binding. The Python extraction and hashing are part of this comparison.
+Lean checks all 18 hypotheses at site 6 and all 34 at site 13 as part of
+the propositions. The proofs use only the length, assignment and exit
+facts isolated in [GateBounds](GateBounds.lean). [Nine counterexamples](GateControls.lean)
+cover single omissions from those smaller premise sets.
+
+[HostBuffers](HostBuffers.lean) relates the abstract host operation to
+integer sequences for every record. A successful write and a failing write
+can both replace a valid window. The length of the witness is the size of
+the entire window, even after a short read. Signed endpoints are checked
+before conversion to natural indices. Invalid windows preserve the buffer
+and require a negative result. The proof also treats deterministic outputs
+and the wipe operation. The model assumes the host contract and the supplied
+observation function. It says nothing about the distribution of random bytes.
+
+[GateRandom](GateRandom.lean) specializes this proof to random replies.
+[GateLoop](GateLoop.lean) starts with a one-byte buffer and consumes a
+finite prefix. Every returned value is the first nonzero byte written
+with status zero. The proof identifies the unused suffix. The model
+waits through any number of valid all-zero replies. It needs an admitted
+reply only at a reached iteration and gives no termination guarantee.
+
+[GateInputs](GateInputs.lean) separately checks the decoded loop, predicate,
+call arguments, effects, types and bounds sites. It rejects four altered
+programs. Correspondence between this finite model and execution of arbitrary
+decoded calls, validation of the Windows provider, and the full package
+theorem for rules v2 remain open.

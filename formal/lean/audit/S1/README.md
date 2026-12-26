@@ -200,7 +200,9 @@ their results separately.
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
   The controls change 13 declarations and seven Rust records individually.
   Four changed shapes still parse, and Lean checks that they disagree with
-  the model.
+  the model. [HostBuffers](HostBuffers.lean) proves the corresponding
+  integer sequence facts in both directions. The [Windows gate audit](real_goals.md#the-two-gate-bounds)
+  applies the random-byte case to a loop and checks two released statements.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
