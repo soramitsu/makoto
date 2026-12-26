@@ -18017,6 +18017,39 @@ the general comparison at **54/74 bodies and 648/847 questions**. All five
 rules v2 packages still fail the whole-program check. See [S1-04, S1-06
 and S1-12](assurance-ledger.md). Windows remains at S0.
 
+### Windows rules v2 host signatures and calls (2026-12-26)
+
+Use the same Windows packet as for the
+[release and host comparisons](../formal/lean/audit/S1/real_goals.md#windows-host-call-sites).
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/windows_host.py" --work /tmp/s1-host \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+Lean checked the mapping between all 51 Core host tags and the
+abstract operations. For a checked host signature the abstract call
+has the declared effect history, signed status and integer buffer
+facts. The audit checked 264 declarations and compared all signatures, status shapes and
+write windows. The independent visitors agreed on 36 host declarations
+and 57 call sites using 28 operations in the five Windows rules v2
+packages. They covered 165 arguments and the Lean observer rejected
+186 changes to call sites and declarations.
+
+The [standard S1 audit](../formal/lean/audit/S1/check.py) now includes
+the generated signature table, host effects and gate proofs. The focused
+replay checked all 21 added conclusions with the standard assumption
+checker. The complete run uses
+`python3 -B formal/lean/audit/S1/check.py --release --controls --jobs 2`.
+
+The general interpreter still needs to derive live arguments, range
+and loan validity, and writeback. Contract contents, provider behavior
+and generation of the host questions remain open. The host audit
+does not change the **648/847** question comparison or promote Windows
+beyond S0.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -203,6 +203,9 @@ their results separately.
   the model. [HostBuffers](HostBuffers.lean) proves the corresponding
   integer sequence facts in both directions. The [Windows gate audit](real_goals.md#the-two-gate-bounds)
   applies the random-byte case to a loop and checks two released statements.
+  The [host signature and dispatch audit](real_goals.md#windows-host-call-sites)
+  checks all 51 host declarations against Rust and visits the 57 call sites
+  in the five Windows rules v2 programs.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.

@@ -21,10 +21,10 @@ TARGETS = ("GateBounds.s6Kernel", "GateBounds.s13Kernel", "GateBounds.site6",
            "GateLoop.errorThenZero", "GateLoop.malformed")
 
 
-def sources():
+def sources(roots=MODULES):
     """Read the same host semantics and sequence operations as the other audits."""
     modules = {}
-    todo = list(MODULES)
+    todo = list(roots)
     while todo:
         name = todo.pop()
         if name in modules:

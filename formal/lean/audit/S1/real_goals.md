@@ -232,3 +232,61 @@ call arguments, effects, types and bounds sites. It rejects four altered
 programs. Correspondence between this finite model and execution of arbitrary
 decoded calls, validation of the Windows provider, and the full package
 theorem for rules v2 remain open.
+
+## Windows host call sites
+
+Run this comparison after `data_package.py` and `real_goals.py --suite
+windows-release`. Use the same reviewed releases, provider archives and
+compiler build throughout.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/windows_host.py" --work /tmp/s1-host \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+The [driver](windows_host.py) observes the 51 host records in a disposable
+Rust build. It compares the table with the standard declarations and the
+built-in wipe rule. The generated Lean theorems check every route, name,
+parameter mode and type, result, effect list, status shape and write
+window against [HostSignatures](HostSignatures.lean) and
+[HostDispatch](HostDispatch.lean). Lean checks the new proof modules
+from source. The Core observer reuses the trusted decoder objects from
+`--checked` and requires their adjacent sources to match.
+
+The regular S1 run also builds the generated host table, signature checks
+and gate proofs. From the repository root, run
+`python3 -B formal/lean/audit/S1/check.py --release --controls --jobs 2`.
+The released goal digests and exact Windows call inventory require the
+separate archive commands above.
+
+The schema and abstract host operations correspond one to one.
+For a declaration accepted by the signature check, the abstract call
+returns a signed status and changes the effect history by exactly the
+declared effects. An error result can also incur this charge. The caller
+supplies the initial buffer, start, count and observation arguments.
+
+[HostInputs](HostInputs.lean) checks the five decoded programs. The Python
+and Lean visitors compare the same ordered declaration and call inventory
+in `sites.txt`. Each statement occurs once, including the insides of
+branches, loop heads and bodies. This counts sites independently of how
+often they execute.
+
+| Package | Host declarations | Call sites |
+| --- | ---: | ---: |
+| gate | 1 | 1 |
+| files | 9 | 10 |
+| echo | 6 | 9 |
+| crypto | 3 | 3 |
+| tls | 17 | 34 |
+| Total | 36 | 57 |
+
+These packages use 28 distinct operations. The observer checked 101
+value arguments, 21 exclusive loans, 22 shared places including nine
+range projections, and 21 constant slices. It refused a missing result
+and an extra argument at each site, and a changed result and a missing
+tag at each declaration. Type agreement does not prove that range
+indices are in bounds or a loan is valid when reached. Deriving the host
+arguments from live store values, checking the entire contract and
+connecting the update to the general call stack remain open.

@@ -63,6 +63,7 @@ MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Def
 Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
 Effects Host Package Production Addition
 Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable
+HostBuffers HostSignatures HostSignatureCases HostDispatch GateBounds GateControls GateRandom GateLoop GateReleased
 FlowCore FlowTerms FlowTuple FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
 FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
 FlowTrace FlowScope FlowRelease FlowLink
@@ -178,6 +179,11 @@ Effects.exhausted Effects.Console.checked Effects.Console.functional Effects.Con
 Effects.Console.hidden_read Effects.Console.missing_call Effects.Console.missing_grant
 Effects.Console.widened_loan Effects.Console.forged_resume
 Host.permitted Host.frame Host.generates Host.exact_window Host.wp_host Host.same_inputs
+HostObserved.agrees HostObserved.route HostSignatures.exactSignature HostDispatch.declared
+HostDispatch.acceptsMetadata HostDispatch.exactInvocation HostDispatch.distinct HostDispatch.sameIndex
+HostDispatch.shapeRecord HostDispatch.effectCheck HostBuffers.exactBuffer HostBuffers.exactOutcome
+GateBounds.site6 GateBounds.site13 GateBounds.fromReply GateLoop.draw GateLoop.waitingIff GateLoop.append
+GateLoop.zeros GateLoop.zeroThenSuccess GateRandom.exactReply
 Host.effect_check Host.agreement Host.stat_replies Host.signal_status Schema.host_roundtrip
 Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
 Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
@@ -795,6 +801,7 @@ def check(directory, args):
         replay(directory, "DropMatrix")
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
     replay(directory, "HostTable")
+    replay(directory, "HostObserved")
     replay(directory, "HeapCalls")
     replay(directory, "Observed")
     replay(directory, "ScalarObserved")
@@ -809,6 +816,7 @@ def check(directory, args):
 
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "HeapCalls", "Sync",
+               "HostObserved", "HostSignatureCases", "GateReleased", "GateControls", "GateLoop",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
                "ProjectionControls", "DynamicPairs", "DynamicFrame",
                "WindowControls", "MixedTrace", "BlendActualRelease", "BlendReadProof", "SplitMixControls",

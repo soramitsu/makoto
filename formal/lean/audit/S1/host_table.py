@@ -184,6 +184,43 @@ def changed_inputs(raw, contracts, rows):
     return "\n".join(tests)
 
 
+def observation(rows):
+    """Use the Rust names and types, including records absent from these packages."""
+    def ty(raw):
+        if raw == {"Slice": {"Int": "U8"}}:
+            return ".Slice (.Int .U8)"
+        if set(raw) != {"Int"} or raw["Int"] not in {"Usize", "U8", "U16", "U32", "U64", "I64"}:
+            raise ValueError(f"unexpected host type {raw}")
+        return ".Int ." + raw["Int"]
+
+    cases = []
+    for row in rows:
+        tag = row["variant"]
+        mode_types = ", ".join(f"(.{m}, {ty(t)})" for m, t in row["params"])
+        fx = "[]" if row["effect"] is None else "[." + row["effect"].capitalize() + "]"
+        cases.append(f'  | .{tag} => (.{model_name(tag)}, "{row["name"]}", '
+                     f'[{mode_types}], {ty(row["result"])}, {fx})')
+    return """import HostDispatch
+import HostTable
+namespace Makoto.S1.HostObserved
+set_option autoImplicit false
+
+def observed : Schema.HostOp → Host.Record × String × List (Schema.ParamMode × Schema.Ty)
+    × Schema.Ty × List Schema.Effect
+""" + "\n".join(cases) + """
+
+theorem agrees (op : Schema.HostOp) :
+    (HostDispatch.record op, HostSignatures.name op, HostSignatures.params op,
+      HostSignatures.result op, HostSignatures.effects op) = observed op := by
+  cases op <;> rfl
+
+theorem route (op : Schema.HostOp) :
+    HostDispatch.shape op = Host.declared (observed op).1 := by
+  cases op <;> rfl
+end Makoto.S1.HostObserved
+"""
+
+
 def generate(directory: Path, raw, controls=False):
     contracts = (ROOT / "std/intrinsics.spec.mkt").read_text(encoding="utf-8")
     rows = records(raw, contracts)
@@ -203,4 +240,5 @@ theorem agreement (op : Record) : shape op = declared op := by
 end Makoto.S1.Host
 """
     (directory / "HostTable.lean").write_bytes(text.encode("utf-8"))
+    (directory / "HostObserved.lean").write_bytes(observation(raw).encode("utf-8"))
     print(f"Observed {len(rows)} host signatures, effects, status bounds and write windows", flush=True)
