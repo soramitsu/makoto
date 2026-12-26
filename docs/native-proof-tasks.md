@@ -18050,6 +18050,30 @@ and generation of the host questions remain open. The host audit
 does not change the **648/847** question comparison or promote Windows
 beyond S0.
 
+### Windows rules v2 host calls on typed stores (2026-12-26)
+
+Use the [same packet and checked package](../formal/lean/audit/S1/real_goals.md#windows-host-call-sites).
+
+```sh
+python3 -B formal/lean/audit/S1/windows_host.py --work /tmp/s1-host-live \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+The [host transition](../formal/lean/audit/S1/HostStep.lean) derives
+operands and buffer windows from live Core locals. Lean proved the
+correspondence with integer-list outcomes, type and ownership
+preservation, and immediate reuse. The audit checked 1,534 theorem
+declarations. Two visitors agreed on 150 rows. All 57 Windows host
+sites accepted an error then a success on synthetic typed stores.
+The audit rejected 183 invalid cases in addition to the 186 static
+controls. Nine finite gate traces and four refusals passed.
+
+This checks supplied stores and the projected gate loop. General
+reachability, full instruction traces, the call stack, host contracts
+and providers remain open. The general goal comparison remains
+**648/847**. See [S1-04 and S1-06](assurance-ledger.md).
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

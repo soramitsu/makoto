@@ -205,7 +205,9 @@ their results separately.
   applies the random-byte case to a loop and checks two released statements.
   The [host signature and dispatch audit](real_goals.md#windows-host-call-sites)
   checks all 51 host declarations against Rust and visits the 57 call sites
-  in the five Windows rules v2 programs.
+  in the five Windows rules v2 programs. The same archive command checks
+  [typed host calls](real_goals.md#host-calls-on-typed-stores), buffer
+  updates and immediate reuse after success or error.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.

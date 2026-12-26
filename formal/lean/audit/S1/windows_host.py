@@ -30,11 +30,20 @@ fn main() {
     return real.read(work / "hosts.json")
 
 
-def check_table(work, raw):
+def check_table(work, raw, cache):
     tree = work / "proof"
     tree.mkdir()
     host_table.generate(work, raw, controls=True)
-    sources = gate.sources(["HostDispatch", "HostSignatureCases"])
+    sources = gate.sources(["HostDispatch", "HostSignatureCases", "GateLoop"])
+    live = """HostActual HostSite HostOperands HostOperandsCases HostArgList HostWrite HostWriteTyped
+              HostWriteCases HostRequest HostRequestProof HostRequestCases HostStep HostRepeat
+              GateLive HostLiveInputs""".split()
+    sources.update({n: (gate.HERE / (n + ".lean")).read_text(encoding="utf-8") for n in live})
+    parents = cert.machine.closure(goal.parents(), ["DataConst"])
+    for n in sources.keys() & parents.keys():
+        real.require(sources[n] == parents[n], "inconsistent host dependency " + n)
+    cert.machine.load_dependencies(tree, [cache.resolve()],
+                                   {n: v for n, v in parents.items() if n not in sources})
     sources["HostTable"] = (work / "HostTable.lean").read_text(encoding="utf-8")
     sources["HostObserved"] = (work / "HostObserved.lean").read_text(encoding="utf-8")
     modules = ["HostSignatures", "HostSignatureCases", "HostDispatch", "HostObserved", "HostTable"]
@@ -43,14 +52,86 @@ def check_table(work, raw):
                "HostDispatch.acceptsMetadata", "HostDispatch.shapeRecord", "HostDispatch.distinct",
                "HostDispatch.schemaRecord", "HostDispatch.recordSchema", "HostDispatch.sameIndex",
                "HostObserved.agrees", "HostObserved.route", "Host.agreement"]
+    modules.extend(n for n in live if n not in ("HostActual", "HostLiveInputs"))
+    targets.extend("HostLive." + name for name in (
+        "inspectReady", "readShared", "readBuffer", "Ready.scalarValid", "Ready.inputSeparate",
+        "write_ok", "write_replace", "typedAfter", "inputsEq", "noOutput", "sameWrites",
+        "progress", "exactStep", "safe", "wp", "reprepare"))
+    targets.extend(["GateLive.draw", "GateLive.simulate", "GateLive.accepted"])
     audit = cert.machine.scalar.verified.theorem_audit(
-        modules, ["Makoto.S1." + t for t in targets], ["HostObserved", "HostSignatureCases"])
+        modules, ["Makoto.S1." + t for t in targets],
+        ["HostObserved", "HostSignatureCases", "HostRequestCases", "HostWriteCases",
+         "HostOperandsCases", "HostRepeat", "GateLive"])
     cert.machine.replay(tree, sources, 2)
     print(*cert.machine.execute(tree, ["--stdin"], audit), sep="\n")
     return tree
 
 
-def inventory(name, program, records):
+def trial(name, program, caller, stmt, callee, shapes):
+    """Reconstruct the trial's seeded operands and observation from Core and the Rust table."""
+    local = program["fns"][caller]["locals"]
+    call = stmt["kind"]["Call"]
+    op = program["fns"][callee]["intrinsic"]["Host"]
+    _, status, window = shapes[op]
+    args, values, width = [], [], 0
+
+    def show(bs):
+        return "b" + ",".join(map(str, bs))
+
+    for arg in call["args"]:
+        if "Value" in arg:
+            operand = arg["Value"]
+            if "Copy" in operand:
+                z = 17 if local[operand["Copy"]]["ty"] == {"Int": "I64"} else 1
+            else:
+                z = int(operand["Const"]["Int"]["value"])
+            args.append(f"v{z}")
+            values.append(z)
+        elif "Const" in arg:
+            elements = program["consts"][arg["Const"]]["value"]["kind"]["Array"]
+            bs = [int(e["kind"]["Int"]) for e in elements]
+            args.append(show(bs))
+            values.append(bs)
+        else:
+            place = arg["Mut"] if "Mut" in arg else arg["Shared"]
+            j = place["local"]
+            ty = local[j]["ty"]
+            n = ty["Array"][1] if "Array" in ty else 128
+            if "Mut" in arg:
+                width = n
+                args.append(f"w{j}.{n}")
+                values.append(None)
+            else:
+                bs = [(i + j) % 251 for i in range(n)]
+                if place["proj"]:
+                    bs = bs[1:min(n, 4)]
+                args.append(show(bs))
+                values.append(bs)
+
+    start = values[2] if window == ".offset" else 0
+    count = (values[3] if status == ".count" else values[1] if op == "Random" else
+             values[5] if window in (".seal", ".decrypt") else 0)
+    end = {".offset": start + count, ".count": count, ".all": width, ".absent": 0,
+           ".stat": 64, ".seal": count + 16, ".decrypt": count - 16}.get(window)
+    if window.startswith(".fixed "):
+        end = int(window.split()[1])
+    real.require(end is not None and 0 <= start <= end <= width, f"bad trial window for {op}")
+    z = int(status.split()[1]) if status.startswith(".fixed ") else {
+        ".positive": 1, ".port": 1, ".der": 1, ".signal": 2}.get(status, 0)
+    # The standard deterministic argument tuples exclude the output.
+    # A used prefix also retains its explicit length argument.
+    observation = []
+    if window.startswith(".fixed ") or window in (".seal", ".decrypt"):
+        for i, value in enumerate(values):
+            if value is not None:
+                if isinstance(value, list) and i + 1 < len(values) and isinstance(values[i+1], int):
+                    value = value[:values[i+1]]
+                observation.append(show(value) if isinstance(value, list) else f"v{value}")
+    return (f'{name} live {caller} {stmt["site"]} {callee} {start} {count} {start} {end} {z} '
+            f'[{";".join(args)}] [{";".join(observation)}]')
+
+
+def inventory(name, program, records, shapes):
     """Walk each static site once in Core order, independent of the Lean reader."""
     functions = program["fns"]
     hosts = {}
@@ -67,6 +148,7 @@ def inventory(name, program, records):
                 callee = kind["Call"]["callee"]["Fn"]
                 if callee in hosts:
                     yield f'{name} call {caller} {stmt["site"]} {callee} {hosts[callee]}'
+                    yield trial(name, program, caller, stmt, callee, shapes)
             elif "If" in kind:
                 for branch in ("then_block", "else_block"):
                     yield from calls(kind["If"][branch], caller)
@@ -85,6 +167,8 @@ def inventory(name, program, records):
 
 def sites(args, tree, raw):
     records = {r["variant"]: r["name"] for r in raw}
+    contracts = (real.ROOT / "std/intrinsics.spec.mkt").read_text(encoding="utf-8")
+    shapes = {r["variant"]: v for r, (_, v) in zip(raw, host_table.records(raw, contracts))}
     wanted, paths = [], []
     identity = None
     for name in real.SERVICES:
@@ -96,7 +180,7 @@ def sites(args, tree, raw):
         real.require(identity in (None, producer), "mixed release targets or compiler builds")
         identity = producer
         real.require(obs["core"] == cert.identity.tagged("core", path.read_bytes()), "different Core")
-        wanted.extend(inventory(name, real.read(path), records))
+        wanted.extend(inventory(name, real.read(path), records, shapes))
         paths.append(path.resolve())
 
     # The observer uses the package checker's canonical decoder.
@@ -114,10 +198,15 @@ def sites(args, tree, raw):
     env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [tree, cache])), LEAN_NUM_THREADS="1")
     observed = subprocess.check_output(command, env=env, text=True).splitlines()
     real.require(observed == wanted, "host inventory mismatch")
+    for reader in ("GateInputs.lean", "GateLiveProbe.lean"):
+        subprocess.run([*command[:6], root / reader, (args.inputs / "gate.json").resolve()],
+                       env=env, check=True)
     declarations = [x for x in wanted if " host " in x]
     used = {x.split()[-1] for x in declarations}
+    calls = sum(" call " in x for x in wanted)
+    real.require(calls == sum(" live " in x for x in observed), "unexercised host site")
     print(f"{len(declarations)} declarations, {len(used)} distinct operations, "
-          f"{len(wanted)-len(declarations)} calls on {identity[0]}.")
+          f"{calls} calls and {calls*2} synthetic replies on {identity[0]}.")
     (tree.parent / "sites.txt").write_text("\n".join(wanted)+"\n", encoding="utf-8")
 
 
@@ -132,7 +221,7 @@ def main():
     work = args.work.resolve()
     work.mkdir()
     raw = production(work)
-    sites(args, check_table(work, raw), raw)
+    sites(args, check_table(work, raw, args.checked), raw)
 
 
 if __name__ == "__main__":

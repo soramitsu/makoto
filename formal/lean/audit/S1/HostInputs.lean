@@ -1,3 +1,4 @@
+import HostLiveInputs
 import DataBytes
 import DataConst
 import HostDispatch
@@ -58,6 +59,7 @@ private def sites (p : Program) (i : Nat) (f : Func) :
         if fitsCall p f op none args ghosts || fitsCall p f op dst (.Const 0 :: args) ghosts then
           failed "accepted missing result or extra argument"
         IO.println s!"{p.package} call {i} {stmt.site} {j} {HostSignatures.name op}"
+        HostLive.Trial.checkSite p i f stmt
     | .If _ left right => todo := left ++ right ++ rest
     | .While head _ _ _ body _ => todo := head ++ body ++ rest
     | .Switch _ arms => todo := arms.flatMap (·.body) ++ rest

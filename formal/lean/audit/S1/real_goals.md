@@ -287,6 +287,42 @@ value arguments, 21 exclusive loans, 22 shared places including nine
 range projections, and 21 constant slices. It refused a missing result
 and an extra argument at each site, and a changed result and a missing
 tag at each declaration. Type agreement does not prove that range
-indices are in bounds or a loan is valid when reached. Deriving the host
-arguments from live store values, checking the entire contract and
-connecting the update to the general call stack remain open.
+indices are in bounds or a loan is valid when reached. The next check supplies
+explicit stores for each call.
+
+### Host calls on typed stores
+
+[HostStep](HostStep.lean) reads the actual arguments from a Core store
+and checks the caller, destination and signature. Shared ranges use the
+store's checked bounds. The reader requires the whole root to be live,
+including bytes outside a selected range. The output must be separate
+from all inputs, including range endpoints. [HostRequestProof](HostRequestProof.lean)
+relates offsets, lengths and deterministic observations to argument
+positions. Deterministic outcomes depend on an observation function
+supplied to the model.
+
+For a prepared call, an admitted reply exists for exactly the outcomes
+described by the integer-list buffer facts, effect history and ordered
+local replacements. The proof covers both success and error. Given a
+typed initial store, the result preserves typing, inventory and tickets.
+[HostRepeat](HostRepeat.lean) proves the same call can be prepared
+immediately afterwards with the updated buffer. Arbitrary intervening
+instructions need their own proof.
+
+The same command checks the 57 sites on synthetic typed stores.
+[HostLiveInputs](HostLiveInputs.lean) supplies an error followed by a
+success, checks the resulting locals and effects and prints the
+operands, windows, status and deterministic inputs. Python reconstructs
+the 57 extra rows of `sites.txt` independently. The observer refused an
+oversized status, an oversized write and an occupied result at every
+site, missing bounds tickets at nine sites and altered deterministic
+output at three. These 183 controls supplement the 186 structural checks.
+
+[GateLive](GateLive.lean) repeats the checked call and tests its status
+and byte until the first successful nonzero result or the end of the
+supplied replies. The decoded gate probe uses the initial frame and
+first assignment. Nine traces passed and four malformed replies were
+rejected. The proof covers the projected test and return value. Full
+execution of the other instructions, reachability of store conditions
+from arbitrary entries, the general call stack, contract generation
+and production providers remain separate questions.
