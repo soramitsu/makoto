@@ -262,6 +262,20 @@ def ending (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.
           have depth : r + (others.length + 1) + 1 = b.depth := by simpa using depth
           exact onwards room' eff shape rfl (by simp only [go' b room']) (by simp only [go' b room'])
             (ready b (r+1) (by omega) (by simp only; omega) (by omega))
+  print := by
+    intro n c s w next k dst i site span args ghosts out top found is cont live saved eq fn whole spread rest
+    subst eq
+    let c' : Config Window := {c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1}
+    have active : Sane rule p ⟨c.ticks+1,saved.length+1⟩ M c ⟨live,saved,0⟩ :=
+      ⟨whole.1,synced' whole.2 (by simp)⟩
+    obtain ⟨_,_,_,inv',both'⟩ := printed law all top found is active (room (Nat.le_refl _)) h
+    obtain ⟨D,T,ready⟩ := cont n c' (by simp [Next]) rfl live saved rfl fn ⟨inv',evenOf both'⟩ spread rest
+    refine ⟨D,T+1,fun b r wide long depth => ?_⟩
+    have room' := steps long
+    have active : Sane rule p b M c ⟨live,saved,r⟩ := ⟨⟨whole.1.both⟩,synced' whole.2 depth⟩
+    obtain ⟨eff,_,move,_⟩ := printed law all top found is active room' h
+    exact onwards room' eff active.1.shape rfl (by simp only [move]) (by simp only [move,c'])
+      (ready b r wide (by simp only [c']; omega) depth)
   call := by
     intro n c s w next k dst i site span g args top found fn' body within cont live saved eq fn whole spread rest
     subst eq

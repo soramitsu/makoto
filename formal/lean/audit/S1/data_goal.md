@@ -13,7 +13,8 @@ The fragment covers scalars, structs, arrays, `Option`, enums and boxes, with
 `If`, `Switch`, `While`, `Break`, `Continue`, bounds and variant checks,
 assignment through paths, assertions, contracts with quantifiers, `match` and
 calls of specification functions, and calls with values, shared references and
-exclusive references, also recursive ones. A parameter may be a slice.
+exclusive references, also recursive ones. A parameter may be a slice. The
+stack machine also handles five console operations.
 
 The definitions of values, places and the static checker are shared with the
 packets on [calls](data_call.md), [loans](data_loan.md), [slices](data_slice.md)
@@ -141,10 +142,35 @@ another. The called function returns for every argument.
 
 ### Programs with calls
 
-A call uses only the contract of the function that it calls. Its obligations
+A call of a function with a body uses only its contract. Its obligations
 are the preconditions, stated about the arguments, and for direct recursion the
 decrease of the measure. Afterwards the result is a new variable that satisfies
 the postconditions.
+
+The five console operations have no body. [DataCallFrame](DataCallFrame.lean)
+recognizes a public `@builtin` declaration with the matching name, intrinsic,
+parameters, `Unit` result and just the `Io` effect. It must have no contract
+or divergence annotation. The caller must allow `Io`, supply no ghost arguments
+and have no destination for the result. These checks cover the data semantics.
+The Rust validator separately checks the exact builtin table, including
+positions, local origins, spans and code generation flags. It also admits
+scalar constants at calls where this fragment requires a copy.
+
+| Intrinsic | Argument at the call | Event |
+| --- | --- | --- |
+| `print_int`, `print_uint`, `print_bool` | One `Copy` of an initialized local of type `i64`, `u64` or `Bool` respectively | The type and the value read from the store |
+| `print_str` | One literal `Bytes` operand, every byte below 256, despite the empty parameter list | Those bytes |
+| `println` | None | The byte 10 |
+
+`readyEvent` in [DataCallFlow](DataCallFlow.lean) shows that the static check
+and the store invariant suffice to read the event. With a step available,
+`printed` in [DataGoalStack](DataGoalStack.lean) proves that the instruction
+uses one tick, preserves the data stack and advances to the next statement.
+The generator keeps the symbolic state and versions and introduces no facts or
+obligations. Both the safety and termination proofs use this step. The machine
+discards event history. These results do not establish formatting, delivery to
+the host console, the interpreter's flush on `println`, or behavior on a failed
+write.
 
 The statements are about the machine `Calls.entry` with a stack of activations.
 They replace `accepts p = true` by `Calls.accepts rule p = true`, the static
@@ -266,8 +292,8 @@ comparison below.
   reference parameter may be a `Slice` of such a type. A clause may also use
   `MathInt`, and `Seq` as the view of an array or a slice.
   Boxes enter as arguments, because only an intrinsic creates one.
-* Operands: constants without `Bytes`, `Copy`, `Move`. A condition and a checked
-  index may not be a `Move`.
+* Operands: constants, `Copy`, `Move`. Only `print_str` may use a `Bytes`
+  literal. A condition and a checked index may not be a `Move`.
 * Right-hand sides: `Use`, `Unary`, `Binary` with all operators, `Cast` with and
   without wrapping, `Load` and `Len` at a path, `Struct`, `Array`, `Repeat`,
   `Some`, `None`, `Variant`, `Tag`, `Unbox`, `Unpack`. `Eq` and `Ne` compare
@@ -283,6 +309,7 @@ comparison below.
   a slice. The local of an exclusive reference occurs once in the call. The call
   has no ghost arguments, and a function that may not diverge calls only such
   functions. A call may drop the result only if its type is `Unit`.
+* `Call` of the five console operations in [Programs with calls](#programs-with-calls).
 * Contracts: `requires`, `ensures`, `decreases`, `invariant` and `mayDiverge`.
   Clauses use locals, `result`, `old`, literals of all types above, bounds of
   integer types, arithmetic, comparisons, connectives, conditional expressions,
@@ -295,14 +322,15 @@ comparison below.
 
 * calls in which another argument or an index names the local of an exclusive
   reference, calls with loaned constants or ghost arguments, calls of functions
-  without a body, `RangeCheck`, `Spawn`, `WithLock`, ghost statements other than `Assert`,
-  `Coerce`, `Bytes` constants, range projections and so parts of a slice;
+  without a body except those console calls, `RangeCheck`, `Spawn`, `WithLock`,
+  ghost statements other than `Assert`, `Coerce`, other uses of `Bytes`,
+  range projections and so parts of a slice;
 * in contracts `Coerce`, `SelfValue`, `Capacity`, calls of executable functions
   and lemmas, `SeqPush`, `SeqConcat`, maps, sets, binders of a sequence type and
   of `MathNat`;
 * refined and recursive types, slices as values or inside another type, `Vec`,
   `Shared`, `Mutex`, `Atomic` and `Task`;
-* ghost parameters, contract cases, trait contracts and intrinsics;
+* ghost parameters, contract cases, trait contracts and other intrinsics;
 * a binder of a type without values, such as an enum without variants;
 * statements after one that always leaves the block;
 * a contract in which nested binders share an identity, and a `Bind` pattern on an
@@ -418,7 +446,7 @@ Six programs with two exclusive references into one local, a ghost statement
 other than `Assert`, a refinement or a contract expression outside the fragment
 are refused by `goals`.
 
-### Real packages
+### Real packages before console support
 
 The generated packages above follow the forms that this file proves something
 about. The same comparison was therefore made once for nine packages that were
@@ -439,8 +467,8 @@ compiler wrote their Core.
 | `ledger` | 4 | 2 | 8 | 2 |
 | Total | 213 | 200 | 2,450 | 13 |
 
-The two generators agree on every function that `goals` accepts. It refuses the
-other 13, so no theorem here says anything about them. They call `print`
+In that comparison the two generators agreed on every function that `goals`
+accepted. It refused the other 13. They call `print`
 or `println`, which have no body in Core, or they contain a lemma call or a ghost
 `let`. In Norito these are `put_le` and `put_prefix` of `payload`.
 
@@ -453,14 +481,51 @@ not need that premise, but they cover only functions without calls and loans. Ea
 them the static check and that the obligations are valid. This comparison
 establishes neither.
 
-The driver of this folder does not repeat this comparison. The archive
-`real-goals-20261224` holds the Core, both transcripts and the scripts.
+The archive `real-goals-20261224` holds the Core, both transcripts and the
+scripts for the earlier comparison.
 
 No difference was found, so this comparison gives no defect of Ukehi. The
 validator refuses `Move` and `Drop` of a `Copy` type, and a `Bind` pattern on an
 `Option` with a `Copy` payload. The theorems cover these forms, but the
 comparison cannot exercise them. The printed text omits the carrier argument of
 a conditional term.
+
+### Acceptance programs with console support
+
+The [real package comparison](real_goals.md) checks the generated obligations
+against Ukehi and separately records the static check and a bounded run of
+`Calls.enter`. Run it from the repository root with a matching compiler.
+
+```sh
+python3 -B formal/lean/audit/S1/real_goals.py --work /path/to/new/folder \
+  --suite acceptance --makotoc target/release/makotoc --print-controls
+```
+
+| Package | Bodies matching Ukehi | Matching obligations | `Calls.accepts handed` | Entry result |
+| --- | --- | --- | --- | --- |
+| `mask` | 1/3 | 1 | false | `u8 0` |
+| `divrem` | 6/6 | 11 | true | `unit` |
+| `search` | 6/6 | 36 | true | `u8 0` |
+| `transfer` | 5/5 | 20 | true | `unit` |
+| `codec` | 5/6 | 25 | false | `unit` |
+| `fill` | 5/5 | 42 | true | `unit` |
+| `ledger` | 3/4 | 15 | false | `invalid` at site 1 after two ticks |
+
+The seven programs went from 24 of 35 bodies and 123 obligations to 31 bodies
+and 150 obligations. Every admitted transcript matched. All seven passed
+`layered`. The comparison does not prove obligation validity, which remains
+a premise even for the four programs that pass the static check in full.
+The generator refuses `mask`'s `main` and `toggle_twice_restores`,
+`codec`'s `wire::round_trip` and `ledger`'s `ledger::transfer`. These bodies
+use lemma calls or ghost bindings. A returning entry does not discharge the
+missing premises for those programs.
+
+[DataCallInstance](DataCallInstance.lean) checks the live Boolean read and the
+exact literal and newline bytes. Its negative examples include a move, an
+absent local, a wrong intrinsic or module, a missing effect, a result
+destination and an out-of-range byte. The real package controls change
+`transfer`'s `report` to remove the caller effect, replace the literal or
+supply a wrong scalar type.
 
 ## The example programs
 
@@ -607,7 +672,9 @@ and not proved.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path.
+Lean 4.30.0 and `leanchecker` must be on the path. The following commands
+reproduce the original pinned packet in a checkout matching its source
+digests. The real package comparison above has its own driver.
 
 ```sh
 cd formal/lean/audit/S1
@@ -624,3 +691,11 @@ The report records the sources of `makoto-base`, `makoto-core`,
 `makoto-validate` and `ukehi`, all manifests and the two Lean files of Makoto
 that the obligations use. A change
 to one of them makes the archive check fail.
+
+The console extension changes the source digests of the call and goal
+packets and of downstream packets that import those modules. Preserve
+historical reports with their matching revisions. For each affected driver
+(`data_call.py`, `data_loan.py`, `data_slice.py`, `data_vec.py`,
+`data_goal.py` and `data_cert.py`), a new pin requires a full `--work` run,
+review of the new report and controls, and replay with `--archive`. A
+`different report` failure at the digest check is not a successful replay.

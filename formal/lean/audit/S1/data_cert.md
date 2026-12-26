@@ -1,7 +1,8 @@
 # Accepted certificates make a program correct
 
 [Valid obligations](data_goal.md) make a run correct. The
-[direct checker](../NativeProof/MixedReceipt.lean) proves that accepted
+[direct checker](../NativeProof/MixedReceipt.lean) and the
+[bounds checker](../NativeProof/BoundsReceipt.lean) prove that accepted
 certificate bytes make a raw goal true. This packet joins the two. For the
 scalar fragment, the bytes of a package and accepted certificates imply that
 each run returns with its postconditions or exhausts its budget. If termination
@@ -53,6 +54,62 @@ do not use them. A certificate that was made for another goal is good
 evidence if the checker accepts it for this one.
 
 All proofs use at most `propext`, `Classical.choice` and `Quot.sound`.
+
+## Direct and bounds evidence in the same run
+
+[DataCertBounds](DataCertBounds.lean) adds `Bounds.covers`. Each evidence
+item chooses the existing direct replay or a bounds replay. Both regenerate
+the question from the original obligation and check the selector in the
+serialized certificate. For `bounds`, the checker must first establish the
+claim by interval inference. Only then can the constant matrix `[[-1]]` and
+the supplied weights pass the audited Core checker.
+
+* Without a selected fact, [RawBounds](../NativeProof/RawBounds.lean)
+  checks comparisons and conjunctions, starting with unknown variable ranges.
+* With a selected fact, [RawBoundFacts](../NativeProof/RawBoundFacts.lean)
+  checks one comparison using `0 ≤ x` or `x ≥ 0` at the given index in the
+  retained premises. The variable must be a declared integer. `slot_true`
+  proves that the comparison still holds at the extra evaluation depth used
+  by the premise checker.
+
+`Bounds.certified` proves validity of the original obligation.
+`Bounds.run` and `Bounds.total` transfer a full list of these certificates
+to the run and termination theorems above. [DataPackageBounds](DataPackageBounds.lean)
+instantiates the package checker with the same replay. `Package.boundsRow`
+proves that its row check equals `Bounds.coversAll` and
+`Package.boundsCorrect` proves correctness for the decoded package.
+
+[DataCertBoundCases](DataCertBoundCases.lean) uses canonical test certificates
+and the checker from `DataCertSteps`. The kernel checks `0 ≤ x % 8 < 8`
+for every integer and `0 ≤ x / 3` using either form of the nonnegative
+premise. It rejects the stricter upper bound 7, an absent, misplaced,
+out-of-range or reversed premise, a zero weight, insufficient depth,
+empty evidence bytes and a missing certificate. The identifiers and digests
+are fixture data. These examples add no measured release receipts to the
+direct-only comparison below.
+
+[ProductBounds](ProductBounds.lean) also processes several integer premises
+in order. An equality or non-strict inequality can narrow a variable on
+either side. The proof maintains containment of the original assignment at
+each update. This check applies to both `bounds` receipts from `product`,
+for the third invariant at entry and the overflow check at site 7.
+[The replay](product_bounds.py) checked the two files from a fresh native
+proof report. The kernel checked the generated questions and certificates.
+The evaluator compared the questions with those regenerated from Core.
+Four changes per receipt and six archive changes were refused.
+
+From a frozen Linux or WSL source tree with its own Cargo target, run
+
+```sh
+cargo build --release --locked --offline -p kamotsu -p makotoc --bins
+cargo test --release --locked --offline -p kamotsu --lib --no-run
+python3 -B formal/lean/audit/S1/product_bounds.py --compiler "$PWD" --work /tmp/product-fresh
+python3 -B formal/lean/audit/S1/product_bounds.py --archive /tmp/product-fresh --work /tmp/product-again
+```
+
+This route uses `prove --native-proofs` and requires no linker for the Makoto
+package. The measured run used a proof report. The separate Ofuda input
+path has not been exercised here.
 
 ## The fragment
 
@@ -149,7 +206,8 @@ These are finite checks by a program.
 | `bump`, `twice` and `down`, which call each other and themselves | 12 | 12 | 12 | 12 |
 
   The other six certificates of `product` have the selectors `bounds` (2),
-  `sliced` (2), `cases` (1) and `polynomial` (1). They are not covered here.
+  `sliced` (2), `cases` (1) and `polynomial` (1). The separate ordered
+  bounds replay above leaves four of those six outside its coverage.
   `productValid` proves all obligations in Lean for the program of that module,
   which the production builders write and not the front end. For the third package
   the program also evaluates the static check for calls and `layered`. So all
@@ -200,8 +258,9 @@ Lean.
 
 ## Not covered
 
-* The selectors `sparse`, `bounds`, `sliced`, `cases`, `polynomial`,
-  `contextual` and all others. Such an obligation needs a Lean proof.
+* Bounds inference beyond the supported integer comparisons and interval
+  operations, and other selectors such as `sparse`, `sliced`, `cases`,
+  `polynomial` and `contextual`. These obligations still need a Lean proof.
 * That Ukehi equals `goals` for every program. The equality of the raw goals is
   proved for `twice` and tested for the other two packages.
 * That a certificate exists for each valid obligation
@@ -215,6 +274,14 @@ Lean.
 
 ## Reproduction
 
+Run [the package audit](data_package.md) for the mixed replay, the bounds regressions and the
+package theorem.
+
+```
+python3 -B formal/lean/audit/S1/data_package.py --work NEW-DIRECTORY
+```
+
+The original direct-only release audit has a separate pinned report.
 Lean 4.30.0, `leanchecker` and an offline Rust toolchain must be on the path. The
 Rust sources come from this repository, or from the folder after `--source`.
 The report pins each source file of the compiler, with every file of

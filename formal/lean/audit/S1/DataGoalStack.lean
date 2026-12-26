@@ -311,6 +311,7 @@ theorem callResult (fn : p.fns[i]? = some g) (body : g.body.isSome = true)
   | some op => rw [Calls.opBody is] at body; cases body
   | none =>
     rw [is] at ok
+    simp only [Calls.output,body,Bool.true_or,if_true] at ok
     simp only [Calls.call,bindOk,mustOk,reqOk,pureOk,Prod.exists,decide_eq_true_eq] at ok
     obtain ⟨g',fn',_,_,vs,looks,back,t,given,_,firm,_,room,rfl⟩ := ok
     rw [fn] at fn'; cases fn'
@@ -329,6 +330,7 @@ theorem callBad (fn : p.fns[i]? = some g) (body : g.body.isSome = true)
   | some op => rw [Calls.opBody is] at body; cases body
   | none =>
     rw [is] at bad
+    simp only [Calls.output,body,Bool.true_or,if_true] at bad
     simp only [Calls.call,bindError,mustError,mustOk,reqError,reqOk,pureError,and_false,exists_false,or_false,Prod.exists] at bad
     rcases bad with ⟨_,rfl⟩ | ⟨_,_,⟨_,rfl⟩ | ⟨_,_,⟨_,rfl⟩ | ⟨_,_,_,_,_,⟨_,rfl⟩ | ⟨_,_,_,rfl⟩⟩⟩⟩
     · exact real.1 rfl
@@ -513,6 +515,53 @@ theorem ticking (room : spent machine b c = false) (top : c.live.stack = .block 
 theorem noOwe : Calls.Owes (fun _ _ _ _ _ => True) p c S := by
   intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _; trivial
 
+/-- A recognized console instruction in an accepted activation consumes
+    exactly one step. Its event is defined, including the typed scalar read,
+    and the caller's entire data stack is preserved. -/
+theorem printed (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.body.isSome = true → Calls.function rule p g = true)
+    {site : Nat} {span : Span} {out : Calls.Output}
+    (top : c.live.stack = .block w::k)
+    (found : machine.fetch w = some (⟨.Call dst (.Fn i) args' ghosts,site,span⟩,next))
+    (is : Calls.printSite p dst i args' ghosts = some out)
+    (active : Sane rule p b M c S) (room : spent machine b c = false) (h : Func) :
+    effectAt machine Calls.engine p h S c.live.stack = .ok {data := S} ∧
+    (out.event S.live.store).isSome = true ∧
+    step machine p b {} c = ⟨.next,.running,{c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1}⟩ ∧
+    Sane rule p b M {c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1} S := by
+  obtain ⟨inv,both⟩ := active
+  have safe := Calls.advance law all inv both noOwe room (h := h)
+  simp only [Calls.printSite,Option.bind_eq_some_iff] at is
+  obtain ⟨g,fn,foundOut⟩ := is
+  obtain ⟨body,native⟩ := Calls.outputBody foundOut
+  have move : step machine p b {} c = ⟨.next,.running,
+      {c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1}⟩ := by
+    rw [Static.fetched' top found (ticking room top found) rfl]
+    simp only [plan,invoke,fn,body]
+    rfl
+  have match' : effectAt machine Calls.engine p h S c.live.stack = Calls.perform p S (.Call dst (.Fn i) args' ghosts) := by
+    simp only [effectAt,top,found]; rfl
+  have impossible : effectAt machine Calls.engine p h S c.live.stack ≠ .error .invalid := by
+    intro bad
+    rw [bad] at safe
+    rcases safe with known | ⟨bad,_⟩
+    · exact known.1 rfl
+    · cases bad
+  have claim : effectAt machine Calls.engine p h S c.live.stack = .ok {data := S} ∧ (out.event S.live.store).isSome = true := by
+    rw [match'] at impossible ⊢
+    obtain ⟨_,⟨_,_,here,_⟩,_⟩ := inv.both
+    cases quiet : ((Calls.touched (.Call dst (.Fn i) args' ghosts)).all fun l => !S.live.views.contains l) <;>
+      cases event : (out.event S.live.store).isSome <;>
+      simp only [Calls.perform,here.fn,Calls.reach,fn,must,Bind.bind,Except.bind,native,foundOut,require,
+        Calls.emit,Pure.pure,Except.pure,quiet,event,Bool.false_eq_true,if_false,if_true] at impossible ⊢
+    all_goals first | exact (impossible rfl).elim | constructor <;> trivial
+  obtain ⟨eff,seen⟩ := claim
+  rw [eff] at safe
+  obtain ⟨shape,⟨go,_,inv'⟩ | ⟨_,_,bad,_⟩⟩ := safe
+  · have synced := Calls.synced both ⟨eff,shape,go,rfl⟩
+    simp only [move] at inv' synced
+    exact ⟨eff,seen,move,inv',synced⟩
+  · cases bad
+
 /-- One activation within a stack, as an instance of the logic. The fuel is at
     most `N`, and calls with less fuel are already correct. -/
 def nested (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.body.isSome = true → Calls.function rule p g = true)
@@ -621,6 +670,22 @@ def nested (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.
                   ⟨{up with store := {u with retired := r'.retired ++ u.retired}},others,S.room+1⟩ rfl rfl rfl rfl rfl rfl given ⟨inv',both'⟩
                 simp only [go']
                 exact endsBefore later
+  print := by
+    intro n c s w next k dst i site span args ghosts out top found is cont le S eq fn active long rest
+    subst eq
+    cases n with
+    | zero => rfl
+    | succ n =>
+      show Ends Q0 (drive machine Calls.engine p h b (n+1) c S)
+      rw [drive]
+      dsimp only
+      cases room' : spent machine b c with
+      | true => rfl
+      | false =>
+        obtain ⟨eff,_,move,active'⟩ := printed law all top found is active room' h
+        have shape : Calls.engine.shape p h S = true := active.1.shape
+        simp only [eff,shape,move,Bool.false_eq_true,if_false,if_true]
+        exact endsBefore (cont n _ (by simp [Next]) rfl (by omega) S rfl fn active' long (rest.less (by omega)))
   call := by
     intro n c s w next k dst i site span g args top found fn' body _ cont le S eq fn ⟨inv,both⟩ long rest
     subst eq

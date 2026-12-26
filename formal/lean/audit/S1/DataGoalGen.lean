@@ -883,7 +883,17 @@ def action (site : Nat) : StmtKind → Nat → List Nat → Sym → Option Out
   | .Return none,_,vers,σ => do return ⟨none,[],← promises p f entry σ site none f.ensures,0,vers⟩
   | .Return (some o),_,vers,σ => do
     return ⟨none,[],← promises p f entry σ site (some (← operand σ o)) f.ensures,0,vers⟩
-  | .Call dst (.Fn i) args ghosts,n,vers,σ => reply p f entry site n vers σ dst i args ghosts
+  | .Call dst (.Fn i) args ghosts,n,vers,σ =>
+    match Calls.printSite p dst i args ghosts with
+    | some out => do
+      guard (Effect.Io ∈ f.effects)
+      match out with
+      | .literal _ => pure ()
+      | .scalar ty l =>
+        let d ← f.locals[l]?
+        guard (d.ty = ty ∧ (σ.at l).isSome = true)
+      return {next := some σ,vers}
+    | none => reply p f entry site n vers σ dst i args ghosts
   | k,n,vers,σ => simple p f entry site n vers σ k
 def block : List Stmt → Nat → List Nat → Sym → Option Out
   | [],_,vers,σ => some ⟨some σ,[],[],0,vers⟩

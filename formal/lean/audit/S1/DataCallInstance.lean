@@ -19,7 +19,7 @@ def answer? : Result → Option Value
 /-- Evaluate one effect or one check of a stack by the interpreter's equations. -/
 macro "compute" : tactic => `(tactic|
   simp [elems,slices,view,give,partly,rowAt,cut,Row.value,Row.fill,Value.kind,Value.children,Kind.row,
-    Calls.boot,Calls.perform,Calls.branch,touched,taken,moved,claimed,named,inside,write,writable,signature,framed,reach,opOf,call,lend,pass,steady,
+    Calls.boot,Calls.perform,Calls.branch,touched,taken,moved,claimed,named,inside,write,writable,signature,framed,reach,opOf,output,call,lend,pass,steady,
     Full.take,seen,collect,restore,resume,result,Calls.answer,Calls.shape,Calls.finish,State.acts,Act.ids,Full.perform,
     prepare,init,params,viewsOf,mutsOf,loansOf,intact,guard,local',mutable,temp,owner,Full.branch,select,Full.compute,readOperand,readAll,constant,load,
     locate,resolve,get,assign,patch,dropAt,must,require,Store.replace,Store.nat,Store.inventory,Store.ids,
@@ -175,6 +175,44 @@ theorem lossInvalid (a : Nat) (x : Bool) : reason (enter loss 0 [boxed a (bit x)
       (by simp only [loss,several,lossFn,keepFn,body,v]; cases x <;> compute) rfl,before]
   exact halts (by decide) (by
     show Calls.perform loss _ (.Return ..) = _; simp only [loss,several,lossFn,keepFn,body,v]; compute)
+
+/-! Console calls read the declared value and leave it available for a
+    subsequent return. The literal form admits bytes only in print_str. -/
+def booleanPrint : Func :=
+  {body [⟨0,.Value⟩] .Unit [local' "x" .Bool] [] with
+    name := ⟨"@builtin","print_bool"⟩, effects := [.Io], body := none, intrinsic := some .PrintBool}
+
+def writing (g : Func) (a : Arg) : Program :=
+  several [{body [⟨0,.Value⟩] .Bool [local' "x" .Bool]
+    [at' 0 (.Call none (.Fn 1) [a] []), at' 1 (.Return (some (.Copy 0)))] with effects := [.Io]},g]
+
+theorem writesCopy : Calls.accepts values (writing booleanPrint (.Value (.Copy 0))) = true := by decide
+
+theorem observesBoolean (b : Bool) :
+    (printSite (writing booleanPrint (.Value (.Copy 0))) none 1 [.Value (.Copy 0)] []).bind
+      (Output.event ⟨[bit b],[],[]⟩) = some (.inr (.Bool,bit b)) := by
+  change (Output.scalar .Bool 0).event ⟨[bit b],[],[]⟩ = _
+  simp [Output.event,load,locate,resolve,get,Value.live,Value.every,filled,bit,guard]
+
+theorem wrongPrint :
+    Calls.accepts values (writing booleanPrint (.Value (.Move 0))) = false ∧
+    Calls.accepts values (writing booleanPrint (.Value (.Copy 1))) = false ∧
+    Calls.accepts values (writing {booleanPrint with effects := []} (.Value (.Copy 0))) = false ∧
+    Calls.accepts values (writing {booleanPrint with intrinsic := some .PrintUint} (.Value (.Copy 0))) = false ∧
+    Calls.accepts values (writing {booleanPrint with name := ⟨"user","print_bool"⟩} (.Value (.Copy 0))) = false ∧
+    (output booleanPrint (some 1) [.Value (.Copy 0)] []).isNone = true ∧
+    (output booleanPrint none [.Value (.Const (.Bytes [65]))] []).isNone = true := by decide
+
+def textPrint : Func :=
+  {booleanPrint with name := ⟨"@builtin","print_str"⟩, params := [], locals := [], intrinsic := some .PrintStr}
+
+theorem observesText :
+    (output textPrint none [.Value (.Const (.Bytes [0,255]))] []).bind
+      (Output.event ⟨[],[],[]⟩) = some (.inl [0,255]) ∧
+    (output textPrint none [.Value (.Const (.Bytes [256]))] []).isNone = true ∧
+    (output textPrint none [] []).isNone = true ∧
+    (output {textPrint with name := ⟨"@builtin","println"⟩,intrinsic := some .Println} none [] []).bind
+      (Output.event ⟨[],[],[]⟩) = some (.inl [10]) := by decide
 
 #print axioms deepRuns
 #print axioms deepStops

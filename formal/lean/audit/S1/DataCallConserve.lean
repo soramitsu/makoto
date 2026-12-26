@@ -607,8 +607,13 @@ theorem performed {k : StmtKind} (ok : perform p m k = .ok d) : Kept engine m d 
     split at ok
     · obtain ⟨kept,adv⟩ := serveKept (fun l view hit => clear l view (by simp [touched,hit])) ok
       exact ⟨kept,false,adv⟩
-    · obtain ⟨kept,adv⟩ := callKept (fun l view hit => clear l view (by simp [touched,hit])) ok
-      exact ⟨kept,false,adv⟩
+    · split at ok
+      · unfold emit at ok
+        split at ok <;> try contradiction
+        cases ok
+        exact ⟨⟨fun _ => rfl,List.suffix_refl _⟩,false,rfl⟩
+      · obtain ⟨kept,adv⟩ := callKept (fun l view hit => clear l view (by simp [touched,hit])) ok
+        exact ⟨kept,false,adv⟩
   · rename_i arg
     cases arg with
     | none =>

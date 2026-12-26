@@ -121,6 +121,10 @@ structure Logic (p : Program) (f : Func) (Q : Store → Value → Prop) where
     (∀ d, effect p f s c.live.stack = .ok d → d.result = none → typed p f d.data = true → ∃ k', Moves p c d.advice k' ∧
       ∀ n' c', Next tot n' n → c'.live.stack = k' → G n' c' d.data) →
     (∀ d v, effect p f s c.live.stack = .ok d → d.result = some v → Kept f d.data → Q d.data v) → G n c s
+  print : ∀ {n c s w next k dst i site span args ghosts out}, c.live.stack = .block w::k →
+    machine.fetch w = some (⟨.Call dst (.Fn i) args ghosts,site,span⟩,next) →
+    Calls.printSite p dst i args ghosts = some out →
+    (∀ n' c', Next tot n' n → c'.live.stack = .block next::k → G n' c' s) → G n c s
   call : ∀ {n c s w next k dst i site span g} {args : List Arg}, c.live.stack = .block w::k →
     machine.fetch w = some (⟨.Call dst (.Fn i) args [],site,span⟩,next) → p.fns[i]? = some g → g.body.isSome = true → may i →
     (∀ vs looks back t, Calls.lend (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Requires p g vs ∧
@@ -161,6 +165,7 @@ def partly (ty : Static.Closed p f) (plain : ∀ q ∈ f.params, q.mode ≠ .Ref
   may _ := True
   low _ := True
   G n c s := Static.Inv p f c s → Clean Q (drive machine engine p f b n c s)
+  print := fun top found _ _ inv => (noCall ty inv top found).elim
   call := fun top found _ _ _ _ inv => (noCall ty inv top found).elim
   move := by
     intro n c s _ sane next done inv
@@ -206,6 +211,7 @@ def wholly (ty : Static.Closed p f) (plain : ∀ q ∈ f.params, q.mode ≠ .Ref
   may _ := True
   low _ := True
   G _ c s := Static.Inv p f c s → Halts p f Q c s
+  print := fun top found _ _ inv => (noCall ty inv top found).elim
   call := fun top found _ _ _ _ inv => (noCall ty inv top found).elim
   move := by
     intro n c s _ sane next done inv

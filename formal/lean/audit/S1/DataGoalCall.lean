@@ -1048,6 +1048,15 @@ theorem called (finite : L.tot = true → f.mayDiverge = false) (falls : ∀ vs,
   split at ok <;> try contradiction
   rename_i old
   simp only [action] at ok
+  split at ok
+  · rename_i event out
+    simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+    refine L.print top found out fun n' c' step at' =>
+      (lands n' step.le).next σ ?_ s ⟨ρ,agree,h⟩ c' at'
+    obtain ⟨_,_,ok⟩ := ok
+    cases event <;> simp only [Option.bind_eq_some_iff,Option.some.injEq] at ok
+    · obtain ⟨_,_,rfl⟩ := ok; rfl
+    · obtain ⟨_,_,_,_,rfl⟩ := ok; rfl
   obtain ⟨g,fn⟩ : ∃ g, p.fns[i]? = some g := by
     cases fn : p.fns[i]? with
     | some g => exact ⟨g,rfl⟩

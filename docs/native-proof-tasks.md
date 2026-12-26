@@ -17733,6 +17733,61 @@ python -B site/tests/test_install_windows.py --dist target/windows-dist --target
 - [x] Qualify both public typed Norito benchmarks. The installed `makoto-linear/3` compiler replayed the String and Receipt packages, emitted release C and rejected both false postconditions. Earlier checked and release runs on signed Norito `00df9543`, SHA-2 `cd075577` and SIMD UTF-8 `09845600` replayed all 2,838 String obligations and all 2,845 Receipt obligations with an absent Elan home. Returning 1 on a failed String write and returning 1 for an empty prepared Receipt batch each left the changed postcondition open. The historical `cf2f34d6` String runner reproduced its archived executable, SHA-256 `5608736b3e351b362fde0dac316b3a5bd5a7648d5f92d7faebdada26df708e4d`. [String benchmark](../examples/norito/benchmark/typed.md) · [Receipt benchmark](../examples/norito/benchmark/typed_batch.md)
 - [x] Inventory the separate ARM64 qualification proofs and their use of Lean. The [qualification inventory](arm64-qualification-inventory.md) identifies the per-entry, whole-image, release and benchmark checkers and their retained evidence.
 
+### Windows source proofs and complete evidence tables (2026-12-26)
+
+The [finite package checker](../formal/lean/audit/S1/data_package.md)
+decodes the actual Core, checks every function, generates its obligations
+and consumes its certificate row in order. The package theorem proves
+safety and the required termination property on success. The checks include
+five console output forms. They observe a literal or a live scalar and
+preserve the program data. They omit the host's delivery of output.
+
+Use a frozen Linux or WSL tree with Lean 4.30.0, `leanchecker`, Python 3.12
+and the locked Cargo dependencies. Use a separate new directory for each run.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/data_package_tests.py"
+python3 -B "$audit/data_package.py" --work /tmp/s1-package --jobs 2
+cargo build --release --offline --locked -p makotoc
+python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
+python3 -B "$audit/real_goals.py" --suite archive --makotoc target/release/makotoc \
+  --libraries /tmp/s1-pins --work /tmp/s1-real --print-controls
+```
+
+For the Windows files, add `--octet "$REVIEWED/octet.zip" --transfer
+"$REVIEWED/transfer.zip" --core "$CORES/transfer.json"` to the package
+command. [Real goals](../formal/lean/audit/S1/real_goals.md) gives the
+separate command for the full console and reader comparison.
+
+* Lean and `leanchecker` checked the 233 modules of the package proof.
+  The assumption audit checked 953 theorem declarations in its selected
+  modules. The kernel derived `main::boundary` in `octet` from the x86-64
+  Windows Core and both original certificate files, including all six
+  branch matrices. The result covers inputs 255 and 256.
+* The Lean evaluator accepted all 20 function certificates in `transfer`
+  and refused four changed inputs. The eight example claims are separate.
+  This is an observation of package acceptance. The kernel checks the
+  general theorem that acceptance implies correctness.
+* The [ordered interval replay](../formal/lean/audit/S1/data_cert.md)
+  checked both real `product` bounds certificates from a native proof
+  report. Eight altered receipt checks and six changed archives failed.
+  Two `sliced`, one `cases` and one `polynomial` receipt still need replay.
+* The [program comparison](../formal/lean/audit/S1/real_goals.md) went
+  from 24/35 to 31/35 acceptance bodies and from 123 to 150 matched
+  function obligations. Together with pinned Norito and its linked
+  SHA-2 this is 207/213 bodies and 2,477 matched function obligations.
+  The eleven Windows console and reader fixtures matched all 433 Ofuda
+  identities, with 217 obligations reproduced across 36/44 bodies.
+
+The first refused acceptance functions are `main::main` and
+`main::toggle_twice_restores` in `mask`, `wire::round_trip` in `codec`
+and `ledger::transfer`. They use lemma calls or ghost lets. Norito
+still refuses `payload::put_le` and `payload::put_prefix`. Console input,
+general heap and task effects, remaining certificate selectors and the
+rules v2 proof for arbitrary Core remain open. These results leave the
+toolchain at S0. See [S1-06 and S1-12](assurance-ledger.md).
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

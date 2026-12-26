@@ -200,12 +200,72 @@ def serve (p : Program) (s : State) (op : HeapOp) (g : Func) (dst : Option Nat) 
     ⟨ws ++ rest,dead,[]⟩ v
   return {d with data := {d.data with room := s.room}}
 
+/-- The console forms used in the acceptance programs. The source of a
+    scalar is a copy, never a move or a loan. -/
+inductive Output where
+  | literal (bytes : List Nat)
+  | scalar (ty : Ty) (slot : Nat)
+
+def scalarOutput (g : Func) (name : String) (ty : Ty) (l : Nat) : Option Output := do
+  guard (g.name.name == name)
+  let [q] := g.params | none
+  let [d] := g.locals | none
+  guard (q.localId = 0 ∧ q.mode = .Value ∧ d.ghost = false ∧ d.isMutable = false)
+  guard ((match d.ty, ty with
+    | .Bool, .Bool => true
+    | .Int a, .Int b => decide (a = b)
+    | _, _ => false) = true)
+  return .scalar ty l
+
+/-- Check the complete call and the bodyless builtin, including print_str's
+    special literal argument, which is not a formal parameter. -/
+def output (g : Func) (dst : Option Nat) (args : List Arg) (ghosts : List Spec) : Option Output :=
+  if g.body.isSome || (opOf g).isSome || dst.isSome then none else do
+    guard (ghosts.isEmpty && g.name.modName == "@builtin" && g.isPublic && !g.test &&
+      g.contractCases.isEmpty && g.requires.isEmpty && g.ensures.isEmpty && g.traitContract.isNone &&
+      g.decreases.isEmpty && !g.mayDiverge && (match g.ret with | .Unit => true | _ => false) &&
+      decide (g.effects = [.Io]))
+    match g.intrinsic,args with
+    | some .PrintInt,[.Value (.Copy l)] => scalarOutput g "print_int" (.Int .I64) l
+    | some .PrintUint,[.Value (.Copy l)] => scalarOutput g "print_uint" (.Int .U64) l
+    | some .PrintBool,[.Value (.Copy l)] => scalarOutput g "print_bool" .Bool l
+    | some .PrintStr,[.Value (.Const (.Bytes bs))] =>
+      guard (g.params.isEmpty && g.locals.isEmpty && g.name.name == "print_str" && bs.all (· < 256))
+      return .literal bs
+    | some .Println,[] =>
+      guard (g.params.isEmpty && g.locals.isEmpty && g.name.name == "println")
+      return .literal [10]
+    | _,_ => none
+
+theorem outputBody {g : Func} {dst : Option Nat} {args : List Arg} {ghosts : List Spec} {out : Output}
+    (is : output g dst args ghosts = some out) : g.body = none ∧ opOf g = none := by
+  unfold output at is
+  split at is
+  · contradiction
+  rename_i no
+  simp only [Bool.or_eq_true,not_or,Bool.not_eq_true,Option.isSome_eq_false_iff] at no
+  simpa using no.1
+
+/-- A console event observes either literal bytes or a live scalar. The data
+    machine projects away output history, just as it projects away timing. -/
+def Output.event (s : Store) : Output → Option (Sum (List Nat) (Ty × Value))
+  | .literal bs => some (.inl bs)
+  | .scalar ty l => (load s ⟨l,[]⟩).map (fun v => .inr (ty,v))
+
+def emit (s : State) (out : Output) : X Change :=
+  if (out.event s.live.store).isSome then .ok {data := s} else .error .invalid
+
+def printSite (p : Program) (dst : Option Nat) (i : Nat) (args : List Arg) (ghosts : List Spec) : Option Output :=
+  (p.fns[i]?).bind fun g => output g dst args ghosts
+
 /-- A call of a function or of an operation. -/
 def reach (p : Program) (s : State) (dst : Option Nat) (i : Nat) (args : List Arg) (ghosts : List Spec) : X Change := do
   let g ← must p.fns[i]?
   match opOf g with
   | some op => serve p s op g dst i args ghosts
-  | none => call p s dst i args ghosts
+  | none => match output g dst args ghosts with
+    | some out => emit s out
+    | none => call p s dst i args ghosts
 
 def perform (p : Program) (s : State) (k : StmtKind) : X Change := do
   let g ← must p.fns[s.live.fid]?

@@ -1,0 +1,304 @@
+"""Compare DataGoalGen with production Ukehi on the acceptance and Windows binaries.
+
+This is a differential check, not a validity proof or a certificate verifier.
+Both observers run on the same canonical Core bytes. Only functions for which
+Lean generates a complete obligation list contribute to the matched totals.
+"""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+
+import data_goal
+
+
+HERE, ROOT = data_goal.HERE, data_goal.ROOT
+ACCEPTANCE = ("mask", "divrem", "search", "transfer", "codec", "fill", "ledger")
+WINDOWS = (*ACCEPTANCE, "octet", "pair", "workspace")
+LIBRARIES = ("sha2", "norito")
+SUITES = {"acceptance": ACCEPTANCE, "windows": WINDOWS, "windows-reader": (*WINDOWS, "escape"),
+          "libraries": LIBRARIES, "archive": (*ACCEPTANCE, *LIBRARIES)}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def unique(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate JSON field")
+    return fields
+
+
+def read(path):
+    return json.loads(path.read_bytes(), object_pairs_hook=unique)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def library_pins(directory):
+    """Check all three linked source trees, including the release patch to SHA-2."""
+    root = ROOT / "libraries"
+    helpers = runpy.run_path(str(root / "checkout.py"))
+    pins = helpers["load_export_sources"](root)
+    patches = helpers["release_patches"](root, pins)
+    names = (*LIBRARIES, "simdutf8")
+    expected = {name: patches.get(name, pins[name])["sha256"] for name in names}
+    require(helpers["exported_digests"](directory, names) == expected, "wrong Norito release closure")
+    return expected
+
+
+def core(name, args):
+    if args.cores:
+        return (args.cores / (name + ".json")).read_bytes()
+    if name in LIBRARIES:
+        base = args.libraries.resolve()
+    else:
+        base = ROOT / "examples" if name in ACCEPTANCE else ROOT / "formal/native/windows/fixtures"
+    package = base / name
+    return subprocess.check_output([args.makotoc.resolve(), "emit-core", package], cwd=package,
+                                   env=dict(os.environ, KAMOTSU_EVIDENCE_CACHE="off", PATH=""),
+                                   stdin=subprocess.DEVNULL).removesuffix(b"\n")
+
+
+def fragment(file, start, stop):
+    text = (HERE / file).read_text(encoding="utf-8")
+    require(text.count(start) == text.count(stop) == 1, f"changed printer boundaries in {file}")
+    return text[text.index(start):text.index(stop, text.index(start))]
+
+
+def rust(work, paths, jobs):
+    tree = work / "source"
+    data_goal.prepare(tree)
+    examples = tree / "crates/ukehi/examples"
+    shutil.copyfile(HERE / "real_goals.rs", examples / "real_goals.rs")
+    printer = fragment("data_goal.rs", "fn carrier(", "fn check(")
+    (examples / "real_goals_printer.inc").write_text(printer, encoding="utf-8")
+    subprocess.run(["cargo", "run", "-q", "--locked", "--offline", "-j", str(jobs),
+                    "-p", "ukehi", "--example", "real_goals", "--", *paths],
+                   cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(tree / "target")), check=True)
+    inputs = [examples / name for name in ("real_goals.rs", "real_goals_printer.inc")]
+    inputs.extend([tree / "Cargo.toml", tree / "Cargo.lock", tree / data_goal.PRELUDE, tree / data_goal.LISTS])
+    for crate in ("ukehi", "makoto-base", "makoto-core", "makoto-validate", "makoto-interp"):
+        directory = tree / "crates" / crate
+        inputs.append(directory / "Cargo.toml")
+        inputs.extend((directory / "src").rglob("*.rs"))
+    return {path.relative_to(tree).as_posix(): sha(path.read_bytes()) for path in inputs}
+
+
+def lean(work, paths, jobs, cache):
+    tree = work / "lean"
+    tree.mkdir()
+    version = (ROOT / "formal/lean/lean-toolchain").read_text().strip().removeprefix("leanprover/lean4:v")
+    require(subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"),
+            f"expected Lean {version}")
+    # Expose the existing private formatter without changing the VM.
+    printer = ("import DataGoalGen\nopen Makoto.S1 Schema Raw Full Goal\n" +
+               fragment("DataGoalVM.lean", "private def spelled ", "private def functions ") +
+               "\ndef realGoalRows := shown\n")
+    driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
+    modules = {"RealGoalsPrinter": printer, "RealGoals": driver}
+    sources = data_goal.machine.closure({**data_goal.parents(), **data_goal.sources(), **modules}, ["RealGoals"])
+    if not cache:
+        data_goal.machine.replay(tree, sources, jobs)
+    else:
+        # Quick development runs may reuse explicitly trusted olean directories.
+        # Require the source next to each selected object, even for overlays.
+        for name, text in sources.items():
+            if name in modules:
+                (tree / (name + ".lean")).write_text(text, encoding="utf-8")
+                continue
+            rel = Path(*name.split(".")).with_suffix(".olean")
+            obj = next((path / rel for path in cache if (path / rel).is_file()), None)
+            require(obj and obj.with_suffix(".lean").read_text(encoding="utf-8") == text,
+                    f"missing or stale cached module {name}")
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [tree, *cache])), LEAN_NUM_THREADS="1")
+    flags = ["-j1", "-s131072", "-M6800", "-DwarningAsError=true"]
+    if cache:
+        subprocess.run(["lean", *flags, "-o", "RealGoalsPrinter.olean", "RealGoalsPrinter.lean"],
+                       cwd=tree, env=env, check=True)
+    subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *paths], cwd=tree, env=env, check=True)
+    return {name: sha(text.encode()) for name, text in sorted(sources.items())}
+
+
+def release(name, expected, doc):
+    """Bind the complete ordered V1 goal inventory, including items outside DataGoalGen."""
+    toolchain = doc["toolchain"]
+    require(doc["package"]["name"] == name and doc["package"]["kind"] == "bin" and
+            doc["codegen"]["target"] in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc") and
+            doc["core"] == expected["core"] and doc["definitions"] == expected["definitions"] and
+            toolchain["prelude"] == expected["prelude"] and type(toolchain["ukehi_rules"]) is int and
+            toolchain["ukehi_rules"] == 1,
+            f"{name}: different Ofuda identity or rule version")
+
+    def pairs(rows):
+        return [(row["id"], row["class"], row["goal"]) for row in rows]
+
+    require(pairs(doc["obligations"]) == pairs(expected["goals"]), f"{name}: different ordered Ofuda goals")
+
+
+def compare(name, raw, expected, actual):
+    program = json.loads(raw, object_pairs_hook=unique)
+    digest = "sha256:" + sha(b"makoto.core.v1\0" + raw)
+    require(name == program["package"] == actual["name"] == expected["name"] and
+            digest == expected["core"] and program["entry"] == actual["entry"] == expected["entry"],
+            f"{name}: inconsistent Core or entry")
+    bodies = [{"id": i, "name": f["name"]["module"] + "::" + f["name"]["name"]}
+              for i, f in enumerate(program["fns"]) if f["body"] is not None]
+    got = [{"id": row["id"], "name": row["name"]} for row in actual["bodies"]]
+    require(bodies and bodies == expected["bodies"] == got and program["entry"] in [b["id"] for b in bodies],
+            f"{name}: incomplete function inventory")
+    by_item = {b["name"]: [] for b in bodies}
+    require(len(by_item) == len(bodies), f"{name}: duplicate function")
+    others = Counter()
+    seen = set()
+    for row in expected["goals"]:
+        key, item = row["id"], row["item"]
+        require(key not in seen and key.startswith(item + "#"), f"{name}: invalid obligation {key}")
+        seen.add(key)
+        if row["kind"] == "function":
+            require(item in by_item and row["text"].startswith(key[len(item):] + " ") and "?" not in row["text"],
+                    f"{name}: invalid Ukehi text {key}")
+            by_item[item].append(row["text"])
+        else:
+            require(row["kind"] in ("spec_fn", "lemma", "example") and row["text"] is None,
+                    f"{name}: unexpected obligation kind at {key}")
+            others[row["kind"]] += 1
+    refused, static, matched = {}, [], []
+    for row in actual["bodies"]:
+        item, lines = row["name"], row["goals"]
+        if row["static"] is False:
+            static.append(item)
+        require(type(row["static"]) is bool, f"{item}: missing static verdict")
+        if lines is None:
+            refused[item] = len(by_item[item])
+            continue
+        want = by_item[item]
+        if lines != want:
+            first = next((i for i, (a, b) in enumerate(zip(lines, want)) if a != b), min(len(lines), len(want)))
+            raise ValueError(f"{name} {item}: obligation {first + 1} differs, see the two transcripts")
+        matched.extend(item + line.split(" ", 1)[0] for line in want)
+    require(actual["accepted"] is (not static) and type(actual["layered"]) is bool,
+            f"{name}: inconsistent static verdict")
+    require(len(matched) + sum(refused.values()) + sum(others.values()) == len(seen), f"{name}: incomplete accounting")
+    classes = {row["id"]: row["class"] for row in expected["goals"]}
+    return dict(core=digest, bodies=len(bodies), equal=len(bodies)-len(refused), matched=len(matched),
+                matched_ids=matched, by_class=dict(Counter(classes[key] for key in matched)),
+                refused=refused, other=dict(others), total=len(seen), static_refused=static,
+                accepted=actual["accepted"], layered=actual["layered"], entry_run=actual["run"])
+
+
+def print_controls(work, transfer):
+    """Mutate the real transfer report on the Lean side, outside the production validator."""
+    paths = []
+    for change in ("no-io", "not-literal", "wrong-slot"):
+        program = read(transfer)
+        report, = [f for f in program["fns"] if f["name"] == {"module": "main", "name": "report"}]
+        calls = [s["kind"]["Call"] for s in report["body"] if "Call" in s["kind"]]
+        targets = [program["fns"][call["callee"]["Fn"]]["name"] for call in calls[:2]]
+        require(targets == [{"module": "@builtin", "name": n} for n in ("print_bool", "print_str")]
+                and [slot["ty"] for slot in report["locals"][:2]] == ["Bool", {"Int": "U64"}]
+                and report["effects"] == ["Io"] and calls[0]["args"] == [{"Value": {"Copy": 0}}]
+                and calls[1]["args"] == [{"Value": {"Const": {"Bytes": [32]}}}], "unexpected report body")
+        if change == "no-io":
+            report["effects"] = []
+        elif change == "not-literal":
+            calls[1]["args"] = calls[0]["args"]
+        else:
+            calls[0]["args"] = [{"Value": {"Copy": 1}}]  # u64 where print_bool expects bool
+        path = work / (change + ".json")
+        path.write_bytes(json.dumps(program, sort_keys=True, separators=(",", ":")).encode())
+        paths.append(path)
+    return paths
+
+
+def check_controls(paths, packages):
+    if not paths:
+        return []
+    require(packages["transfer"]["accepted"] and "main::report" not in packages["transfer"]["refused"],
+            "controls require the unmodified transfer program to pass")
+    for path in paths:
+        observation = read(Path(str(path) + ".lean-observation"))
+        report, = [row for row in observation["bodies"] if row["name"] == "main::report"]
+        require(observation["accepted"] is False and report["static"] is False and report["goals"] is None,
+                f"accepted changed console call {path.stem}")
+    return [path.stem for path in paths]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, required=True, help="new folder for transcripts and report")
+    parser.add_argument("--suite", choices=SUITES, default="windows")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--cores", type=Path, help="canonical <package>.json Core files")
+    inputs.add_argument("--makotoc", type=Path, help="compiler for fresh verified Core emission")
+    parser.add_argument("--libraries", type=Path, help="pinned checkout.py --export-release norito directory")
+    parser.add_argument("--windows-inputs", type=Path, help="also compare ordered Windows Ofuda identities")
+    parser.add_argument("--reader-inputs", type=Path, help="separate escape Ofuda for windows-reader")
+    parser.add_argument("--lean-cache", type=Path, action="append", default=[], help="trusted olean tree, overlay first")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--require-all", action="store_true", help="fail if any body was refused by goals")
+    parser.add_argument("--print-controls", action="store_true", help="require accepted transfer and three refusals")
+    args = parser.parse_args()
+    if bool(args.reader_inputs) != bool(args.windows_inputs and args.suite == "windows-reader"):
+        parser.error("provide --reader-inputs exactly for --suite windows-reader with --windows-inputs")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    libraries = args.suite in ("libraries", "archive")
+    if bool(args.libraries) != bool(libraries and args.makotoc):
+        parser.error("use --libraries only and always for fresh emission of the library suites")
+    if args.windows_inputs and libraries:
+        parser.error("--windows-inputs requires a console suite")
+    if args.print_controls and "transfer" not in SUITES[args.suite]:
+        parser.error("--print-controls requires transfer")
+    pins = library_pins(args.libraries.resolve()) if args.libraries else None
+    work = args.work.resolve()
+    work.mkdir()
+    files = work / "inputs"
+    files.mkdir()
+    paths = {name: files / (name + ".json") for name in SUITES[args.suite]}
+    for name, path in paths.items():
+        path.write_bytes(core(name, args))
+    if args.libraries:
+        require(library_pins(args.libraries.resolve()) == pins, "library sources changed during emission")
+    rust_sources = rust(work, list(paths.values()), args.jobs)
+    changed = print_controls(work, paths["transfer"]) if args.print_controls else []
+    sources = lean(work, [*paths.values(), *changed], args.jobs, [p.resolve() for p in args.lean_cache])
+    packages, producer = {}, None
+    for name, path in paths.items():
+        expected = read(path.with_suffix(".ukehi"))
+        actual = read(Path(str(path) + ".lean-observation"))
+        row = packages[name] = compare(name, path.read_bytes(), expected, actual)
+        if args.windows_inputs:
+            directory = args.reader_inputs if name == "escape" else args.windows_inputs
+            ofuda = (directory / (name + ".ofuda")).read_bytes()
+            doc = json.loads(ofuda, object_pairs_hook=unique)
+            release(name, expected, doc)
+            identity = dict(target=doc["codegen"]["target"], build=doc["toolchain"]["build"])
+            require(producer is None or producer == identity, "mixed Windows targets or compiler builds")
+            producer = identity
+            row["ofuda_sha256"] = sha(ofuda)
+        print(f"{name}: {row['equal']}/{row['bodies']} equal, {row['matched']}/{row['total']} goals, "
+              f"static {row['accepted']}, layered {row['layered']}, entry {row['entry_run']}, refused {row['refused']}")
+    controls = check_controls(changed, packages)
+    totals = {key: sum(row[key] for row in packages.values()) for key in ("bodies", "equal", "matched", "total")}
+    report = dict(suite=args.suite, packages=packages, reused_oleans=bool(args.lean_cache), lean=sources,
+                  rust=rust_sources, libraries=pins, producer=producer, totals=totals, controls=controls)
+    (work / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    print(f"Compared {totals['equal']}/{totals['bodies']} bodies, {totals['matched']}/{totals['total']} goals. "
+          f"{len(controls)} print mutations rejected. Goal validity is not checked by this comparison.")
+    if args.require_all and any(row["refused"] for row in packages.values()):
+        parser.error("at least one function was refused")
+
+
+if __name__ == "__main__":
+    main()

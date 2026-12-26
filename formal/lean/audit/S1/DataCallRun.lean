@@ -148,8 +148,14 @@ theorem stackMoves {k : StmtKind} (ok : perform p s k = .ok d) :
     · rename_i op is
       obtain ⟨none,adv,same,room⟩ := serveStack (fun l view hit => clear l view (by simp [touched,hit])) ok
       exact .inr (.inl ⟨dst,i,args,ghosts,g',rfl,found,opBody is,adv,same,room⟩)
-    · obtain ⟨none,adv,room,⟨g,found,sig⟩,less,deep⟩ := callStack (fun l view hit => clear l view (by simp [touched,hit])) ok
-      exact .inl ⟨dst,i,args,ghosts,g,rfl,found,sig,none,adv,room,less,deep⟩
+    · split at ok
+      · rename_i out is
+        unfold emit at ok
+        split at ok <;> try contradiction
+        cases ok
+        exact .inr (.inl ⟨dst,i,args,ghosts,g',rfl,found,(outputBody is).1,rfl,rfl,rfl⟩)
+      · obtain ⟨none,adv,room,⟨g,found,sig⟩,less,deep⟩ := callStack (fun l view hit => clear l view (by simp [touched,hit])) ok
+        exact .inl ⟨dst,i,args,ghosts,g,rfl,found,sig,none,adv,room,less,deep⟩
   · rename_i arg
     have go : ∀ {m v}, (∀ i ∈ s.live.views, m.locals[i]? = s.live.store.locals[i]?) → answer p s m v = .ok d → d.advice = {} ∧
       ((s.saved = [] ∧ (∃ v, d.result = some v) ∧ d.data.tags = s.tags ∧ d.data.room = s.room) ∨
@@ -485,6 +491,8 @@ theorem deepest (both : Synced b c s) (room : spent machine b c = false)
         obtain ⟨g',_,bad⟩ := bad
         split at bad
         · exact absurd bad serveLimit
+        split at bad
+        · unfold emit at bad; split at bad <;> cases bad
         obtain ⟨none,g,fn,sig⟩ := callLimit bad
         obtain ⟨code,body⟩ := hasBody sig
         have full : c.saved.length + 1 ≥ b.depth := by simp only [State.depth] at height; omega

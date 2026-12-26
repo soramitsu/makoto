@@ -315,7 +315,7 @@ theorem enters (law : Lends r needs) (all : ∀ (i : Nat) g, p.fns[i]? = some g 
     obtain ⟨_,_,some,_⟩ := nativeParts nat
     rw [is] at some; cases some
   have go : reach p s dst i args ghosts = call p s dst i args ghosts := by
-    simp only [reach,fn,must,Bind.bind,Except.bind,is]
+    simp only [reach,fn,must,Bind.bind,Except.bind,is,output,body,Bool.true_or,if_true]
   rw [go]
   obtain ⟨good',⟨bad,none⟩ | ⟨child,up,eq,free,here',index,m',here2,held,fixed,L',long',waits⟩⟩ :=
     calls law all (functionParts good).2.1 here m fn body ok quiet (side g fn)
@@ -349,6 +349,16 @@ theorem enters (law : Lends r needs) (all : ∀ (i : Nat) g, p.fns[i]? = some g 
       rw [same.1,same.2.1,same.2.2]
       exact below
   exact ⟨inv'.shape,.inl ⟨by rw [move],rfl,inv'⟩⟩
+
+theorem readyEvent {out : Output} (m : Models p f st s.live.store) (ok : readyOutput f st out = true) :
+    ∃ event, out.event s.live.store = some event ∧ emit s out = .ok {data := s} := by
+  cases out with
+  | literal bs => exact ⟨_,rfl,rfl⟩
+  | scalar ty l =>
+    simp only [readyOutput,Bool.and_eq_true,Option.any_eq_true] at ok
+    obtain ⟨_,⟨d,decl,_⟩,ready⟩ := ok
+    obtain ⟨v,_,got,_⟩ := fromRoot m decl ready
+    exact ⟨.inr (ty,v),by simp [Output.event,got],by simp [emit,Output.event,got]⟩
 
 theorem statement (law : Lends r needs)
     (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.body.isSome = true → function r p g = true)
@@ -386,7 +396,29 @@ theorem statement (law : Lends r needs)
     | Fn i =>
       simp only [action,Option.map_eq_some_iff] at ok
       obtain ⟨u,ok,rfl⟩ := ok
-      exact enters law all below both here good m long top found room quiet ok (fine.1 u rfl) fun g fn => side _ _ _ _ g rfl fn
+      simp only [atomic] at ok
+      cases is : printSite p dst i args ghosts with
+      | none =>
+        rw [is] at ok
+        exact enters law all below both here good m long top found room quiet ok (fine.1 u rfl) fun g fn => side _ _ _ _ g rfl fn
+      | some out =>
+        rw [is] at ok
+        dsimp only at ok
+        split at ok <;> try contradiction
+        rename_i ready
+        cases ok
+        obtain ⟨_,_,sent⟩ := readyEvent (s := s) m ready
+        simp only [printSite,Option.bind_eq_some_iff] at is
+        obtain ⟨g,fn,printed⟩ := is
+        obtain ⟨body,native⟩ := outputBody printed
+        have go : reach p s dst i args ghosts = .ok (lifted s {data := s.live.store}) := by
+          simp only [reach,fn,must,Bind.bind,Except.bind,native,printed,sent]; rfl
+        rw [performCall here quiet,go]
+        refine continues (d := {data := s.live.store}) below here good (k' := .block next::k)
+          (n := c.ticks+1) (w := false) ?_ rfl m long (fine.1 st rfl)
+        rw [fetched' top found room rfl]
+        simp only [plan,invoke,fn,body]
+        exact ⟨rfl,rfl⟩
   case Return arg => exact returns below both here good m long top found room quiet ok
   all_goals try simp only [action,Option.bind_eq_bind,Option.bind_eq_some_iff,guarded,Option.pure_def,
     Option.some.injEq,Prod.exists] at ok

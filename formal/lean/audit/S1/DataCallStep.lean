@@ -200,6 +200,11 @@ theorem wholeFlat {o : Out} (ok : action r p f code st = some o) (inside : l ∈
     cases callee
     simp only [Option.mem_toList] at inside
     subst inside
+    have no : ∀ i, printSite p (some l) i args ghosts = none := by
+      intro i
+      simp only [printSite]
+      cases p.fns[i]? <;> simp [output]
+    simp only [no] at ok
     simp only [callee,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
     obtain ⟨_,⟨_,_,_,_,_,_,ok⟩,_⟩ := ok
     obtain ⟨_,_,bound⟩ := delivered ok
