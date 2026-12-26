@@ -2,7 +2,7 @@ import DataGoalReturn
 import DataCallPlaces
 
 /-! Rules for call arguments without extra proof obligations. These cover values,
-    place loans that need no comparison of indices, and fresh byte workspaces. -/
+    place loans that need no comparison of indices, constant byte slices and fresh byte workspaces. -/
 namespace Makoto.S1.Raw.Full.Goal
 open Schema
 set_option autoImplicit false
@@ -28,7 +28,8 @@ theorem otherwiseLend (first : Lawful one) (second : Lawful two) : Lawful (other
     fun ok => second.ok ty own models sig ok far need
 
 /-! Workspaces. Each exclusive argument in this rule is fresh. The ordinary
-    rule still handles place loans separately. Values are read in order. -/
+   rule still handles place loans separately. A constant slice occupies a
+    shared parameter slot but has no origin in the caller's mutable store. -/
 section
 open Static
 variable {p : Program} {f g : Func} {st u : St} {s t : Store} {k : Nat} {args : List Arg}
@@ -38,6 +39,10 @@ def workArg (p : Program) (f g : Func) (ty : Ty) (st : St) : ParamMode → Arg �
     let (a,u) ← Static.operand p f st o
     guard (a = ty)
     return u
+  | .Ref,.Const i => do
+    let xs ← Constant.bytes p i
+    guard (ty = .Slice (.Int .U8) ∧ xs.length ≤ most p (.Int .U8))
+    return st
   | .RefMut,.Scratch n => do
     guard (scratchOK p f g ty n)
     return st
@@ -52,26 +57,35 @@ def workArgs (p : Program) (f g : Func) : St → Nat → List Param → List Arg
   | _,_,_,_ => none
 
 def workspaces : Calls.Rule := fun p f st g args => do
-  guard (g.body.isSome && args.any fun | .Scratch _ => true | _ => false)
+  guard (g.body.isSome && args.any fun | .Scratch _ | .Const _ => true | _ => false)
   workArgs p f g st 0 g.params args
 
 def LocalWork (g : Func) (back : Calls.Targets) : Prop :=
   ∀ j q, (j,q) ∈ back → q = none ∧ ∃ d, g.locals[j]? = some d ∧ d.ty = .Slice (.Int .U8)
 
+def constViews (k : Nat) (qs : List Param) : Calls.Loans :=
+  (Calls.params .Ref k qs).map fun j => (j,none)
+
 theorem workGiven {d : LocalDecl} {m : ParamMode} {a : Arg} (models : Static.Models p f st s)
     (decl : g.locals[k]? = some d) (ok : workArg p f g d.ty st m a = some u) :
-    ∃ v back t, Calls.pass (Calls.elems p g k) s k m a = some (v,[],back,t) ∧ Static.Models p f u t ∧
-      Has p false d.ty v ∧ m ≠ .Ref ∧ back.map (·.1) = (if m = .RefMut then [k] else []) ∧ LocalWork g back := by
+    ∃ v back t, Calls.pass p (Calls.elems p g k) s k m a = some (v,(if m = .Ref then [(k,none)] else []),back,t) ∧ Static.Models p f u t ∧
+      Has p false d.ty v ∧ back.map (·.1) = (if m = .RefMut then [k] else []) ∧ LocalWork g back := by
   cases m <;> cases a <;> simp only [workArg,Option.bind_eq_bind,Option.bind_eq_some_iff,
     Static.guarded,Option.pure_def,Option.some.injEq,Prod.exists,reduceCtorEq] at ok
   case Value.Value =>
     obtain ⟨_,_,read,_,rfl,rfl⟩ := ok
     obtain ⟨v,t,read,ty,models⟩ := operandOk models read
-    exact ⟨v,[],t,by simp [Calls.pass,read],models,ty,by simp,rfl,by simp [LocalWork]⟩
+    exact ⟨v,[],t,by simp [Calls.pass,read],models,ty,rfl,by simp [LocalWork]⟩
+  case Ref.Const i =>
+    obtain ⟨xs,read,_,⟨ty,_⟩,rfl⟩ := ok
+    refine ⟨Constant.value xs,[],s,?_,models,?_,rfl,by simp [LocalWork]⟩
+    · simp [Calls.pass,Calls.elems,decl,ty,Calls.slices,guard,read]
+    · rw [ty]
+      exact Constant.typed read
   case RefMut.Scratch n =>
     obtain ⟨_,allowed,rfl⟩ := ok
     obtain ⟨ty,size,len,_⟩ := (show _ from of_decide_eq_true allowed)
-    refine ⟨Calls.scratchBytes n,[(k,none)],s,?_,models,?_,by simp,rfl,?_⟩
+    refine ⟨Calls.scratchBytes n,[(k,none)],s,?_,models,?_,rfl,?_⟩
     · simp [Calls.pass,size,Calls.elems,decl,ty,Calls.slices,guard]
     · rw [ty]
       refine .slice (by simpa using Nat.lt_of_le_of_lt len mostFits) fun x inside => ?_
@@ -84,23 +98,27 @@ theorem workGiven {d : LocalDecl} {m : ParamMode} {a : Arg} (models : Static.Mod
 
 theorem workLent {qs : List Param} (models : Static.Models p f st s)
     (ok : workArgs p f g st k qs args = some u) :
-    ∃ vs back t, Calls.lend (Calls.elems p g) s k qs args = some (vs,[],back,t) ∧ Static.Models p f u t ∧
-      Calls.params .Ref k qs = [] ∧ back.map (·.1) = Calls.params .RefMut k qs ∧ LocalWork g back ∧
+    ∃ vs back t, Calls.lend p (Calls.elems p g) s k qs args = some (vs,constViews k qs,back,t) ∧ Static.Models p f u t ∧
+      back.map (·.1) = Calls.params .RefMut k qs ∧ LocalWork g back ∧
       ∀ (i : Nat) v d, vs[i]? = some v → g.locals[k+i]? = some d → Has p false d.ty v := by
   induction qs generalizing st s k args with
   | nil =>
     cases args <;> simp only [workArgs,Option.some.injEq,reduceCtorEq] at ok
     subst ok
-    exact ⟨[],[],s,rfl,models,rfl,rfl,by simp [LocalWork],by simp⟩
+    exact ⟨[],[],s,rfl,models,rfl,by simp [LocalWork],by simp⟩
   | cons q qs ih =>
     cases args with
     | nil => simp [workArgs] at ok
     | cons a args =>
       simp only [workArgs,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
       obtain ⟨d,decl,z,one,rest⟩ := ok
-      obtain ⟨v,x,t,first,models,good,mode,keys,local1⟩ := workGiven models decl one
-      obtain ⟨vs,xs,w,more,models,refs,keys',local2,types⟩ := ih models rest
-      refine ⟨v::vs,x++xs,w,by simp [Calls.lend,first,more],models,by simp [Calls.params,mode,refs],?_,?_,?_⟩
+      obtain ⟨v,x,t,first,models,good,keys,local1⟩ := workGiven models decl one
+      obtain ⟨vs,xs,w,more,models,keys',local2,types⟩ := ih models rest
+      refine ⟨v::vs,x++xs,w,?_,models,?_,?_,?_⟩
+      · simp only [Calls.lend,first,more,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+        unfold constViews
+        rw [Calls.params]
+        split <;> rfl
       · simp only [List.map_append,keys,keys',Calls.params]
         split <;> rfl
       · intro j q here
@@ -148,8 +166,9 @@ theorem workspacesLend : Lawful workspaces where
     intro p f g st u s args ty _ models _ ok _ _
     simp only [workspaces,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
     obtain ⟨_,_,ok⟩ := ok
-    obtain ⟨vs,back,t,given,models,refs,keys,local',types⟩ := workLent models ok
-    exact ⟨vs,[],back,t,given,by simp [Calls.steady],refs.symm,keys,
+    obtain ⟨vs,back,t,given,models,keys,local',types⟩ := workLent models ok
+    exact ⟨vs,constViews 0 g.params,back,t,given,by simp [Calls.steady,constViews],
+      by simp [constViews,Calls.viewsOf,Function.comp_def],keys,
       fun i v d here decl => types i v d here (by simpa using decl),
       Static.shaped ty models,fun _ returns => ⟨t,workRestored local' returns,models,fun _ _ _ _ => .refl⟩⟩
 

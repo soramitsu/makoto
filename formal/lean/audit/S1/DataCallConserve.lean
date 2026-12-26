@@ -294,7 +294,7 @@ theorem scratchFree (n : Nat) : (scratchBytes n).owners = [] := by
   have eq := List.eq_of_mem_replicate h
   simp [eq,number,Value.owners,Kind.owns]
 
-theorem passed {m : ParamMode} {arg : Arg} (ok : pass slice s k m arg = some (v,looks,back,t)) :
+theorem passed {p : Program} {m : ParamMode} {arg : Arg} (ok : pass p slice s k m arg = some (v,looks,back,t)) :
     (∀ l, l ∉ claimed arg → Same l s t) ∧ t.retired = s.retired ∧ (∀ e ∈ looks, e.1 = k) ∧
     ∀ a, t.inventory.count a + (if looks.isEmpty then v.owners.count a else 0) = s.inventory.count a := by
   unfold pass at ok
@@ -305,6 +305,8 @@ theorem passed {m : ParamMode} {arg : Arg} (ok : pass slice s k m arg = some (v,
     exact ⟨fun l h => operandSame h read,(operandCount 0 read).2,by simp,
       fun a => by simpa using (operandCount a read).1⟩
   · obtain ⟨_,_,rfl,rfl,rfl,rfl⟩ := ok
+    exact ⟨fun l _ => .refl,rfl,by simp,by simp⟩
+  · obtain ⟨_,_,_,_,rfl,rfl,rfl,rfl⟩ := ok
     exact ⟨fun l _ => .refl,rfl,by simp,by simp⟩
   · obtain ⟨_,_,got,rfl,rfl,rfl,rfl⟩ := ok
     exact ⟨fun l h => takeSame (by simpa [claimed] using h) got,(takeCount 0 got).2,by simp,
@@ -324,7 +326,7 @@ theorem seenDrop {more : List Nat} (low : ∀ j ∈ more, j < n) :
     have : n ∉ more := fun h => Nat.lt_irrefl _ (low n h)
     simp [this]
 
-theorem lent {qs : List Param} {args : List Arg} (ok : lend e s k qs args = some (vs,looks,back,t)) :
+theorem lent {p : Program} {qs : List Param} {args : List Arg} (ok : lend p e s k qs args = some (vs,looks,back,t)) :
     (∀ l, l ∉ args.flatMap claimed → Same l s t) ∧ t.retired = s.retired ∧ (∀ e ∈ looks, k ≤ e.1) ∧
     ∀ a, t.inventory.count a + (seen (looks.map (·.1)) k vs).count a = s.inventory.count a := by
   induction qs generalizing s k args vs looks back with
@@ -532,7 +534,7 @@ theorem callKept {dst : Option Nat} {i : Nat} {args : List Arg} {ghosts : List S
       (by
         cases h : m.live.views with
         | nil =>
-          have : ∀ {s : Store} {k qs args vs looks back t}, lend (elems p g) s k qs args = some (vs,looks,back,t) →
+          have : ∀ {s : Store} {k qs args vs looks back t}, lend p (elems p g) s k qs args = some (vs,looks,back,t) →
               t.locals.length = s.locals.length := by
             intro s k qs args vs looks back t ok
             obtain ⟨big,far⟩ := outside (args.flatMap claimed)

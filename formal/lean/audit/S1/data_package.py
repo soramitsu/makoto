@@ -17,7 +17,7 @@ MODULES = ("DataPackage", "DataCertBounds", "DataPackageBounds", "DataCertBoundC
            "DataLawRoutes", "DataPackageLaws", "DataLawCases", "DataGuarded", "DataGuardedCases", "OctetReader",
            "OctetComplete", "EscapeComplete", "DataWorkspaceModel", "DataExampleGoals", "DataLemmaQuestions",
            "DataSpecQuestions", "DataScalarExamples", "DataExampleFiles", "ReaderExamples", "EscapeExamples",
-           "DataExampleTranscript", "TransferKernel", "DataBoxOracle", "DataBoxOracleStep",
+           "DataExampleTranscript", "TransferKernel", "DataConst", "DataConstCases", "DataBoxOracle", "DataBoxOracleStep",
            "DataBoxOracleRun", "DataBoxOracleEntry", "DataBoxOracleOwners")
 SPACE = "Makoto.S1.Raw.Full.Goal."
 TARGETS = ("Package.correct", "Package.boundsCorrect", "Package.filesCorrect", "Cert.Steps.packageCorrect",
@@ -59,6 +59,8 @@ def sources():
 
 def audit():
     targets = [SPACE + t for t in TARGETS]
+    targets.extend("Makoto.S1.Raw.Full.Constant." + name
+                   for name in ("limits", "typed", "live", "owners", "Cases.accepted", "Cases.refused", "Cases.loan"))
     targets.extend("Makoto.S1.Raw.Full.BoxOracle." + name
                    for name in ("drawn", "lawful", "checked", "progresses", "safety", "fromBytes", "owners"))
     targets.extend("Makoto.S1.Raw.Full.Calls.Example." + name
@@ -69,7 +71,7 @@ def audit():
                            "DataLemmaDigitsModel", "DataGuardedCases", "EscapeComplete",
                            "DataExampleGoals", "DataLemmaQuestions", "DataSpecQuestions",
                            "DataExampleFiles", "ReaderExamples", "EscapeExamples", "DataExampleTranscript",
-                           "TransferKernel", "DataBoxOracleOwners"])
+                           "TransferKernel", "DataBoxOracleOwners", "DataConstCases"])
 
 
 def literal(text, name):

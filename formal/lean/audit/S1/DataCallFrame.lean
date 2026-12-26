@@ -1,4 +1,5 @@
 import DataCallHeap
+import DataConst
 
 /-! Calls of functions with bodies and of operations on vectors. The engine
     state is a stack of activations, each with its own store. A call reads its
@@ -111,7 +112,9 @@ def slices (p : Program) : Nat → Ty → Bool
 /-- The parameters of a function whose loans are of elements. -/
 def elems (p : Program) (g : Func) (k : Nat) : Bool := (g.locals[k]?).any fun d => slices p 64 d.ty
 
-abbrev Loans := List (Nat × Place)
+/-- A shared parameter borrows a caller place or an immutable slice from
+    the constant table. Both kinds remain shared throughout the call. -/
+abbrev Loans := List (Nat × Option Place)
 
 def scratchSize (n : Nat) : Bool := decide (0 < n ∧ n ≤ 64 * 1024 * 1024)
 
@@ -120,11 +123,15 @@ def scratchBytes (n : Nat) : Value := .node .array (List.replicate n (number 0 .
 /-- One argument, for parameter `k`: its value, the shared loan, the exclusive
     loan, and the store of the caller afterwards. `slice` tells whether the
     parameter is a slice. Then a loan is one of elements. -/
-def pass (slice : Bool) (s : Store) (k : Nat) : ParamMode → Arg → Option (Value × Loans × Targets × Store)
+def pass (p : Program) (slice : Bool) (s : Store) (k : Nat) : ParamMode → Arg → Option (Value × Loans × Targets × Store)
   | .Value,.Value o => do
     let (v,t) ← readOperand s o
     return (v,[],[],t)
-  | .Ref,.Shared q => do return (← view s q slice,[(k,q)],[],s)
+  | .Ref,.Shared q => do return (← view s q slice,[(k,some q)],[],s)
+  | .Ref,.Const i => do
+    guard slice
+    let xs ← Constant.bytes p i
+    return (Constant.value xs,[(k,none)],[],s)
   | .RefMut,.Mut q => do
     let (v,t) ← take s q slice
     return (v,[],[(k,some q)],t)
@@ -133,11 +140,11 @@ def pass (slice : Bool) (s : Store) (k : Nat) : ParamMode → Arg → Option (Va
     return (scratchBytes n,[],[(k,none)],s)
   | _,_ => none
 
-def lend (e : Nat → Bool) : Store → Nat → List Param → List Arg → Option (List Value × Loans × Targets × Store)
+def lend (p : Program) (e : Nat → Bool) : Store → Nat → List Param → List Arg → Option (List Value × Loans × Targets × Store)
   | s,_,[],[] => some ([],[],[],s)
   | s,k,q::qs,a::as => do
-    let (v,x,y,t) ← pass (e k) s k q.mode a
-    let (vs,xs,ys,u) ← lend e t (k+1) qs as
+    let (v,x,y,t) ← pass p (e k) s k q.mode a
+    let (vs,xs,ys,u) ← lend p e t (k+1) qs as
     return (v::vs,x++xs,y++ys,u)
   | _,_,_,_ => none
 
@@ -151,16 +158,19 @@ def framed (g : Func) : Bool :=
 def signature (g : Func) : Bool := g.body.isSome && framed g
 
 /-- A shared loan must still see the same value after the later arguments. A
-    later argument that moved or lent a part of it leaves a hole there. -/
+    later argument that moved or lent a part of it leaves a hole there.
+    An immutable constant has no caller place that could change. -/
 def steady (e : Nat → Bool) (s : Store) (vs : List Value) (looks : Loans) : Bool :=
-  looks.all fun (k,q) => decide (view s q (e k) = vs[k]?)
+  looks.all fun (k,q) => match q with
+    | some r => decide (view s r (e k) = vs[k]?)
+    | none => true
 
 /-- Arguments first, then the depth limit, as in production. -/
 def call (p : Program) (s : State) (dst : Option Nat) (i : Nat) (args : List Arg)
     (ghosts : List Spec) : X Change := do
   let g ← must p.fns[i]?
   require (signature g && ghosts.isEmpty)
-  let (vs,looks,back,t) ← must (lend (elems p g) s.live.store 0 g.params args)
+  let (vs,looks,back,t) ← must (lend p (elems p g) s.live.store 0 g.params args)
   require (steady (elems p g) t vs looks)
   require (decide (0 < s.room)) .limit
   let fresh : Store := ⟨vs ++ List.replicate (g.locals.length - vs.length) empty,[],[]⟩
@@ -217,7 +227,7 @@ def answer (p : Program) (s : State) (t : Store) (v : Value) : X Change :=
 def serve (p : Program) (s : State) (op : HeapOp) (g : Func) (dst : Option Nat) (i : Nat) (args : List Arg)
     (ghosts : List Spec) : X Change := do
   require (framed g && ghosts.isEmpty)
-  let (vs,looks,back,t) ← must (lend (elems p g) s.live.store 0 g.params args)
+  let (vs,looks,back,t) ← must (lend p (elems p g) s.live.store 0 g.params args)
   require (steady (elems p g) t vs looks)
   let (ws,dead,v) ← must (operate op vs)
   require (looks.all fun (k,_) => decide (ws[k]? = vs[k]?))

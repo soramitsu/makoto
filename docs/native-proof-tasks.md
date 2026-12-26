@@ -17955,6 +17955,36 @@ bodies with 205 questions. The two port test callers require
 refinements, sharing and task execution. The separate console plus reader
 run remains at 44/44 bodies and 433/433 questions.
 
+### Constant byte slices in the Windows echo tests (2026-12-26)
+
+Repeat the [release, reader and archive comparisons](../formal/lean/audit/S1/real_goals.md)
+with `--declarations --print-controls`. Run `data_package.py` in a fresh
+proof directory, then use its compiled modules to inspect the released Core.
+
+```sh
+audit=formal/lean/audit/S1
+LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
+  --run "$audit/ConstantInputs.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+The [constant decoder](../formal/lean/audit/S1/DataConst.lean) supports
+literal U8 arrays borrowed as immutable byte slices. The kernel checked
+three valid arrays and refused 13 malformed cases. The execution test
+checked 21 arguments in order, 20 parser results including the empty
+array, seven negative controls and a loan combining a constant and a
+caller place. The general call rule still separates those two sources.
+
+All 15 Core and Ofuda identities and prior matches were preserved. The
+two new matching bodies are `main::parses_ports` and `echo::port_boundaries`.
+They add six assertions for **54/74 bodies and 648/847 questions**,
+including 253 declaration questions. This compares the statements.
+Executing the parser does not prove those assertions. Console plus reader
+remains 433/433 and the seven acceptance programs, SHA-2 and pinned
+Norito remain 3,788/3,788. The 941 synthetic packages still agree on
+28,491 obligations in 4,976 functions. The 20 remaining refused bodies
+have 199 questions. They include host reads and writes, file handles,
+provider operations, sharing, tasks and refinement checks.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

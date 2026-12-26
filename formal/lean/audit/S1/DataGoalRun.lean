@@ -132,7 +132,7 @@ structure Logic (p : Program) (f : Func) (Q : Store → Value → Prop) where
       ∀ n' c', Next tot n' n → c'.live.stack = .block next::k → G n' c' t) → G n c s
   call : ∀ {n c s w next k dst i site span g} {args : List Arg}, c.live.stack = .block w::k →
     machine.fetch w = some (⟨.Call dst (.Fn i) args [],site,span⟩,next) → p.fns[i]? = some g → g.body.isSome = true → may i →
-    (∀ vs looks back t, Calls.lend (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Requires p g vs ∧
+    (∀ vs looks back t, Calls.lend p (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Requires p g vs ∧
       (tot = true → g.mayDiverge = false ∧ (g = f → low vs)) ∧ ∀ v r u, Static.Has p false g.ret v → Complete p g r → Spans p g vs r → Promises p g vs r v →
         Delivered back t r dst v u → typed p f u = true → ∀ n' c', Next tot n' n → c'.live.stack = .block next::k → G n' c' u) → G n c s
 

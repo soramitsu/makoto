@@ -31,7 +31,7 @@ def sources():
 def parents():
     """The prelude and the older modules that the proof imports."""
     new, old = sources(), static.sources()
-    calls = {p.stem:p.read_text() for kind in ("DataCall*","DataGhost*","Heap*") for p in HERE.glob(kind+".lean")}
+    calls = {p.stem:p.read_text() for kind in ("DataCall*","DataConst","DataGhost*","Heap*") for p in HERE.glob(kind+".lean")}
     known = {**static.parents(),**old,**calls,**new,"Makoto.Prelude":(ROOT/PRELUDE).read_text(),"Makoto.V2":(ROOT/LISTS).read_text()}
     used = machine.closure(known,MODULES)
     return {name:text for name,text in used.items() if name not in new}

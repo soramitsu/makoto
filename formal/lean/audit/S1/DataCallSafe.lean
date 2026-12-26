@@ -361,7 +361,7 @@ theorem fromBytes {code : Block} (read : decode bytes = some p) (law : Lends r n
 
 theorem lendValues {e : Nat → Bool} {k : Nat} {as : List Arg} {os : List Operand} {qs : List Param} {s : Store} (read : operandsOf as = some os)
     (modes : ∀ q ∈ qs, q.mode = .Value) (len : qs.length = os.length) :
-    lend e s k qs as = (readAll s os).map fun (vs,t) => (vs,[],[],t) := by
+    lend p e s k qs as = (readAll s os).map fun (vs,t) => (vs,[],[],t) := by
   induction qs generalizing s k as os with
   | nil =>
     obtain rfl := List.length_eq_zero_iff.mp len.symm

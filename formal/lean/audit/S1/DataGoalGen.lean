@@ -779,6 +779,11 @@ def scratchOK (g : Func) (ty : Ty) (n : Nat) : Bool :=
     g.body.isSome = true ∧ g.intrinsic.isNone = true ∧
     (.Alloc ∈ f.effects ∨ (.Io ∈ f.effects ∧ wide p = false)))
 
+/-- A shared constant is the array literal from the constant table.
+    It contributes no local, and has no write-back destination. -/
+def constantTerm (xs : List Nat) : Term :=
+  .node (.Array (.Int .U8) xs.length) .list (chain (xs.map fun b : Nat => .int b))
+
 /-- The value that parameter `k` of `g` gets. -/
 def passes (σ : Sym) (g : Func) (k : Nat) : ParamMode → Arg → Option Term
   | .Value,.Value o => do
@@ -788,6 +793,11 @@ def passes (σ : Sym) (g : Func) (k : Nat) : ParamMode → Arg → Option Term
     let (ty,t) ← place p f σ r
     guard ((g.locals[k]?).any fun d => lends p ty d.ty)
     return t
+  | .Ref,.Const i => do
+    let d ← g.locals[k]?
+    let xs ← Constant.bytes p i
+    guard (d.ty = .Slice (.Int .U8) ∧ xs.length ≤ most p (.Int .U8))
+    return constantTerm xs
   | .RefMut,.Scratch n => do
     let d ← g.locals[k]?
     guard (scratchOK p f g d.ty n)

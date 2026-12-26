@@ -246,6 +246,16 @@ throughout. A value argument may move out of a local before a later reference is
 taken. `lentSees` proves that the terms, which all come from the state before
 the call, still denote the values that the parameters get.
 
+A shared byte slice can also come from a [Core constant](DataConst.lean).
+The declaration and initializer must agree on the U8 array type and
+length. Each literal must be a canonical decimal byte. The call rule
+checks the slice length limit even for a constant. The slice contributes
+a shared parameter and no caller location, live owner or writeback.
+[The goal translation](DataGoalCall.lean) relates the resulting list of
+bytes to its symbolic term. This rule accepts value arguments and fresh
+scratch arguments alongside constants. The rule for loans of caller
+places remains separate.
+
 An exclusive reference gives the callee the value at its place, and the place
 gets the final value back. The caller knows this value only through the
 postcondition. It is a new variable with the type of the parameter, and an array
@@ -370,7 +380,7 @@ comparison below.
   functions. A call may drop the result only if its type is `Unit`.
 * `Call` of the five console output operations or `read_byte` in
   [Programs with calls](#programs-with-calls), and calls with
-  [fresh byte workspaces](scratch.md).
+  [fresh byte workspaces](scratch.md) or read-only byte array constants.
 * Contracts: `requires`, `ensures`, `decreases`, `invariant` and `mayDiverge`.
   Clauses use locals, `result`, `old`, literals of all types above, bounds of
   integer types, arithmetic, comparisons, connectives, conditional expressions,
@@ -382,7 +392,7 @@ comparison below.
 `goals` answers `none` for everything else:
 
 * calls in which another argument or an index names the local of an exclusive
-  reference, calls with loaned constants or ghost arguments, calls of functions
+  reference, other constant loans, ghost arguments, calls of functions
   without a body except those console calls and `read_byte`, `RangeCheck`, `Spawn`, `WithLock`,
   ghost statements outside the forms above, `Coerce`, other uses of `Bytes`,
   range projections and so parts of a slice;

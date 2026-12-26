@@ -273,9 +273,20 @@ theorem lentKind {s : Ty} {d : LocalDecl} {k : Nat} (ok : lends p ty s = true) (
     | Refined i => exact absurd (ok ▸ slice) (no i)
     | _ => exact .inr ⟨by simp [Calls.elems,decl,slice,Calls.slices],by rw [← slice]; exact ok⟩
 
+/-- The constant term has exactly the value lent by the call machine. -/
+theorem constantVal (xs : List Nat) :
+    (constantTerm xs).val p ρ = image (Constant.value xs) := by
+  simp [constantTerm,chainVal,Constant.value,image,number,label,List.map_map,Function.comp_def]
+
+theorem constantLow (xs : List Nat) : (constantTerm xs).low n = true := by
+  change (chain (xs.map fun b : Nat => Term.int b)).low n = true
+  induction xs with
+  | nil => rfl
+  | cons b xs ih => exact ih
+
 /-- The value that one parameter gets. The store of the caller keeps its terms. -/
 theorem passSees {m : ParamMode} {q : Arg} {k : Nat} {x : Calls.Loans} {y : Calls.Targets} (h : Firm p f ρ σ.cur t)
-    (known : passes p f σ g k m q = some a) (given : Calls.pass (Calls.elems p g k) t k m q = some (v,x,y,u)) :
+    (known : passes p f σ g k m q = some a) (given : Calls.pass p (Calls.elems p g k) t k m q = some (v,x,y,u)) :
     Sees (a.val p ρ) v ∧ v.live = true ∧ Firm p f ρ σ.cur u ∧ y = muts k [q] ∧
       (∀ d t, g.locals[k]? = some d → d.ty = .Slice t → v.children.length ≤ most p t ∧
         (a.val p ρ).children.length = v.children.length) ∧
@@ -311,6 +322,18 @@ theorem passSees {m : ParamMode} {q : Arg} {k : Nat} {x : Calls.Loans} {y : Call
     obtain ⟨_,_,read,rfl,_,rfl,rfl⟩ := given
     obtain ⟨seen,live⟩ := readSees h.sim known .refl read
     exact ⟨seen,live,h.read read,rfl,fun d t decl eq => by simp [decl,eq,stored] at plain,by simp [muts]⟩
+  case Ref.Const i =>
+    simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq] at known
+    obtain ⟨d,decl,xs,read,_,⟨ty,len⟩,rfl⟩ := known
+    simp only [Calls.pass,read,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,
+      Prod.mk.injEq] at given
+    obtain ⟨_,_,_,rfl,rfl,_,rfl,rfl⟩ := given
+    rw [constantVal]
+    refine ⟨imageSees (Constant.typed read),Constant.live _,h,rfl,?_,by simp [muts]⟩
+    intro d' t decl' eq
+    rw [decl] at decl'; cases decl'
+    rw [ty] at eq; cases eq
+    simpa [Constant.value,image,label,Value.children] using len
   case Ref.Shared r =>
     simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq] at known
     obtain ⟨⟨ty,b⟩,known,_,any,rfl⟩ := known
@@ -403,7 +426,7 @@ theorem mutsNear {x : Nat × Option Place} {q : Arg} {k : Nat} (inside : x ∈ m
 
 /-- The terms of the arguments denote the values that the parameters get. -/
 theorem lentSees {k : Nat} {qs : List Param} {looks : Calls.Loans} {back : Calls.Targets} (h : Firm p f ρ σ.cur t)
-    (known : passed p f σ g k qs args = some ts) (given : Calls.lend (Calls.elems p g) t k qs args = some (vs,looks,back,u)) :
+    (known : passed p f σ g k qs args = some ts) (given : Calls.lend p (Calls.elems p g) t k qs args = some (vs,looks,back,u)) :
     ts.length = vs.length ∧ (∀ (i : Nat) a v, ts[i]? = some a → vs[i]? = some v → Sees (a.val p ρ) v) ∧
       (∀ v ∈ vs, v.live = true) ∧ Firm p f ρ σ.cur u ∧ back = muts k args ∧
       (∀ (i : Nat) a v d t, ts[i]? = some a → vs[i]? = some v → g.locals[k+i]? = some d → d.ty = .Slice t →
@@ -469,6 +492,10 @@ theorem passedLow {k : Nat} {qs : List Param} (old : σ.low n = true) (known : p
         case Value.Value =>
           simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at one
           obtain ⟨_,_,one⟩ := one; exact operandLow old one
+        case Ref.Const =>
+          simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at one
+          obtain ⟨_,_,_,_,_,_,rfl⟩ := one
+          exact constantLow _
         case RefMut.Scratch =>
           simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at one
           obtain ⟨_,_,_,_,rfl⟩ := one
@@ -890,7 +917,7 @@ theorem repliedTo {out : Out} {looks : Calls.Loans} {back : Calls.Targets} (h : 
     ∃ ts asks down τ, passed p f σ g 0 g.params args = some ts ∧
       demands p ⟨ts.map some,ts.map some,none,[]⟩ σ site g.requires = some asks ∧
       falling p f entry site σ g (ts.map some) = some down ∧ out.goals = asks ++ down ∧ out.next = some τ ∧ out.exits = [] ∧
-      ∀ vs t v r u, Calls.lend (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Static.Has p false g.ret v →
+      ∀ vs t v r u, Calls.lend p (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Static.Has p false g.ret v →
         Complete p g r → Spans p g vs r → Promises p g vs r v → Delivered back t r dst v u → typed p f u = true →
         ∃ ρ', Agree n ρ ρ' ∧ Holds p f ℓ ρ' τ u := by
   simp only [replyTo,Option.bind_eq_bind,Option.bind_some,Option.bind_eq_some_iff,Static.guarded,Bool.and_eq_true,Bool.or_eq_true,
@@ -1085,7 +1112,7 @@ theorem replied {out : Out} {looks : Calls.Loans} {back : Calls.Targets} (h : Ho
     ∃ ts asks down τ, passed p f σ g 0 g.params args = some ts ∧
       demands p ⟨ts.map some,ts.map some,none,[]⟩ σ site g.requires = some asks ∧
       falling p f entry site σ g (ts.map some) = some down ∧ out.goals = asks ++ down ∧ out.next = some τ ∧ out.exits = [] ∧
-      ∀ vs t v r u, Calls.lend (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Static.Has p false g.ret v →
+      ∀ vs t v r u, Calls.lend p (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Static.Has p false g.ret v →
         Complete p g r → Spans p g vs r → Promises p g vs r v → Delivered back t r dst v u → typed p f u = true →
         ∃ ρ', Agree n ρ ρ' ∧ Holds p f ℓ ρ' τ u := by
   simp only [reply,fn,Option.bind_eq_bind,Option.bind_some,Option.bind_eq_some_iff,Static.guarded] at ok
@@ -1119,7 +1146,7 @@ theorem called (finite : L.tot = true → f.mayDiverge = false) (falls : ∀ vs,
     obtain ⟨_,_,_,rfl,reply'⟩ := ok
     obtain ⟨_,_,_,_,_,τ,_,_,_,_,next',_,rest⟩ := repliedTo (looks := []) (back := []) h old reply'
     refine L.input top found read fun b t typedByte stored shape n' c' step at' => ?_
-    have given : Calls.lend (Calls.elems p g) s 0 g.params [] = some ([],[],[],s) := by rw [ps]; rfl
+    have given : Calls.lend p (Calls.elems p g) s 0 g.params [] = some ([],[],[],s) := by rw [ps]; rfl
     have complete : Complete p g s := by simp [Complete,locals]
     have spans : Spans p g [] s := by simp [Spans]
     have promises : Promises p g [] s (Calls.byteValue b) := by simp [Promises,Post,post]

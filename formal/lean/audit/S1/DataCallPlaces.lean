@@ -488,10 +488,10 @@ theorem operandFrame {e : Bool} (ok : readOperand s o = some (v,t)) (shown : ∀
 theorem lentPlace (models : Models p f st s) (ok : lendAt p f pre st k m ty a = some (xs,u))
     (shown : ∀ x ∈ tasks (sliced p ty) a, Shown b s x)
     (types : ∀ q t a', spot p f pre q = some a' → Suits p a' t → pre.ready q = true → Has p false t (glance b q (sliced p t))) :
-    ∃ v looks back t, pass (sliced p ty) s k m a = some (v,looks,back,t) ∧ Models p f u t ∧ Has p false ty v ∧
+    ∃ v looks back t, pass p (sliced p ty) s k m a = some (v,looks,back,t) ∧ Models p f u t ∧ Has p false ty v ∧
       looks.map (·.1) = (if m = .Ref then [k] else []) ∧ back.map (·.1) = (if m = .RefMut then [k] else []) ∧
       back = xs.map (fun x => (x.1,some x.2.1)) ∧ Frame b (tasks (sliced p ty) a) s t ∧
-      (∀ j q, (j,q) ∈ looks → j = k ∧ (q,false,sliced p ty) ∈ tasks (sliced p ty) a ∧
+      (∀ j loan, (j,loan) ∈ looks → ∃ q, loan = some q ∧ j = k ∧ (q,false,sliced p ty) ∈ tasks (sliced p ty) a ∧
         Sees t q (sliced p ty) (zone b q (sliced p ty)) v) ∧
       (∀ j q t', (j,q,t') ∈ xs → t' = ty ∧ j = k ∧ (q,true,sliced p ty) ∈ tasks (sliced p ty) a ∧
         (∃ a', spot p f pre q = some a' ∧ Suits p a' ty) ∧
@@ -509,11 +509,11 @@ theorem lentPlace (models : Models p f st s) (ok : lendAt p f pre st k m ty a = 
     obtain ⟨a',place,_,⟨rfl,safe,suit⟩,rfl,rfl⟩ := ok
     have good := types q ty a' place (suited suit) safe
     have sees := shown (q,false,sliced p ty) (by simp [tasks])
-    refine ⟨_,[(k,q)],[],s,by simp only [pass,viewsAt sees (hasLive good)]; rfl,models,good,by simp,by simp,rfl,.refl,?_,by simp⟩
+    refine ⟨_,[(k,some q)],[],s,by simp only [pass,viewsAt sees (hasLive good)]; rfl,models,good,by simp,by simp,rfl,.refl,?_,by simp⟩
     intro j q' inside
     simp only [List.mem_singleton,Prod.mk.injEq] at inside
     obtain ⟨rfl,rfl⟩ := inside
-    exact ⟨rfl,by simp [tasks],sees⟩
+    exact ⟨q,rfl,rfl,by simp [tasks],sees⟩
   | Mut q =>
     simp only [lendAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
       Prod.mk.injEq] at ok
@@ -535,11 +535,11 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
     (types : ∀ q t a', spot p f pre q = some a' → Suits p a' t → pre.ready q = true → Has p false t (glance b q (sliced p t)))
     (free : ∀ x ∈ tasksOf (elems p h) k as, x.2.1 = true → ∀ y ∈ tasksOf (elems p h) k as, mentions x.1.localId y.1.proj = false)
     (apart : (tasksOf (elems p h) k as).Pairwise (Clear b)) :
-    ∃ vs looks back t, lend (elems p h) s k qs as = some (vs,looks,back,t) ∧ Models p f u t ∧
+    ∃ vs looks back t, lend p (elems p h) s k qs as = some (vs,looks,back,t) ∧ Models p f u t ∧
       looks.map (·.1) = params .Ref k qs ∧ back.map (·.1) = params .RefMut k qs ∧
       back = xs.map (fun x => (x.1,some x.2.1)) ∧ Frame b (tasksOf (elems p h) k as) s t ∧
       (∀ (i : Nat) v d, vs[i]? = some v → h.locals[k+i]? = some d → Has p false d.ty v) ∧
-      (∀ j q, (j,q) ∈ looks → ∃ i v, j = k+i ∧ vs[i]? = some v ∧ v.live = true ∧
+      (∀ j loan, (j,loan) ∈ looks → ∃ q i v, loan = some q ∧ j = k+i ∧ vs[i]? = some v ∧ v.live = true ∧
         Sees t q (elems p h j) (zone b q (elems p h j)) v) ∧
       (xs.Pairwise fun x y => Clear b (x.2.1,true,sliced p x.2.2) (y.2.1,true,sliced p y.2.2)) ∧
       (∀ j q t', (j,q,t') ∈ xs → (q,true,sliced p t') ∈ tasksOf (elems p h) k as ∧
@@ -583,11 +583,11 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
         | succ i => exact types' i w e (by simpa using here) (by rw [← decl']; congr 1; omega)
       · intro j q' inside
         rcases List.mem_append.mp inside with inside | inside
-        · obtain ⟨rfl,mine,sees⟩ := saw1 j q' inside
+        · obtain ⟨q,rfl,rfl,mine,sees⟩ := saw1 j q' inside
           rw [flag]
-          exact ⟨0,v,rfl,rfl,hasLive good,still _ mine v sees⟩
-        · obtain ⟨i,w,rfl,here,live,sees⟩ := saw2 j q' inside
-          exact ⟨i+1,w,by omega,by simpa using here,live,sees⟩
+          exact ⟨q,0,v,rfl,rfl,rfl,hasLive good,still _ mine v sees⟩
+        · obtain ⟨q,i,w,rfl,rfl,here,live,sees⟩ := saw2 j q' inside
+          exact ⟨q,i+1,w,rfl,by omega,by simpa using here,live,sees⟩
       · rw [List.pairwise_append]
         refine ⟨?_,sep2,?_⟩
         · cases x with
@@ -699,7 +699,7 @@ def Sound (p : Program) (_ g : Func) (s : Store) (args : List Arg) : Prop := Dis
 
 /-- The obligation as a test. -/
 def due (p : Program) (g : Func) (s : Store) (args : List Arg) : Bool :=
-  owed s args && (opOf g).all fun op => (lend (elems p g) s 0 g.params args).all fun x => permits op x.1
+  owed s args && (opOf g).all fun op => (lend p (elems p g) s 0 g.params args).all fun x => permits op x.1
 
 theorem dueIff {g : Func} {args : List Arg} : due p g s args = true ↔ Sound p f g s args := by
   simp only [due,Bool.and_eq_true,owedIff,Sound,Asks,Option.all_eq_true]
@@ -751,7 +751,7 @@ theorem placesLend : Lends places Sound where
     refine ⟨vs,looks,back,t,lent,?_,looks',back',fun i v d here decl => types i v d here (by simpa using decl),
       shaped ty models,?_⟩
     · refine List.all_eq_true.mpr fun ⟨j,q⟩ inside => ?_
-      obtain ⟨i,v,rfl,here,live,sees⟩ := saw j q inside
+      obtain ⟨q,i,v,rfl,rfl,here,live,sees⟩ := saw j q inside
       simp only [decide_eq_true_eq,viewsAt sees live]
       rw [← here,Nat.zero_add]
     · intro outs ⟨keys,fine⟩

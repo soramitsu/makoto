@@ -132,10 +132,10 @@ trusts the cached objects and skips independent kernel replay.
 | Ten console programs plus reader | 44/44 | 265 | 433/433 |
 | Rules v2 gate | 3/4 | 2 | 6/8 |
 | Rules v2 files | 1/3 | 1 | 5/16 |
-| Rules v2 echo | 4/16 | 109 | 153/233 |
+| Rules v2 echo | 6/16 | 115 | 159/233 |
 | Rules v2 crypto | 1/4 | 0 | 17/43 |
 | Rules v2 TLS | 1/5 | 13 | 33/119 |
-| Fifteen Windows releases | 52/74 | 389 | 642/847 |
+| Fifteen Windows releases | 54/74 | 395 | 648/847 |
 | Linked SHA-2 | 25/25 | 395 | 661/661 |
 | Pinned Norito | 153/153 | 2,023 | 2,810/2,810 |
 | Seven programs plus both libraries | 213/213 | 2,610 | 3,788/3,788 |
@@ -153,8 +153,8 @@ The fifteen release archives matched every ordered identity, including
 those for which Lean refused generation. The five rules v2 packages
 contribute 419 questions. All 89 declaration questions matched, including
 six refinement questions on the private structure behind `echo::Stats`.
-Ten executable bodies matched, with 125 questions. The 22 refused bodies
-account for the remaining 205 questions. One is a closure with zero
+Twelve executable bodies matched, with 131 questions. The 20 refused bodies
+account for the remaining 199 questions. One is a closure with zero
 questions, so the body count matters even when the question count agrees.
 All five packages fail the current whole-program static check. Their
 entry observations describe the limits of the Lean fragment. They do
@@ -167,7 +167,11 @@ and `main::credential` in `tls` (environment reads). The report lists
 each refused function with its obligation count. It keeps failures of
 the static check in a separate list. The guarded assertion at site 28
 of `echo::parse_port` accounts for the change from 602 to 642 questions.
-Its two test callers still require borrowed byte-array constants.
+Borrowed byte-array constants add six assertions in `main::parses_ports`
+and `echo::port_boundaries`. The new total is 648. The runtime observer
+checks the 21 arguments in order and the expected parse results for 20
+constants. Ghost assertions are erased during execution. Their comparison
+is a separate check.
 
 Run the input controls using the proof directory produced by
 [data_package.py](data_package.md). These include all byte values,
@@ -179,4 +183,6 @@ export LEAN_PATH=/tmp/s1-package
 for check in ReadInputs ScratchInputs; do
   lean -j1 -s131072 -DwarningAsError=true --run "$audit/$check.lean" /tmp/s1-windows/inputs
 done
+lean -j1 -s131072 -DwarningAsError=true --run "$audit/ConstantInputs.lean" \
+  /tmp/s1-releases/inputs/echo.json
 ```

@@ -380,7 +380,7 @@ def Waits (p : Program) (f g : Func) (L : Nat → Nat) (up : Act) (back : Target
 
 /-- What an operation requires of the values that its arguments give it. -/
 def Asks (p : Program) (g : Func) (s : Store) (args : List Arg) : Prop := ∀ op vs looks back t,
-  opOf g = some op → lend (elems p g) s 0 g.params args = some (vs,looks,back,t) → permits op vs = true
+  opOf g = some op → lend p (elems p g) s 0 g.params args = some (vs,looks,back,t) → permits op vs = true
 
 /-- What a rule for arguments has to show. `needs` is an obligation on the
     store before the call which the checker leaves to a proof. It covers what
@@ -391,14 +391,14 @@ structure Lends (r : Rule) (needs : Program → Func → Func → Store → List
   ok : ∀ {p : Program} {f g : Func} {st u : St} {s : Store} {args : List Arg}, Closed p f → Closed p g →
     Models p f st s → framed g = true → r p f st g args = some u →
     (∀ l ∈ args.flatMap claimed, l ∉ viewsOf f) → needs p f g s args →
-    ∃ vs looks back t, lend (elems p g) s 0 g.params args = some (vs,looks,back,t) ∧ steady (elems p g) t vs looks = true ∧
+    ∃ vs looks back t, lend p (elems p g) s 0 g.params args = some (vs,looks,back,t) ∧ steady (elems p g) t vs looks = true ∧
       looks.map (·.1) = viewsOf g ∧ back.map (·.1) = mutsOf g ∧
       (∀ (i : Nat) v d, vs[i]? = some v → g.locals[i]? = some d → Has p false d.ty v) ∧
       typed p f t = true ∧
       ∀ outs, Returns p g (sizes vs) back outs →
         ∃ w, restore (viewsOf f) outs t = some w ∧ Models p f u w ∧ Fixed p f t w
 
-theorem lendLength {e : Nat → Bool} {looks : Loans} {back : Targets} {args : List Arg} {t : Store} (ok : lend e s k qs args = some (vs,looks,back,t)) :
+theorem lendLength {e : Nat → Bool} {looks : Loans} {back : Targets} {args : List Arg} {t : Store} (ok : lend p e s k qs args = some (vs,looks,back,t)) :
     vs.length = qs.length := by
   induction qs generalizing s k args vs looks back t with
   | nil => cases args <;> simp only [lend,Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok; rw [← ok.1]; rfl

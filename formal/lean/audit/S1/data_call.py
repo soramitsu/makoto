@@ -438,7 +438,7 @@ def exchange(program, seen):
 
 VALUES = Packet(
     driver="data_call.py",
-    modules=tuple("DataCall"+name for name in "Heap Native Frame Conserve Keep Run Check Step Flow Safe Instance Trace".split()),
+    modules=("DataConst",)+tuple("DataCall"+name for name in "Heap Native Frame Conserve Keep Run Check Step Flow Safe Instance Trace".split()),
     before=(),
     vm="DataCallVM.lean",
     family="values",

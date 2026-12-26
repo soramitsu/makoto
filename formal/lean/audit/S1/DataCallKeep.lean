@@ -239,8 +239,8 @@ theorem insideStays {f : Func} {k : StmtKind} {d : Full.Change} (other : l ∉ w
       obtain ⟨⟨v,t⟩,read,rfl⟩ := ok
       exact operandStays read
 
-theorem lentStays {e : Nat → Bool} {looks : Loans} {back : Targets} {qs : List Param} {args : List Arg}
-    (ok : lend e s k qs args = some (vs,looks,back,t)) : Stays l s t := by
+theorem lentStays {p : Program} {e : Nat → Bool} {looks : Loans} {back : Targets} {qs : List Param} {args : List Arg}
+    (ok : lend p e s k qs args = some (vs,looks,back,t)) : Stays l s t := by
   induction qs generalizing s k args vs looks back with
   | nil =>
     cases args <;> simp only [lend,Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok
@@ -259,6 +259,7 @@ theorem lentStays {e : Nat → Bool} {looks : Loans} {back : Targets} {qs : List
         Prod.mk.injEq,Prod.exists] at first
       · obtain ⟨_,_,read,_,_,_,rfl⟩ := first; exact operandStays read
       · obtain ⟨_,_,_,_,_,rfl⟩ := first; exact .refl
+      · obtain ⟨_,_,_,_,_,_,_,rfl⟩ := first; exact .refl
       · obtain ⟨_,_,got,_,_,_,rfl⟩ := first; exact takeStays got
       · obtain ⟨_,_,_,_,_,rfl⟩ := first; exact .refl
 

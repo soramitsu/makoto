@@ -56,7 +56,7 @@ theorem allLive (read : readAll s os = some (vs,t)) : vs.length = os.length ∧ 
 
 /-- What a call passes. Every value is complete. -/
 theorem lentLive {e : Nat → Bool} {k : Nat} {qs : List Param} {args : List Arg} {looks : Calls.Loans} {back : Calls.Targets}
-    (given : Calls.lend e s k qs args = some (vs,looks,back,t)) : vs.length = qs.length ∧ ∀ v ∈ vs, v.live = true := by
+    (given : Calls.lend p e s k qs args = some (vs,looks,back,t)) : vs.length = qs.length ∧ ∀ v ∈ vs, v.live = true := by
   refine ⟨Calls.lendLength given,?_⟩
   induction qs generalizing k args vs looks back s t with
   | nil =>
@@ -84,6 +84,9 @@ theorem lentLive {e : Nat → Bool} {k : Nat} {qs : List Param} {args : List Arg
             obtain ⟨_,_,_,live,rfl⟩ := seen; exact live
           · simp only [load,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq] at seen
             obtain ⟨_,_,_,live,rfl⟩ := seen; exact live
+        case Ref.Const =>
+          obtain ⟨_,_,xs,_,rfl,_⟩ := first
+          exact Constant.live xs
         case RefMut.Scratch =>
           obtain ⟨_,_,rfl,_⟩ := first
           simp [Calls.scratchBytes,Static.liveNode,number,List.mem_replicate]
@@ -304,7 +307,7 @@ theorem sameStep (quiet : Quiet k) (fn : p.fns[S.live.fid]? = some f)
 /-- What a call of a body does to the stack. -/
 theorem callResult (fn : p.fns[i]? = some g) (body : g.body.isSome = true)
     (ok : Calls.perform p S (.Call dst (.Fn i) args' []) = .ok d) :
-    0 < S.room ∧ ∃ vs looks back t, Calls.lend (Calls.elems p g) S.live.store 0 g.params args' = some (vs,looks,back,t) ∧
+    0 < S.room ∧ ∃ vs looks back t, Calls.lend p (Calls.elems p g) S.live.store 0 g.params args' = some (vs,looks,back,t) ∧
       Calls.steady (Calls.elems p g) t vs looks = true ∧
       d = {data := ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,S.input,{S.live with store := t}::S.saved,S.room-1⟩} := by
   simp only [Calls.perform,bindOk,mustOk,reqOk,Calls.reach] at ok
