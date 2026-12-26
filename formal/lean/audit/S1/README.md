@@ -1707,6 +1707,10 @@ proofs for all 199 that the general generator omitted. The
 [constructor rule](real_goals.md#ordered-counter-constructors) proves a
 separate validity and execution equivalence for ordered records.
 
+[Box allocation inside blocks](data_box_nested.md) checks both branches,
+switch arms, loop heads and repeated loop bodies in one activation. It
+uses the existing oracle and reserves at most one fresh owner per step.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the

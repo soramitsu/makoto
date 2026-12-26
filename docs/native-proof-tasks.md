@@ -18143,6 +18143,25 @@ call in a package containing a constructor. Direct use of a refined return
 in the ordinary call rule, the rest of Echo, and the general rules v2
 theorem are still open. See [S1-06](assurance-ledger.md).
 
+### Box allocation in branches and loops (2026-12-26)
+
+Run the [nested allocation audit](../formal/lean/audit/S1/data_box_nested.md)
+in a fresh work directory with the same frozen compiler and verified package
+proofs.
+
+```sh
+python3 -B formal/lean/audit/S1/data_box_nested.py --checked /tmp/s1-package \
+  --compiler "$PWD/target/release/makotoc" --work /tmp/s1-box-nested
+```
+
+Lean checked **95 theorem declarations**. The compiler replayed **7/7**
+native obligations. All 21 runs and 14 negative controls passed. One loop
+consumed 25 allocation replies from four top-level statements. The
+one-frame rule proves ownership and correct success or a named fault or
+limit for arbitrary allocation replies in branches, switches and loops.
+The checker still excludes calls into other user functions, Shared and
+Vec allocation, and scheduling. See [S1-04](assurance-ledger.md).
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
