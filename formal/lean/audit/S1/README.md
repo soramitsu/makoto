@@ -1696,6 +1696,11 @@ the readers refuse this tree. The proof modules that need no generated
 input compile against it. Recording a new packet needs a fresh run and
 a new report digest.
 
+[Windows file and counter proofs](real_goals.md#released-file-and-counter-statements)
+check the original file example and the three Echo counter functions.
+The corresponding semantic lemmas cover the read window and both
+assignments to ordered counters.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the

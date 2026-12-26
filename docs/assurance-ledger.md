@@ -332,9 +332,19 @@ python3.12 -B formal/lean/audit/S1/data_vec.py --archive target/services-02/data
 
 **Status:** open
 
+**Proof:** [possible](../formal/lean/audit/S1/FilesKernel.lean), [protectedBytes](../formal/lean/audit/S1/FilesReleased.lean), [recorded](../formal/lean/audit/S1/StatsRefinement.lean), [realized_iff](../formal/lean/audit/S1/StatsRefinementTerms.lean), [satJoin](../formal/lean/audit/S1/StatsJoins.lean)
+
+**Source:** [bind](../formal/lean/audit/S1/files_released.py), [check](../formal/lean/audit/S1/echo_stats.py), [recognize](../formal/lean/audit/S1/StatsRefinement.lean)
+
 **Depends on:** S1-01, S1-03, S1-04, S1-08, S1-09, S1-10, S1-11
 
 **Remaining:** S1-09 covers the Lean generator for a fragment with value and reference arguments, slices and direct recursion. S1-12 adds finite tables, calls with checked instantiations of lemma conclusions and two Windows reader packages. A theorem for all rules v2 Core is still missing, including heap operations, tasks, other intrinsics, refinements, general ghost code and recursive specifications. S1-10 still requires conditions at individual calls. Transcript comparisons do not prove that Ukehi agrees with the Lean generator on arbitrary inputs.
+
+**Evidence:** Lean checked the 16 original Windows file questions and 21 Echo counter questions. Local proofs cover the read-at frame and ordered counter assignments.
+
+**Negative controls:** The release checks refused 25 file and 27 counter changes. Echo execution covered nine counter inputs and four caller updates.
+
+**Reproduce:** [real_goals.md](../formal/lean/audit/S1/real_goals.md)
 
 ### S1-09 Valid obligations make programs correct, also with calls that pass values and references
 

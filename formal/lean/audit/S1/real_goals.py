@@ -104,7 +104,7 @@ def fragment(file, start, stop):
     return text[text.index(start):text.index(stop, text.index(start))]
 
 
-def rust(work, paths, jobs, declarations):
+def rust(work, paths, jobs, declarations, *, statements=False):
     tree = work / "source"
     data_goal.prepare(tree)
     examples = tree / "crates/ukehi/examples"
@@ -112,6 +112,8 @@ def rust(work, paths, jobs, declarations):
     printer = fragment("data_goal.rs", "fn carrier(", "fn check(")
     (examples / "real_goals_printer.inc").write_text(printer, encoding="utf-8")
     flags = ["--declarations"] if declarations else []
+    if statements:
+        flags.append("--statements")
     flags.extend(p for p in paths if p.stem not in SERVICES)
     if any(p.stem in SERVICES for p in paths):
         flags.append("--rules-2")

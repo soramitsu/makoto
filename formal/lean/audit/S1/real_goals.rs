@@ -7,7 +7,7 @@ use ukehi::term::{Bid, Bv, Carrier, Op, Pat, Term};
 
 include!("real_goals_printer.inc");
 
-fn observe(file: &Path, declarations: bool, rules2: bool) {
+fn observe(file: &Path, declarations: bool, rules2: bool, statements: bool) {
     let bytes = fs::read(file).expect("read Core");
     let p: Program = serde_json::from_slice(&bytes).expect("parse Core");
     assert!(
@@ -46,6 +46,15 @@ fn observe(file: &Path, declarations: bool, rules2: bool) {
         }
         first
     };
+    if statements {
+        let claims: Vec<_> = bundle.goal_names.iter().map(|g| &g.statement).collect();
+        let exact = json!({"definitions": bundle.defs, "claims": claims});
+        fs::write(
+            file.with_extension("statements"),
+            serde_json::to_vec(&exact).unwrap(),
+        )
+        .unwrap();
+    }
     let mut bodies = Vec::new();
     for (i, f) in p.fns.iter().enumerate() {
         if f.body.is_some() {
@@ -100,13 +109,16 @@ fn observe(file: &Path, declarations: bool, rules2: bool) {
 fn main() {
     let mut declarations = false;
     let mut rules2 = false;
+    let mut statements = false;
     for file in env::args_os().skip(1) {
         if file == "--declarations" {
             declarations = true;
         } else if file == "--rules-2" {
             rules2 = true;
+        } else if file == "--statements" {
+            statements = true;
         } else {
-            observe(Path::new(&file), declarations, rules2);
+            observe(Path::new(&file), declarations, rules2, statements);
         }
     }
 }

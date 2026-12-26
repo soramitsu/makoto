@@ -18074,6 +18074,32 @@ reachability, full instruction traces, the call stack, host contracts
 and providers remain open. The general goal comparison remains
 **648/847**. See [S1-04 and S1-06](assurance-ledger.md).
 
+### Windows released file and counter proofs (2026-12-26)
+
+Use the [Windows release packet](../formal/lean/audit/S1/real_goals.md#released-file-and-counter-statements).
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/files_released.py" --work /tmp/s1-files \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
+python3 -B "$audit/echo_stats.py" --work /tmp/s1-stats \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
+```
+
+Lean proved **16/16** original `files` questions and **21/21** in the three
+`echo` counter functions. The audits checked 41 and 140 theorem declarations,
+respectively, matched all 249 evidence identities and rejected 25 and 27
+changes. The file proof permits a changed byte on failure. The counter proof
+checks the decoded invariant and both field writes. The released constructor,
+nine boundary inputs and four write-backs to the test caller passed.
+
+Together with the two gate bounds, direct proofs cover **34 of the 199**
+questions outside the general comparison. The other 165 are in `crypto`
+(26), `tls` (86) and `echo` (53). The independent general generator still
+matches **648/847**. The general execution and generation proofs for host
+calls, tasks, refinement and allocation remain open under
+[S1-04 and S1-06](assurance-ledger.md).
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

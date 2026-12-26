@@ -326,3 +326,52 @@ rejected. The proof covers the projected test and return value. Full
 execution of the other instructions, reachability of store conditions
 from arbitrary entries, the general call stack, contract generation
 and production providers remain separate questions.
+
+## Released file and counter statements
+
+Use the reviewed archives and the complete Windows release run above.
+Pass fresh work directories to these commands.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/files_released.py" --work /tmp/s1-files \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
+python3 -B "$audit/echo_stats.py" --work /tmp/s1-stats \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
+```
+
+[FilesReleased](FilesReleased.lean) proves all 16 original statements
+in the reviewed `files` package. [FilesKernel](FilesKernel.lean)
+characterizes the one-byte read at offset one. For input `[7,7,7]`
+the model permits exactly `[7,b,7]` for a byte `b` and a signed status
+from −4095 to 1. In particular an error can change the middle byte.
+The [driver](files_released.py) checks the exact ordered identities and
+evidence, then rechecks each proof at the statement used for hashing.
+It audited 41 theorem declarations and refused 25 changes.
+
+For `echo`, the disposable Rust observer can also save the actual emitted
+definitions and original statements alongside its comparison rows.
+[The release check](released_claims.py) regenerates the ordered base,
+checks all 233 goal and evidence identities and compiles the emitted
+definitions. It checks the source of each reused Lean dependency
+against the trusted package audit. [The Stats driver](echo_stats.py)
+uses the original types to prove all 21 obligations in `empty_stats`,
+`record` and `records_keep_sent_below_received`. The audit covered 140
+theorem declarations and refused 21 altered claims and six context
+changes. [StatsJoins](StatsJoins.lean) proves that the two branch joins
+saturate the sums and the final join caps sent bytes at received bytes.
+
+[StatsRefinement](StatsRefinement.lean) recognizes two unsigned counters
+of the same width (32 or 64) and checks the decoded predicate on their
+actual field values. Erased typing alone admits invalid pairs. Given an
+accepted pair and in-range increments, the proof covers both field
+assignments, the invariant after each and the final capped result.
+[The term correspondence](StatsRefinementTerms.lean) relates the checks
+and updates to images of goal terms. [The observer](StatsRefinementObserve.lean)
+ran the released constructor, nine boundary inputs and the four actual
+returns to the caller in the package test.
+
+These are direct proofs of released questions and local semantic rules.
+The identity checks do not replay the native witnesses. General generation,
+execution of arbitrary programs, provider behavior and the S1 implication
+still require proofs.
