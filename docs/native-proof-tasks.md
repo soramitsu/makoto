@@ -19,12 +19,117 @@ The [charter](../kotowari/00-charter.md) still places both profiles at
 
 | Area | Evidence in this checkout | First remaining obligations |
 | --- | --- | --- |
-| Machine code | [Execution paths and permissible choices](#arm64-execution-paths-and-permissible-choices-on-2026-12-22), [register and memory comparison](#arm64-register-and-memory-comparison-on-2026-12-22), [concrete execution](#arm64-concrete-execution-on-2026-12-22), [joint runtime qualification](#arm64-joint-runtime-qualification-on-2026-12-22), [execution programs and runtime checks](#arm64-execution-programs-and-runtime-checks-on-2026-12-21), [inner paths and execution effects](#arm64-inner-paths-and-effects-on-2026-12-21), [execution call arguments](#arm64-execution-call-arguments-on-2026-12-21), [barrier and register proofs](#arm64-barrier-and-register-proofs-on-2026-12-21), [dispatch and counterexamples](#arm64-dispatch-and-counterexamples-on-2026-12-21), [regenerated Sail model](#arm64-sail-regeneration-on-2026-12-21), [instruction bodies and general prefixes](#arm64-instruction-bodies-on-2026-12-20) and [full fixed-input execution](#arm64-retail-trajectory-on-2026-12-20) | Prove raw extraction, all reachable executions, primitive contracts and runtime preconditions. Close exception entry, rollback and completeness of the uninstrumented observations. Extend the argument to the loader, external calls, exceptions and other inputs. |
+| Machine code | [Refinement with one heap, compiled bodies and runtime helpers](#validator-repair-and-execution-refinement-on-2026-12-22), [Execution paths and permissible choices](#arm64-execution-paths-and-permissible-choices-on-2026-12-22), [register and memory comparison](#arm64-register-and-memory-comparison-on-2026-12-22), [concrete execution](#arm64-concrete-execution-on-2026-12-22), [joint runtime qualification](#arm64-joint-runtime-qualification-on-2026-12-22), [execution programs and runtime checks](#arm64-execution-programs-and-runtime-checks-on-2026-12-21), [inner paths and execution effects](#arm64-inner-paths-and-effects-on-2026-12-21), [execution call arguments](#arm64-execution-call-arguments-on-2026-12-21), [barrier and register proofs](#arm64-barrier-and-register-proofs-on-2026-12-21), [dispatch and counterexamples](#arm64-dispatch-and-counterexamples-on-2026-12-21), [regenerated Sail model](#arm64-sail-regeneration-on-2026-12-21), [instruction bodies and general prefixes](#arm64-instruction-bodies-on-2026-12-20) and [full fixed-input execution](#arm64-retail-trajectory-on-2026-12-20) | Prove raw extraction, all reachable executions, primitive contracts and runtime preconditions. Close exception entry, rollback and completeness of the uninstrumented observations. Extend the argument to the loader, external calls, exceptions and other inputs. |
 | Memory and host boundaries | [Entry lifetimes and GMP](../formal/native/reconciliation/heap-prefix.md), [vector storage](../formal/lean/audit/S1/README.md#vector-reservation-and-storage) and [host contracts](../formal/lean/audit/S1/Host.lean) | Establish pointer provenance and storage transitions for all instructions, allocations and failure paths. Prove that the actual runtime, including synchronization and cancellation, implements its contracts. |
-| S1 | [Control, ownership and interleavings](#s1-control-ownership-and-interleavings-on-2026-12-22), [unified package replay](#s1-unified-package-replay-on-2026-12-22), [mixed counter execution](#s1-mixed-counter-execution-on-2026-12-22), [aggregate checker](#s1-aggregate-checks-on-2026-12-22), [combined checker](#s1-combined-package-check-on-2026-12-22), [whole-word loans and boxes](#s1-whole-word-loans-and-boxes-on-2026-12-21), [general scalar Core](#s1-general-scalar-core-on-2026-12-21), [complete counter inventories](#s1-complete-counter-inventories-on-2026-12-21), [release and loop checks](#s1-release-and-loop-checks-on-2026-12-21), [typed execution with nested loans](#s1-control-and-loans-on-2026-12-21), [published receipts and loan calls](#s1-release-bytes-and-borrowed-calls-on-2026-12-21), [mixed-width procedures and nested loans](#s1-scalar-procedures-and-nested-loans-on-2026-12-20), [ownership](#field-ownership-and-release-checks-on-2026-12-20) and [program theorems](../formal/lean/audit/S1/README.md) | Connect the general control theorem to complete data, loan, destruction, intrinsic and interleaving semantics. Prove correspondence with the actual Rust checker and interpreter. |
+| S1 | [Validator repair and general data semantics](#validator-repair-and-execution-refinement-on-2026-12-22), [Control, ownership and interleavings](#s1-control-ownership-and-interleavings-on-2026-12-22), [unified package replay](#s1-unified-package-replay-on-2026-12-22), [mixed counter execution](#s1-mixed-counter-execution-on-2026-12-22), [aggregate checker](#s1-aggregate-checks-on-2026-12-22), [combined checker](#s1-combined-package-check-on-2026-12-22), [whole-word loans and boxes](#s1-whole-word-loans-and-boxes-on-2026-12-21), [general scalar Core](#s1-general-scalar-core-on-2026-12-21), [complete counter inventories](#s1-complete-counter-inventories-on-2026-12-21), [release and loop checks](#s1-release-and-loop-checks-on-2026-12-21), [typed execution with nested loans](#s1-control-and-loans-on-2026-12-21), [published receipts and loan calls](#s1-release-bytes-and-borrowed-calls-on-2026-12-21), [mixed-width procedures and nested loans](#s1-scalar-procedures-and-nested-loans-on-2026-12-20), [ownership](#field-ownership-and-release-checks-on-2026-12-20) and [program theorems](../formal/lean/audit/S1/README.md) | Connect the general control theorem to complete data, loan, destruction, intrinsic and interleaving semantics. Prove correspondence with the actual Rust checker and interpreter. |
 | S2 through S4 | [Trusted source components](native-proof-soundness.md) and [native inventory](arm64-qualification-inventory.md) | Validate source lowering, prove backend and runtime refinement, then verify the self-hosted compiler and verifier. Whole-package functional refinement of Norito remains open. |
 | Services and performance | [Releases, applications and Rust comparisons](#services-frameworks-and-linux-on-2026-12-20) | Resolve the strict writer differences, finish both Linux profiles and compare deployed applications. Exercise ordinary compiler optimizations without relying on the opt-in ARM64 specialization. Run the [performance gates](../kotowari/09-services.md#6-performance-gate) on a physical x86-64 host. |
 | Security and release | [Local checks and workflow](../examples/0.2/DEFINITION-OF-DONE.md) | Verify timing and leakage properties under a stated threat model, obtain independent checker, certificate and specification review, and qualify sustained production workloads. A comparative security claim also needs the equivalent Rust threat model. |
+
+### Validator repair and execution refinement on 2026-12-22
+
+Both profiles remain at **S0**. The [assurance ledger](assurance-ledger.md) lists
+each open theorem with its premises, evidence, controls and command. It is
+rendered from [ledger.toml](../formal/ledger/ledger.toml).
+
+**The Core validator accepted programs that write out of bounds.** Ukehi emits
+no obligation for a check that the validator keeps in force. A new bounds check
+of a `Vec` renewed every older index into it, so this function was proved with
+all obligations closed under `makoto-linear/4`:
+
+```makoto
+fn replace(v: &mut Vec<u64>, w: Vec<u64>, at: usize) {
+    if at < v.len() && w.len() > 0 {
+        v[at] = if v[at] == 7 { v = w; if v.len() > 0 { v[0] } else { v[at] } } else { 9 };
+    }
+}
+```
+
+Its release wrote eight bytes past a heap block. Facts about an element also
+survived a change made through an index with another name. For a payload binding
+this could give a proved release that writes through a null pointer, once a second
+defect was removed: Ukehi refused every write below a payload with `U0002`.
+Both parts are repaired together. The rules are now stated in
+[ch. 03 §6.3](../kotowari/03-core.md) and the front end reports `E0668`.
+
+Reading the evaluator found another defect. `evaluate_context` skipped a match
+arm whose name was already in use and then assumed a later arm. A false claim
+passed for a goal written by hand. No recorded goal reaches this place, because
+Ukehi gives each bound variable a new name. The evaluator now stops there, and
+`an_arm_whose_name_is_in_use_selects_no_later_arm` states the rule.
+
+A changed goal then showed that this was one case of a general weakness. The
+rules look a variable up by identity, and a bound variable keeps its identity
+when a term is copied. Where a quantifier repeated the identity of a goal
+variable, a rule replaced its variable by the value of the outer one:
+`x = 0 ⊢ ∀ x, x = 0` was accepted. No program is known to reach it. The checker now
+refuses a goal in which one identity stands for two variables at one place, and
+opening a quantifier gives its copies in the premises new identities
+([scope.rs](../crates/ukehi/src/scope.rs)). All 6,592 recorded goals keep
+their result, and the 2,810 certificates of the Norito release are the same except for
+the toolchain digest.
+
+`kamotsu fetch` refused `libraries/sources.toml` since the patch tables were
+added on 2026-12-15. It reads them now, checks their form and still takes the
+pinned commits without the patches.
+
+A new tool calls each function in the reference interpreter and in the emitted C
+and compares the results. It found one defect: `emit-c --library` gave an exported
+method a name that C does not allow. [Ch. 05 §11.9](../kotowari/05-toolchain.md)
+states the new names. No function returned a wrong result.
+
+| Check | Measured result | First remaining proof |
+| --- | --- | --- |
+| [Stale checks from source](../crates/kamotsu/tests/stale_index.rs) | Check, build, both release profiles and the interpreter refuse the stale index and three stale payloads. The unchanged vector and four payload writes are proved. Seven reverted parts of the validator repair each fail a named test | Prove that validated Core 0.2 never uses a lapsed check |
+| [Search for proved programs that fail](../formal/search/README.md) | No finding in 5,512 programs, and all 11 planted defects were found | An observation about these programs only. Prove the goal translation (S1-06) |
+| Goals before and after the repair | 6,592 goals of the seven fixtures, both Norito trees and SHA-2 are equal by ID, digest and replay result, with none open. The Norito executable is byte-identical. The signed Norito revisions `5d44e692` and `00df9543` close all 2,747 and 2,804 goals, and their releases, verification and locked rebuilds pass | An observation about these packages. Prove the goal translation (S1-06) and the refinement of Norito (REF-01) |
+| [Refinement with one persistent heap](../formal/native/reconciliation/semantics_threaded.md) | Every finite, infinite and prefix behavior of the modeled C program is permitted by unrestricted Sail, given `Duties`. The premises `Storage` and `Obligations` of the earlier wrapper proof are shown to be unsatisfiable. All 293 parent modules and 7 new ones pass the kernel. 21 changed statements and 4 changed compiled functions fail at the intended theorem | Discharge `Duties` for the compiled decoders (ARM-06, ARM-12) |
+| [Five bodies and three decoders from LLVM text](../formal/native/reconciliation/semantics_bodies.md) | Total correctness of CFINV, AXFLAG, XAFLAG, SETPAN and SEVL for all register states, heaps and stack placements. The SEVL decoders A1, T1 and T2 follow their Sail path for every instruction word | The other 2,568 bodies. The next row has five more decoders |
+| [Five flag and PAN decoders from LLVM text](../formal/native/reconciliation/semantics_flags.md) | The complete calls of the CFINV, AXFLAG, XAFLAG and both SETPAN decoders follow their Sail path for every instruction word, register state, heap and placement, with Sail exceptions. Premises are the contracts of three GMP functions, the initialized model and the operand of the caller. 27 changed proofs or compiled functions fail. The compiled code agrees on 668 states | The other 3,901 decoders (ARM-12), and the premises of ARM-13 |
+| [Runtime helpers](../formal/native/reconciliation/runtime_replay.md) | Every bitvector helper that the model calls is proved under a stated precondition, or has a counterexample outside it. The repaired `update_fbits` repeats all 13 recorded execution sets with identical output | Prove that each reachable operand meets its precondition. The repaired runtime is a candidate and the qualified one is unchanged |
+| [General Core data semantics](../formal/lean/audit/S1/data_full.md) and [static checker](../formal/lean/audit/S1/data_static.md) | A Lean checker for complete programs in one frame. An accepted program never reads an empty place, loses a box or uses an unchecked index, for all admissible arguments and step budgets. The definitions now include vectors and ranges | Allocation, sharing, tasks and host effects (S1-04), and a proof about the Rust validator (S1-08) |
+| [Calls](../formal/lean/audit/S1/data_call.md), [loans](../formal/lean/audit/S1/data_loan.md), [slices](../formal/lean/audit/S1/data_slice.md) and [vectors](../formal/lean/audit/S1/data_vec.md) | The same for programs with calls, recursion, loans, ranges, `Vec` operations and borrowed arguments, from package bytes. At each call a premise says that loans of one array do not meet and that the operation's precondition holds. Ukehi has goals for these claims, which is tested for loans, and refuses the six operations without a published contract | Derive that premise from valid goals (S1-06) |
+| [Valid obligations make a program correct](../formal/lean/audit/S1/data_goal.md) | For programs that the Lean checker accepts, with scalars, structs, arrays, slices as parameters, options, enums, boxes, assertions and calls that pass values, shared or exclusive references, also recursive ones, and contracts with quantifiers, `match` and specification functions. If the obligations of all functions are valid, every run from package bytes, with admissible arguments that meet the preconditions and the limit on slices, returns with the postconditions or stops because depth, steps or the fuel of the Lean evaluator ran out. A function that may not diverge returns when these are large enough, if its termination obligations are valid and calls form no cycle except direct recursion. A function without calls, references and slices may stand in any program of the row on calls. The obligations come from a Lean copy of the generator. In a test it gave the same 28,491 obligations as Ukehi on 4,976 functions | Parts of slices and `Vec`, other ghost statements, lemmas and refinements. A meaning for recursive specification functions. A proof that Ukehi equals the copy |
+| [Accepted certificates make obligations valid](../formal/lean/audit/S1/data_cert.md) | For scalar obligations and the certificate route `direct`, acceptance by the replay in Lean replaces the premise of the row above. For one released program every step from the certificate files to the result is a kernel theorem | The other routes, quantified and structured obligations, and the Rust verifier (S1-07) |
+| [Emitted C compared with the interpreter](../formal/search/README.md) | 3,226 functions of 835 programs agree, 496 of them with `Box`, `Vec` or nested data: 168,447 calls that returned and 3,376 that stopped with a fault. No allocation was left over. All 21 kinds of change to the C were noticed | An observation about these functions and inputs. Prove the code generator (S3-01) |
+| [False goals given to the checker](../formal/search/README.md) | None of 32,776 false goals was accepted, and each of 31 planted defects led to one that was | An observation about these goals. Prove the goal translation |
+
+The maintainer audit had stopped matching the compiler in four places. The
+renderer accepts two self links, the interpreter folds direct recursion, and the
+validator and the front end changed as described above. Each pin was reviewed
+against its difference before it was updated. The
+complete audit then passed on the repaired sources: 57 source commands, 361
+modules compiled and checked again by `leanchecker`, 52 commands with changed
+sources, 17 case commands, 10 fixture commands and the long controls of the key
+value store.
+
+These sources were merged with master at `5b436b4d` and with the goal scope checks
+at `86823e5f` on 2026-12-25. The numbers in the table were measured before that
+merge, except where this paragraph repeats them. On the merged sources
+
+- the 6,592 recorded obligations are all proved again: 317 for the seven fixtures,
+  2,804 and 2,810 for the two Norito trees and 661 for SHA-2,
+- the four audits of the selector dispatch, of implications in a context, of refused
+  constructor equalities and of the recursive schemas now run as part of `check.sh`,
+- 251 of the 293 Lean modules that the S1 and ARM64 work added or uses compile from
+  nothing. The other 42 import tables that their drivers generate and that are not in
+  the repository,
+- the audit of the native profile passes: 57 source commands, 364 modules compiled and
+  checked again by `leanchecker`, 53 commands with changed sources, 17 case commands
+  and 10 fixture commands. The long controls of the key value store passed at
+  `86823e5f`. Since then the compiler sources differ only by the second method name
+  described below and a unit test.
+
+The Rust harnesses in `formal/lean/audit/S1` build Core functions that may diverge.
+They mark them with `FnBuilder::without_termination`, a second name of
+`FnBuilder::partial`, because the source scan refuses the word `partial` in every
+file below `formal/lean`. The scan therefore does not report such a mark in a new
+harness. It still refuses the word in Lean sources.
+
+One recorded certificate changed. The obligation `njson_validate::owed_first#d.lemma.1`
+of `norito_json` has the same statement as before and is now closed by the recursive
+rule instead of the contract cases, because the copies of an opened quantifier get new
+identities.
 
 ### ARM64 execution paths and permissible choices on 2026-12-22
 

@@ -20,6 +20,11 @@ mod ukehi {
             matches!(*goal, 19 | 20 | 2119)
         }
     }
+    // In goal 23, and in goal 24 after its preparation, a bound variable repeats an identity.
+    pub fn repeats_identity(goal: &usize) -> bool {
+        matches!(*goal, 23 | 124)
+    }
+    pub type Goal = usize;
     #[derive(Clone, Copy)]
     pub enum Rules { V1, V2 }
 }
@@ -329,6 +334,7 @@ mod audit_decoder {
             Ok(weights == [expected])
         }
     }
+    // SCOPE
     // CHECKERS
     pub(super) fn execute(index: usize, g: &Generated, bytes: &[u8]) -> Outcome {
         let runners: &[fn(
@@ -375,6 +381,10 @@ fn main() {
             2122
         } else if name.starts_with("v4-symbolic") {
             2121
+        } else if name == "v4-scope-copied" {
+            24
+        } else if name.starts_with("v4-scope-") {
+            23
         } else if name.starts_with("v4-both-") {
             20
         } else {

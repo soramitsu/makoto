@@ -121,6 +121,7 @@ def production_schema():
     schema.require(check[check.index("let selected ="):check.index("} else if halves")], """
         let selected = obligation.for_model_proof(symbolic);
         let obligation = selected.as_ref();
+        single_scope(&obligation.goal)?;
         let prepared_goal;
         let goal = if contracts {
             prepared_goal = linear4::prepare_contract_cases(&obligation.goal, definitions)?;

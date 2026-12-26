@@ -210,6 +210,7 @@ def check_interpreter():
         ("phase: LoopPhase::Top, first: true", "phase: LoopPhase::Head, first: true"),
         ("*phase = LoopPhase::Body;", "*phase = LoopPhase::Top;"),
         ("Ok(descends(old, new))", "Ok(descends(new, old))"),
+        ("Step::Return(v) if folds.depth() != 0", "Step::Return(v) if folds.depth() == 0"),
     ]:
         if execute.count(old) != 1:
             raise ValueError(f"expected one loop control site: {old}")

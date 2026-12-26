@@ -42,6 +42,7 @@ pub mod proofs;
 mod profile;
 mod render;
 pub mod report;
+mod scope;
 mod sum;
 mod symex;
 pub mod term;

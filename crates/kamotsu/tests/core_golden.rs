@@ -4,7 +4,8 @@
 //! model must not move a single byte of 0.1 Core.
 //!
 //! `norito` is not under `examples/`; its check is ignored by default and reads the package
-//! directory from `MAKOTO_NORITO_PACKAGE`.
+//! directory from `MAKOTO_NORITO_PACKAGE`. Use the `norito` directory of
+//! `python3 libraries/checkout.py --export-release norito NEW_DIRECTORY`.
 
 mod common;
 

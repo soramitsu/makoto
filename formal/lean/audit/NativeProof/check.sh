@@ -5,6 +5,10 @@ cd "$(dirname "$0")/../.."
 python3 -B audit/NativeProof/check_group.py <<'SOURCES'
 python3 -B audit/NativeProof/evidence_decoder.py
 python3 -B audit/NativeProof/evidence_wire.py --controls
+python3 -B audit/NativeProof/selector_dispatch.py
+python3 -B audit/NativeProof/context_implications.py
+python3 -B audit/NativeProof/direct_constructor_refusal.py
+python3 -B audit/NativeProof/recursive_schemas.py
 python3 -B audit/NativeProof/statement_operand_text.py
 python3 -B audit/NativeProof/statement_terms.py
 python3 -B audit/NativeProof/statement_term_syntax.py
@@ -134,6 +138,10 @@ python3 -B audit/NativeProof/radix_rules.py --mutations
 python3 -B audit/NativeProof/radix_binders.py --mutations
 python3 -B audit/NativeProof/radix_codec_rules.py --mutations
 python3 -B audit/NativeProof/evidence_decoder.py --wire
+lake env python3 -B audit/NativeProof/selector_dispatch.py --mutations
+python3 -B audit/NativeProof/context_implications.py --mutations
+python3 -B audit/NativeProof/direct_constructor_refusal.py --mutations
+lake env python3 -B audit/NativeProof/recursive_schemas.py --mutations
 python3 -B audit/NativeProof/evidence_read.py
 python3 -B audit/NativeProof/canonical_strings.py --mutations
 python3 -B audit/NativeProof/serde_certificate.py --mutations

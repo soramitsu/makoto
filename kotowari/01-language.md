@@ -1065,6 +1065,11 @@ No finite set of integer and range patterns covers every `BigInt` or
   components. It cannot be moved out of. Writing through an in-place binding requires the
   scrutinee place to be writable. Or-patterns bind nothing. Integer range patterns are
   inclusive.
+- An assignment names its component before it evaluates the right side (§6.2). A `Vec` can
+  lose that element while the right side runs, and an enum or `Option` can lose that
+  payload. An assignment whose right side may replace or remove the component on its left
+  is an error (`E0668`): `v[i] = { v = w; 1 };` and, for an in-place binding `x` of
+  `o[i]`, `x.n = { o[j] = None; 1 };`. Compute the value into a local first.
 - `let Pattern = e else { … };` requires the `else` block to never complete normally.
 - `e?` requires `e: Result<T, E1>` in a function returning `Result<U, E2>`, or
   `e: Option<T>` in a function returning `Option<U>`. On `Ok(x)` it yields `x`. On
