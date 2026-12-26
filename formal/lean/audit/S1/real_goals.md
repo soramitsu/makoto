@@ -446,3 +446,24 @@ programs had false questions and three had unsupported shapes. The
 kernel controls include a positive case, two false cases and seven
 unsupported shapes. The ordinary generator and package verdicts are
 unchanged. Applications through arbitrary calls still require a proof.
+
+### Constructor and ordinary proof rows in one package
+
+Run `python3 -B formal/lean/audit/S1/stats_composed.py --work /tmp/s1-composed --checked /tmp/s1-package`
+after the trusted data package audit. The [mixed checker](StatsConstructorPackage.lean)
+accepts either the ordinary proof list or the exact ordered constructor
+labels for each function. Ordinary rows use the existing replay and
+derivation assumptions. A constructor requires the checked three-goal
+verdict. [The bridge](StatsConstructorBridge.lean) proves that the returned
+value has the required fields and satisfies the actual refinement. The
+[stack proof](StatsConstructorStack.lean) supplies the ordinary call and
+termination results to the combined package theorem. The theorem identifies
+the program represented by the bytes, establishes a following interpretation
+and proves package correctness for every following interpretation.
+
+The audit checked 707 theorem declarations including 22 named conclusions.
+The [fixture](StatsConstructorPackageCases.lean) has a constructor and two
+ordinary functions with an ordinary call. It checks the table in Lean.
+It assumes successful decoding for its byte-level example. Fourteen altered
+labels, claims and rows were refused. The existing ordinary rule still
+refuses the separate example of a caller directly using a refined return.

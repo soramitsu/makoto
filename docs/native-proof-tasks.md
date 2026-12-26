@@ -18131,6 +18131,18 @@ refined values, allocation, task effects, production correspondence and
 the all-Core theorem remain open. The five rules v2 packages still fail
 the whole-program check. See [S1-04, S1-06 and S1-07](assurance-ledger.md).
 
+### Mixed constructor and ordinary package proofs (2026-12-26)
+
+Run `python3 -B formal/lean/audit/S1/stats_composed.py --work /tmp/s1-composed --checked /tmp/s1-package`.
+The [combined checker](../formal/lean/audit/S1/StatsConstructorPackage.lean)
+proves unique decoding, exact constructor returns and package correctness
+when all rows and existing static restrictions pass. The audit checked
+**707 theorem declarations**, including 22 named conclusions. The fixture
+checks three function rows and rejects 14 changes. It covers an ordinary
+call in a package containing a constructor. Direct use of a refined return
+in the ordinary call rule, the rest of Echo, and the general rules v2
+theorem are still open. See [S1-06](assurance-ledger.md).
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
