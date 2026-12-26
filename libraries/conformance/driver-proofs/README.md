@@ -1,10 +1,11 @@
 # Pinned conformance driver repairs
 
-These test-only patches cover the 33 programs with open obligations or load errors
-in the 167-package pinned library comparison. They apply to 32 `src/main.mkt`
-files and two conformance manifests across 17 libraries. The patches leave the
-library implementations, production compiler, proof profiles of loaded programs
-and default package selections unchanged.
+The development pins in [sources.toml](../../sources.toml) include the fixes
+for all 33 programs that had open obligations or load errors. The 17 library
+commits change 32 `src/main.mkt` files and two conformance manifests. No
+implementation changes are required. The six affected development patches
+still have their original contents. The separate release and service export
+revisions stay in [export-sources.toml](../../export-sources.toml).
 
 ## Result on Apple ARM64
 
@@ -34,7 +35,39 @@ environment, filesystem and allocation effects. The block stream driver declares
 its thread capability. The Kaigi and Pasta programs retain `makoto-linear/3`.
 The other 31 use `makoto-linear/4`.
 
-## Replay
+## Repeat the full survey
+
+The [167-package survey](survey.csv) includes both Norito examples. The
+other 134 packages outside the affected drivers replayed 1,228,507 obligations
+with exactly the same IDs, goal digests, verdicts, evidence profiles and open
+reasons as the original survey. Together the 167 reports contain 1,695,716
+replayed obligations and zero open goals. The figures below for individual
+checks are included in these totals.
+
+Start in a clean Makoto checkout with the independent commits available
+locally. In a fresh checkout, `python3.12 -B libraries/checkout.py` fetches
+them. The survey command exports the committed Makoto tree, archives each
+independent pin, checks each source hash and applies the selected development
+patches to the new copy. Set `KAMOTSU` to a frozen native compiler.
+In this shared checkout, keep the compiler queue wrapper. Omit `--slot` in
+an isolated environment without that queue.
+
+```sh
+suite=libraries/conformance/driver-proofs
+slot=target/services-build/slot/run.sh
+work=$(mktemp -d)
+python3.12 -B "$suite/survey.py" "$work/makoto" --prepare-from "$PWD" \
+    --kamotsu "$KAMOTSU" --slot "$slot"
+```
+
+Omit `--prepare-from` to reuse a prepared tree. A repeatable `--package`
+selects one or more full paths from the CSV, such as `libraries/ml_dsa/conformance`.
+Each result must match its recorded source tree, profile, total and goal
+inventory. The matched prior rows column covers all goals in the 134
+unchanged programs and only the linked goals in the 31 repaired programs
+that had prior reports. There is no comparison for a former load error.
+
+## Replay just the 33 repaired drivers
 
 Use Python 3.11 or newer, Git, and an immutable Kamotsu executable with native
 proof support. From the Makoto root set `KAMOTSU` to that executable and
@@ -43,13 +76,16 @@ Use either of the following inputs, or a mix.
 
 - For independent Git checkouts, the runner reads the exact commit in the
   inventory with `git archive`, ignoring working files. The commits correspond
-  to `libraries/sources.toml` at `86ddf79e`. For these checkouts it applies
+  to the current development pins. For these checkouts it applies
   development patches from `$PINNED_LIBRARIES/patches` or the directory given
-  by `--ports`. All required commits must be present locally.
+  by `--ports`. All required commits must be present locally. A Git archive
+  must already contain its driver fixes.
 - For exported directories, supply clean trees with development patches already
   applied. Include the plain directories `http1`, `serde_json` and `tokio`
   from the same Makoto revision. Extra files such as local build output will
   change the expected digest. Release exports use a different set of pins.
+  The historical driver patches are used only for clean pre-fix exports
+  matching the recorded `before` digest. Current exports skip this step.
 
 ```sh
 suite=libraries/conformance/driver-proofs

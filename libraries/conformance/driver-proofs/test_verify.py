@@ -5,10 +5,12 @@ import csv
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
 import verify
+import survey
 
 
 class DriverChecks(unittest.TestCase):
@@ -83,6 +85,68 @@ class DriverChecks(unittest.TestCase):
             self.assertEqual((output / "one/main.mkt").read_text(), "old")
             self.assertFalse((root / "second").exists())
             self.assertEqual(program.read_text(), "new")
+
+    def test_updated_export_needs_no_second_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source" / "lib"
+            source.mkdir(parents=True)
+            (source / "main.mkt").write_text("fixed")
+            pin = dict(before="prior", after=verify.tree_digest(source), patch="unused")
+            with patch.object(verify, "patch_copy") as apply:
+                verify.prepare(source.parent, root / "out", dict(libraries={"lib": pin}))
+                apply.assert_not_called()
+            self.assertEqual((root / "out/lib/main.mkt").read_text(), "fixed")
+
+    def test_git_pin_must_include_the_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source/lib"
+            source.mkdir(parents=True)
+            before = verify.tree_digest(source)
+            (source / ".git").mkdir()
+            pin = dict(revision="current", before=before, after="different", patch="unused")
+            with patch.object(verify, "export_pin", side_effect=lambda repo, path, pin, ports: path.mkdir()), \
+                    patch.object(verify, "patch_copy") as apply, self.assertRaises(ValueError):
+                verify.prepare(source.parent, root / "out", dict(libraries={"lib": pin}))
+            apply.assert_not_called()
+            self.assertFalse((root / "out").exists())
+
+    def test_inventory_uses_catalogue_revisions(self):
+        root = verify.HERE.parents[1]
+        if not (root / "sources.toml").exists():
+            self.skipTest("Standalone driver bundle")
+        pins = tomllib.loads((root / "sources.toml").read_text())["libraries"]
+        ports = tomllib.loads((root / "patches/ports.toml").read_text())
+        info = json.loads((verify.HERE / "inventory.json").read_bytes())
+        for name, pin in info["libraries"].items():
+            if "revision" in pin:
+                self.assertEqual(pin["revision"], pins[name]["revision"], name)
+            if "port" in pin:
+                self.assertEqual(ports[name], dict(revision=pin["revision"], patch_sha256=pin["port"]))
+
+    def test_library_only_reports_are_checked(self):
+        library = self.data["obligations"][1]
+        data = dict(self.data, total=1, replayed=1, obligations=[library])
+        expected = dict(self.expected, total=1, expected=self.expected["dependencies"])
+        with self.assertRaisesRegex(ValueError, "Missing driver"):
+            verify.verify_report(data, expected)
+        self.assertEqual(verify.verify_report(data, expected, driver=False), 1)
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            verify.verify_report(data, dict(expected, expected="stale"), driver=False)
+
+    def test_full_survey(self):
+        programs, drivers = survey.read_survey()
+        self.assertEqual(len(programs), 167)
+        self.assertEqual(len(drivers), 33)
+        with (verify.HERE / "survey.csv").open() as source:
+            rows = list(csv.DictReader(source))
+        for key, total in (("prior_open", 105), ("prior_goals", 1653825), ("matched_prior_rows", 1652884)):
+            self.assertEqual(sum(int(row[key]) for row in rows), total)
+        self.assertEqual(sum(p["total"] for p in programs.values()), 1695716)
+        self.assertEqual(sum(p["total"] for p in drivers.values()), 467209)
+        self.assertEqual({p for p in programs if p.startswith("examples/")},
+                         {"examples/norito", "examples/norito/native_string"})
 
     def test_compiler_protocol(self):
         driver = "ivm/conformance/memory"

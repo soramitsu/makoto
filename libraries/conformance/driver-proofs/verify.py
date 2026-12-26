@@ -1,4 +1,4 @@
-"""Apply the conformance repairs in a fresh directory and optionally replay the drivers."""
+"""Export the pinned conformance drivers in a fresh directory and optionally replay them."""
 import argparse
 import hashlib
 import io
@@ -53,10 +53,9 @@ def patch_copy(folder, patch, digest, strict=True):
                    cwd=folder, check=True, env=env)
 
 
-def export_pin(repo, folder, pin, ports):
-    """Ignore working files. The inventory fixes the expected post-port tree."""
-    revision = pin["revision"]
-    raw = subprocess.check_output(["git", "-C", repo, "archive", "--format=tar", revision])
+def export_tree(repo, folder, revision, *paths):
+    """Read a Git snapshot without changing branches or reading working files."""
+    raw = subprocess.check_output(["git", "-C", repo, "archive", "--format=tar", revision, "--", *paths])
     folder.mkdir()
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         for entry in archive:
@@ -69,6 +68,13 @@ def export_pin(repo, folder, pin, ports):
                 with target.open("xb") as out:
                     shutil.copyfileobj(archive.extractfile(entry), out)
                 target.chmod(0o755 if entry.mode & 0o111 else 0o644)
+
+
+def export_pin(repo, folder, pin, ports):
+    revision = pin["revision"]
+    export_tree(repo, folder, revision)
+    if "sha256" in pin:
+        check(tree_digest(folder) == pin["sha256"], f"Wrong source digest for {folder.name}")
     if "port" in pin:
         name = f"{folder.name}-{revision[:8]}-port.patch"
         patch_copy(folder, ports / name, pin["port"], strict=False)
@@ -85,21 +91,25 @@ def prepare(libraries, dest, inventory, ports=None):
         for name, pin in inventory["libraries"].items():
             src = libraries / name
             folder = stage / name
-            if "revision" in pin and (src / ".git").exists():
+            archive = "revision" in pin and (src / ".git").exists()
+            if archive:
                 export_pin(src, folder, pin, ports or libraries / "patches")
             else:
                 check(src.is_dir() and not src.is_symlink(), f"Missing library {src}")
                 check(not (src / ".git").exists(), f"Expected exported directory {src}")
                 shutil.copytree(src, folder, symlinks=True)
-            check(tree_digest(folder) == pin["before"], f"{name} input digest differs")
-            if "patch" in pin:
+            actual = tree_digest(folder)
+            # Only the historical clean exports need the driver patch. A Git
+            # archive must already contain the repair at the recorded revision.
+            if not archive and "patch" in pin and actual == pin["before"]:
                 patch = HERE / "patches" / (name + ".patch")
                 patch_copy(folder, patch, pin["patch"])
-            check(tree_digest(folder) == pin.get("after", pin["before"]), f"{name} output differs")
+                actual = tree_digest(folder)
+            check(actual == pin.get("after", pin["before"]), f"{name} input digest differs")
         stage.rename(dest)
 
 
-def verify_replay(data, before):
+def verify_replay(data, before, *, driver=True):
     check(not data["definition_admission_error"] and not data["unadmitted_definitions"],
           "Unadmitted definitions")
     goals = {o["id"]: [o["goal_digest"], o["replayed"], o["evidence_profile"], o["open_reason"]]
@@ -111,19 +121,20 @@ def verify_replay(data, before):
     check(data["replayed"] == len(goals) and data["open"] == 0, "Inconsistent replay counters")
     if "dependencies" in before:
         check(dependency_digest(goals) == before["dependencies"], "A linked library goal changed")
-    check(any(k.startswith("main::") for k in goals), "Missing driver goals")
+    if driver:
+        check(any(k.startswith("main::") for k in goals), "Missing driver goals")
     return goals
 
 
-def verify_report(data, before):
-    goals = verify_replay(data, before)
+def verify_report(data, before, *, driver=True):
+    goals = verify_replay(data, before, driver=driver)
     check(data["total"] == before.get("total"), "Unexpected total goal count")
     check(data["source_tree"] == before.get("source_tree"), "Different source tree")
     check(goal_digest(goals) == before.get("expected"), "Driver obligation inventory differs")
     return len(goals)
 
 
-def replay(libraries, target, compiler, slot, expected):
+def replay(libraries, target, compiler, slot, expected, *, driver=True):
     argv = ([slot] if slot else []) + [compiler, "--package", libraries / target,
                                        "--message-format", "json", "proof-coverage"]
     env = dict(os.environ, KAMOTSU_EVIDENCE_CACHE="off", KAMOTSU_JOBS="2")
@@ -133,7 +144,7 @@ def replay(libraries, target, compiler, slot, expected):
     reports = [v for v in map(json.loads, result.stdout.splitlines())
                if v.get("kind") == "proof-coverage"]
     check(len(reports) == 1, f"Missing or duplicate report for {target}")
-    count = verify_report(reports[0], expected)
+    count = verify_report(reports[0], expected, driver=driver)
     print(f"{target}   {count} replayed, no open goals", flush=True)
     return count
 
