@@ -1,0 +1,86 @@
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -1,15 +1,25 @@
+-fn number(packet: &[u8], at: usize, width: usize) -> u64 {
++fn number(packet: &[u8], at: usize) -> u64
++    requires at + 8 <= packet.len()
++{
+     let mut v = 0u64;
+     let mut i: usize = 0;
+-    while i < width
+-        decreases width - i
++    while i < 8
++        decreases 8 - i
+     {
+-        v = v | ((packet[at + i] as u64) << ((i * 8) as u32));
++        v |= (packet[at + i] as u64) << ((i * 8) as u32);
+         i += 1;
+     }
+     v
+ }
+-fn bytes(packet: &[u8], at: usize) -> [u8; 32] {
++fn segment(packet: &[u8]) -> u32
++    requires packet.len() >= 180
++{
++    (packet[176] as u32) | ((packet[177] as u32) << 8)
++        | ((packet[178] as u32) << 16) | ((packet[179] as u32) << 24)
++}
++fn bytes(packet: &[u8], at: usize) -> [u8; 32]
++    requires at + 32 <= packet.len()
++{
+     let mut out = [0u8; 32];
+     let mut i: usize = 0;
+     while i < 32
+@@ -20,13 +30,15 @@
+     }
+     out
+ }
+-fn limbs(packet: &[u8], at: usize) -> [u64; 4] {
++fn limbs(packet: &[u8], at: usize) -> [u64; 4]
++    requires at + 32 <= packet.len()
++{
+     let mut out = [0u64; 4];
+     let mut i: usize = 0;
+     while i < 4
+         decreases 4 - i
+     {
+-        out[i] = number(&packet, at + i * 8, 8);
++        out[i] = number(&packet, at + i * 8);
+         i += 1;
+     }
+     out
+@@ -45,10 +57,11 @@
+     println();
+ }
+ fn one(kind: u8, packet: &[u8])
++    requires packet.len() == 292
+     uses io
+ {
+     if kind == 0 {
+-        let a = match kaigi_statement::action(number(&packet, 168, 8)) {
++        let a = match kaigi_statement::action(number(&packet, 168)) {
+             Some(v) => v,
+             None => {
+                 println();
+@@ -60,7 +73,7 @@
+             call_id: limbs(&packet, 32),
+             host_id: limbs(&packet, 64),
+             subject_id: limbs(&packet, 96),
+-            sequence: number(&packet, 160, 8),
++            sequence: number(&packet, 160),
+             action: a,
+             pre_roster_root: bytes(&packet, 128),
+         };
+@@ -84,9 +97,9 @@
+             call_id: limbs(&packet, 32),
+             host_id: limbs(&packet, 64),
+             pre_roster_root: bytes(&packet, 128),
+-            segment_index: number(&packet, 176, 4) as u32,
+-            duration_ms: number(&packet, 180, 8),
+-            billed_gas: number(&packet, 188, 8),
++            segment_index: segment(&packet),
++            duration_ms: number(&packet, 180),
++            billed_gas: number(&packet, 188),
+         };
+         let o = kaigi_statement::UsageOutputs {
+             host_commitment: bytes(&packet, 196),

@@ -1,0 +1,88 @@
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -1,47 +1,52 @@
+-fn byte() -> u8
+-    uses io
+-{
+-    match read_byte() {
+-        Some(b) => b,
+-        None => {
+-            assert false;
+-            0
+-        }
+-    }
+-}
+-fn fill(bytes: &mut [u8], used: usize)
++fn fill(bytes: &mut [u8], used: usize) -> bool
++    requires used <= bytes.len()
+     uses io
+ {
+     let mut i: usize = 0;
+     while i < used
+         decreases used - i
+     {
+-        bytes[i] = byte();
++        bytes[i] = match read_byte() { Some(v) => v, None => { return false; } };
+         i += 1;
+     }
++    true
+ }
+-fn check(msg: &mut [u8]) -> bool
++fn length() -> Option<usize>
+     uses io
+ {
++    let lo = match read_byte() { Some(b) => b, None => { return None; } };
++    let hi = match read_byte() { Some(b) => b, None => { return None; } };
++    Some((lo as usize) + 256 * (hi as usize))
++}
++// A truncated record must never count as an expected negative verdict.
++fn check(msg: &mut [u8]) -> Option<bool>
++    uses io
++{
++    if msg.len() < 2 { return None; }
+     let mut key = [0u8; 1952];
+-    fill(&mut key, 1952);
++    let read_key = fill(&mut key, 1952);
++    if !read_key { return None; }
+     let mut sig = [0u8; 3309];
+-    fill(&mut sig, 3309);
++    let read_sig = fill(&mut sig, 3309);
++    if !read_sig { return None; }
+     let mut ctx = [0u8; 256];
+-    let c = byte() as usize + 256 * byte() as usize;
++    let c = match length() { Some(v) => v, None => { return None; } };
+     if c > ctx.len() {
+-        return false;
++        return None;
+     }
+-    fill(&mut ctx, c);
++    let read_ctx = fill(&mut ctx, c);
++    if !read_ctx { return None; }
+     msg[0] = 42;
+     msg[1] = 43;
+-    let n = byte() as usize + 256 * byte() as usize;
++    let n = match length() { Some(v) => v, None => { return None; } };
+     let mut i: usize = 0;
++    if n > msg.len() - 2 { return None; }
+     while i < n decreases n - i {
+-        msg[i + 2] = byte();
++        msg[i + 2] = match read_byte() { Some(v) => v, None => { return None; } };
+         i += 1;
+     }
+-    mldsa65::verify_range(&key, &msg, 2, 2 + n, &ctx, c, &sig)
++    let valid = mldsa65::verify_range(&key, &msg, 2, 2 + n, &ctx, c, &sig);
++    Some(valid)
+ }
+ fn main() -> u8
+     uses io, alloc
+@@ -57,7 +62,9 @@
+                 return 2;
+             }
+         };
+-        let ok = check(&mut scratch_bytes(65538));
++        if expected > 1 { return 2; }
++        let result_read = check(&mut scratch_bytes(65538));
++        let ok = match result_read { Some(v) => v, None => { return 2; } };
+         if ok != (expected == 1) {
+             print_uint(i as u64);
+             println();

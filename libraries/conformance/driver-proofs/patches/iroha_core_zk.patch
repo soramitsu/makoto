@@ -1,0 +1,100 @@
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -36,6 +36,7 @@
+     let mut count: usize = 0;
+     let mut next = read_byte();
+     while next != None && tally < 65536
++        invariant count <= tally
+         decreases 65536 - tally
+     {
+         let op = match next {
+--- a/conformance/envelope/src/main.mkt
++++ b/conformance/envelope/src/main.mkt
+@@ -38,6 +38,7 @@
+     let mut accepted: usize = 0;
+     let mut admitted: usize = 0;
+     while tally < 2048 && next != None
++        invariant accepted <= tally && admitted <= tally
+         decreases 2048 - tally
+     {
+         let code = match next {
+@@ -114,6 +115,7 @@
+                 return 1;
+             }
+         };
++        if should > 1 { return 1; }
+         let digest = confidential_envelope::key_hash_prefix(&label, label_size, &vk, key_size);
+         if digest != Some(pin) {
+             return 1;
+@@ -142,7 +144,9 @@
+                         return 1;
+                     }
+                 };
+-                if v.rows != n || v.relation != relation || v.body.end - v.body.start != size {
++                if v.rows != n || v.relation != relation || v.body.start > v.body.end
++                    || v.body.end > wire_size || wire_size > wire.len()
++                    || v.body.end - v.body.start != size {
+                     return 1;
+                 }
+                 let mut i: usize = 0;
+@@ -154,11 +158,11 @@
+                     }
+                     i += 1;
+                 }
+-                i = 0;
+-                while i < size
+-                    decreases size - i
++                i = v.body.start;
++                while i < v.body.end
++                    decreases v.body.end - i
+                 {
+-                    if read_byte() != Some(wire[v.body.start + i]) {
++                    if read_byte() != Some(wire[i]) {
+                         return 1;
+                     }
+                     i += 1;
+@@ -172,6 +176,7 @@
+         let ok = read_data(&mut registered_label, registered_size);
+         if !ok { return 1; }
+         let expect_bound = match read_byte() { Some(x) => x, None => { return 1; } };
++        if expect_bound > 1 { return 1; }
+         let bound = confidential_envelope::admit(&wire, wire_size, outer_limit, inner_limit,
+             &label, label_size, &registered_label, registered_size, &vk, key_size, relation);
+         if (bound != None) != (expect_bound == 1) {
+@@ -184,11 +189,12 @@
+                 while j < 2 decreases 2 - j {
+                     let span = if j == 0 { opened.descriptor } else { opened.vk };
+                     let count = match read_u32() { Some(x) => x as usize, None => { return 1; } };
+-                    if span.end - span.start != count { return 1; }
+-                    let mut offset: usize = 0;
+-                    while offset < count decreases count - offset {
+-                        if read_byte() != Some(vk[span.start + offset]) { return 1; }
+-                        offset += 1;
++                    if span.start > span.end || span.end > key_size || key_size > vk.len()
++                        || span.end - span.start != count { return 1; }
++                    let mut at = span.start;
++                    while at < span.end decreases span.end - at {
++                        if read_byte() != Some(vk[at]) { return 1; }
++                        at += 1;
+                     }
+                     j += 1;
+                 }
+--- a/conformance/registered/src/main.mkt
++++ b/conformance/registered/src/main.mkt
+@@ -5,12 +5,14 @@
+     uses io, fs, env{
+     let mut path = [0u8; 1024];
+     let n = os_arg(index, &mut path);
+-    if n <= 0 { return None; }
++    if n <= 0 || n as usize > path.len() { return None; }
+     let fd = os_open(&path, n as usize, 0);
+     if fd < 0 { return None; }
+     let mut used: usize = 0;
+     let mut clean = true;
+-    while used < out.len() && clean decreases out.len() - used {
++    while used < out.len() && clean
++        decreases if clean { out.len() - used } else { 0 }
++    {
+         let space = out.len() - used;
+         let amount = os_read(fd, &mut out, used, space);
+         if amount < 0 { let closed = os_close(fd); return None; }

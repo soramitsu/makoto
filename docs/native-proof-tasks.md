@@ -2546,6 +2546,38 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### Pinned conformance drivers on 2026-12-26
+
+The [optional driver patches](../libraries/conformance/driver-proofs/README.md)
+cover the 33 programs with open goals or load errors in the 167-package
+pinned comparison. The 31 previously loaded drivers had 105 open obligations
+across overflow, bounds, assertion, shift and termination checks. After the
+input-handling changes they replay 425,433/425,433. All 424,377 linked
+obligations match by ID, digest, verdict, evidence profile and open reason.
+Of the old open IDs, 45 changed digest and 60 disappeared.
+
+The file driver now declares the 0.2 host effects and replays 1,195/1,195.
+The block stream driver declares `thread` and replays 40,581/40,581.
+There are no open families in these 33 reports. The total of 467,209
+includes repeated dependencies. The patches leave the library pins,
+production proof rules and trusted S0 backend unchanged.
+
+Use the [recorded inputs](../libraries/conformance/driver-proofs/inventory.json)
+and a frozen compiler matching the sources in `86ddf79e`. From the Makoto
+root in the shared checkout run
+
+```sh
+work=$(mktemp -d)
+python3.12 -B libraries/conformance/driver-proofs/verify.py \
+    "$PINNED_LIBRARIES" "$work/libraries" --ports libraries/patches \
+    --kamotsu "$KAMOTSU" --slot target/services-build/slot/run.sh
+```
+
+For a quick check of both profiles, add `--package ml_dsa/conformance`
+and `--package kaigi_zk/conformance` to the command. On a fresh export
+these replayed 826/826 and 1,260/1,260 respectively. Both counts are
+already included in the full total.
+
 ### Nested field slices and current qualification on 2026-12-20
 
 The new [field-slice preparation](../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
