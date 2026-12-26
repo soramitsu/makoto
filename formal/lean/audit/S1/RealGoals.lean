@@ -1,5 +1,9 @@
 import DataGoalRule
 import DataGoalLevel
+import DataLawRoutes
+import DataExampleGoals
+import DataLemmaQuestions
+import DataSpecQuestions
 import DataBytes
 import Lean.Data.Json
 
@@ -61,12 +65,37 @@ private def observeEntry (p : Program) (i : Nat) : String :=
   | .rejected why site ticks => s!"{reprStr why} at {site} in {ticks} ticks"
 
 private def body (p : Program) (f : Func) (i : Nat) : Json :=
-  let lines := (goals p f).map (realGoalRows p f)
+  -- A call-site proof of the instantiated law is an additional requirement
+  -- of this model. Keep its full text separate from Ukehi's obligations.
+  let parts := (goals p f).map fun gs => gs.partition fun g => g.cls == .lemmaLaw
+  let lines := parts.map fun (_,gs) => realGoalRows p f gs
+  let laws := parts.map fun (gs,_) => realGoalRows p f gs
+  let proofs := parts.map fun (gs,_) => gs.map (Laws.accepts p)
   Json.mkObj [("id", toJson i), ("name", toJson s!"{f.name.modName}::{f.name.name}"),
-              ("static", toJson (Calls.function handed p f)), ("goals", toJson lines)]
+              ("static", toJson (Calls.function handed p f)), ("goals", toJson lines),
+              ("lemma_laws", toJson laws), ("law_checks", toJson proofs)]
+
+private def declaration (kind : String) (name : QName) (rows : Option (List String)) : Json :=
+  Json.mkObj [("kind", toJson kind), ("name", toJson s!"{name.modName}::{name.name}"), ("goals", toJson rows)]
+
+private def declarations (p : Program) : List Json :=
+  let specs := p.specFns.zipIdx.map fun (s,i) =>
+    let rows := (SpecQuestions.goals p i).map fun qs =>
+      let lines := realGoalRows p (SpecQuestions.asFunc s) (qs.map (·.obligation))
+      (lines.zip qs).map fun (line,q) =>
+        if q.refinement then line.replace "#d.postcondition." "#d.refinement." else line
+    declaration "spec_fn" s.name rows
+  let lemmas := p.lemmas.zipIdx.map fun (l,i) =>
+    let rows := (LemmaQuestions.goals p i).map fun gs =>
+      (realGoalRows p (LemmaQuestions.asFunc l) gs).map fun row => row.replace "#d.lemma_law." "#d.lemma."
+    declaration "lemma" l.name rows
+  let examples := p.examples.map fun e =>
+    declaration "example" e.name ((ExampleGoals.questions p e).map (realExampleRows p))
+  specs ++ lemmas ++ examples
 
 def main (files : List String) : IO Unit := do
-  for file in files do
+  let includeDecls := files.head? == some "--declarations"
+  for file in (if includeDecls then files.drop 1 else files) do
     let bytes := (← IO.FS.readBinFile file).data.toList
     let some p := decoded bytes | failed s!"cannot decode canonical Core {file}"
     let some entry := p.entry | failed s!"missing entry {file}"
@@ -74,5 +103,7 @@ def main (files : List String) : IO Unit := do
       if f.body.isSome then some (body p f i) else none
     let result := Json.mkObj [("name", toJson p.package), ("entry", toJson entry),
         ("accepted", toJson (Calls.accepts handed p)), ("layered", toJson (layered p)),
+        ("modeled", toJson (Laws.modeled p id)),
+        ("declarations", if includeDecls then toJson (declarations p) else Json.null),
         ("run", toJson (observeEntry p entry)), ("bodies", toJson rows)]
     IO.FS.writeFile (file ++ ".lean-observation") result.compress

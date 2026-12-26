@@ -156,12 +156,12 @@ def Inv (p : Program) (f : Func) (c : Config Window) (s : Store) : Prop :=
   c.saved = [] ∧ ∃ st, Models p f st s ∧ (dest p f c.live.stack).next st
 
 structure Closed (p : Program) (f : Func) : Prop where
-  locals : ∀ (l : Nat) d, f.locals[l]? = some d → bounded p 64 d.ty = true
+  locals : ∀ (l : Nat) d, f.locals[l]? = some d → boundSlot p d = true
   ret : bounded p 64 f.ret = true
 
 theorem shaped (ty : Closed p f) (m : Models p f st s) : typed p f s = true := by
   simp only [Full.typed,Bool.and_eq_true,beq_iff_eq,zipAll]
-  exact ⟨m.size,fun k v d a b => hasFits (ty.locals k d b) (m.typed k v d a b)⟩
+  exact ⟨m.size,fun k v d a b => slotFits (ty.locals k d b) (m.typed k v d a b)⟩
 
 theorem finished {v : Value} (ty : Closed p f) (m : Models p f st s) (none : closed p f st = true)
     (good : Has p false f.ret v) : finish p f s v = true := by

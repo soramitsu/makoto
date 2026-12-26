@@ -111,6 +111,68 @@ This route uses `prove --native-proofs` and requires no linker for the Makoto
 package. The measured run used a proof report. The separate Ofuda input
 path has not been exercised here.
 
+## Replay all 18 product receipts
+
+Use the same archive for the [four loop receipts](product_replay.py) and
+the [complete package](product_package.py). Run the following commands
+from the same source tree with Lean 4.30.0 and `leanchecker` on the path.
+Each `--work` directory must be new. The two drivers can run independently.
+Omit `--reuse` to rebuild dependencies. Supply only trusted directories
+from earlier checks when reusing compiled modules.
+
+```sh
+python3 -B formal/lean/audit/S1/product_replay.py \
+  --archive /tmp/product-fresh --work /tmp/product-rules \
+  --reuse /tmp/product-fresh/lean --jobs 1
+python3 -B formal/lean/audit/S1/product_package.py \
+  --archive /tmp/product-fresh --work /tmp/product-package \
+  --reuse /tmp/product-fresh/lean --reuse /tmp/product-rules --jobs 1
+```
+
+The larger arithmetic reductions run in separate processes with a
+12,800 MB Lean memory limit. Increase `--jobs` only if several such
+processes can run together. Each driver records its input digests,
+theorem audit and results in `report.json` under its work directory.
+
+| Selector | Receipt indices, starting at zero | What the replay checks |
+| --- | --- | --- |
+| `direct` | 0, 1, 3, 4, 6, 7, 8, 10, 11, 13, 15, 16 | Regenerated affine branches, stopping when two inequalities contradict each other |
+| `bounds` | 2, 14 | Initial product invariant and the overflow check at site 7 |
+| `sliced` | 9, 17 | Entry to the inner loop and the postcondition after the outer loop exits |
+| `cases` | 5 | Preservation of the outer invariant, with one polynomial component |
+| `polynomial` | 12 | Preservation of the inner invariant after both increments |
+
+[The loop rules](ProductRules.lean) check the claim, the operand
+identities and the required premises of the raw question. For instance,
+the outer invariant uses the inner loop's false guard and upper bound
+to establish equality at exit. [The equations](ProductEquations.lean)
+relate each sign of a failed equality to the rows used by the arithmetic
+checker. [Replay](ProductReplay.lean) checks canonical receipt bytes
+and compares the call arguments built from each full archived branch
+with those from its nonzero rows. Rows with zero weight contribute no
+cells to that call. The generated `ProductArchive.lean` proves the four
+raw questions and all four receipt verdicts in the Lean kernel. The
+separate bounds driver proves the other two specialized verdicts.
+
+[The package theorem](ProductPackage.lean) applies
+[`Package.correct`](DataPackage.lean) to all five selectors. In the
+generated `ProductTable.lean`, `ifAccepted` specializes the implication to
+the archived Core and table. Success identifies the decoded program
+uniquely and gives [the S1 safety and termination guarantees](data_package.md)
+for admissible inputs satisfying the preconditions, for each interpretation
+of the specification functions. The [evaluator](ProductPackageVM.lean)
+ran `Package.verify` on seven function rows and matched all 18 unfiltered
+questions with Ukehi. It rejected nine changes to Core, the table,
+the receipt bytes, the identity or the selector. The loop replay also
+rejected eight changes per receipt, including missing premises and
+changed active rows.
+
+The full table's success is an executable observation. The kernel checks
+the implication from success. The four loop rules cover these specific
+forms of invariants, guards and assignments. General selector lowering,
+equivalence to the production verifier and execution of a Windows image
+remain outside this check.
+
 ## The fragment
 
 A question exists for these forms:
@@ -206,8 +268,8 @@ These are finite checks by a program.
 | `bump`, `twice` and `down`, which call each other and themselves | 12 | 12 | 12 | 12 |
 
   The other six certificates of `product` have the selectors `bounds` (2),
-  `sliced` (2), `cases` (1) and `polynomial` (1). The separate ordered
-  bounds replay above leaves four of those six outside its coverage.
+  `sliced` (2), `cases` (1) and `polynomial` (1). The separate
+  [package replay](#replay-all-18-product-receipts) covers all six.
   `productValid` proves all obligations in Lean for the program of that module,
   which the production builders write and not the front end. For the third package
   the program also evaluates the static check for calls and `layered`. So all

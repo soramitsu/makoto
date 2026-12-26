@@ -16,12 +16,20 @@ def answer? : Result → Option Value
   | .success out => some out.value
   | .rejected .. => none
 
+/-- Stack shorthand for examples whose source does not read stdin. -/
+structure NoInput where
+  live : Act
+  saved : List Act
+  room : Nat
+
+def NoInput.state (x : NoInput) : State := ⟨x.live,noInput,x.saved,x.room⟩
+
 /-- Evaluate one effect or one check of a stack by the interpreter's equations. -/
 macro "compute" : tactic => `(tactic|
   simp [elems,slices,view,give,partly,rowAt,cut,Row.value,Row.fill,Value.kind,Value.children,Kind.row,
-    Calls.boot,Calls.perform,Calls.branch,touched,taken,moved,claimed,named,inside,write,writable,signature,framed,reach,opOf,output,call,lend,pass,steady,
+    NoInput.state,Calls.boot,Calls.perform,Calls.branch,touched,taken,moved,claimed,named,inside,write,writable,signature,framed,reach,opOf,output,readTarget,call,lend,pass,steady,
     Full.take,seen,collect,restore,resume,result,Calls.answer,Calls.shape,Calls.finish,State.acts,Act.ids,Full.perform,
-    prepare,init,params,viewsOf,mutsOf,loansOf,intact,guard,local',mutable,temp,owner,Full.branch,select,Full.compute,readOperand,readAll,constant,load,
+    prepare,init,slotKinds,params,viewsOf,mutsOf,loansOf,intact,guard,local',mutable,temp,owner,Full.branch,select,Full.compute,readOperand,readAll,constant,load,
     locate,resolve,get,assign,patch,dropAt,must,require,Store.replace,Store.nat,Store.inventory,Store.ids,
     Value.every,filled,Value.live,Value.owners,Kind.owns,boxed,number,bit,unit,empty,typed,fits,
     parts,Data.inRange,Data.bits,Data.signed,Bind.bind,Except.bind,pure,Except.pure,nothing])
@@ -42,19 +50,19 @@ theorem answerStart (begins : Begins p fid args b f c w) (n : Nat)
     answer? (enter p fid args b n) = some v := by rw [starts begins,rest]
 
 /-- One step of a run whose effect and next configuration are known. -/
-theorem turn (t : State) (a : Advice) (c' : Config Window) (room : spent machine b c = false)
-    (eff : effectAt machine engine p f s c.live.stack = .ok ⟨t,a,none⟩) (ok : Calls.shape p t = true)
+theorem turn (t : NoInput) (a : Advice) (c' : Config Window) (room : spent machine b c = false)
+    (eff : effectAt machine engine p f s c.live.stack = .ok ⟨t.state,a,none⟩) (ok : Calls.shape p t.state = true)
     (go : step machine p b a c = ⟨m,.running,c'⟩) :
-    drive machine engine p f b (n+1) c s = (drive machine engine p f b n c' t).before ⟨t,a,none⟩ := by
-  have ok : engine.shape p f t = true := ok
+    drive machine engine p f b (n+1) c s = (drive machine engine p f b n c' t.state).before ⟨t.state,a,none⟩ := by
+  have ok : engine.shape p f t.state = true := ok
   simp [drive,room,eff,ok,go]
 
-theorem last (t : State) (a : Advice) (room : spent machine b c = false)
-    (eff : effectAt machine engine p f s c.live.stack = .ok ⟨t,a,some v⟩) (ok : Calls.shape p t = true)
-    (done : (step machine p b a c).status = .returned) (whole : Calls.finish p t v = true) :
+theorem last (t : NoInput) (a : Advice) (room : spent machine b c = false)
+    (eff : effectAt machine engine p f s c.live.stack = .ok ⟨t.state,a,some v⟩) (ok : Calls.shape p t.state = true)
+    (done : (step machine p b a c).status = .returned) (whole : Calls.finish p t.state v = true) :
     answer? (drive machine engine p f b (n+1) c s) = some v := by
-  have ok : engine.shape p f t = true := ok
-  have whole : engine.finish p f t v = true := whole
+  have ok : engine.shape p f t.state = true := ok
+  have whole : engine.finish p f t.state v = true := whole
   simp [drive,room,eff,ok,done,whole,answer?]
 
 theorem halts (room : spent machine b c = false)
@@ -108,7 +116,7 @@ theorem deepStops (a : Nat) (x : Bool) : reason (enter deep 0 [bit true,boxed a 
       show Calls.perform deep _ (.Call ..) = _; simp only [deep,single,deepFn,body,s,up]; compute)
       (by simp only [deep,single,deepFn,body,s,up]; cases x <;> compute) rfl,
     before,turn ⟨⟨0,s,[],[],some 2⟩,[up],0⟩ {condition := true} _ (by decide) (by
-      refine Eq.trans (b := Calls.branch ⟨⟨0,s,[],[],some 2⟩,[up],0⟩ (.Copy 0)) rfl ?_; simp only [s]; compute)
+      refine Eq.trans (b := Calls.branch ⟨⟨0,s,[],[],some 2⟩,noInput,[up],0⟩ (.Copy 0)) rfl ?_; simp only [s]; compute)
       (by simp only [deep,single,deepFn,body,s,up]; cases x <;> compute) rfl,before]
   exact halts (by decide) (by show Calls.perform deep _ (.Call ..) = _; simp only [deep,single,deepFn,body,s,up]; compute)
 
@@ -214,6 +222,38 @@ theorem observesText :
     (output {textPrint with name := ⟨"@builtin","println"⟩,intrinsic := some .Println} none [] []).bind
       (Output.event ⟨[],[],[]⟩) = some (.inl [10]) := by decide
 
+/-! A single read followed by a return. The next observation may differ from
+    the first, and even EOF is an explicit response supplied by the oracle. -/
+def readByte : Func :=
+  {textPrint with name := ⟨"@builtin","read_byte"⟩, intrinsic := some .ReadByte, ret := byteType, span := ⟨4294967295,0,0⟩}
+
+def readFn : Func :=
+  {body [] byteType [temp 0 byteType]
+    [at' 0 (.Call (some 0) (.Fn 1) [] []), at' 1 (.Return (some (.Copy 0)))] with effects := [.Io]}
+
+def reader := several [readFn,readByte]
+
+theorem readAdmitted : Calls.accepts values reader = true := by decide
+
+theorem badReader :
+    Calls.accepts values (several [{readFn with effects := []},readByte]) = false ∧
+    Calls.accepts values (several [{readFn with locals := [temp 0 (.Int .U8)]},readByte]) = false ∧
+    Calls.accepts values (several [readFn,{readByte with effects := []}]) = false ∧
+    Calls.accepts values (several [readFn,{readByte with intrinsic := some .Println}]) = false ∧
+    readSite reader none 1 [] [] = false ∧
+    readSite reader (some 0) 1 [.Value (.Copy 0)] [] = false := by decide
+
+theorem arbitraryRead (input : Oracle) :
+    let m : State := ⟨⟨0,⟨[empty],[],[]⟩,[],[],none⟩,input,[],0⟩
+    Calls.perform reader m (.Call (some 0) (.Fn 1) [] []) =
+      .ok {data := ⟨⟨0,⟨[byteValue (input 0)],[],[]⟩,[],[],none⟩,nextInput input,[],0⟩} := by
+  dsimp only
+  change receive _ (some 0) = _
+  cases e : input 0 with
+  | none => simp only [receive,e,byteValue]; compute
+  | some b => simp only [receive,e,byteValue]; compute
+
+#print axioms arbitraryRead
 #print axioms deepRuns
 #print axioms deepStops
 #print axioms relayReturns

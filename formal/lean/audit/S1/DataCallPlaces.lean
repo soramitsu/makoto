@@ -490,7 +490,7 @@ theorem lentPlace (models : Models p f st s) (ok : lendAt p f pre st k m ty a = 
     (types : ∀ q t a', spot p f pre q = some a' → Suits p a' t → pre.ready q = true → Has p false t (glance b q (sliced p t))) :
     ∃ v looks back t, pass (sliced p ty) s k m a = some (v,looks,back,t) ∧ Models p f u t ∧ Has p false ty v ∧
       looks.map (·.1) = (if m = .Ref then [k] else []) ∧ back.map (·.1) = (if m = .RefMut then [k] else []) ∧
-      back = xs.map (fun x => (x.1,x.2.1)) ∧ Frame b (tasks (sliced p ty) a) s t ∧
+      back = xs.map (fun x => (x.1,some x.2.1)) ∧ Frame b (tasks (sliced p ty) a) s t ∧
       (∀ j q, (j,q) ∈ looks → j = k ∧ (q,false,sliced p ty) ∈ tasks (sliced p ty) a ∧
         Sees t q (sliced p ty) (zone b q (sliced p ty)) v) ∧
       (∀ j q t', (j,q,t') ∈ xs → t' = ty ∧ j = k ∧ (q,true,sliced p ty) ∈ tasks (sliced p ty) a ∧
@@ -521,7 +521,7 @@ theorem lentPlace (models : Models p f st s) (ok : lendAt p f pre st k m ty a = 
     have good := types q ty a' place (suited suit) safe
     have sees := shown (q,true,sliced p ty) (by simp [tasks])
     obtain ⟨r,got,put,sees',models⟩ := lendsAt models sees place (suited suit) good gap
-    refine ⟨_,[],[(k,q)],r,by simp only [pass,got]; rfl,models,good,by simp,by simp,rfl,
+    refine ⟨_,[],[(k,some q)],r,by simp only [pass,got]; rfl,models,good,by simp,by simp,rfl,
       .put put (by simp [tasks]),by simp,?_⟩
     intro j q' t' inside
     simp only [List.mem_singleton,Prod.mk.injEq] at inside
@@ -537,7 +537,7 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
     (apart : (tasksOf (elems p h) k as).Pairwise (Clear b)) :
     ∃ vs looks back t, lend (elems p h) s k qs as = some (vs,looks,back,t) ∧ Models p f u t ∧
       looks.map (·.1) = params .Ref k qs ∧ back.map (·.1) = params .RefMut k qs ∧
-      back = xs.map (fun x => (x.1,x.2.1)) ∧ Frame b (tasksOf (elems p h) k as) s t ∧
+      back = xs.map (fun x => (x.1,some x.2.1)) ∧ Frame b (tasksOf (elems p h) k as) s t ∧
       (∀ (i : Nat) v d, vs[i]? = some v → h.locals[k+i]? = some d → Has p false d.ty v) ∧
       (∀ j q, (j,q) ∈ looks → ∃ i v, j = k+i ∧ vs[i]? = some v ∧ v.live = true ∧
         Sees t q (elems p h j) (zone b q (elems p h j)) v) ∧
@@ -611,11 +611,11 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
 
 /-- Every lent place receives its new value. `S` holds the sizes of the
     arguments. -/
-theorem refilled {views : List Nat} {outs : List (Place × Value)} (models : Models p f u t)
-    (ok : refill p f pre xs u = some w) (keys : outs.map (·.1) = xs.map (·.2.1))
+theorem refilled {views : List Nat} {outs : List (Option Place × Value)} (models : Models p f u t)
+    (ok : refill p f pre xs u = some w) (keys : outs.map (·.1) = xs.map (fun e => some e.2.1))
     (sep : xs.Pairwise fun x y => Clear b (x.2.1,true,sliced p x.2.2) (y.2.1,true,sliced p y.2.2))
     (free : ∀ x ∈ xs, x.2.1.localId ∉ views ∧ ∀ y ∈ xs, mentions x.2.1.localId y.2.1.proj = false)
-    (each : ∀ (i : Nat) j q t' x, xs[i]? = some (j,q,t') → outs[i]? = some (q,x) → Has p false t' x ∧
+    (each : ∀ (i : Nat) j q t' x, xs[i]? = some (j,q,t') → outs[i]? = some (some q,x) → Has p false t' x ∧
       (sliced p t' = true → x.children.length = S j))
     (spots : ∀ j q t', (j,q,t') ∈ xs → (∃ a', spot p f pre q = some a' ∧ Suits p a' t') ∧
       ∃ v, v.children.length = S j ∧ Sees t q (sliced p t') (zone b q (sliced p t')) (blank q (sliced p t') v)) :
@@ -635,10 +635,10 @@ theorem refilled {views : List Nat} {outs : List (Place × Value)} (models : Mod
       obtain ⟨rfl,keys⟩ := keys
       simp only [refill,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
       obtain ⟨a',types,mid,fill,rest⟩ := ok
-      obtain ⟨⟨a'',types',suit⟩,v,size,sees⟩ := spots j q' ty (by simp)
+      obtain ⟨⟨a'',types',suit⟩,v,size,sees⟩ := spots j q ty (by simp)
       rw [types] at types'; cases types'
-      obtain ⟨good,len⟩ := each 0 j q' ty x rfl rfl
-      obtain ⟨far,free'⟩ := free (j,q',ty) (by simp)
+      obtain ⟨good,len⟩ := each 0 j q ty x rfl rfl
+      obtain ⟨far,free'⟩ := free (j,q,ty) (by simp)
       obtain ⟨r,done,put,_,models⟩ := givesAt models sees types suit good (fun yes => (len yes).trans size.symm) fill
       have fixed := putFixed sees types suit put
       simp only [List.pairwise_cons] at sep
@@ -763,7 +763,7 @@ theorem placesLend : Lends places Sound where
         obtain ⟨a,inside,here⟩ := List.mem_flatMap.mp (toUse mine)
         exact far _ (List.mem_flatMap.mpr ⟨a,inside,claimedUses here rfl⟩)
       · obtain ⟨_,_,⟨d,decl,rfl⟩,_⟩ := own j q t' (List.mem_of_getElem? here)
-        exact fine i j q x d (by rw [eq,List.getElem?_map,here]; rfl) there decl
+        exact fine i j (some q) x d (by rw [eq,List.getElem?_map,here]; rfl) there decl
       · obtain ⟨_,types,_,i,v,rfl,here,sees⟩ := own j q t' i
         exact ⟨types,v,by simp [sizes,here],sees⟩
 

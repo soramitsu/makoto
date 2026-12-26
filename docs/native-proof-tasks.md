@@ -17788,6 +17788,63 @@ general heap and task effects, remaining certificate selectors and the
 rules v2 proof for arbitrary Core remain open. These results leave the
 toolchain at S0. See [S1-06 and S1-12](assurance-ledger.md).
 
+### Windows reader packages and all 433 source questions (2026-12-26)
+
+This extends the preceding measurement. The [package theorem](../formal/lean/audit/S1/data_package.md)
+now quantifies over every stream of completed byte reads. Lean checked
+the complete executable packages decoded from the Windows `octet` and
+`escape` Core files. The former uses the two archived boundary
+certificates and three direct reader proofs. The latter has one
+postcondition and an entry body with no obligations. The package audit
+covered 255 modules and examined 2,970 theorem declarations in the
+selected modules. The [reader and scratch tests](../formal/lean/audit/S1/scratch.md)
+exercised 1,540 input cases, including all byte values and end of file.
+
+Reproduce from a frozen checkout with the tools listed above. Use one
+compiler for all runs, fresh work directories, and the two directories of
+reviewed Windows Ofuda files described in the
+[comparison guide](../formal/lean/audit/S1/real_goals.md).
+
+```sh
+audit=formal/lean/audit/S1
+cargo build --release --locked --offline -p makotoc
+python3 -B "$audit/data_package.py" --work /tmp/s1-package --jobs 2
+python3 -B "$audit/real_goals.py" --suite windows-reader --work /tmp/s1-windows \
+  --makotoc target/release/makotoc --print-controls --declarations --require-all \
+  --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
+python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
+python3 -B "$audit/real_goals.py" --suite archive --work /tmp/s1-archive \
+  --libraries /tmp/s1-pins --makotoc target/release/makotoc --require-all --print-controls
+for check in ReadInputs ScratchInputs; do
+  LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
+    --run "$audit/$check.lean" /tmp/s1-windows/inputs || exit
+done
+```
+
+| Inputs | Bodies equal to Ukehi | Function questions | All questions compared |
+| --- | ---: | ---: | ---: |
+| Seven acceptance programs | 35/35 | 192 | 317/317 |
+| Windows console and reader, including the seven | 44/44 | 265 | 433/433 |
+| Linked SHA-2, functions only | 25/25 | 395 | 395/661 |
+| Pinned Norito, functions only | 153/153 | 2,023 | 2,023/2,810 |
+
+The x86-64 MSVC comparison matched the ordered release identities and
+regenerated all 265 function, 108 example, 40 lemma and 20 specification
+questions. All eleven programs passed the static, call order and
+interpretation checks. Five extra call-site laws have separate derivations.
+The seven programs and both libraries together matched 2,610 function
+questions across 213 bodies. The library runs recognized all three
+additional Norito call-site laws. A model of every definition in each
+linked library remains open.
+
+These comparisons measure the generated questions. Proof of each answer
+is separate. The [product replay](../formal/lean/audit/S1/data_cert.md#replay-all-18-product-receipts)
+now accepts all 18 receipts in its native report and rejects 49 alterations.
+The Windows release packet still uses rules v1. [S1-04 and S1-06](assurance-ledger.md)
+require general allocation and failure, tasks, sharing and effects, and a
+rules v2 proof from all generated obligations to correctness of arbitrary
+decoded Core. Ukehi remains trusted at S0.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

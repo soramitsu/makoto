@@ -67,13 +67,13 @@ theorem emptiedReturns (a : Nat) (x : Bool) : answer? (enter emptied 0 [holds a 
   refine answerStart (f := emptyFn) ⟨by decide,rfl,rfl,rfl,first⟩ 40 ?_
   rw [turn ⟨⟨0,⟨[empty,holds a x],[],[]⟩,[],[],none⟩,[],1⟩ {} _ (by decide) (by
       show Calls.perform emptied _ (.Let ..) = _; facts; compute) (by facts; cases x <;> compute) rfl,
-    Calls.Example.before',turn ⟨⟨1,⟨[holds a x,empty],[],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before',turn ⟨⟨1,⟨[holds a x,empty],[],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
       show Calls.perform emptied _ (.Call ..) = _; facts; compute) (by facts; cases x <;> compute) rfl,
-    Calls.Example.before',turn ⟨⟨1,⟨[empty,empty],[a],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before',turn ⟨⟨1,⟨[empty,empty],[a],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
       show Calls.perform emptied _ (.Drop ..) = _; facts; compute) (by facts; compute) rfl,
-    Calls.Example.before',turn ⟨⟨1,⟨[empty,gone],[a],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before',turn ⟨⟨1,⟨[empty,gone],[a],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
       show Calls.perform emptied _ (.Let ..) = _; facts; compute) (by facts; compute) rfl,
-    Calls.Example.before',turn ⟨⟨1,⟨[gone,empty],[a],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before',turn ⟨⟨1,⟨[gone,empty],[a],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [] []],0⟩ {} _ (by decide) (by
       show Calls.perform emptied _ (.Assign ..) = _; facts; compute) (by facts; compute) rfl,
     Calls.Example.before',turn ⟨⟨0,⟨[empty,gone],[a],[]⟩,[],[],none⟩,[],1⟩ {} _ (by decide) (by
       show Calls.perform emptied _ (.Return ..) = _; facts; compute) (by facts; compute) rfl,Calls.Example.before']
@@ -93,13 +93,13 @@ theorem staleInvalid (a : Nat) (x : Bool) : reason (enter stale 0 [holds a x] �
       show Calls.perform stale _ (.Let ..) = _; facts; compute) (by facts; cases x <;> compute) rfl,
     Calls.Example.before,turn ⟨⟨0,⟨[empty,holds a x,empty],[],[]⟩,[],[],none⟩,[],1⟩ {} _ (by decide) (by
       show Calls.perform stale _ (.VariantCheck ..) = _; facts; compute; rfl) (by facts; cases x <;> compute) rfl,
-    Calls.Example.before,turn ⟨⟨1,⟨[holds a x,empty],[],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before,turn ⟨⟨1,⟨[holds a x,empty],[],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
       show Calls.perform stale _ (.Call ..) = _; facts; compute) (by facts; cases x <;> compute) rfl,
-    Calls.Example.before,turn ⟨⟨1,⟨[empty,empty],[a],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before,turn ⟨⟨1,⟨[empty,empty],[a],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
       show Calls.perform stale _ (.Drop ..) = _; facts; compute) (by facts; compute) rfl,
-    Calls.Example.before,turn ⟨⟨1,⟨[empty,gone],[a],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before,turn ⟨⟨1,⟨[empty,gone],[a],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
       show Calls.perform stale _ (.Let ..) = _; facts; compute) (by facts; compute) rfl,
-    Calls.Example.before,turn ⟨⟨1,⟨[gone,empty],[a],[]⟩,[],[(0,⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
+    Calls.Example.before,turn ⟨⟨1,⟨[gone,empty],[a],[]⟩,[],[(0,some ⟨1,[]⟩)],none⟩,[lender [empty] []],0⟩ {} _ (by decide) (by
       show Calls.perform stale _ (.Assign ..) = _; facts; compute) (by facts; compute) rfl,
     Calls.Example.before,turn ⟨⟨0,⟨[empty,gone,empty],[a],[]⟩,[],[],none⟩,[],1⟩ {} _ (by decide) (by
       show Calls.perform stale _ (.Return ..) = _; facts; compute) (by facts; compute) rfl,

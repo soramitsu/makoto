@@ -201,8 +201,8 @@ theorem begun {code : Block} (ok : function r p f = true) (index : p.fns[fid]? =
 
 /-- Every start of an accepted function is in the invariant. The start itself
     checked the arguments. -/
-theorem entered (ok : function r p f = true) (begins : Begins p fid args b f c m) :
-    Inv r p (sizes m.locals) c (boot f fid m b) := by
+theorem entered (ok : function r p f = true) (begins : Begins p fid args b f c m)
+    (input : Oracle := noInput) : Inv r p (sizes m.locals) c (boot f fid m b input) := by
   obtain ⟨_,index,first,_,start'⟩ := begins
   obtain ⟨enough,ty,_,code,body,checked⟩ := functionParts ok
   obtain ⟨rfl,count,_,live,_,shape⟩ := prepared start'
@@ -231,20 +231,22 @@ theorem ofAccepts (ok : accepts r p = true) (index : p.fns[fid]? = some f) (firs
 def Obliged (needs : Needs) (p : Program) (f : Func) (b : Budget) (c : Config Window) (s : State) : Prop :=
   ∀ k z t, Live machine engine p f b k c s z t → Owes needs p z t
 
+variable {input : Oracle}
+
 /-- No reached stack of an accepted program stops with `invalid`. -/
 theorem neverInvalid (law : Lends r needs) (ok : accepts r p = true) (begins : Begins p fid args b f c m)
-    (side : Obliged needs p f b c (boot f fid m b)) (path : Live machine engine p f b k c (boot f fid m b) z t)
+    (side : Obliged needs p f b c (boot f fid m b input)) (path : Live machine engine p f b k c (boot f fid m b input) z t)
     (bad : Fails machine engine p f b z t why) :
     (why = .limit ∧ (spent machine b z = true ∨ (step machine p b {} z).status = .abort .depth)) ∨
       why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable] := by
   have good := ofAccepts ok begins.2.1 begins.2.2.1
-  have both := bootSynced (f := f) (m := m) begins.1 begins.2.2.1
-  exact (blames law (checkedAll ok) (remains law (checkedAll ok) (entered good begins) both path side)
+  have both := bootSynced (input := input) (f := f) (m := m) begins.1 begins.2.2.1
+  exact (blames law (checkedAll ok) (remains law (checkedAll ok) (entered good begins input) both path side)
     (reachesSynced both path) (side _ _ _ path) bad).imp id Static.named.mp
 
 /-- What can happen next at a reached stack. -/
 theorem progress (law : Lends r needs) (ok : accepts r p = true) (begins : Begins p fid args b f c m)
-    (side : Obliged needs p f b c (boot f fid m b)) (path : Live machine engine p f b k c (boot f fid m b) z t) :
+    (side : Obliged needs p f b c (boot f fid m b input)) (path : Live machine engine p f b k c (boot f fid m b input) z t) :
     (∃ d, Go machine engine p f b z t d) ∨
     (∃ d v, effectAt machine engine p f t z.live.stack = .ok d ∧ d.result = some v ∧
       (step machine p b d.advice z).status = .returned ∧ finish p d.data v = true) ∨
@@ -252,8 +254,8 @@ theorem progress (law : Lends r needs) (ok : accepts r p = true) (begins : Begin
     ∃ e, effectAt machine engine p f t z.live.stack = .error e ∧
       e ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable] := by
   have good := ofAccepts ok begins.2.1 begins.2.2.1
-  have both := bootSynced (f := f) (m := m) begins.1 begins.2.2.1
-  have inv := remains law (checkedAll ok) (entered good begins) both path side
+  have both := bootSynced (input := input) (f := f) (m := m) begins.1 begins.2.2.1
+  have inv := remains law (checkedAll ok) (entered good begins input) both path side
   cases room : spent machine b z with
   | true => exact .inr (.inr (.inl rfl))
   | false =>
@@ -276,12 +278,12 @@ def Lengths (p : Program) (f : Func) (args : List Value) (out : Good) : Prop := 
   f.locals[k]? = some d → sliced p d.ty = true → ∃ v, out.memory.live.store.locals[k]? = some v ∧ v.children.length = sizes args k
 
 theorem lengths (law : Lends r needs) (ok : accepts r p = true) (begins : Begins p fid args b f c m)
-    (side : Obliged needs p f b c (boot f fid m b)) (ran : enter p fid args b n = .success out) : Lengths p f args out := by
+    (side : Obliged needs p f b c (boot f fid m b input)) (ran : enter p fid args b n input = .success out) : Lengths p f args out := by
   have good := ofAccepts ok begins.2.1 begins.2.2.1
-  have both := bootSynced (f := f) (m := m) begins.1 begins.2.2.1
+  have both := bootSynced (input := input) (f := f) (m := m) begins.1 begins.2.2.1
   rw [starts begins] at ran
   obtain ⟨_,z,t,d,path,room,eff,back,data⟩ := lastStep ran
-  have next := advance law (checkedAll ok) (remains law (checkedAll ok) (entered good begins) both path side)
+  have next := advance law (checkedAll ok) (remains law (checkedAll ok) (entered good begins input) both path side)
     (reachesSynced both path) (side _ _ _ path) room (h := f)
   rw [eff] at next
   rcases next.2 with ⟨go,_⟩ | ⟨_,v,_,fin,rows⟩
@@ -303,11 +305,11 @@ theorem lengths (law : Lends r needs) (ok : accepts r p = true) (begins : Begins
     depth, its steps or its evaluation fuel. -/
 theorem outcome {code : Block} (law : Lends r needs) (ok : accepts r p = true) (index : p.fns[fid]? = some f)
     (body : f.body = some code) (good : Admissible p f args)
-    (side : ∀ c m, Begins p fid args b f c m → Obliged needs p f b c (boot f fid m b)) :
-    (∃ out, enter p fid args b n = .success out) ∨
-    ∃ why i ticks, enter p fid args b n = .rejected why i ticks ∧
+    (side : ∀ c m, Begins p fid args b f c m → Obliged needs p f b c (boot f fid m b input)) :
+    (∃ out, enter p fid args b n input = .success out) ∨
+    ∃ why i ticks, enter p fid args b n input = .rejected why i ticks ∧
       why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit] := by
-  cases result : enter p fid args b n with
+  cases result : enter p fid args b n input with
   | success out => exact .inl ⟨out,rfl⟩
   | rejected why i ticks =>
     refine .inr ⟨why,i,ticks,rfl,?_⟩
@@ -326,11 +328,11 @@ theorem outcome {code : Block} (law : Lends r needs) (ok : accepts r p = true) (
 /-- With fuel above the rank, `limit` means the step or the depth budget. -/
 theorem decided {code : Block} (law : Lends r needs) (ok : accepts r p = true) (index : p.fns[fid]? = some f)
     (body : f.body = some code) (good : Admissible p f args)
-    (side : ∀ c m, Begins p fid args b f c m → Obliged needs p f b c (boot f fid m b)) (depth : 0 < b.depth)
+    (side : ∀ c m, Begins p fid args b f c m → Obliged needs p f b c (boot f fid m b input)) (depth : 0 < b.depth)
     (enough : rank b (⟨start machine fid code,[],0⟩ : Config Window) < n)
-    (bad : enter p fid args b n = .rejected why i ticks) :
+    (bad : enter p fid args b n input = .rejected why i ticks) :
     why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable] ∨
-      ∃ k c m z t, Begins p fid args b f c m ∧ Live machine engine p f b k c (boot f fid m b) z t ∧
+      ∃ k c m z t, Begins p fid args b f c m ∧ Live machine engine p f b k c (boot f fid m b input) z t ∧
         why = .limit ∧ (spent machine b z = true ∨ (step machine p b {} z).status = .abort .depth) := by
   have fine := checkedAll ok fid f index (by simp [body])
   obtain ⟨m,begins⟩ := begun fine index body good depth
@@ -344,11 +346,11 @@ theorem decided {code : Block} (law : Lends r needs) (ok : accepts r p = true) (
     argument identity is returned, retired or given back exactly once. -/
 theorem fromBytes {code : Block} (read : decode bytes = some p) (law : Lends r needs) (ok : accepts r p = true)
     (index : p.fns[fid]? = some f) (body : f.body = some code)
-    (good : Admissible p f args) (side : ∀ c m, Begins p fid args b f c m → Obliged needs p f b c (boot f fid m b)) :
-    (∃ out, entry bytes fid args b n = .success out ∧ Ensures p fid args b n out ∧ Lengths p f args out) ∨
-    ∃ why i ticks, entry bytes fid args b n = .rejected why i ticks ∧
+    (good : Admissible p f args) (side : ∀ c m, Begins p fid args b f c m → Obliged needs p f b c (boot f fid m b input)) :
+    (∃ out, entry bytes fid args b n input = .success out ∧ Ensures p fid args b n out input ∧ Lengths p f args out) ∨
+    ∃ why i ticks, entry bytes fid args b n input = .rejected why i ticks ∧
       why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit] := by
-  have same : entry bytes fid args b n = enter p fid args b n := by simp [entry,read]
+  have same : entry bytes fid args b n input = enter p fid args b n input := by simp [entry,read]
   rcases outcome (b := b) (n := n) law ok index body good side with ⟨out,done⟩ | bad
   · obtain ⟨g,c,m,begins,_⟩ := opened done
     obtain rfl : g = f := Option.some.inj (begins.2.1.symm.trans index)
@@ -428,9 +430,9 @@ theorem noDuty {c : Config Window} {s : State} : Obliged (fun _ _ _ _ _ => True)
 /-- Calls with value arguments, from package bytes. -/
 theorem valuesFromBytes {code : Block} (read : decode bytes = some p) (ok : accepts values p = true)
     (index : p.fns[fid]? = some f) (body : f.body = some code)
-    (good : Admissible p f args) :
-    (∃ out, entry bytes fid args b n = .success out ∧ Ensures p fid args b n out ∧ Lengths p f args out) ∨
-    ∃ why i ticks, entry bytes fid args b n = .rejected why i ticks ∧
+    (good : Admissible p f args) (input : Oracle := noInput) :
+    (∃ out, entry bytes fid args b n input = .success out ∧ Ensures p fid args b n out input ∧ Lengths p f args out) ∨
+    ∃ why i ticks, entry bytes fid args b n input = .rejected why i ticks ∧
       why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit] :=
   fromBytes read valuesLend ok index body good fun _ _ _ => noDuty
 

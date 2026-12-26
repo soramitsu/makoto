@@ -7,7 +7,7 @@ use ukehi::term::{Bid, Bv, Carrier, Op, Pat, Term};
 
 include!("real_goals_printer.inc");
 
-fn observe(file: &Path) {
+fn observe(file: &Path, declarations: bool) {
     let bytes = fs::read(file).expect("read Core");
     let p: Program = serde_json::from_slice(&bytes).expect("parse Core");
     assert!(
@@ -51,7 +51,7 @@ fn observe(file: &Path) {
     let mut rows = Vec::new();
     for (o, statement) in v2.list.iter().zip(&bundle.goal_names) {
         assert_eq!(o.id, statement.id);
-        let printed = if o.item_kind == ukehi::ItemKind::Function {
+        let printed = if o.item_kind == ukehi::ItemKind::Function || declarations {
             let ids: Vec<Bid> = o.goal.binders.iter().map(|b| b.bv.id).collect();
             assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
             let id = o.id.strip_prefix(&o.item).unwrap();
@@ -94,7 +94,12 @@ fn observe(file: &Path) {
 }
 
 fn main() {
+    let mut declarations = false;
     for file in env::args_os().skip(1) {
-        observe(Path::new(&file));
+        if file == "--declarations" {
+            declarations = true;
+        } else {
+            observe(Path::new(&file), declarations);
+        }
     }
 }

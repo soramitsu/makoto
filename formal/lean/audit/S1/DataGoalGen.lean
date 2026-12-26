@@ -1,3 +1,4 @@
+import DataGhostBind
 import DataGoalSpec
 import DataCallFrame
 
@@ -13,7 +14,7 @@ variable [Meaning]
 
 inductive Class where
   | overflow | divZero | shift | bounds | variant | unreachable
-  | precondition | postcondition | invariantEntry | invariantPreserved | termination | specWf | assertion
+  | precondition | postcondition | invariantEntry | invariantPreserved | termination | specWf | assertion | lemmaLaw
   deriving DecidableEq
 
 structure Obligation where
@@ -414,10 +415,11 @@ def valued : List Arg → List Operand
   | .Value o::as => o::valued as
   | _::as => valued as
 
-/-- The exclusive loans of a call: the number of the parameter and the place. -/
-def muts : Nat → List Arg → Calls.Loans
+/-- Exclusive parameter numbers and return places. A fresh workspace has no caller place. -/
+def muts : Nat → List Arg → Calls.Targets
   | _,[] => []
-  | k,.Mut q::as => (k,q)::muts (k+1) as
+  | k,.Mut q::as => (k,some q)::muts (k+1) as
+  | k,.Scratch _::as => (k,none)::muts (k+1) as
   | k,_::as => muts (k+1) as
 
 def patternLocals : Pattern → List Nat
@@ -490,7 +492,7 @@ def modifies : Stmt → List Nat
     | .BoundsCheck dst o _ => dst :: operandMoves o
     | .Assign q o => q.localId :: operandMoves o
     | .Drop q => [q.localId]
-    | .Call dst _ args _ => dst.toList ++ (valued args).flatMap operandMoves ++ (muts 0 args).map (·.2.localId)
+    | .Call dst _ args _ => dst.toList ++ (valued args).flatMap operandMoves ++ (muts 0 args).filterMap (fun x => x.2.map (·.localId))
     | .If c yes no => operandMoves c ++ modifiesAll yes ++ modifiesAll no
     | .Switch o as => operandMoves o ++ modifiesArms as
     | .While head c _ _ body _ => operandMoves c ++ modifiesAll head ++ modifiesAll body
@@ -537,6 +539,10 @@ def lengths (old : List (Option Term)) : List Var → List Term
 
 /-- What contracts denote at a state. `entry` holds the parameters. -/
 def Sym.env (σ : Sym) (entry : List (Option Term)) : Env := ⟨σ.cur,entry,none,[]⟩
+
+/-- The current specification context includes proof-only snapshots. -/
+def Sym.withGhosts (σ : Sym) (f : Func) (entry : List (Option Term)) : Env :=
+  ⟨Ghost.locals f σ.binders σ.cur,entry,none,[]⟩
 
 variable (entry : List (Option Term))
 
@@ -657,6 +663,39 @@ def promises (σ : Sym) (site : Nat) (result : Option Term) : List Clause → Op
     let t ← render p ⟨present f entry σ,entry,result,[]⟩ true c.prop
     return σ.raise site .postcondition t :: (← promises σ site result cs)
 
+/-- The precondition of a callee as claims at a call. `E` has the arguments. -/
+def demands (E : Env) (σ : Sym) (site : Nat) : List Clause → Option (List Obligation)
+  | [] => some []
+  | c::cs => do
+    guard (c.origin ≠ .Refinement)
+    let t ← render p E true c.prop
+    return σ.raise site .precondition t :: (← demands E σ site cs)
+
+/-- Evaluate all actuals in the caller. Local numbers in the lemma need
+    not be in declaration order. A missing or repeated parameter fails. -/
+def lemmaInputs (E : Env) (σ : Sym) (site : Nat) :
+    List (Option Term) → List Nat → List Spec → Option (List Obligation × Env)
+  | vs, [], [] => some ([],⟨vs,vs,none,[]⟩)
+  | vs, i::is, a::as => do
+    let some none := vs[i]? | none
+    let ds ← defined p E σ.scope a
+    let v ← render p E false a
+    let (rest,snap) ← lemmaInputs E σ site (vs.set i (some v)) is as
+    return (σ.duties (some site) ds ++ rest,snap)
+  | _, _, _ => none
+
+/-- Calls from executable bodies only. A declaration alone never authorizes
+    adding facts. Keep separate proof obligations for *every* conclusion
+    in the original context, before adding any of them to the facts. -/
+def instantiateLemma (E : Env) (σ : Sym) (site i : Nat) (args : List Spec) :
+    Option (List Obligation × List Term) := do
+  let l ← p.lemmas[i]?
+  guard l.body.isSome
+  let (wd,snap) ← lemmaInputs p E σ site (List.replicate l.locals.length none) l.params args
+  let req ← demands p snap σ site l.requires
+  let facts ← l.ensures.mapM fun e => render p snap true e.prop
+  return (wd ++ req,facts)
+
 /-- Statements with one normal successor. -/
 def simple (site n : Nat) (vers : List Nat) (σ : Sym) : StmtKind → Option Out
   | .Let dst rv => do
@@ -692,19 +731,18 @@ def simple (site n : Nat) (vers : List Nat) (σ : Sym) : StmtKind → Option Out
     let (ty,a) ← place p f σ q
     let t ← variantTest p ty a k
     return ⟨some (σ.assume t),[],[σ.raise site .variant t],0,vers⟩
+  | .Ghost (.Let l value) => do
+    let (x,ws) ← Ghost.bind p f n vers σ.cur l value
+    return ⟨some ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩,[],[],1,vers.set l 1⟩
+  | .Ghost (.LemmaCall i args) => do
+    let (checks,facts) ← instantiateLemma p (σ.withGhosts f entry) σ site i args
+    return ⟨some {σ with facts := σ.facts ++ facts},[],
+            checks ++ facts.map (σ.raise site .lemmaLaw),0,vers⟩
   | .Ghost (.Assert c _) => do
-    let ds ← defined p (σ.env entry) σ.scope c
-    let t ← render p (σ.env entry) true c
+    let ds ← defined p (σ.withGhosts f entry) σ.scope c
+    let t ← render p (σ.withGhosts f entry) true c
     return ⟨some (σ.assume t),[],σ.duties (some site) ds ++ [σ.raise site .assertion t],0,vers⟩
   | _ => none
-
-/-- The precondition of a callee as claims at a call. `E` has the arguments. -/
-def demands (E : Env) (σ : Sym) (site : Nat) : List Clause → Option (List Obligation)
-  | [] => some []
-  | c::cs => do
-    guard (c.origin ≠ .Refinement)
-    let t ← render p E true c.prop
-    return σ.raise site .precondition t :: (← demands E σ site cs)
 
 /-- If `g` is the function itself and may not diverge, its measure at the call
     is below the one on entry. -/
@@ -723,6 +761,13 @@ def lends (ty s : Ty) : Bool :=
   | .Array t n,.Slice u => decide (u = t ∧ n ≤ most p t)
   | _,_ => decide (s = ty)
 
+/-- A call-scoped byte workspace requires an ordinary callee, the exact
+    slice type, an allowed size and the caller's allocation permission. -/
+def scratchOK (g : Func) (ty : Ty) (n : Nat) : Bool :=
+  decide (ty = .Slice (.Int .U8) ∧ Calls.scratchSize n = true ∧ n ≤ most p (.Int .U8) ∧
+    g.body.isSome = true ∧ g.intrinsic.isNone = true ∧
+    (.Alloc ∈ f.effects ∨ (.Io ∈ f.effects ∧ wide p = false)))
+
 /-- The value that parameter `k` of `g` gets. -/
 def passes (σ : Sym) (g : Func) (k : Nat) : ParamMode → Arg → Option Term
   | .Value,.Value o => do
@@ -732,6 +777,10 @@ def passes (σ : Sym) (g : Func) (k : Nat) : ParamMode → Arg → Option Term
     let (ty,t) ← place p f σ r
     guard ((g.locals[k]?).any fun d => lends p ty d.ty)
     return t
+  | .RefMut,.Scratch n => do
+    let d ← g.locals[k]?
+    guard (scratchOK p f g d.ty n)
+    return .fill n (.int 0)
   | _,_ => none
 
 /-- The values of the parameters from number `k` on. -/
@@ -752,7 +801,7 @@ def spoken : Arg → List Nat
 /-- Nothing else in the call names the local of an exclusive loan. So no two
     loans have to be compared. -/
 def apart (args : List Arg) : Bool :=
-  (muts 0 args).all fun x => (args.flatMap spoken).count x.2.localId == 1
+  (muts 0 args).all fun x => x.2.all fun q => (args.flatMap spoken).count q.localId == 1
 
 /-- An array or a slice keeps its length. -/
 def stretched (ty : Ty) (x a : Term) : List Term :=
@@ -761,7 +810,7 @@ def stretched (ty : Ty) (x a : Term) : List Term :=
 /-- The final values of the exclusive loans are the variables from `m` on. The
     result has the variables, their facts and what the callee's parameters are
     afterwards. -/
-def finalVars (g : Func) (site : Nat) (ts : List Term) : Nat → Nat → Calls.Loans → List (Option Term) →
+def finalVars (g : Func) (site : Nat) (ts : List Term) : Nat → Nat → Calls.Targets → List (Option Term) →
     Option (List Var × List Term × List (Option Term))
   | _,_,[],cur => some ([],[],cur)
   | m,j,(k,_)::r,cur => do
@@ -774,9 +823,10 @@ def finalVars (g : Func) (site : Nat) (ts : List Term) : Nat → Nat → Calls.L
 
 /-- The new values of the lent locals, in the order of the loans, and the
     terms of the others. Each place still has the term that was lent. -/
-def writeBacks (g : Func) (ts : List Term) : Nat → Calls.Loans → Sym → Option (List (Nat × Term) × List (Option Term))
+def writeBacks (g : Func) (ts : List Term) : Nat → Calls.Targets → Sym → Option (List (Nat × Term) × List (Option Term))
   | _,[],σ => some ([],σ.cur)
-  | m,(k,⟨l,q⟩)::r,σ => do
+  | m,(_,none)::r,σ => writeBacks g ts (m+1) r σ
+  | m,(k,some ⟨l,q⟩)::r,σ => do
     let c ← f.locals[l]?
     let d ← g.locals[k]?
     let root ← σ.at l
@@ -822,10 +872,9 @@ def outcome (site n : Nat) (dst : Option Nat) (ty : Ty) : Option (List (Nat × T
     values of exclusive loans are new variables that satisfy the
     postcondition. Then the lent locals and the destination get new versions,
     in the order of their numbers. -/
-def reply (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (i : Nat) (args : List Arg)
+def replyTo (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (g : Func) (args : List Arg)
     (ghosts : List Spec) : Option Out := do
-  let g ← p.fns[i]?
-  guard (ghosts.isEmpty && g.body.isSome && (f.mayDiverge || !g.mayDiverge) && apart args)
+  guard (ghosts.isEmpty && (f.mayDiverge || !g.mayDiverge) && apart args)
   let ts ← passed p f σ g 0 g.params args
   let given := ts.map some
   let asks ← demands p ⟨given,given,none,[]⟩ σ site g.requires
@@ -844,6 +893,13 @@ def reply (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (i : Na
   let eqs ← news.mapM fun (l,t) => (renamed f m ls l).map (·.eq t)
   return ⟨some ⟨σ.binders ++ rs ++ xs ++ ys,σ.facts ++ learned ++ eqs,installed f m ls cur⟩,[],asks ++ down,
     rs.length+xs.length+ls.length,vers⟩
+
+/-- Ordinary calls still require a declaration with a body. -/
+def reply (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (i : Nat) (args : List Arg)
+    (ghosts : List Spec) : Option Out := do
+  let g ← p.fns[i]?
+  guard g.body.isSome
+  replyTo p f entry site n vers σ dst g args ghosts
 
 /-- What the arms of a `Switch` leave together. -/
 structure Fork where
@@ -893,7 +949,12 @@ def action (site : Nat) : StmtKind → Nat → List Nat → Sym → Option Out
         let d ← f.locals[l]?
         guard (d.ty = ty ∧ (σ.at l).isSome = true)
       return {next := some σ,vers}
-    | none => reply p f entry site n vers σ dst i args ghosts
+    | none =>
+      if Calls.readSite p dst i args ghosts then do
+        guard (Effect.Io ∈ f.effects ∧ f.name.modName ≠ "@builtin")
+        let g ← p.fns[i]?
+        replyTo p f entry site n vers σ dst g args ghosts
+      else reply p f entry site n vers σ dst i args ghosts
   | k,n,vers,σ => simple p f entry site n vers σ k
 def block : List Stmt → Nat → List Nat → Sym → Option Out
   | [],_,vers,σ => some ⟨some σ,[],[],0,vers⟩

@@ -97,31 +97,28 @@ theorem checked (ok : verifyAt r fuel bytes rows = some p) :
   simp [guard] at passed
   exact ⟨uniqueAt read,passed.1,passed.2.1,complete passed.2.2⟩
 
-/-- Safety at every budget, and termination with sufficient resources for
-    every function whose contract requires termination. -/
+/-- For every stream of completed reads, safety at every budget and
+    termination with sufficient resources for every total function. -/
 def Correct (p : Program) : Prop :=
-  ∀ (i : Nat) (f : Func) (code : Block) (args : List Value),
+  ∀ (i : Nat) (f : Func) (code : Block) (args : List Value) (input : Calls.Oracle),
     p.fns[i]? = some f → f.body = some code → Static.Admissible p f args → Requires p f args →
-    (∀ b n, (∃ out, Calls.enter p i args b n = .success out ∧
-        Promises p f args out.memory.live.store out.value ∧ Calls.Ensures p i args b n out) ∨
-      ∃ site ticks, Calls.enter p i args b n = .rejected .limit site ticks) ∧
+    (∀ b n, (∃ out, Calls.enter p i args b n input = .success out ∧
+        Promises p f args out.memory.live.store out.value ∧ Calls.Ensures p i args b n out input) ∨
+      ∃ site ticks, Calls.enter p i args b n input = .rejected .limit site ticks) ∧
     (f.mayDiverge = false → ∃ depth steps, ∀ b : Budget, depth ≤ b.depth → steps ≤ b.steps →
       ∀ n, rank b (⟨Raw.start machine i code,[],0⟩ : Config Window) < n →
-        ∃ out, Calls.enter p i args b n = .success out ∧
-          Promises p f args out.memory.live.store out.value ∧ Calls.Ensures p i args b n out)
+        ∃ out, Calls.enter p i args b n input = .success out ∧
+          Promises p f args out.memory.live.store out.value ∧ Calls.Ensures p i args b n out input)
 
-/-- For this fragment a single success suffices. Nothing about the result of
-    Ukehi, the table producer, or the Rust verifier is a premise. -/
-theorem correct (ok : verifyAt r fuel bytes rows = some p) :
-    (∀ q, Represents bytes q ↔ q = p) ∧ Correct p := by
-  obtain ⟨unique,accepted,levels,settled⟩ := checked ok
-  refine ⟨unique,fun i f code args index body good pre => ⟨fun b n => ?_,fun finite => ?_⟩⟩
+theorem correctOfSettled (accepted : Calls.accepts handed p = true) (levels : layered p = true)
+    (settled : Settled p) : Correct p := by
+  refine fun i f code args input index body good pre => ⟨fun b n => ?_,fun finite => ?_⟩
   · have proved : Proved p := by
       intro j g here defined
       obtain ⟨gs,made,all⟩ := settled j g here defined
       exact ⟨gs,made,fun o inside _ => all o inside⟩
-    have safe := safeCalls (b := b) (n := n) handedLend accepted proved index body good pre
-    cases result : Calls.enter p i args b n with
+    have safe := safeCalls (b := b) (n := n) handedLend accepted proved index body good pre input
+    cases result : Calls.enter p i args b n input with
     | rejected why site ticks =>
       rw [result] at safe
       have eq : why = .limit := safe
@@ -129,10 +126,17 @@ theorem correct (ok : verifyAt r fuel bytes rows = some p) :
     | success out =>
       rw [result] at safe
       exact .inl ⟨out,rfl,safe,Calls.ensured result⟩
-  · obtain ⟨depth,steps,all⟩ := totalStack handedLend accepted settled (layeredSound levels) index body finite good pre
+  · obtain ⟨depth,steps,all⟩ := totalStack handedLend accepted settled (layeredSound levels) index body finite good pre input
     refine ⟨depth,steps,fun b deep long n fuel => ?_⟩
     obtain ⟨out,done,post⟩ := all b deep long n fuel
     exact ⟨out,done,post,Calls.ensured done⟩
+
+/-- For this fragment a single success suffices. Nothing about the result of
+    Ukehi, the table producer, or the Rust verifier is a premise. -/
+theorem correct (ok : verifyAt r fuel bytes rows = some p) :
+    (∀ q, Represents bytes q ↔ q = p) ∧ Correct p := by
+  obtain ⟨unique,accepted,levels,settled⟩ := checked ok
+  exact ⟨unique,correctOfSettled accepted levels settled⟩
 
 #print axioms direct
 #print axioms complete

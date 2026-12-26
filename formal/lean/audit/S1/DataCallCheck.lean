@@ -46,7 +46,7 @@ def borrowed (l : Nat) : Bool :=
 
 /-- The parameters come first, and every type is inside the fragment. -/
 def declared : Bool :=
-  framed f && (f.locals.zipIdx.all fun (d,l) => bounded p 64 d.ty && (flat p 64 d.ty || (borrowed f l && slim p d.ty))) &&
+  framed f && (f.locals.zipIdx.all fun (d,l) => boundSlot p d && (flat p 64 d.ty || (borrowed f l && slim p d.ty))) &&
   bounded p 64 f.ret && flat p 64 f.ret
 
 /-- The parameters and the result of an operation on elements of type `t`. -/
@@ -123,7 +123,10 @@ def atomic (st : St) : StmtKind → Option St
   | .Call dst (.Fn i) args ghosts =>
     match printSite p dst i args ghosts with
     | some out => if readyOutput f st out then some st else none
-    | none => callee r p f st dst i args ghosts
+    | none =>
+      if readSite p dst i args ghosts then
+        if Effect.Io ∈ f.effects then deliver p f st dst byteType [] else none
+      else callee r p f st dst i args ghosts
   | k => Static.atomic p f st k
 
 /-- At `Return` a local may not keep a box, and an exclusive parameter is

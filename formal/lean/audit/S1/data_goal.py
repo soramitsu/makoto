@@ -31,7 +31,7 @@ def sources():
 def parents():
     """The prelude and the older modules that the proof imports."""
     new, old = sources(), static.sources()
-    calls = {p.stem:p.read_text() for kind in ("DataCall*","Heap*") for p in HERE.glob(kind+".lean")}
+    calls = {p.stem:p.read_text() for kind in ("DataCall*","DataGhost*","Heap*") for p in HERE.glob(kind+".lean")}
     known = {**static.parents(),**old,**calls,**new,"Makoto.Prelude":(ROOT/PRELUDE).read_text(),"Makoto.V2":(ROOT/LISTS).read_text()}
     used = machine.closure(known,MODULES)
     return {name:text for name,text in used.items() if name not in new}
@@ -101,9 +101,9 @@ PROOFS = {
     "OpenEnd": (GEN,"[σ.raise site .unreachable (.prop false)]","[]",ALL,"unreached"),
     "NoPrecondition": (GEN,"return σ.raise site .precondition t :: (← demands E σ site cs)","demands E σ site cs",CALL,"demanded"),
     "CallerValues": (GEN,"render p ⟨after,given,last.head?.map (·.2),[]⟩ true c.prop",
-                     "render p ⟨σ.cur,given,last.head?.map (·.2),[]⟩ true c.prop",CALL,"replied"),
+                     "render p ⟨σ.cur,given,last.head?.map (·.2),[]⟩ true c.prop",CALL,"repliedTo"),
     "GivenValues": (GEN,"render p ⟨after,given,last.head?.map (·.2),[]⟩ true c.prop",
-                    "render p ⟨given,given,last.head?.map (·.2),[]⟩ true c.prop",CALL,"replied"),
+                    "render p ⟨given,given,last.head?.map (·.2),[]⟩ true c.prop",CALL,"repliedTo"),
     "OtherType": (GEN,"guard (d.ty = ty ∧ stored ty)","guard (d.ty = d.ty ∧ stored ty)",CALL,"outcomeCases"),
     "OtherLength": (GEN,"[(Term.len x).eq (.len a)]","[(Term.len x).eq (.int 0)]",CALL,"finalsHold"),
     "OldFinal": (GEN,"(m+1) (j+1) r (cur.set k (some x))","(m+1) (j+1) r cur",CALL,"finalsEnv"),
@@ -123,7 +123,7 @@ PROOFS = {
     "WideRow": (WIDE,"if wide p then 2^64-1 else","if wide p then 2^64 else",WIDE,"mostFits"),
     "EmptyRow": (GEN,"(Term.len (.var x.name)).eq (.len a)).toList","(Term.len (.var x.name)).eq (.int 0)).toList",JOIN,"lengthened"),
     "LongArguments": (SOUND,"(short : Within p f args)","(short : True)",SOUND,"starts'"),
-    "ShorterRow": (RUN,"(slot t k).children.length = v.children.length","(slot t k).children.length ≤ v.children.length",CALL,"replied"),
+    "ShorterRow": (RUN,"(slot t k).children.length = v.children.length","(slot t k).children.length ≤ v.children.length",CALL,"repliedTo"),
     "OpenExclusive": (GEN,"decide (q.mode = .RefMut)","decide (q.mode = .Ref)",RUN,"noKept"),
     "AnyLoan": (RULE,"  | none => two p f st g args","  | none => two p f st g (args.filter fun | .Value _ => true | _ => false)",RULE,"otherwiseCases"),
     "LentSum": (CALLS,"(arith .Add first first) (math (.Int \"2\"))","(arith .Add first first) (math (.Int \"3\"))",CALLS,"lentSettled"),
@@ -135,7 +135,9 @@ PROOFS = {
     "SameLevel": (LEVEL,"decide (xs.getD j 0 < xs.getD i 0)","decide (xs.getD j 0 ≤ xs.getD i 0)",LEVEL,"layeredSound"),
     "LooseCallee": (STACK,"∀ o ∈ gs, o.cls ≠ .termination → o.Valid p","∀ o ∈ gs, o.cls ≠ .termination → o.cls ≠ .precondition → o.Valid p",
                     STACK,"correct"),
-    "NoRequires": (STACK,"(pre : Requires p f args) :\n    Ends (Promises p f args)",":\n    Ends (Promises p f args)",STACK,"safeCalls"),
+    "NoRequires": (STACK,"(pre : Requires p f args)\n    (input : Calls.Oracle := Calls.noInput) :\n    Ends (Promises p f args)",
+                   "\n    (input : Calls.Oracle := Calls.noInput) :\n    Ends (Promises p f args)",STACK,"safeCalls"),
+    "AssumedLemma": (GEN,"checks ++ facts.map (σ.raise site .lemmaLaw)","checks",FLOW,"simples"),
     "FarSum": (CALLS,"bounds,[adds \"2\"]","bounds,[adds \"3\"]",CALLS,"twiceValid"),
     "RisingMeasure": (CALLS,"none,[var 0],[],some downCode","none,[arith .Sub (math (.Int \"0\")) (var 0)],[],some downCode",CALLS,"downValid"),
     "FewerPremises": (SOUND,"""(made : goals p f = some gs) (valid : ∀ g ∈ gs, g.cls ≠ .termination → g.Valid p)

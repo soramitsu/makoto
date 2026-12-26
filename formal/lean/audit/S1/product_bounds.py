@@ -227,7 +227,7 @@ def verify(tree, rows, files, base, args):
         targets.extend(f"{SPACE}.{name}{i}" for name in ("replay", "valid", "noFacts"))
     audit = cert.machine.scalar.verified.theorem_audit(["ProductBounds", "ProductChecked"], targets, ["ProductChecked"])
     checked = cert.machine.execute(tree, ["--stdin"], audit)
-    check(len(checked) == 1 and checked[0].startswith("Audited "), "axiom audit")
+    check(len(checked) == 1 and checked[0].startswith("Audited "), "theorem dependency audit")
 
     # Run the S1 decoder and obligation generator over the actual Core. This
     # comparison is an executable check, separate from the kernel theorems.

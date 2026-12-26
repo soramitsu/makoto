@@ -5,7 +5,7 @@ FRAME, CHECK, ZONE, PLACES = call.FRAME, call.CHECK, "DataCallZone", "DataCallPl
 
 # A changed definition or statement, and the theorem that must be the first to fail.
 PROOFS = {
-    "KeptLoan": (FRAME,"    let (v,t) ← take s q slice\n    return (v,[],[(k,q)],t)","    let (v,_) ← take s q slice\n    return (v,[],[(k,q)],s)",
+    "KeptLoan": (FRAME,"    let (v,t) ← take s q slice\n    return (v,[],[(k,some q)],t)","    let (v,_) ← take s q slice\n    return (v,[],[(k,some q)],s)",
                  "DataCallConserve","passed"),
     "LostLoan": (FRAME,"restore views r (← give s q v)","restore views r s","DataCallConserve","restored"),
     "WrittenShared": (FRAME,"require ((touched k).all fun l => !s.live.views.contains l)","require true",

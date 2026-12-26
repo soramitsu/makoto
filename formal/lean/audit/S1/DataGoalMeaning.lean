@@ -16,7 +16,8 @@ def says (S : Nat → Bool) : Spec → Bool
   | ⟨.Call i xs,_,_⟩ => S i && saysAll S xs
   | ⟨.Old a,_,_⟩ | ⟨.Lift a,_,_⟩ | ⟨.Not a,_,_⟩ | ⟨.Neg a,_,_⟩ | ⟨.Field a _,_,_⟩ | ⟨.View a,_,_⟩ | ⟨.SeqLen a,_,_⟩
   | ⟨.Repeat a _,_,_⟩ | ⟨.Some a,_,_⟩ | ⟨.Tag a,_,_⟩ => says S a
-  | ⟨.Binary _ a b,_,_⟩ | ⟨.Let _ a b,_,_⟩ | ⟨.SeqIndex a b,_,_⟩ => says S a && says S b
+  | ⟨.Binary _ a b,_,_⟩ | ⟨.Let _ a b,_,_⟩
+  | ⟨.SeqPush a b,_,_⟩ | ⟨.SeqConcat a b,_,_⟩ | ⟨.SeqIndex a b,_,_⟩ => says S a && says S b
   | ⟨.If a b c,_,_⟩ | ⟨.SeqUpdate a b c,_,_⟩ | ⟨.SeqSubrange a b c,_,_⟩ => says S a && says S b && says S c
   | ⟨.Machine _ _ [a],_,_⟩ => says S a
   | ⟨.Machine _ _ [a,b],_,_⟩ => says S a && says S b
@@ -43,7 +44,7 @@ variable {p : Program} {M N : Meaning} {S : Nat → Bool}
 /-- A body with one of these forms is refused. `mean` has only a dummy value for them. -/
 theorem dummyRefused (a b c : Spec) (t : Ty) (s : Span) (op : MachineOp) (w : IntTy) (xs : List Spec) :
     says S ⟨.Result,t,s⟩ = false ∧ says S ⟨.SelfValue,t,s⟩ = false ∧ says S ⟨.Coerce a,t,s⟩ = false ∧
-    says S ⟨.SeqPush a b,t,s⟩ = false ∧ says S ⟨.SeqConcat a b,t,s⟩ = false ∧ says S ⟨.Capacity a,t,s⟩ = false ∧
+    says S ⟨.Capacity a,t,s⟩ = false ∧
     says S ⟨.MapEmpty,t,s⟩ = false ∧ says S ⟨.MapInsert a b c,t,s⟩ = false ∧ says S ⟨.MapRemove a b,t,s⟩ = false ∧
     says S ⟨.MapGet a b,t,s⟩ = false ∧ says S ⟨.MapDom a,t,s⟩ = false ∧ says S ⟨.SetEmpty,t,s⟩ = false ∧
     says S ⟨.SetInsert a b,t,s⟩ = false ∧ says S ⟨.SetRemove a b,t,s⟩ = false ∧ says S ⟨.SetContains a b,t,s⟩ = false ∧
@@ -65,7 +66,8 @@ theorem Same.mean (h : Same M N S) : ∀ (e : Spec) (v : View), says S e = true 
   | ⟨.View a,_,_⟩,v,ok | ⟨.SeqLen a,_,_⟩,v,ok | ⟨.Repeat a _,_,_⟩,v,ok | ⟨.Some a,_,_⟩,v,ok | ⟨.Tag a,_,_⟩,v,ok => by
     both ok
     simp only [Goal.mean,h.mean a _ ok]
-  | ⟨.Binary _ a b,_,_⟩,v,ok | ⟨.SeqIndex a b,_,_⟩,v,ok | ⟨.Let _ a b,_,_⟩,v,ok => by
+  | ⟨.Binary _ a b,_,_⟩,v,ok | ⟨.SeqIndex a b,_,_⟩,v,ok
+  | ⟨.SeqPush a b,_,_⟩,v,ok | ⟨.SeqConcat a b,_,_⟩,v,ok | ⟨.Let _ a b,_,_⟩,v,ok => by
     both ok
     simp only [Goal.mean,h.mean a _ ok.1,h.mean b _ ok.2]
   | ⟨.If a b c,_,_⟩,v,ok | ⟨.SeqUpdate a b c,_,_⟩,v,ok | ⟨.SeqSubrange a b c,_,_⟩,v,ok => by
@@ -93,8 +95,8 @@ theorem Same.mean (h : Same M N S) : ∀ (e : Spec) (v : View), says S e = true 
     exact congrArg judged (propext (h.found bs v ok.1 fun w => by rw [h.mean a w ok.2]))
   | ⟨.Local _,_,_⟩,_,_ | ⟨.Bound _,_,_⟩,_,_ | ⟨.Result,_,_⟩,_,_ | ⟨.Int _,_,_⟩,_,_ | ⟨.Bool _,_,_⟩,_,_ | ⟨.Unit,_,_⟩,_,_
   | ⟨.IntMin _,_,_⟩,_,_ | ⟨.IntMax _,_,_⟩,_,_ | ⟨.SeqEmpty,_,_⟩,_,_ | ⟨.None,_,_⟩,_,_ | ⟨.Machine _ _ [],_,_⟩,_,_
-  | ⟨.Machine _ _ (_::_::_::_),_,_⟩,_,_ | ⟨.SelfValue,_,_⟩,_,_ | ⟨.Coerce _,_,_⟩,_,_ | ⟨.SeqPush _ _,_,_⟩,_,_
-  | ⟨.SeqConcat _ _,_,_⟩,_,_ | ⟨.MapEmpty,_,_⟩,_,_ | ⟨.MapInsert _ _ _,_,_⟩,_,_ | ⟨.MapRemove _ _,_,_⟩,_,_
+  | ⟨.Machine _ _ (_::_::_::_),_,_⟩,_,_ | ⟨.SelfValue,_,_⟩,_,_ | ⟨.Coerce _,_,_⟩,_,_
+  | ⟨.MapEmpty,_,_⟩,_,_ | ⟨.MapInsert _ _ _,_,_⟩,_,_ | ⟨.MapRemove _ _,_,_⟩,_,_
   | ⟨.MapGet _ _,_,_⟩,_,_ | ⟨.MapDom _,_,_⟩,_,_ | ⟨.SetEmpty,_,_⟩,_,_ | ⟨.SetInsert _ _,_,_⟩,_,_ | ⟨.SetRemove _ _,_,_⟩,_,_
   | ⟨.SetContains _ _,_,_⟩,_,_ | ⟨.SetLen _,_,_⟩,_,_ | ⟨.Capacity _,_,_⟩,_,_ => by simp only [Goal.mean]
 theorem Same.means (h : Same M N S) : ∀ (xs : List Spec) (v : View), saysAll S xs = true →

@@ -205,6 +205,13 @@ theorem wholeFlat {o : Out} (ok : action r p f code st = some o) (inside : l ∈
       simp only [printSite]
       cases p.fns[i]? <;> simp [output]
     simp only [no] at ok
+    split at ok
+    · split at ok
+      rotate_left
+      · simp at ok
+      obtain ⟨_,ok,_⟩ := ok
+      obtain ⟨_,_,bound⟩ := delivered ok
+      exact boundFlat bound decl
     simp only [callee,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
     obtain ⟨_,⟨_,_,_,_,_,_,ok⟩,_⟩ := ok
     obtain ⟨_,_,bound⟩ := delivered ok
@@ -262,14 +269,14 @@ theorem freshModels (enough : g.params.length ≤ g.locals.length) (count : vs.l
 
 /-- The final values are complete and of the types of their parameters. A
     slice has as many elements as at the call. -/
-def Returns (p : Program) (g : Func) (L : Nat → Nat) (back : Loans) (outs : List (Place × Value)) : Prop :=
+def Returns (p : Program) (g : Func) (L : Nat → Nat) (back : Targets) (outs : List (Option Place × Value)) : Prop :=
   outs.map (·.1) = back.map (·.2) ∧
   ∀ (j : Nat) k q x d, back[j]? = some (k,q) → outs[j]? = some (q,x) → g.locals[k]? = some d →
     Has p false d.ty x ∧ (sliced p d.ty = true → x.children.length = L k)
 
 /-- What `collect` needs: exclusive parameters are complete, and nothing but
     those and the shared ones still owns a box. -/
-structure Ready (p : Program) (g : Func) (L : Nat → Nat) (back : Loans) (t : Store) : Prop where
+structure Ready (p : Program) (g : Func) (L : Nat → Nat) (back : Targets) (t : Store) : Prop where
   size : t.locals.length = g.locals.length
   whole : ∀ k q, (k,q) ∈ back → k ∉ viewsOf g ∧ ∃ v d, t.locals[k]? = some v ∧ g.locals[k]? = some d ∧
     Has p false d.ty v ∧ (sliced p d.ty = true → v.children.length = L k)
@@ -291,7 +298,7 @@ theorem seenNone {views : List Nat} {xs : List Value} {n : Nat}
   · rename_i far
     exact none (i-n) v at' (by rw [show n+(i-n) = i by omega]; simpa using far)
 
-theorem collects {back : Loans} (ready : Ready p g L back t) :
+theorem collects {back : Targets} (ready : Ready p g L back t) :
     ∃ outs w, collect (viewsOf g) back t = some (outs,w) ∧ Returns p g L back outs ∧ seen (viewsOf g) 0 w.locals = [] := by
   induction back generalizing t with
   | nil =>
@@ -326,7 +333,7 @@ theorem collects {back : Loans} (ready : Ready p g L back t) :
         rw [decl] at decl'; cases decl'; exact ⟨good,long⟩
       | succ j => exact types j k' q' x d' (by simpa using here) (by simpa using there) decl'
 
-theorem leaves {back : Loans} (enough : g.params.length ≤ g.locals.length) (m : Models p g e t)
+theorem leaves {back : Targets} (enough : g.params.length ≤ g.locals.length) (m : Models p g e t)
     (long : Sized p g L t) (ok : leave p g e = true) (keys : back.map (·.1) = mutsOf g) : Ready p g L back t := by
   have rule : ∀ l d, g.locals[l]? = some d → (match modeOf g l with
       | some .Ref => true
@@ -367,7 +374,7 @@ def sizes (vs : List Value) (k : Nat) : Nat := ((vs[k]?).map (·.children.length
 theorem sizedOwn : Sized p g (sizes s.locals) s := fun _ _ _ _ _ at' => .inr (by simp [sizes,at'])
 
 /-- The caller accepts any outcome of its callee that fits the signature. -/
-def Waits (p : Program) (f g : Func) (L : Nat → Nat) (up : Act) (back : Loans) (dst : Option Nat) (st : St) : Prop :=
+def Waits (p : Program) (f g : Func) (L : Nat → Nat) (up : Act) (back : Targets) (dst : Option Nat) (st : St) : Prop :=
   ∀ outs v, Returns p g L back outs → Has p false g.ret v →
     ∃ w, resume up dst outs v = some w ∧ Models p f st w ∧ Fixed p f up.store w
 
@@ -391,7 +398,7 @@ structure Lends (r : Rule) (needs : Program → Func → Func → Store → List
       ∀ outs, Returns p g (sizes vs) back outs →
         ∃ w, restore (viewsOf f) outs t = some w ∧ Models p f u w ∧ Fixed p f t w
 
-theorem lendLength {e : Nat → Bool} {looks back : Loans} {args : List Arg} {t : Store} (ok : lend e s k qs args = some (vs,looks,back,t)) :
+theorem lendLength {e : Nat → Bool} {looks : Loans} {back : Targets} {args : List Arg} {t : Store} (ok : lend e s k qs args = some (vs,looks,back,t)) :
     vs.length = qs.length := by
   induction qs generalizing s k args vs looks back t with
   | nil => cases args <;> simp only [lend,Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok; rw [← ok.1]; rfl
@@ -413,7 +420,7 @@ structure Stands (p : Program) (f : Func) (a : Act) : Prop where
 variable {needs : Program → Func → Func → Store → List Arg → Prop}
 
 /-- The checked rest of a call: the loans come back, then the result. -/
-theorem delivers {L : Nat → Nat} {z : St} {up : Act} {back : Loans} {dst : Option Nat} {args : List Arg}
+theorem delivers {L : Nat → Nat} {z : St} {up : Act} {back : Targets} {dst : Option Nat} {args : List Arg}
     (views : up.views = viewsOf f) (clear : ∀ l, dst = some l → l ∉ viewsOf f)
     (home : ∀ outs, Returns p g L back outs →
       ∃ w, restore (viewsOf f) outs up.store = some w ∧ Models p f z w ∧ Fixed p f up.store w)
@@ -441,6 +448,15 @@ theorem delivers {L : Nat → Nat} {z : St} {up : Act} {back : Loans} {dst : Opt
 theorem framedOf (sig : signature g = true) : framed g = true := by
   simp only [signature,Bool.and_eq_true] at sig; exact sig.2
 
+theorem byteTyped (p : Program) (b : Option UInt8) : Has p false byteType (byteValue b) := by
+  cases b with
+  | none => exact .none
+  | some x =>
+    refine .some (.number ?_)
+    have bound := x.toNat_lt
+    simp [Data.inRange,Data.bits,Data.signed]
+    omega
+
 theorem quietArgs {dst : Option Nat} {i : Nat} {args : List Arg} {ghosts : List Spec}
     (quiet : gentle f (.Call dst (.Fn i) args ghosts) = true) :
     (∀ l, dst = some l → l ∉ viewsOf f) ∧ ∀ l ∈ args.flatMap claimed, l ∉ viewsOf f := by
@@ -448,6 +464,24 @@ theorem quietArgs {dst : Option Nat} {i : Nat} {args : List Arg} {ghosts : List 
   have clear : ∀ l ∈ touched (.Call dst (.Fn i) args ghosts), l ∉ viewsOf f := fun l hit => by
     simpa using List.all_eq_true.mp quiet.1 l hit
   exact ⟨fun l eq => clear l (by simp [touched,eq]),fun l hit => clear l (by simp only [touched,List.mem_append]; exact .inr hit)⟩
+
+/-- A read installs exactly the next response without disturbing loaned
+    places. No premise on that response is needed. -/
+theorem readChecked {m : State} (here : Stands p f m.live) (models : Models p f st m.live.store)
+    {i l : Nat} (quiet : gentle f (.Call (some l) (.Fn i) [] []) = true)
+    (del : deliver p f st (some l) byteType [] = some u) :
+    ∃ t, receive m (some l) = .ok {data := {m with live := {m.live with store := t}, input := nextInput m.input}} ∧
+      m.live.store.replace l (byteValue (m.input 0)) = some t ∧ Models p f u t ∧ Fixed p f m.live.store t := by
+  obtain ⟨d,decl,bound⟩ := delivered del
+  obtain ⟨t,put,stored,_,model⟩ := entered' models bound (byteTyped p (m.input 0))
+  have clear : l ∉ m.live.views := by rw [here.views]; exact (quietArgs quiet).1 l rfl
+  have sent : result m.live.views m.live.store (byteValue (m.input 0)) (some l) = some t := by
+    simp [result,clear,guard,stored]
+  refine ⟨t,?_,put,model,?_⟩
+  · simp only [receive,sent,must,Bind.bind,Except.bind]; rfl
+  · intro l' d' decl' slice
+    exact (assignSame (q := ⟨l,[]⟩) (fun eq => by
+      dsimp only at eq; subst eq; rw [boundFlat bound decl'] at slice; contradiction) stored).stays
 
 /-- A checked operation whose precondition holds runs, and the caller is in
     the state after the call. -/
@@ -519,7 +553,7 @@ theorem serves {m : State} {dst : Option Nat} {i : Nat} {args : List Arg} {ghost
   have fit := hasFits ty'.ret value
   simp only [serve,bindOk,mustOk,reqOk,pureOk,Prod.exists]
   refine ⟨(),by simp [frame,plain],vs,looks,back,t,given,(),steady',ws,dead,v,ran,(),looked,
-    {data := ⟨{m.live with store := {w with retired := r'.retired ++ w.retired}},m.saved,m.room+1⟩},?_,rfl⟩
+    {data := ⟨{m.live with store := {w with retired := r'.retired ++ w.retired}},m.input,m.saved,m.room+1⟩},?_,rfl⟩
   simp only [answer,bindOk,mustOk,reqOk,pureOk,Prod.exists]
   exact ⟨g,fn,outs,r',by rw [views]; exact got,(),by simp [views,none,hasLive value,fit],w,stored,rfl⟩
 
@@ -532,7 +566,7 @@ theorem calls {m : State} {dst : Option Nat} {i : Nat} {args : List Arg} {ghosts
     (side : needs p f g m.live.store args) :
     function r p g = true ∧
       ((call p m dst i args ghosts = .error .limit ∧ m.room = 0) ∨
-       ∃ child up, call p m dst i args ghosts = .ok {data := ⟨child,up::m.saved,m.room-1⟩} ∧ 0 < m.room ∧
+       ∃ child up, call p m dst i args ghosts = .ok {data := ⟨child,m.input,up::m.saved,m.room-1⟩} ∧ 0 < m.room ∧
         Stands p g child ∧ child.fid = i ∧ Models p g (begin g) child.store ∧
         Stands p f up ∧ typed p f up.store = true ∧ Fixed p f m.live.store up.store ∧
         ∃ L, Sized p g L child.store ∧ Waits p f g L up child.back child.dst u) := by
@@ -567,7 +601,7 @@ theorem calls {m : State} {dst : Option Nat} {i : Nat} {args : List Arg} {ghosts
 theorem answers {m : State} {up : Act} {rest : List Act} {st' : St} (saved : m.saved = up::rest)
     (here : Stands p g m.live) (good : function r p g = true) (models : Models p g e t) (long : Sized p g L t)
     (ok : leave p g e = true) (value : Has p false g.ret v) (waits : Waits p f g L up m.live.back m.live.dst st') :
-    ∃ w, answer p m t v = .ok {data := ⟨{up with store := w},rest,m.room+1⟩} ∧ Models p f st' w ∧ Fixed p f up.store w := by
+    ∃ w, answer p m t v = .ok {data := ⟨{up with store := w},m.input,rest,m.room+1⟩} ∧ Models p f st' w ∧ Fixed p f up.store w := by
   obtain ⟨enough,ty,_,_⟩ := functionParts good
   obtain ⟨outs,r',got,fine,none⟩ := collects (leaves enough models long ok here.back)
   obtain ⟨w,stored,models',fixed⟩ := waits outs v fine value
@@ -594,7 +628,7 @@ theorem ends {m : State} (alone : m.saved = []) (here : Stands p g m.live) (good
   have homes : (m.live.back.all fun x => intact p g t x.1) = true := by
     refine List.all_eq_true.mpr fun ⟨k,q⟩ inside => ?_
     obtain ⟨_,x,d,at',decl,has,_⟩ := ready.whole k q inside
-    simp [intact,at',decl,hasLive has,hasFits (ty.locals k d decl) has]
+    simp [intact,at',decl,hasLive has,slotFits (ty.locals k d decl) has]
   refine ⟨by simp [answer,alone],?_,?_⟩
   · simp only [finish,alone,ids,hasLive value,here.fn,hasFits ty.ret value,homes,List.isEmpty_nil,Bool.and_self]
   · intro f k d fn inside decl slice

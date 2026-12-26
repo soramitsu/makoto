@@ -7,6 +7,18 @@ from zipfile import ZipFile
 import data_package as package
 
 
+class Reader(unittest.TestCase):
+    def test_exact_core(self):
+        text = (package.HERE / "EscapeComplete.lean").read_text(encoding="utf-8")
+        inputs = {"EscapeComplete": text}
+        raw = package.literal(text, "core")
+        self.assertEqual(json.loads(raw)["package"], "escape")
+        self.assertEqual(package.compare_reader(inputs, raw), package.cert.identity.tagged("core", raw))
+        for change in (raw[:-1], raw + b"\n", raw.replace(b"escape", b"other")):
+            with self.assertRaisesRegex(ValueError, "different escape Core"):
+                package.compare_reader(inputs, change)
+
+
 class Binding(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

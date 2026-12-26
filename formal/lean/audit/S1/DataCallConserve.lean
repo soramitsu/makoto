@@ -285,7 +285,14 @@ theorem kept {x : Act} {m k : Nat} (len : t.locals.length = x.store.locals.lengt
 
 /-! Arguments. -/
 
-variable {k : Nat} {looks back : Loans}
+variable {k : Nat} {looks : Loans} {back : Targets}
+
+theorem scratchFree (n : Nat) : (scratchBytes n).owners = [] := by
+  rw [scratchBytes,Value.owners]
+  simp only [Kind.owns,List.nil_append,List.flatMap_eq_nil_iff]
+  intro v h
+  have eq := List.eq_of_mem_replicate h
+  simp [eq,number,Value.owners,Kind.owns]
 
 theorem passed {m : ParamMode} {arg : Arg} (ok : pass slice s k m arg = some (v,looks,back,t)) :
     (∀ l, l ∉ claimed arg → Same l s t) ∧ t.retired = s.retired ∧ (∀ e ∈ looks, e.1 = k) ∧
@@ -302,6 +309,9 @@ theorem passed {m : ParamMode} {arg : Arg} (ok : pass slice s k m arg = some (v,
   · obtain ⟨_,_,got,rfl,rfl,rfl,rfl⟩ := ok
     exact ⟨fun l h => takeSame (by simpa [claimed] using h) got,(takeCount 0 got).2,by simp,
       fun a => by simpa using (takeCount a got).1⟩
+
+  · obtain ⟨_,_,rfl,rfl,rfl,rfl⟩ := ok
+    exact ⟨fun l _ => .refl,rfl,by simp,by simp [scratchFree]⟩
 
 theorem seenDrop {more : List Nat} (low : ∀ j ∈ more, j < n) :
     seen (more ++ views) n xs = seen views n xs := by
@@ -374,7 +384,7 @@ theorem seenPad {m : Nat} : seen views n (xs ++ List.replicate m empty) = seen v
 
 /-! Return. -/
 
-variable {outs : List (Place × Value)}
+variable {outs : List (Option Place × Value)}
 
 theorem collected (ok : collect views back t = some (outs,r)) :
     (∀ l ∈ views, Same l t r) ∧ r.locals.length = t.locals.length ∧ r.retired = t.retired ∧
@@ -413,6 +423,12 @@ theorem restored (ok : restore views outs s = some t) :
   | nil => cases ok; exact ⟨fun _ _ => .refl,rfl,rfl,by simp⟩
   | cons e outs ih =>
     obtain ⟨q,v⟩ := e
+    cases q with
+    | none =>
+      simp only [restore,Option.bind_eq_bind,Option.bind_eq_some_iff,guarded,List.isEmpty_iff] at ok
+      obtain ⟨_,free,rest⟩ := ok
+      simpa [free] using ih rest
+    | some q =>
     simp only [restore,Option.bind_eq_bind,Option.bind_eq_some_iff,guarded] at ok
     obtain ⟨_,free,u,first,rest⟩ := ok
     obtain ⟨same,len,old,sum⟩ := ih rest
@@ -596,6 +612,22 @@ theorem serveKept {op : HeapOp} {g : Func} {dst : Option Nat} {i : Nat} {args : 
   · simp only [engine,State.acts,List.flatMap_cons,List.nil_append,old] at more ⊢
     exact more
 
+theorem bytePlain (b : Option UInt8) : (byteValue b).owners = [] := by
+  cases b <;> simp [byteValue,Value.owners,Kind.owns]
+
+theorem receiveKept {dst : Option Nat} (ok : receive m dst = .ok d) :
+    Kept engine m d ∧ d.advice = {} := by
+  simp only [receive,bindOk,mustOk,pureOk] at ok
+  obtain ⟨t,put,rfl⟩ := ok
+  obtain ⟨same,len,old,count⟩ := resulted put
+  refine ⟨?_,rfl⟩
+  change Kept engine m {data := {m with live := {m.live with store := t}, input := nextInput m.input}}
+  have keep : Kept engine m {data := {m with live := {m.live with store := t}}} := by
+    refine keptLive len (fun j h => (same j h).2) (fun a => ?_) ?_
+    · simp [count,bytePlain,emitted]
+    · rw [old]; exact List.suffix_refl _
+  exact keep
+
 theorem performed {k : StmtKind} (ok : perform p m k = .ok d) : Kept engine m d ∧ Listed d k := by
   simp only [perform,bindOk,mustOk,reqOk] at ok
   obtain ⟨g,_,_,quiet,ok⟩ := ok
@@ -612,7 +644,10 @@ theorem performed {k : StmtKind} (ok : perform p m k = .ok d) : Kept engine m d 
         split at ok <;> try contradiction
         cases ok
         exact ⟨⟨fun _ => rfl,List.suffix_refl _⟩,false,rfl⟩
-      · obtain ⟨kept,adv⟩ := callKept (fun l view hit => clear l view (by simp [touched,hit])) ok
+      · split at ok
+        · obtain ⟨kept,adv⟩ := receiveKept ok
+          exact ⟨kept,false,adv⟩
+        obtain ⟨kept,adv⟩ := callKept (fun l view hit => clear l view (by simp [touched,hit])) ok
         exact ⟨kept,false,adv⟩
   · rename_i arg
     cases arg with

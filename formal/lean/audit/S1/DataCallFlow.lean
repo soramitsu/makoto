@@ -120,7 +120,7 @@ variable {M : Nat → Nat}
 /-- Each saved activation, with its control frame, accepts what the
     activation above it may return. `L` holds the sizes of the slices of the
     activation above, and `M` those of the bottom one. -/
-def Stacked (r : Rule) (p : Program) (M : Nat → Nat) : List (Frame Window) → List Act → Nat → Loans → Option Nat → (Nat → Nat) → Prop
+def Stacked (r : Rule) (p : Program) (M : Nat → Nat) : List (Frame Window) → List Act → Nat → Targets → Option Nat → (Nat → Nat) → Prop
   | [],[],_,_,_,L => L = M
   | k::ks,a::as,fid,back,dst,L => ∃ L', (∃ f g st, Stands p f a ∧ function r p f = true ∧ p.fns[fid]? = some g ∧
       Waits p f g L a back dst st ∧ (dest r p f k.stack).next st ∧ typed p f a.store = true ∧ Sized p f L' a.store) ∧
@@ -132,7 +132,7 @@ structure Inv (r : Rule) (p : Program) (M : Nat → Nat) (c : Config Window) (s 
       Sized p f L s.live.store ∧ (dest r p f c.live.stack).next st) ∧
     Stacked r p M c.saved s.saved s.live.fid s.live.back s.live.dst L
 
-theorem stackedShape {ks : List (Frame Window)} {as : List Act} {fid : Nat} {back : Loans} {dst : Option Nat} {L : Nat → Nat}
+theorem stackedShape {ks : List (Frame Window)} {as : List Act} {fid : Nat} {back : Targets} {dst : Option Nat} {L : Nat → Nat}
     (below : Stacked r p M ks as fid back dst L) : ∀ x ∈ as, ∃ g, p.fns[x.fid]? = some g ∧ typed p g x.store = true := by
   induction as generalizing ks fid back dst L with
   | nil => simp
@@ -276,7 +276,7 @@ theorem returns {L : Nat → Nat} (below : Stacked r p M c.saved s.saved s.live.
       have unlock : c.live.unlock = false := by assumption
       have move : step machine p b {} c = ⟨.ret,.running,⟨k',ks,c.ticks+1⟩⟩ := by
         rw [go]; simp only [plan,Bool.false_eq_true,if_false,act,frames,unlock]
-      have inv' : Inv r p M (step machine p b {} c).state ⟨{up with store := w'},rest,s.room+1⟩ := by
+      have inv' : Inv r p M (step machine p b {} c).state ⟨{up with store := w'},s.input,rest,s.room+1⟩ := by
         rw [move]
         exact ⟨L',⟨f',st',⟨here'.fn,here'.views,here'.back⟩,good',m',long'.fixed fixed,next'⟩,deeper⟩
       exact ⟨inv'.shape,.inl ⟨by rw [move],rfl,inv'⟩⟩
@@ -315,7 +315,7 @@ theorem enters (law : Lends r needs) (all : ∀ (i : Nat) g, p.fns[i]? = some g 
     obtain ⟨_,_,some,_⟩ := nativeParts nat
     rw [is] at some; cases some
   have go : reach p s dst i args ghosts = call p s dst i args ghosts := by
-    simp only [reach,fn,must,Bind.bind,Except.bind,is,output,body,Bool.true_or,if_true]
+    simp only [reach,fn,must,Bind.bind,Except.bind,is,output,readTarget,body,Bool.true_or,if_true,Bool.false_eq_true,if_false]
   rw [go]
   obtain ⟨good',⟨bad,none⟩ | ⟨child,up,eq,free,here',index,m',here2,held,fixed,L',long',waits⟩⟩ :=
     calls law all (functionParts good).2.1 here m fn body ok quiet (side g fn)
@@ -330,7 +330,7 @@ theorem enters (law : Lends r needs) (all : ∀ (i : Nat) g, p.fns[i]? = some g 
     simp only [act,low,if_false]
     rfl
   obtain ⟨st',sub,fine⟩ := fine
-  have inv' : Inv r p M (step machine p b {} c).state ⟨child,up::s.saved,s.room-1⟩ := by
+  have inv' : Inv r p M (step machine p b {} c).state ⟨child,s.input,up::s.saved,s.room-1⟩ := by
     rw [move]
     refine ⟨L',⟨g,begin g,here',good',m',long',?_⟩,L,⟨f,g,st',here2,good,by rw [index]; exact fn,?_,fine,held,long.fixed fixed⟩,?_⟩
     · show Flows r p g (machine.rest (machine.start code)) (begin g) _
@@ -343,7 +343,7 @@ theorem enters (law : Lends r needs) (all : ∀ (i : Nat) g, p.fns[i]? = some g 
         have shape := eq
         simp only [call,bindOk,mustOk,reqOk,pureOk,Prod.exists] at shape
         obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,eq⟩ := shape
-        simp only [Reply.mk.injEq,State.mk.injEq,List.cons.injEq,and_true] at eq
+        simp only [Reply.mk.injEq,State.mk.injEq,List.cons.injEq,and_true,true_and] at eq
         obtain ⟨_,rfl,_⟩ := eq
         exact ⟨rfl,rfl,rfl⟩
       rw [same.1,same.2.1,same.2.2]
@@ -400,6 +400,22 @@ theorem statement (law : Lends r needs)
       cases is : printSite p dst i args ghosts with
       | none =>
         rw [is] at ok
+        dsimp only at ok
+        split at ok
+        · rename_i read
+          split at ok <;> try contradiction
+          obtain ⟨g,fn,target⟩ := (Option.any_eq_true ..).mp read
+          obtain ⟨l,rfl,rfl,rfl,native,decl⟩ := readParts target
+          obtain ⟨t,received,_,m',fixed⟩ := readChecked here m quiet ok
+          have go : reach p s (some l) i [] [] =
+              .ok {data := {s with live := {s.live with store := t},input := nextInput s.input}} := by
+            simp only [reach,fn,must,Bind.bind,Except.bind,native,output,Bool.or_true,Option.isSome_some,if_true,target,received]
+          rw [performCall here quiet,go]
+          refine continues (s := {s with input := nextInput s.input}) (d := {data := t}) below here good (k' := .block next::k)
+            (n := c.ticks+1) (w := false) ?_ rfl m' (long.fixed fixed) (fine.1 u rfl)
+          rw [fetched' top found room rfl]
+          simp only [plan,invoke,fn,(byteDeclParts decl).1]
+          exact ⟨rfl,rfl⟩
         exact enters law all below both here good m long top found room quiet ok (fine.1 u rfl) fun g fn => side _ _ _ _ g rfl fn
       | some out =>
         rw [is] at ok

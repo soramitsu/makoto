@@ -170,6 +170,7 @@ private def word : Class → String
   | .variant => "variant" | .unreachable => "unreachable" | .postcondition => "postcondition" | .precondition => "precondition"
   | .invariantEntry => "invariant_entry" | .invariantPreserved => "invariant_preserved"
   | .termination => "termination" | .specWf => "spec_wf" | .assertion => "assert"
+  | .lemmaLaw => "lemma_law"
 
 /-- Each obligation with its number within the site and class. -/
 private def shown (p : Program) (f : Func) (gs : List Obligation) : List String := Id.run do

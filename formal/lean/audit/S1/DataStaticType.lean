@@ -159,6 +159,26 @@ theorem hasFits (small : bounded p n ty = true) (ok : Has p h ty v) : fits p h n
         split <;> simp_all
         exact gapOnly inner rfl
 
+/-- Only the local table can contain a proof-only slot. The type bound
+    on parameters, return types and executable aggregates stays unchanged. -/
+def boundSlot (p : Program) (d : LocalDecl) : Bool := bounded p 64 d.ty || ghostSlot d
+
+theorem ghostEmpty {d : LocalDecl} (slot : ghostSlot d = true) (ok : Has p h d.ty v) :
+    h = true ∧ v = empty := by
+  unfold ghostSlot at slot
+  split at slot <;> try contradiction
+  rename_i _ eq
+  rw [eq] at ok
+  cases ok with
+  | gap yes => exact ⟨yes,rfl⟩
+
+theorem slotFits {d : LocalDecl} (small : boundSlot p d = true) (ok : Has p h d.ty v) :
+    fits p h 64 d.ty v = true := by
+  rcases Bool.or_eq_true_iff.mp small with plain | ghost
+  · exact hasFits plain ok
+  · obtain ⟨rfl,rfl⟩ := ghostEmpty ghost ok
+    simp [fits]
+
 /-- Refinement bases, followed at most `n` times. -/
 def strip (p : Program) : Nat → Ty → Ty
   | n+1,.Refined i => match p.types[i]? with

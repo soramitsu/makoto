@@ -14,7 +14,8 @@ The fragment covers scalars, structs, arrays, `Option`, enums and boxes, with
 assignment through paths, assertions, contracts with quantifiers, `match` and
 calls of specification functions, and calls with values, shared references and
 exclusive references, also recursive ones. A parameter may be a slice. The
-stack machine also handles five console operations.
+stack machine also handles five console output operations, `read_byte` and
+[call-scoped byte workspaces](scratch.md).
 
 The definitions of values, places and the static checker are shared with the
 packets on [calls](data_call.md), [loans](data_loan.md), [slices](data_slice.md)
@@ -82,31 +83,40 @@ has a default value, such as 0 for a number, in the obligations as well as in
 `Requires` and `Promises`. So the theorems hold for an ill-typed clause but say
 little about it. The production validator checks these types.
 
-A contract may call specification functions. Their meaning is a parameter of
-every theorem here: an instance of the class `Meaning` gives each function a
-value and a truth value for each list of arguments. `Valid`, `Requires` and
-`Promises` use the same one, and the theorems hold for all of them. A valid
-obligation may depend on the definitions, so one chooses a meaning that follows
-them. [DataGoalMeaning](DataGoalMeaning.lean) defines this and proves that it
-exists:
+A contract may call specification functions. An instance of `Meaning` gives
+each function a value and a truth value for each list of arguments. `Valid`,
+`Requires` and `Promises` use the same instance. The execution theorems
+are general in that instance. A proof of a particular goal may depend on
+the defining equations in [DataGoalMeaning](DataGoalMeaning.lean).
 
 * `Follows p M` says that `M` satisfies the defining equation of every
-  specification function, for all arguments.
-* `meaningFollows` gives such a meaning for each program with `grounded p level = true`:
-  each specification function calls only functions of a lower level, and its body
-  has only the forms of contract expressions listed under
-  [The fragment](#the-fragment).
+  specification function on all argument lists, including those excluded
+  by its preconditions.
+* `meaningFollows` constructs such a meaning for each program with
+  `grounded p level = true`. Each specification function calls only functions
+  of a lower level, and `says` checks that the body stays inside the
+  supported expression forms.
 * `meaningUnique` proves that two meanings of such a program that follow the
   definitions agree on every function and all arguments.
 
-For a specification function that calls itself, directly or through others,
-nothing is proved about the existence of a meaning. The theorems then hold for
-each meaning that one has.
+The [ledger sum proof](data_lemma_sum.md) supplies a separate construction
+for a program whose only specification function has the recognized recursive
+sum body. [SumLaw.follows](DataLemmaSum.lean) proves `Follows` for the
+whole program. [Laws.existsMeaning](DataLawRoutes.lean) combines this
+case with the check for acyclic definitions.
 
-`goals` does not look at the bodies of specification functions. `mean` has only a
-dummy value for a body with another form, such as `SeqPush`. There `Follows` says
-nothing about the written definition, so `grounded` refuses such a program.
-`dummyRefused` lists the forms.
+The [Norito payload proofs](data_lemma_digits.md) derive three call-site
+laws for every meaning satisfying `Follows`. They also give a local
+interpretation of the three operations on the nonnegative widths used
+in those goals. Existence of a meaning satisfying all 86 linked definitions
+on all argument lists remains open.
+
+`goals` does not inspect the bodies of specification functions. `mean`
+interprets `SeqPush` and `SeqConcat` in such bodies, including the byte
+construction used by `codec`. The contract translator still refuses these
+expressions directly in a clause. For a form such as `Coerce`, `mean`
+returns a dummy value. `grounded` refuses that form, as checked by
+`dummyRefused`.
 
 No premise mentions reached stores, invariants of the proof or the outcome of a
 run. The proofs use at most `propext`, `Classical.choice` and `Quot.sound`.
@@ -172,13 +182,37 @@ discards event history. These results do not establish formatting, delivery to
 the host console, the interpreter's flush on `println`, or behavior on a failed
 write.
 
+`read_byte` takes no arguments and writes an `Option<u8>` into a destination.
+`byteDecl` and `readTarget` in [DataCallFrame](DataCallFrame.lean) check the
+bodyless `@builtin` declaration, the exact result type, the `Io` effect,
+empty parameter and contract lists and the builtin span. The caller must
+allow `Io`. The generator uses the same contract rule as an ordinary call
+with a fresh result. It assumes neither a particular byte nor end of input.
+
+The input argument to the stack machine is an arbitrary `Calls.Oracle`,
+a function from a read index to `Option UInt8`. `received` in
+[DataGoalStack](DataGoalStack.lean) consumes one tick and advances the
+oracle by one response, including when the response is `none`. Subsequent
+responses can be arbitrary. The default `Calls.noInput` returns `none`
+throughout. The safety and termination statements below quantify over every
+oracle. The depth and step bounds for termination may depend on that oracle.
+The model assumes a response is available and makes no promise about
+blocking or errors in host I/O.
+
+To replay all 257 octet and 513 escape input cases on the canonical Core
+from the [Windows comparison](real_goals.md), use the same Lean build and
+`LEAN_PATH` as the comparison. From this directory run
+`lean --run ReadInputs.lean "$work/inputs"`. The check also tests the next
+two responses in the oracle after each call.
+
 The statements are about the machine `Calls.entry` with a stack of activations.
 They replace `accepts p = true` by `Calls.accepts rule p = true`, the static
 check for programs with calls. `rule` checks the arguments. The theorems hold
 for every rule that satisfies `Lawful`, the condition `Lends` of
 [DataCallStep](DataCallStep.lean) without an obligation of its own. `handed` in
 [DataGoalRule](DataGoalRule.lean) is such a rule by `handedLend`. It accepts
-values in order, and also loans of places that need no comparison of indices.
+values in order, loans of places that need no comparison of indices, and
+fresh byte workspaces together with values.
 The theorems also need the obligations of every function with a body, not only
 those of `f`:
 
@@ -304,12 +338,28 @@ comparison below.
   `VariantCheck`, `Assert`, `If`, `Switch` with all patterns, `While`, `Break`, `Continue`,
   `Return`, `Unreachable`. The labels of a `Switch` must differ, and a wildcard
   must be the last arm.
+* A [ghost snapshot](DataGhostBind.lean) binds a view of a local slice of
+  machine integers to a fresh immutable ghost sequence after the parameters.
+  The proof-only name is available to assertions and lemma arguments.
+  [Ghost.sound](DataGhostSound.lean) extends the valuation without changing
+  the store or the map used by executable operands. `Ghost.emptySlot` proves
+  that a typed store has a hole at that coordinate. [Kernel controls](DataGhostCases.lean)
+  check both element widths used by the fixtures and reject malformed
+  destinations, read attempts and missing bindings.
+* A ghost `LemmaCall` in an executable body requires a lemma with a body.
+  The generator checks argument definedness and raises the preconditions.
+  Before adding the conclusions to the facts, it raises each one as a
+  separate `lemmaLaw` obligation under the preceding hypotheses.
+  [Laws.valid](DataLawRoutes.lean) proves the recognized instances under
+  `Follows`. These extra goals are counted separately from Ukehi's goals.
 * `Call` of a function with a body. Its arguments are values, and shared or
   exclusive references to places of the type of the parameter, or to an array for
   a slice. The local of an exclusive reference occurs once in the call. The call
   has no ghost arguments, and a function that may not diverge calls only such
   functions. A call may drop the result only if its type is `Unit`.
-* `Call` of the five console operations in [Programs with calls](#programs-with-calls).
+* `Call` of the five console output operations or `read_byte` in
+  [Programs with calls](#programs-with-calls), and calls with
+  [fresh byte workspaces](scratch.md).
 * Contracts: `requires`, `ensures`, `decreases`, `invariant` and `mayDiverge`.
   Clauses use locals, `result`, `old`, literals of all types above, bounds of
   integer types, arithmetic, comparisons, connectives, conditional expressions,
@@ -322,8 +372,8 @@ comparison below.
 
 * calls in which another argument or an index names the local of an exclusive
   reference, calls with loaned constants or ghost arguments, calls of functions
-  without a body except those console calls, `RangeCheck`, `Spawn`, `WithLock`,
-  ghost statements other than `Assert`, `Coerce`, other uses of `Bytes`,
+  without a body except those console calls and `read_byte`, `RangeCheck`, `Spawn`, `WithLock`,
+  ghost statements outside the forms above, `Coerce`, other uses of `Bytes`,
   range projections and so parts of a slice;
 * in contracts `Coerce`, `SelfValue`, `Capacity`, calls of executable functions
   and lemmas, `SeqPush`, `SeqConcat`, maps, sets, binders of a sequence type and
@@ -490,7 +540,7 @@ validator refuses `Move` and `Drop` of a `Copy` type, and a `Bind` pattern on an
 comparison cannot exercise them. The printed text omits the carrier argument of
 a conditional term.
 
-### Acceptance programs with console support
+### Acceptance programs after console output and before lemma support
 
 The [real package comparison](real_goals.md) checks the generated obligations
 against Ukehi and separately records the static check and a bounded run of
@@ -511,14 +561,13 @@ python3 -B formal/lean/audit/S1/real_goals.py --work /path/to/new/folder \
 | `fill` | 5/5 | 42 | true | `unit` |
 | `ledger` | 3/4 | 15 | false | `invalid` at site 1 after two ticks |
 
-The seven programs went from 24 of 35 bodies and 123 obligations to 31 bodies
-and 150 obligations. Every admitted transcript matched. All seven passed
-`layered`. The comparison does not prove obligation validity, which remains
-a premise even for the four programs that pass the static check in full.
-The generator refuses `mask`'s `main` and `toggle_twice_restores`,
-`codec`'s `wire::round_trip` and `ledger`'s `ledger::transfer`. These bodies
-use lemma calls or ghost bindings. A returning entry does not discharge the
-missing premises for those programs.
+At this stage the seven programs went from 24 of 35 bodies and 123
+obligations to 31 bodies and 150 obligations. Every admitted transcript
+matched. All seven passed `layered`. The generator still refused `mask`'s
+`main` and `toggle_twice_restores`, `codec`'s `wire::round_trip` and
+`ledger`'s `ledger::transfer`. These bodies use lemma calls or ghost
+bindings. The [current comparison](real_goals.md) includes support for
+these constructs. A returning entry by itself proves no obligation valid.
 
 [DataCallInstance](DataCallInstance.lean) checks the live Boolean read and the
 exact literal and newline bytes. Its negative examples include a move, an
@@ -657,11 +706,12 @@ and not proved.
   index names the local of an exclusive reference, calls of intrinsics such as the
   one that creates a box, and calls with ghost arguments
 * That the validator refuses every cycle of calls except direct recursion
-* `Vec`, heap allocation, tasks, lemmas and ghost code other than
-  `Assert`
+* `Vec`, heap allocation, tasks, verification of lemma bodies and ghost
+  statements outside assertions, slice snapshots and calls described above
 * The contract expressions listed above
-* A meaning for specification functions that call themselves, directly or through
-  others, or whose bodies have a form outside the list
+* A general existence theorem for mutually recursive definitions,
+  self-recursive definitions outside the ledger sum rule or specification
+  bodies outside the supported forms
 * The obligations of specification functions, and the types of contract expressions
 * Refinement types, recursive types and contract cases
 * That Ukehi equals `goals` on all programs
@@ -692,7 +742,7 @@ The report records the sources of `makoto-base`, `makoto-core`,
 that the obligations use. A change
 to one of them makes the archive check fail.
 
-The console extension changes the source digests of the call and goal
+The console, input and workspace extensions change the source digests of the call and goal
 packets and of downstream packets that import those modules. Preserve
 historical reports with their matching revisions. For each affected driver
 (`data_call.py`, `data_loan.py`, `data_slice.py`, `data_vec.py`,

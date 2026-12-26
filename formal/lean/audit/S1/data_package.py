@@ -11,13 +11,24 @@ import data_cert as cert
 HERE = Path(__file__).resolve().parent
 MODULES = ("DataPackage", "DataCertBounds", "DataPackageBounds", "DataCertBoundCases", "DataPackageCases",
            "DataCallInstance", "OctetData", "OctetItems", "OctetEvidence", "OctetResult",
-           "OctetAsked", "OctetMatrices", "OctetProof", "ProductBounds", "DataPackageFiles")
+           "OctetAsked", "OctetMatrices", "OctetProof", "ProductBounds", "DataPackageFiles",
+           "DataGhostSound", "DataGhostCases", "DataLemmaLaw", "DataLemmaSum",
+           "DataLemmaDigitsMath", "DataLemmaDigitsCore", "DataLemmaDigits", "DataLemmaDigitsModel",
+           "DataLawRoutes", "DataPackageLaws", "DataLawCases", "DataGuarded", "DataGuardedCases", "OctetReader",
+           "OctetComplete", "EscapeComplete", "DataWorkspaceModel", "DataExampleGoals", "DataLemmaQuestions",
+           "DataSpecQuestions")
 SPACE = "Makoto.S1.Raw.Full.Goal."
 TARGETS = ("Package.correct", "Package.boundsCorrect", "Package.filesCorrect", "Cert.Steps.packageCorrect",
            "Cert.Steps.missingLast", "Cert.Steps.extraLast", "Cert.Steps.missingProof",
            "Cert.Steps.spuriousProof", "Cert.Steps.invalidCore", "Cert.Bounds.Cases.accepted",
            "Cert.Bounds.Cases.valid", "Cert.Bounds.Cases.refused", "Cert.Bounds.Cases.malformed",
-           "Cert.Bounds.Cases.missing", "Cert.Bounds.Cases.shortDepth", "Cert.Octet.boundaryResult")
+           "Cert.Bounds.Cases.missing", "Cert.Bounds.Cases.shortDepth", "Cert.Octet.boundaryResult",
+           "Ghost.sound", "Ghost.Cases.erased", "Law.valid", "SumLaw.valid", "DigitLaw.valid", "Laws.existsMeaning",
+           "Package.Defined.correct",
+           "Law.Cases.verified", "Law.Cases.changed", "Law.Cases.fresh", "Law.Cases.malformed",
+           "Package.Guarded.valid", "Package.Guarded.Cases.refused", "Cert.Octet.reads", "Cert.Octet.complete",
+           "Package.Escape.complete", "WorkspaceModel.follows", "ExampleGoals.meaning", "LemmaQuestions.conclusion",
+           "SpecQuestions.literalMeans", "SpecQuestions.smaller", "SpecQuestions.resultRange")
 
 
 def sources():
@@ -47,14 +58,21 @@ def audit():
                    for name in ("observesBoolean", "wrongPrint", "observesText"))
     return cert.machine.scalar.verified.theorem_audit(
         MODULES, targets, ["DataPackageBounds", "DataCertBoundCases", "DataPackageCases", "DataCallInstance",
-                           "OctetProof", "DataPackageFiles"])
+                           "OctetComplete", "DataPackageFiles", "DataGhostCases", "DataLawCases",
+                           "DataLemmaDigitsModel", "DataGuardedCases", "EscapeComplete",
+                           "DataExampleGoals", "DataLemmaQuestions", "DataSpecQuestions"])
 
 
 def literal(text, name):
     """Read a packed fixture as bytes, retaining any high zero bytes."""
-    match = re.search(rf"^def {name} : List UInt8 :=\s*Steps\.unpack (\d+) (0x[0-9a-f]+)$", text, re.M)
+    match = re.search(rf"^def {name} : List UInt8 :=\s*(?:Cert\.)?Steps\.unpack (\d+) (0x[0-9a-f]+)$", text, re.M)
     cert.check(match is not None, "missing literal " + name)
     return int(match[2], 16).to_bytes(int(match[1]), "little")
+
+
+def compare_reader(modules, core):
+    cert.check(core == literal(modules["EscapeComplete"], "core"), "different escape Core")
+    return cert.identity.tagged("core", core)
 
 
 def unique(pairs):
@@ -152,6 +170,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True, help="new directory for Lean sources, objects and logs")
     parser.add_argument("--jobs", type=int, default=2, choices=range(1, 9))
     parser.add_argument("--octet", type=Path, help="also compare the embedded data with the original Windows octet.zip")
+    parser.add_argument("--escape", type=Path, help="canonical escape.json from the Windows reader comparison")
     parser.add_argument("--transfer", type=Path, help="also replay the function receipts from Windows transfer.zip")
     parser.add_argument("--core", type=Path, help="canonical transfer.json emitted for this release")
     args = parser.parse_args()
@@ -160,16 +179,18 @@ def main():
     tree = args.work.resolve()
     tree.mkdir()
     modules = sources()
+    reader = compare_reader(modules, args.escape.read_bytes()) if args.escape else None
     binding = None
     if args.octet:
         with ZipFile(args.octet) as archive:
             binding = compare(modules, archive)
     proof = cert.machine.replay(tree, modules, args.jobs)
     result = cert.machine.execute(tree, ["--stdin"], audit())
-    cert.check(len(result) == 1 and result[0].startswith("Audited "), "unexpected axiom audit result")
+    cert.check(len(result) == 1 and result[0].startswith("Audited "), "unexpected theorem dependency audit result")
     observed = transfer(tree, args.core, args.transfer) if args.transfer else None
     cert.check(sources() == modules, "input sources changed during replay")
-    report = dict(inputs=cert.machine.digests(modules), replay=proof, audit=result, octet=binding, transfer=observed)
+    report = dict(inputs=cert.machine.digests(modules), replay=proof, audit=result, octet=binding,
+                  escape=reader, transfer=observed)
     (tree / "report.json").write_bytes(cert.machine.scalar.canonical(report))
     print(f"Replayed {len(modules)} modules with leanchecker. {result[0]}")
 

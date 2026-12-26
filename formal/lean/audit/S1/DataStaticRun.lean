@@ -121,7 +121,7 @@ theorem blames (ty : Closed p f) (inv : Inv p f c s) (bad : Fails machine engine
 
 theorem closedOf (ok : function p f = true) : Closed p f := by
   simp only [function,Bool.and_eq_true,List.all_eq_true] at ok
-  exact ⟨fun l d at' => (ok.1.1.1.2 d (List.mem_of_getElem? at')).1.2,ok.1.1.2⟩
+  exact ⟨fun l d at' => Bool.or_eq_true_iff.mpr (.inl (ok.1.1.1.2 d (List.mem_of_getElem? at')).1.2),ok.1.1.2⟩
 
 /-- Arguments of the parameter types, complete, without a repeated identity. -/
 structure Admissible (p : Program) (f : Func) (args : List Value) : Prop where
@@ -174,10 +174,10 @@ theorem ready (ok : function p f = true) (good : Admissible p f args) :
     init p f args = some ⟨args ++ List.replicate (f.locals.length - args.length) empty,[],[]⟩ := by
   have shape := shaped (closedOf ok) (startsModels ok good)
   simp only [function,Bool.and_eq_true,decide_eq_true_eq] at ok
-  have plain : (f.locals.all fun l => !l.ghost) = true := by
+  have plain : slotKinds f.params.length f.locals = true := by
     have := ok.1.1.1.2
-    simp only [List.all_eq_true,Bool.and_eq_true] at this ⊢
-    exact fun d inside => (this d inside).1.1
+    simp only [List.all_eq_true,Bool.and_eq_true] at this
+    exact slotKindsPlain (List.all_eq_true.mpr fun d inside => (this d inside).1.1)
   have enough : args.length ≤ f.locals.length := by rw [good.count]; exact ok.1.1.1.1.1
   have live : args.all Value.live = true := List.all_eq_true.mpr good.live
   have one : (args ++ List.replicate (f.locals.length - args.length) empty).flatMap Value.owners =
@@ -206,7 +206,7 @@ theorem entered (ok : function p f = true) (begins : Begins p fid args b f c s) 
     simp only [Full.typed,Bool.and_eq_true,zipAll] at shape
     have near := (List.getElem?_eq_some_iff.mp here).choose
     have wide := fitsHas (shape.2 i v d (by rw [List.getElem?_append_left near]; exact here) decl)
-    exact hasFits ((closedOf ok).locals i d decl) (complete wide (live v (List.mem_of_getElem? here)))
+    exact slotFits ((closedOf ok).locals i d decl) (complete wide (live v (List.mem_of_getElem? here)))
   rw [ready ok good] at start'
   cases start'
   simp only [beginAt,index,Option.bind_eq_bind,Option.bind_some,Option.bind_eq_some_iff,Option.pure_def,

@@ -18,7 +18,7 @@ cargo build --release --locked --offline -p makotoc
 audit=formal/lean/audit/S1
 python3 -B "$audit/real_goals_tests.py"
 python3 -B "$audit/real_goals.py" --work /tmp/s1-acceptance \
-  --suite acceptance --makotoc target/release/makotoc --print-controls
+  --suite acceptance --makotoc target/release/makotoc --print-controls --declarations --require-all
 ```
 
 To compare the nine programs from the earlier archive, export the pinned
@@ -30,7 +30,7 @@ Core emission. This uses the library package, never `examples/norito`.
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
 python3 -B "$audit/real_goals.py" --work /tmp/s1-archive \
   --suite archive --makotoc target/release/makotoc --libraries /tmp/s1-pins \
-  --print-controls
+  --print-controls --require-all
 ```
 
 `--suite libraries` selects just SHA-2 and Norito. The default
@@ -42,7 +42,7 @@ Omit both input options to run without a release packet.
 
 ```sh
 python3 -B "$audit/real_goals.py" --work /tmp/s1-windows \
-  --suite windows-reader --makotoc target/release/makotoc --print-controls \
+  --suite windows-reader --makotoc target/release/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 ```
 
@@ -77,6 +77,22 @@ trusts the cached objects and skips independent kernel replay.
   specification functions, lemmas and examples. These other items are
   included in the denominator. `--require-all` exits unsuccessfully if
   any body was refused, even if that body generated no Ukehi goals.
+* `--declarations` additionally checks the complete ordered inventory
+  of [specification functions](DataSpecQuestions.lean),
+  [lemma bodies](DataLemmaQuestions.lean) and
+  [contract examples](DataExampleGoals.lean). Each declaration must
+  generate a list, including an empty one when appropriate. The report
+  keeps `matched_ids` for executable functions, `declaration_ids` for
+  these declarations and `compared` for their combined count. The flag
+  is intended for the eleven Windows fixtures. Library runs below use
+  the function comparison.
+* `lemma_laws` records additional conclusions required at executable
+  call sites. These have their own IDs and never replace production
+  questions. `law_checks` lists those recognized by the proved rules
+  under the specification equations. `modeled` reports the separate
+  existence check for a whole-package interpretation. The observer
+  tries declaration order as the level assignment for acyclic definitions.
+  See [package verification](data_package.md) for the distinction.
 * `accepted` records `Calls.accepts handed`, `layered` records the call
   order check and `entry_run` records one empty-argument `Calls.enter`
   observation with budget `⟨100000,256⟩` and fuel 200000. Library entries
@@ -86,21 +102,34 @@ trusts the cached objects and skips independent kernel replay.
   remove the I/O effect, pass a variable to `print_str` and pass a u64 to
   `print_bool`.
 
-## Observed coverage with console support
+## Observed coverage
 
-| Suite | Equal bodies | Matched function obligations / all Ukehi obligations |
-| --- | ---: | ---: |
-| Seven acceptance programs | 31/35 | 150/317 |
-| Ten Windows programs | 35/42 | 216/428 |
-| Windows plus reader | 36/44 | 217/433 |
-| Linked SHA-2 | 25/25 | 395/661 |
-| Pinned Norito | 151/153 | 1,932/2,810 |
-| Seven programs plus both libraries | 207/213 | 2,477/3,788 |
+| Suite | Equal bodies | Function questions | All questions compared / total |
+| --- | ---: | ---: | ---: |
+| Seven acceptance programs | 35/35 | 192 | 317/317 |
+| Ten Windows programs | 42/42 | 264 | 428/428 |
+| Windows plus reader | 44/44 | 265 | 433/433 |
+| Linked SHA-2 | 25/25 | 395 | 395/661 |
+| Pinned Norito | 153/153 | 2,023 | 2,023/2,810 |
+| Seven programs plus both libraries, functions only | 213/213 | 2,610 | 2,610/3,788 |
 
 The Windows comparison used the x86-64 MSVC packet. It found matching
-ordered V1 identities for all 433 obligations. The four acceptance
-programs with complete body coverage are `divrem`, `search`, `transfer`
-and `fill`. Norito still refuses `payload::put_le` (40 obligations) and
-`payload::put_prefix` (51). Each additional Windows program refuses
-`main::main`, including `escape` with zero obligations in that body.
-The comparison supplies no proof of goal validity or execution safety.
+ordered V1 identities for all 433 obligations. The 168 declaration
+questions comprise 108 examples, 40 lemma questions and 20 specification
+questions. The static and call order checks accepted every package.
+The interpretation check succeeded on all eleven Windows programs.
+It remains open for the complete SHA-2 and Norito libraries. All five
+Windows and three Norito call laws matched the derivations. Matching a
+transcript alone proves neither goal validity nor execution safety.
+
+Run the input controls using the proof directory produced by
+[data_package.py](data_package.md). These include all byte values,
+end of file and checks of the next unread response. The
+[scratch controls](scratch.md) also exercise invalid call shapes.
+
+```sh
+export LEAN_PATH=/tmp/s1-package
+for check in ReadInputs ScratchInputs; do
+  lean -j1 -s131072 -DwarningAsError=true --run "$audit/$check.lean" /tmp/s1-windows/inputs
+done
+```

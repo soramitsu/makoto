@@ -1,3 +1,4 @@
+import DataGhostSound
 import DataGoalLoop
 
 /-! Every statement of the fragment. From a store that its state describes, a
@@ -370,14 +371,36 @@ theorem simples {i : StmtKind} (ok : simple p f entry site c vers σ i = some o)
       exact ⟨rfl,rfl,rfl,_,ρ,rfl,.refl,h.learn yes⟩
   case Ghost g =>
     cases g <;> try (simp only [simple,reduceCtorEq] at ok; done)
-    simp only [simple,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
-    obtain ⟨ds,_,t,_,rfl⟩ := ok
-    have yes : t.holds p ρ := claim (List.mem_append_right _ (.head _)) (by simp)
-    refine ⟨fun e bad real => ?_,fun d ran shape => ?_⟩
-    · simp only [Calls.inside,Full.perform,reduceCtorEq] at bad
-    · simp only [Calls.inside,Full.perform,Except.ok.injEq] at ran
-      subst ran
-      exact ⟨rfl,rfl,rfl,_,ρ,rfl,.refl,h.learn yes⟩
+    case Let l value =>
+      simp only [simple,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+      obtain ⟨⟨x,ws⟩,bound,rfl⟩ := ok
+      obtain ⟨ρ',agree,holds⟩ := Ghost.sound bound old h
+      refine ⟨fun e bad real => ?_,fun d ran shape => ?_⟩
+      · simp only [Calls.inside,Full.perform,reduceCtorEq] at bad
+      · simp only [Calls.inside,Full.perform,Except.ok.injEq] at ran
+        subst ran
+        exact ⟨rfl,rfl,rfl,_,ρ',rfl,agree,holds⟩
+    case LemmaCall i args =>
+      simp only [simple,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+      obtain ⟨⟨checks,facts⟩,_,rfl⟩ := ok
+      refine ⟨fun e bad real => ?_,fun d ran shape => ?_⟩
+      · simp only [Calls.inside,Full.perform,reduceCtorEq] at bad
+      · simp only [Calls.inside,Full.perform,Except.ok.injEq] at ran
+        subst ran
+        refine ⟨rfl,rfl,rfl,_,ρ,rfl,.refl,h.fine,?_,h.sim,h.shape,h.long⟩
+        intro t ht
+        rcases List.mem_append.mp ht with prior | fresh
+        · exact h.facts _ prior
+        · exact claim (List.mem_append_right _ (List.mem_map_of_mem (f := σ.raise site .lemmaLaw) fresh)) (by simp)
+    case Assert =>
+      simp only [simple,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+      obtain ⟨ds,_,t,_,rfl⟩ := ok
+      have yes : t.holds p ρ := claim (List.mem_append_right _ (.head _)) (by simp)
+      refine ⟨fun e bad real => ?_,fun d ran shape => ?_⟩
+      · simp only [Calls.inside,Full.perform,reduceCtorEq] at bad
+      · simp only [Calls.inside,Full.perform,Except.ok.injEq] at ran
+        subst ran
+        exact ⟨rfl,rfl,rfl,_,ρ,rfl,.refl,h.learn yes⟩
 
 /-! Conditions. -/
 

@@ -55,7 +55,7 @@ theorem allLive (read : readAll s os = some (vs,t)) : vs.length = os.length ∧ 
     · exact all x inside
 
 /-- What a call passes. Every value is complete. -/
-theorem lentLive {e : Nat → Bool} {k : Nat} {qs : List Param} {args : List Arg} {looks back : Calls.Loans}
+theorem lentLive {e : Nat → Bool} {k : Nat} {qs : List Param} {args : List Arg} {looks : Calls.Loans} {back : Calls.Targets}
     (given : Calls.lend e s k qs args = some (vs,looks,back,t)) : vs.length = qs.length ∧ ∀ v ∈ vs, v.live = true := by
   refine ⟨Calls.lendLength given,?_⟩
   induction qs generalizing k args vs looks back s t with
@@ -84,6 +84,9 @@ theorem lentLive {e : Nat → Bool} {k : Nat} {qs : List Param} {args : List Arg
             obtain ⟨_,_,_,live,rfl⟩ := seen; exact live
           · simp only [load,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq] at seen
             obtain ⟨_,_,_,live,rfl⟩ := seen; exact live
+        case RefMut.Scratch =>
+          obtain ⟨_,_,rfl,_⟩ := first
+          simp [Calls.scratchBytes,Static.liveNode,number,List.mem_replicate]
         case RefMut.Mut =>
           obtain ⟨_,_,took,rfl,_⟩ := first
           unfold take at took
@@ -112,7 +115,7 @@ theorem exclusiveMem {l : Nat} : exclusive f l = true ↔ l ∈ Calls.mutsOf f :
 
 /-- The values that a return gives back are those in the slots of the
     exclusive parameters, and they are complete. -/
-theorem collected {views : List Nat} {back : Calls.Loans} {outs : List (Place × Value)} (keys : (back.map (·.1)).Nodup)
+theorem collected {views : List Nat} {back : Calls.Targets} {outs : List (Option Place × Value)} (keys : (back.map (·.1)).Nodup)
     (got : Calls.collect views back t = some (outs,u)) :
     outs = back.map (fun x => (x.2,slot t x.1)) ∧ ∀ x ∈ back, (slot t x.1).live = true := by
   induction back generalizing t outs with
@@ -303,7 +306,7 @@ theorem callResult (fn : p.fns[i]? = some g) (body : g.body.isSome = true)
     (ok : Calls.perform p S (.Call dst (.Fn i) args' []) = .ok d) :
     0 < S.room ∧ ∃ vs looks back t, Calls.lend (Calls.elems p g) S.live.store 0 g.params args' = some (vs,looks,back,t) ∧
       Calls.steady (Calls.elems p g) t vs looks = true ∧
-      d = {data := ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,{S.live with store := t}::S.saved,S.room-1⟩} := by
+      d = {data := ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,S.input,{S.live with store := t}::S.saved,S.room-1⟩} := by
   simp only [Calls.perform,bindOk,mustOk,reqOk,Calls.reach] at ok
   obtain ⟨_,_,_,_,g',fn',ok⟩ := ok
   rw [fn] at fn'; cases fn'
@@ -311,7 +314,7 @@ theorem callResult (fn : p.fns[i]? = some g) (body : g.body.isSome = true)
   | some op => rw [Calls.opBody is] at body; cases body
   | none =>
     rw [is] at ok
-    simp only [Calls.output,body,Bool.true_or,if_true] at ok
+    simp only [Calls.output,Calls.readTarget,body,Bool.true_or,if_true,Bool.false_eq_true,if_false] at ok
     simp only [Calls.call,bindOk,mustOk,reqOk,pureOk,Prod.exists,decide_eq_true_eq] at ok
     obtain ⟨g',fn',_,_,vs,looks,back,t,given,_,firm,_,room,rfl⟩ := ok
     rw [fn] at fn'; cases fn'
@@ -330,7 +333,7 @@ theorem callBad (fn : p.fns[i]? = some g) (body : g.body.isSome = true)
   | some op => rw [Calls.opBody is] at body; cases body
   | none =>
     rw [is] at bad
-    simp only [Calls.output,body,Bool.true_or,if_true] at bad
+    simp only [Calls.output,Calls.readTarget,body,Bool.true_or,if_true,Bool.false_eq_true,if_false] at bad
     simp only [Calls.call,bindError,mustError,mustOk,reqError,reqOk,pureError,and_false,exists_false,or_false,Prod.exists] at bad
     rcases bad with ⟨_,rfl⟩ | ⟨_,_,⟨_,rfl⟩ | ⟨_,_,⟨_,rfl⟩ | ⟨_,_,_,_,_,⟨_,rfl⟩ | ⟨_,_,_,rfl⟩⟩⟩⟩
     · exact real.1 rfl
@@ -376,11 +379,19 @@ theorem stepFixed (inv : Calls.Inv rule p M c S) (fn : p.fns[S.live.fid]? = some
       obtain ⟨_,_,ok⟩ := ok
       exact Calls.insideFixed ok ran
 
-theorem restoreSame {views views' : List Nat} {outs : List (Place × Value)} (one : Calls.restore views outs s = some t)
+theorem restoreSame {views views' : List Nat} {outs : List (Option Place × Value)} (one : Calls.restore views outs s = some t)
     (two : Calls.restore views' outs s = some u) : t = u := by
   induction outs generalizing s with
   | nil => simp only [Calls.restore,Option.some.injEq] at one two; rw [← one,two]
   | cons x outs ih =>
+    obtain ⟨dst,v⟩ := x
+    cases dst with
+    | none =>
+      simp only [Calls.restore,Option.bind_eq_bind,Option.bind_eq_some_iff] at one two
+      obtain ⟨_,_,one⟩ := one
+      obtain ⟨_,_,two⟩ := two
+      exact ih one two
+    | some q =>
     simp only [Calls.restore,Option.bind_eq_bind,Option.bind_eq_some_iff] at one two
     obtain ⟨_,_,w,put,one⟩ := one
     obtain ⟨_,_,w',put',two⟩ := two
@@ -471,7 +482,7 @@ def Sane (c : Config Window) (S : Calls.State) : Prop := Calls.Inv rule p M c S 
 /-- What the activations below still do with a value that the last one
     returns, and with the store that it leaves. The run has less than `n`
     steps of fuel left at that time. -/
-def Resumes (g : Func) (n : Nat) (Q : Store → Value → Prop) : List (Frame Window) → List Calls.Act → Calls.Loans → Option Nat → Prop
+def Resumes (g : Func) (n : Nat) (Q : Store → Value → Prop) : List (Frame Window) → List Calls.Act → Calls.Targets → Option Nat → Prop
   | [],[],_,_ => ∀ r v, Static.Has p false g.ret v → Complete p g r → Q r v → Q0 r v
   | k::ks,a::as,back,dst => ∀ m, m < n → ∀ r v, Static.Has p false g.ret v → Complete p g r → Q r v → ∀ c S, c.live.stack = k.stack →
       c.saved = ks → S.saved = as → S.live.fid = a.fid → S.live.dst = a.dst → S.live.back = a.back →
@@ -486,7 +497,7 @@ def Correct (n : Nat) : Prop := ∀ (i : Nat) g code vs c S, p.fns[i]? = some g 
   Sane rule p b M c S → Resumes rule p h Q0 b M g n (fun r v => Spans p g vs r ∧ Promises p g vs r v) c.saved S.saved S.live.back S.live.dst → Ends Q0 (onward p h b n c S)
 end
 
-theorem Resumes.less {ks : List (Frame Window)} {as : List Calls.Act} {back : Calls.Loans}
+theorem Resumes.less {ks : List (Frame Window)} {as : List Calls.Act} {back : Calls.Targets}
     (rest : Resumes rule p h Q0 b M g n Q ks as back dst) (le : m ≤ n) : Resumes rule p h Q0 b M g m Q ks as back dst := by
   cases ks <;> cases as <;> try exact rest
   exact fun j lt => rest j (by omega)
@@ -560,6 +571,59 @@ theorem printed (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g �
   · have synced := Calls.synced both ⟨eff,shape,go,rfl⟩
     simp only [move] at inv' synced
     exact ⟨eff,seen,move,inv',synced⟩
+  · cases bad
+
+/-- In an admitted activation a read always has an available destination.
+    A successful response uses one tick and advances the oracle once. -/
+theorem received (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.body.isSome = true → Calls.function rule p g = true)
+    {site l : Nat} {span : Span}
+    (top : c.live.stack = .block w::k)
+    (found : machine.fetch w = some (⟨.Call (some l) (.Fn i) [] [],site,span⟩,next))
+    (is : Calls.readSite p (some l) i [] [] = true) (fn : p.fns[S.live.fid]? = some f)
+    (active : Sane rule p b M c S) (room : spent machine b c = false) (h : Func) :
+    ∃ t, S.live.store.replace l (Calls.byteValue (S.input 0)) = some t ∧ Calls.Fixed p f S.live.store t ∧
+      effectAt machine Calls.engine p h S c.live.stack =
+        .ok {data := {S with live := {S.live with store := t},input := Calls.nextInput S.input}} ∧
+      step machine p b {} c = ⟨.next,.running,{c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1}⟩ ∧
+      Sane rule p b M {c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1}
+        {S with live := {S.live with store := t},input := Calls.nextInput S.input} := by
+  obtain ⟨inv,both⟩ := active
+  have safe := Calls.advance law all inv both noOwe room (h := h)
+  obtain ⟨g,atg,target⟩ := (Option.any_eq_true ..).mp is
+  obtain ⟨_,_,_,_,native,decl⟩ := Calls.readParts target
+  obtain ⟨_,⟨f',st,here,_,models,_,ok⟩,_⟩ := inv.both
+  have eq := here.fn
+  rw [fn] at eq; cases eq
+  rw [top] at ok
+  have view := machine.current w
+  rw [found] at view
+  let x := Stmt.mk (.Call (some l) (.Fn i) [] []) site span
+  have code : machine.rest w = x :: machine.rest next := by
+    unfold x; cases h : machine.rest w <;> simp_all [uncons]
+  have go : Calls.Flows rule p f (x :: machine.rest next) st (Calls.dest rule p f k) := by rw [← code]; exact ok
+  obtain ⟨o,ok,_⟩ := Calls.splitBlock go
+  have no : Calls.printSite p (some l) i [] [] = none := by simp [Calls.printSite,atg,Calls.output]
+  simp only [x,Calls.stmt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Calls.action,
+    Option.map_eq_some_iff,Calls.atomic,no,is,if_true] at ok
+  obtain ⟨_,quiet,u,del,_⟩ := ok
+  split at del <;> try contradiction
+  obtain ⟨t,done,stored,_,fixed⟩ := Calls.readChecked here models quiet del
+  have move : step machine p b {} c = ⟨.next,.running,
+      {c with live := {c.live with stack := .block next::k, waited := false}, ticks := c.ticks+1}⟩ := by
+    rw [Static.fetched' top found (ticking room top found) rfl]
+    simp only [plan,invoke,atg,(Calls.byteDeclParts decl).1]
+    rfl
+  have eff : effectAt machine Calls.engine p h S c.live.stack =
+      .ok {data := {S with live := {S.live with store := t},input := Calls.nextInput S.input}} := by
+    simp only [effectAt,top,found]
+    change Calls.perform p S (.Call (some l) (.Fn i) [] []) = _
+    rw [Calls.performCall here quiet]
+    simp only [Calls.reach,atg,must,Bind.bind,Except.bind,native,Calls.output,Bool.or_true,Option.isSome_some,if_true,target,done]
+  rw [eff] at safe
+  obtain ⟨shape,⟨go,_,inv'⟩ | ⟨_,_,bad,_⟩⟩ := safe
+  · have synced := Calls.synced both ⟨eff,shape,go,rfl⟩
+    simp only [move] at inv' synced
+    exact ⟨t,stored,fixed,eff,move,inv',synced⟩
   · cases bad
 
 /-- One activation within a stack, as an instance of the logic. The fuel is at
@@ -667,7 +731,7 @@ def nested (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.
                     obtain ⟨_,_,put⟩ := put
                     exact ⟨u,(assignSlot put).2,rfl⟩
                 have later := rest n (by omega) t v (Static.fitsHas fit) ((kept all).complete (actTyped inv.shape fn) below) post ⟨k',ks,c.ticks+1⟩
-                  ⟨{up with store := {u with retired := r'.retired ++ u.retired}},others,S.room+1⟩ rfl rfl rfl rfl rfl rfl given ⟨inv',both'⟩
+                  ⟨{up with store := {u with retired := r'.retired ++ u.retired}},S.input,others,S.room+1⟩ rfl rfl rfl rfl rfl rfl given ⟨inv',both'⟩
                 simp only [go']
                 exact endsBefore later
   print := by
@@ -686,6 +750,26 @@ def nested (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.
         have shape : Calls.engine.shape p h S = true := active.1.shape
         simp only [eff,shape,move,Bool.false_eq_true,if_false,if_true]
         exact endsBefore (cont n _ (by simp [Next]) rfl (by omega) S rfl fn active' long (rest.less (by omega)))
+  input := by
+    intro n c s w next k l i site span top found is cont le S eq fn active long rest
+    subst eq
+    cases n with
+    | zero => rfl
+    | succ n =>
+      show Ends Q0 (drive machine Calls.engine p h b (n+1) c S)
+      rw [drive]
+      dsimp only
+      cases room' : spent machine b c with
+      | true => rfl
+      | false =>
+        obtain ⟨t,stored,fixed,eff,move,active'⟩ := received law all top found is fn active room' h
+        let T : Calls.State := {S with live := {S.live with store := t},input := Calls.nextInput S.input}
+        have shape : Calls.engine.shape p h T = true := active'.1.shape
+        have valid : typed p f t = true := actTyped (S := T) shape fn
+        dsimp only [T] at shape
+        simp only [eff,shape,move,Bool.false_eq_true,if_false,if_true]
+        exact endsBefore (cont _ t (Calls.byteTyped p _) stored valid n _ (by simp [Next]) rfl
+          (by omega) T rfl fn active' (long.fixed fixed) (rest.less (by omega)))
   call := by
     intro n c s w next k dst i site span g args top found fn' body _ cont le S eq fn ⟨inv,both⟩ long rest
     subst eq
@@ -711,7 +795,7 @@ def nested (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.
           obtain ⟨space,vs,looks,back,t,given,_,rfl⟩ := callResult fn' body (same ▸ eff)
           rw [eff] at safe
           obtain ⟨shape,safe⟩ := safe
-          have shape' : Calls.engine.shape p h ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,{S.live with store := t}::S.saved,S.room-1⟩ = true := shape
+          have shape' : Calls.engine.shape p h ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,S.input,{S.live with store := t}::S.saved,S.room-1⟩ = true := shape
           simp only [Bool.false_eq_true,if_false,shape',if_true]
           rcases safe with ⟨go,_,inv'⟩ | ⟨_,_,some,_⟩
           rotate_left
@@ -731,7 +815,7 @@ def nested (law : Lawful rule) (all : ∀ (i : Nat) g, p.fns[i]? = some g → g.
           have given' := given
           have good : Suits p g vs := by
             refine ⟨count,fun j v d here decl => ?_,live⟩
-            have held := actTyped (S := ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,{S.live with store := t}::S.saved,S.room-1⟩) shape fn'
+            have held := actTyped (S := ⟨⟨i,loaded g vs,looks.map (·.1),back,dst⟩,S.input,{S.live with store := t}::S.saved,S.room-1⟩) shape fn'
             refine Static.complete (slotHas held ?_ decl) (live v (List.mem_of_getElem? here))
             show (vs ++ _)[j]? = some v
             rw [List.getElem?_append_left (List.getElem?_eq_some_iff.mp here).choose]
@@ -775,8 +859,9 @@ theorem correct (law : Lawful rule) (accepted : Calls.accepts rule p = true) (pr
     postconditions of its function, or runs out of its depth, its steps or its
     evaluation fuel. -/
 theorem safeCalls {code : Block} (law : Lawful rule) (accepted : Calls.accepts rule p = true) (proved : Proved p) (index : p.fns[fid]? = some f)
-    (body : f.body = some code) (good : Static.Admissible p f args) (pre : Requires p f args) :
-    Ends (Promises p f args) (Calls.enter p fid args b n) := by
+    (body : f.body = some code) (good : Static.Admissible p f args) (pre : Requires p f args)
+    (input : Calls.Oracle := Calls.noInput) :
+    Ends (Promises p f args) (Calls.enter p fid args b n input) := by
   rcases Nat.eq_zero_or_pos b.depth with zero | depth
   · simp [Calls.enter,zero,Ends]
   · have fine := Calls.checkedAll accepted fid f index (by simp [body])
@@ -785,16 +870,17 @@ theorem safeCalls {code : Block} (law : Lawful rule) (accepted : Calls.accepts r
     rw [begins.2.2.2.2] at eq; cases eq
     rw [Calls.starts begins]
     exact correct law accepted proved n fid f code args _ _ index body rfl rfl rfl (suits good) pre
-      ⟨Calls.entered fine begins,Calls.bootSynced begins.1 begins.2.2.1⟩ fun _ _ _ _ h => h.2
+      ⟨Calls.entered fine begins input,Calls.bootSynced begins.1 begins.2.2.1⟩ fun _ _ _ _ h => h.2
 
 /-- The same from package bytes, with what every return guarantees. -/
 theorem fromBytesStack {code : Block} (read : decode bytes = some p) (law : Lawful rule) (accepted : Calls.accepts rule p = true) (proved : Proved p)
-    (index : p.fns[fid]? = some f) (body : f.body = some code) (good : Static.Admissible p f args) (pre : Requires p f args) :
-    (∃ out, Calls.entry bytes fid args b n = .success out ∧ Promises p f args out.memory.live.store out.value ∧ Calls.Ensures p fid args b n out) ∨
-      ∃ i ticks, Calls.entry bytes fid args b n = .rejected .limit i ticks := by
-  have same : Calls.entry bytes fid args b n = Calls.enter p fid args b n := by simp [Calls.entry,read]
-  have all := safeCalls (b := b) (n := n) law accepted proved index body good pre
-  cases result : Calls.enter p fid args b n with
+    (index : p.fns[fid]? = some f) (body : f.body = some code) (good : Static.Admissible p f args) (pre : Requires p f args)
+    (input : Calls.Oracle := Calls.noInput) :
+    (∃ out, Calls.entry bytes fid args b n input = .success out ∧ Promises p f args out.memory.live.store out.value ∧ Calls.Ensures p fid args b n out input) ∨
+      ∃ i ticks, Calls.entry bytes fid args b n input = .rejected .limit i ticks := by
+  have same : Calls.entry bytes fid args b n input = Calls.enter p fid args b n input := by simp [Calls.entry,read]
+  have all := safeCalls (b := b) (n := n) law accepted proved index body good pre input
+  cases result : Calls.enter p fid args b n input with
   | rejected why i ticks =>
     rw [result] at all
     have all : why = .limit := all

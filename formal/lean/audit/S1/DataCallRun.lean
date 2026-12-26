@@ -16,27 +16,30 @@ abbrev Result := Outcome Window State Value Fault
 abbrev Good := Answer Window State Value
 
 /-- The exclusive loans from outside. No place of a caller waits for them. -/
-def loansOf (f : Func) : Loans := (mutsOf f).map fun k => (k,⟨k,[]⟩)
+def loansOf (f : Func) : Targets := (mutsOf f).map fun k => (k,some ⟨k,[]⟩)
 
 /-- The state in which a function starts from outside. -/
-def boot (f : Func) (fid : Nat) (s : Store) (b : Budget) : State := ⟨⟨fid,s,viewsOf f,loansOf f,none⟩,[],b.depth-1⟩
+def boot (f : Func) (fid : Nat) (s : Store) (b : Budget) (input : Oracle := noInput) : State :=
+  ⟨⟨fid,s,viewsOf f,loansOf f,none⟩,input,[],b.depth-1⟩
 
 /-- The first store. A loan from outside comes as the value that it lends. -/
 def prepare (p : Program) (f : Func) (args : List Value) : Option Store :=
   init p {f with params := f.params.map fun q => if q.mode = .Ghost then q else {q with mode := .Value}} args
 
-def enter (p : Program) (fid : Nat) (args : List Value) (b : Budget) (n : Nat) : Result :=
+def enter (p : Program) (fid : Nat) (args : List Value) (b : Budget) (n : Nat)
+    (input : Oracle := noInput) : Result :=
   if b.depth = 0 then .rejected .limit 0 0 else
   match p.fns[fid]?, beginAt machine p fid with
   | some f, some c =>
     match prepare p f args with
-    | some s => drive machine engine p f b n c (boot f fid s b)
+    | some s => drive machine engine p f b n c (boot f fid s b input)
     | none => .rejected .invalid 0 0
   | _,_ => .rejected .invalid 0 0
 
-def entry (bytes : List UInt8) (fid : Nat) (args : List Value) (b : Budget) (n : Nat) : Result :=
+def entry (bytes : List UInt8) (fid : Nat) (args : List Value) (b : Budget) (n : Nat)
+    (input : Oracle := noInput) : Result :=
   match decode bytes with
-  | some p => enter p fid args b n
+  | some p => enter p fid args b n input
   | none => .rejected .invalid 0 0
 
 variable {p : Program} {f g : Func} {fid n k i ticks : Nat} {args : List Value} {b : Budget}
@@ -73,7 +76,7 @@ theorem noParams {n : Nat} {m : ParamMode} {qs : List Param} (modes : ∀ q ∈ 
     values that its shared parameters look at, and the number of activations
     together with the remaining room. -/
 
-abbrev Tag := Nat × List Nat × Loans × Option Nat × List (Option Value)
+abbrev Tag := Nat × List Nat × Targets × Option Nat × List (Option Value)
 def tag (a : Act) : Tag := (a.fid,a.views,a.back,a.dst,a.views.map (a.store.locals[·]?))
 def State.tags (s : State) := s.acts.map tag
 def State.bottom (s : State) := s.tags.getLast?
@@ -154,7 +157,16 @@ theorem stackMoves {k : StmtKind} (ok : perform p s k = .ok d) :
         split at ok <;> try contradiction
         cases ok
         exact .inr (.inl ⟨dst,i,args,ghosts,g',rfl,found,(outputBody is).1,rfl,rfl,rfl⟩)
-      · obtain ⟨none,adv,room,⟨g,found,sig⟩,less,deep⟩ := callStack (fun l view hit => clear l view (by simp [touched,hit])) ok
+      · split at ok
+        · rename_i read
+          obtain ⟨_,_,_,_,_,decl⟩ := readParts read
+          simp only [receive,bindOk,mustOk,pureOk] at ok
+          obtain ⟨t,put,rfl⟩ := ok
+          obtain ⟨same,_⟩ := resulted put
+          refine .inr (.inl ⟨dst,i,args,ghosts,g',rfl,found,(byteDeclParts decl).1,rfl,?_,rfl⟩)
+          simp only [State.tags,State.acts,List.map_cons]
+          rw [tagSame (fun j h => (same j h).2)]
+        obtain ⟨none,adv,room,⟨g,found,sig⟩,less,deep⟩ := callStack (fun l view hit => clear l view (by simp [touched,hit])) ok
         exact .inl ⟨dst,i,args,ghosts,g,rfl,found,sig,none,adv,room,less,deep⟩
   · rename_i arg
     have go : ∀ {m v}, (∀ i ∈ s.live.views, m.locals[i]? = s.live.store.locals[i]?) → answer p s m v = .ok d → d.advice = {} ∧
@@ -493,6 +505,8 @@ theorem deepest (both : Synced b c s) (room : spent machine b c = false)
         · exact absurd bad serveLimit
         split at bad
         · unfold emit at bad; split at bad <;> cases bad
+        split at bad
+        · simp only [receive,bindError,mustError,pureError,reduceCtorEq,and_false,exists_false,or_false] at bad
         obtain ⟨none,g,fn,sig⟩ := callLimit bad
         obtain ⟨code,body⟩ := hasBody sig
         have full : c.saved.length + 1 ≥ b.depth := by simp only [State.depth] at height; omega
@@ -520,11 +534,11 @@ def Begins (p : Program) (fid : Nat) (args : List Value) (b : Budget) (f : Func)
     values of the exclusive parameters, the unchanged values of the shared
     ones, and nothing else that owns a box. The boxes of the other arguments
     are returned, retired or in an exclusive parameter, each once. -/
-def Ensures (p : Program) (fid : Nat) (args : List Value) (b : Budget) (n : Nat) (out : Good) :=
-  ∃ f c s r, Begins p fid args b f c s ∧ Correct machine engine p f b c (boot f fid s b) out ∧
-    out.memory = boot f fid r b ∧
+def Ensures (p : Program) (fid : Nat) (args : List Value) (b : Budget) (n : Nat) (out : Good) (input : Oracle := noInput) :=
+  ∃ f c s r, Begins p fid args b f c s ∧ Correct machine engine p f b c (boot f fid s b input) out ∧
+    out.memory = boot f fid r b out.memory.input ∧
     Raw.run source p b (erase machine c) out.choices = (.returned,erase machine out.state) ∧
-    drive source engine p f b n (erase machine c) (boot f fid s b) =
+    drive source engine p f b n (erase machine c) (boot f fid s b input) =
       .success ⟨erase machine out.state,out.memory,out.value,out.choices,out.history⟩ ∧
     out.value.live = true ∧ fits p false 64 f.ret out.value = true ∧
     (∀ k ∈ viewsOf f, r.locals[k]? = args[k]?) ∧ (∀ k ∈ mutsOf f, intact p f r k = true) ∧
@@ -552,28 +566,30 @@ theorem prepared {s : Store} (ok : prepare p f args = some s) :
 
 theorem mutsBack : (loansOf f).map (·.1) = mutsOf f := by simp [loansOf,Function.comp_def]
 
-theorem bootBooks : engine.books (boot f fid m b) = m.retired ++ seen (viewsOf f) 0 m.locals := by
+variable {input : Oracle}
+
+theorem bootBooks : engine.books (boot f fid m b input) = m.retired ++ seen (viewsOf f) 0 m.locals := by
   simp [Engine.books,engine,boot,State.acts,Act.ids]
 
 theorem bootFirst (ok : prepare p f args = some m) :
-    engine.books (boot f fid m b) = seen (viewsOf f) 0 args ∧ (seen (viewsOf f) 0 args).Nodup := by
+    engine.books (boot f fid m b input) = seen (viewsOf f) 0 args ∧ (seen (viewsOf f) 0 args).Nodup := by
   obtain ⟨rfl,_,_,_,distinct,_⟩ := prepared ok
   exact ⟨by rw [bootBooks]; simp [seenPad],seenSub.nodup distinct⟩
 
-theorem bootShape (index : p.fns[fid]? = some f) : engine.shape p g (boot f fid m b) = typed p f m := by
+theorem bootShape (index : p.fns[fid]? = some f) : engine.shape p g (boot f fid m b input) = typed p f m := by
   simp [engine,shape,boot,State.acts,index]
 
-theorem bootSynced (depth : 0 < b.depth) (first : beginAt machine p fid = some c) : Synced b c (boot f fid m b) := by
+theorem bootSynced (depth : 0 < b.depth) (first : beginAt machine p fid = some c) : Synced b c (boot f fid m b input) := by
   simp only [beginAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at first
   obtain ⟨_,_,_,_,rfl⟩ := first
   exact ⟨rfl,by simp [State.depth,boot]; omega,rfl,by simp⟩
 
 /-- A state with the bottom of the start and no caller is the start with
     another store, in which the shared parameters look at the same values. -/
-theorem onlyBottom (same : s.bottom = (boot f fid m b).bottom) (depth : s.depth = (boot f fid m b).depth)
-    (single : s.saved = []) : s = boot f fid s.live.store b ∧
+theorem onlyBottom (same : s.bottom = (boot f fid m b input).bottom) (depth : s.depth = (boot f fid m b input).depth)
+    (single : s.saved = []) : s = boot f fid s.live.store b s.input ∧
       ∀ i ∈ viewsOf f, s.live.store.locals[i]? = m.locals[i]? := by
-  obtain ⟨⟨fid',store,views,back,dst⟩,saved,room⟩ := s
+  obtain ⟨⟨fid',store,views,back,dst⟩,_,saved,room⟩ := s
   subst single
   simp only [State.bottom,State.tags,State.acts,boot,List.map_cons,List.map_nil,tag,List.getLast?_singleton,
     Option.some.injEq,Prod.mk.injEq] at same
@@ -583,8 +599,8 @@ theorem onlyBottom (same : s.bottom = (boot f fid m b).bottom) (depth : s.depth 
   subst depth
   exact ⟨rfl,List.map_inj_left.mp same⟩
 
-theorem opened (ok : enter p fid args b n = .success out) :
-    ∃ f c s, Begins p fid args b f c s ∧ drive machine engine p f b n c (boot f fid s b) = .success out := by
+theorem opened (ok : enter p fid args b n input = .success out) :
+    ∃ f c s, Begins p fid args b f c s ∧ drive machine engine p f b n c (boot f fid s b input) = .success out := by
   unfold enter at ok
   split at ok <;> try contradiction
   rename_i depth
@@ -597,15 +613,15 @@ theorem opened (ok : enter p fid args b n = .success out) :
   rfl
 
 theorem starts {s : Store} (begins : Begins p fid args b f c s) :
-    enter p fid args b n = drive machine engine p f b n c (boot f fid s b) := by
+    enter p fid args b n input = drive machine engine p f b n c (boot f fid s b input) := by
   obtain ⟨depth,index,start,_,ready⟩ := begins
   simp [enter,Nat.ne_of_gt depth,index,start,ready]
 
 /-- A run that returns, with any number of nested calls. Every input box is
     retired, returned or given back exactly once. -/
-theorem ensured (ok : enter p fid args b n = .success out) : Ensures p fid args b n out := by
+theorem ensured (ok : enter p fid args b n input = .success out) : Ensures p fid args b n out input := by
   obtain ⟨f,c,s,begins,ran⟩ := opened ok
-  obtain ⟨inputs,distinct⟩ := bootFirst (fid := fid) (b := b) begins.2.2.2.2
+  obtain ⟨inputs,distinct⟩ := bootFirst (input := input) (fid := fid) (b := b) begins.2.2.2.2
   obtain ⟨first,count,_⟩ := prepared begins.2.2.2.2
   have all := correct lawful (by rw [inputs]; exact distinct) ran
   obtain ⟨shape,done,perm,unique',_⟩ := all.2.2.2.1
@@ -620,7 +636,7 @@ theorem ensured (ok : enter p fid args b n = .success out) : Ensures p fid args 
   have ends : fits p false 64 f.ret out.value = true ∧ ∀ k ∈ mutsOf f, intact p f out.memory.live.store k = true := by
     rw [eq] at rest
     simp only [boot,begins.2.1,Bool.and_eq_true,List.all_eq_true] at rest
-    exact ⟨rest.1,fun k inside => rest.2 (k,⟨k,[]⟩) (List.mem_map.mpr ⟨k,inside,rfl⟩)⟩
+    exact ⟨rest.1,fun k inside => rest.2 (k,some ⟨k,[]⟩) (List.mem_map.mpr ⟨k,inside,rfl⟩)⟩
   have books : engine.held out.value ++ engine.books out.memory =
       out.value.owners ++ (out.memory.live.store.retired ++ seen (viewsOf f) 0 out.memory.live.store.locals) := by
     rw [eq,bootBooks]
@@ -638,15 +654,15 @@ theorem ensured (ok : enter p fid args b n = .success out) : Ensures p fid args 
     exact List.getElem?_append_left (by omega)
 
 /-- The same from package bytes. -/
-theorem sound (ok : entry bytes fid args b n = .success out) :
-    ∃ p, (∀ q, Represents bytes q ↔ q = p) ∧ Ensures p fid args b n out := by
+theorem sound (ok : entry bytes fid args b n input = .success out) :
+    ∃ p, (∀ q, Represents bytes q ↔ q = p) ∧ Ensures p fid args b n out input := by
   unfold entry at ok
   split at ok <;> try contradiction
   rename_i p read
   exact ⟨p,unique read,ensured ok⟩
 
 /-- A function that takes only values returns or retires every box. -/
-theorem Ensures.values (done : Ensures p fid args b n out) (index : p.fns[fid]? = some f)
+theorem Ensures.values (done : Ensures p fid args b n out input) (index : p.fns[fid]? = some f)
     (plain : ∀ q ∈ f.params, q.mode = .Value) : ∃ r : Store, out.memory.live.store = r ∧ r.ids = [] ∧
       (out.value.owners ++ r.retired).Perm (args.flatMap Value.owners) ∧ (out.value.owners ++ r.retired).Nodup := by
   obtain ⟨g,_,_,r,⟨_,found,_⟩,_,eq,_,_,_,_,_,_,clear,perm,unique'⟩ := done
@@ -661,10 +677,10 @@ theorem Ensures.values (done : Ensures p fid args b n out) (index : p.fns[fid]? 
     whole stack, also when the run later faults or never completes. What a
     shared parameter looks at belongs to the caller outside. -/
 theorem reached {s : Store} (begins : Begins p fid args b f c s)
-    (path : Live machine engine p f b k c (boot f fid s b) z t) :
+    (path : Live machine engine p f b k c (boot f fid s b input) z t) :
     shape p t = true ∧ (engine.books t).Perm (seen (viewsOf f) 0 args) ∧ (engine.books t).Nodup ∧
       k + rank b z ≤ rank b c ∧ Synced b z t := by
-  obtain ⟨inputs,distinct⟩ := bootFirst (fid := fid) (b := b) begins.2.2.2.2
+  obtain ⟨inputs,distinct⟩ := bootFirst (input := input) (fid := fid) (b := b) begins.2.2.2.2
   obtain ⟨⟨shape',perm,unique',_⟩,bound,_⟩ := preserved lawful path
     (by rw [bootShape begins.2.1]; exact (prepared begins.2.2.2.2).2.2.2.2.2) (by rw [inputs]; exact distinct)
   rw [inputs] at perm
@@ -672,8 +688,8 @@ theorem reached {s : Store} (begins : Begins p fid args b f c s)
 
 /-- A rejection names the stack, statement and tick where it happened. -/
 theorem refused {s : Store} (begins : Begins p fid args b f c s)
-    (bad : enter p fid args b n = .rejected why i ticks) :
-    ∃ k z t, k ≤ n ∧ Live machine engine p f b k c (boot f fid s b) z t ∧
+    (bad : enter p fid args b n input = .rejected why i ticks) :
+    ∃ k z t, k ≤ n ∧ Live machine engine p f b k c (boot f fid s b input) z t ∧
       Stops machine engine p f b (n-k) z t why i ticks ∧
       shape p t = true ∧ (engine.books t).Perm (seen (viewsOf f) 0 args) ∧ (engine.books t).Nodup ∧
       Synced b z t := by
@@ -715,7 +731,7 @@ theorem lastStep {s : State} (ok : drive machine engine p f b n c s = .success o
 /-! The machine without calls. -/
 
 /-- One activation without loans. -/
-def lone (fid : Nat) (s : Store) (b : Budget) : State := ⟨⟨fid,s,[],[],none⟩,[],b.depth-1⟩
+def lone (fid : Nat) (s : Store) (b : Budget) : State := ⟨⟨fid,s,[],[],none⟩,noInput,[],b.depth-1⟩
 
 theorem bootLone (plain : ∀ q ∈ f.params, q.mode = .Value) : boot f fid m b = lone fid m b := by
   simp only [boot,lone,loansOf,mutsOf,viewsOf,noParams plain (show ParamMode.Ref ≠ .Value by simp),

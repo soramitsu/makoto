@@ -1,8 +1,9 @@
 """Compare DataGoalGen with production Ukehi on the acceptance and Windows binaries.
 
 This is a differential check, not a validity proof or a certificate verifier.
-Both observers run on the same canonical Core bytes. Only functions for which
-Lean generates a complete obligation list contribute to the matched totals.
+Both observers run on the same canonical Core bytes. A function contributes
+only if Lean produces its complete list. With --declarations, every example,
+lemma and specification function must also produce its complete list.
 """
 
 import argparse
@@ -11,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -76,15 +78,16 @@ def fragment(file, start, stop):
     return text[text.index(start):text.index(stop, text.index(start))]
 
 
-def rust(work, paths, jobs):
+def rust(work, paths, jobs, declarations):
     tree = work / "source"
     data_goal.prepare(tree)
     examples = tree / "crates/ukehi/examples"
     shutil.copyfile(HERE / "real_goals.rs", examples / "real_goals.rs")
     printer = fragment("data_goal.rs", "fn carrier(", "fn check(")
     (examples / "real_goals_printer.inc").write_text(printer, encoding="utf-8")
+    flags = ["--declarations"] if declarations else []
     subprocess.run(["cargo", "run", "-q", "--locked", "--offline", "-j", str(jobs),
-                    "-p", "ukehi", "--example", "real_goals", "--", *paths],
+                    "-p", "ukehi", "--example", "real_goals", "--", *flags, *paths],
                    cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(tree / "target")), check=True)
     inputs = [examples / name for name in ("real_goals.rs", "real_goals_printer.inc")]
     inputs.extend([tree / "Cargo.toml", tree / "Cargo.lock", tree / data_goal.PRELUDE, tree / data_goal.LISTS])
@@ -95,7 +98,7 @@ def rust(work, paths, jobs):
     return {path.relative_to(tree).as_posix(): sha(path.read_bytes()) for path in inputs}
 
 
-def lean(work, paths, jobs, cache):
+def lean(work, paths, jobs, cache, declarations):
     tree = work / "lean"
     tree.mkdir()
     version = (ROOT / "formal/lean/lean-toolchain").read_text().strip().removeprefix("leanprover/lean4:v")
@@ -104,10 +107,16 @@ def lean(work, paths, jobs, cache):
     # Expose the existing private formatter without changing the VM.
     printer = ("import DataGoalGen\nopen Makoto.S1 Schema Raw Full Goal\n" +
                fragment("DataGoalVM.lean", "private def spelled ", "private def functions ") +
-               "\ndef realGoalRows := shown\n")
+               "\ndef realGoalRows := shown\n"
+               "def realExampleRows (p : Program) (ts : List Term) : List String := ts.zipIdx.map fun (t,j) =>\n"
+               '  s!"#d.example.{j+1} [] [] {term p [] 100000 [] t}"\n')
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
     modules = {"RealGoalsPrinter": printer, "RealGoals": driver}
-    sources = data_goal.machine.closure({**data_goal.parents(), **data_goal.sources(), **modules}, ["RealGoals"])
+    laws = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8")
+            for name in ("DataLemmaLaw", "DataLemmaSum", "DataLemmaDigitsMath", "DataLemmaDigitsCore",
+                         "DataLemmaDigits", "DataLawRoutes", "DataWorkspaceModel", "DataExampleGoals",
+                         "DataLemmaQuestions", "DataSpecQuestions")}
+    sources = data_goal.machine.closure({**data_goal.parents(), **data_goal.sources(), **laws, **modules}, ["RealGoals"])
     if not cache:
         data_goal.machine.replay(tree, sources, jobs)
     else:
@@ -126,7 +135,8 @@ def lean(work, paths, jobs, cache):
     if cache:
         subprocess.run(["lean", *flags, "-o", "RealGoalsPrinter.olean", "RealGoalsPrinter.lean"],
                        cwd=tree, env=env, check=True)
-    subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *paths], cwd=tree, env=env, check=True)
+    extra = ["--declarations"] if declarations else []
+    subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)
     return {name: sha(text.encode()) for name, text in sorted(sources.items())}
 
 
@@ -146,7 +156,31 @@ def release(name, expected, doc):
     require(pairs(doc["obligations"]) == pairs(expected["goals"]), f"{name}: different ordered Ofuda goals")
 
 
-def compare(name, raw, expected, actual):
+def compare_declarations(name, program, expected, actual):
+    inventory = [(kind, item["name"]["module"] + "::" + item["name"]["name"])
+                 for kind, field in (("spec_fn", "spec_fns"), ("lemma", "lemmas"), ("example", "examples"))
+                 for item in program[field]]
+    rows = actual["declarations"]
+    require(isinstance(rows, list) and inventory == [(x["kind"], x["name"]) for x in rows]
+            and len(set(inventory)) == len(inventory), f"{name}: inconsistent declaration inventory")
+    goals = {key: [] for key in inventory}
+    for g in expected["goals"]:
+        if g["kind"] == "function":
+            continue
+        key = g["kind"], g["item"]
+        require(key in goals and isinstance(g["text"], str) and "?" not in g["text"] and
+                g["text"].startswith(g["id"][len(g["item"]):] + " "), f"{name}: invalid declaration {g['id']}")
+        goals[key].append(g)
+    matched = []
+    for row, key in zip(rows, inventory, strict=True):
+        want = goals[key]
+        require(row["goals"] == [g["text"] for g in want],
+                f"{name} {key}: refused declaration or changed obligation, see the two transcripts")
+        matched.extend(g["id"] for g in want)
+    return matched
+
+
+def compare(name, raw, expected, actual, declarations=False):
     program = json.loads(raw, object_pairs_hook=unique)
     digest = "sha256:" + sha(b"makoto.core.v1\0" + raw)
     require(name == program["package"] == actual["name"] == expected["name"] and
@@ -170,31 +204,50 @@ def compare(name, raw, expected, actual):
                     f"{name}: invalid Ukehi text {key}")
             by_item[item].append(row["text"])
         else:
-            require(row["kind"] in ("spec_fn", "lemma", "example") and row["text"] is None,
+            require(row["kind"] in ("spec_fn", "lemma", "example") and (declarations or row["text"] is None),
                     f"{name}: unexpected obligation kind at {key}")
             others[row["kind"]] += 1
-    refused, static, matched = {}, [], []
+    refused, static, matched, laws, checked = {}, [], [], {}, []
     for row in actual["bodies"]:
         item, lines = row["name"], row["goals"]
         if row["static"] is False:
             static.append(item)
         require(type(row["static"]) is bool, f"{item}: missing static verdict")
+        extra, checks = row["lemma_laws"], row["law_checks"]
         if lines is None:
+            require(extra is None and checks is None, f"{item}: inconsistent generation failure")
             refused[item] = len(by_item[item])
             continue
+        require(isinstance(extra, list), f"{item}: missing lemma law inventory")
+        require(isinstance(checks, list) and len(checks) == len(extra)
+                and all(type(x) is bool for x in checks), f"{item}: incomplete lemma law checks")
+        for text, recognized in zip(extra, checks, strict=True):
+            require(isinstance(text, str) and re.fullmatch(r"#s[0-9]+\.lemma_law\.[1-9][0-9]* \[.+", text)
+                    and "?" not in text, f"{item}: malformed lemma law")
+            key = item + text.split(" ", 1)[0]
+            require(key not in laws and key not in seen, f"{item}: duplicate lemma law")
+            laws[key] = text
+            if recognized:
+                checked.append(key)
         want = by_item[item]
         if lines != want:
             first = next((i for i, (a, b) in enumerate(zip(lines, want)) if a != b), min(len(lines), len(want)))
             raise ValueError(f"{name} {item}: obligation {first + 1} differs, see the two transcripts")
         matched.extend(item + line.split(" ", 1)[0] for line in want)
-    require(actual["accepted"] is (not static) and type(actual["layered"]) is bool,
+    require(actual["accepted"] is (not static) and type(actual["layered"]) is bool
+            and type(actual["modeled"]) is bool,
             f"{name}: inconsistent static verdict")
     require(len(matched) + sum(refused.values()) + sum(others.values()) == len(seen), f"{name}: incomplete accounting")
     classes = {row["id"]: row["class"] for row in expected["goals"]}
+    side = compare_declarations(name, program, expected, actual) if declarations else []
+    require(not declarations or len(side) == sum(others.values()), f"{name}: incomplete declaration accounting")
     return dict(core=digest, bodies=len(bodies), equal=len(bodies)-len(refused), matched=len(matched),
+                declaration_ids=side, compared=len(matched) + len(side),
                 matched_ids=matched, by_class=dict(Counter(classes[key] for key in matched)),
                 refused=refused, other=dict(others), total=len(seen), static_refused=static,
-                accepted=actual["accepted"], layered=actual["layered"], entry_run=actual["run"])
+                lemma_laws=laws, additional=len(laws), law_checks=checked, recognized=len(checked),
+                accepted=actual["accepted"], layered=actual["layered"],
+                modeled=actual["modeled"], entry_run=actual["run"])
 
 
 def print_controls(work, transfer):
@@ -247,6 +300,8 @@ def main():
     parser.add_argument("--lean-cache", type=Path, action="append", default=[], help="trusted olean tree, overlay first")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--require-all", action="store_true", help="fail if any body was refused by goals")
+    parser.add_argument("--declarations", action="store_true",
+                        help="also require every specification, lemma and example transcript to match")
     parser.add_argument("--print-controls", action="store_true", help="require accepted transfer and three refusals")
     args = parser.parse_args()
     if bool(args.reader_inputs) != bool(args.windows_inputs and args.suite == "windows-reader"):
@@ -270,14 +325,15 @@ def main():
         path.write_bytes(core(name, args))
     if args.libraries:
         require(library_pins(args.libraries.resolve()) == pins, "library sources changed during emission")
-    rust_sources = rust(work, list(paths.values()), args.jobs)
+    rust_sources = rust(work, list(paths.values()), args.jobs, args.declarations)
     changed = print_controls(work, paths["transfer"]) if args.print_controls else []
-    sources = lean(work, [*paths.values(), *changed], args.jobs, [p.resolve() for p in args.lean_cache])
+    sources = lean(work, [*paths.values(), *changed], args.jobs, [p.resolve() for p in args.lean_cache],
+                   args.declarations)
     packages, producer = {}, None
     for name, path in paths.items():
         expected = read(path.with_suffix(".ukehi"))
         actual = read(Path(str(path) + ".lean-observation"))
-        row = packages[name] = compare(name, path.read_bytes(), expected, actual)
+        row = packages[name] = compare(name, path.read_bytes(), expected, actual, args.declarations)
         if args.windows_inputs:
             directory = args.reader_inputs if name == "escape" else args.windows_inputs
             ofuda = (directory / (name + ".ofuda")).read_bytes()
@@ -287,15 +343,21 @@ def main():
             require(producer is None or producer == identity, "mixed Windows targets or compiler builds")
             producer = identity
             row["ofuda_sha256"] = sha(ofuda)
-        print(f"{name}: {row['equal']}/{row['bodies']} equal, {row['matched']}/{row['total']} goals, "
-              f"static {row['accepted']}, layered {row['layered']}, entry {row['entry_run']}, refused {row['refused']}")
+        print(f"{name}: {row['equal']}/{row['bodies']} equal, {row['compared']}/{row['total']} goals, "
+              f"{row['recognized']}/{row['additional']} lemma laws recognized, "
+              f"static {row['accepted']}, layered {row['layered']}, spec model {row['modeled']}, "
+              f"entry {row['entry_run']}, refused {row['refused']}")
     controls = check_controls(changed, packages)
-    totals = {key: sum(row[key] for row in packages.values()) for key in ("bodies", "equal", "matched", "total")}
-    report = dict(suite=args.suite, packages=packages, reused_oleans=bool(args.lean_cache), lean=sources,
+    totals = {key: sum(row[key] for row in packages.values())
+              for key in ("bodies", "equal", "matched", "compared", "total", "additional", "recognized")}
+    report = dict(suite=args.suite, declarations=args.declarations, packages=packages,
+                  reused_oleans=bool(args.lean_cache), lean=sources,
                   rust=rust_sources, libraries=pins, producer=producer, totals=totals, controls=controls)
     (work / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    print(f"Compared {totals['equal']}/{totals['bodies']} bodies, {totals['matched']}/{totals['total']} goals. "
-          f"{len(controls)} print mutations rejected. Goal validity is not checked by this comparison.")
+    print(f"Compared {totals['equal']}/{totals['bodies']} bodies, {totals['compared']}/{totals['total']} goals. "
+          f"{totals['recognized']}/{totals['additional']} additional lemma laws recognized. "
+          f"{len(controls)} print mutations rejected. "
+          "Goal validity is not checked by this comparison.")
     if args.require_all and any(row["refused"] for row in packages.values()):
         parser.error("at least one function was refused")
 

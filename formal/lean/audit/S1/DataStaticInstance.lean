@@ -47,7 +47,7 @@ theorem nothing {α : Type} : (failure : Option α) = none := rfl
 /-- Evaluate one effect or one check of a store by the interpreter's equations. -/
 macro "evaluate" : tactic => `(tactic|
   simp [Full.take,partly,rowAt,cut,Row.value,Row.fill,Value.kind,Value.children,Kind.row,records,checked,
-    init,guard,local',mutable,temp,owner,perform,branch,select,compute,readOperand,readAll,constant,load,
+    init,slotKinds,guard,local',mutable,temp,owner,perform,branch,select,compute,readOperand,readAll,constant,load,
     locate,resolve,get,assign,patch,dropAt,must,require,Store.replace,Store.nat,Store.inventory,Store.ids,
     Value.every,filled,Value.owners,Kind.owns,boxed,number,bit,unit,empty,typed,fits,finish,pick,Full.accepts,
     parts,lost,bindAll,tagOf,Data.inRange,Data.bits,Data.signed,Bind.bind,Except.bind,pure,Except.pure,nothing])

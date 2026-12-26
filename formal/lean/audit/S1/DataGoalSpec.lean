@@ -180,6 +180,8 @@ noncomputable def mean (v : View) : Spec → Image
   | ⟨.SeqIndex a i,ty,_⟩ => nth (default p ty) (mean v a).children (mean v i).num
   | ⟨.SeqUpdate a i x,_,_⟩ => .node .list (replace (mean v a).children (mean v i).num (mean v x))
   | ⟨.SeqEmpty,_,_⟩ => .node .list []
+  | ⟨.SeqPush a b,_,_⟩ => .node .list ((mean v a).children ++ [mean v b])
+  | ⟨.SeqConcat a b,_,_⟩ => .node .list ((mean v a).children ++ (mean v b).children)
   | ⟨.SeqLit xs,_,_⟩ => .node .list (means v xs)
   | ⟨.Array xs,_,_⟩ => .node .list (means v xs)
   | ⟨.Struct _ xs,_,_⟩ => .node .record (means v xs)

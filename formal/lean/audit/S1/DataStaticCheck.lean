@@ -298,6 +298,21 @@ def bind (st : St) (l : Nat) (t : Ty) : Option St := do
   guard (d.ty = t ∧ (st.may l = false ∨ plain p t) ∧ !sliced p t)
   st.set l true true
 
+/-- A view of a slice of machine integers into an immutable ghost sequence.
+    The same shape check gates the static checker and symbolic execution. -/
+private def snapshotSource : Spec → Option (Nat × Ty)
+  | ⟨.View ⟨.Local src,ty,_⟩,.Seq (.Int k),_⟩ =>
+    if ty = .Slice (.Int k) then some (src,.Int k) else none
+  | _ => none
+
+def snapshotView (dst : Nat) (value : Spec) : Option (Nat × Ty) := do
+  let (src,t) ← snapshotSource value
+  let d ← f.locals[dst]?
+  let s ← f.locals[src]?
+  guard (f.params.length ≤ dst ∧ d.ghost = true ∧ d.isMutable = false ∧ d.ty = .Seq t)
+  guard (s.ghost = false ∧ s.ty = .Slice t)
+  return (src,t)
+
 /-- Statements with one normal successor. -/
 def atomic (st : St) : StmtKind → Option St
   | .Let dst rv => do
@@ -332,7 +347,9 @@ def atomic (st : St) : StmtKind → Option St
     let t ← place p f st q
     guard (st.ready q ∧ k < (← variants p t))
     return if st.facts.contains (q,k) then st else {st with facts := (q,k) :: st.facts}
-  | .Ghost (.Assert ..) => some st
+  | .Ghost (.Let dst value) =>
+    if (snapshotView f dst value).any fun (src,_) => st.ready ⟨src,[]⟩ && !st.may dst then some st else none
+  | .Ghost (.Assert ..) | .Ghost (.LemmaCall ..) => some st
   | _ => none
 
 /-- Payload fields enter their binders. A linear field needs a binder. -/
