@@ -13,8 +13,8 @@ or `cc-windows-arm64/2`. These recipes measure the base recipe, compile
 flags, ABI headers, runtime sources, import definitions and linker arguments.
 The Ofuda records `windows-host-runtime/1`. Direct system calls from the
 generated object are refused. The [PE reader](../crates/makoto-cgen/src/recipe/pe.rs)
-checks the named imports separately for Kernel32, Advapi32, BCrypt, Shell32
-and Winsock. Windows supplies the loader, system DLLs and services.
+checks the named imports separately for Kernel32, Ntdll, Advapi32, BCrypt,
+Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
 
 ## Behavior and limits
 
@@ -31,7 +31,7 @@ and Winsock. Windows supplies the loader, system DLLs and services.
   tasks use the configured stack reservation with space for a guard page.
 - File operations accept UTF-8 paths. Use an NTFS volume. The runtime rejects
   embedded NULs, UNC and device prefixes, named streams and final reparse
-  points on open. Callers must trust parent directories. File handles are
+  points on open. Modes 0–5 require trusted parent directories. File handles are
   opaque and never reused. Private reads require the caller to own the file
   and reject grants to other identities. Creation uses a protected user DACL.
   Directory enumeration uses a handle cursor. Directory opens request
@@ -41,6 +41,18 @@ and Winsock. Windows supplies the loader, system DLLs and services.
   [publication audit](../formal/native/windows/FileIO.md) covers eight
   process termination points and two flush failures. Power-loss recovery
   depends on the filesystem and storage honoring the modeled barriers.
+- Use `os_open` mode 6 for an existing regular file or mode 7 for an existing
+  directory when every component must be free of links. Use one separator
+  throughout, for example `C:/data/input` or `C:\data\input`. A leading
+  slash or backslash without a drive starts at the current drive root.
+  Trust the local drive mapping, including any drive aliases. The
+  [component walk](../formal/native/windows/FileIO.md#opening-without-links)
+  keeps each parent open until the next lookup completes. A reparse point
+  returns `-40`, a non-directory in a directory position returns `-20` and
+  an invalid spelling returns `-22`. This does not prevent hard links.
+- Windows returns `-95` for `os_file_stat`, `os_path_stat`, `os_harden_process`,
+  `os_signal_wait` and `os_unix_connect`. Do not infer POSIX ownership or
+  mode bits from a Windows security descriptor.
 - TCP supports IPv4 and IPv6. Listeners use `SO_EXCLUSIVEADDRUSE`. Connect
   attempts share one timeout after name resolution. Socket waits check
   deadlines, cancellation and concurrent close. Random bytes use
@@ -63,13 +75,16 @@ $arch = "x86_64"
 cargo build --release --locked -p kamotsu -p makotoc
 cargo build --release --locked -p kamotsu --example echo_core
 cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+python -B formal/native/windows/scheduler.py --architecture $arch
 python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
 ```
 
 The C ABI regression builds the client twice, compares PE bytes, checks
 import restrictions and runs it against real files, clocks, tasks and TCP
 sockets. The package gate checks `gate`, a file and process-input fixture
-and `echo`. It verifies the Ofuda, executes each PE, rejects changed
+and `echo`. An additional unreviewed run of `host_additions` exercises
+modes 6 and 7, IPv4 and IPv6 listeners, `TCP_NODELAY` and the unsupported
+POSIX operations. The gate verifies the Ofuda, executes each PE, rejects changed
 evidence, moves the initial build aside and compares every locked release
 file. These are unreviewed S0 releases with source proof replay and a
 trusted native rebuild. The separate [entry proofs](../formal/native/windows/README.md)
@@ -143,11 +158,13 @@ characterize every operation performed inside the CRT or Windows.
 
 Both roles use TLS 1.3. `os_tls_connect` negotiates a protocol without
 authenticating the peer. Use `os_tls_verified` or `os_tls_client` for peer
-verification. `os_tls_verified` reads an approved PEM trust store from
-`SSL_CERT_FILE` or `SSL_CERT_DIR`. `os_tls_client` trusts exactly the roots passed to
-it and refuses an empty list with -22 (D-208). To opt into the Windows
-ROOT store set `$env:SSL_CERT_FILE = "org.openssl.winstore:"` for the process.
-This uses the [OpenSSL Windows store loader](https://docs.openssl.org/3.5/man7/OSSL_STORE-winstore/).
+verification. `os_tls_verified` uses Windows ROOT through the
+[OpenSSL Windows store loader](https://docs.openssl.org/3.5/man7/OSSL_STORE-winstore/).
+It ignores `SSL_CERT_FILE` and `SSL_CERT_DIR` and fails verification if the
+store is unavailable. Rebuild the static provider after this change.
+Programs that previously selected a private CA using either variable must
+pass the CA to `os_tls_client`. That operation trusts exactly the roots
+passed to it and refuses an empty list with -22 (D-208).
 OpenSSL performs chain validation. Additional constraints stored as Windows
 certificate properties can differ from the constraints in the certificates.
 `os_tls_client` never reads the environment's store. No trust roots are installed.
@@ -197,6 +214,32 @@ the lock and every release file after a cold locked build. It also audits the
 `echo` send loop against its verified Core digest. It does not install keys,
 sign on behalf of the operator or alter the inputs to the machine audit.
 
+### Prepare an offline review
+
+The [review packet tool](../formal/native/windows/review_packet.py) collects
+the exact review subjects and sealed specifications for all 15 packages,
+including the linked interface of `echo`. Start with fresh local exports.
+Use the [provider setup](#static-tls-and-cryptography) and build the release
+tools first. Run from the checkout with the release tools on the path.
+
+```powershell
+$arch = Split-Path $env:MAKOTO_WINDOWS_CRYPTO -Leaf
+python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
+python -B formal/native/windows/tls_trace.py --architecture $arch --output target/windows-provider/tls-trace.json
+python -B formal/native/windows/review_packet.py $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
+```
+
+Check the package and specification digests in `index.json` against an
+independently generated packet. Review each specification and its exact
+`subject.json` using the [review protocol](specification-review.md).
+Keep keys, policies and signatures outside the packet. With the operator
+variables below set, repeat the last command using
+`--check target/windows-review-packet` in place of `--export`. This checks
+the complete inventory, bytes and approval thresholds locally. Production
+still requires native verification and authenticated producer manifests.
+
 ### CI and release archives
 
 CI runs both architectures with [console and services signatures](../scripts/windows-reviews/signatures.json),
@@ -223,9 +266,10 @@ master. A missing variable or insufficient signatures fails the run.
   to an object mapping lowercase Ed25519 public key hex to signature hex.
   Only public data belongs here. Keep private keys outside CI.
 
-The native workflow publishes three separately attested manifests per
+The native workflow publishes four separately attested manifests per
 architecture on master. The original `windows-inputs` contains the ten
-unreviewed console refinement inputs. `windows-reviewed` contains the 13
+unreviewed console refinement inputs. `windows-reader` contains the
+separate variable-read regression. `windows-reviewed` contains the 13
 console and services releases. `windows-provider` contains the TLS and crypto
 releases with measured provider locks, plus the handshake trace. Each ZIP
 includes the binary, Ofuda, witnesses, lock, verification result, review
@@ -235,10 +279,14 @@ attested `operator.json` identifies the reviewed subjects, policy hashes,
 thresholds and signers. Consumers recheck the signatures from operator inputs.
 
 After the service tests, machine proofs and target comparison pass, a job
-without a checkout signs `windows-qualification.json`. Version 2 binds the six
-producer manifest hashes, source claims and review mode to all six proof
+without a checkout signs `windows-qualification.json`. Version 3 binds the eight
+producer manifest hashes, source claims and review mode to all eight proof
 report hashes, their theorem inventories and the sealed specification digests
-for the ten console programs. To verify it, check out the expected commit
+for the ten console programs. The `regressions.escape` entry requires equal
+Core and ordered source obligations and a checked reader archive from both
+targets. Its `reviewed` field is always false. It contributes no goals to
+the 847 reviewed obligations. Verify older version 2 reports with their
+matching checkout. To verify a report, check out its expected commit
 with LF line endings, authenticate `gh` and supply the expected run, attempt
 and full Git object ID. Use a fresh directory. For a delegated run set
 `$pin` to the digest from the approval packet. Leave it empty when the
@@ -251,7 +299,7 @@ $review = @()
 if ($pin) { $review += @("--delegated-review", $pin) }
 $root = "target/$run-$attempt"
 foreach ($arch in "x86_64", "aarch64") {
-    foreach ($group in "inputs", "reviewed", "provider") {
+    foreach ($group in "inputs", "reader", "reviewed", "provider") {
         gh run download $run --repo soramitsu/makoto --name "windows-$group-$arch-$attempt" --dir "$root/$group/$arch"
         if ($LASTEXITCODE) { throw "Download failed" }
     }

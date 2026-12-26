@@ -16299,6 +16299,142 @@ SDK comparisons, native instruction tests and I/O probes supply empirical
 checks of the models. A proof against the CPU, loader and operating system
 and an assurance level beyond S0 remain open.
 
+### Windows host operations and input-dependent reads (2026-12-26)
+
+Use a disposable checkout, a fresh export directory and one frozen
+compiler for the entire build, verify and locked rebuild sequence. Follow
+the [Windows service gate](windows-services.md#reproduce-on-each-native-host)
+and [provider setup](windows-services.md#static-tls-and-cryptography). Use the
+[detached review gate](windows-services.md#verify-detached-specification-approvals)
+with the contributor fixtures for a local regression.
+Rebuild the provider after changing its TLS source. The local run used
+LLVM 20.1.8 at an alternate absolute path in the frozen tool build.
+
+```powershell
+$arch = "x86_64"
+python -B formal/native/windows/sdk_abi.py --architecture $arch
+python -B formal/native/windows/clocks.py --architecture $arch
+python -B formal/native/windows/scheduler.py --architecture $arch
+python -B formal/native/windows/scheduler_machine.py --architecture $arch
+python -B scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs --reader-inputs target/windows-reader
+python -B formal/native/windows/native_io.py $arch --inputs target/windows-inputs
+python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
+```
+
+For ARM64 use `aarch64` on a native runner. For the proof checks, move
+the reader export to a host with the pinned Lean tools and run from the
+repository root.
+
+```sh
+cargo build --locked -p makotoc
+python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
+python3 -B formal/native/windows/reader.py x86_64 --inputs target/windows-reader --makotoc target/debug/makotoc --bound 2 --jobs 3 --unsigned --output target/windows-proofs/x86_64/reader
+```
+
+The [reader validator](../formal/native/windows/Reader.lean) requires the
+EOF case and all 256 continuations at each branch. The `escape` regression
+has five source goals. Byte 125 requests a second byte and toggles bit 5
+if present. The native x86-64 run compared 515 inputs with the interpreter.
+Each machine proof covers 513 finite cases in 65 batches and extends
+them to all finite byte strings and every input event prefix. The ARM64
+proof used a cross-built PE and exercises the new immediate `EOR` decoder.
+The [driver](../formal/native/windows/Compiler.md#readers-with-a-variable-number-of-reads)
+also accepts a supplied PE and Core. Source admission and provenance are
+separate requirements for that mode.
+
+The [host audit](../formal/native/windows/FileIO.md) checked 22 NTFS paths
+in each of modes 6 and 7, including intermediate and final junctions,
+and directory synchronization. It exercised eight transfer and four
+resolver cases, eight abrupt process stops and two failed flushes.
+Lean replays all 38 distinct accepted scheduler histories. On both targets
+the SDK comparison matched 74 signatures and 304 observations over 14
+record layouts. The [clock audit](../formal/native/windows/ClockMachine.lean)
+checks six COFF functions and nine relocations. Its arithmetic covers
+every 64-bit sample under the fixed layout and modeled Windows calls.
+
+The [TLS retry proof](../formal/native/windows/TlsRetry.lean) covers
+arbitrary finite histories between setup and cleanup under the stated
+block interpretations and call ABI. The object check compares 90 x86-64
+and 104 ARM64 instruction bytes and five call sites per target. The
+admission check covers 256 inputs and the native handshake probe covers
+47,616 histories. Windows `os_tls_verified` uses Windows ROOT directly
+(D-211). Eight setup controls check the store call and error handling.
+A changed store URI was refused. All 29 client and 11 server loopback
+cases passed, including refusal of a temporary CA supplied by file,
+by hashed directory and by both certificate environment variables.
+
+The x86-64 compiler and verifier reproduced all 15 contributor-signed
+releases with zero open obligations out of 847. The bundle checks counted
+685 witnesses in the 13 console and service packages and 162 in the two
+provider packages. The separate unreviewed `host_additions` release passed
+18 obligations, native execution, mutation checks and locked reproduction.
+Neither it nor `escape` changes the signed set. All 15 Windows code generation
+tests and the 17 native I/O cases passed. The scheduler and TLS probes
+also cross-linked for ARM64.
+
+The Lean-enabled suite passed 145 tests. The native Windows Python run
+passed 134 tests and skipped 11 requiring audit-host tools.
+Replaying the decoded `octet`, `pair` and `workspace` contracts
+also rejected changes to the octet specification text, its typed result
+and the pair preconditions.
+
+The first open proof families are general Core translation, the remaining
+ISA and imports, and correspondence of compiled scheduler and full TLS
+executions with the models. The checks assume drive mappings, storage
+barriers, the loader, CPU and operating system. They establish neither
+I/O progress nor full provider correctness. ARM64 execution and independent
+operator approval require their respective hosts and credentials. The stage
+remains S0.
+
+#### Worker instructions and qualification archives
+
+The [worker proof](../formal/native/windows/SchedulerMachine.lean) checks
+the compiled `mk_rt_yield` on both targets. It tracks worker permits across
+the release and wait, including failure exits and interleavings with other
+tasks. The object comparison rejected 102 x86-64 and 134 ARM64 changes.
+It assumes the fixed relocation layout, a stable worker semaphore and
+the modeled Windows calls. The surrounding scheduler and the linked PE
+still require correspondence proofs.
+
+The [TLS instruction proof](../formal/native/windows/TlsMachine.lean)
+connects the decoded retry blocks to the finite-history theorem on both
+targets. It checks the conditional branches, call arguments and live
+registers on retry. Reproduce with
+`python3 -B -m unittest discover -s formal/native/windows -p 'tls_tests.py'`
+on the Lean host. The proof assumes the entry register values and external
+call ABI. It excludes setup, cleanup and the library internals.
+
+The [version 3 qualification](windows-services.md#ci-and-release-archives)
+binds eight producer manifests and eight proof reports. The reader archive
+has 86 files per target. The comparison regenerates the checked sources,
+requires identical Core and ordered obligation identities across targets
+and keeps `escape` separate from the approved set. The [offline packet
+check](windows-services.md#prepare-an-offline-review) reproduced 15 review
+subjects, 18 specifications and their index. It rejected altered inputs
+and fixture keys in the operator role. Independent approvals remain external.
+
+Run `python -B scripts/check-windows-signed-services.py --architecture x86_64`
+with the release compiler and `echo_core` example built. All eight service
+fixtures passed signed verification and locked rebuilds, including 2,031
+goals in `kvstore`. The independent reader matched all 4,327 certificates.
+These tests use a disposable key per fixture. Their goals overlap the
+review set and do not increase its count.
+
+Run `python -B scripts/check-services-cache.py --tool target/release/kamotsu.exe --jobs 2`
+to compare local releases before and after edits. All eight comparisons
+passed. Editing the absent-key test in `kvstore` required four searches,
+2,027 cache hits and 2,031 replays. All 2,035 post-edit files matched a
+fresh release with the cache disabled.
+
+The x86-64 package passed installation, proof and integrity tests in
+Windows PowerShell and PowerShell 7. Reproduce in a fresh checkout with
+the unmodified compiler paths.
+
+```powershell
+python -B scripts/package-toolchain.py x86_64-pc-windows-msvc --include-source --output target/windows-dist
+python -B site/tests/test_install_windows.py --dist target/windows-dist --target x86_64-pc-windows-msvc
+```
+
 ## Handoff checklist
 
 - [x] Require compiler proof replay before ordinary check, emission, build, run and test. Verify all seven acceptance packages with Lean hidden and reject false contracts, unsafe operations, unproven dependencies and unused assumptions before execution or publication.

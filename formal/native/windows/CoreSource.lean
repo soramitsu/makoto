@@ -10,7 +10,7 @@ inductive Atom where
   | copy (localId : Nat)
 
 inductive Op where
-  | eq | add8 | addWrap8 | subWrap8 | sub
+  | eq | add8 | addWrap8 | subWrap8 | sub | and8 | or8 | xor8
 
 inductive Rhs where
   | use (v : Atom)
@@ -95,6 +95,9 @@ private def rhs (f : Frame) (heap : Heap) : Rhs → Option Value
     | .addWrap8 => return .num ((x + y) % 256)
     | .subWrap8 => return .num ((x + 256 - y) % 256)
     | .sub => guard (y ≤ x) *> pure (.num (x - y))
+    | .and8 => checkedByte (x &&& y)
+    | .or8 => checkedByte (x ||| y)
+    | .xor8 => checkedByte (x ^^^ y)
 
 -- Parameters occupy consecutive initial locals in this fragment. Fresh
 -- scratch arguments get distinct identities. Reborrowing shares the caller's

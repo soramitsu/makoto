@@ -22,6 +22,32 @@ python3 -B -m unittest discover -s formal/native/windows -p scheduler_tests.py
 python3 -B -m unittest discover -s formal/native/windows -p file_io_tests.py
 ```
 
+## Opening without links
+
+The [runtime](../../../crates/makoto-cgen/src/recipe/windows/fs.h) checks
+the complete mode 6 or 7 path before the first lookup. It accepts an
+absolute local drive path or a path rooted on the current drive. The root
+alone is a directory. Mixed separators, empty components, trailing dots
+or spaces, wildcards and non-root trailing separators fail with `-EINVAL`.
+The drive namespace and its mapping to the volume are trusted.
+
+After opening the root, the runtime passes one counted UTF-16 component
+to [NtOpenFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntopenfile)
+with the preceding directory handle as
+[RootDirectory](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_object_attributes).
+It requests `OBJ_DONT_REPARSE` and `FILE_OPEN_REPARSE_POINT` and checks
+the returned handle's type and attributes. It never reopens a checked
+prefix by name. Mode 7 requests write access for a directory flush and
+can retry for enumeration using the same parent and flags. A read-only
+handle still reports a failed flush. Mode 6 uses overlapped reads.
+
+The [probe](scheduler.py) runs both modes on 22 paths in a temporary
+NTFS tree, including a junction in final and intermediate positions, a
+missing child under the junction, a Unicode filename, both separators,
+invalid paths and the drive root. It checks actual reads, write refusal,
+directory enumeration and a flush in the writable test directory. These
+are native checks. They assume the host implements handle-relative lookup.
+
 ## Transfers
 
 Each [regular file transfer](../../../crates/makoto-cgen/src/recipe/windows/fs.h)
@@ -47,17 +73,45 @@ the result before retrying a write. Drivers can delay completion, and
 even overlapped calls can block during submission.
 
 The [native probe](scheduler.c) installs a private pipe directly in a test
-slot to force pending I/O. It observes the wait, targeted cancellation,
-drain and result calls in the probe object. The six cases exercise a blocked
-read, a concurrent close, cancellation between the final check and actual
-submission, a successful read winning after cancellation won the wait, and
-a blocked write with concurrent close. The last case simulates a refused
-cancellation and completes the real read only after the drain begins.
+slot to force pending I/O. Eight cases cover blocked reads with and
+without concurrent close, a blocked write with concurrent close, a
+cancellation before submission, a successful read that wins after the
+cancellation event, a refused cancellation, a failed wait and a normal
+completion. For the submission race the root must finish both setting
+the cancellation event and attempting the synchronous interruption
+before the reader may call `ReadFile`. For the refused cancellation the
+peer completes the real read only after the drain begins.
+
+The probe also supplies four controlled DNS histories. They cover
+cancellation, an answer racing cancellation, a failed wait and a lookup
+that completes on the initial wait. A racing answer must be freed once.
+The failed waits and refused cancellation are injected by the probe.
+
+## Connecting the worker traces to Lean
+
+The probe logs both tasks' worker acquisitions and releases, registration
+and submission, cancellation and interruption, waits for completion,
+result retrieval and closure of the request event. It checks the identities
+of the task, handle and request at the relevant calls. The root can release
+its worker for the join while the child finishes the request. The
+[driver](scheduler.py) checks the exact bytes in case order and allows
+that release at each valid position.
+
+The [scheduler tests](scheduler_tests.py) construct a Lean witness for
+each of the 38 distinct accepted records, including the final cancellation
+state. The [scheduler proof](Scheduler.lean) reconstructs the observable
+characters from transitions. Each record starts and ends with the root
+holding the only worker. `Record.history` embeds both tasks in the general
+history model. In that model an asynchronous cancellation request requires
+a drain before result retrieval, and the completion event must be closed
+before worker reentry. The tests reject deleted events, reordered steps
+and incorrect interruption markers. The correspondence relies on the
+instrumentation and on the assumed atomic worker and registration operations.
+It covers these probe histories and gives no bound on time to completion.
+
 The [ordinary C client](../../../crates/makoto-cgen/tests/runtime/windows-services.c)
 checks regular files, including a high offset, short reads, failed writes
-and preservation of the cursor. The [scheduler proof](Scheduler.lean)
-covers the sticky event and forbids re-entering a worker before pending
-I/O completes. The [cursor proofs](FileIO.lean) cover offset reconstruction
+and preservation of the cursor. The [cursor proofs](FileIO.lean) cover offset reconstruction
 and movement for all bounded transfer counts.
 
 ## Publication and recovery

@@ -394,7 +394,7 @@ private theorem everyPrefix_sound {n : Nat} {test : List (Fin 256) → Bool}
 -- Two successful traces that differ only at the last event and give
 -- different observations certify that every shorter tape blocks. A timeout
 -- in the bounded PE interpreter cannot count as a proof of blocking.
-private def checkTrace (file : Option Image) (events : List Input) (goal : Observation) :
+def checkTrace (file : Option Image) (events : List Input) (goal : Observation) :
     Nat → Bool
   | 0 => decide (observe file {} = some goal)
   | n+1 =>
@@ -404,7 +404,7 @@ private def checkTrace (file : Option Image) (events : List Input) (goal : Obser
       decide (observe file {input := events.take n ++ [event]} = some goal) &&
       (observe file {input := events.take n ++ [.error 5]}).any (fun other => decide (goal ≠ other))
 
-private theorem checkTrace_sound {file : Option Image} {events : List Input}
+theorem checkTrace_sound {file : Option Image} {events : List Input}
     {goal : Observation} {reads : Nat} (ok : checkTrace file events goal reads = true) :
     ExactPrefix file {input := events} reads goal := by
   cases reads with

@@ -19,7 +19,7 @@ def digest(kind: str, data: bytes) -> str:
 def specifications(name):
     """Read the exact text passed to the console contract proofs."""
     here = Path(__file__).resolve().parent
-    parent = here / "fixtures" if name in ("octet", "pair", "workspace") else here.parents[2] / "examples"
+    parent = here / "fixtures" if name in ("octet", "pair", "workspace", "escape") else here.parents[2] / "examples"
     files = sorted((parent / name / "src").glob("*.spec.mkt"))
     if not files or any(p.is_symlink() or not p.is_file() for p in files):
         raise ValueError(f"missing or invalid specification files for {name}")
@@ -27,7 +27,7 @@ def specifications(name):
 
 
 def seal_records(files):
-    """These ten contracts have no cross-module references in their specifications."""
+    """The console contracts have no cross-module references in their specifications."""
     sources, interfaces = [], []
     for path, data in sorted(files.items()):
         pin = digest("source", data)
@@ -64,7 +64,8 @@ def bind(name, count, arch, image, raw, verdict):
         raise ValueError("wrong Windows executable or release target")
     environment = ["E-HW", "E-OS", "E-STACK", "E-IO", "E-CC"]
     environment.extend({
-        "octet": ["E-INPUT"], "workspace": ["E-WORKSPACE"], "pair": ["E-INPUT", "E-WORKSPACE"],
+        "octet": ["E-INPUT"], "escape": ["E-INPUT"], "workspace": ["E-WORKSPACE"],
+        "pair": ["E-INPUT", "E-WORKSPACE"],
     }.get(name, []))
     if (receipt["stage"] != "S0" or receipt["package_policy"]["verdict"] != "pass"
             or receipt["package"]["kind"] != "bin" or receipt["package"]["name"] != name

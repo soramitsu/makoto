@@ -14,6 +14,10 @@ operation keeps its position, serialized tag and contract. `os_open` gains modes
 before. The `os_open` contract already allowed that result, so no proved program depended on
 it. `os_file_snapshot` and its 64-byte layout are unchanged.
 
+The [Windows follow-up](native-proof-tasks.md#windows-host-operations-and-input-dependent-reads-2026-12-26)
+records the later native x86-64 and cross-target checks. The original
+host reports below describe what was run at their respective revisions.
+
 ## What was added
 
 ### `os_harden_process() -> i64` (effect `env`)
@@ -102,7 +106,10 @@ Implementation (`crates/makoto-cgen/src/host_io.c`):
   for a link between steps. The last component is opened with the mode's flags plus
   `O_NOFOLLOW`. After a refused step, `fstatat(…, AT_SYMLINK_NOFOLLOW)` reports a link as
   `-ELOOP` whatever error the system gave (`ELOOP` or `ENOTDIR`).
-- Windows: `-ENOTSUP` for modes 6 and 7.
+- Windows uses a [handle-relative NTFS walk](../formal/native/windows/FileIO.md#opening-without-links)
+  for modes 6 and 7. It accepts a drive-rooted path or a path starting at
+  the current drive root. Each component is opened relative to the preceding
+  directory handle. A junction or other reparse point returns `-ELOOP`.
 
 macOS also has `O_NOFOLLOW_ANY`. The runtime does not use it, so the walk that serves as the
 Linux fallback runs on the development host. The contract tests use it as an independent check:
@@ -449,7 +456,7 @@ Regression tests:
 - `makoto-core` host table test (47 operations, 16 of 0.2, the new one last with effect
   `net` and five parameters) and the `host_libraries` test (needs TLS).
 
-## Security fix: `os_tls_verified` trusts one fixed file, never the environment (D-211)
+## Security fix: `os_tls_verified` uses a fixed trust source (D-211)
 
 Requested by the review-fix lane (`libraries/tokio/NOTES.md`): "`os_tls_verified` also uses
 the default store: same treatment". `tls_upgrade` called `SSL_CTX_set_default_verify_paths`,
@@ -465,9 +472,11 @@ global `mk_rt_test_system_roots`, so the contract tests can still see a verified
 Ch. 01 §6.4 and ch. 05 §2.3 (the trust-store row) describe the new rule; D-211 records it and
 replaces D-160 for macOS and Linux.
 
-Not changed: the Windows runtime. There `os_tls_verified` opts into the Windows ROOT store
-through `SSL_CERT_FILE` (`docs/windows-services.md`); choosing between that store and a fixed
-file is owner decision 12, and the Windows provider cannot be compiled here.
+The [Windows runtime](windows-services.md#tls-roles-and-trust) now selects Windows
+ROOT directly. The loopback check supplies a temporary authority through
+`SSL_CERT_FILE` and a hashed `SSL_CERT_DIR` separately and together. It requires
+`os_tls_verified` to refuse that issuer. Applications can still supply the
+issuer to `os_tls_client`.
 
 Regression tests:
 
@@ -1047,9 +1056,8 @@ round is in the Verification section. Do not adopt these earlier lane builds:
 11. D-210 and D-211 also apply to programs of the 0.1 profile built with this toolchain
     (`os_tls_server` and `os_tls_verified` are 0.1 operations). Accept, or limit them to the
     0.2 profile.
-12. The Windows `os_tls_verified`: keep its `SSL_CERT_FILE` opt-in to the Windows ROOT
-    store, or move it to a fixed store as D-211 does on macOS and Linux (and which one: the
-    ROOT store always, or a fixed file next to the executable).
+12. Resolved for Windows. `os_tls_verified` uses Windows ROOT without requiring
+    users to install a separate PEM file or configure environment variables (D-211).
 13. Adopt the `mk_s128` fix (compiler fix 6). It is ready on its own, in
     `target/services-build/bin-s128`, independent of every other change here; fi_bank and
     fi_auth keep their padding modules until it is adopted.

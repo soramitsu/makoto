@@ -131,6 +131,7 @@ pub(super) fn link_flags() -> Vec<String> {
     flags.extend([
         "/stack:8388608".into(),
         "services.obj".into(),
+        "ntdll.lib".into(),
         "ws2_32.lib".into(),
     ]);
     flags.extend(FILES.lines().map(str::to_owned));

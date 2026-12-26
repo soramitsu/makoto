@@ -24,7 +24,7 @@ class QualificationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for arch in provenance.RUNNERS:
-            for group in ("inputs", "reviewed", "provider"):
+            for group in ("inputs", "reader", "reviewed", "provider"):
                 (self.root / group / arch).mkdir(parents=True)
             self.release(arch)
 
@@ -46,6 +46,7 @@ class QualificationTests(unittest.TestCase):
         proofs = self.root / "proofs"
         with patch.object(provenance, "verify", return_value=origin) as verify, \
              patch.object(qualify, "proof_claims", return_value={"checked": True}) as claims, \
+             patch.object(qualify, "reader_claims", return_value={"reviewed": False}) as readers, \
              patch.object(release_bundle, "check_group") as check, \
              patch.object(release_bundle, "GROUPS", {"reviewed": {"mask"}, "provider": set()}), \
              patch.object(release_bundle, "COUNTS", {"mask": 2}):
@@ -53,12 +54,15 @@ class QualificationTests(unittest.TestCase):
                                            operator=operator, delegated=delegated)
             expected = {arch: {"unsigned": True} if unsigned else origin for arch in provenance.RUNNERS}
             claims.assert_called_once_with(self.root / "inputs", proofs, expected)
-            self.assertEqual(verify.call_count, 0 if unsigned else 6)
+            readers.assert_called_once_with(self.root / "reader", proofs, expected)
+            self.assertEqual(verify.call_count, 0 if unsigned else 8)
             self.assertEqual(check.call_count, 4)
             for call in check.call_args_list:
                 self.assertEqual(call.kwargs, dict(signed=not unsigned, operator=operator))
             report = json.loads(result)
-            self.assertEqual(report["schema"], "makoto.windows.qualification.v2")
+            self.assertEqual(report["schema"], "makoto.windows.qualification.v3")
+            self.assertEqual(report["regressions"], {"escape": {"reviewed": False}})
+            self.assertEqual(report["goals"], 2)
             self.assertEqual(report["stage"], "S0")
             self.assertEqual(report["proofs"], {"checked": True})
             return report
@@ -67,7 +71,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(self.check()["review"], "fixture")
         approved = self.check(operator=True)
         self.assertEqual(approved["review"], "operator")
-        self.assertEqual(len(approved["manifests"]), 6)
+        self.assertEqual(len(approved["manifests"]), 8)
         self.assertEqual(self.check(unsigned=True)["manifests"], {})
         with self.assertRaisesRegex(ValueError, "attestation"):
             self.check(unsigned=True, operator=True)
@@ -115,6 +119,20 @@ class QualificationTests(unittest.TestCase):
 
 
 class ProofClaimTests(unittest.TestCase):
+    def test_unreviewed_reader_requires_identical_core_and_ordered_goals(self):
+        origins = {arch: {"unsigned": True} for arch in provenance.RUNNERS}
+        report = {"entries": {"octet": {"toolchain": "build"}}}
+        self.enterContext(patch.object(compare_targets, "read_report", return_value=(report, "digest")))
+        check = self.enterContext(patch.object(qualify.reader, "check_archive"))
+        for raw, goals in ((b"same", ["b", "a"]), (b"different", ["a", "b"])):
+            check.side_effect = [(b"same", ["a", "b"], "left"), (raw, goals, "right")]
+            with self.assertRaisesRegex(ValueError, "differ across targets"):
+                qualify.reader_claims(Path("inputs"), Path("proofs"), origins)
+        check.side_effect = [(b"same", ["a", "b"], digest) for digest in ("left", "right")]
+        claim = qualify.reader_claims(Path("inputs"), Path("proofs"), origins)
+        self.assertIs(claim["reviewed"], False)
+        self.assertEqual(claim["reports_sha256"], {"x86_64": "left", "aarch64": "right"})
+
     def archive(self, arch, root):
         # Reuse the comparison suite's complete synthetic theorem and module inventories.
         schedules = {}

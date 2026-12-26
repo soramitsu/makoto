@@ -52,8 +52,11 @@ class SdkAbiTests(unittest.TestCase):
     def test_source_literals_are_required_and_observed(self):
         sources = {name: (sdk_abi.WINDOWS / name).read_text(encoding="utf-8")
                    for name in ("services.c", "fs.h", "net.h", "scheduler.h")}
-        self.assertEqual(len(sdk_abi.imports(sdk_abi.WINDOWS, sources)), 70)
-        self.assertEqual(len(list(sdk_abi.observations(sources))), 259)
+        self.assertEqual(len(sdk_abi.imports(sdk_abi.WINDOWS, sources)), 74)
+        self.assertEqual(len(list(sdk_abi.observations(sources))), 304)
+        sources["fs.h"] = sources["fs.h"].replace("0x1040", "0x40")
+        self.assertIn(("0x40", "OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE"),
+                      list(sdk_abi.observations(sources)))
         sources["fs.h"] = sources["fs.h"].replace("flags |= 0x80000000;", "flags |= 0;")
         self.assertIn(("0", "FILE_FLAG_WRITE_THROUGH"), list(sdk_abi.observations(sources)))
         sources["net.h"] = sources["net.h"].replace("hints.protocol = 6;", "hints.protocol = 17;")

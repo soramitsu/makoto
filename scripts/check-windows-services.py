@@ -19,8 +19,9 @@ from formal.native.windows.receipt import digest
 
 GATE = ROOT / "crates/kamotsu/tests/fixtures/services_gate"
 TARGETS = {"aarch64": ("cc-windows-arm64/2", 0xAA64), "x86_64": ("cc-windows-x86_64/2", 0x8664)}
-PARTIAL = {"gate": ["main::draw", "main::main"], "files": [], "echo": ["main::main"]}
-RUNTIME = {"gate": (0, 128), "files": (1, 128), "echo": (2, 65536)}
+PARTIAL = {"gate": ["main::draw", "main::main"], "files": [], "echo": ["main::main"], "host_additions": []}
+RUNTIME = {"gate": (0, 128), "files": (1, 128), "echo": (2, 65536), "host_additions": (0, 65536)}
+# Only these three services participate in the detached review collection.
 FIXTURES = {"gate": 8, "files": 16, "echo": 233}
 
 
@@ -87,7 +88,35 @@ fn main() -> u8
 """, encoding="utf-8")
 
 
+def host_additions(binary, env):
+    with tempfile.TemporaryDirectory(prefix="makoto paths ") as work:
+        root = Path(work).resolve()
+        regular = root / "雪"
+        regular.write_bytes(b"makoto")
+        result = subprocess.run([binary, regular, root, "relative"], cwd=root, env=env,
+                                capture_output=True, timeout=30, input=b"", check=True)
+    rows = result.stdout.decode("ascii").splitlines()
+    assert not result.stderr and len(rows) == 18 and rows[0] == "harden -95", result
+    for index, expected in enumerate(((None, -20), (-22, None), (-22, -22)), 1):
+        start = 1 + (index - 1) * 4
+        for mode, status in enumerate(expected, 6):
+            arg, which, opened, *stat = map(int, rows[start + mode - 6].split())
+            assert (arg, which) == (index, mode), result
+            if status is None:
+                assert opened > 0 and stat == [-95], result
+            else:
+                assert opened == status and not stat, result
+        assert rows[start+2:start+4] == [f"path {index} -95", f"unix {index} -95"], result
+    for row, host in zip(rows[13:17], ("::1", "[::1]", "::", "127.0.0.1"), strict=True):
+        label, addr, handle, port = row.split()
+        assert (label, addr) == ("listen", host) and int(handle) > 0 and 0 < int(port) <= 65535, result
+    assert rows[-1] == "nodelay 0 0 -22 -9", result
+
+
 def execute(name, binary, env):
+    if name == "host_additions":
+        host_additions(binary, env)
+        return
     if name == "echo":
         exercise(binary, env)
         return
@@ -214,3 +243,6 @@ if __name__ == "__main__":
         prepare(Path(work))
         for name, goals in FIXTURES.items():
             qualify(tool, arch, Path(work), name, goals, args.observer)
+        shutil.copytree(ROOT / "examples/0.2/host_additions", Path(work) / "host_additions",
+                        ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+        qualify(tool, arch, Path(work), "host_additions", 18)

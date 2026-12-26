@@ -13,6 +13,7 @@ const SOURCE: &str = include_str!("services.c");
 pub(super) const RUNTIME_FLAG: &str = "-DMAKOTO_SERVICES=1";
 const IMPORTS: &[(&str, &str)] = &[
     ("services", include_str!("services.def")),
+    ("ntdll", include_str!("ntdll.def")),
     ("advapi32", include_str!("advapi32.def")),
     ("bcrypt", include_str!("bcrypt.def")),
     ("shell32", include_str!("shell32.def")),
@@ -158,9 +159,15 @@ pub(in crate::recipe) fn attach(
     libs: &HostLibraries,
 ) -> Result<Digest, Diagnostics> {
     let external = libs.needs().crypto() || libs.needs().tls();
-    let headers = if external { provider::headers() } else { header_digest() };
-    if recipe.services || libs.runtime_headers() != Some(headers)
-        || !external && (libs.needs() != HostNeeds::thread() || !libs.libraries().is_empty()) {
+    let headers = if external {
+        provider::headers()
+    } else {
+        header_digest()
+    };
+    if recipe.services
+        || libs.runtime_headers() != Some(headers)
+        || !external && (libs.needs() != HostNeeds::thread() || !libs.libraries().is_empty())
+    {
         return Err(diagnostic(
             BUILD,
             "expected only the measured Windows services runtime",
@@ -172,7 +179,8 @@ pub(in crate::recipe) fn attach(
     record["base"] = base.to_string().into();
     record["runtime_flag"] = RUNTIME_FLAG.into();
     record["headers"] = headers.to_string().into();
-    record["components"] = libs.runtime_components()
+    record["components"] = libs
+        .runtime_components()
         .into_iter()
         .map(|(id, hash)| vec![id.to_owned(), hash.to_string()])
         .collect::<Vec<_>>()
@@ -192,20 +200,32 @@ pub(in crate::recipe) fn attach(
     .into();
     record["imports"] = IMPORTS
         .iter()
-        .filter(|(name, _)| !external || *name == "ws2_32")
+        .filter(|(name, _)| !external || matches!(*name, "ws2_32" | "ntdll"))
         .map(|(name, _)| import_flags(name).to_vec())
         .collect::<Vec<_>>()
         .into();
-    record["link"] = if external { provider::link_flags() } else { link_flags() }.into();
+    record["link"] = if external {
+        provider::link_flags()
+    } else {
+        link_flags()
+    }
+    .into();
     if external {
-        let [library] = libs.libraries() else { return Err(error()); };
+        let [library] = libs.libraries() else {
+            return Err(error());
+        };
         if Some(recipe.platform.target) != Target::native() || library.name != provider::ID {
-            return Err(diagnostic(BUILD, "expected the measured native Windows provider"));
+            return Err(diagnostic(
+                BUILD,
+                "expected the measured native Windows provider",
+            ));
         }
         record["id"] = super::super::WINDOWS_CRYPTO_RECIPE_ID.into();
         record["remap"] = provider::remap().into();
         record["service_flags"] = provider::FLAGS.to_vec().into();
-        record["imports_policy"] = digest(DigestKind::Tool, provider::IMPORTS.as_bytes()).to_string().into();
+        record["imports_policy"] = digest(DigestKind::Tool, provider::IMPORTS.as_bytes())
+            .to_string()
+            .into();
         recipe.provider = Some(library.clone());
     }
     let bytes = to_canonical(&record).map_err(|_| error())?;
@@ -223,12 +243,22 @@ pub(super) fn stage(recipe: &WindowsRecipe, path: &Path) -> Result<(), Diagnosti
     if external {
         fs::write(path.join("include/tls.h"), provider::TLS_HEADER).map_err(io)?;
     }
-    compile(recipe, path, "services", if external { provider::FLAGS } else { &[] }, true)?;
+    compile(
+        recipe,
+        path,
+        "services",
+        if external { provider::FLAGS } else { &[] },
+        true,
+    )?;
     for (name, def) in IMPORTS {
-        if external && *name != "ws2_32" {
+        if external && !matches!(*name, "ws2_32" | "ntdll") {
             continue;
         }
-        let extra = if external { provider::winsock(def) } else { String::new() };
+        let extra = if external && *name == "ws2_32" {
+            provider::winsock(def)
+        } else {
+            String::new()
+        };
         fs::write(path.join(format!("{name}.def")), format!("{def}{extra}")).map_err(io)?;
         let mut linker = recipe.host.command(recipe.host.linker);
         linker
@@ -257,6 +287,9 @@ mod tests {
         assert!(allowed_import(b"kernel32.dll", b"CreateThread"));
         assert!(!allowed_import(b"other.dll", b"CreateThread"));
         assert!(!allowed_import(b"KERNEL32.dll", b"CreateProcessW"));
+        assert!(allowed_import(b"NTDLL.dll", b"NtOpenFile"));
+        assert!(!allowed_import(b"KERNEL32.dll", b"NtOpenFile"));
+        assert!(!allowed_external(b"__imp_NtOpenFile"));
         assert!(allowed_external(b"mk_rt_spawn"));
         assert!(allowed_external(b"mk_os_file_stat") && allowed_external(b"mk_os_harden_process"));
         assert!(allowed_external(b"mk_os_tcp_nodelay"));

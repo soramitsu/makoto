@@ -66,6 +66,8 @@ static int file_test(void) {
     CHECK(mk_os_open((const uint8_t *)"//./pipe/x", 10, 10, 0) == -22);
     CHECK(mk_os_open((const uint8_t *)"file:stream", 11, 11, 5) == -22);
     CHECK(mk_os_open((const uint8_t *)"\xff", 1, 1, 0) == -22);
+    CHECK(mk_os_open(name, 14, 14, 6) == -22 && mk_os_open(root, 9, 9, 7) == -22);
+    CHECK(mk_os_open(name, 14, 14, 8) == -22);
     int64_t file = mk_os_open(name, 14, 14, 5);
     CHECK(file > 0 && mk_os_open(name, 14, 14, 1) < 0);
     uint8_t buf[72] = {0};
@@ -79,6 +81,10 @@ static int file_test(void) {
     CHECK(mk_os_read_at(file, buf, 72, UINT64_MAX, 1, 0) < 0);
     CHECK(mk_os_file_snapshot(file, buf, 63) < 0 && !memcmp(buf + 1, "file", 4));
     CHECK(mk_os_file_snapshot(file, buf, 72) == 64 && buf[24] == 4 && !buf[64]);
+    uint8_t saved[72];
+    memcpy(saved, buf, sizeof saved);
+    CHECK(mk_os_file_stat(file, buf, sizeof buf) == -95 && !memcmp(buf, saved, sizeof saved));
+    CHECK(mk_os_path_stat(name, 14, 14, buf, sizeof buf) == -95 && !memcmp(buf, saved, sizeof saved));
     CHECK(mk_os_close(file) == 0 && mk_os_close(file) < 0);
     CHECK(mk_os_read(file, buf, 72, 0, 1) < 0);
     int64_t owner = mk_os_open(name, 14, 14, 4);
@@ -105,6 +111,7 @@ static int file_test(void) {
 }
 static int runtime_test(void) {
     uint8_t bytes[80] = {0};
+    CHECK(mk_os_harden_process() == -95 && mk_os_signal_wait(0) == -95);
     CHECK(mk_os_arg(1, bytes, 80) == 8 && !memcmp(bytes, "two args", 8));
     CHECK(mk_os_arg(2, bytes, 80) < 0);
     CHECK(mk_os_env_get((const uint8_t *)"TRIAL", 5, bytes, 2) == 5 && !memcmp(bytes, "va", 2));

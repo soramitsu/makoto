@@ -137,6 +137,9 @@ private def operation (dst lhs : Shape) (name : String) : Option Op := do
   | "Add" => guard (dst == .byte && lhs == .byte); return .add8
   | "AddWrap" => guard (dst == .byte && lhs == .byte); return .addWrap8
   | "SubWrap" => guard (dst == .byte && lhs == .byte); return .subWrap8
+  | "BitAnd" => guard (dst == .byte && lhs == .byte); return .and8
+  | "BitOr" => guard (dst == .byte && lhs == .byte); return .or8
+  | "BitXor" => guard (dst == .byte && lhs == .byte); return .xor8
   | "Sub" => guard (dst == .size && lhs == .size); return .sub
   | _ => none
 

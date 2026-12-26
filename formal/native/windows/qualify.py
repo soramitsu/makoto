@@ -1,4 +1,4 @@
-"""Bind the Windows qualification to both producers, their reviews and six proof reports."""
+"""Bind the Windows qualification to both producers, their reviews and proof reports."""
 
 import argparse
 import hashlib
@@ -12,13 +12,14 @@ if __package__:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from . import compare_targets
+        from . import compare_targets, reader
     finally:
         sys.path.pop(0)
 else:
     import approval
     import compare_targets
     import provenance
+    import reader
     import receipt
     import release_bundle
 
@@ -98,23 +99,41 @@ def proof_claims(inputs, proofs, origins):
     return claims
 
 
+def reader_claims(root, proofs, origins):
+    """Keep the unreviewed reader regression separate from the approved specification set."""
+    common, reports = None, {}
+    for arch, origin in origins.items():
+        # proof_claims has checked all ten entries against that producer's export.
+        report, _ = compare_targets.read_report(proofs / arch)
+        toolchain = report["entries"]["octet"]["toolchain"]
+        raw, goals, digest = reader.check_archive(
+            proofs / arch / "reader", root / arch, arch, origin, toolchain)
+        if common is not None and common != (raw, goals):
+            raise ValueError("reader Core or ordered goals differ across targets")
+        common = (raw, goals)
+        reports[arch] = digest
+    return dict(reviewed=False, core=receipt.digest("core", raw), goals=goals,
+                theorem="translation", bound=2, reports_sha256=reports)
+
+
 def qualification(root, run_id, attempt, commit, *, proofs, unsigned=False, operator=False, delegated=None):
     if unsigned and (operator or delegated):
         raise ValueError("external approvals require attestation")
     if delegated is not None:
         approval.check_delegation(delegated)
-    manifests, origins = {}, {}
+    manifests, origins, readers = {}, {}, {}
     entries = None
     for arch in provenance.RUNNERS:
         observed = {}
         inputs = root / "inputs" / arch
-        for group in ("inputs", *release_bundle.GROUPS):
+        for group in ("inputs", "reader", *release_bundle.GROUPS):
             directory = root / group / arch
             if not unsigned:
                 manifest = provenance.verify(directory, arch, run_id, attempt, commit)
                 manifests[f"{group}/{arch}"] = manifest["manifest_sha256"]
-            if group == "inputs":
-                origins[arch] = {"unsigned": True} if unsigned else manifest
+            if group in ("inputs", "reader"):
+                collection = origins if group == "inputs" else readers
+                collection[arch] = {"unsigned": True} if unsigned else manifest
                 continue
             release_bundle.check_group(directory, arch, group, signed=not unsigned, operator=operator)
             for name in sorted(release_bundle.GROUPS[group]):
@@ -127,16 +146,18 @@ def qualification(root, run_id, attempt, commit, *, proofs, unsigned=False, oper
     if {k: v["goals"] for k, v in entries.items()} != release_bundle.COUNTS:
         raise ValueError("incomplete Windows qualification")
     claims = proof_claims(root / "inputs", proofs, origins)
-    return canonical(dict(schema="makoto.windows.qualification.v2", repository=provenance.REPO,
+    regression = reader_claims(root / "reader", proofs, readers)
+    return canonical(dict(schema="makoto.windows.qualification.v3", repository=provenance.REPO,
                           run_id=run_id, attempt=attempt, commit=commit, stage="S0",
                           review="operator" if operator else "delegated" if delegated else "fixture",
                           delegated_review=delegated, proofs=claims,
-                          manifests=manifests, entries=entries, goals=sum(release_bundle.COUNTS.values())))
+                          regressions={"escape": regression}, manifests=manifests,
+                          entries=entries, goals=sum(release_bundle.COUNTS.values())))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inputs", type=Path, required=True, help="root of inputs, provider and reviewed by arch")
+    parser.add_argument("--inputs", type=Path, required=True, help="root of inputs, reader, provider and reviewed by arch")
     parser.add_argument("--proofs", type=Path, required=True, help="root of both complete Windows proof archives")
     parser.add_argument("--operator-env", action="store_true")
     parser.add_argument("--delegated-review", help="externally approved SHA-256 of the contributor review scope")
@@ -159,7 +180,7 @@ def main():
             out.write(body)
     report = json.loads(body)
     print(f"Both targets agree on {len(report['entries'])} {report['review']} reviews, {report['goals']} goals "
-          f"and {len(release_bundle.CONSOLE)} certified console translations")
+          f"and {len(release_bundle.CONSOLE)} certified console translations plus the unreviewed reader regression")
 
 
 if __name__ == "__main__":

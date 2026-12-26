@@ -97,13 +97,14 @@ private def immediate (pc w bits rd rn : Nat) : Option (List Effect) := do
     if op == 2 then return ← write bits rd (num imm)
     let keep := num (2^bits - 1 - (65535 <<< shift))
     return ← write bits rd (.bin .bor (.bin .band (.reg rd) keep) (num imm))
-  if w &&& 0x1f800000 == 0x12000000 then -- AND, ORR, TST immediate
+  if w &&& 0x1f800000 == 0x12000000 then -- AND, ORR, EOR, TST immediate
     let mask := num (← logicalMask w bits)
     let a ← read bits rn
     if op == 3 && rd == 31 then
       return [.set 64 (.bin .eq (.bin .band a mask) (num 0)), .set 65 (num 0)]
-    guard (op ≤ 1)
-    return ← write bits rd (.bin (if op == 0 then .band else .bor) a mask)
+    guard (op != 3) -- ANDS to a nonzero register would also write flags.
+    let logic := if op == 0 then Op.band else if op == 1 then Op.bor else Op.bxor
+    return ← write bits rd (.bin logic a mask)
   if w &&& 0x7f800000 == 0x53000000 then -- UBFM, including LSL, LSR and UBFIZ
     let r := field w 16 6
     let s := field w 10 6
@@ -248,6 +249,9 @@ def decode (pc w : Nat) : Option Insn := do
   | _ => false
 #guard logicalMask 0xb201f3ea 64 == some 0xaaaaaaaaaaaaaaaa
 #guard logicalMask 0x9274ce31 64 == some 0xfffffffffffff000
+#guard match decode 0x140001038 0x521b0000 with -- EOR W0, W0, #32
+  | some ⟨0x14000103c, [.set 0 (.low 32 (.bin .bxor (.low 32 (.reg 0)) (.lit (.num 32))))]⟩ => true
+  | _ => false
 #guard match decode 0 0x3dc00000 with -- LDR Q0, [X0]
   | some ⟨_, [.set 32 (.load 8 _), .set 48 (.load 8 (.low 64 (.bin .add _ (.lit (.num 8)))))]⟩ =>
     true
