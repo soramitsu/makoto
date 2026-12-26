@@ -1,0 +1,349 @@
+// Byte offsets into one immutable input. Only skip consumes trivia. The other
+// token operations take a token start, with the length denoting end of input.
+pub fn ch(s: &[u8], pos: usize) -> u8 {
+    if pos < s.len() { return s[pos]; }
+    return 0;
+}
+
+pub fn digit(c: u8) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn lex_letter(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+// Return zero for an unclosed comment. A delimiter consumes both bytes.
+fn lex_block(s: &[u8], start: usize) -> usize {
+    let mut i: usize = start;
+    let mut depth: usize = 0;
+    while i < s.len()
+        invariant depth <= i
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        i = i + 1;
+        if i < s.len() {
+            if c == 47 && s[i] == 42 {
+                i = i + 1;
+                depth = depth + 1;
+            } else if c == 42 && s[i] == 47 && depth > 0 {
+                i = i + 1;
+                depth = depth - 1;
+                if depth == 0 { return i; }
+            }
+        }
+    }
+    return 0;
+}
+
+pub fn skip(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return s.len(); }
+    let mut i: usize = start;
+    let mut line: bool = false;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if line {
+            if c == 10 { line = false; }
+            i = i + 1;
+        } else if c == 9 || c == 10 || c == 13 || c == 32 {
+            i = i + 1;
+        } else if c == 47 && ch(&s, i + 1) == 47 {
+            line = true;
+            i = i + 1;
+        } else if c == 47 && ch(&s, i + 1) == 42 {
+            let stop: usize = lex_block(&s, i);
+            if stop <= i || stop > s.len() { return i; }
+            i = stop;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+// A byte may be written directly or escaped. Hexadecimal escapes always
+// consume exactly two digits. Zero means that no valid byte starts at p.
+pub fn literal_next(s: &[u8], p: usize) -> usize {
+    if p >= s.len() || s[p] == 34 || s[p] < 32 { return 0; }
+    if s[p] != 92 { return p + 1; }
+    if s.len() - p < 2 { return 0; }
+    let c: u8 = s[p + 1];
+    if c == 48 || c == 34 || c == 92 || c == 110 || c == 114 || c == 116 { return p + 2; }
+    if c != 120 || s.len() - p < 4 { return 0; }
+    if digit_value(s[p + 2]) >= 16 || digit_value(s[p + 3]) >= 16 { return 0; }
+    return p + 4;
+}
+
+// Callers check literal_next first. A zero byte is data, never a delimiter.
+pub fn literal_byte(s: &[u8], p: usize) -> u8 {
+    if p >= s.len() { return 0; }
+    if s[p] != 92 { return s[p]; }
+    if s.len() - p < 2 { return 0; }
+    let c: u8 = s[p + 1];
+    if c == 110 { return 10; }
+    if c == 114 { return 13; }
+    if c == 116 { return 9; }
+    if c == 34 || c == 92 { return c; }
+    if c != 120 || s.len() - p < 4 { return 0; }
+    let high: u8 = digit_value(s[p + 2]);
+    let low: u8 = digit_value(s[p + 3]);
+    if high >= 16 || low >= 16 { return 0; }
+    return high * 16 + low;
+}
+
+// Validate raw UTF-8 at scalar boundaries. Escaped bytes can be arbitrary.
+fn lex_scalar(s: &[u8], p: usize) -> usize {
+    if p >= s.len() { return 0; }
+    let c: u8 = s[p];
+    if c < 194 || c > 244 || s.len() - p < 2 { return 0; }
+    let second: u8 = s[p + 1];
+    if second < 128 || second > 191 { return 0; }
+    if c < 224 { return p + 2; }
+    if c == 224 && second < 160 || c == 237 && second >= 160 { return 0; }
+    if s.len() - p < 3 || s[p + 2] < 128 || s[p + 2] > 191 { return 0; }
+    if c < 240 { return p + 3; }
+    if c == 240 && second < 144 || c == 244 && second >= 144 { return 0; }
+    if s.len() - p < 4 || s[p + 3] < 128 || s[p + 3] > 191 { return 0; }
+    return p + 4;
+}
+
+fn lex_string(s: &[u8], pos: usize, bytes: bool) -> usize {
+    if pos >= s.len() { return 0; }
+    let mut i: usize = pos + 1;
+    let mut size: usize = 0;
+    while i < s.len()
+        invariant pos < i && i <= s.len()
+        invariant size <= i
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if c == 34 { return i + 1; }
+        if c == 63 && ch(&s, i + 1) == 63 { return 0; }
+        let mut step: usize = literal_next(&s, i);
+        if c >= 128 { step = lex_scalar(&s, i); }
+        if step <= i || step > s.len() { return 0; }
+        if c >= 128 { size += step - i; }
+        else { size += 1; }
+        if bytes && size > 65535 { return 0; }
+        i = step;
+    }
+    return 0;
+}
+
+fn lex_suffix(s: &[u8], pos: usize) -> usize {
+    if pos >= s.len() { return s.len(); }
+    let signed: bool = s[pos] == 105;
+    if s[pos] != 117 && !signed { return pos; }
+    let mut i: usize = pos + 1;
+    if i >= s.len() { return 0; }
+    let c: u8 = s[i];
+    i = i + 1;
+    if !signed && c == 56 { return i; }
+    if i >= s.len() { return 0; }
+    if !signed && c == 49 && s[i] == 54 { return i + 1; }
+    if c == 51 && s[i] == 50 { return i + 1; }
+    if c == 54 && s[i] == 52 { return i + 1; }
+    if c == 49 && s[i] == 50 && s.len() - i >= 2 && s[i + 1] == 56 { return i + 2; }
+    if signed || c != 115 || s[i] != 105 { return 0; }
+    i = i + 1;
+    if i >= s.len() || s[i] != 122 { return 0; }
+    i = i + 1;
+    if i >= s.len() || s[i] != 101 { return 0; }
+    return i + 1;
+}
+
+pub fn digit_value(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return 16;
+}
+
+pub fn number_start(s: &[u8], p: usize) -> usize {
+    if p < s.len() && s[p] == 48 && p + 1 < s.len() && (s[p + 1] == 120 || s[p + 1] == 98 || s[p + 1] == 111) {
+        return p + 2;
+    }
+    return p;
+}
+
+pub fn number_end(s: &[u8], start: usize) -> usize {
+    let first: usize = number_start(&s, start);
+    let mut i: usize = first;
+    let mut radix: u8 = 10;
+    if i != start {
+        radix = 16;
+        if start < s.len() && ch(&s, start + 1) == 98 { radix = 2; }
+        if start < s.len() && ch(&s, start + 1) == 111 { radix = 8; }
+        if i >= s.len() || digit_value(s[i]) >= radix { return start; }
+    }
+    while i < s.len()
+        invariant start <= i && (i == start || i <= s.len())
+        decreases s.len() - i
+    {
+        if s[i] == 95 {
+            // Separators must have a digit of the active radix on both sides.
+            if i <= first || s.len() - i < 2 { return start; }
+            if digit_value(s[i - 1]) >= radix || digit_value(s[i + 1]) >= radix { return start; }
+        } else if digit_value(s[i]) >= radix { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn lex_number(s: &[u8], start: usize) -> usize {
+    let stop: usize = lex_suffix(&s, number_end(&s, start));
+    let c: u8 = ch(&s, stop);
+    if lex_letter(c) || digit(c) { return 0; }
+    return stop;
+}
+
+fn lex_punct(c: u8) -> bool {
+    return c == 33 || c == 35 || c == 37 || c == 38 || (c >= 40 && c <= 47)
+        || (c >= 58 && c <= 64) || c == 91 || c == 93 || c == 94
+        || (c >= 123 && c <= 125);
+}
+
+fn lex_pair(c: u8, d: u8) -> bool {
+    if d == 61 {
+        return c == 33 || c == 37 || c == 38 || c == 42 || c == 43 || c == 45
+            || c == 47 || c == 60 || c == 61 || c == 62 || c == 94 || c == 124;
+    }
+    if d == c {
+        return c == 38 || c == 46 || c == 58 || c == 60 || c == 62 || c == 124;
+    }
+    if d == 37 { return c == 43 || c == 45 || c == 42; }
+    return d == 62 && (c == 45 || c == 61);
+}
+
+fn lex_operator(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return s.len(); }
+    let c: u8 = s[start];
+    if !lex_punct(c) { return 0; }
+    let i: usize = start + 1;
+    if i >= s.len() { return i; }
+    let d: u8 = s[i];
+    if c == 47 && d == 42 { return 0; }
+    if !lex_pair(c, d) { return i; }
+    let j: usize = i + 1;
+    if j >= s.len() { return j; }
+    let e: u8 = s[j];
+    if c == 60 && d == 61 && e == 61 && j + 1 < s.len() && s[j + 1] == 62 {
+        return j + 1 + 1;
+    }
+    if c == d {
+        if c == 61 && e == 62 { return j + 1; }
+        if (c == 60 || c == 62 || c == 46) && e == 61 { return j + 1; }
+        if c == 60 && e == 37 { return j + 1; }
+    }
+    return j;
+}
+
+// Zero signals a lexical error. The compiler validates the complete input
+// before relying on any token boundary during translation.
+pub fn end(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return s.len(); }
+    let c: u8 = s[start];
+    if c == 34 { return lex_string(&s, start, false); }
+    if c == 98 && ch(&s, start + 1) == 34 { return lex_string(&s, start + 1, true); }
+    if digit(c) { return lex_number(&s, start); }
+    if !lex_letter(c) { return lex_operator(&s, start); }
+    let mut i: usize = start + 1;
+    while i < s.len()
+        invariant start < i && i <= s.len()
+        decreases s.len() - i
+    {
+        if !lex_letter(s[i]) && !digit(s[i]) {
+            if c == 97 && i - start == 2 && ch(&s, start + 1) == 115 && s[i] == 37 {
+                return i + 1;
+            }
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+pub fn next(s: &[u8], start: usize) -> usize {
+    return skip(&s, end(&s, start));
+}
+
+fn lex_equal(x: &[u8], y: &[u8]) -> bool {
+    if x.len() != y.len() { return false; }
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len() && x.len() == y.len()
+        decreases x.len() - i
+    {
+        if x[i] != y[i] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn at(s: &[u8], start: usize, word: &[u8]) -> bool {
+    if start >= s.len() || word.len() == 0 || s[start] != word[0] { return false; }
+    let stop: usize = end(&s, start);
+    if stop <= start || stop > s.len() { return false; }
+    return lex_equal(&s[start..stop], &word);
+}
+
+pub fn same_token(s: &[u8], a: usize, b: usize) -> bool {
+    let stop: usize = end(&s, b);
+    if stop <= b || stop > s.len() { return false; }
+    return at(&s, a, &s[b..stop]);
+}
+
+fn lex_reserved(name: &[u8], words: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let mut first: usize = 0;
+    while i < words.len()
+        invariant first <= i && i <= words.len()
+        decreases words.len() - i
+    {
+        if words[i] == 32 {
+            if lex_equal(&name, &words[first..i]) { return true; }
+            first = i + 1;
+        }
+        i = i + 1;
+    }
+    return lex_equal(&name, &words[first..i]);
+}
+
+pub fn ident(s: &[u8], start: usize) -> bool {
+    if start >= s.len() || !lex_letter(s[start]) { return false; }
+    if s[start] == 98 && ch(&s, start + 1) == 34 { return false; }
+    let stop: usize = end(&s, start);
+    if stop <= start || stop > s.len() { return false; }
+    if lex_reserved(&s[start..stop], b"as as% assert assume axiom by const decreases else ensures enum example exists false fn forall ghost if in invariant lemma let match mod mut old proof pub requires result return self spec struct true type unreachable use uses where while") { return false; }
+    if lex_reserved(&s[start..stop], b"bool i8 i16 i32 i64 u8 u16 u32 u64 usize int nat Option Seq Some None _") { return false; }
+    return !lex_reserved(&s[start..stop], b"break continue extern for impl loop partial trait trusted move Self isize i128 u128 char str f32 f64");
+}
+
+pub fn valid_source(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant i <= s.len()
+        invariant i == 0 || s[0] != 0
+        invariant i == 0 || s[i - 1] != 0
+        decreases s.len() - i
+    {
+        if s[i] == 0 || (s[i] == 13 && ch(&s, i + 1) != 10) { return false; }
+        i = i + 1;
+    }
+    let mut pos: usize = 0;
+    while pos < s.len()
+        invariant pos <= s.len()
+        decreases s.len() - pos
+    {
+        let start: usize = skip(&s, pos);
+        if start == s.len() { return true; }
+        let stop: usize = end(&s, start);
+        if start < pos || stop <= start || stop > s.len() { return false; }
+        pos = stop;
+    }
+    return true;
+}

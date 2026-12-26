@@ -1,11 +1,85 @@
 //! Bottom-up enumeration modulo typed observational equivalence. The
 //! representation is rebuilt from the current distinguishing examples.
 //! The hash table is only for membership. Vector order determines all ties.
-use super::{program::integer, Example, Op, Round, Step};
+use super::{program::integer, Example, Op, Ranking, Round, Stats, Step};
 use makoto_core::{BinOp, IntTy, UnOp};
 use std::{collections::HashSet, ops::Range, rc::Rc};
 
+pub(super) const OUT_OF_WORK: &str = "program induction exhausted its work budget";
+pub(super) const OUT_OF_SPACE: &str = "program induction exceeded its class storage budget";
+
 type Signature = Rc<[Option<u64>]>;
+
+// Group the typed grammar by the cost paid at the root. Widths are
+// 1, 8, 16, 32 or 64, so each has a distinct trailing-zero count.
+#[derive(Default)]
+struct Rules {
+    unary: [Vec<(Op, u32)>; 7],
+    binary: [Vec<(Op, u32, u32)>; 7],
+    conditional: [bool; 7],
+}
+
+fn slot(width: u32) -> usize {
+    width.trailing_zeros() as usize
+}
+
+pub(super) struct Grammar {
+    words: Vec<u32>,
+    groups: Vec<Rules>,
+}
+
+impl Grammar {
+    pub(super) fn new(types: &[u32], output: u32, ranking: Ranking<'_>) -> Self {
+        let mut words = types.to_vec();
+        // Core shift counts are u32 even when all data words are narrower.
+        words.extend([1, output, IntTy::U32.bits()]);
+        words.sort_unstable();
+        words.dedup();
+        let mut groups = Vec::new();
+        for &w in &words {
+            let mut add = |op, out| {
+                let cost = match ranking {
+                    Ranking::Size => 1,
+                    Ranking::Learned(costs) => costs.cost(op, w, out),
+                };
+                if groups.len() < cost {
+                    groups.resize_with(cost, Rules::default);
+                }
+                let rules = &mut groups[cost - 1];
+                match op {
+                    Op::If => rules.conditional[slot(w)] = true,
+                    Op::Binary(b, _) => {
+                        let rhs = if b.is_shift() { 32 } else { w };
+                        rules.binary[slot(w)].push((op, rhs, out));
+                    }
+                    _ => rules.unary[slot(w)].push((op, out)),
+                }
+            };
+            for &op in UnOp::ALL {
+                if matches!(op, UnOp::Not) && w == 1 || matches!(op, UnOp::BitNot) && w != 1 {
+                    add(Op::Unary(op), w);
+                }
+            }
+            for &to in &words {
+                if w != 1 && to != 1 && to != w {
+                    for wrapping in [false, true] {
+                        add(Op::Cast { wrapping }, to);
+                    }
+                }
+            }
+            for &op in BinOp::ALL {
+                if w == 1 && !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    continue;
+                }
+                // Boolean equality uses the same 0/1 comparison.
+                let ty = integer(w).unwrap_or(IntTy::U8);
+                add(Op::Binary(op, ty), if op.is_comparison() { 1 } else { w });
+            }
+            add(Op::If, w);
+        }
+        Self { words, groups }
+    }
+}
 
 struct Bank<'a> {
     panel: &'a [&'a Example],
@@ -19,15 +93,12 @@ struct Bank<'a> {
 }
 
 impl Bank<'_> {
-    fn spend(&mut self, n: usize) -> Result<(), String> {
-        *self.fuel = self
-            .fuel
-            .checked_sub(n)
-            .ok_or("program induction exhausted its work budget")?;
+    fn spend(&mut self, n: usize) -> Result<(), &'static str> {
+        *self.fuel = self.fuel.checked_sub(n).ok_or(OUT_OF_WORK)?;
         Ok(())
     }
 
-    fn insert(&mut self, step: Step) -> Result<Option<usize>, String> {
+    fn insert(&mut self, step: Step) -> Result<Option<usize>, &'static str> {
         self.spend(self.panel.len())?;
         self.candidates += 1;
         let sig: Signature = self
@@ -41,7 +112,7 @@ impl Bank<'_> {
         }
         let id = self.code.len();
         if id >= 1 << 18 || id >= (1 << 22) / self.panel.len() {
-            return Err("program induction exceeded its class storage budget".into());
+            return Err(OUT_OF_SPACE);
         }
         let exact = step.width == self.output
             && self
@@ -58,7 +129,7 @@ impl Bank<'_> {
     // on the two subsets a guard induces. This shortcut avoids materializing
     // the Cartesian product of both arms. Conditionals can also occur inside
     // larger expressions via the ordinary enumeration below.
-    fn join(&mut self) -> Result<Option<usize>, String> {
+    fn join(&mut self) -> Result<Option<usize>, &'static str> {
         for guard in 0..self.code.len() {
             if self.code[guard].width != 1 || self.values[guard].contains(&None) {
                 continue;
@@ -93,15 +164,79 @@ impl Bank<'_> {
         Ok(None)
     }
 
-    fn grow(&mut self, types: &[u32]) -> Result<usize, String> {
-        let mut words = types.to_vec();
-        // Core shift counts are u32 even when all data words are narrower.
-        words.extend([1, self.output, IntTy::U32.bits()]);
-        words.sort_unstable();
-        words.dedup();
-        // Use one representative per typed behavior, in increasing syntax
-        // size. Only the small literal seeds are supplied. Larger constants
-        // can be constructed, or observed directly for a constant function.
+    // Each operand has positive cost. All referenced layers are complete
+    // before we start this layer. With unit costs the traversal (including
+    // ties and pair charges) is the original size-ordered traversal.
+    fn compose(&mut self, rules: &Rules, operands: usize) -> Result<Option<usize>, &'static str> {
+        for i in self.layers[operands].clone() {
+            for &(op, width) in &rules.unary[slot(self.code[i].width)] {
+                if let Some(id) = self.insert(Step {
+                    op,
+                    width,
+                    args: vec![i],
+                })? {
+                    return Ok(Some(id));
+                }
+            }
+        }
+        for a in 1..operands {
+            for i in self.layers[a].clone() {
+                let ops = &rules.binary[slot(self.code[i].width)];
+                if ops.is_empty() {
+                    continue;
+                }
+                for j in self.layers[operands - a].clone() {
+                    self.spend(1)?;
+                    for &(op, rhs, width) in ops {
+                        if self.code[j].width == rhs {
+                            if let Some(id) = self.insert(Step {
+                                op,
+                                width,
+                                args: vec![i, j],
+                            })? {
+                                return Ok(Some(id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !rules.conditional.contains(&true) {
+            return Ok(None);
+        }
+        for a in 1..operands - 1 {
+            for guard in self.layers[a].clone() {
+                if self.code[guard].width != 1 {
+                    continue;
+                }
+                for b in 1..operands - a {
+                    for yes in self.layers[b].clone() {
+                        let width = self.code[yes].width;
+                        if !rules.conditional[slot(width)] {
+                            continue;
+                        }
+                        for no in self.layers[operands - a - b].clone() {
+                            self.spend(1)?;
+                            if self.code[no].width != width {
+                                continue;
+                            }
+                            if let Some(id) = self.insert(Step {
+                                op: Op::If,
+                                width,
+                                args: vec![guard, yes, no],
+                            })? {
+                                return Ok(Some(id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn grow(&mut self, types: &[u32], grammar: &Grammar) -> Result<usize, &'static str> {
+        // Fields and the literal seeds cost one in both orderings.
         for (i, &width) in types.iter().enumerate() {
             if let Some(id) = self.insert(Step {
                 op: Op::Field(i),
@@ -119,9 +254,9 @@ impl Bank<'_> {
                     width: self.output,
                     args: vec![],
                 })?
-                .ok_or_else(|| "no distinguishing input field".into());
+                .ok_or("no distinguishing input field");
         }
-        for &width in &words {
+        for &width in &grammar.words {
             for x in [0, 1] {
                 if let Some(id) = self.insert(Step {
                     op: Op::Literal(x),
@@ -136,96 +271,19 @@ impl Bank<'_> {
         if let Some(id) = self.join()? {
             return Ok(id);
         }
-        for size in 2usize.. {
+        for total in 2usize.. {
             let begin = self.code.len();
-            for i in self.layers[size - 1].clone() {
-                let width = self.code[i].width;
-                for &op in UnOp::ALL {
-                    let valid = match op {
-                        UnOp::Not => width == 1,
-                        UnOp::BitNot => width != 1,
-                        UnOp::Neg => false,
-                    };
-                    if valid {
-                        if let Some(id) = self.insert(Step {
-                            op: Op::Unary(op),
-                            width,
-                            args: vec![i],
-                        })? {
-                            return Ok(id);
-                        }
-                    }
-                }
-                for &to in &words {
-                    if width == 1 || to == 1 || to == width {
-                        continue;
-                    }
-                    for wrapping in [false, true] {
-                        if let Some(id) = self.insert(Step {
-                            op: Op::Cast { wrapping },
-                            width: to,
-                            args: vec![i],
-                        })? {
-                            return Ok(id);
-                        }
-                    }
-                }
-            }
-            for a in 1..size - 1 {
-                for i in self.layers[a].clone() {
-                    let w = self.code[i].width;
-                    for j in self.layers[size - 1 - a].clone() {
-                        self.spend(1)?;
-                        for &op in BinOp::ALL {
-                            if (w == 1 && !matches!(op, BinOp::Eq | BinOp::Ne))
-                                || self.code[j].width != if op.is_shift() { 32 } else { w }
-                            {
-                                continue;
-                            }
-                            let width = if op.is_comparison() { 1 } else { w };
-                            // Equality of two bools uses the same 0/1 comparison.
-                            let ty = integer(w).unwrap_or(IntTy::U8);
-                            if let Some(id) = self.insert(Step {
-                                op: Op::Binary(op, ty),
-                                width,
-                                args: vec![i, j],
-                            })? {
-                                return Ok(id);
-                            }
-                        }
-                    }
-                }
-            }
-            for a in 1..size - 2 {
-                for guard in self.layers[a].clone() {
-                    if self.code[guard].width != 1 {
-                        continue;
-                    }
-                    for b in 1..size - 1 - a {
-                        for yes in self.layers[b].clone() {
-                            let width = self.code[yes].width;
-                            for no in self.layers[size - 1 - a - b].clone() {
-                                self.spend(1)?;
-                                if self.code[no].width != width {
-                                    continue;
-                                }
-                                if let Some(id) = self.insert(Step {
-                                    op: Op::If,
-                                    width,
-                                    args: vec![guard, yes, no],
-                                })? {
-                                    return Ok(id);
-                                }
-                            }
-                        }
-                    }
+            for (index, rules) in grammar.groups.iter().take(total - 1).enumerate() {
+                let cost = index + 1;
+                if let Some(id) = self.compose(rules, total - cost)? {
+                    return Ok(id);
                 }
             }
             self.layers.push(begin..self.code.len());
             if let Some(id) = self.join()? {
                 return Ok(id);
             }
-            self.spend(size)?;
+            self.spend(total)?;
         }
         unreachable!()
     }
@@ -268,7 +326,10 @@ pub(super) fn solve(
     output: u32,
     panel: &[&Example],
     fuel: &mut usize,
-) -> Result<(Vec<Step>, Round), String> {
+    grammar: &Grammar,
+    stats: &mut Stats,
+) -> Result<(Vec<Step>, Round), &'static str> {
+    let start = *fuel;
     let mut bank = Bank {
         panel,
         output,
@@ -279,6 +340,10 @@ pub(super) fn solve(
         values: vec![],
         layers: vec![Range::default()],
     };
-    let id = bank.grow(types)?;
-    Ok(bank.finish(id))
+    let result = bank.grow(types, grammar);
+    stats.rounds += 1;
+    stats.work += start - *bank.fuel;
+    stats.candidates += bank.candidates;
+    stats.peak_classes = stats.peak_classes.max(bank.code.len());
+    result.map(|id| bank.finish(id))
 }

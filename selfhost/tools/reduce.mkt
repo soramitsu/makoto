@@ -1,0 +1,140 @@
+use statement::list_item;
+use files::bytes_equal;
+
+// Evaluate only closed subterms. Integer arithmetic uses sign and magnitude.
+// Leave unevaluable terms opaque rather than approximating their value.
+fn store_int(a: &mut [u64; 65535], i: usize, magnitude: u64, negative: bool) {
+    a[i] = 1;
+    a[i + 1] = magnitude;
+    a[i + 2] = 0;
+    if negative && magnitude > 0 { a[i + 2] = 1; }
+    a[i + 3] = 0;
+}
+
+fn store_truth(a: &mut [u64; 65535], i: usize, value: bool) {
+    let mut bit: u64 = 0;
+    if value { bit = 1; }
+    a[i] = 2;
+    if a[i + 4] == 2 { a[i] = 3 + bit; }
+    a[i + 1] = bit;
+    a[i + 2] = 0;
+    a[i + 3] = 0;
+}
+
+fn numeric(a: &mut [u64; 65535], i: usize, x: usize, y: usize) {
+    let op: u64 = a[i];
+    let left: u64 = a[x + 1];
+    let right: u64 = a[y + 1];
+    let lneg: bool = a[x + 2] == 1;
+    let rneg: bool = a[y + 2] == 1;
+    if op == 10 || op == 11 {
+        let minus: bool = rneg != (op == 11);
+        if lneg == minus {
+            if left <= 18446744073709551615u64 - right {
+                store_int(&mut a, i, left + right, lneg);
+            }
+        } else if left >= right { store_int(&mut a, i, left - right, lneg); }
+        else { store_int(&mut a, i, right - left, minus); }
+        return;
+    }
+    let equal: bool = lneg == rneg && left == right;
+    let lt: bool = (lneg && !rneg) || (lneg == rneg && ((lneg && left > right) || (!lneg && left < right)));
+    if op == 16 { store_truth(&mut a, i, equal); }
+    else if op == 17 { store_truth(&mut a, i, !equal); }
+    else if op == 18 { store_truth(&mut a, i, lt); }
+    else if op == 19 { store_truth(&mut a, i, lt || equal); }
+    else if op == 20 { store_truth(&mut a, i, !lt && !equal); }
+    else if op == 21 { store_truth(&mut a, i, !lt); }
+}
+
+pub fn gate_value(op: u64, x: bool, y: bool) -> bool {
+    if op == 22 { return x && y; }
+    if op == 23 { return x || y; }
+    if op == 24 { return !x || y; }
+    return x == y;
+}
+
+fn reduce_node(s: &[u8], a: &mut [u64; 65535], i: usize) {
+    let op: u64 = a[i];
+    if op < 8 || op > 25 { return; }
+    let x: usize = a[i + 1] as usize;
+    let y: usize = a[i + 2] as usize;
+    if x > 65529 || y > 65529 { return; }
+    let left: u64 = a[x];
+    let right: u64 = a[y];
+    if op == 8 || op == 9 {
+        if left == 41 {
+            let size: usize = a[x + 1] as usize;
+            let item: usize = a[x + 2] as usize;
+            if size > 65529 || item > 65529 || a[size] != 1 || a[size + 2] != 0 { return; }
+            let n: u64 = a[size + 1];
+            if op == 8 { store_int(&mut a, i, n, false); return; }
+            if right != 1 { return; }
+            if a[y + 2] == 1 || a[y + 1] >= n { store_int(&mut a, i, 0, false); return; }
+            if a[item] == 1 {
+                let value: u64 = a[item + 1];
+                let neg: bool = a[item + 2] == 1;
+                store_int(&mut a, i, value, neg);
+            }
+            return;
+        }
+        if left != 6 && left != 28 { return; }
+        let count: u64 = a[x + 3];
+        if op == 8 { store_int(&mut a, i, count, false); return; }
+        if right != 1 { return; }
+        let index: u64 = a[y + 1];
+        // Seq.get outside [0,len) returns the default Int, zero.
+        if a[y + 2] == 1 || index >= count { store_int(&mut a, i, 0, false); return; }
+        let mut value: [u64; 1] = [0; 1];
+        let mut __mkc_test_2640: bool = false;
+        __mkc_test_2640 = list_item(&s, a[x + 1] as usize, index as usize, &mut value);
+        if __mkc_test_2640 {
+            store_int(&mut a, i, value[0], false);
+        }
+    } else if op == 12 {
+        if left != 2 { return; }
+        let mut chosen: usize = y;
+        if a[x + 1] == 0 { chosen = a[i + 3] as usize; }
+        if chosen > 65529 { return; }
+        a[i] = a[chosen];
+        a[i + 1] = a[chosen + 1];
+        a[i + 2] = a[chosen + 2];
+        a[i + 3] = a[chosen + 3];
+    } else if op >= 13 && op <= 15 {
+        if left >= 2 && left <= 4 {
+            let truth: bool = a[x + 1] == 1;
+            store_truth(&mut a, i, truth == (op == 13));
+        }
+    } else if op >= 22 {
+        if left == 2 && right == 2 {
+            let value: bool = gate_value(op, a[x + 1] == 1, a[y + 1] == 1);
+            store_truth(&mut a, i, value);
+        }
+    } else if left == 1 && right == 1 {
+        numeric(&mut a, i, x, y);
+    } else if op == 16 || op == 17 {
+        if (left == 3 || left == 4) && (right == 3 || right == 4) {
+            store_truth(&mut a, i, (left == right) == (op == 16));
+        } else if (left == 6 || left == 28) && (right == 6 || right == 28) {
+            let left_start: usize = a[x + 1] as usize;
+            let left_end: usize = a[x + 2] as usize;
+            let right_start: usize = a[y + 1] as usize;
+            let right_end: usize = a[y + 2] as usize;
+            if left_start > left_end || left_end > s.len() || right_start > right_end || right_end > s.len() { return; }
+            let same: bool = bytes_equal(&s[left_start..left_end], &s[right_start..right_end]);
+            store_truth(&mut a, i, same == (op == 16));
+        }
+    }
+}
+
+pub fn reduce_constants(s: &[u8], a: &mut [u64; 65535]) {
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end && i <= 65529
+        invariant i >= 6 && a[0] == end as u64
+        decreases end - i
+    {
+        reduce_node(&s, &mut a, i);
+        i += 6;
+    }
+}

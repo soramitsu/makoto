@@ -24,7 +24,7 @@ commands:
   generate [--check | --inputs-digest]
                                      reproduce declared sources, check them, or print the input pin
   learn --examples FILE [--as MODULE::FN] [--max-error N] [--out NEW-DIR]
-        [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|radial]
+        [--architecture auto|constant|affine|tree|error-tree|boosted|relu|deep|scale|geometry|conic|radial]
         [--optimize latency|accuracy|size] [--selection static]
                                      fit labeled JSON rows [[x,y], ...] or [[[x0,x1],y], ...]
                                      defaults to model::predict and zero error on supplied rows
@@ -65,12 +65,12 @@ commands:
                                      discover a computation graph from observed answers
   learn --item MODULE::FN [--as MODULE::FN] --learn-representation --samples N --max-error 0 [--out NEW-DIR]
                                      learn numeric coordinates with additional teacher queries
-  learn --item MODULE::FN [--as MODULE::FN] --induce --samples N --max-error 0 [--out NEW-DIR]
+  learn --item MODULE::FN [--as MODULE::FN] --induce [--ranking size|learned] --samples N --max-error 0 [--out NEW-DIR]
                                      learn a Makoto expression from whole values and teacher queries
   learn --item MODULE::FN [--as MODULE::FN] --learn-memory --samples N --max-error 0 [--out NEW-DIR]
                                      learn a memory model from whole values and teacher queries
   learn --item MODULE::FN [--as MODULE::FN] (--max-error N | --keys FILE)
-        [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|radial|bit-tree|gnn|fold] [--hops 1..8]
+        [--architecture auto|constant|affine|tree|error-tree|boosted|relu|deep|scale|geometry|conic|radial|bit-tree|gnn|fold] [--hops 1..8]
         [--hidden-width auto|1..4] [--output-length learned|sequence|stream|stop|predicate|function|generalize] [--stop-predicate MODULE::FN]
         [--prove-equivalent DOMAIN.json|all|all-success]
         [--samples N | --inputs FILE] [--probes N] [--probe-prior clipped | --probe-prior subunit [--probe-shift X,Y]]

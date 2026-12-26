@@ -49,11 +49,19 @@ fn round_trip(encoding: Encoding, params: &str, names: &[&str]) {
 fn sequence_reductions_match_for_empty_signed_boolean_and_wide_elements() {
     for (ty, sig) in [
         (Scalar::Int(IntTy::I16), "xs: &[i16]"),
+        (Scalar::Int(IntTy::I8), "xs: &Vec<i8>"),
         (Scalar::Bool, "xs: &[bool]"),
         (Scalar::Int(IntTy::U32), "xs: &[u32]"),
     ] {
-        let data = sequence::load(&Sampling::Generated(24), ty, false, "teacher".into()).unwrap();
-        let n = if sig.ends_with("u32]") { 6 } else { 7 };
+        let data = sequence::load(
+            &Sampling::Generated(24),
+            ty,
+            sig.contains("Vec"),
+            "teacher".into(),
+            true,
+        )
+        .unwrap();
+        let n = if sig.ends_with("u32]") { 15 } else { 16 };
         assert_eq!(data.rows[0], vec![0; n]);
         assert_eq!(data.rows[1][3], ty.bounds().min);
         assert_eq!(data.rows[2][4], ty.bounds().max);

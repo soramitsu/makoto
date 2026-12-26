@@ -1,0 +1,187 @@
+// Hash a frozen library export in Git index order. Keep paths as raw
+// bytes. The package lock has a separate domain and covers compiler inputs.
+use files::append_bytes;
+use files::bytes_equal;
+use digest::digest_append;
+
+fn tree_nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return 255;
+}
+
+fn append_file_hash(data: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut hex: Vec<u8> = vec_new();
+    let ok: bool = digest_append(&data, &mut hex);
+    if !ok || hex.len() != 64 { return false; }
+    let mut hash: [u8; 32] = [0; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if i * 2 + 1 >= hex.len() { return false; }
+        let hi: u8 = tree_nibble(hex[i * 2]);
+        let lo: u8 = tree_nibble(hex[i * 2 + 1]);
+        if hi > 15 || lo > 15 { return false; }
+        hash[i] = hi * 16 + lo;
+        i += 1;
+    }
+    let added: bool = append_bytes(&mut out, &hash);
+    return added;
+}
+
+// Save mode, relative path, NUL and the 32 binary digest bytes together.
+// Read metadata and data through the same regular-file handle.
+fn tree_file(h: i64, name: &[u8], records: &mut Vec<u8>) -> bool uses fs, alloc {
+    let mut meta: [u8; 64] = [0; 64];
+    let got: i64 = os_file_stat(h, &mut meta);
+    if got != 64 { return false; }
+    let mut mode: bool = false;
+    if ((meta[0] as u32) & 64) != 0 {
+        mode = append_bytes(&mut records, b"100755 ");
+    } else { mode = append_bytes(&mut records, b"100644 "); }
+    if !mode { return false; }
+    let named: bool = append_bytes(&mut records, &name);
+    if !named { return false; }
+    let terminated: bool = append_bytes(&mut records, b"\x00");
+    if !terminated { return false; }
+    let mut data: Vec<u8> = vec_new();
+    let mut block: [u8; 16384] = [0; 16384];
+    let mut left: usize = 16777217;
+    while left > 0
+        decreases left
+    {
+        let n: i64 = os_read(h, &mut block, 0, 16384);
+        if n == 0 {
+            let hashed: bool = append_file_hash(&data, &mut records);
+            return hashed;
+        }
+        if n < 0 || n > 16384 { return false; }
+        let count: usize = n as usize;
+        if count >= left { return false; }
+        let chunk: bool = append_bytes(&mut data, &block[0..count]);
+        if !chunk { return false; }
+        left = left - count;
+    }
+    return false;
+}
+
+fn tree_order(s: &[u8], a: usize, b: usize) -> usize {
+    let mut i: usize = a;
+    let mut j: usize = b;
+    while i < s.len() && j < s.len()
+        decreases s.len() - i
+    {
+        if s[i] < s[j] { return 1; }
+        if s[i] > s[j] { return 2; }
+        if s[i] == 0 { return 0; }
+        i += 1;
+        j += 1;
+    }
+    return 0;
+}
+
+// offsets[0] counts files. The other entries are sorted by path,
+// excluding the seven bytes of mode and space in each record.
+fn tree_insert(s: &[u8], start: usize, offsets: &mut [u64; 8192]) -> bool {
+    if offsets[0] >= 8191 || start > 16777216 { return false; }
+    let mut i: usize = offsets[0] as usize + 1;
+    while i > 1 && i < 8192
+        decreases i
+    {
+        let other: u64 = offsets[i - 1];
+        if other > 16777216 { return false; }
+        let order: usize = tree_order(&s, start + 7, other as usize + 7);
+        if order == 0 { return false; }
+        if order == 2 {
+            offsets[i] = start as u64;
+            if offsets[0] >= 8191 { return false; }
+            offsets[0] = offsets[0] + 1;
+            return true;
+        }
+        offsets[i] = other;
+        i = i - 1;
+    }
+    if i != 1 || offsets[0] >= 8191 { return false; }
+    offsets[1] = start as u64;
+    offsets[0] = offsets[0] + 1;
+    return true;
+}
+
+// The caller owns h. Close each child before continuing or returning.
+// Reject symlinks, special files and Git metadata in an exported tree.
+fn tree_walk(h: i64, dir: &[u8], prefix: usize, records: &mut Vec<u8>, offsets: &mut [u64; 8192], depth: usize) -> bool {
+    if depth == 0 { return false; }
+    let mut name: [u8; 4096] = [0; 4096];
+    let mut budget: usize = 8193;
+    while budget > 0
+        decreases budget
+    {
+        let n: i64 = os_dir_next(h, &mut name);
+        if n == 0 { return true; }
+        if n < 0 || n > 4096 { return false; }
+        let end: usize = n as usize;
+        if bytes_equal(&name[0..end], b".git") { return false; }
+        let mut path: Vec<u8> = vec_new();
+        let base: bool = append_bytes(&mut path, &dir);
+        let slash: bool = append_bytes(&mut path, b"/");
+        let leaf: bool = append_bytes(&mut path, &name[0..end]);
+        if !base || !slash || !leaf || prefix >= path.len() { return false; }
+        let child: i64 = os_open(&path, path.len(), 2);
+        if child > 0 {
+            let sub: bool = tree_walk(child, &path, prefix, &mut records, &mut offsets, depth - 1);
+            let closed: i64 = os_close(child);
+            if !sub || closed != 0 { return false; }
+        } else {
+            let fd: i64 = os_open(&path, path.len(), 0);
+            if fd <= 0 { return false; }
+            let start: usize = records.len();
+            let saved: bool = tree_file(fd, &path[prefix..path.len()], &mut records);
+            let done: i64 = os_close(fd);
+            if !saved || done != 0 { return false; }
+            let indexed: bool = tree_insert(&records, start, &mut offsets);
+            if !indexed { return false; }
+        }
+        budget = budget - 1;
+    }
+    return false;
+}
+
+fn tree_sorted(s: &[u8], offsets: &[u64; 8192], out: &mut Vec<u8>) -> bool uses alloc {
+    if offsets[0] > 8191 { return false; }
+    let mut i: usize = 1;
+    while i < 8192 && i <= offsets[0] as usize
+        decreases 8192 - i
+    {
+        let start: usize = offsets[i] as usize;
+        if start > 16777216 { return false; }
+        let mut end: usize = start + 7;
+        while end < s.len() && s[end] != 0
+            decreases s.len() - end
+        {
+            end = end + 1;
+        }
+        if end < start || end >= s.len() || s.len() - end < 33 { return false; }
+        let packed: bool = append_bytes(&mut out, &s[start..end + 33]);
+        if !packed { return false; }
+        i += 1;
+    }
+    return out.len() == s.len();
+}
+
+pub fn tree_digest(dir: &[u8], digest: &mut Vec<u8>) -> bool {
+    if dir.len() == 0 || dir.len() >= 4096 || digest.len() != 0 { return false; }
+    if dir[dir.len() - 1] == 47 { return false; }
+    let h: i64 = os_open(&dir, dir.len(), 2);
+    if h <= 0 { return false; }
+    let mut offsets: [u64; 8192] = [0; 8192];
+    let mut records: Vec<u8> = vec_new();
+    let ok: bool = tree_walk(h, &dir, dir.len() + 1, &mut records, &mut offsets, 32);
+    let closed: i64 = os_close(h);
+    if !ok || closed != 0 { return false; }
+    let mut sorted: Vec<u8> = vec_new();
+    let ordered: bool = tree_sorted(&records, &offsets, &mut sorted);
+    if !ordered { return false; }
+    let hashed: bool = digest_append(&sorted, &mut digest);
+    return hashed && digest.len() == 64;
+}

@@ -1,0 +1,366 @@
+mod optional;
+mod receipts;
+mod component;
+mod ranges;
+mod lower;
+mod branches;
+mod body;
+mod declarations;
+mod examples;
+mod binding;
+mod quantified;
+mod claim;
+mod logic;
+mod reduce;
+mod statement;
+mod variant;
+mod witness;
+mod inventory;
+mod bundle;
+mod digest;
+mod files;
+mod number;
+mod tokens;
+mod lex;
+
+use receipts::replay_receipts;
+use declarations::der_definitions;
+use declarations::model_definitions;
+use body::body_module;
+use body::body_examples;
+use binding::bind_statements;
+use binding::bind_generated;
+use binding::statement_stop;
+use claim::establish_statement;
+use optional::prove_optional;
+use optional::project_record;
+use optional::prove_differences;
+use quantified::prove_quantified;
+use inventory::inventory_check;
+use bundle::bundle_at;
+use bundle::bundle_check;
+use bundle::bundle_digest;
+use bundle::bundle_end;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_string;
+use files::append_bytes;
+use files::argument;
+use files::argument_absent;
+use files::bytes_equal;
+use files::read_file;
+use files::put_decimal;
+use digest::digest_append;
+use lex::valid_source;
+use lex::at;
+use lex::skip;
+use lex::ident;
+use lex::next;
+use lex::end;
+
+// A qualification binds the exact framed input consumed by the seed.
+// Locate frame boundaries at real tokens, never inside literals or
+// comments. This format has one root, flat modules and their companions.
+fn frame_part(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut start: usize = 0;
+    let mut p: usize = skip(&s, 0);
+    let mut active: bool = bytes_equal(&name, b"src/main.mkt");
+    let mut found: bool = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if at(&s, p, b"#") && !at(&s, next(&s, p), b"[") {
+            let word: usize = next(&s, p);
+            let is_spec: bool = at(&s, word, b"spec");
+            if !is_spec && !at(&s, word, b"file") { return false; }
+            if p <= start || s[p - 1] != 10 { return false; }
+            if active {
+                if found || !append_bytes(&mut dst, &s[start..p - 1]) { return false; }
+                found = true;
+            }
+            let key: usize = next(&s, word);
+            let stop: usize = end(&s, key);
+            if !ident(&s, key) || stop >= s.len() || s[stop] != 10 { return false; }
+            let mut path: Vec<u8> = vec_new();
+            if !append_bytes(&mut path, b"src/") || !append_bytes(&mut path, &s[key..stop]) { return false; }
+            if is_spec && !append_bytes(&mut path, b".spec") { return false; }
+            if !append_bytes(&mut path, b".mkt") { return false; }
+            active = bytes_equal(&name, &path);
+            start = stop + 1;
+            p = skip(&s, start);
+        } else { p = next(&s, p); }
+        if p <= before { return false; }
+    }
+    if active { return !found && append_bytes(&mut dst, &s[start..s.len()]); }
+    return found;
+}
+
+// inventory_check already verified all source names and roles. Re-hash
+// the specific bytes being translated to protect against a changed file.
+fn source_part(s: &[u8], dir: &[u8], name: &[u8], dst: &mut Vec<u8>) -> bool uses alloc, fs {
+    if dir.len() == 0 { return frame_part(&s, &name, &mut dst); }
+    let mut path: Vec<u8> = vec_new();
+    if !append_bytes(&mut path, &dir) || !append_bytes(&mut path, b"/")
+        || !append_bytes(&mut path, &name) || !read_file(&path, &mut dst) { return false; }
+    let files: usize = bundle_field(&s, bundle_field(&s, 0, b"sources"), b"files");
+    let mut p: usize = files + 1;
+    while p < s.len() && s[p] == 123
+        decreases s.len() - p
+    {
+        let key: usize = bundle_field(&s, p, b"path");
+        let stop: usize = bundle_string(&s, key);
+        if stop <= key + 2 { return false; }
+        if bytes_equal(&name, &s[key + 1..stop - 1]) {
+            let digest: usize = bundle_hex(&s, bundle_field(&s, p, b"digest"));
+            return digest > 0 && bundle_digest(b"makoto.source.v1", &dst, &s[digest..digest + 64]);
+        }
+        let after: usize = bundle_end(&s, p);
+        if after <= p || bundle_at(&s, after) != 44 { return false; }
+        p = after + 1;
+    }
+    return false;
+}
+
+// The statement archive has its own aggregate bound. Individual source
+// parts, per-module translations and example buffers retain their smaller
+// file limits. No partially generated archive is ever published.
+fn extend_archive(dst: &mut Vec<u8>, part: &[u8]) -> bool uses alloc {
+    if part.len() > 67108864 || dst.len() > 67108864 - part.len() { return false; }
+    let ok: bool = vec_try_reserve(&mut dst, part.len());
+    if !ok { return false; }
+    vec_extend_from_slice(&mut dst, &part);
+    return true;
+}
+
+// The source bytes alone determine declaration order, names and formulas.
+// No observer, witness translation or generated graph is an input here.
+fn regenerate(s: &[u8], dir: &[u8], dst: &mut Vec<u8>, counts: &mut [u64; 3], strict: bool) -> bool uses io, fs, alloc {
+    let mut root: Vec<u8> = vec_new();
+    if !source_part(&s, &dir, b"src/main.mkt", &mut root) { return false; }
+    if !append_bytes(&mut dst, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\n") {
+        return false;
+    }
+    let mut catalog: Vec<u8> = vec_new();
+    let mut model: Vec<u8> = vec_new();
+    let mut p: usize = skip(&root, 0);
+    while p < root.len() && at(&root, p, b"mod")
+        decreases root.len() - p
+    {
+        let name: usize = next(&root, p);
+        let semi: usize = next(&root, name);
+        if !ident(&root, name) || !at(&root, semi, b";") { return false; }
+        let stop: usize = end(&root, name);
+        let mut path: Vec<u8> = vec_new();
+        let mut companion: Vec<u8> = vec_new();
+        if !append_bytes(&mut path, b"src/") || !append_bytes(&mut path, &root[name..stop])
+            || !append_bytes(&mut path, b".spec.mkt") || !source_part(&s, &dir, &path, &mut companion) { return false; }
+        let mut at_word: usize = skip(&companion, 0);
+        while at_word < companion.len()
+            decreases companion.len() - at_word
+        {
+            if at(&companion, at_word, b"spec") && at(&companion, next(&companion, at_word), b"fn") {
+                let mut file: Vec<u8> = vec_new();
+                if catalog.len() != 0 || !append_bytes(&mut file, b"src/") || !append_bytes(&mut file, &root[name..stop])
+                    || !append_bytes(&mut file, b".mkt") || !source_part(&s, &dir, &file, &mut model) { return false; }
+                at_word = companion.len();
+            } else { at_word = next(&companion, at_word); }
+        }
+        if !append_bytes(&mut catalog, b"mod ") || !append_bytes(&mut catalog, &root[name..stop])
+            || !append_bytes(&mut catalog, b" {\n") || !append_bytes(&mut catalog, &companion)
+            || !append_bytes(&mut catalog, b"\n}\n") { return false; }
+        p = next(&root, semi);
+    }
+    if model.len() > 0 {
+        let mut source: Vec<u8> = vec_new();
+        if !append_bytes(&mut source, &catalog) || !append_bytes(&mut source, &model)
+            || !model_definitions(&source, &mut dst) { return false; }
+    } else if !der_definitions(&catalog, &mut dst) { return false; }
+    if !append_bytes(&mut dst, b"end\nend MakotoPkg\n") { return false; }
+    let ok: bool = vec_try_reserve(&mut dst, 1);
+    if !ok { return false; }
+    vec_push(&mut dst, 0);
+    let mut examples: Vec<u8> = vec_new();
+    if !body_module(&root, &catalog, b"", b"main", &mut dst, &mut counts) { return false; }
+    p = skip(&root, 0);
+    while p < root.len() && at(&root, p, b"mod")
+        decreases root.len() - p
+    {
+        let name: usize = next(&root, p);
+        let semi: usize = next(&root, name);
+        if !ident(&root, name) || !at(&root, semi, b";") { return false; }
+        let stop: usize = end(&root, name);
+        let mut path: Vec<u8> = vec_new();
+        let mut companion: Vec<u8> = vec_new();
+        if !append_bytes(&mut path, b"src/") || !append_bytes(&mut path, &root[name..stop])
+            || !append_bytes(&mut path, b".spec.mkt") || !source_part(&s, &dir, &path, &mut companion) { return false; }
+        if strict {
+            let total: usize = body_examples(&companion, &root[name..stop], &mut examples);
+            counts[2] = counts[2] + total as u64;
+        }
+        let mut module_claims: Vec<u8> = vec_new();
+        let mut implementation: Vec<u8> = vec_new();
+        let mut file: Vec<u8> = vec_new();
+        if !append_bytes(&mut file, b"src/") || !append_bytes(&mut file, &root[name..stop])
+            || !append_bytes(&mut file, b".mkt") || !source_part(&s, &dir, &file, &mut implementation)
+            || !body_module(&implementation, &catalog, &companion, &root[name..stop], &mut module_claims, &mut counts)
+            || !extend_archive(&mut dst, &module_claims) { return false; }
+        p = next(&root, semi);
+    }
+    return extend_archive(&mut dst, &examples);
+}
+
+fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evidence: &[u8]) -> bool uses io, fs, alloc {
+    let mut claims: Vec<u8> = vec_new();
+    if !regenerate(&s, &dir, &mut claims, &mut counts, strict) { return false; }
+    let expected: usize = (counts[0] + counts[1] + counts[2]) as usize;
+    if expected == 0 { return false; }
+    let mut p: usize = 0;
+    if strict { p = bind_statements(&s, &claims); }
+    else { p = bind_generated(&s, &claims); }
+    if !prove_all(&claims, p, expected, false) { return false; }
+    if evidence.len() > 0 {
+        if !strict { return false; }
+        let mut totals: [u64; 7] = [0; 7];
+        let ok: bool = replay_receipts(&s, &evidence, &claims, p, &mut totals);
+        if !ok || totals[0] > expected as u64 || totals[1] > expected as u64 - totals[0] { return false; }
+        let remaining: u64 = expected as u64 - totals[0] - totals[1];
+        if totals[2] > remaining || totals[3] > remaining - totals[2]
+            || totals[4] > remaining - totals[2] - totals[3]
+            || totals[5] > remaining - totals[2] - totals[3] - totals[4]
+            || totals[6] > remaining - totals[2] - totals[3] - totals[4] - totals[5] { return false; }
+        print_uint(totals[0]);
+        print_str(" direct witnesses replayed against graphs regenerated from source. ");
+        print_uint(totals[1]);
+        print_str(" congruence witnesses replayed. ");
+        print_uint(totals[2]);
+        print_str(" bounds witnesses replayed. ");
+        print_uint(totals[3]);
+        print_str(" integer relations witnesses replayed. ");
+        print_uint(totals[4]);
+        print_str(" closed contextual witnesses replayed. ");
+        print_uint(totals[5]);
+        print_str(" sliced witnesses replayed. ");
+        print_uint(totals[6]);
+        print_str(" focused countdown witnesses replayed. ");
+        print_uint(remaining - totals[2] - totals[3] - totals[4] - totals[5] - totals[6]);
+        print_str(" other envelopes decoded only.\n");
+    }
+    return true;
+}
+
+// Only the qualified inventory and pin checker may use these additional
+// proofs, over terms and declaration bytes freshly generated from source.
+fn supplemental(s: &[u8], defs: &[u8]) -> bool uses alloc {
+    let mut projected: Vec<u8> = vec_new();
+    if prove_optional(&s, &defs) { return true; }
+    if project_record(&s, &defs, &mut projected) {
+        return establish_statement(&projected) || prove_quantified(&projected, &defs);
+    }
+    return prove_differences(&s) || prove_quantified(&s, &defs);
+}
+
+fn prove_all(claims: &[u8], first: usize, expected: usize, qualified: bool) -> bool uses alloc {
+    let mut p: usize = first;
+    let mut count: usize = 0;
+    while p < claims.len()
+        decreases claims.len() - p
+    {
+        let start: usize = statement_stop(&claims, p);
+        let stop: usize = statement_stop(&claims, start + 1);
+        if stop >= claims.len() || (!establish_statement(&claims[start + 1..stop])
+            && (!qualified || first == 0 || !supplemental(&claims[start + 1..stop], &claims[0..first - 1]))) { return false; }
+        count += 1;
+        p = stop + 1;
+    }
+    if count != expected { return false; }
+    return true;
+}
+
+// Independently regenerate and establish every statement. The two pins
+// are commitments to the frozen inputs. Every claim still needs a proof.
+// Neither production metadata nor observer output is a bootstrap input.
+fn qualified_input(path: &[u8], evidence_path: &[u8], export_list: bool) -> bool uses io, fs, alloc {
+    let mut input: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    if !read_file(&path, &mut input) || (!export_list && !read_file(&evidence_path, &mut pin))
+        || input.len() == 0 || !valid_source(&input) { return false; }
+    let mut bound: Vec<u8> = vec_new();
+    if !append_bytes(&mut bound, b"makoto-qualified-statements/1\ninput ")
+        || !digest_append(&input, &mut bound) || !append_bytes(&mut bound, b"\nstatements ")
+        || (!export_list && (bound.len() > pin.len() || !bytes_equal(&bound, &pin[0..bound.len()]))) { return false; }
+    let mut counts: [u64; 3] = [0; 3];
+    let mut claims: Vec<u8> = vec_new();
+    if !regenerate(&input, b"", &mut claims, &mut counts, true) { return false; }
+    let n: u64 = counts[0] + counts[1] + counts[2];
+    if n == 0 || !digest_append(&claims, &mut bound) || !append_bytes(&mut bound, b"\ncount ")
+        || !put_decimal(&mut bound, n) || !append_bytes(&mut bound, b"\n")
+        || (!export_list && !bytes_equal(&bound, &pin)) { return false; }
+    let start: usize = statement_stop(&claims, 0);
+    if start >= claims.len() || !prove_all(&claims, start + 1, n as usize, true) { return false; }
+    // The unpinned list is candidate data. Its completeness still has
+    // to be checked against an independently authenticated inventory.
+    if export_list { print_bytes(&claims); return true; }
+    print_uint(n);
+    print_str(" qualified source obligations verified.\n");
+    return true;
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut binary: Vec<u8> = vec_new();
+    let mut evidence: Vec<u8> = vec_new();
+    let mut package: Vec<u8> = vec_new();
+    let mut mode: Vec<u8> = vec_new();
+    if !argument(1, &mut mode) { return 2; }
+    if bytes_equal(&mode, b"inventory") {
+        if !argument(2, &mut path) || !argument_absent(3) {
+            eprint_bytes(b"usage: makoto-derive inventory INPUT\n");
+            return 2;
+        }
+        if !qualified_input(&path, b"", true) {
+            eprint_bytes(b"Cannot generate statement inventory.\n");
+            return 1;
+        }
+        return 0;
+    }
+    if bytes_equal(&mode, b"qualified") {
+        if !argument(2, &mut path) || !argument(3, &mut pin) || !argument_absent(4) {
+            eprint_bytes(b"usage: makoto-derive qualified INPUT QUALIFICATION\n");
+            return 2;
+        }
+        if !qualified_input(&path, &pin, false) {
+            eprint_bytes(b"Source or statement qualification failed.\n");
+            return 1;
+        }
+        return 0;
+    }
+    let replay: bool = bytes_equal(&mode, b"replay");
+    let strict: bool = replay || bytes_equal(&mode, b"strict");
+    let mut first: usize = 1;
+    if strict { first = 2; }
+    if !argument(first, &mut path) || !argument(first + 1, &mut pin) || !argument(first + 2, &mut binary)
+        || !argument(first + 3, &mut evidence) || !argument(first + 4, &mut package) || !argument_absent(first + 5) {
+        eprint_bytes(b"usage: makoto-derive [strict|replay] OFUDA PIN ARTIFACT EVIDENCE_DIR PACKAGE\n");
+        return 2;
+    }
+    let mut s: Vec<u8> = vec_new();
+    let mut artifact: Vec<u8> = vec_new();
+    if package.len() == 0 || !read_file(&path, &mut s) || !read_file(&binary, &mut artifact)
+        || !bundle_check(&s, &pin, &artifact, &evidence) || !inventory_check(&s, &package) { return 1; }
+    let mut counts: [u64; 3] = [0; 3];
+    if replay {
+        if evidence.len() == 0 || !check_source(&s, &package, &mut counts, true, &evidence) { return 1; }
+    } else if !check_source(&s, &package, &mut counts, strict, b"") { return 1; }
+    if strict {
+        print_uint(counts[0] + counts[1] + counts[2]);
+        print_str(" pinned statements regenerated from source and independently established.\n");
+        return 0;
+    }
+    print_uint(counts[0]);
+    print_str(" declaration well-formedness statements and ");
+    print_uint(counts[1]);
+    print_str(" supported body statements regenerated and established. Other bodies remain unchecked.\n");
+    return 0;
+}

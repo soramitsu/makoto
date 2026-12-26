@@ -1,0 +1,226 @@
+use bundle::bundle_at;
+use bundle::bundle_digest;
+use bundle::bundle_end;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_is;
+use bundle::bundle_string;
+use files::append_bytes;
+use files::bytes_equal;
+use files::read_optional;
+use lex::at;
+use lex::end;
+use lex::ident;
+use lex::next;
+use lex::skip;
+
+// Flat packages only. Derive every filename from constants and declarations
+// in the same main.mkt bytes that we hash. Never open a certificate path.
+// The caller supplies a trusted package root and src directory. The host
+// rejects final symlinks, but cannot inspect intermediate directories or
+// enumerate unrelated files, scripts or case variants on disk.
+fn inventory_read(dir: &[u8], name: &[u8], out: &mut Vec<u8>) -> u8 uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let root_ok: bool = append_bytes(&mut path, &dir);
+    if !root_ok { return 2; }
+    let slash_ok: bool = append_bytes(&mut path, b"/");
+    if !slash_ok { return 2; }
+    let name_ok: bool = append_bytes(&mut path, &name);
+    if !name_ok { return 2; }
+    return read_optional(&path, &mut out);
+}
+
+// The caller already checked canonical JSON including key uniqueness.
+// Require exactly the named fields, even if the tree digest was recomputed.
+fn inventory_fields(s: &[u8], object: usize, count: usize) -> bool {
+    if bundle_at(&s, object) != 123 { return false; }
+    let mut p: usize = object + 1;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 {
+            if bundle_at(&s, p) != 44 { return false; }
+            p += 1;
+        }
+        let key: usize = bundle_string(&s, p);
+        if key == 0 || key >= s.len() || bundle_at(&s, key) != 58 { return false; }
+        p = bundle_end(&s, key + 1);
+        if p == 0 { return false; }
+        i += 1;
+    }
+    return bundle_at(&s, p) == 125;
+}
+
+// Return the next record or the closing bracket. Zero denotes refusal.
+fn inventory_record(s: &[u8], p: usize, name: &[u8], role: &[u8], data: &[u8]) -> usize uses alloc {
+    if !inventory_fields(&s, p, 3) { return 0; }
+    let path: usize = bundle_field(&s, p, b"path");
+    let stop: usize = bundle_string(&s, path);
+    if stop == 0 || !bytes_equal(&s[path + 1..stop - 1], &name) { return 0; }
+    if !bundle_is(&s, bundle_field(&s, p, b"role"), &role) { return 0; }
+    let hash: usize = bundle_hex(&s, bundle_field(&s, p, b"digest"));
+    if hash == 0 || !bundle_digest(b"makoto.source.v1", &data, &s[hash..hash + 64]) { return 0; }
+    let after: usize = bundle_end(&s, p);
+    if bundle_at(&s, after) == 44 { return after + 1; }
+    if bundle_at(&s, after) == 93 { return after; }
+    return 0;
+}
+
+fn inventory_file(s: &[u8], p: usize, dir: &[u8], name: &[u8], role: &[u8], required: bool) -> usize uses fs, alloc {
+    if p == 0 { return 0; }
+    let mut data: Vec<u8> = vec_new();
+    let status: u8 = inventory_read(&dir, &name, &mut data);
+    if status == 0 && !required { return p; }
+    if status != 1 { return 0; }
+    return inventory_record(&s, p, &name, &role, &data);
+}
+
+fn inventory_module(s: &[u8], p: usize, dir: &[u8], stem: &[u8], suffix: &[u8], role: &[u8]) -> usize uses fs, alloc {
+    if p == 0 { return 0; }
+    let mut name: Vec<u8> = vec_new();
+    let prefix_ok: bool = append_bytes(&mut name, b"src/");
+    if !prefix_ok { return 0; }
+    let stem_ok: bool = append_bytes(&mut name, &stem);
+    if !stem_ok { return 0; }
+    let suffix_ok: bool = append_bytes(&mut name, &suffix);
+    if !suffix_ok { return 0; }
+    return inventory_file(&s, p, &dir, &name, &role, bytes_equal(&suffix, b".mkt"));
+}
+
+fn inventory_fold(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+// 0 means a collision under ASCII folding. Otherwise compare the original
+// bytes, with 1 for less and 2 for greater. A shorter prefix sorts first
+// because '.' precedes every possible identifier continuation.
+fn inventory_order(a: &[u8], b: &[u8]) -> u8 {
+    let mut order_code: u8 = 0;
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len()
+        decreases a.len() - i
+    {
+        if order_code == 0 && a[i] != b[i] {
+            order_code = 1;
+            if a[i] > b[i] { order_code = 2; }
+        }
+        if inventory_fold(a[i]) != inventory_fold(b[i]) { return order_code; }
+        i += 1;
+    }
+    if a.len() == b.len() { return 0; }
+    if order_code != 0 { return order_code; }
+    if a.len() < b.len() { return 1; }
+    return 2;
+}
+
+// Collect the root and all declared stems. The leading main token is
+// synthetic. Reject duplicate declarations, including collisions with it.
+fn inventory_names(root: &[u8], names: &mut Vec<u8>) -> bool uses alloc {
+    let root_ok: bool = append_bytes(&mut names, b"main ");
+    if !root_ok { return false; }
+    let mut p: usize = skip(&root, 0);
+    let mut header: bool = true;
+    while p < root.len()
+        decreases root.len() - p
+    {
+        let mut step: usize = next(&root, p);
+        if at(&root, p, b"mod") {
+            if !header || !ident(&root, step) { return false; }
+            let stop: usize = end(&root, step);
+            let semi: usize = skip(&root, stop);
+            if !at(&root, semi, b";") || stop <= step || stop > root.len() { return false; }
+            let name_ok: bool = append_bytes(&mut names, &root[step..stop]);
+            if !name_ok { return false; }
+            let space_ok: bool = append_bytes(&mut names, b" ");
+            if !space_ok { return false; }
+            step = next(&root, semi);
+        } else {
+            header = false;
+        }
+        if step <= p { return false; }
+        p = step;
+    }
+    return true;
+}
+
+fn inventory_sort(names: &[u8], offsets: &mut [u64; 512]) -> usize {
+    let mut count: usize = 0;
+    let mut p: usize = 0;
+    while p < names.len()
+        decreases names.len() - p
+    {
+        if count >= 512 { return 0; }
+        let stop: usize = end(&names, p);
+        if stop <= p || stop >= names.len() { return 0; }
+        let mut i: usize = count;
+        let mut slot: usize = count;
+        while i > 0
+            invariant i <= count && slot <= count
+            decreases i
+        {
+            i -= 1;
+            let q: usize = offsets[i] as usize;
+            let last: usize = end(&names, q);
+            if last <= q || last > names.len() { return 0; }
+            let order: u8 = inventory_order(&names[p..stop], &names[q..last]);
+            if order == 0 { return 0; }
+            if order == 1 {
+                offsets[i + 1] = offsets[i];
+                slot = i;
+            }
+        }
+        offsets[slot] = p as u64;
+        count += 1;
+        p = stop + 1;
+    }
+    return count;
+}
+
+// Call only after bundle_check authenticated s. Match each raw source,
+// including the manifest and optional policy, then require exact exhaustion
+// of sources.files. Policy interpretation and proof replay are separate.
+pub fn inventory_check(s: &[u8], dir: &[u8]) -> bool {
+    if dir.len() == 0 || dir.len() >= 4096 || !bundle_is(&s, bundle_field(&s, 0, b"ofuda"), b"1") { return false; }
+    let toolchain: usize = bundle_field(&s, 0, b"toolchain");
+    if !bundle_is(&s, bundle_field(&s, toolchain, b"makoto"), b"\"0.2.0\"") { return false; }
+    let sources: usize = bundle_field(&s, 0, b"sources");
+    if !inventory_fields(&s, sources, 2) { return false; }
+    let files: usize = bundle_field(&s, sources, b"files");
+    let tree: usize = bundle_hex(&s, bundle_field(&s, sources, b"tree"));
+    if tree == 0 || bundle_at(&s, files) != 91 { return false; }
+    let stop: usize = bundle_end(&s, files);
+    if stop == 0 || stop <= files || !bundle_digest(b"makoto.source-tree.v1", &s[files..stop], &s[tree..tree + 64]) { return false; }
+
+    let mut p: usize = inventory_file(&s, files + 1, &dir, b"Kamotsu.toml", b"\"manifest\"", true);
+    p = inventory_file(&s, p, &dir, b"Kotowari.toml", b"\"policy\"", false);
+    let mut root: Vec<u8> = vec_new();
+    if p == 0 { return false; }
+    let loaded: u8 = inventory_read(&dir, b"src/main.mkt", &mut root);
+    if loaded != 1 { return false; }
+    let mut names: Vec<u8> = vec_new();
+    let collected: bool = inventory_names(&root, &mut names);
+    if !collected { return false; }
+    let mut offsets: [u64; 512] = [0; 512];
+    let count: usize = inventory_sort(&names, &mut offsets);
+    if count == 0 || count > 512 { return false; }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let a: usize = offsets[i] as usize;
+        let b: usize = end(&names, a);
+        if b <= a || b > names.len() { return false; }
+        if a == 0 {
+            p = inventory_record(&s, p, b"src/main.mkt", b"\"module\"", &root);
+        } else {
+            p = inventory_module(&s, p, &dir, &names[a..b], b".mkt", b"\"module\"");
+        }
+        p = inventory_module(&s, p, &dir, &names[a..b], b".proof.mkt", b"\"proof\"");
+        p = inventory_module(&s, p, &dir, &names[a..b], b".spec.mkt", b"\"spec\"");
+        if p == 0 { return false; }
+        i += 1;
+    }
+    return p == stop - 1;
+}

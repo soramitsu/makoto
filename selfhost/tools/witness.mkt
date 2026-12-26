@@ -1,0 +1,143 @@
+// Shared wire format and reader for unprepared makoto-linear/4 direct evidence.
+// The caller supplies all three expected identities independently and must
+// still check branch dimensions and replay every weight against its matrix.
+// All positions are byte offsets. The length is the sole failure sentinel.
+pub fn witness_text(s: &[u8], start: usize, text: &[u8]) -> usize {
+    let mut pos: usize = start;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len() && pos == start + i && (start > s.len() || pos <= s.len())
+        decreases text.len() - i
+    {
+        if pos >= s.len() || s[pos] != text[i] { return s.len(); }
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn witness_digest(value: &[u8]) -> bool {
+    if value.len() != 71 || witness_text(&value, 0, b"sha256:") != 7 { return false; }
+    let mut i: usize = 7;
+    while i < value.len()
+        decreases value.len() - i
+    {
+        let c: u8 = value[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Ukehi supplies the expected id. Permit only its unescaped ASCII encoding
+// so the expected bytes cannot introduce another JSON field.
+fn witness_id(id: &[u8]) -> bool {
+    if id.len() == 0 { return false; }
+    let mut i: usize = 0;
+    while i < id.len()
+        decreases id.len() - i
+    {
+        let c: u8 = id[i];
+        if c < 33 || c > 126 || c == 34 || c == 92 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Both evidence and matrix input use canonical unsigned decimal words.
+// Leave the delimiter for the caller, which knows the record structure.
+pub fn witness_unsigned(s: &[u8], start: usize, value: &mut [u64; 1]) -> usize {
+    let mut p: usize = start;
+    let mut n: u64 = 0;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        decreases s.len() - p
+    {
+        if p != start && n == 0 { return s.len(); }
+        let d: u64 = (s[p] - 48) as u64;
+        if n > 1844674407370955161u64 || (n == 1844674407370955161u64 && d > 5) {
+            return s.len();
+        }
+        n = n * 10 + d;
+        p = p + 1;
+    }
+    if p <= start || p >= s.len() || p - start > 20 { return s.len(); }
+    value[0] = n;
+    return p;
+}
+
+// Read one inner array. The count is published only on success. Zero
+// multipliers retain their positions. An all-zero branch cannot refute
+// anything. The direct translator permits at most 128 rows per branch.
+pub fn witness_branch(s: &[u8], start: usize, out: &mut [u64; 129]) -> usize {
+    out[0] = 0;
+    if s.len() > 1048576 || start >= s.len() || s[start] != 91 { return s.len(); }
+    let mut p: usize = start + 1;
+    let mut count: usize = 0;
+    let mut used: bool = false;
+    let mut word: [u64; 1] = [0; 1];
+    while p < s.len() && count < 128
+        decreases 128 - count
+    {
+        p = witness_unsigned(&s, p, &mut word);
+        // The kernel consumes u64, but canonical JSON numbers are signed
+        // 64-bit integers. Only nonnegative values in both ranges may enter.
+        if p >= s.len() || word[0] > 9223372036854775807u64 { return s.len(); }
+        count = count + 1;
+        out[count] = word[0];
+        if word[0] != 0 { used = true; }
+        if s[p] == 93 {
+            let after: usize = p + 1;
+            if !used || after <= start || after - start < 3 || after >= s.len() || (s[after] != 44 && s[after] != 93) { return s.len(); }
+            out[0] = count as u64;
+            return after;
+        }
+        if s[p] != 44 { return s.len(); }
+        p = p + 1;
+    }
+    return s.len();
+}
+
+// Read the shared identity prefix through the comma following the id.
+pub fn witness_binding(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
+    if s.len() > 1048576 || id.len() == 0 || id.len() > s.len() { return s.len(); }
+    if !witness_digest(&base) || !witness_digest(&goal) || !witness_id(&id) { return s.len(); }
+    let mut p: usize = witness_text(&s, 0, b"{\"base\":\"");
+    p = witness_text(&s, p, &base);
+    p = witness_text(&s, p, b"\",\"goal\":\"");
+    p = witness_text(&s, p, &goal);
+    p = witness_text(&s, p, b"\",\"id\":\"");
+    p = witness_text(&s, p, &id);
+    return witness_text(&s, p, b"\",");
+}
+
+// Check the entire suffix before exposing the opening '[' of the outer
+// array. Even a propositionally closed goal has a nonempty branch.
+pub fn witness_arrays(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || s.len() - start < 6 || s[start] != 91 { return s.len(); }
+    let mut p: usize = start;
+    let mut scratch: [u64; 129] = [0; 129];
+    let mut branches: usize = 0;
+    while branches < 128 && p < s.len()
+        decreases 128 - branches
+    {
+        let after: usize = witness_branch(&s, p + 1, &mut scratch);
+        if after >= s.len() { return s.len(); }
+        if s[after] == 93 {
+            if after + 1 < s.len() && s[after + 1] == 125 && after + 2 == s.len() {
+                return start;
+            }
+            return s.len();
+        }
+        if s[after] != 44 { return s.len(); }
+        p = after;
+        branches = branches + 1;
+    }
+    return s.len();
+}
+
+pub fn witness_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
+    let p: usize = witness_binding(&s, &base, &goal, &id);
+    let start: usize = witness_text(&s, p, b"\"profile\":\"makoto-linear/4\",\"translation\":\"direct\",\"weights\":");
+    if start >= s.len() { return s.len(); }
+    return witness_arrays(&s, start);
+}

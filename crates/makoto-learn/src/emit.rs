@@ -378,6 +378,26 @@ impl Sum {
         Some((code, result))
     }
 
+    fn boosted(bias: i64, trees: &[Tree], features: &[String]) -> Option<Self> {
+        let mut sum = Self {
+            text: if bias == 0 && !trees.is_empty() {
+                String::new()
+            } else {
+                format!("{bias}i64")
+            },
+            range: Bounds::point(bias),
+            cost: 0,
+        };
+        // Check each partial sum in prediction order. Reuse the ordinary
+        // final clamp after all signed corrections have been added.
+        for tree in trees {
+            let term = Self::tree(tree, features)?;
+            sum.product(&format!("({})", term.text), term.range, 1)?;
+            sum.cost += term.cost;
+        }
+        Some(sum)
+    }
+
     fn tree(tree: &Tree, features: &[String]) -> Option<Self> {
         match tree {
             Tree::Leaf(n) => Some(Self {
@@ -434,6 +454,7 @@ impl Model {
                 cost: 0,
             },
             Self::Tree(t) => Sum::tree(t, features)?,
+            Self::Boosted { bias, trees } => Sum::boosted(*bias, trees, features)?,
             Self::Conic(cut) => Sum::conic(cut, features, inputs, prefix, &mut statements)?,
             Self::Radial(cut) => Sum::radial(cut, features, inputs, prefix, &mut statements)?,
             Self::Geometry { coordinates, tree } => {

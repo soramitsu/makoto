@@ -168,6 +168,75 @@ fn config(architecture: Architecture, objective: Objective, max_error: u32) -> C
 }
 
 #[test]
+fn boosted_checks_every_prefix_and_saturates_only_the_result() {
+    let step = |j, left, right| Tree::Split {
+        feature: j,
+        threshold: 1,
+        left: Box::new(Tree::Leaf(left)),
+        right: Box::new(Tree::Leaf(right)),
+    };
+    let names = ["x".to_owned(), "y".to_owned()];
+    let emit = |m: &Model| m.emit(&names, &[BYTE; 2], BYTE, "fit");
+    let model = Model::Boosted {
+        bias: 10,
+        trees: vec![step(0, 0, 300), step(1, 0, -120)],
+    };
+    assert_eq!(model.predict(&[2, 2], BYTE), Some(190));
+    assert_eq!(model.predict(&[0, 2], BYTE), Some(0));
+    assert_eq!(model.predict(&[2, 0], BYTE), Some(255));
+    assert_eq!(model.predict(&[0], BYTE), None);
+    let code = emit(&model).unwrap();
+    assert_eq!(code.statements.matches("let fitraw").count(), 1);
+    assert_eq!(code.statements.matches("if ").count(), 2);
+    assert_eq!(code.cost, 12); // Two splits, two adds and both clamp tests.
+    for (bias, term) in [(i64::MAX, 1), (i64::MIN, -1)] {
+        let unsafe_sum = Model::Boosted {
+            bias,
+            trees: vec![step(0, 0, term), step(0, 0, -term)],
+        };
+        assert_eq!(unsafe_sum.predict(&[2, 0], BYTE), None);
+        assert!(emit(&unsafe_sum).is_none());
+    }
+}
+
+#[test]
+fn size_search_prefers_a_small_additive_model_on_stepped_sensors() {
+    let rows: Vec<_> = (0..256i64)
+        .map(|i| {
+            let x: Vec<i64> = (0..4).map(|j| (i >> (2 * j)) & 3).collect();
+            Sample {
+                y: x.iter().filter(|&&v| v >= 2).count() as i64,
+                x,
+            }
+        })
+        .collect();
+    let result = search(
+        &rows,
+        &[BYTE; 4],
+        BYTE,
+        config(Architecture::Auto, Objective::Size, 0),
+    )
+    .unwrap();
+    let selected = &result.trials[result.ranked[0].trial];
+    assert_eq!(selected.architecture, Architecture::Boosted);
+    assert_eq!(selected.score.unwrap().exact, rows.len());
+    assert!(selected.validation.is_some());
+    assert!(result
+        .trials
+        .iter()
+        .any(|t| t.architecture == Architecture::Tree
+            && t.score.is_some_and(|s| s.max_error == 0)
+            && t.size > selected.size));
+    assert!(
+        result
+            .trials
+            .iter()
+            .any(|t| t.architecture == Architecture::Boosted
+                && t.rejection == Some("duplicate model"))
+    );
+}
+
+#[test]
 fn architecture_and_objective_control_the_integer_predictions() {
     let rows: Vec<_> = (0..256)
         .map(|x| Sample {

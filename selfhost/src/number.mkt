@@ -1,0 +1,133 @@
+use lex::at;
+use lex::digit_value;
+use lex::end;
+use lex::number_end;
+use lex::number_start;
+
+// Parse an explicitly wide word with four base-2^32 digits. Each limb
+// update fits in 36 bits. The last carry must be zero, even when the
+// caller is interested only in the low word. Part 2 asks for the tag.
+pub fn number_half(s: &[u8], p: usize, part: usize) -> u64 {
+    if p >= s.len() || p + 1 >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    let limit: usize = number_end(&s, p);
+    let start: usize = number_start(&s, p);
+    if limit <= start || limit >= s.len() || !at(&s, limit, b"u128") { return 0; }
+    let mut words: [u64; 4] = [0; 4];
+    let mut i: usize = start;
+    while i < limit
+        invariant i <= limit && limit < s.len()
+        decreases limit - i
+    {
+        if s[i] == 95 {
+            if limit - i < 2 { return 0; }
+            i += 1;
+        }
+        let mut carry: u64 = digit_value(s[i]) as u64;
+        let mut k: usize = 0;
+        while k < 4
+            decreases 4 - k
+        {
+            let n: u64 = words[k];
+            if n > 4294967295u64 || carry > 15 { return 0; }
+            let mut x: u64 = 0;
+            if start == p { x = n * 10 + carry; }
+            else if s[p + 1] == 98 { x = n * 2 + carry; }
+            else if s[p + 1] == 111 { x = n * 8 + carry; }
+            else { x = n * 16 + carry; }
+            words[k] = x % 4294967296u64;
+            carry = x / 4294967296u64;
+            k += 1;
+        }
+        if carry != 0 { return 0; }
+        i += 1;
+    }
+    if part == 2 { return 39; }
+    let mut off: usize = 0;
+    if part == 1 { off = 2; }
+    let lo: u64 = words[off];
+    let hi: u64 = words[off + 1];
+    if lo > 4294967295u64 || hi > 4294967295u64 { return 0; }
+    return hi * 4294967296u64 + lo;
+}
+
+// Classification and emission use the same overflow checks. A nonzero
+// type code distinguishes a valid zero literal from malformed input.
+// Makoto defines usize as 64 bits on all supported targets.
+fn number_read(s: &[u8], p: usize, classify: bool) -> u64 {
+    if p >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    if p + 1 == s.len() {
+        if classify { return 9; }
+        return (s[p] - 48) as u64;
+    }
+    let binary: bool = s[p + 1] == 98;
+    let octal: bool = s[p + 1] == 111;
+    let stop: usize = end(&s, p);
+    if stop <= p || stop > s.len() { return 0; }
+    let digits: usize = number_end(&s, p);
+    let start: usize = number_start(&s, p);
+    if digits <= start || digits > stop { return 0; }
+    if digits < stop && at(&s, digits, b"u128") {
+        if classify { return number_half(&s, p, 2); }
+        return 0;
+    }
+    let mut n: u64 = 0;
+    let mut i: usize = start;
+    while i < digits
+        invariant i <= digits && digits <= s.len()
+        decreases digits - i
+    {
+        if s[i] == 95 {
+            if digits - i < 2 { return 0; }
+            i += 1;
+        }
+        let d: u64 = digit_value(s[i]) as u64;
+        // Split the 64-bit limit before multiplying to avoid overflow.
+        if start == p {
+            if d > 9 || n > 1844674407370955161u64 { return 0; }
+            if n == 1844674407370955161u64 && d > 5 { return 0; }
+            n = n * 10 + d;
+        } else if binary {
+            if d > 1 || n > 9223372036854775807u64 { return 0; }
+            n = n * 2 + d;
+        } else if octal {
+            if d > 7 || n > 2305843009213693951u64 { return 0; }
+            n = n * 8 + d;
+        } else {
+            if d > 15 || n > 1152921504606846975u64 { return 0; }
+            n = n * 16 + d;
+        }
+        i = i + 1;
+    }
+    let mut kind: u64 = 9;
+    if digits < stop {
+        if at(&s, digits, b"u8") && n <= 255 {
+            kind = 3;
+        } else if at(&s, digits, b"u16") && n <= 65535 {
+            kind = 27;
+        } else if at(&s, digits, b"u32") && n <= 4294967295u64 {
+            kind = 4;
+        } else if at(&s, digits, b"u64") {
+            kind = 5;
+        // Unary minus may consume exactly one extra unit of magnitude.
+        // Positive occurrences are checked when the expression is typed.
+        } else if at(&s, digits, b"i32") && n <= 2147483648 {
+            kind = 28;
+        } else if at(&s, digits, b"i64") && n <= 9223372036854775808 {
+            kind = 18;
+        } else if at(&s, digits, b"usize") {
+            kind = 6;
+        } else {
+            return 0;
+        }
+    }
+    if classify { return kind; }
+    return n;
+}
+
+pub fn number_type(s: &[u8], p: usize) -> usize {
+    return number_read(&s, p, true) as usize;
+}
+
+pub fn number_value(s: &[u8], p: usize) -> u64 {
+    return number_read(&s, p, false);
+}

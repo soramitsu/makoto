@@ -158,11 +158,35 @@ fn induction_learns_a_single_field_read_on_a_wide_record() {
     let info = report(&out, "tone::exact", "tone::preview");
     let model = &info["model"];
     assert_eq!(model["program"].as_array().unwrap().len(), 1);
+    assert_eq!(model["ranking"], "size");
+    assert!(model["cost_table_digest"].is_null());
+    assert_eq!(model["search"]["fallbacks"], 0);
     let queries = model["additional_queries"].as_u64().unwrap();
     assert_eq!(model["observations"], 512 + queries);
     for key in ["trials", "trees", "graph", "representation"] {
         assert!(model.get(key).is_none(), "{key}");
     }
+
+    let out = tmp.path().join("ranked");
+    success(learn(
+        &pkg,
+        &[SAMPLED, &["--induce", "--ranking", "learned"]].concat(),
+        &out,
+    ));
+    check_reading(&pkg, &out, "induced", "program");
+    let ranked = report(&out, "tone::exact", "tone::preview");
+    let ranked = &ranked["model"];
+    assert_eq!(ranked["ranking"], "learned");
+    let digest = ranked["cost_table_digest"].as_str().unwrap();
+    assert!(digest.starts_with("sha256:"));
+    assert_eq!(digest.len(), 71);
+    assert_eq!(ranked["additional_queries"], queries);
+    assert_eq!(ranked["program"], model["program"]);
+    assert_eq!(ranked["search"], model["search"]);
+    assert_eq!(ranked["search"]["work_limit"], 1 << 24);
+    assert_eq!(ranked["search"]["rounds"], 1);
+    assert_eq!(ranked["search"]["candidates"], 1);
+    assert_eq!(ranked["search"]["peak_classes"], 1);
 }
 
 #[test]

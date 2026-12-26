@@ -1,0 +1,384 @@
+use digest::digest_matches;
+use files::read_file;
+
+// Integrity check for a previously authenticated makoto-linear/4 release.
+// The pin covers the exact Ofuda, including the order of the obligations.
+// This reader does not regenerate goals, replay proofs or rebuild code.
+pub fn bundle_at(s: &[u8], p: usize) -> u8 {
+    if p >= s.len() { return 0; }
+    return s[p];
+}
+
+fn bundle_prefix(s: &[u8], p: usize, text: &[u8]) -> bool {
+    if p > s.len() || text.len() > s.len() - p { return false; }
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if s[p + i] != text[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// A strict subset of canonical JSON. Strings are unescaped printable
+// ASCII, object keys strictly increasing, integers signed 64-bit. No
+// whitespace between tokens. Zero is failure for exclusive end offsets.
+pub fn bundle_string(s: &[u8], start: usize) -> usize {
+    if bundle_at(&s, start) != 34 { return 0; }
+    let mut p: usize = start + 1;
+    while p < s.len()
+        invariant start < p
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if c == 34 { return p + 1; }
+        if c < 32 || c == 92 || c > 126 { return 0; }
+        p += 1;
+    }
+    return 0;
+}
+
+fn bundle_before(s: &[u8], left: usize, right: usize) -> bool {
+    if left >= right || right >= s.len() { return false; }
+    let mut i: usize = left + 1;
+    let mut j: usize = right + 1;
+    while j < s.len() && i < j
+        decreases s.len() - j
+    {
+        if s[j] == 34 { return false; }
+        if s[i] == 34 || s[i] < s[j] { return true; }
+        if s[i] != s[j] { return false; }
+        i += 1;
+        j += 1;
+    }
+    return false;
+}
+
+fn bundle_atom(s: &[u8], start: usize) -> usize {
+    if bundle_at(&s, start) == 34 { return bundle_string(&s, start); }
+    if bundle_prefix(&s, start, b"true") || bundle_prefix(&s, start, b"null") { return start + 4; }
+    if bundle_prefix(&s, start, b"false") { return start + 5; }
+    if start >= s.len() { return 0; }
+    let mut p: usize = start;
+    if bundle_at(&s, p) == 48 { return p + 1; }
+    let mut last: u64 = 7;
+    if bundle_at(&s, p) == 45 {
+        p += 1;
+        last = 8;
+    }
+    if p >= s.len() || s[p] < 49 || s[p] > 57 { return 0; }
+    let mut n: u64 = 0;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        decreases s.len() - p
+    {
+        let digit: u64 = (s[p] - 48) as u64;
+        if n > 922337203685477580u64 || (n == 922337203685477580u64 && digit > last) { return 0; }
+        n = n * 10 + digit;
+        p += 1;
+    }
+    return p;
+}
+
+// Stack entries store the expected closing byte and the last key offset.
+// Reject excessive nesting and repeated keys, including in skipped fields.
+pub fn bundle_end(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return 0; }
+    let mut close: [u64; 64] = [0; 64];
+    let mut previous: [u64; 64] = [0; 64];
+    let mut depth: usize = 0;
+    let mut p: usize = start;
+    let mut key: bool = false;
+    let mut value: bool = true;
+    while p < s.len()
+        invariant start <= p && p <= s.len()
+        invariant depth <= 64
+        invariant !key || depth > 0
+        invariant value || start < p
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if key {
+            let stop: usize = bundle_string(&s, p);
+            if stop <= p || stop >= s.len() || bundle_at(&s, stop) != 58 { return 0; }
+            let prior: usize = previous[depth - 1] as usize;
+            if prior != 0 && !bundle_before(&s, prior, p) { return 0; }
+            previous[depth - 1] = p as u64;
+            p = stop + 1;
+            key = false;
+        } else if value {
+            if c == 91 || c == 123 {
+                if depth >= 64 { return 0; }
+                let terminator: u8 = c + 2;
+                p += 1;
+                if p < s.len() && bundle_at(&s, p) == terminator {
+                    p += 1;
+                    value = false;
+                } else {
+                    close[depth] = terminator as u64;
+                    previous[depth] = 0;
+                    depth += 1;
+                    key = c == 123;
+                }
+            } else {
+                let after: usize = bundle_atom(&s, p);
+                if after <= p || after > s.len() { return 0; }
+                p = after;
+                value = false;
+            }
+        } else {
+            if depth == 0 { return p; }
+            if c == 44 {
+                key = close[depth - 1] == 125;
+                value = true;
+            } else if (c as u64) == close[depth - 1] {
+                depth -= 1;
+            } else { return 0; }
+            p += 1;
+        }
+    }
+    if depth != 0 || value { return 0; }
+    return p;
+}
+
+// Only visit immediate members of a validated object. The end of input
+// denotes a missing member. Keys inside strings or children never match.
+pub fn bundle_field(s: &[u8], object: usize, key: &[u8]) -> usize {
+    if bundle_at(&s, object) != 123 { return s.len(); }
+    let mut p: usize = object + 1;
+    while p < s.len() && s[p] == 34
+        invariant object < p
+        decreases s.len() - p
+    {
+        let stop: usize = bundle_string(&s, p);
+        if stop <= p || stop >= s.len() { return s.len(); }
+        if stop - p >= 2 && stop - p - 2 == key.len() && bundle_prefix(&s, p + 1, &key) { return stop + 1; }
+        let after: usize = bundle_end(&s, stop + 1);
+        if after <= p || bundle_at(&s, after) != 44 { return s.len(); }
+        p = after + 1;
+    }
+    return s.len();
+}
+
+pub fn bundle_is(s: &[u8], at: usize, text: &[u8]) -> bool {
+    return bundle_prefix(&s, at, &text) && bundle_end(&s, at) == at + text.len();
+}
+
+fn bundle_named(s: &[u8], object: usize, key: &[u8]) -> bool {
+    let p: usize = bundle_field(&s, object, &key);
+    let stop: usize = bundle_string(&s, p);
+    return stop > p && stop - p > 2;
+}
+
+fn bundle_count(s: &[u8], start: usize, count: usize) -> bool {
+    if start >= s.len() || s[start] < 48 || s[start] > 57 { return false; }
+    let mut p: usize = start;
+    let mut n: u64 = 0;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        decreases s.len() - p
+    {
+        if n > 922337203685477580u64 { return false; }
+        n = n * 10 + (s[p] - 48) as u64;
+        p += 1;
+    }
+    return n == count as u64;
+}
+
+// Return the offset of the first hex digit, excluding the JSON quote and
+// the sha256: prefix. Validate all digits before constructing any filename.
+pub fn bundle_hex(s: &[u8], at: usize) -> usize {
+    if at > s.len() || !bundle_prefix(&s, at, b"\"sha256:") || s.len() - at < 73 || s[at + 72] != 34 { return 0; }
+    let mut p: usize = at + 8;
+    while p < at + 72
+        decreases at + 72 - p
+    {
+        let c: u8 = s[p];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return 0; }
+        p += 1;
+    }
+    return at + 8;
+}
+
+pub fn bundle_digest(tag: &[u8], data: &[u8], expected: &[u8]) -> bool {
+    if expected.len() != 64 || data.len() > 0x1fffffffffffffff - 64usize || tag.len() > 63 { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let reserved: bool = vec_try_reserve(&mut bytes, tag.len() + 1 + data.len());
+    if !reserved { return false; }
+    vec_extend_from_slice(&mut bytes, &tag);
+    let can_separate: bool = vec_try_reserve(&mut bytes, 1);
+    if !can_separate { return false; }
+    vec_push(&mut bytes, 0);
+    let can_append: bool = vec_try_reserve(&mut bytes, data.len());
+    if !can_append { return false; }
+    vec_extend_from_slice(&mut bytes, &data);
+    return digest_matches(&bytes, &expected);
+}
+
+fn bundle_artifact(s: &[u8], binary: &[u8]) -> bool uses alloc {
+    let artifact: usize = bundle_field(&s, 0, b"artifact");
+    if !bundle_named(&s, artifact, b"name") { return false; }
+    let hash: usize = bundle_hex(&s, bundle_field(&s, artifact, b"digest"));
+    if hash == 0 || !bundle_count(&s, bundle_field(&s, artifact, b"size"), binary.len()) { return false; }
+    return bundle_digest(b"makoto.artifact.v1", &binary, &s[hash..hash + 64]);
+}
+
+// Standard prepared envelopes have seven keys. A component list adds
+// exactly one. Refuse extra fields even under a rehashed outer object.
+fn closed_envelope(s: &[u8], components: bool) -> bool {
+    let mut p: usize = 1;
+    let mut remaining: usize = 7;
+    if components { remaining = 8; }
+    while remaining > 0
+        decreases remaining
+    {
+        let stop: usize = bundle_string(&s, p);
+        if stop == 0 || bundle_at(&s, stop) != 58 { return false; }
+        let end: usize = bundle_end(&s, stop + 1);
+        if end == 0 { return false; }
+        if remaining == 1 { return end < s.len() && end + 1 == s.len() && bundle_at(&s, end) == 125; }
+        if bundle_at(&s, end) != 44 { return false; }
+        p = end + 1;
+        remaining -= 1;
+    }
+    return false;
+}
+
+// Integrity-only subset for the generated arithmetic packages. This
+// recognizes the wire shape and never claims to replay lifted products.
+// bundle_end has already checked canonical syntax and signed JSON bounds.
+fn lifted_weights(s: &[u8], start: usize) -> bool {
+    if bundle_at(&s, start) != 91 { return false; }
+    let mut p: usize = start + 1;
+    let mut branches: usize = 0;
+    while branches < 128
+        decreases 128 - branches
+    {
+        if bundle_at(&s, p) != 91 { return false; }
+        p += 1;
+        let mut count: usize = 0;
+        let mut nonzero: bool = false;
+        while p < s.len() && s[p] != 93
+            decreases s.len() - p
+        {
+            if count >= 224 || s[p] < 48 || s[p] > 57 { return false; }
+            if s[p] != 48 { nonzero = true; }
+            let stop: usize = bundle_atom(&s, p);
+            if stop <= p || stop >= s.len() { return false; }
+            p = stop;
+            if s[p] == 44 { p += 1; }
+            count += 1;
+        }
+        if !nonzero || bundle_at(&s, p) != 93 { return false; }
+        p += 1;
+        if bundle_at(&s, p) == 93 { return true; }
+        if bundle_at(&s, p) != 44 { return false; }
+        p += 1;
+        branches += 1;
+    }
+    return false;
+}
+
+// Evidence contents are still untrusted. Match the pinned object, its
+// envelope and the enclosing obligation, without interpreting the witness.
+fn bundle_evidence(directory: &[u8], hash: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> bool uses fs, alloc {
+    if directory.len() > 4030 || hash.len() != 64 { return false; }
+    let mut path: Vec<u8> = vec_new();
+    let reserved: bool = vec_try_reserve(&mut path, directory.len() + 65);
+    if !reserved { return false; }
+    vec_extend_from_slice(&mut path, &directory);
+    let can_separate: bool = vec_try_reserve(&mut path, 1);
+    if !can_separate { return false; }
+    vec_push(&mut path, 47);
+    let can_append: bool = vec_try_reserve(&mut path, hash.len());
+    if !can_append { return false; }
+    vec_extend_from_slice(&mut path, &hash);
+    let mut bytes: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&path, &mut bytes);
+    if !loaded || bytes.len() == 0 { return false; }
+    if !bundle_digest(b"makoto.evidence.v1", &bytes, &hash) { return false; }
+    if bundle_end(&bytes, 0) != bytes.len() { return false; }
+    if !bundle_is(&bytes, bundle_field(&bytes, 0, b"base"), &base) { return false; }
+    if !bundle_is(&bytes, bundle_field(&bytes, 0, b"goal"), &goal) { return false; }
+    if !bundle_is(&bytes, bundle_field(&bytes, 0, b"id"), &id) { return false; }
+    if !bundle_named(&bytes, 0, b"translation") { return false; }
+    if bundle_at(&bytes, bundle_field(&bytes, 0, b"weights")) != 91 { return false; }
+    let profile: usize = bundle_field(&bytes, 0, b"profile");
+    let lifted: bool = bundle_is(&bytes, bundle_field(&bytes, 0, b"translation"), b"\"lifted_products\"");
+    let product: bool = bundle_is(&bytes, bundle_field(&bytes, 0, b"components"), b"[\"lifted_products\"]");
+    if bundle_is(&bytes, profile, b"\"makoto-linear/4\"") { return !lifted && !product; }
+    if bundle_is(&bytes, profile, b"\"makoto-linear/4-guarded-push/1\"") {
+        return closed_envelope(&bytes, false)
+            && bundle_is(&bytes, bundle_field(&bytes, 0, b"prepared"), b"true")
+            && bundle_is(&bytes, bundle_field(&bytes, 0, b"translation"), b"\"sliced\"")
+            && bundle_is(&bytes, bundle_field(&bytes, 0, b"weights"), b"[[1]]");
+    }
+    if bundle_is(&bytes, profile, b"\"makoto-linear/4-big-integers/1\"") {
+        let nested: bool = product && bundle_is(&bytes, bundle_field(&bytes, 0, b"translation"), b"\"control\"");
+        return (lifted || nested) && closed_envelope(&bytes, nested)
+            && bundle_is(&bytes, bundle_field(&bytes, 0, b"prepared"), b"true")
+            && lifted_weights(&bytes, bundle_field(&bytes, 0, b"weights"));
+    }
+    return bundle_is(&bytes, profile, b"\"makoto-linear/4-closed-constructor/1\"")
+        && closed_envelope(&bytes, false)
+        && bundle_is(&bytes, bundle_field(&bytes, 0, b"prepared"), b"true")
+        && bundle_is(&bytes, bundle_field(&bytes, 0, b"translation"), b"\"contextual\"")
+        && bundle_is(&bytes, bundle_field(&bytes, 0, b"weights"), b"[[1]]");
+}
+
+fn bundle_obligation(s: &[u8], item: usize, directory: &[u8], base: &[u8]) -> bool uses fs, alloc {
+    if !bundle_named(&s, item, b"class") || !bundle_named(&s, item, b"span") { return false; }
+    if !bundle_is(&s, bundle_field(&s, item, b"axioms"), b"[]") { return false; }
+    if !bundle_is(&s, bundle_field(&s, item, b"depends_on"), b"[]") { return false; }
+    if !bundle_is(&s, bundle_field(&s, item, b"status"), b"\"proved\"") { return false; }
+    let id: usize = bundle_field(&s, item, b"id");
+    let stop: usize = bundle_string(&s, id);
+    if stop == 0 || stop - id <= 2 { return false; }
+    let hash: usize = bundle_hex(&s, bundle_field(&s, item, b"evidence"));
+    let goal: usize = bundle_field(&s, item, b"goal");
+    if hash == 0 || bundle_hex(&s, goal) == 0 { return false; }
+    return bundle_evidence(&directory, &s[hash..hash + 64], &base, &s[goal..goal + 73], &s[id..stop]);
+}
+
+fn bundle_goals(s: &[u8], directory: &[u8], base: &[u8]) -> bool uses fs, alloc {
+    let obligations: usize = bundle_field(&s, 0, b"obligations");
+    if bundle_at(&s, obligations) != 91 { return false; }
+    let mut p: usize = obligations + 1;
+    let mut count: usize = 0;
+    while p < s.len() && s[p] != 93
+        invariant count <= p
+        decreases s.len() - p
+    {
+        if !bundle_obligation(&s, p, &directory, &base) { return false; }
+        let stop: usize = bundle_end(&s, p);
+        if stop <= p || stop >= s.len() { return false; }
+        count += 1;
+        p = stop;
+        if s[p] == 44 { p += 1; }
+    }
+    let summary: usize = bundle_field(&s, 0, b"summary");
+    if !bundle_count(&s, bundle_field(&s, summary, b"assumed"), 0) { return false; }
+    if !bundle_count(&s, bundle_field(&s, summary, b"open"), 0) { return false; }
+    if !bundle_count(&s, bundle_field(&s, summary, b"proved"), count) { return false; }
+    return bundle_count(&s, bundle_field(&s, summary, b"total"), count);
+}
+
+// expected is the 64 lowercase hex digits of the Ofuda ID, supplied
+// independently. The directory is read by digest, never by package paths.
+pub fn bundle_check(source: &[u8], expected: &[u8], binary: &[u8], directory: &[u8]) -> bool {
+    if source.len() == 0 || expected.len() != 64 || directory.len() == 0 || directory.len() > 4030 { return false; }
+    if !bundle_digest(b"makoto.ofuda.v1", &source, &expected) { return false; }
+    if bundle_end(&source, 0) != source.len() { return false; }
+    let version: usize = bundle_field(&source, 0, b"ofuda");
+    if !bundle_count(&source, version, 1) && !bundle_count(&source, version, 2) && !bundle_count(&source, version, 3) {
+        return false;
+    }
+    if !bundle_is(&source, bundle_field(&source, 0, b"assumptions"), b"[]") { return false; }
+    let policy: usize = bundle_field(&source, 0, b"package_policy");
+    if !bundle_is(&source, bundle_field(&source, policy, b"verdict"), b"\"pass\"") { return false; }
+    let toolchain: usize = bundle_field(&source, 0, b"toolchain");
+    if !bundle_is(&source, bundle_field(&source, toolchain, b"saniwa_profile"), b"\"makoto-linear/4\"") { return false; }
+    if !bundle_artifact(&source, &binary) { return false; }
+    let base: usize = bundle_field(&source, 0, b"base");
+    if bundle_hex(&source, base) == 0 { return false; }
+    return bundle_goals(&source, &directory, &source[base..base + 73]);
+}

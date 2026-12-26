@@ -1,0 +1,201 @@
+mod binding;
+mod claim;
+mod logic;
+mod reduce;
+mod statement;
+mod variant;
+mod witness;
+mod inventory;
+mod bundle;
+mod digest;
+mod files;
+mod lex;
+
+use binding::bind_statements;
+use binding::statement_stop;
+use claim::establish_statement;
+use inventory::inventory_check;
+use bundle::bundle_check;
+use files::bytes_equal;
+use files::argument;
+use files::argument_absent;
+use files::read_file;
+use statement::read_statements;
+
+// Read the existing syntax observer stream one field at a time. Only the
+// definitions, ordered ids and literal statements enter the output. These
+// bytes have no authority until bound to an independently pinned Ofuda.
+fn observer_byte() -> usize uses io {
+    match read_byte() {
+        Some(byte) => { return byte as usize; }
+        None => { return 256; }
+    }
+}
+
+fn observer_expect(text: &[u8]) -> bool uses io {
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if observer_byte() != text[i] as usize { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// In the supported profile the only escaped character is LF. A record
+// cannot contain its NUL terminator. Reject partial strings and raw controls.
+fn observer_string(out: &mut Vec<u8>, limit: usize) -> bool uses io, alloc {
+    if limit > 262143 || observer_byte() != 34 { return false; }
+    // One extra byte for the closing quote.
+    let mut left: usize = limit + 1;
+    while left > 0
+        decreases left
+    {
+        let mut c: usize = observer_byte();
+        if c < 32 || c > 255 || out.len() >= 67108864 { return false; }
+        let ok: bool = vec_try_reserve(&mut out, 1);
+        if !ok { return false; }
+        if c == 34 { vec_push(&mut out, 0); return true; }
+        if c == 92 {
+            if observer_byte() != 110 { return false; }
+            c = 10;
+        }
+        vec_push(&mut out, c as u8);
+        left -= 1;
+    }
+    return false;
+}
+
+// Skip the observer's raw syntax and binder arrays. Never evaluate those
+// fields, accept terms supplied there or read a verdict from the observer.
+fn observer_skip_array() -> bool uses io {
+    if observer_byte() != 91 { return false; }
+    let mut depth: usize = 1;
+    let mut left: usize = 16777216;
+    let mut quoted: bool = false;
+    while left > 0
+        invariant depth > 0
+        decreases left
+    {
+        let c: usize = observer_byte();
+        if c > 255 || c < 32 { return false; }
+        if c == 34 { quoted = !quoted; }
+        else if quoted {
+            if c == 92 {
+                let escaped: usize = observer_byte();
+                if escaped != 110 && escaped != 92 && escaped != 34 { return false; }
+            }
+        } else if c == 91 {
+            if depth >= 1024 { return false; }
+            depth += 1;
+        } else if c == 93 {
+            depth -= 1;
+            if depth == 0 { return true; }
+        } else if c != 44 && c != 45 && (c < 48 || c > 57) { return false; }
+        left -= 1;
+    }
+    return false;
+}
+
+fn extract_statements(out: &mut Vec<u8>) -> bool uses alloc, io {
+    if !observer_expect(b"{\"definitions\":") { return false; }
+    let defs: bool = observer_string(&mut out, 65535);
+    if !defs || !observer_expect(b",\"goals\":[") { return false; }
+    let mut count: usize = 0;
+    while count < 65536
+        decreases 65536usize - count
+    {
+        if observer_byte() != 91 { return false; }
+        let id: bool = observer_string(&mut out, 65535);
+        if !id { return false; }
+        let mut i: usize = 0;
+        while i < 3
+            decreases 3usize - i
+        {
+            if observer_byte() != 44 || !observer_skip_array() { return false; }
+            i += 1;
+        }
+        if observer_byte() != 44 { return false; }
+        let statement: bool = observer_string(&mut out, 262143);
+        if !statement || observer_byte() != 44 || !observer_skip_array() || observer_byte() != 93 { return false; }
+        let sep: usize = observer_byte();
+        if sep == 93 { return observer_byte() == 125 && observer_byte() == 256; }
+        if sep != 44 { return false; }
+        count += 1;
+    }
+    return false;
+}
+
+// A strict second check. No direct graph, supplied matrix, witness selector
+// or producer is available to establish_statement. Even one unsupported
+// statement makes this command fail. No partial success is published.
+fn check_all(s: &[u8], statements: &[u8]) -> usize uses io, alloc {
+    let mut p: usize = bind_statements(&s, &statements);
+    if p >= statements.len() { return 0; }
+    let mut count: usize = 0;
+    while p < statements.len()
+        invariant count <= p
+        decreases statements.len() - p
+    {
+        let id: usize = statement_stop(&statements, p);
+        if id < p || id >= statements.len() { return 0; }
+        let end: usize = statement_stop(&statements, id + 1);
+        if end <= id || end >= statements.len() { return 0; }
+        if !establish_statement(&statements[id + 1..end]) {
+            eprint_bytes(b"Unestablished statement ");
+            eprint_bytes(&statements[p..id]);
+            eprint_bytes(b"\n");
+            return 0;
+        }
+        count += 1;
+        p = end + 1;
+    }
+    return count;
+}
+
+fn claims_file(i: usize, out: &mut Vec<u8>) -> bool uses env, fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let has: bool = argument(i, &mut path);
+    if !has { return false; }
+    if i == 7 { return read_statements(&path, &mut out); }
+    let ok: bool = read_file(&path, &mut out);
+    return ok;
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode: Vec<u8> = vec_new();
+    let mut statements: Vec<u8> = vec_new();
+    let has: bool = argument(1, &mut mode);
+    if has && bytes_equal(&mode, b"extract") && argument_absent(2) {
+        let extracted: bool = extract_statements(&mut statements);
+        if !extracted { eprint_bytes(b"Unsupported statement export.\n"); return 1; }
+        print_bytes(&statements);
+        return 0;
+    }
+    if !has || !bytes_equal(&mode, b"verify") || argument_absent(7) || !argument_absent(8) {
+        eprint_bytes(b"usage: makoto-claims extract < SYNTAX_JSON | verify OFUDA OFUDA_ID_HEX ARTIFACT EVIDENCE_DIR PACKAGE STATEMENTS\n");
+        return 2;
+    }
+    let mut s: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut artifact: Vec<u8> = vec_new();
+    let mut dir: Vec<u8> = vec_new();
+    let mut package: Vec<u8> = vec_new();
+    let a: bool = claims_file(2, &mut s);
+    let b: bool = argument(3, &mut pin);
+    let c: bool = claims_file(4, &mut artifact);
+    let d: bool = argument(5, &mut dir);
+    let e: bool = argument(6, &mut package);
+    let f: bool = claims_file(7, &mut statements);
+    if !a || !b || !c || !d || !e || !f || !bundle_check(&s, &pin, &artifact, &dir)
+        || !inventory_check(&s, &package) {
+        eprint_bytes(b"Release integrity or source inventory mismatch.\n");
+        return 1;
+    }
+    let count: usize = check_all(&s, &statements);
+    if count == 0 { eprint_bytes(b"Statement binding or independent proof failed.\n"); return 1; }
+    print_uint(count as u64);
+    print_str(" pinned statements independently established. Source translation remains trusted.\n");
+    return 0;
+}

@@ -1,0 +1,322 @@
+use lex::at;
+use lex::end;
+use lex::next;
+use lex::skip;
+use lex::ident;
+use lex::valid_source;
+use tokens::boundary;
+use tokens::opener;
+use tokens::closing;
+
+// Translate boolean guards that contain mutable calls to statements.
+// Input is one valid seed module. On a nonzero exit discard all stdout.
+// Handle if, while and boolean returns. Mutable calls are supported as the
+// first operand of a comparison, or alone, with an optional leading !.
+// Other statements are copied. Always compile the generated module again.
+fn fresh(s: &[u8]) -> bool {
+    let mut p: usize = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s.len() - p >= 6 && s[p] == 95 && s[p+1] == 95 && s[p+2] == 109
+            && s[p+3] == 107 && s[p+4] == 99 && s[p+5] == 95 { return false; }
+        let after: usize = next(&s, p);
+        if after <= p { return false; }
+        p = after;
+    }
+    return true;
+}
+
+fn has_loan(s: &[u8], first: usize, stop: usize) -> bool {
+    let mut p: usize = first;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        let after: usize = next(&s, p);
+        if at(&s, p, b"&") && at(&s, after, b"mut") { return true; }
+        if after <= p { return false; }
+        p = after;
+    }
+    return false;
+}
+
+fn split_bool(s: &[u8], first: usize, stop: usize) -> usize {
+    let mut p: usize = first;
+    let mut disjunction: usize = stop;
+    let mut conjunction: usize = stop;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b"||") { disjunction = p; }
+        if at(&s, p, b"&&") { conjunction = p; }
+        let mut last: usize = p;
+        if opener(&s, p) { last = closing(&s, p); }
+        let after: usize = next(&s, last);
+        if after <= p { return stop; }
+        p = after;
+    }
+    if disjunction < stop { return disjunction; }
+    return conjunction;
+}
+
+// Leave trailing line comments outside the generated assignment, since the
+// generated semicolon has to precede a comment on the same source line.
+fn leaf_end(s: &[u8], first: usize, stop: usize) -> usize {
+    let mut p: usize = first;
+    let mut last: usize = first;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        last = end(&s, p);
+        let after: usize = next(&s, p);
+        if after <= p || after > stop || last <= p || last > stop { return first; }
+        p = after;
+    }
+    return last;
+}
+
+fn boolean_return(s: &[u8], first: usize, stop: usize) -> bool {
+    if at(&s, first, b"!") || split_bool(&s, first, stop) < stop { return true; }
+    let mut close: usize = first;
+    if !at(&s, first, b"(") { close = next(&s, first); }
+    if !at(&s, close, b"(") { return false; }
+    let op: usize = next(&s, closing(&s, close));
+    if op >= stop { return false; }
+    return at(&s, op, b"==") || at(&s, op, b"!=") || at(&s, op, b"<")
+        || at(&s, op, b">") || at(&s, op, b">=") || at(&s, op, b"<=");
+}
+
+fn nested_loan(s: &[u8], first: usize, stop: usize) -> bool {
+    let mut p: usize = first;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        let mut last: usize = p;
+        if opener(&s, p) {
+            last = closing(&s, p);
+            if last >= stop || has_loan(&s, p, last) { return true; }
+        }
+        let after: usize = next(&s, last);
+        if after <= p { return true; }
+        p = after;
+    }
+    return false;
+}
+
+fn pad(s: &[u8], pos: usize) -> usize {
+    let mut start: usize = pos;
+    while start > 0 && start <= s.len() && s[start - 1] != 10
+        decreases start
+    { start -= 1; }
+    let mut endpos: usize = start;
+    while endpos < s.len() && s[endpos] == 32
+        decreases s.len() - endpos
+    { endpos += 1; }
+    if endpos < start || endpos - start > 1024 { return 0; }
+    return endpos - start;
+}
+
+fn line(n: usize) uses io {
+    println();
+    let mut i: usize = n;
+    while i > 0
+        decreases i
+    {
+        print_str(" ");
+        i -= 1;
+    }
+}
+
+fn local_name(key: usize) uses io {
+    print_str("__mkc_test_");
+    print_uint(key as u64);
+}
+
+fn call_name(key: usize, repeated: bool) uses io {
+    print_str("__mkc_call_");
+    if repeated { print_str("again_"); }
+    print_uint(key as u64);
+}
+
+// Operands execute left to right. Evaluate the right side of a conjunction
+// only after success, and the right side of a disjunction only after failure.
+fn lower_bool(s: &[u8], first: usize, stop: usize, key: usize, n: usize, repeated: bool, fuel: usize) -> bool
+{
+    if fuel == 0 || first >= stop || stop > s.len() || n > 4096 { return false; }
+    if at(&s, first, b"(") {
+        let close: usize = closing(&s, first);
+        if next(&s, close) == stop {
+            return lower_bool(&s, next(&s, first), close, key, n, repeated, fuel - 1);
+        }
+    }
+    let op: usize = split_bool(&s, first, stop);
+    if op < stop {
+        if !lower_bool(&s, first, op, key, n, repeated, fuel - 1) { return false; }
+        line(n);
+        print_str("if ");
+        if at(&s, op, b"||") { print_str("!"); }
+        local_name(key);
+        print_str(" {");
+        line(n + 4);
+        if !lower_bool(&s, next(&s, op), stop, key, n + 4, repeated, fuel - 1) { return false; }
+        line(n);
+        print_str("}");
+        return true;
+    }
+    let last: usize = leaf_end(&s, first, stop);
+    if last <= first || last > s.len() { return false; }
+    if !has_loan(&s, first, stop) {
+        local_name(key);
+        print_str(" = ");
+        print_bytes(&s[first..last]);
+        print_str(";");
+        return true;
+    }
+    let mut call: usize = first;
+    if at(&s, first, b"!") { call = next(&s, first); }
+    let open: usize = next(&s, call);
+    if at(&s, call, b"(") && call > first {
+        let finish: usize = closing(&s, call);
+        if next(&s, finish) != stop { return false; }
+        if !lower_bool(&s, open, finish, key, n, repeated, fuel - 1) { return false; }
+        line(n);
+        local_name(key);
+        print_str(" = !");
+        local_name(key);
+        print_str(";");
+        return true;
+    }
+    if !ident(&s, call) || !at(&s, open, b"(") { return false; }
+    let close: usize = closing(&s, open);
+    if call >= close || close >= last || has_loan(&s, next(&s, close), stop) { return false; }
+    if nested_loan(&s, next(&s, open), close) { return false; }
+    if call == first && next(&s, close) == stop {
+        local_name(key);
+        print_str(" = ");
+        print_bytes(&s[call..last]);
+        print_str(";");
+        return true;
+    }
+    print_str("let ");
+    call_name(call, repeated);
+    print_str(" = ");
+    print_bytes(&s[call..close + 1]);
+    print_str(";");
+    line(n);
+    local_name(key);
+    print_str(" = ");
+    if call != first { print_str("!"); }
+    call_name(call, repeated);
+    print_bytes(&s[close + 1..last]);
+    print_str(";");
+    return true;
+}
+
+// Find the end of an entire if/else-if chain. A lifted else-if must
+// remain inside the preceding else arm, including its own final else.
+fn chain_close(s: &[u8], first: usize) -> usize {
+    let mut p: usize = first;
+    while p < s.len() && at(&s, p, b"if")
+        decreases s.len() - p
+    {
+        let body: usize = boundary(&s, next(&s, p), s.len());
+        let close: usize = closing(&s, body);
+        if close >= s.len() { return s.len(); }
+        let alt: usize = next(&s, close);
+        if !at(&s, alt, b"else") { return close; }
+        let arm: usize = next(&s, alt);
+        if at(&s, arm, b"{") { return closing(&s, arm); }
+        if arm <= p { return s.len(); }
+        p = arm;
+    }
+    return s.len();
+}
+
+pub fn rewrite(s: &[u8]) -> bool {
+    if s.len() > 1048576 { return false; }
+    if s.len() == 0 { return true; }
+    if !valid_source(&s) || !fresh(&s) { return false; }
+    let mut ends: [u64; 256] = [0; 256];
+    let mut loops: [u64; 256] = [0; 256];
+    let mut height: usize = 0;
+    let mut saved: usize = 0;
+    let mut p: usize = skip(&s, 0);
+    let mut alt: bool = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if saved > p || height > 256 { return false; }
+        let mut after: usize = next(&s, p);
+        let test: bool = at(&s, p, b"if");
+        let looped: bool = at(&s, p, b"while");
+        let tail: bool = at(&s, p, b"return");
+        if test || looped || tail {
+            let stop: usize = boundary(&s, after, s.len());
+            if stop < s.len() && has_loan(&s, after, stop) && (!tail || boolean_return(&s, after, stop)) {
+                let mut n: usize = pad(&s, p);
+                print_bytes(&s[saved..p]);
+                if height >= 256 || n > 1024 { return false; }
+                if test && alt {
+                    let close: usize = chain_close(&s, p);
+                    if close >= s.len() { return false; }
+                    ends[height] = close as u64;
+                    loops[height] = 0;
+                    height += 1;
+                    print_str("{");
+                    n += 4;
+                    line(n);
+                } else if looped {
+                    let mut body: usize = stop;
+                    while body < s.len() && !at(&s, body, b"{")
+                        decreases s.len() - body
+                    {
+                        let step: usize = next(&s, body);
+                        if step <= body { return false; }
+                        body = step;
+                    }
+                    let close: usize = closing(&s, body);
+                    if close >= s.len() || p == 0 { return false; }
+                    ends[height] = close as u64;
+                    loops[height] = p as u64;
+                    height += 1;
+                }
+                print_str("let mut ");
+                local_name(p);
+                print_str(": bool = false;");
+                line(n);
+                if !lower_bool(&s, after, stop, p, n, false, 128) { return false; }
+                line(n);
+                if test { print_str("if "); }
+                else if tail { print_str("return "); }
+                else { print_str("while "); }
+                local_name(p);
+                if !tail { print_str(" "); }
+                saved = stop;
+                after = stop;
+            }
+        } else if at(&s, p, b"}") && height > 0 && ends[height - 1] == p as u64 {
+            print_bytes(&s[saved..p]);
+            while height > 0 && height <= 256 && ends[height - 1] == p as u64
+                decreases height
+            {
+                height -= 1;
+                let head: usize = loops[height] as usize;
+                if head != 0 {
+                    let start: usize = next(&s, head);
+                    let stop: usize = boundary(&s, start, s.len());
+                    if !lower_bool(&s, start, stop, head, pad(&s, p), true, 128) { return false; }
+                    line(pad(&s, p));
+                } else { print_str("} "); }
+            }
+            print_str("}");
+            saved = end(&s, p);
+        }
+        alt = at(&s, p, b"else");
+        if after <= p { return false; }
+        p = after;
+    }
+    if height != 0 || saved > s.len() { return false; }
+    print_bytes(&s[saved..s.len()]);
+    return true;
+}
+

@@ -1,0 +1,130 @@
+// Offline check of the reviewed export-sources.toml format. No URL is
+// opened. The input is a trusted pin list and an immutable staging tree.
+use files::append_bytes;
+use files::bytes_equal;
+use files::read_file;
+use tree::tree_digest;
+
+fn at_bytes(s: &[u8], p: usize, part: &[u8]) -> bool {
+    if p > s.len() || part.len() > s.len() - p { return false; }
+    return bytes_equal(&s[p..p + part.len()], &part);
+}
+
+fn line_end(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 10 { return p; }
+        p += 1;
+    }
+    return s.len();
+}
+
+fn component_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 64 || s[0] < 97 || s[0] > 122 { return false; }
+    let mut i: usize = 1;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if (c < 97 || c > 122) && (c < 48 || c > 57) && c != 95 && c != 45 { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn increasing(a: &[u8], b: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    return a.len() < b.len();
+}
+
+fn revision_line(line: &[u8]) -> bool {
+    if line.len() != 53 || !at_bytes(&line, 0, b"revision = \"") || line[52] != 34 { return false; }
+    let mut i: usize = 12;
+    while i < 52 && i < line.len()
+        decreases 52 - i
+    {
+        let c: u8 = line[i];
+        if (c < 48 || c > 57) && (c < 97 || c > 102) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn url_line(line: &[u8]) -> bool {
+    if line.len() < 42 || !at_bytes(&line, 0, b"url = \"https://github.com/soramitsu/") { return false; }
+    let last: usize = line.len() - 5;
+    if !at_bytes(&line, last, b".git\"") { return false; }
+    let mut p: usize = 36;
+    while p < last && p < line.len()
+        decreases line.len() - p
+    {
+        let c: u8 = line[p];
+        if (c < 97 || c > 122) && (c < 65 || c > 90) && (c < 48 || c > 57)
+            && c != 95 && c != 45 && c != 46 { return false; }
+        p += 1;
+    }
+    return true;
+}
+
+fn verify_entry(root: &[u8], name: &[u8], line: &[u8]) -> bool uses fs, alloc {
+    if line.len() != 75 || !at_bytes(&line, 0, b"sha256 = \"") || line[74] != 34 { return false; }
+    let mut path: Vec<u8> = vec_new();
+    let base: bool = append_bytes(&mut path, &root);
+    let slash: bool = append_bytes(&mut path, b"/");
+    let item: bool = append_bytes(&mut path, &name);
+    if !base || !slash || !item { return false; }
+    let mut digest: Vec<u8> = vec_new();
+    let hashed: bool = tree_digest(&path, &mut digest);
+    return hashed && bytes_equal(&digest, &line[10..74]);
+}
+
+// Accept exactly one URL, Git revision and complete tree digest per
+// library. Ascending unique names make duplicate and reordered pins fail.
+pub fn verify_catalog(root: &[u8], path: &[u8]) -> usize {
+    if root.len() == 0 || path.len() == 0 { return 0; }
+    let mut src: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&path, &mut src);
+    if !loaded || src.len() > 1048576 { return 0; }
+    let mut start: usize = 0;
+    let mut stop: usize = 0;
+    let mut p: usize = 0;
+    let mut count: usize = 0;
+    while p < src.len()
+        decreases src.len() - p
+    {
+        let end: usize = line_end(&src, p);
+        if end < p || end >= src.len() { return 0; }
+        if end == p || src[p] == 35 {
+            p = end + 1;
+        } else {
+            if end - p < 13 || !at_bytes(&src, p, b"[libraries.") || src[end - 1] != 93 { return 0; }
+            let name: usize = p + 11;
+            let last: usize = end - 1;
+            if name >= last || last > src.len() || !component_name(&src[name..last]) { return 0; }
+            if start > stop || stop > src.len() || !increasing(&src[start..stop], &src[name..last]) { return 0; }
+            let url: usize = end + 1;
+            let u: usize = line_end(&src, url);
+            if u < url || u >= src.len() || !url_line(&src[url..u]) { return 0; }
+            let rev: usize = u + 1;
+            let v: usize = line_end(&src, rev);
+            if v < rev || v >= src.len() || !revision_line(&src[rev..v]) { return 0; }
+            let sha: usize = v + 1;
+            let w: usize = line_end(&src, sha);
+            if w < sha || w >= src.len() || count >= 1024 { return 0; }
+            if !verify_entry(&root, &src[name..last], &src[sha..w]) { return 0; }
+            start = name;
+            stop = last;
+            count += 1;
+            p = w + 1;
+        }
+    }
+    return count;
+}

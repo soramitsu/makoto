@@ -1,0 +1,158 @@
+use symbols::loan_target;
+use emit::emit_type;
+use emit::variable;
+use number::number_value;
+use lex::at;
+use lex::same_token;
+use symbols::after_type;
+use symbols::body_start;
+use symbols::type_code;
+use lex::next;
+use scan::infer;
+use symbols::array_len;
+use symbols::has_alloc;
+use symbols::lookup;
+use symbols::param_annotation;
+use tokens::boundary;
+use tokens::snapshot_end;
+use tokens::closing;
+
+// Body invariants refer to function-entry state, including when the
+// function has already mutated the slice before it reaches the loop.
+// Wrapper postconditions have a separate scope and lifetime.
+fn needs_prior(s: &[u8], name: usize, start: usize, whole: bool) -> bool {
+    let stop: usize = snapshot_end(&s, start);
+    let mut p: usize = start;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        let step: usize = next(&s, p);
+        if step <= p { return false; }
+        if at(&s, p, b"old") && at(&s, step, b"(") {
+            let arg: usize = next(&s, step);
+            if same_token(&s, arg, name) && (whole || at(&s, next(&s, next(&s, arg)), b"[")) { return true; }
+        }
+        p = step;
+    }
+    return false;
+}
+
+// Copy a mutable view only when a contract reads its old contents.
+// An immutable view is already a stable snapshot for the call.
+pub fn preserve(s: &[u8], owner: usize, start: usize, capture: bool) {
+    let mut p: usize = next(&s, next(&s, owner));
+    while p < s.len() && !at(&s, p, b")")
+        decreases s.len() - p
+    {
+        let ann: usize = param_annotation(&s, p);
+        let kind: usize = type_code(&s, ann);
+        // Record arrays use inline storage. A fresh snapshot in both
+        // wrapper and body preserves the call-entry projections.
+        if capture && loan_target(kind) != 0 {
+            emit_type(loan_target(kind));
+            print_str("prior_");
+            variable(&s, p);
+            print_str(" = *");
+            variable(&s, p);
+            print_str(";\n");
+        }
+        if (kind == 21 || kind == 17 || kind == 31 || kind == 14 || kind == 33 || kind == 37) && needs_prior(&s, p, start, kind != 21) {
+            if capture {
+                if kind == 14 || kind == 33 || kind == 37 { print_str("m_words prior_"); }
+                else if kind == 21 { print_str("m_u32s prior_"); } else { print_str("m_slice prior_"); }
+                variable(&s, p);
+                if kind == 14 || kind == 33 || kind == 37 { print_str(" = saved64(WORDS("); }
+                else if kind == 21 { print_str(" = save32(U32S("); } else { print_str(" = saved_bytes(BYTES("); }
+                variable(&s, p);
+                print_str("));\n");
+            } else {
+                print_str("free((void *)prior_");
+                variable(&s, p);
+                print_str(".data);\n");
+            }
+        }
+        let mut step: usize = after_type(&s, ann);
+        if at(&s, step, b",") { step = next(&s, step); }
+        if step <= p { return; }
+        p = step;
+    }
+}
+
+// References are call-scoped. A vector local is fresh or comes from a
+// function return. A terminal move leaves an empty owner for this cleanup.
+pub fn release(catalog: &[u64], s: &[u8], owner: usize, start: usize, stop: usize) {
+    if start == body_start(&s, owner) { preserve(&s, owner, start, false); }
+    let vectors: bool = has_alloc(&catalog, &s, owner);
+    let mut p: usize = start;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b"ghost") && at(&s, next(&s, p), b"let") {
+            let snapshot: usize = next(&s, next(&s, p));
+            if lookup(&s, owner, stop, snapshot) == snapshot {
+                print_str("free((void *)");
+                variable(&s, snapshot);
+                print_str(".data);\n");
+            }
+        }
+        if vectors && at(&s, p, b"let") {
+            let mut name: usize = next(&s, p);
+            if at(&s, name, b"mut") { name = next(&s, name); }
+            let typed: bool = at(&s, next(&s, name), b":");
+            let owned: bool = (typed && at(&s, param_annotation(&s, name), b"Vec"))
+                || (!typed && infer(&catalog, &s, owner, name, 128) == 15);
+            if owned && lookup(&s, owner, stop, name) == name {
+                print_str("free(");
+                variable(&s, name);
+                print_str(".data);\n");
+            }
+        }
+        let after: usize = next(&s, p);
+        if after <= p { return; }
+        p = after;
+    }
+}
+
+pub fn vector_local(catalog: &[u64], s: &[u8], owner: usize, name: usize, init: usize, stop: usize) -> bool {
+    if init >= stop || stop > s.len() { return false; }
+    if !has_alloc(&catalog, &s, owner) || !at(&s, init, b"vec_new") { return false; }
+    let paren: usize = next(&s, init);
+    let close: usize = next(&s, paren);
+    if !at(&s, paren, b"(") || !at(&s, close, b")") || next(&s, close) != stop { return false; }
+    print_str("m_vec ");
+    variable(&s, name);
+    print_str(" = {0};\n");
+    return true;
+}
+
+pub fn byte_view(s: &[u8], name: usize, t: usize) {
+    if t == 16 { print_str("view(*"); }
+    if t == 15 { print_str("view("); }
+    if t == 17 || t == 31 { print_str("BYTES("); }
+    variable(&s, name);
+    if t == 15 || t == 16 || t == 17 || t == 31 { print_str(")"); }
+}
+
+// An inferred array has one word per initializer. Explicit lengths are
+// read from the checked annotation, including fixed reference parameters.
+pub fn fixed_length(s: &[u8], owner: usize, name: usize) -> u64 {
+    let decl: usize = lookup(&s, owner, name, name);
+    let first: usize = param_annotation(&s, decl);
+    if at(&s, next(&s, decl), b":") { return array_len(&s, first); }
+    let mut p: usize = next(&s, first);
+    let stop: usize = closing(&s, first);
+    if at(&s, next(&s, p), b";") {
+        let size: u64 = number_value(&s, next(&s, next(&s, p)));
+        if size > 65535 { return 65536; }
+        return size;
+    }
+    let mut count: u64 = 0;
+    while p < stop && count < 65536
+        invariant count <= 65536
+        decreases 65536 - count
+    {
+        count = count + 1;
+        p = next(&s, boundary(&s, p, stop));
+    }
+    return count;
+}

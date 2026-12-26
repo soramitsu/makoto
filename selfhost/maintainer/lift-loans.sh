@@ -1,0 +1,67 @@
+#!/bin/sh
+# Build and test the Makoto source transformer. Example invocation
+#   sh selfhost/maintainer/lift-loans.sh target/selfhost/makoto-seed target/lift
+#   target/lift/lift-loans < selfhost/tools/records.mkt > target/lift/records.mkt
+# Require success before using stdout. The transformer targets if and while
+# guards and compound boolean returns in the seed dialect. Compile its output
+# in the original package. Other syntax and recursive calls are unchanged.
+set -eu
+if [ "$#" != 2 ]; then
+    echo "usage: $0 MAKOTO_SEED NEW_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+seed=$(command -v "$1")
+out=$2
+here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+data=$here/maintainer/lift-loans
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+pkg=$out/transformer
+mkdir "$pkg" "$pkg/src"
+cp "$data/main.mkt" "$data/rewriter.mkt" "$data/rewriter.spec.mkt" "$pkg/src/"
+cp "$data"/Kamotsu.toml "$data"/Kotowari.toml "$pkg/"
+for name in tokens lex; do
+    cp "$here/src/$name.mkt" "$here/src/$name.spec.mkt" "$pkg/src/"
+done
+compile() {
+    "$seed" < "$1" > "$2.c"
+    "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$2.c" -o "$2"
+}
+sh "$here/input.sh" "$pkg/src" rewriter tokens lex > "$out/transformer.mkt"
+compile "$out/transformer.mkt" "$out/lift-loans"
+
+# A skipped call prints 0. A second evaluation or reordered operand changes
+# the trace. Loop tests include the final short-circuited guard.
+compile "$data/control.mkt" "$out/original"
+"$out/lift-loans" < "$data/control.mkt" > "$out/generated.mkt"
+compile "$out/generated.mkt" "$out/generated"
+printf '1234567889' > "$out/expected"
+"$out/original" > "$out/before"
+"$out/generated" > "$out/after"
+cmp "$out/expected" "$out/before"
+cmp "$out/expected" "$out/after"
+for statement in 'let __mkc_call_1: bool = true;' 'if a(f(&mut x)) {}'; do
+    printf 'fn main() { %s }\n' "$statement" > "$out/rejected.mkt"
+    status=0
+    "$out/lift-loans" < "$out/rejected.mkt" > "$out/discarded" || status=$?
+    [ "$status" = 1 ] || { echo 'Expected a clean refusal' >&2; exit 1; }
+done
+echo "Passed short-circuit and rejection controls for $out/lift-loans"
+if [ -n "${KAMOTSU:-}" ]; then
+    # The original fixture exercises the E0655 diagnostic. Keep both
+    # packages for inspection and check every generated safety obligation.
+    for case_name in before-check after-check; do
+        mkdir "$out/$case_name" "$out/$case_name/src"
+        cp "$pkg"/*.toml "$out/$case_name/"
+    done
+    cp "$data/control.mkt" "$out/before-check/src/main.mkt"
+    cp "$out/generated.mkt" "$out/after-check/src/main.mkt"
+    if "$KAMOTSU" --package "$out/before-check" check > "$out/before.log" 2>&1; then
+        echo 'Expected the original mutable call positions to be refused.' >&2
+        exit 1
+    fi
+    grep -F 'error[E0655]' "$out/before.log" > /dev/null
+    "$KAMOTSU" --package "$out/after-check" check
+    "$KAMOTSU" --package "$pkg" proof-coverage --report "$out/coverage.json"
+    "$KAMOTSU" --package "$pkg" test --native
+fi

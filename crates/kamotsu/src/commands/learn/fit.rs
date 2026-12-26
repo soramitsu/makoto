@@ -171,7 +171,7 @@ impl Fit {
             let model = if options.learn_memory {
                 Wide::memory(p, teacher, target, *n)?
             } else if options.induce {
-                Wide::induce(p, teacher, target, *n)?
+                Wide::induce(p, teacher, target, *n, options.learned_ranking)?
             } else if options.learn_representation {
                 Wide::representation(p, teacher, target, *n)?
             } else {

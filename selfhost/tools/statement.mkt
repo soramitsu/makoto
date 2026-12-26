@@ -1,0 +1,874 @@
+use files::bytes_equal;
+use witness::witness_unsigned;
+
+// A parser for a small fully parenthesized fragment of the original Ukehi
+// statement. The only bound Prop variables are hypothesis names. They
+// cannot occur as terms. Grammar extensions must preserve that separation.
+//
+// A node occupies six words [operation,a,b,c,sort,hypothesis]. Its index
+// is a word offset and zero denotes failure. Sorts 1,2,3,4 are Int, Bool,
+// List Int and Prop. Sorts 5 and 6 are Vec Int and Option Int. Sort 7
+// is the internal pair of splice arguments. Header words are the next node offset,
+// byte cursor, end of outer variables, conclusion and active w0 flag.
+fn at_byte(s: &[u8], p: usize) -> u8 {
+    if p < s.len() { return s[p]; }
+    return 0;
+}
+
+fn starts(s: &[u8], p: usize, token: &[u8]) -> bool {
+    return p <= s.len() && token.len() <= s.len() - p
+        && bytes_equal(&s[p..p + token.len()], &token);
+}
+
+fn take_token(s: &[u8], a: &mut [u64; 65535], token: &[u8]) -> bool {
+    let p: usize = a[1] as usize;
+    if !starts(&s, p, &token) { return false; }
+    a[1] = (p + token.len()) as u64;
+    return true;
+}
+
+// Non-ASCII operators are matched as exact UTF-8 sequences. The bootstrap
+// lexer accepts ASCII string literals only.
+fn symbol(s: &[u8], p: usize, middle: u8, last: u8) -> bool {
+    if p >= s.len() || s.len() - p < 3 { return false; }
+    return at_byte(&s, p) == 226 && at_byte(&s, p + 1) == middle && at_byte(&s, p + 2) == last;
+}
+
+fn node(a: &mut [u64; 65535], op: u64, x: u64, y: u64, z: u64, sort: u64) -> usize {
+    let i: usize = a[0] as usize;
+    if i > 65529 { return 0; }
+    a[0] = (i + 6) as u64;
+    a[i] = op;
+    a[i + 1] = x;
+    a[i + 2] = y;
+    a[i + 3] = z;
+    a[i + 4] = sort;
+    a[i + 5] = 0;
+    return i;
+}
+
+fn decimal_word(s: &[u8], a: &mut [u64; 65535], word: &mut [u64; 1]) -> bool {
+    let p: usize = witness_unsigned(&s, a[1] as usize, &mut word);
+    if p >= s.len() { return false; }
+    a[1] = p as u64;
+    return true;
+}
+
+fn decimal_literal(s: &[u8], a: &mut [u64; 65535]) -> usize {
+    let mut word: [u64; 1] = [0; 1];
+    let mut __mkc_test_2039: bool = false;
+    let __mkc_call_2043 = take_token(&s, &mut a, b"(");
+    __mkc_test_2039 = !__mkc_call_2043;
+    if __mkc_test_2039 { return 0; }
+    let negative: bool = take_token(&s, &mut a, b"-");
+    let mut __mkc_test_2145: bool = false;
+    let __mkc_call_2149 = decimal_word(&s, &mut a, &mut word);
+    __mkc_test_2145 = !__mkc_call_2149;
+    if !__mkc_test_2145 {
+        let __mkc_call_2197 = take_token(&s, &mut a, b" : Int)");
+        __mkc_test_2145 = !__mkc_call_2197;
+    }
+    if __mkc_test_2145 { return 0; }
+    if negative {
+        if word[0] == 0 { return 0; }
+        // Keep the magnitude separate until after quantified predicates
+        // have been checked against literal nonnegative bounds.
+        let zero: usize = node(&mut a, 1, 0, 0, 0, 1);
+        let magnitude: usize = node(&mut a, 1, word[0], 0, 0, 1);
+        if zero == 0 || magnitude == 0 { return 0; }
+        return node(&mut a, 11, zero as u64, magnitude as u64, 0, 1);
+    }
+    return node(&mut a, 1, word[0], 0, 0, 1);
+}
+
+// Explicit arrays of bound integers can contain repeated names. Construct
+// a singleton and append in source order. No such list has a literal byte
+// span, even when the hypotheses happen to assign constants to its items.
+fn variable_list(s: &[u8], a: &mut [u64; 65535]) -> usize {
+    let mut xs: usize = 0;
+    let mut n: usize = 0;
+    while n < 4096
+        decreases 4096 - n
+    {
+        let start: usize = a[1] as usize;
+        let stop: usize = name_end(&s, start);
+        if stop <= start || stop > s.len() { return 0; }
+        let v: usize = variable(&s, &a, start, stop);
+        if v == 0 || a[v + 4] != 1 { return 0; }
+        a[1] = stop as u64;
+        if n == 0 {
+            let size: usize = node(&mut a, 1, 1, 0, 0, 1);
+            if size == 0 { return 0; }
+            xs = node(&mut a, 41, size as u64, v as u64, 0, 3);
+        } else {
+            xs = node(&mut a, 37, xs as u64, v as u64, 0, 3);
+        }
+        if xs == 0 { return 0; }
+        let done: bool = take_token(&s, &mut a, b"] : List Int)");
+        if done { return xs; }
+        let comma: bool = take_token(&s, &mut a, b", ");
+        if !comma { return 0; }
+        n += 1;
+    }
+    return 0;
+}
+
+// Store the exact span, element count and whether all elements are bytes.
+// Integer literals in this fragment are nonnegative, with no wraparound.
+fn list_literal(s: &[u8], a: &mut [u64; 65535]) -> usize {
+    let first: u64 = a[1];
+    let mut __mkc_test_2978: bool = false;
+    let __mkc_call_2982 = take_token(&s, &mut a, b"([");
+    __mkc_test_2978 = !__mkc_call_2982;
+    if __mkc_test_2978 { return 0; }
+    let head: u8 = at_byte(&s, a[1] as usize);
+    if head != 40 && head != 93 { return variable_list(&s, &mut a); }
+    let mut n: usize = 0;
+    let mut op: u64 = 6;
+    let mut word: [u64; 1] = [0; 1];
+    while n < 4096 && at_byte(&s, a[1] as usize) != 93
+        decreases 4096 - n
+    {
+        let mut __mkc_test_3210: bool = false;
+        __mkc_test_3210 = n > 0;
+        if __mkc_test_3210 {
+            let __mkc_call_3223 = take_token(&s, &mut a, b", ");
+            __mkc_test_3210 = !__mkc_call_3223;
+        }
+        if __mkc_test_3210 { return 0; }
+        let mut __mkc_test_3275: bool = false;
+        let __mkc_call_3279 = take_token(&s, &mut a, b"(");
+        __mkc_test_3275 = !__mkc_call_3279;
+        if !__mkc_test_3275 {
+            let __mkc_call_3312 = decimal_word(&s, &mut a, &mut word);
+            __mkc_test_3275 = !__mkc_call_3312;
+        }
+        if !__mkc_test_3275 {
+            let __mkc_call_3364 = take_token(&s, &mut a, b" : Int)");
+            __mkc_test_3275 = !__mkc_call_3364;
+        }
+        if __mkc_test_3275 { return 0; }
+        if word[0] > 255 { op = 28; }
+        n += 1;
+    }
+    let mut __mkc_test_3477: bool = false;
+    let __mkc_call_3481 = take_token(&s, &mut a, b"] : List Int)");
+    __mkc_test_3477 = !__mkc_call_3481;
+    if __mkc_test_3477 { return 0; }
+    let stop: u64 = a[1];
+    return node(&mut a, op, first, stop, n as u64, 3);
+}
+
+// Both projections of a literal Vec use the corresponding field directly.
+// Capacity and sequence length are independent.
+fn vector_field(s: &[u8], a: &mut [u64; 65535], cap: bool) -> usize {
+    let mut __mkc_test_3818: bool = false;
+    let __mkc_call_3822 = take_token(&s, &mut a, b"({ elems := ");
+    __mkc_test_3818 = !__mkc_call_3822;
+    if __mkc_test_3818 { return 0; }
+    let xs: usize = list_literal(&s, &mut a);
+    let mut __mkc_test_3926: bool = false;
+    __mkc_test_3926 = xs == 0;
+    if !__mkc_test_3926 {
+        let __mkc_call_3941 = take_token(&s, &mut a, b", cap := ");
+        __mkc_test_3926 = !__mkc_call_3941;
+    }
+    if __mkc_test_3926 { return 0; }
+    let size: usize = decimal_literal(&s, &mut a);
+    let mut __mkc_test_4047: bool = false;
+    __mkc_test_4047 = size == 0;
+    if !__mkc_test_4047 {
+        let __mkc_call_4064 = take_token(&s, &mut a, b" } : Makoto.V2.Vec Int)");
+        __mkc_test_4047 = !__mkc_call_4064;
+    }
+    if __mkc_test_4047 { return 0; }
+    if cap { return size; }
+    let mut __mkc_test_4161: bool = false;
+    let __mkc_call_4165 = take_token(&s, &mut a, b".elems");
+    __mkc_test_4161 = !__mkc_call_4165;
+    if __mkc_test_4161 { return 0; }
+    return xs;
+}
+
+pub fn list_item(s: &[u8], start: usize, index: usize, value: &mut [u64; 1]) -> bool {
+    if start >= s.len() || s.len() - start < 3 { return false; }
+    let mut pos: usize = start + 3;
+    let mut i: usize = 0;
+    while i <= index && pos < s.len()
+        decreases index + 1 - i
+    {
+        let stop: usize = witness_unsigned(&s, pos, &mut value);
+        if stop >= s.len() { return false; }
+        if i == index { return true; }
+        if s.len() - stop < 10 { return false; }
+        pos = stop + 10;
+        i += 1;
+    }
+    return false;
+}
+
+fn name_end(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return s.len(); }
+    let mut p: usize = start;
+    while p < s.len()
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if !(c >= 97 && c <= 122) && !(c >= 65 && c <= 90)
+            && !(c >= 48 && c <= 57) && c != 95 { return p; }
+        p += 1;
+    }
+    return p;
+}
+
+fn variable(s: &[u8], a: &[u64], start: usize, stop: usize) -> usize {
+    if a.len() < 3 || start > stop || stop > s.len() { return 0; }
+    let mut k: usize = 6;
+    let end: usize = a[2] as usize;
+    while k < end
+        decreases end - k
+    {
+        if k > 65529 || k >= a.len() || a.len() - k < 3 { return 0; }
+        let begin: usize = a[k + 1] as usize;
+        let finish: usize = a[k + 2] as usize;
+        if begin > finish || finish > s.len() { return 0; }
+        if bytes_equal(&s[start..stop], &s[begin..finish]) { return k; }
+        k += 6;
+    }
+    return 0;
+}
+
+fn outer_binder(s: &[u8], a: &mut [u64; 65535]) -> bool {
+    let mut __mkc_test_5374: bool = false;
+    let __mkc_call_5378 = take_token(&s, &mut a, b" (");
+    __mkc_test_5374 = !__mkc_call_5378;
+    if __mkc_test_5374 { return false; }
+    let first: usize = a[1] as usize;
+    let stop: usize = name_end(&s, first);
+    if stop <= first || stop > s.len() || stop - first > 128 || variable(&s, &a, first, stop) != 0 { return false; }
+    let mut num: usize = first + 1;
+    if starts(&s, first, b"cr") || starts(&s, first, b"cw") { num = num + 1; }
+    else if s[first] == 119 {
+        if at_byte(&s, num) == 48 { return false; }
+    }
+    else if s[first] != 120 && s[first] != 116 && s[first] != 114 { return false; }
+    if num >= stop || s[num] < 48 || s[num] > 57 { return false; }
+    a[1] = stop as u64;
+    let mut sort: u64 = 0;
+    let mut __mkc_test_6015: bool = false;
+    __mkc_test_6015 = take_token(&s, &mut a, b" : Int)");
+    if __mkc_test_6015 { sort = 1; }
+    else {
+        let mut __mkc_test_6076: bool = false;
+        __mkc_test_6076 = take_token(&s, &mut a, b" : Bool)");
+        if __mkc_test_6076 { sort = 2; }
+    else {
+        let mut __mkc_test_6138: bool = false;
+        __mkc_test_6138 = take_token(&s, &mut a, b" : List Int)");
+        if __mkc_test_6138 { sort = 3; }
+    else {
+        let mut __mkc_test_6204: bool = false;
+        __mkc_test_6204 = take_token(&s, &mut a, b" : Makoto.V2.Vec Int)");
+        if __mkc_test_6204 { sort = 5; }
+    else {
+        let mut __mkc_test_6279: bool = false;
+        __mkc_test_6279 = take_token(&s, &mut a, b" : Option Int)");
+        if __mkc_test_6279 { sort = 6; } } } } }
+    let mut __mkc_test_6342: bool = false;
+    __mkc_test_6342 = sort == 0;
+    if !__mkc_test_6342 {
+        let __mkc_call_6358 = node(&mut a, 5, first as u64, stop as u64, 0, sort);
+        __mkc_test_6342 = __mkc_call_6358 == 0;
+    }
+    if __mkc_test_6342 { return false; }
+    a[2] = a[0];
+    return true;
+}
+
+fn operator(s: &[u8], a: &mut [u64; 65535]) -> u64 {
+    let mut __mkc_test_6527: bool = false;
+    __mkc_test_6527 = take_token(&s, &mut a, b" + ");
+    if __mkc_test_6527 { return 10; }
+    let mut __mkc_test_6580: bool = false;
+    __mkc_test_6580 = take_token(&s, &mut a, b" - ");
+    if __mkc_test_6580 { return 11; }
+    let mut __mkc_test_6633: bool = false;
+    __mkc_test_6633 = take_token(&s, &mut a, b" * ");
+    if __mkc_test_6633 { return 29; }
+    let mut __mkc_test_6686: bool = false;
+    __mkc_test_6686 = take_token(&s, &mut a, b" % ");
+    if __mkc_test_6686 { return 44; }
+    let mut __mkc_test_6739: bool = false;
+    __mkc_test_6739 = take_token(&s, &mut a, b" / ");
+    if __mkc_test_6739 { return 45; }
+    let mut __mkc_test_6792: bool = false;
+    __mkc_test_6792 = take_token(&s, &mut a, b" = ");
+    if __mkc_test_6792 { return 16; }
+    let mut __mkc_test_6845: bool = false;
+    __mkc_test_6845 = take_token(&s, &mut a, b" < ");
+    if __mkc_test_6845 { return 18; }
+    let mut __mkc_test_6898: bool = false;
+    __mkc_test_6898 = take_token(&s, &mut a, b" > ");
+    if __mkc_test_6898 { return 20; }
+    let p: usize = a[1] as usize;
+    if p >= s.len() || s.len() - p < 5 { return 0; }
+    if at_byte(&s, p) != 32 || at_byte(&s, p + 4) != 32 { return 0; }
+    let mut op: u64 = 0;
+    if symbol(&s, p + 1, 137, 160) { op = 17; }
+    else if symbol(&s, p + 1, 137, 164) { op = 19; }
+    else if symbol(&s, p + 1, 137, 165) { op = 21; }
+    else if symbol(&s, p + 1, 136, 167) { op = 22; }
+    else if symbol(&s, p + 1, 136, 168) { op = 23; }
+    else if symbol(&s, p + 1, 134, 146) { op = 24; }
+    else if symbol(&s, p + 1, 134, 148) { op = 25; }
+    if op != 0 { a[1] = a[1] + 5; }
+    return op;
+}
+
+
+fn same_list(s: &[u8], a: &[u64], x: usize, y: usize) -> bool {
+    if a.len() != 65535 || x > 65529 || y > 65529 { return false; }
+    // Only compare replicated lists with closed unsigned literal items.
+    // These are local nodes of a quantified body and never escape it.
+    if a[x] == 41 && a[y] == 41 {
+        let n: usize = a[x + 1] as usize;
+        let m: usize = a[y + 1] as usize;
+        let item: usize = a[x + 2] as usize;
+        let value: usize = a[y + 2] as usize;
+        if n > 65529 || m > 65529 || item > 65529 || value > 65529 { return false; }
+        return a[n] == 1 && a[m] == 1 && a[n + 1] == a[m + 1]
+            && a[item] == 1 && a[value] == 1 && a[item + 1] == a[value + 1];
+    }
+    if x == y { return true; }
+    if a[x] == 31 && a[y] == 31 { return a[x + 1] == a[y + 1]; }
+    if a[x] != 6 && a[x] != 28 { return false; }
+    if a[y] != a[x] { return false; }
+    let left_start: usize = a[x + 1] as usize;
+    let left_end: usize = a[x + 2] as usize;
+    let right_start: usize = a[y + 1] as usize;
+    let right_end: usize = a[y + 2] as usize;
+    if left_start > left_end || left_end > s.len() || right_start > right_end || right_end > s.len() { return false; }
+    return bytes_equal(&s[left_start..left_end], &s[right_start..right_end]);
+}
+
+// Recognize forall w0 : Int, 0 <= w0 -> w0 < bound ->
+// (0 <= get xs w0 and get xs w0 <= maximum). Distinguish the byte,
+// word and fixed-size word predicates. All sequence references must agree.
+// This permits a finite check on literals. For free lists it remains an
+// opaque property of the list. No bound variable escapes into the graph.
+fn range_list(s: &[u8], a: &[u64], body: usize, rule: &mut [u64; 2]) -> usize {
+    if a.len() != 65535 || body > 65529 || a[body] != 24 { return 0; }
+    let lo: usize = a[body + 1] as usize;
+    if lo > 65529 { return 0; }
+    let rest: usize = a[body + 2] as usize;
+    if rest > 65529 { return 0; }
+    if a[lo] != 19 || a[rest] != 24 { return 0; }
+    let zero: usize = a[lo + 1] as usize;
+    if zero > 65529 { return 0; }
+    if a[zero] != 1 || a[zero + 1] != 0 || node_tag(&a, a[lo + 2] as usize) != 27 { return 0; }
+    let hi: usize = a[rest + 1] as usize;
+    if hi > 65529 { return 0; }
+    let both: usize = a[rest + 2] as usize;
+    if both > 65529 { return 0; }
+    if a[hi] != 18 || node_tag(&a, a[hi + 1] as usize) != 27 || a[both] != 22 { return 0; }
+    let len: usize = a[hi + 2] as usize;
+    if len > 65529 { return 0; }
+    if a[len] != 8 && a[len] != 1 { return 0; }
+    let low: usize = a[both + 1] as usize;
+    if low > 65529 { return 0; }
+    let high: usize = a[both + 2] as usize;
+    if high > 65529 { return 0; }
+    if a[low] != 19 || a[high] != 19 { return 0; }
+    let floor: usize = a[low + 1] as usize;
+    if floor > 65529 { return 0; }
+    let ceiling: usize = a[high + 2] as usize;
+    if ceiling > 65529 { return 0; }
+    if a[floor] != 1 || a[floor + 1] != 0 || a[ceiling] != 1 { return 0; }
+    let first: usize = a[low + 2] as usize;
+    if first > 65529 { return 0; }
+    let second: usize = a[high + 1] as usize;
+    if second > 65529 { return 0; }
+    if a[first] != 9 || a[second] != 9 { return 0; }
+    if node_tag(&a, a[first + 2] as usize) != 27 || node_tag(&a, a[second + 2] as usize) != 27 { return 0; }
+    let xs: usize = a[first + 1] as usize;
+    if xs > 65529 { return 0; }
+    if !same_list(&s, &a, xs, a[second + 1] as usize) { return 0; }
+    if a[len] == 8 && !same_list(&s, &a, xs, a[len + 1] as usize) { return 0; }
+    if a[ceiling + 1] == 255 && a[len] == 8 {
+        if a[xs] != 5 && a[xs] != 6 && a[xs] != 28 && a[xs] != 31 { return 0; }
+        rule[0] = 7;
+    } else if a[ceiling + 1] == 255 && a[len] == 1 && a[xs] == 5 {
+        rule[0] = 43;
+        rule[1] = a[len + 1];
+    } else if a[ceiling + 1] == 18446744073709551615u64 {
+        if a[xs] != 5 && a[xs] != 6 && a[xs] != 28 && a[xs] != 41 { return 0; }
+        rule[0] = 39;
+        if a[len] == 1 {
+            rule[0] = 40;
+            rule[1] = a[len + 1];
+        }
+    } else { return 0; }
+    return xs;
+}
+
+// A quantified byte bound for an optional input is an opaque property of
+// that option. Verify the complete binder shape before closing its scope.
+fn range_option(a: &[u64], body: usize) -> usize {
+    if a.len() != 65535 || body > 65529 || a[body] != 24 { return 0; }
+    let guard: usize = a[body + 1] as usize;
+    if guard > 65529 { return 0; }
+    let both: usize = a[body + 2] as usize;
+    if both > 65529 { return 0; }
+    if a[guard] != 16 || a[both] != 22 { return 0; }
+    let opt: usize = a[guard + 1] as usize;
+    if opt > 65529 { return 0; }
+    let some: usize = a[guard + 2] as usize;
+    if some > 65529 { return 0; }
+    if a[opt] != 5 || a[opt + 4] != 6 || a[some] != 34 || node_tag(&a, a[some + 1] as usize) != 27 { return 0; }
+    let lower: usize = a[both + 1] as usize;
+    if lower > 65529 { return 0; }
+    let upper: usize = a[both + 2] as usize;
+    if upper > 65529 { return 0; }
+    if a[lower] != 19 || a[upper] != 19 || node_tag(&a, a[lower + 2] as usize) != 27
+        || node_tag(&a, a[upper + 1] as usize) != 27 { return 0; }
+    let lo: usize = a[lower + 1] as usize;
+    if lo > 65529 { return 0; }
+    let hi: usize = a[upper + 2] as usize;
+    if hi > 65529 { return 0; }
+    if a[lo] != 1 || a[lo + 1] != 0 || a[hi] != 1 || a[hi + 1] != 255 { return 0; }
+    return opt;
+}
+
+
+
+
+pub fn statement_tree(s: &[u8], a: &mut [u64; 65535]) -> usize {
+    if s.len() == 0 || s.len() > 262143 { return 0; }
+    a[0] = 6;
+    a[1] = 0;
+    a[2] = 6;
+    a[3] = 0;
+    a[4] = 0;
+    if symbol(&s, 0, 136, 128) {
+        a[1] = 3;
+        let mut count: usize = 0;
+        // This is the binder count, independent of recursive term depth.
+        while count < 1024 && starts(&s, a[1] as usize, b" (")
+            decreases 1024 - count
+        {
+            let mut __mkc_test_20380: bool = false;
+            let __mkc_call_20384 = outer_binder(&s, &mut a);
+            __mkc_test_20380 = !__mkc_call_20384;
+            if __mkc_test_20380 { return 0; }
+            count += 1;
+        }
+        let mut __mkc_test_20465: bool = false;
+        __mkc_test_20465 = count == 0;
+        if !__mkc_test_20465 {
+            let __mkc_call_20483 = take_token(&s, &mut a, b",\n  ");
+            __mkc_test_20465 = !__mkc_call_20483;
+        }
+        if __mkc_test_20465 { return 0; }
+        let mut index: usize = 0;
+        let mut n: [u64; 1] = [0; 1];
+        let mut __mkc_test_20610: bool = false;
+        __mkc_test_20610 = index < 1024;
+        if __mkc_test_20610 {
+            __mkc_test_20610 = take_token(&s, &mut a, b"(h");
+        }
+        while index < 1024 && __mkc_test_20610
+            decreases 1024 - index
+        {
+            index += 1;
+            let mut __mkc_test_20743: bool = false;
+            let __mkc_call_20747 = decimal_word(&s, &mut a, &mut n);
+            __mkc_test_20743 = !__mkc_call_20747;
+            if !__mkc_test_20743 {
+                __mkc_test_20743 = n[0] != index as u64;
+            }
+            if !__mkc_test_20743 {
+                let __mkc_call_20824 = take_token(&s, &mut a, b" : ");
+                __mkc_test_20743 = !__mkc_call_20824;
+            }
+            if __mkc_test_20743 { return 0; }
+            let mut hyp: usize = 0;
+            if symbol(&s, a[1] as usize, 136, 128) { hyp = parse_term(&s, &mut a, 1, 512); }
+            else { hyp = parse_term(&s, &mut a, 0, 512); }
+            let mut __mkc_test_21067: bool = false;
+            __mkc_test_21067 = hyp == 0;
+            if !__mkc_test_21067 {
+                __mkc_test_21067 = a[hyp + 4] != 4;
+            }
+            if !__mkc_test_21067 {
+                let __mkc_call_21102 = take_token(&s, &mut a, b") ");
+                __mkc_test_21067 = !__mkc_call_21102;
+            }
+            if __mkc_test_21067 { return 0; }
+            a[hyp + 5] = 1;
+            if !symbol(&s, a[1] as usize, 134, 146) { return 0; }
+            if a[1] > 262143 { return 0; }
+            a[1] = a[1] + 3;
+            let mut __mkc_test_21281: bool = false;
+            let __mkc_call_21285 = take_token(&s, &mut a, b"\n  ");
+            __mkc_test_21281 = !__mkc_call_21285;
+            if __mkc_test_21281 { return 0; }
+        __mkc_test_20610 = index < 1024;
+        if __mkc_test_20610 {
+            __mkc_test_20610 = take_token(&s, &mut a, b"(h");
+        }
+        }
+    }
+    let claim: usize = parse_term(&s, &mut a, 0, 512);
+    if claim == 0 || a[claim + 4] != 4 || a[1] as usize != s.len() { return 0; }
+    a[3] = claim as u64;
+    return claim;
+}
+
+// The expression grammar has four mutually dependent entry points.
+// Consume one unit of the original recursion budget at each descent.
+fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> usize {
+    // statement_expr
+    if rule_id == 0 {
+        if fuel == 0 { return 0; }
+        let x: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        if x == 0 { return 0; }
+        let op: u64 = operator(&s, &mut a);
+        if op == 0 { return x; }
+        let y: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        if y == 0 || a[x + 4] != a[y + 4] { return 0; }
+        let sort: u64 = a[x + 4];
+        if op == 10 || op == 11 || op == 29 || op == 44 || op == 45 {
+            if sort != 1 { return 0; }
+            return node(&mut a, op, x as u64, y as u64, 0, 1);
+        }
+        if op >= 18 && op <= 21 && sort != 1 { return 0; }
+        if op >= 22 && sort != 4 { return 0; }
+        if (op == 16 || op == 17) && sort == 4 { return 0; }
+        if op == 20 || op == 21 { return node(&mut a, op - 2, y as u64, x as u64, 0, 4); }
+        return node(&mut a, op, x as u64, y as u64, 0, 4);
+    }
+    // quantified
+    if rule_id == 1 {
+        if a[4] != 0 || fuel == 0 { return 0; }
+        if a[1] > 262143 { return 0; }
+        a[1] = a[1] + 3;
+        let mut __mkc_test_12074: bool = false;
+        let __mkc_call_12078 = take_token(&s, &mut a, b" w0 : Int, ");
+        __mkc_test_12074 = !__mkc_call_12078;
+        if __mkc_test_12074 { return 0; }
+        let save: u64 = a[0];
+        a[4] = 1;
+        let body: usize = parse_term(&s, &mut a, 0, fuel - 1);
+        if body == 0 { return 0; }
+        let mut rule: [u64; 2] = [0; 2];
+        let xs: usize = range_list(&s, &a, body, &mut rule);
+        let opt: usize = range_option(&a, body);
+        a[4] = 0;
+        a[0] = save;
+        if opt != 0 { return node(&mut a, 35, opt as u64, 0, 0, 4); }
+        if xs == 0 { return 0; }
+        if a[xs] == 31 {
+            // Only retain the outer vector. Its .elems projection was local
+            // to the quantified body and its arena slot is no longer live.
+            let vector: u64 = a[xs + 1];
+            return node(&mut a, 36, vector, 0, 0, 4);
+        }
+        if a[xs] == 5 {
+            let mut size: usize = 0;
+            if rule[0] == 40 || rule[0] == 43 {
+                size = node(&mut a, 1, rule[1], 0, 0, 1);
+                if size == 0 { return 0; }
+            }
+            return node(&mut a, rule[0], xs as u64, size as u64, 0, 4);
+        }
+        let mut truth: u64 = 0;
+        // Every parsed literal is a nonnegative u64. Values beyond the
+        // list length also fit because Seq.get returns zero there.
+        if a[xs] == 6 || rule[0] == 39 || rule[0] == 40 { truth = 1; }
+        return node(&mut a, 2, truth, 0, 0, 4);
+    }
+    // grouped
+    if rule_id == 2 {
+        if fuel == 0 { return 0; }
+        if starts(&s, a[1] as usize, b"({ elems := ") { return vector_field(&s, &mut a, false); }
+        let mut __mkc_test_13530: bool = false;
+        __mkc_test_13530 = take_token(&s, &mut a, b"if ");
+        if __mkc_test_13530 {
+            let condition: usize = parse_term(&s, &mut a, 0, fuel - 1);
+            let mut __mkc_test_13643: bool = false;
+            __mkc_test_13643 = condition == 0;
+            if !__mkc_test_13643 {
+                __mkc_test_13643 = a[condition + 4] != 4;
+            }
+            if !__mkc_test_13643 {
+                let __mkc_call_13690 = take_token(&s, &mut a, b" then ");
+                __mkc_test_13643 = !__mkc_call_13690;
+            }
+            if __mkc_test_13643 { return 0; }
+            let yes: usize = parse_term(&s, &mut a, 0, fuel - 1);
+            let mut __mkc_test_13809: bool = false;
+            __mkc_test_13809 = yes == 0;
+            if !__mkc_test_13809 {
+                let __mkc_call_13825 = take_token(&s, &mut a, b" else ");
+                __mkc_test_13809 = !__mkc_call_13825;
+            }
+            if __mkc_test_13809 { return 0; }
+            let no: usize = parse_term(&s, &mut a, 0, fuel - 1);
+            let sort: u64 = a[yes + 4];
+            if no == 0 || a[no + 4] != sort { return 0; }
+            return node(&mut a, 12, condition as u64, yes as u64, no as u64, sort);
+        }
+        if symbol(&s, a[1] as usize, 136, 128) { return parse_term(&s, &mut a, 1, fuel - 1); }
+        let mut __mkc_test_14203: bool = false;
+        __mkc_test_14203 = take_token(&s, &mut a, b"decide ");
+        if __mkc_test_14203 {
+            let prop: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            if prop == 0 || a[prop + 4] != 4 { return 0; }
+            return node(&mut a, 13, prop as u64, 0, 0, 2);
+        }
+        // The count and item are typed operands for constant reduction.
+        let mut __mkc_test_14557: bool = false;
+        __mkc_test_14557 = take_token(&s, &mut a, b"List.replicate (");
+        if __mkc_test_14557 {
+            let mut count: [u64; 1] = [0; 1];
+            let mut __mkc_test_14656: bool = false;
+            let __mkc_call_14660 = decimal_word(&s, &mut a, &mut count);
+            __mkc_test_14656 = !__mkc_call_14660;
+            if !__mkc_test_14656 {
+                let __mkc_call_14701 = take_token(&s, &mut a, b" : Nat) ");
+                __mkc_test_14656 = !__mkc_call_14701;
+            }
+            if __mkc_test_14656 { return 0; }
+            let size: usize = node(&mut a, 1, count[0], 0, 0, 1);
+            if size == 0 { return 0; }
+            let item: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            if item == 0 || a[item + 4] != 1 { return 0; }
+            return node(&mut a, 41, size as u64, item as u64, 0, 3);
+        }
+        let mut op: u64 = 0;
+        let mut __mkc_test_15060: bool = false;
+        __mkc_test_15060 = take_token(&s, &mut a, b"Makoto.Seq.len ");
+        if __mkc_test_15060 { op = 8; }
+        else {
+            let mut __mkc_test_15127: bool = false;
+            __mkc_test_15127 = take_token(&s, &mut a, b"Makoto.Seq.get ");
+            if __mkc_test_15127 { op = 9; }
+        else {
+            let mut __mkc_test_15194: bool = false;
+            __mkc_test_15194 = take_token(&s, &mut a, b"Makoto.V2.list_slice ");
+            if __mkc_test_15194 { op = 30; }
+        else {
+            let mut __mkc_test_15268: bool = false;
+            __mkc_test_15268 = take_token(&s, &mut a, b"Makoto.band (64 : Nat) false ");
+            if __mkc_test_15268 { op = 26; }
+        else {
+            let mut __mkc_test_15350: bool = false;
+            __mkc_test_15350 = take_token(&s, &mut a, b"Makoto.V2.cap ");
+            if __mkc_test_15350 { op = 32; }
+        else {
+            let mut __mkc_test_15417: bool = false;
+            __mkc_test_15417 = take_token(&s, &mut a, b"Option.isSome ");
+            if __mkc_test_15417 { op = 33; }
+        else {
+            let mut __mkc_test_15484: bool = false;
+            __mkc_test_15484 = take_token(&s, &mut a, b"some ");
+            if __mkc_test_15484 { op = 34; }
+        else {
+            let mut __mkc_test_15542: bool = false;
+            __mkc_test_15542 = take_token(&s, &mut a, b"Makoto.Seq.push ");
+            if __mkc_test_15542 { op = 37; }
+        else {
+            let mut __mkc_test_15611: bool = false;
+            __mkc_test_15611 = take_token(&s, &mut a, b"Makoto.Seq.update ");
+            if __mkc_test_15611 { op = 42; }
+        else {
+            let mut __mkc_test_15682: bool = false;
+            __mkc_test_15682 = take_token(&s, &mut a, b"Makoto.bor (64 : Nat) false ");
+            if __mkc_test_15682 { op = 38; }
+        else {
+            let mut __mkc_test_15763: bool = false;
+            __mkc_test_15763 = take_token(&s, &mut a, b"Makoto.bxor (64 : Nat) false ");
+            if __mkc_test_15763 { op = 46; }
+        else {
+            let mut __mkc_test_15845: bool = false;
+            __mkc_test_15845 = take_token(&s, &mut a, b"Makoto.pow2 ");
+            if __mkc_test_15845 { op = 47; }
+        else {
+            let mut __mkc_test_15910: bool = false;
+            __mkc_test_15910 = take_token(&s, &mut a, b"Makoto.Seq.concat ");
+            if __mkc_test_15910 { op = 48; }
+        else {
+            let mut __mkc_test_15981: bool = false;
+            __mkc_test_15981 = take_token(&s, &mut a, b"Makoto.V2.list_splice ");
+            if __mkc_test_15981 { op = 50; }
+        else {
+            let mut __mkc_test_16056: bool = false;
+            __mkc_test_16056 = take_token(&s, &mut a, b"Makoto.band (32 : Nat) false ");
+            if __mkc_test_16056 { op = 51; } } } } } } } } } } } } } } }
+        // This operation is an uninterpreted integer function, distinct
+        // from the existing 64-bit OR and from both widths of AND.
+        if op == 0 {
+            let is_or32: bool = take_token(&s, &mut a, b"Makoto.bor (32 : Nat) false ");
+            if is_or32 { op = 53; }
+        }
+        if op == 0 { return parse_term(&s, &mut a, 0, fuel - 1); }
+        if op == 32 && starts(&s, a[1] as usize, b"({ elems := ") {
+            return vector_field(&s, &mut a, true);
+        }
+        let first: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        if first == 0 { return 0; }
+        let ty: u64 = a[first + 4];
+        if op == 32 {
+            if ty != 5 { return 0; }
+            return node(&mut a, op, first as u64, 0, 0, 1);
+        }
+        if op == 33 {
+            if ty != 6 { return 0; }
+            return node(&mut a, op, first as u64, 0, 0, 2);
+        }
+        if op == 34 {
+            if ty != 1 { return 0; }
+            return node(&mut a, op, first as u64, 0, 0, 6);
+        }
+        if op == 26 || op == 38 || op == 46 || op == 47 || op == 51 || op == 53 {
+            if ty != 1 { return 0; }
+        } else if ty != 3 { return 0; }
+        if op == 8 || op == 47 { return node(&mut a, op, first as u64, 0, 0, 1); }
+        let mut __mkc_test_16985: bool = false;
+        let __mkc_call_16989 = take_token(&s, &mut a, b" ");
+        __mkc_test_16985 = !__mkc_call_16989;
+        if __mkc_test_16985 { return 0; }
+        let second: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        if op == 48 {
+            if second == 0 || a[second + 4] != 3 { return 0; }
+            return node(&mut a, op, first as u64, second as u64, 0, 3);
+        }
+        if second == 0 || a[second + 4] != 1 { return 0; }
+        if op == 37 { return node(&mut a, op, first as u64, second as u64, 0, 3); }
+        if op == 30 || op == 42 || op == 50 {
+            let mut __mkc_test_17423: bool = false;
+            let __mkc_call_17427 = take_token(&s, &mut a, b" ");
+            __mkc_test_17423 = !__mkc_call_17427;
+            if __mkc_test_17423 { return 0; }
+            let third: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            if third == 0 || a[third + 4] != 1 { return 0; }
+            if op == 50 {
+                let mut __mkc_test_17619: bool = false;
+                let __mkc_call_17623 = take_token(&s, &mut a, b" ");
+                __mkc_test_17619 = !__mkc_call_17623;
+                if __mkc_test_17619 { return 0; }
+                let replacement: usize = parse_term(&s, &mut a, 3, fuel - 1);
+                if replacement == 0 || a[replacement + 4] != 3 { return 0; }
+                let pair: usize = node(&mut a, 49, second as u64, third as u64, 0, 7);
+                if pair == 0 { return 0; }
+                return node(&mut a, op, first as u64, pair as u64, replacement as u64, 3);
+            }
+            return node(&mut a, op, first as u64, second as u64, third as u64, 3);
+        }
+        return node(&mut a, op, first as u64, second as u64, 0, 1);
+    }
+    // operand
+    if rule_id == 3 {
+        if fuel == 0 { return 0; }
+        let p: usize = a[1] as usize;
+        if p >= s.len() { return 0; }
+        if s[p] == 40 {
+            let next: u8 = at_byte(&s, p + 1);
+            if next == 45 || (next >= 48 && next <= 57) { return decimal_literal(&s, &mut a); }
+            if next == 91 { return list_literal(&s, &mut a); }
+            if a[1] > 262143 { return 0; }
+            a[1] = a[1] + 1;
+            let inner: usize = parse_term(&s, &mut a, 2, fuel - 1);
+            let mut __mkc_test_18649: bool = false;
+            __mkc_test_18649 = inner == 0;
+            if !__mkc_test_18649 {
+                let __mkc_call_18667 = take_token(&s, &mut a, b")");
+                __mkc_test_18649 = !__mkc_call_18667;
+            }
+            if __mkc_test_18649 { return 0; }
+            return inner;
+        }
+        if s[p] == 194 && at_byte(&s, p + 1) == 172 {
+            if a[1] > 262143 { return 0; }
+            a[1] = a[1] + 2;
+            let inner_prop: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            if inner_prop == 0 || a[inner_prop + 4] != 4 { return 0; }
+            return node(&mut a, 15, inner_prop as u64, 0, 0, 4);
+        }
+        let mut __mkc_test_19014: bool = false;
+        __mkc_test_19014 = take_token(&s, &mut a, b"!");
+        if __mkc_test_19014 {
+            let inner_bool: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            if inner_bool == 0 || a[inner_bool + 4] != 2 { return 0; }
+            return node(&mut a, 14, inner_bool as u64, 0, 0, 2);
+        }
+        let mut __mkc_test_19249: bool = false;
+        __mkc_test_19249 = take_token(&s, &mut a, b"True");
+        if __mkc_test_19249 { return node(&mut a, 2, 1, 0, 0, 4); }
+        let mut __mkc_test_19328: bool = false;
+        __mkc_test_19328 = take_token(&s, &mut a, b"False");
+        if __mkc_test_19328 { return node(&mut a, 2, 0, 0, 0, 4); }
+        let mut __mkc_test_19408: bool = false;
+        __mkc_test_19408 = take_token(&s, &mut a, b"true");
+        if __mkc_test_19408 { return node(&mut a, 4, 1, 0, 0, 2); }
+        let mut __mkc_test_19487: bool = false;
+        __mkc_test_19487 = take_token(&s, &mut a, b"false");
+        if __mkc_test_19487 { return node(&mut a, 3, 0, 0, 0, 2); }
+        let mut __mkc_test_19567: bool = false;
+        __mkc_test_19567 = a[4] == 1;
+        if __mkc_test_19567 {
+            __mkc_test_19567 = take_token(&s, &mut a, b"w0");
+        }
+        if __mkc_test_19567 { return node(&mut a, 27, 0, 0, 0, 1); }
+        let stop: usize = name_end(&s, p);
+        if stop <= p { return 0; }
+        a[1] = stop as u64;
+        let var: usize = variable(&s, &a, p, stop);
+        if var == 0 { return 0; }
+        let mut __mkc_test_19830: bool = false;
+        __mkc_test_19830 = take_token(&s, &mut a, b".elems");
+        if __mkc_test_19830 {
+            if a[var + 4] != 5 { return 0; }
+            return node(&mut a, 31, var as u64, 0, 0, 3);
+        }
+        return var;
+    }
+    return 0;
+}
+
+fn node_tag(a: &[u64], i: usize) -> u64 {
+    if i >= a.len() { return 0; }
+    return a[i];
+}
+
+// A stream of many NUL-delimited statements may exceed the per-source
+// reader bound. The aggregate limit is shared with claims.mkt extraction.
+// This does not change the individual statement or syntax arena limits.
+fn statement_stream(h: i64, out: &mut Vec<u8>) -> bool uses fs, alloc {
+    let mut buffer: [u8; 16384] = [0; 16384];
+    let mut left: usize = 67108865;
+    while left > 0
+        decreases left
+    {
+        let n: i64 = os_read(h, &mut buffer, 0, 16384);
+        if n == 0 { return true; }
+        if n < 0 || n > 16384 { return false; }
+        let count: usize = n as usize;
+        if count >= left { return false; }
+        let ok: bool = vec_try_reserve(&mut out, count);
+        if !ok { return false; }
+        vec_extend_from_slice(&mut out, &buffer[0..count]);
+        left -= count;
+    }
+    return false;
+}
+
+pub fn read_statements(path: &[u8], out: &mut Vec<u8>) -> bool {
+    if path.len() == 0 || out.len() != 0 { return false; }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h <= 0 { return false; }
+    let ok: bool = statement_stream(h, &mut out);
+    let closed: i64 = os_close(h);
+    return ok && closed == 0 && out.len() <= 67108864;
+}

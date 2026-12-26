@@ -1,0 +1,312 @@
+mod records;
+mod search;
+mod branches;
+mod binding;
+mod claim;
+mod logic;
+mod reduce;
+mod statement;
+mod variant;
+mod witness;
+mod inventory;
+mod bundle;
+mod digest;
+mod files;
+mod lex;
+
+use binding::bind_statements;
+use binding::statement_stop;
+use claim::verify_statement;
+use claim::establish_statement;
+use inventory::inventory_check;
+use files::argument_absent;
+
+use records::record_graph;
+use search::produce_as;
+use branches::verify_graph_as;
+use variant::contextual_weights;
+use variant::other_weights;
+use bundle::bundle_check;
+use bundle::bundle_at;
+use bundle::bundle_string;
+use bundle::bundle_end;
+use bundle::bundle_is;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_digest;
+use digest::digest_matches;
+use files::argument;
+use files::append_bytes;
+use files::read_file;
+use statement::read_statements;
+
+// Read each object again by its pinned digest before interpreting its
+// bytes. A replaced file must not inherit a prior integrity verdict.
+fn evidence_bytes(dir: &[u8], hash: &[u8], cert: &mut Vec<u8>) -> bool uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let mut __mkc_test_1074: bool = false;
+    let __mkc_call_1078 = append_bytes(&mut path, &dir);
+    __mkc_test_1074 = !__mkc_call_1078;
+    if !__mkc_test_1074 {
+        let __mkc_call_1112 = append_bytes(&mut path, b"/");
+        __mkc_test_1074 = !__mkc_call_1112;
+    }
+    if !__mkc_test_1074 {
+        let __mkc_call_1154 = append_bytes(&mut path, &hash);
+        __mkc_test_1074 = !__mkc_call_1154;
+    }
+    if !__mkc_test_1074 {
+        let __mkc_call_1189 = read_file(&path, &mut cert);
+        __mkc_test_1074 = !__mkc_call_1189;
+    }
+    if __mkc_test_1074 { return false; }
+    return bundle_digest(b"makoto.evidence.v1", &cert, &hash);
+}
+
+// Progress is [trace byte offset, direct replays, contextual envelopes,
+// other envelopes, fresh direct witnesses, established non-direct and direct statements].
+fn audit_record(s: &[u8], pos: usize, base: &[u8], dir: &[u8], trace: &[u8],
+    statement: &[u8], progress: &mut [u64; 7]) -> bool uses fs, alloc
+{
+    let id: usize = bundle_field(&s, pos, b"id");
+    let stop: usize = bundle_string(&s, id);
+    let goal: usize = bundle_field(&s, pos, b"goal");
+    let evidence: usize = bundle_field(&s, pos, b"evidence");
+    let hash: usize = bundle_hex(&s, evidence);
+    if stop <= id || stop - id <= 2 || hash == 0 || bundle_hex(&s, goal) == 0 { return false; }
+    let mut cert: Vec<u8> = vec_new();
+    let mut __mkc_test_1998: bool = false;
+    let __mkc_call_2002 = evidence_bytes(&dir, &s[hash..hash + 64], &mut cert);
+    __mkc_test_1998 = !__mkc_call_2002;
+    if __mkc_test_1998 { return false; }
+    let rule: usize = bundle_field(&cert, 0, b"translation");
+    if bundle_is(&cert, rule, b"\"contextual\"") {
+        let prepared: bool = bundle_is(&cert, bundle_field(&cert, 0, b"prepared"), b"true");
+        let at: usize = contextual_weights(&cert, &base, &s[goal + 1..goal + 72], &s[id + 1..stop - 1], prepared);
+        if at == cert.len() { return false; }
+        if progress[2] == 18446744073709551615u64 { return false; }
+        progress[2] = progress[2] + 1;
+    } else if !bundle_is(&cert, rule, b"\"direct\"") {
+        let at: usize = other_weights(&cert, &base, &s[goal + 1..goal + 72], &s[id + 1..stop - 1]);
+        if at == cert.len() { return false; }
+        if progress[3] == 18446744073709551615u64 { return false; }
+        progress[3] = progress[3] + 1;
+    }
+    if !bundle_is(&cert, rule, b"\"direct\"") {
+        if statement.len() > 0 && verify_statement(&statement, &cert, &base, &s[goal + 1..goal + 72], &s[id + 1..stop - 1]) {
+            if progress[5] == 18446744073709551615u64 { return false; }
+            progress[5] = progress[5] + 1;
+        }
+        return true;
+    }
+    let first: usize = progress[0] as usize;
+    let mut last: usize = first;
+    while last < trace.len() && trace[last] != 10
+        decreases trace.len() - last
+    {
+        last += 1;
+    }
+    if last <= first || last >= trace.len() { return false; }
+    let mut graph: Vec<u8> = vec_new();
+    let mut __mkc_test_3281: bool = false;
+    let __mkc_call_3285 = record_graph(&trace[first..last], &s[id..stop], &s[evidence..evidence + 73], &mut graph);
+    __mkc_test_3281 = !__mkc_call_3285;
+    if __mkc_test_3281 { return false; }
+    let prepared_graph: bool = bundle_is(&cert, bundle_field(&cert, 0, b"prepared"), b"true");
+    if !verify_graph_as(&graph, &cert, &base, &s[goal + 1..goal + 72], &s[id + 1..stop - 1], prepared_graph) { return false; }
+    if statement.len() > 0 && establish_statement(&statement) {
+        if progress[6] == 18446744073709551615u64 { return false; }
+        progress[6] = progress[6] + 1;
+    }
+    // A new proof attempt cannot influence the verdict on released evidence.
+    let mut fresh: Vec<u8> = vec_new();
+    let mut __mkc_test_3719: bool = false;
+    __mkc_test_3719 = produce_as(&graph, &base, &s[goal + 1..goal + 72], &s[id + 1..stop - 1], prepared_graph, &mut fresh);
+    if __mkc_test_3719 {
+        if progress[4] == 18446744073709551615u64 { return false; }
+        progress[4] = progress[4] + 1;
+    }
+    progress[0] = (last + 1) as u64;
+    if progress[1] == 18446744073709551615u64 { return false; }
+    progress[1] = progress[1] + 1;
+    return true;
+}
+
+fn report(s: &[u8], dir: &[u8], trace: &[u8], statements: &[u8]) -> bool uses fs, alloc, io {
+    let base: usize = bundle_field(&s, 0, b"base");
+    let goals: usize = bundle_field(&s, 0, b"obligations");
+    if bundle_hex(&s, base) == 0 || bundle_at(&s, goals) != 91 { return false; }
+    let mut p: usize = goals + 1;
+    let mut progress: [u64; 7] = [0; 7];
+    let mut cursor: usize = 0;
+    if statements.len() > 0 {
+        cursor = bind_statements(&s, &statements);
+        if cursor >= statements.len() { return false; }
+    }
+    while p < s.len() && s[p] != 93
+        decreases s.len() - p
+    {
+        let mut first: usize = 0;
+        let mut last: usize = 0;
+        if statements.len() > 0 {
+            let name: usize = statement_stop(&statements, cursor);
+            if name >= statements.len() { return false; }
+            first = name + 1;
+            last = statement_stop(&statements, first);
+            if last < first || last >= statements.len() { return false; }
+            cursor = last + 1;
+        }
+        let mut __mkc_test_4969: bool = false;
+        let __mkc_call_4973 = audit_record(&s, p, &s[base + 1..base + 72], &dir, &trace, &statements[first..last], &mut progress);
+        __mkc_test_4969 = !__mkc_call_4973;
+        if __mkc_test_4969 {
+            eprint_bytes(b"Rejected evidence or graph for ");
+            let id: usize = bundle_field(&s, p, b"id");
+            let stop: usize = bundle_string(&s, id);
+            if stop > id { eprint_bytes(&s[id..stop]); }
+            eprint_bytes(b"\n");
+            return false;
+        }
+        let after: usize = bundle_end(&s, p);
+        if after <= p || after >= s.len() { return false; }
+        p = after;
+        if s[p] == 44 { p += 1; }
+    }
+    if cursor != statements.len() || progress[1] == 0 || progress[0] != trace.len() as u64 { return false; }
+    print_uint(progress[1]);
+    print_str(" direct witnesses replayed against pinned graphs. ");
+    print_uint(progress[4]);
+    print_str(" fresh direct witnesses generated and replayed.\n");
+    print_uint(progress[2]);
+    print_str(" contextual and ");
+    print_uint(progress[3]);
+    print_str(" other envelopes decoded");
+    if statements.len() > 0 {
+        print_str(". All statement identities matched. ");
+        print_uint(progress[6]);
+        print_str(" direct and ");
+        print_uint(progress[5]);
+        print_str(" non-direct statements independently established. ");
+    } else { print_str(" only. "); }
+    let contextual: u64 = progress[2];
+    let other: u64 = progress[3];
+    if contextual > 18446744073709551615u64 - other || progress[5] > contextual + other { return false; }
+    print_uint(contextual + other - progress[5]);
+    print_str(" obligations remain open in this audit.\n");
+    print_str("The supplied graphs are trusted inputs. This audit does not verify source correspondence.\n");
+    return true;
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut cert: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut artifact: Vec<u8> = vec_new();
+    let mut dir: Vec<u8> = vec_new();
+    let mut path: Vec<u8> = vec_new();
+    let mut trace_pin: Vec<u8> = vec_new();
+    let mut package: Vec<u8> = vec_new();
+    let check_sources: bool = !argument_absent(7);
+    let mut extra: Vec<u8> = vec_new();
+    let mut statements: Vec<u8> = vec_new();
+    let supplied: bool = !argument_absent(8);
+    let mut __mkc_test_7035: bool = false;
+    __mkc_test_7035 = !argument_absent(9);
+    if !__mkc_test_7035 {
+        __mkc_test_7035 = supplied;
+        if __mkc_test_7035 {
+            let __mkc_call_7075 = argument(8, &mut extra);
+            __mkc_test_7035 = !__mkc_call_7075;
+        }
+    }
+    if !__mkc_test_7035 {
+        __mkc_test_7035 = check_sources;
+        if __mkc_test_7035 {
+            let __mkc_call_7123 = argument(7, &mut package);
+            __mkc_test_7035 = !__mkc_call_7123;
+            if !__mkc_test_7035 {
+                __mkc_test_7035 = package.len() == 0;
+            }
+        }
+    }
+    if __mkc_test_7035 {
+        eprint_bytes(b"Expected a package directory and optional statement file.\n");
+        return 2;
+    }
+    let mut __mkc_test_7289: bool = false;
+    let __mkc_call_7293 = argument(1, &mut cert);
+    __mkc_test_7289 = !__mkc_call_7293;
+    if !__mkc_test_7289 {
+        let __mkc_call_7320 = argument(2, &mut pin);
+        __mkc_test_7289 = !__mkc_call_7320;
+    }
+    if !__mkc_test_7289 {
+        let __mkc_call_7346 = argument(3, &mut artifact);
+        __mkc_test_7289 = !__mkc_call_7346;
+    }
+    if !__mkc_test_7289 {
+        let __mkc_call_7385 = argument(4, &mut dir);
+        __mkc_test_7289 = !__mkc_call_7385;
+    }
+    if !__mkc_test_7289 {
+        let __mkc_call_7411 = argument(5, &mut path);
+        __mkc_test_7289 = !__mkc_call_7411;
+    }
+    if !__mkc_test_7289 {
+        let __mkc_call_7438 = argument(6, &mut trace_pin);
+        __mkc_test_7289 = !__mkc_call_7438;
+    }
+    if !__mkc_test_7289 {
+        __mkc_test_7289 = pin.len() != 64;
+    }
+    if !__mkc_test_7289 {
+        __mkc_test_7289 = trace_pin.len() != 64;
+    }
+    if __mkc_test_7289 {
+        eprint_bytes(b"usage: makoto-audit OFUDA OFUDA_ID_HEX ARTIFACT EVIDENCE_DIR GRAPH_JSONL GRAPH_SHA256_HEX [PACKAGE [STATEMENTS]]\n");
+        return 2;
+    }
+    let mut s: Vec<u8> = vec_new();
+    let mut binary: Vec<u8> = vec_new();
+    let mut trace: Vec<u8> = vec_new();
+    let mut __mkc_test_7810: bool = false;
+    let __mkc_call_7814 = read_file(&cert, &mut s);
+    __mkc_test_7810 = !__mkc_call_7814;
+    if !__mkc_test_7810 {
+        let __mkc_call_7843 = read_file(&artifact, &mut binary);
+        __mkc_test_7810 = !__mkc_call_7843;
+    }
+    if !__mkc_test_7810 {
+        let __mkc_call_7889 = read_statements(&path, &mut trace);
+        __mkc_test_7810 = !__mkc_call_7889;
+    }
+    if !__mkc_test_7810 {
+        __mkc_test_7810 = !digest_matches(&trace, &trace_pin);
+    }
+    if !__mkc_test_7810 {
+        __mkc_test_7810 = !bundle_check(&s, &pin, &binary, &dir);
+    }
+    if __mkc_test_7810 {
+        eprint_bytes(b"Cannot authenticate audit inputs.\n");
+        return 1;
+    }
+    if check_sources && !inventory_check(&s, &package) {
+        eprint_bytes(b"Source inventory mismatch or unsupported package.\n");
+        return 1;
+    }
+    let mut __mkc_test_8262: bool = false;
+    __mkc_test_8262 = supplied;
+    if __mkc_test_8262 {
+        let __mkc_call_8279 = read_statements(&extra, &mut statements);
+        __mkc_test_8262 = !__mkc_call_8279;
+        if !__mkc_test_8262 {
+            __mkc_test_8262 = statements.len() == 0;
+        }
+    }
+    if __mkc_test_8262 { return 1; }
+    if !report(&s, &dir, &trace, &statements) {
+        eprint_bytes(b"Incomplete replay or audit input mismatch.\n");
+        return 1;
+    }
+    if check_sources { print_str("Declared source files match.\n"); }
+    return 0;
+}

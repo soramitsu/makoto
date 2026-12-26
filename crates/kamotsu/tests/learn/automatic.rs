@@ -81,6 +81,129 @@ fn labeled_examples_alone_produce_a_checked_standalone_library() {
 }
 
 #[test]
+fn error_tree_fits_the_requested_tolerance_with_one_split() {
+    let temp = Dir::new("learn-error-tree");
+    let root = temp.path();
+    let out = root.join("out");
+    fs::write(
+        root.join("pairs.json"),
+        "[[0,0],[1,0],[2,0],[3,2],[4,3],[5,5]]",
+    )
+    .unwrap();
+    success(learn(
+        root,
+        &[
+            "--examples",
+            "pairs.json",
+            "--as",
+            "model::preview",
+            "--architecture",
+            "error-tree",
+            "--max-error",
+            "1",
+        ],
+        &out,
+    ));
+    let info: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("learn.json")).unwrap()).unwrap();
+    let model = &info["model"];
+    assert_eq!(model["family"], "error-tree");
+    assert_eq!(model["tree"]["threshold"], 3);
+    assert_eq!(model["refit_rows"], 6);
+    let trial = &model["trials"][model["selected_trial"].as_u64().unwrap() as usize];
+    assert_eq!(trial["capacity"], 1);
+    assert_eq!(trial["refit_rows"], 6);
+    assert_eq!(info["validation"]["exact"], 0);
+    assert_eq!(info["validation"]["max_error"], 1);
+    assert_eq!(info["proof"]["assumptions"], 0);
+    success(kamotsu(&out, &["check"]));
+    super::shapes::check(
+        &out,
+        "model",
+        [(3, 1), (4, 4), (255, 4)]
+            .map(|(x, y)| (vec![Value::int(x, IntTy::U8)], Value::int(y, IntTy::U8)))
+            .into(),
+    );
+}
+
+#[test]
+fn boosted_fits_signed_steps_and_refuses_unrepresentable_interactions() {
+    let temp = Dir::new("learn-boosted");
+    let root = temp.path();
+    let out = root.join("fit");
+    let args = [
+        "--examples",
+        "table.json",
+        "--as",
+        "model::preview",
+        "--architecture",
+        "boosted",
+        "--optimize",
+        "size",
+        "--max-error",
+        "0",
+    ];
+    let write_table = |parity: bool| {
+        let rows: Vec<_> = (0..64)
+            .map(|i| {
+                let x = [i / 16, (i / 4) % 4, i % 4];
+                let [a, b, c] = x.map(|v| v / 2);
+                let y = if parity {
+                    a ^ b ^ c
+                } else {
+                    1 + 4 * a - 3 * b + 2 * c
+                };
+                (x, y)
+            })
+            .collect();
+        let table = serde_json::json!({
+            "input_types": ["u8", "u8", "u8"], "output_type": "i8", "examples": rows,
+        });
+        fs::write(root.join("table.json"), table.to_string()).unwrap();
+    };
+    write_table(true);
+    let refused = learn(root, &args, &out);
+    assert!(refused.has_error("K0603"), "{}", refused.summary());
+    assert!(!out.exists());
+
+    write_table(false);
+    success(learn(root, &args, &out));
+    let info: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("learn.json")).unwrap()).unwrap();
+    let model = &info["model"];
+    assert_eq!(model["family"], "boosted");
+    assert_eq!(model["architecture"], "boosted");
+    assert_eq!(model["bias"], 1);
+    let trees = model["trees"].as_array().unwrap();
+    assert!((2..=3).contains(&trees.len()));
+    let trials = model["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 6);
+    for (trial, (depth, count)) in trials
+        .iter()
+        .zip([1, 2].into_iter().flat_map(|d| [2, 4, 8].map(|n| (d, n))))
+    {
+        assert_eq!(trial["depth_limit"], depth);
+        assert_eq!(trial["capacity"], count);
+        assert_eq!(trial["refit_rows"], 64);
+    }
+    assert_eq!(info["validation"]["exact"], 64);
+    assert_eq!(info["proof"]["assumptions"], 0);
+    success(kamotsu(&out, &["check"]));
+    super::shapes::check(
+        &out,
+        "model",
+        [([255, 2, 0], 2), ([0, 255, 0], -2), ([2, 0, 4], 7)]
+            .map(|(xs, y)| {
+                (
+                    xs.map(|x| Value::int(x, IntTy::U8)).into(),
+                    Value::int(y, IntTy::I8),
+                )
+            })
+            .into(),
+    );
+}
+
+#[test]
 fn typed_tables_preserve_argument_order_and_array_outputs() {
     let tmp = Dir::new("learn-example-columns");
     let root = tmp.path();

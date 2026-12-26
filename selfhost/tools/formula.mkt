@@ -1,0 +1,809 @@
+use affine::sa_kind;
+use affine::sa_signed;
+use affine::sa_word_access;
+use affine::sa_words;
+use affine::sa_total;
+use sequence::seq_sum_model;
+use truncation::signed_euclidean;
+use truncation::signed_product;
+use truncation::signed_divide;
+use truncation::signed_abs;
+use truncation::signed_defined;
+use truncation::signed_model;
+use affine::sa_lanes;
+use affine::sa_low;
+use affine::sa_high;
+use affine::sa_pair;
+use affine::sa_pair_number;
+use affine::sa_extend;
+use affine::sa_zero_byte;
+use affine::sa_widen;
+use affine::sa_merge;
+use affine::sa_xor;
+use modules::spec_target;
+use symbols::param_type;
+use symbols::result_type;
+use symbols::function_effects;
+use symbols::clauses_start;
+use symbols::body_start;
+use affine::sa_mid;
+use affine::sa_option;
+use tokens::arm_end;
+use affine::sa_read;
+use affine::sa_buffer;
+use tokens::boundary;
+use affine::sa_bit;
+use affine::sa_claim;
+use affine::sa_checked;
+use affine::sa_assume;
+use affine::sa_gate;
+use affine::sa_ge;
+use affine::sa_eq;
+use affine::sa_sum;
+use affine::sa_bound;
+use affine::sa_literal;
+use lex::at;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use number::number_value;
+use number::number_type;
+use scan::precedence;
+use symbols::type_code;
+use tokens::closing;
+
+// Local records start at 32. Each stores its declaration position, current
+// and entry values, writability, reborrow destination and scalar type.
+// Parameters have entry values. Locals cannot leak into a contract.
+pub fn sa_lookup(s: &[u8], w: &[u64], name: usize) -> usize {
+    let mut i: usize = w[4] as usize;
+    while i > w[5] as usize
+        decreases i
+    {
+        i -= 1;
+        let p: usize = 32 + i * 6;
+        if same_token(&s, name, w[p] as usize) { return p; }
+    }
+    return 0;
+}
+
+pub fn sa_bind(s: &[u8], w: &mut [u64; 65535], name: usize, x: usize, arg: bool,
+    writable: bool, parent: usize) -> bool
+{
+    if !ident(&s, name) || w[4] >= 160 { return false; }
+    // Function locals are invisible outside the body. A postcondition
+    // binder may therefore reuse the name of an implementation local.
+    let prior: usize = sa_lookup(&s, &w, name);
+    if prior != 0 && (w[9] != 2 || w[prior + 2] != 0) { return false; }
+    let ty: usize = sa_kind(&w, x);
+    if ty < 2 || (ty > 6 && ty != 19 && ty != 12 && ty != 46 && ty != 68 && ty != 28 && !sa_lanes(ty)) { return false; }
+    let p: usize = 32 + 6 * w[4] as usize;
+    w[p] = name as u64;
+    w[p + 1] = x as u64;
+    w[p + 2] = 0;
+    if arg { w[p + 2] = x as u64; }
+    w[p + 3] = 0;
+    if writable { w[p + 3] = 1; }
+    w[p + 4] = parent as u64;
+    w[p + 5] = ty as u64;
+    w[4] = w[4] + 1;
+    return true;
+}
+
+// Only unsuffixed literals can take a new type. Never implicitly narrow an
+// expression or use the expected Boolean type to coerce an integer.
+pub fn sa_as(w: &mut [u64; 65535], x: usize, want: usize) -> usize {
+    let ty: usize = sa_kind(&w, x);
+    if ty == 0 { return 0; }
+    if want == 0 || ty == want { return x; }
+    if ty == 9 && (want == 28 || want == 90) {
+        let n: u64 = w[4096 + x * 64 + 5];
+        return sa_signed(&mut w, n, false, want);
+    }
+    if ty == 9 && (want == 27 || want == 29) {
+        let literal: u64 = w[4096 + x * 64 + 5];
+        return sa_pair_number(&mut w, want, literal);
+    }
+    if ty != 9 || want < 3 || want > 6 { return 0; }
+    let n: u64 = w[4096 + x * 64 + 5];
+    return sa_literal(&mut w, n, want);
+}
+
+// Modes 0 and 3 check machine expressions and executable postconditions.
+// Modes 1 and 2 use mathematical arithmetic in pre- and postconditions.
+fn sa_atom(s: &[u8], w: &mut [u64; 65535], p: usize, stop: usize, mode: usize) -> usize {
+    let q: usize = next(&s, p);
+    if q == stop {
+        if at(&s, p, b"true") || at(&s, p, b"false") {
+            return sa_bit(&mut w, at(&s, p, b"true"));
+        }
+        if (mode == 2 || mode == 3) && at(&s, p, b"result") { return w[6] as usize; }
+        let t: usize = number_type(&s, p);
+        if t == 27 { return sa_pair_number(&mut w, 27, number_value(&s, p)); }
+        if t != 0 { return sa_literal(&mut w, number_value(&s, p), t); }
+        let var: usize = sa_lookup(&s, &w, p);
+        if var == 0 || w[var + 5] == 34 || (mode != 0 && mode != 4 && w[var + 2] == 0) { return 0; }
+        return w[var + 1] as usize;
+    }
+    let name: usize = next(&s, q);
+    if at(&s, q, b".") && at(&s, name, b"len") {
+        let open: usize = next(&s, name);
+        let end: usize = next(&s, open);
+        if !at(&s, open, b"(") || !at(&s, end, b")") || next(&s, end) != stop { return 0; }
+        let slot: usize = sa_lookup(&s, &w, p);
+        if slot == 0 || (w[slot + 5] != 19 && w[slot + 5] != 12) || (mode != 0 && mode != 4 && w[slot + 2] == 0) { return 0; }
+        return w[4096 + 64 * w[slot + 1] as usize + 2] as usize;
+    }
+    if mode == 2 && at(&s, p, b"old") && at(&s, q, b"(") {
+        let end: usize = next(&s, name);
+        if !at(&s, end, b")") || next(&s, end) != stop { return 0; }
+        let var: usize = sa_lookup(&s, &w, name);
+        if var == 0 { return 0; }
+        return w[var + 2] as usize;
+    }
+    if at(&s, q, b"::") && next(&s, name) == stop {
+        let kind: usize = type_code(&s, p);
+        if kind == 28 {
+            if at(&s, name, b"MIN") { return sa_signed(&mut w, 2147483648, true, 28); }
+            if at(&s, name, b"MAX") { return sa_signed(&mut w, 2147483647, false, 28); }
+            return 0;
+        }
+        if kind == 27 {
+            if at(&s, name, b"MIN") { return sa_pair_number(&mut w, 27, 0); }
+            if at(&s, name, b"MAX") { return sa_pair_number(&mut w, 27, 65535); }
+            return 0;
+        }
+        if kind < 3 || kind > 6 { return 0; }
+        if at(&s, name, b"MIN") { return sa_literal(&mut w, 0, kind); }
+        if at(&s, name, b"MAX") { return sa_literal(&mut w, sa_bound(kind), kind); }
+    }
+    return 0;
+}
+
+fn sa_rank(s: &[u8], p: usize, mode: usize) -> usize {
+    if mode != 0 && at(&s, p, b"<==>") { return 2; }
+    if mode != 0 && at(&s, p, b"==>") { return 3; }
+    return precedence(&s, p);
+}
+
+fn sa_op(s: &[u8], start: usize, stop: usize, mode: usize) -> usize {
+    let mut p: usize = start;
+    let mut op: usize = stop;
+    let mut best: usize = 20;
+    let mut prefix: bool = true;
+    while p < stop
+        decreases stop - p
+    {
+        let before: usize = p;
+        if at(&s, p, b"(") || at(&s, p, b"[") {
+            p = closing(&s, p);
+            if p >= stop { return start; }
+            prefix = false;
+        } else {
+            let rank: usize = sa_rank(&s, p, mode);
+            let unary: bool = prefix && at(&s, p, b"-");
+            prefix = rank != 0 || at(&s, p, b"!");
+            if !unary && rank != 0 && rank <= best {
+                if rank == best && (rank == 2 || rank == 3) { return start; }
+                best = rank;
+                op = p;
+            }
+        }
+        p = next(&s, p);
+        if p <= before { return start; }
+    }
+    if p != stop { return start; }
+    return op;
+}
+
+fn compare_terms(s: &[u8], w: &mut [u64; 65535], op: usize, a: usize, b: usize) -> usize {
+    if at(&s, op, b"==") || at(&s, op, b"!=") {
+        let eq: usize = sa_eq(&mut w, a, b);
+        if at(&s, op, b"==") { return eq; }
+        return sa_gate(&mut w, 2, eq, 0);
+    }
+    if at(&s, op, b">=") { return sa_ge(&mut w, a, b); }
+    if at(&s, op, b"<=") { return sa_ge(&mut w, b, a); }
+    if at(&s, op, b"<") {
+        let ge: usize = sa_ge(&mut w, a, b);
+        return sa_gate(&mut w, 2, ge, 0);
+    }
+    if at(&s, op, b">") {
+        let le: usize = sa_ge(&mut w, b, a);
+        return sa_gate(&mut w, 2, le, 0);
+    }
+    return 0;
+}
+
+pub fn formula(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize,
+    want: usize, mode: usize, fuel: usize) -> usize
+{
+    if start >= stop || stop > s.len() || fuel == 0 { return 0; }
+    let op: usize = sa_op(&s, start, stop, mode);
+    if op == start { return 0; }
+    let next_start: usize = next(&s, start);
+    if op == stop {
+        if at(&s, start, b"(") && next(&s, closing(&s, start)) == stop {
+            return formula(&s, &mut w, next_start, closing(&s, start), want, mode, fuel - 1);
+        }
+        if at(&s, start, b"[") && (want == 8 || want == 30) {
+            let close: usize = closing(&s, start);
+            let comma: usize = boundary(&s, next_start, close);
+            if next(&s, close) != stop || !at(&s, comma, b",") { return 0; }
+            let mut ty: usize = 3;
+            if want == 30 { ty = 29; }
+            let mut a: usize = formula(&s, &mut w, next_start, comma, ty, mode, fuel - 1);
+            let mut b: usize = formula(&s, &mut w, next(&s, comma), close, ty, mode, fuel - 1);
+            if want == 30 {
+                a = sa_byte(&w, a);
+                b = sa_byte(&w, b);
+            }
+            return sa_pair(&mut w, want, a, b);
+        }
+        if at(&s, start, b"Seq") && mode == 1 && (want == 30 || want == 0) {
+            return sa_sequence(&s, &mut w, start, stop, fuel - 1);
+        }
+        if mode == 2 && at(&s, start, b"old") && at(&s, next_start, b"(") {
+            let name: usize = next(&s, next_start);
+            let open: usize = next(&s, name);
+            if at(&s, open, b"[") {
+                let slot: usize = sa_lookup(&s, &w, name);
+                let finish: usize = closing(&s, open);
+                let close: usize = next(&s, finish);
+                if slot == 0 || w[slot + 5] != 12 || w[slot + 2] == 0 || !at(&s, close, b")")
+                    || next(&s, close) != stop || (want != 0 && want != 5) { return 0; }
+                // Restrict to immutable input indices. Evaluating an
+                // updated index in the wrong state would change old(a[i]).
+                let term: usize = next(&s, open);
+                let idx: usize = sa_lookup(&s, &w, term);
+                if next(&s, term) != finish || idx == 0 || w[idx + 2] == 0 || w[idx + 3] != 0 { return 0; }
+                let pos: usize = w[idx + 2] as usize;
+                let entry: usize = w[slot + 2] as usize;
+                return sa_word_access(&mut w, entry, pos, open);
+            }
+        }
+        let mut index_open: usize = next_start;
+        if at(&s, index_open, b"(") { index_open = next(&s, closing(&s, index_open)); }
+        if index_open < stop && at(&s, index_open, b"[") {
+            let mut pair_kind: usize = 0;
+            if at(&s, start, b"result") && mode == 2 { pair_kind = sa_kind(&w, w[6] as usize); }
+            else if at(&s, next_start, b"(") && !at(&s, start, b"old") { pair_kind = 30; }
+            else {
+                let slot: usize = sa_lookup(&s, &w, start);
+                if slot != 0 { pair_kind = w[slot + 5] as usize; }
+            }
+            if pair_kind == 8 || pair_kind == 30 {
+                let array: usize = formula(&s, &mut w, start, index_open, pair_kind, mode, fuel - 1);
+                let k: usize = next(&s, index_open);
+                let close: usize = next(&s, k);
+                if array == 0 || !at(&s, close, b"]") || next(&s, close) != stop { return 0; }
+                let mut b: usize = 0;
+                if at(&s, k, b"0") { b = sa_low(&w, array); }
+                if at(&s, k, b"1") { b = sa_high(&w, array); }
+                if pair_kind == 30 { b = sa_extend(&mut w, 29, b); }
+                return sa_as(&mut w, b, want);
+            }
+        }
+        if (mode == 1 || mode == 2) && ident(&s, start) && at(&s, next_start, b"(")
+            && !at(&s, start, b"old") && !at(&s, start, b"Some") {
+            let model: usize = sa_model(&s, &mut w, start, stop, mode, fuel - 1);
+            return sa_as(&mut w, model, want);
+        }
+        if at(&s, start, b"-") {
+            if number_type(&s, next_start) == 9 && next(&s, next_start) == stop {
+                if want != 0 && want != 28 && want != 90 { return 0; }
+                let mut ty: usize = 28;
+                if want == 90 { ty = 90; }
+                return sa_signed(&mut w, number_value(&s, next_start), true, ty);
+            }
+            if (mode != 1 && mode != 2) || (want != 0 && want != 90) || !at(&s, next_start, b"(") { return 0; }
+            let minus: usize = next(&s, next_start);
+            let x: usize = next(&s, minus);
+            let slash: usize = next(&s, x);
+            let y: usize = next(&s, slash);
+            let close: usize = next(&s, y);
+            if !at(&s, minus, b"-") || !at(&s, slash, b"/") || !at(&s, close, b")")
+                || next(&s, close) != stop { return 0; }
+            let a: usize = formula(&s, &mut w, x, slash, 28, mode, fuel - 1);
+            let b: usize = formula(&s, &mut w, y, close, 28, mode, fuel - 1);
+            return signed_euclidean(&mut w, a, b, slash, true);
+        }
+        if want == 46 || want == 68 {
+            if at(&s, start, b"None") && next_start == stop { return sa_option(&mut w, want, 0); }
+            if at(&s, start, b"Some") && at(&s, next_start, b"(") {
+                let close: usize = closing(&s, next_start);
+                if close >= stop || next(&s, close) != stop { return 0; }
+                let payload: usize = formula(&s, &mut w, next(&s, next_start), close, want - 40, mode, fuel - 1);
+                if payload == 0 { return 0; }
+                return sa_option(&mut w, want, payload);
+            }
+        }
+        if at(&s, start, b"!") {
+            if want != 0 && want != 2 { return 0; }
+            let x: usize = formula(&s, &mut w, next_start, stop, 2, mode, fuel - 1);
+            return sa_gate(&mut w, 2, x, 0);
+        }
+        if (next_start < stop && at(&s, next_start, b"[")) || (at(&s, start, b"old") && at(&s, next(&s, closing(&s, next_start)), b"[")) {
+            let mut name: usize = start;
+            let mut open: usize = next_start;
+            let mut offset: usize = 1;
+            if at(&s, start, b"old") {
+                if (mode != 2 && mode != 4) || !at(&s, next_start, b"(") { return 0; }
+                name = next(&s, next_start);
+                let close: usize = next(&s, name);
+                if !at(&s, close, b")") { return 0; }
+                open = next(&s, close);
+                offset = 2;
+            }
+            let slot: usize = sa_lookup(&s, &w, name);
+            if slot == 0 || (w[slot + 5] != 19 && w[slot + 5] != 12) || (mode != 0 && mode != 4 && w[slot + 2] == 0) { return 0; }
+            let index_end: usize = closing(&s, open);
+            if index_end >= stop || next(&s, index_end) != stop { return 0; }
+            let index: usize = formula(&s, &mut w, next(&s, open), index_end, 6, mode, fuel - 1);
+            let array: usize = w[slot + offset] as usize;
+            if w[slot + 5] == 12 {
+                if want != 0 && want != 5 { return 0; }
+                return sa_word_access(&mut w, array, index, open);
+            }
+            if want != 0 && want != 4 { return 0; }
+            return sa_read(&mut w, array, index, open);
+        }
+        let atom: usize = sa_atom(&s, &mut w, start, stop, mode);
+        return sa_as(&mut w, atom, want);
+    }
+    let rhs: usize = next(&s, op);
+    let rank: usize = sa_rank(&s, op, mode);
+    if rank <= 5 {
+        if want != 0 && want != 2 { return 0; }
+        let a: usize = formula(&s, &mut w, start, op, 2, mode, fuel - 1);
+        if a == 0 { return 0; }
+        // Machine operators short circuit. Only the reached operand may
+        // require a range proof. Contracts use mathematical expressions.
+        let path: u64 = w[2];
+        if mode == 0 || mode == 3 || mode == 4 || (mode == 2 && rank == 3) {
+            let mut guard: usize = a;
+            if rank == 4 { guard = sa_gate(&mut w, 2, a, 0); }
+            let extended: bool = sa_assume(&mut w, guard);
+            if !extended { return 0; }
+        }
+        let b: usize = formula(&s, &mut w, rhs, stop, 2, mode, fuel - 1);
+        w[2] = path;
+        if rank == 2 { return sa_gate(&mut w, 5, a, b); }
+        if rank == 3 {
+            let neg: usize = sa_gate(&mut w, 2, a, 0);
+            return sa_gate(&mut w, 4, neg, b);
+        }
+        if rank == 4 { return sa_gate(&mut w, 4, a, b); }
+        return sa_gate(&mut w, 3, a, b);
+    }
+    if rank == 13 && next(&s, rhs) == stop && (at(&s, rhs, b"u8") || at(&s, rhs, b"u16") || at(&s, rhs, b"int")) {
+        let dest: usize = type_code(&s, rhs);
+        if want != 0 && want != dest && !(dest == 29 && want == 90) { return 0; }
+        let value: usize = formula(&s, &mut w, start, op, 0, mode, fuel - 1);
+        let source_ty: usize = sa_kind(&w, value);
+        if dest == 29 && source_ty == 28 && (mode == 1 || mode == 2) && (want == 0 || want == 90) {
+            return value;
+        }
+        if dest == 3 && source_ty == 27 {
+            // Makoto narrowing traps on a nonzero high byte, including
+            // when the destination is only used inside a larger term.
+            let top: usize = sa_high(&w, value);
+            let zero: usize = sa_literal(&mut w, 0, 3);
+            let fits: usize = sa_eq(&mut w, top, zero);
+            let valid: bool = sa_claim(&mut w, op, 11, fits);
+            if !valid { return 0; }
+            return sa_low(&w, value);
+        }
+        if source_ty == 3 { return sa_extend(&mut w, dest, value); }
+        if dest == 29 && source_ty == 27 {
+            let lo: usize = sa_low(&w, value);
+            let hi: usize = sa_high(&w, value);
+            return sa_pair(&mut w, 29, lo, hi);
+        }
+        return 0;
+    }
+    if rank == 13 && mode == 0 && at(&s, rhs, b"u64") && next(&s, rhs) == stop {
+        if want != 0 && want != 5 { return 0; }
+        let word: usize = formula(&s, &mut w, start, op, 0, mode, fuel - 1);
+        let ty: usize = sa_kind(&w, word);
+        if ty == 27 { return sa_widen(&mut w, word); }
+        if ty < 3 || ty > 6 { return 0; }
+        let zero: usize = sa_literal(&mut w, 0, 5);
+        return sa_sum(&mut w, word, zero, false, 5);
+    }
+    let radix: bool = mode == 1 && want == 0 && rank == 12
+        && ((at(&s, start, b"256") && next_start == op) || (at(&s, rhs, b"256") && next(&s, rhs) == stop));
+    if rank == 12 && !radix && (want == 0 || want == 28 || want == 90) {
+        let mathematical: bool = mode == 1 || mode == 2;
+        if at(&s, op, b"*") {
+            if !mathematical || want == 28 { return 0; }
+            let q: usize = formula(&s, &mut w, start, op, 90, mode, fuel - 1);
+            let y: usize = formula(&s, &mut w, rhs, stop, 28, mode, fuel - 1);
+            return signed_product(&mut w, q, y);
+        }
+        let x: usize = formula(&s, &mut w, start, op, 28, mode, fuel - 1);
+        let y: usize = formula(&s, &mut w, rhs, stop, 28, mode, fuel - 1);
+        if mathematical {
+            if want == 28 || !at(&s, op, b"/") { return 0; }
+            return signed_euclidean(&mut w, x, y, op, false);
+        }
+        if want == 90 { return 0; }
+        return signed_divide(&mut w, x, y, op, true, at(&s, op, b"%"));
+    }
+    if rank == 9 || rank == 10 || rank == 12 {
+        let mut ty: usize = 27;
+        if rank == 12 { ty = 29; }
+        if want != 0 && want != ty { return 0; }
+        let mut first: usize = start;
+        let mut end: usize = op;
+        let product: bool = at(&s, op, b"*");
+        if product {
+            if next_start != op || !at(&s, start, b"256") { return 0; }
+            first = rhs;
+            end = stop;
+        } else if next(&s, rhs) != stop { return 0; }
+        else if rank == 9 {
+            if !at(&s, rhs, b"0xFF") && !at(&s, rhs, b"255") { return 0; }
+        } else if rank == 10 {
+            if !at(&s, rhs, b"8") { return 0; }
+        } else if !at(&s, rhs, b"256") { return 0; }
+        let x: usize = formula(&s, &mut w, first, end, ty, mode, fuel - 1);
+        if x == 0 { return 0; }
+        let lo: usize = sa_low(&w, x);
+        let hi: usize = sa_high(&w, x);
+        if product || at(&s, op, b"<<") {
+            if !sa_zero_byte(&w, hi) { return 0; }
+            let zero: usize = sa_literal(&mut w, 0, 3);
+            return sa_pair(&mut w, ty, zero, lo);
+        }
+        if at(&s, op, b"/") || at(&s, op, b">>") { return sa_extend(&mut w, ty, hi); }
+        if at(&s, op, b"%") || at(&s, op, b"&") { return sa_extend(&mut w, ty, lo); }
+        return 0;
+    }
+    if rank != 6 && rank != 7 && rank != 8 && rank != 11 { return 0; }
+    // Match the exact unsigned midpoint expression over two bindings.
+    // Any change to its operator, divisor, grouping or repeated operand
+    // falls back to the ordinary arithmetic rules, which reject division.
+    if mode == 0 && (want == 0 || want == 6) && at(&s, op, b"+") && op == next_start && at(&s, rhs, b"(") {
+        let hi: usize = next(&s, rhs);
+        let minus: usize = next(&s, hi);
+        let lo: usize = next(&s, minus);
+        let close: usize = next(&s, lo);
+        let slash: usize = next(&s, close);
+        let two: usize = next(&s, slash);
+        if at(&s, minus, b"-") && same_token(&s, start, lo) && at(&s, close, b")")
+            && at(&s, slash, b"/") && at(&s, two, b"2") && next(&s, two) == stop {
+            let a: usize = sa_lookup(&s, &w, lo);
+            let b: usize = sa_lookup(&s, &w, hi);
+            if a == 0 || b == 0 { return 0; }
+            let x: usize = w[a + 1] as usize;
+            let y: usize = w[b + 1] as usize;
+            return sa_mid(&mut w, x, y, op);
+        }
+    }
+    let mut hint: usize = want;
+    if rank == 6 {
+        if want != 0 && want != 2 { return 0; }
+        hint = 0;
+        let previous: usize = sa_op(&s, start, op, mode);
+        if previous < op && sa_rank(&s, previous, mode) == 6 {
+            if !at(&s, op, b"<=") || !at(&s, previous, b"<=") || previous <= start { return 0; }
+            let x: usize = formula(&s, &mut w, start, previous, 6, mode, fuel - 1);
+            let y: usize = formula(&s, &mut w, next(&s, previous), op, 6, mode, fuel - 1);
+            let z: usize = formula(&s, &mut w, rhs, stop, 6, mode, fuel - 1);
+            let lo: usize = sa_ge(&mut w, y, x);
+            let hi: usize = sa_ge(&mut w, z, y);
+            return sa_gate(&mut w, 3, lo, hi);
+        }
+    }
+    let mut left: usize = formula(&s, &mut w, start, op, hint, mode, fuel - 1);
+    if left == 0 { return 0; }
+    hint = sa_kind(&w, left);
+    if hint == 9 { hint = 0; }
+    let signed: bool = (mode == 1 || mode == 2) && (hint == 28 || hint == 90);
+    if signed && rank == 6 { hint = 0; }
+    if rank == 6 && (hint == 3 || hint == 27) && mode == 2 && ident(&s, rhs)
+        && at(&s, next(&s, rhs), b"(") {
+        let empty: [u64; 1] = [0; 1];
+        let helper: usize = spec_target(&empty[0..0], &s, rhs, rhs);
+        if sa_digit_model(&s, helper) {
+            if hint == 3 { left = sa_extend(&mut w, 29, left); }
+            else {
+                let low: usize = sa_low(&w, left);
+                let high: usize = sa_high(&w, left);
+                left = sa_pair(&mut w, 29, low, high);
+            }
+            hint = 29;
+        }
+    }
+    let right: usize = formula(&s, &mut w, rhs, stop, hint, mode, fuel - 1);
+    if right == 0 { return 0; }
+    let kind: usize = sa_kind(&w, right);
+    if signed && rank == 6 {
+        let mut converted: usize = right;
+        if kind == 9 { converted = sa_as(&mut w, right, 90); }
+        if sa_kind(&w, converted) != 28 && sa_kind(&w, converted) != 90 { return 0; }
+        return compare_terms(&s, &mut w, op, left, converted);
+    }
+    left = sa_as(&mut w, left, kind);
+    if left == 0 { return 0; }
+    if rank == 6 { return compare_terms(&s, &mut w, op, left, right); }
+    if rank == 7 || (rank == 11 && at(&s, op, b"+") && kind == 29) {
+        if rank == 7 && kind != 27 { return 0; }
+        return sa_merge(&mut w, left, right);
+    }
+    if signed && rank == 11 && kind == 90 {
+        return sa_sum(&mut w, left, right, at(&s, op, b"-"), 90);
+    }
+    if rank == 8 { return sa_xor(&mut w, left, right); }
+    if kind < 3 || kind > 6 { return 0; }
+    let sub: bool = at(&s, op, b"-");
+    if mode == 1 || mode == 2 { return sa_sum(&mut w, left, right, sub, kind); }
+    return sa_checked(&mut w, left, right, sub, kind, op);
+}
+
+// Parse a concrete word vector. Explicit lists and repeat counts have
+// the same bound. Each element is checked at the declared word width.
+pub fn sa_vector(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize, ty: usize) -> usize {
+    if ty != 12 && ty != 19 { return 0; }
+    let mut word: usize = 4;
+    if ty == 12 { word = 5; }
+    let end: usize = closing(&s, start);
+    if !at(&s, start, b"[") || end >= stop || next(&s, end) != stop { return 0; }
+    let mut values: [u64; 16] = [0; 16];
+    let mut p: usize = next(&s, start);
+    let mut n: usize = 0;
+    while p < end
+        decreases end - p
+    {
+        let sep: usize = boundary(&s, p, end);
+        if n >= 16 || sep <= p || sep > end { return 0; }
+        let value: usize = formula(&s, &mut w, p, sep, word, 0, 64);
+        if value == 0 { return 0; }
+        values[n] = value as u64;
+        n += 1;
+        if sep == end { p = end; }
+        else if at(&s, sep, b",") { p = next(&s, sep); }
+        else if at(&s, sep, b";") {
+            let count: usize = next(&s, sep);
+            if n != 1 || next(&s, count) != end || number_type(&s, count) != 9 { return 0; }
+            let size: usize = number_value(&s, count) as usize;
+            if size == 0 || size > 16 { return 0; }
+            while n < size
+                decreases size - n
+            {
+                values[n] = value as u64;
+                n += 1;
+            }
+            p = end;
+        } else { return 0; }
+    }
+    let length: usize = sa_literal(&mut w, n as u64, 6);
+    let mut id: usize = 0;
+    if ty == 12 { id = sa_words(&mut w, length, false); }
+    else { id = sa_buffer(&mut w, length, 0, 0); }
+    if id == 0 { return 0; }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        w[4096 + 64 * id + 6 + i] = values[i];
+        i += 1;
+    }
+    return id;
+}
+
+// A universally quantified range predicate is checked at an arbitrary
+// machine index. It may read the current and initial buffer only at that
+// index. Its body is reached only if lo <= k < hi. The surrounding claim
+// must still prove the entire implication, even for an empty interval.
+pub fn sa_property(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize, mode: usize) -> usize {
+    if !at(&s, start, b"forall") { return formula(&s, &mut w, start, stop, 2, mode, 64); }
+    if w[8] == 0 || w[9] != 0 || (mode != 2 && mode != 4) { return 0; }
+    let bar: usize = next(&s, start);
+    let name: usize = next(&s, bar);
+    let sep: usize = next(&s, name);
+    if !at(&s, bar, b"|") || !at(&s, sep, b"in") { return 0; }
+    let low: usize = next(&s, sep);
+    let dots: usize = boundary(&s, low, stop);
+    if !at(&s, dots, b"..") { return 0; }
+    let high: usize = next(&s, dots);
+    let mut end: usize = high;
+    while end < stop && !at(&s, end, b"|")
+        decreases stop - end
+    {
+        let step: usize = next(&s, end);
+        if step <= end { return 0; }
+        end = step;
+    }
+    if end >= stop { return 0; }
+    let lo: usize = formula(&s, &mut w, low, dots, 6, mode, 64);
+    let hi: usize = formula(&s, &mut w, high, end, 6, mode, 64);
+    if lo == 0 || hi == 0 { return 0; }
+    let k: usize = w[8] as usize;
+    let lower: usize = sa_ge(&mut w, k, lo);
+    let beyond: usize = sa_ge(&mut w, k, hi);
+    let upper: usize = sa_gate(&mut w, 2, beyond, 0);
+    let inside: usize = sa_gate(&mut w, 3, lower, upper);
+    let saved: u64 = w[2];
+    let scope: u64 = w[4];
+    let entered: bool = sa_assume(&mut w, inside);
+    if mode == 2 { w[9] = 2; }
+    let bound: bool = sa_bind(&s, &mut w, name, k, true, false, 0);
+    if !entered || !bound { return 0; }
+    w[9] = 1;
+    let body: usize = formula(&s, &mut w, next(&s, end), stop, 2, mode, 64);
+    w[9] = 0;
+    w[4] = scope;
+    w[2] = saved;
+    let outside: usize = sa_gate(&mut w, 2, inside, 0);
+    return sa_gate(&mut w, 4, outside, body);
+}
+
+// Decode both arms, even when a constructor is statically known. The
+// caller checks each reachable body under its own binding environment.
+pub fn sa_arms(s: &[u8], brace: usize, arms: &mut [u64; 5]) -> bool {
+    if !at(&s, brace, b"{") { return false; }
+    let close: usize = closing(&s, brace);
+    if close >= s.len() { return false; }
+    let mut p: usize = next(&s, brace);
+    let mut n: usize = 0;
+    while n < 2
+        decreases 2 - n
+    {
+        let mut por: usize = 0;
+        if at(&s, p, b"Some") {
+            por = 2;
+            let left: usize = next(&s, p);
+            let name: usize = next(&s, left);
+            let right: usize = next(&s, name);
+            if !at(&s, left, b"(") || !ident(&s, name) || !at(&s, right, b")") { return false; }
+            arms[4] = name as u64;
+            p = right;
+        } else if !at(&s, p, b"None") { return false; }
+        let arrow: usize = next(&s, p);
+        if arms[por] != 0 || !at(&s, arrow, b"=>") { return false; }
+        let start: usize = next(&s, arrow);
+        let end: usize = arm_end(&s, start, close);
+        if start >= end || end > close { return false; }
+        arms[por] = start as u64;
+        arms[por + 1] = end as u64;
+        p = end;
+        if at(&s, start, b"{") { p = next(&s, p); }
+        if at(&s, p, b",") { p = next(&s, p); }
+        n += 1;
+    }
+    return p == close;
+}
+
+pub fn sa_post(s: &[u8], w: &mut [u64; 65535], first: usize, stop: usize) -> usize {
+    if !at(&s, first, b"match") { return sa_property(&s, &mut w, first, stop, 2); }
+    let value: usize = next(&s, first);
+    let brace: usize = next(&s, value);
+    if !at(&s, value, b"result") || next(&s, closing(&s, brace)) != stop { return 0; }
+    let x: usize = w[6] as usize;
+    if sa_kind(&w, x) != 46 && sa_kind(&w, x) != 68 { return 0; }
+    let mut arms: [u64; 5] = [0; 5];
+    let ok: bool = sa_arms(&s, brace, &mut arms);
+    if !ok { return 0; }
+    let payload: usize = w[4096 + 64 * x + 2] as usize;
+    let scope: u64 = w[4];
+    let mut arm: usize = 0;
+    if payload != 0 {
+        arm = 2;
+        w[9] = 2;
+        let bound: bool = sa_bind(&s, &mut w, arms[4] as usize, payload, true, false, 0);
+        w[9] = 0;
+        if !bound { return 0; }
+    }
+    let pred: usize = sa_property(&s, &mut w, arms[arm] as usize, arms[arm + 1] as usize, 2);
+    w[4] = scope;
+    return pred;
+}
+
+// Expand a pure word definition in a fresh parameter scope. A definition
+// has no access to the caller's names, result, or previous snapshots.
+// The source pass separately checks the entire body at arbitrary inputs.
+pub fn sa_word_model(s: &[u8], name: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    return name < s.len() && result_type(&s, name) == 4 && param_type(&s, name, 0) == 4
+        && param_type(&s, name, 1) == 4 && param_type(&s, name, 2) == 0
+        && function_effects(&empty[0..0], &s, name) == 0
+        && clauses_start(&s, name) == body_start(&s, name) && body_start(&s, name) < s.len();
+}
+
+fn sa_model(s: &[u8], w: &mut [u64; 65535], first: usize, stop: usize, mode: usize, fuel: usize) -> usize {
+    if fuel == 0 { return 0; }
+    let empty: [u64; 1] = [0; 1];
+    let decl: usize = spec_target(&empty[0..0], &s, first, first);
+    let digits: bool = sa_digit_model(&s, decl);
+    if mode == 2 && seq_sum_model(&s, decl) {
+        let open: usize = next(&s, first);
+        let close: usize = closing(&s, open);
+        if next(&s, close) != stop { return 0; }
+        let words: usize = formula(&s, &mut w, next(&s, open), close, 12, mode, fuel - 1);
+        return sa_total(&mut w, words);
+    }
+    let model: usize = signed_model(&s, decl);
+    if !digits && model == 0 && !sa_word_model(&s, decl) { return 0; }
+    let mut ty: usize = param_type(&s, decl, 0);
+    if model == 2 { ty = 90; }
+    let single: bool = param_type(&s, decl, 1) == 0;
+    let open: usize = next(&s, first);
+    let end: usize = closing(&s, open);
+    let start: usize = next(&s, open);
+    let comma: usize = boundary(&s, start, end);
+    if next(&s, end) != stop || (single && comma != end) || (!single && !at(&s, comma, b",")) { return 0; }
+    let x: usize = formula(&s, &mut w, start, comma, ty, mode, fuel - 1);
+    if x == 0 { return 0; }
+    let mut y: usize = 0;
+    if !single {
+        y = formula(&s, &mut w, next(&s, comma), end, ty, mode, fuel - 1);
+        if y == 0 { return 0; }
+    }
+    if model == 1 { return signed_defined(&mut w, x, y); }
+    if model == 2 { return signed_abs(&mut w, x); }
+    if model == 3 || model == 4 { return signed_divide(&mut w, x, y, first, false, model == 4); }
+    let a: usize = next(&s, next(&s, decl));
+    let sep: usize = next(&s, next(&s, next(&s, a)));
+    let b: usize = next(&s, sep);
+    if !single && !at(&s, sep, b",") { return 0; }
+    let scope: u64 = w[4];
+    let base: u64 = w[5];
+    w[5] = scope;
+    let bound_x: bool = sa_bind(&s, &mut w, a, x, true, false, 0);
+    let mut bound_y: bool = true;
+    if !single { bound_y = sa_bind(&s, &mut w, b, y, true, false, 0); }
+    if !bound_x || !bound_y { return 0; }
+    let brace: usize = body_start(&s, decl);
+    let value: usize = formula(&s, &mut w, next(&s, brace), closing(&s, brace), result_type(&s, decl), 1, fuel - 1);
+    w[4] = scope;
+    w[5] = base;
+    return value;
+}
+
+fn sa_byte(w: &[u64], x: usize) -> usize {
+    if sa_kind(&w, x) != 29 || !sa_zero_byte(&w, sa_high(&w, x)) { return 0; }
+    return sa_low(&w, x);
+}
+
+// Sequence models materialize exactly two byte-valued integers. Reject
+// missing, extra or out-of-range elements rather than truncating a push.
+fn sa_sequence(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize, fuel: usize) -> usize {
+    if fuel == 0 { return 0; }
+    let colon: usize = next(&s, start);
+    let ctor: usize = next(&s, colon);
+    let left: usize = next(&s, ctor);
+    let right: usize = next(&s, left);
+    if !at(&s, colon, b"::") || !at(&s, ctor, b"empty") || !at(&s, left, b"(") || !at(&s, right, b")") { return 0; }
+    let mut dot: usize = next(&s, right);
+    let mut data: [u64; 2] = [0; 2];
+    let mut i: usize = 0;
+    while i < 2
+        decreases 2 - i
+    {
+        let method: usize = next(&s, dot);
+        let open: usize = next(&s, method);
+        let close: usize = closing(&s, open);
+        if !at(&s, dot, b".") || !at(&s, method, b"push") || !at(&s, open, b"(") || close >= stop { return 0; }
+        let x: usize = formula(&s, &mut w, next(&s, open), close, 29, 1, fuel - 1);
+        data[i] = sa_byte(&w, x) as u64;
+        dot = next(&s, close);
+        i += 1;
+    }
+    if dot != stop { return 0; }
+    return sa_pair(&mut w, 30, data[0] as usize, data[1] as usize);
+}
+
+// Inline mathematical definitions only at their applications. This
+// bounded fragment accepts one or two integer parameters and no effects,
+// preconditions or recursion. Expansion fuel prevents cyclic definitions.
+pub fn sa_digit_model(s: &[u8], name: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if name >= s.len() || param_type(&s, name, 0) != 29 || param_type(&s, name, 2) != 0 { return false; }
+    let b: usize = param_type(&s, name, 1);
+    let ty: usize = result_type(&s, name);
+    return (b == 0 || b == 29) && (ty == 29 || ty == 30)
+        && function_effects(&empty[0..0], &s, name) == 0
+        && clauses_start(&s, name) == body_start(&s, name) && body_start(&s, name) < s.len();
+}

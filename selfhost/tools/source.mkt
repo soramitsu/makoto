@@ -1,0 +1,290 @@
+mod execution;
+mod ordering;
+mod formula;
+mod truncation;
+mod sequence;
+mod affine;
+mod goals;
+mod search;
+mod branches;
+mod witness;
+mod resolver;
+mod manifest;
+mod digest;
+mod files;
+mod compiler;
+mod statements;
+mod expr;
+mod storage;
+mod scan;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+
+use execution::sa_invoke;
+use goals::sa_goals;
+use ordering::order_body;
+use formula::sa_word_model;
+use truncation::signed_model;
+use sequence::seq_sum_model;
+use sequence::seq_induction;
+use formula::sa_digit_model;
+use symbols::array_len;
+use goals::sa_digest;
+use resolver::resolve_pinned;
+use files::argument;
+use files::argument_absent;
+use files::append_bytes;
+use files::read_file;
+use files::bytes_equal;
+use compiler::compile;
+use modules::companions;
+use modules::imports;
+use modules::root_items;
+use symbols::find_fn;
+use symbols::console_name;
+use symbols::host_name;
+use symbols::body_start;
+use symbols::param_type;
+use symbols::result_type;
+use tokens::closing;
+use lex::at;
+use lex::end;
+use lex::ident;
+use lex::valid_source;
+use lex::next;
+use lex::same_token;
+use lex::skip;
+
+// The proof input is only a sequence of witnesses. Reconstruct the ordered
+// goal list from locked source on both paths, including tests and examples.
+fn sa_case(s: &[u8], name: usize, specs: usize, call: usize, test: bool, tag: u64,
+    base: &[u8], certs: &[u8], state: &mut [u64; 2], out: &mut Vec<u8>) -> bool uses alloc, io
+{
+    let mut arena: [u64; 65535] = [0; 65535];
+    arena[7] = specs as u64;
+    arena[12] = tag;
+    let mut mode: usize = 0;
+    let mut owner: usize = name;
+    if call < s.len() { mode = 2; owner = call; }
+    let mut x: usize = 0;
+    if name >= specs && param_type(&s, name, 0) == 34 {
+        if mode != 0 { return false; }
+        x = seq_induction(&s, &mut arena, name, result_type(&s, name) == 1);
+    } else { x = sa_invoke(&s, &mut arena, name, call, mode, test, name, 32); }
+    if x == 0 {
+        eprint_bytes(b"Unsupported source item ");
+        eprint_bytes(&s[name..end(&s, name)]);
+        eprint_bytes(b"\n");
+        return false;
+    }
+    return sa_goals(&arena, owner, &base, &certs, &mut state, &mut out);
+}
+
+// Enumerate both constructors of a single optional argument. The Some
+// case carries an arbitrary payload, so no payload is omitted.
+fn sa_item(s: &[u8], name: usize, specs: usize, call: usize, test: bool,
+    base: &[u8], certs: &[u8], state: &mut [u64; 2], out: &mut Vec<u8>) -> bool uses alloc, io
+{
+    let mut i: usize = 0;
+    let mut option: bool = false;
+    while i < 16 && param_type(&s, name, i) != 0
+        decreases 16 - i
+    {
+        if param_type(&s, name, i) == 46 || param_type(&s, name, i) == 68 {
+            if option { return false; }
+            option = true;
+        }
+        i += 1;
+    }
+    let ok: bool = sa_case(&s, name, specs, call, test, 0, &base, &certs, &mut state, &mut out);
+    if !ok || !option || call < s.len() { return ok; }
+    return sa_case(&s, name, specs, call, test, 1, &base, &certs, &mut state, &mut out);
+}
+
+fn sa_specs(s: &[u8]) -> usize {
+    let mut p: usize = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step: usize = next(&s, p);
+        if step <= p { return 0; }
+        if at(&s, p, b"#") && at(&s, step, b"spec") { return p; }
+        p = step;
+    }
+    return p;
+}
+
+fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
+    out: &mut Vec<u8>) -> bool uses alloc, io
+{
+    // An empty declaration catalog selects the independent scanning path.
+    let empty: [u64; 1] = [0; 1];
+    if !valid_source(&s) { return false; }
+    let specs: usize = sa_specs(&s);
+    if specs == 0 || (specs < s.len() && !companions(&empty[0..0], &s, specs)) { return false; }
+    let mut p: usize = imports(&empty[0..0], &s, root_items(&s));
+    if p > specs { return false; }
+    let mut entry: bool = false;
+    let mut root: bool = true;
+    let mut pending: usize = skip(&s, 0);
+    while p < specs
+        decreases specs - p
+    {
+        let before: usize = p;
+        if at(&s, p, b"#") && at(&s, next(&s, p), b"file") {
+            let file: usize = next(&s, next(&s, p));
+            let expected: usize = next(&s, pending);
+            if !at(&s, pending, b"mod") || !same_token(&s, file, expected) { return false; }
+            pending = next(&s, next(&s, expected));
+            root = false;
+            p = imports(&empty[0..0], &s, next(&s, file));
+        }
+        let test: bool = at(&s, p, b"#");
+        if test {
+            let open: usize = next(&s, p);
+            let word: usize = next(&s, open);
+            let close: usize = next(&s, word);
+            if !at(&s, open, b"[") || !at(&s, word, b"test") || !at(&s, close, b"]") { return false; }
+            p = next(&s, close);
+        } else if at(&s, p, b"pub") { p = next(&s, p); }
+        if !at(&s, p, b"fn") { return false; }
+        let name: usize = next(&s, p);
+        if !ident(&s, name) || !at(&s, next(&s, name), b"(") || find_fn(&empty[0..0], &s, name) != name
+            || console_name(&s, name) || host_name(&s, name) { return false; }
+        let ty: usize = result_type(&s, name);
+        if ty == 0 || (ty > 6 && ty != 46 && ty != 68 && ty != 28 && ty != 8 && ty != 27) { return false; }
+        if ty == 8 {
+            let arrow: usize = next(&s, closing(&s, next(&s, name)));
+            if array_len(&s, next(&s, arrow)) != 2 { return false; }
+        }
+        if at(&s, name, b"main") {
+            if test || entry || !root || (ty != 1 && ty != 3) || param_type(&s, name, 0) != 0 { return false; }
+            entry = true;
+        }
+        if test && (ty != 1 || param_type(&s, name, 0) != 0) { return false; }
+        let close: usize = closing(&s, body_start(&s, name));
+        if close >= specs { return false; }
+        let accepted: bool = sa_item(&s, name, specs, s.len(), test, &base, &certs, &mut state, &mut out);
+        if !accepted { return false; }
+        p = next(&s, close);
+        if p <= before || p > specs { return false; }
+    }
+    if !entry || p != specs || at(&s, pending, b"mod") { return false; }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if at(&s, p, b"#") {
+            if !at(&s, next(&s, p), b"spec") && !at(&s, next(&s, p), b"proof") { return false; }
+            p = next(&s, next(&s, next(&s, p)));
+        } else if at(&s, p, b"lemma") || (at(&s, p, b"pub") && at(&s, next(&s, p), b"lemma")) {
+            if at(&s, p, b"pub") { p = next(&s, p); }
+            let lemma_name: usize = next(&s, p);
+            let accepted: bool = sa_item(&s, lemma_name, specs, s.len(), false, &base, &certs, &mut state, &mut out);
+            if !accepted || result_type(&s, lemma_name) != 1 { return false; }
+            p = next(&s, closing(&s, body_start(&s, lemma_name)));
+        } else if at(&s, p, b"spec") || (at(&s, p, b"pub") && at(&s, next(&s, p), b"spec")) {
+            if at(&s, p, b"pub") { p = next(&s, p); }
+            let decl: usize = next(&s, next(&s, p));
+            let mut close: usize = order_body(&s, decl);
+            if close >= s.len() && (sa_digit_model(&s, decl) || signed_model(&s, decl) != 0) { close = closing(&s, body_start(&s, decl)); }
+            if close >= s.len() && (sa_word_model(&s, decl) || seq_sum_model(&s, decl)) {
+                let valid: bool = sa_item(&s, decl, specs, s.len(), false, &base, &certs, &mut state, &mut out);
+                if !valid { return false; }
+                close = closing(&s, body_start(&s, decl));
+            }
+            if close >= s.len() { return false; }
+            p = next(&s, close);
+        } else {
+            let mut semi: usize = p;
+            while semi < s.len() && !at(&s, semi, b";")
+                decreases s.len() - semi
+            {
+                let at_start: usize = semi;
+                if at(&s, semi, b"(") || at(&s, semi, b"[") { semi = closing(&s, semi); }
+                semi = next(&s, semi);
+                if semi <= at_start { return false; }
+            }
+            if semi >= s.len() { return false; }
+            if at(&s, p, b"example") {
+                let subject: usize = next(&s, p);
+                let name: usize = find_fn(&empty[0..0], &s, subject);
+                let open: usize = next(&s, subject);
+                if name >= specs || !at(&s, open, b"(") { return false; }
+                let accepted: bool = sa_item(&s, name, specs, open, false, &base, &certs, &mut state, &mut out);
+                if !accepted { return false; }
+            } else {
+                if at(&s, p, b"pub") { p = next(&s, p); }
+                // sa_entry and sa_exit already checked every attached clause.
+                if !at(&s, p, b"fn") || find_fn(&empty[0..0], &s, next(&s, p)) >= specs { return false; }
+            }
+            p = next(&s, semi);
+        }
+        if p <= before { return false; }
+    }
+    return state[1] != 0 && state[0] == certs.len() as u64;
+}
+
+fn source_command(mode: &[u8], dir: &[u8], lock: &[u8], file: &[u8]) -> u8 uses fs, io, alloc {
+    let mut pin: Vec<u8> = vec_new();
+    let mut s: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&lock, &mut pin);
+    if !loaded { return 1; }
+    let resolved: bool = resolve_pinned(&dir, &pin, &mut s);
+    if !resolved { eprint_bytes(b"Source lock mismatch or invalid package.\n"); return 1; }
+    let mut payload: Vec<u8> = vec_new();
+    let mut base: Vec<u8> = vec_new();
+    let mut header: Vec<u8> = vec_new();
+    if !append_bytes(&mut payload, b"makoto-seed-affine/7\n") || !append_bytes(&mut payload, &pin)
+        || !append_bytes(&mut payload, &s) || !sa_digest(&payload, &mut base)
+        || !append_bytes(&mut header, b"makoto-seed-affine/7 ") || !append_bytes(&mut header, &base)
+        || !append_bytes(&mut header, b"\n") { return 1; }
+    let mut certs: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    let mut state: [u64; 2] = [0; 2];
+    let proving: bool = bytes_equal(&mode, b"prove");
+    if proving {
+        if !append_bytes(&mut out, &header) { return 1; }
+    } else {
+        let read: bool = read_file(&file, &mut certs);
+        if !read || certs.len() <= header.len() || !bytes_equal(&certs[0..header.len()], &header) {
+            eprint_bytes(b"Invalid certificate or mismatched source identity.\n");
+            return 1;
+        }
+        state[0] = header.len() as u64;
+    }
+    // Commit to the entire resolved stream above. Use the same source
+    // offsets as compile_mode after the resolver's legacy I/O header.
+    let mut start: usize = 0;
+    if s.len() >= 6 && bytes_equal(&s[0..6], b"#io01\n") { start = 6; }
+    let ok: bool = sa_program(&s[start..s.len()], &base, &certs, &mut state, &mut out);
+    if !ok { eprint_bytes(b"Source proof incomplete or rejected.\n"); return 1; }
+    if proving { print_bytes(&out); return 0; }
+    if bytes_equal(&mode, b"emit") { return compile(&s); }
+    print_uint(state[1]);
+    print_str(" makoto-seed-affine/7 source obligations verified.\n");
+    return 0;
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode: Vec<u8> = vec_new();
+    let mut dir: Vec<u8> = vec_new();
+    let mut lock: Vec<u8> = vec_new();
+    let mut file: Vec<u8> = vec_new();
+    let a: bool = argument(1, &mut mode);
+    let b: bool = argument(2, &mut dir);
+    let c: bool = argument(3, &mut lock);
+    let d: bool = argument(4, &mut file);
+    if a && b && c && dir.len() > 0 && lock.len() > 0 && argument_absent(5) {
+        if (bytes_equal(&mode, b"prove") && argument_absent(4))
+            || (d && file.len() > 0 && (bytes_equal(&mode, b"verify") || bytes_equal(&mode, b"emit"))) {
+            return source_command(&mode, &dir, &lock, &file);
+        }
+    }
+    eprint_bytes(b"usage: makoto-source (prove DIR LOCK | verify DIR LOCK PROOF | emit DIR LOCK PROOF)\n");
+    return 2;
+}

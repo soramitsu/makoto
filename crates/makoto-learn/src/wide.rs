@@ -65,6 +65,8 @@ impl From<Score> for Metrics {
 pub struct Trial {
     pub family: &'static str,
     pub capacity: Option<usize>,
+    pub depth_limit: Option<usize>,
+    pub refit_rows: usize,
     pub validation: Option<Metrics>,
     pub score: Option<Metrics>,
     pub cost: Option<usize>,
@@ -117,6 +119,8 @@ pub fn search(
             trials.push(Trial {
                 family: t.architecture.name(),
                 capacity: Some(t.capacity),
+                depth_limit: t.depth_limit,
+                refit_rows: t.refit_rows,
                 validation: t.validation.map(Into::into),
                 score: t.score.map(Into::into),
                 cost: t.cost,
@@ -153,6 +157,8 @@ pub fn search(
     let mut bits = Trial {
         family: "bit-tree",
         capacity: None,
+        depth_limit: None,
+        refit_rows: rows.len(),
         validation: fit(train).ok().and_then(|m| measure(&m, valid)),
         score: None,
         cost: None,
@@ -246,6 +252,24 @@ mod tests {
             for (row, &y) in rows.iter().zip(&labels) {
                 assert_eq!(model.predict(row), Some(y));
             }
+        }
+    }
+
+    #[test]
+    fn numeric_ensembles_keep_their_limits_in_wide_search() {
+        let rows: Vec<Vec<u64>> = (0..256u64)
+            .map(|i| (0..4).map(|j| (i >> (2 * j)) & 3).collect())
+            .collect();
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|xs| xs.iter().filter(|&&x| x >= 2).count() as u64)
+            .collect();
+        let (_, report) = search(&rows, &[8; 4], &labels, 8, Objective::Size).unwrap();
+        assert!(report.trials.iter().all(|t| t.refit_rows == rows.len()));
+        for depth in [1, 2] {
+            assert!(report.trials.iter().any(|t| t.family == "boosted"
+                && t.depth_limit == Some(depth)
+                && t.capacity == Some(8)));
         }
     }
 

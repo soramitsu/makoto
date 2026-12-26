@@ -1,0 +1,262 @@
+use bundle::bundle_at;
+use bundle::bundle_end;
+use bundle::bundle_field;
+use bundle::bundle_is;
+use bundle::bundle_string;
+use files::append_bytes;
+use files::put_decimal;
+
+// Convert only the direct observer's input graph. The expected matrices
+// in "branches" are never inputs to the arithmetic replay.
+// Input coefficients are quoted signed i128 values. Multiplication by ten
+// proceeds in base 2^32, so the carry and product fit in a u64.
+fn put_cell(dst: &mut Vec<u8>, token: &[u8]) -> bool uses alloc {
+    if token.len() == 0 || token.len() > 40 { return false; }
+    let mut limbs: [u64; 4] = [0; 4];
+    let neg: bool = token[0] == 45;
+    let mut p: usize = 0;
+    if neg { p = 1; }
+    if p >= token.len() || (token[p] == 48 && token.len() != 1) { return false; }
+    while p < token.len()
+        invariant limbs[0] <= 0xffffffff && limbs[1] <= 0xffffffff
+        invariant limbs[2] <= 0xffffffff && limbs[3] <= 0xffffffff
+        decreases token.len() - p
+    {
+        if token[p] < 48 || token[p] > 57 { return false; }
+        let mut carry: u64 = (token[p] - 48) as u64;
+        let mut j: usize = 0;
+        while j < 4
+            invariant limbs[0] <= 0xffffffff && limbs[1] <= 0xffffffff
+            invariant limbs[2] <= 0xffffffff && limbs[3] <= 0xffffffff
+            invariant carry <= 9
+            decreases 4 - j
+        {
+            assert limbs[j] <= 0xffffffff;
+            let part: u64 = limbs[j] * 10 + carry;
+            limbs[j] = part & 0xffffffff;
+            carry = part >> 32;
+            j += 1;
+        }
+        if carry != 0 { return false; }
+        p += 1;
+    }
+    let lo: u64 = limbs[0] + limbs[1] * 4294967296;
+    let hi: u64 = limbs[2] + limbs[3] * 4294967296;
+    if hi >= 9223372036854775808u64 && !(neg && hi == 9223372036854775808u64 && lo == 0) {
+        return false;
+    }
+    if neg {
+        let mut __mkc_test_1506: bool = false;
+        let __mkc_call_1510 = append_bytes(&mut dst, b",1,");
+        __mkc_test_1506 = !__mkc_call_1510;
+        if __mkc_test_1506 { return false; }
+    } else {
+        let mut __mkc_test_1570: bool = false;
+        let __mkc_call_1574 = append_bytes(&mut dst, b",0,");
+        __mkc_test_1570 = !__mkc_call_1574;
+        if __mkc_test_1570 { return false; } }
+    let mut __mkc_test_1627: bool = false;
+    __mkc_test_1627 = put_decimal(&mut dst, lo);
+    if __mkc_test_1627 {
+        __mkc_test_1627 = append_bytes(&mut dst, b",");
+    }
+    if __mkc_test_1627 {
+        __mkc_test_1627 = put_decimal(&mut dst, hi);
+    }
+    return __mkc_test_1627;
+}
+
+fn list_count(s: &[u8], pos: usize) -> usize {
+    if bundle_at(&s, pos) != 91 { return 513; }
+    let mut p: usize = pos + 1;
+    let mut n: usize = 0;
+    while p < s.len() && s[p] != 93 && n <= 512
+        decreases s.len() - p
+    {
+        let after: usize = bundle_end(&s, p);
+        if after <= p || after >= s.len() { return 513; }
+        n += 1;
+        p = after;
+        if s[p] == 44 { p += 1; }
+    }
+    return n;
+}
+
+fn put_truth(dst: &mut Vec<u8>, s: &[u8], p: usize) -> bool uses alloc {
+    if bundle_is(&s, p, b"true") { return append_bytes(&mut dst, b"1"); }
+    if bundle_is(&s, p, b"false") { return append_bytes(&mut dst, b"0"); }
+    return false;
+}
+
+fn put_index(dst: &mut Vec<u8>, s: &[u8], p: usize) -> bool uses alloc {
+    if p >= s.len() || s[p] < 48 || s[p] > 57 { return false; }
+    let stop: usize = bundle_end(&s, p);
+    if stop <= p { return false; }
+    return append_bytes(&mut dst, &s[p..stop]);
+}
+
+// Each input is one complete array and has already passed canonical JSON
+// validation. The graph checker enforces topological order and dimensions.
+fn put_node(dst: &mut Vec<u8>, s: &[u8], root: bool) -> bool uses alloc {
+    let count: usize = list_count(&s, 0);
+    if count != 2 && count != 3 { return false; }
+    let tag_end: usize = bundle_end(&s, 1);
+    if tag_end >= s.len() { return false; }
+    let arg: usize = tag_end + 1;
+    if root {
+        let mut __mkc_test_3047: bool = false;
+        __mkc_test_3047 = count == 2;
+        if __mkc_test_3047 {
+            __mkc_test_3047 = put_index(&mut dst, &s, 1);
+        }
+        if __mkc_test_3047 {
+            __mkc_test_3047 = append_bytes(&mut dst, b",");
+        }
+        if __mkc_test_3047 {
+            __mkc_test_3047 = put_truth(&mut dst, &s, arg);
+        }
+        return __mkc_test_3047;
+    }
+    if bundle_is(&s, 1, b"\"constant\"") {
+        let mut __mkc_test_3229: bool = false;
+        __mkc_test_3229 = count == 2;
+        if __mkc_test_3229 {
+            __mkc_test_3229 = append_bytes(&mut dst, b"0,");
+        }
+        if __mkc_test_3229 {
+            __mkc_test_3229 = put_truth(&mut dst, &s, arg);
+        }
+        return __mkc_test_3229;
+    }
+    if bundle_is(&s, 1, b"\"atom\"") {
+        let mut __mkc_test_3366: bool = false;
+        __mkc_test_3366 = count != 2;
+        if !__mkc_test_3366 {
+            __mkc_test_3366 = bundle_at(&s, arg) != 91;
+        }
+        if !__mkc_test_3366 {
+            let __mkc_call_3412 = append_bytes(&mut dst, b"1");
+            __mkc_test_3366 = !__mkc_call_3412;
+        }
+        if __mkc_test_3366 { return false; }
+        let mut p: usize = arg + 1;
+        while p < s.len() && s[p] != 93
+            decreases s.len() - p
+        {
+            let stop: usize = bundle_string(&s, p);
+            let mut __mkc_test_3643: bool = false;
+            __mkc_test_3643 = stop <= p || stop - p <= 2;
+            if !__mkc_test_3643 {
+                __mkc_test_3643 = stop >= s.len();
+            }
+            if !__mkc_test_3643 {
+                let __mkc_call_3683 = put_cell(&mut dst, &s[p + 1..stop - 1]);
+                __mkc_test_3643 = !__mkc_call_3683;
+            }
+            if __mkc_test_3643 { return false; }
+            p = stop;
+            if s[p] == 44 { p += 1; }
+        }
+        return true;
+    }
+    if bundle_is(&s, 1, b"\"not\"") {
+        let mut __mkc_test_3884: bool = false;
+        __mkc_test_3884 = count == 2;
+        if __mkc_test_3884 {
+            __mkc_test_3884 = append_bytes(&mut dst, b"2,");
+        }
+        if __mkc_test_3884 {
+            __mkc_test_3884 = put_index(&mut dst, &s, arg);
+        }
+        return __mkc_test_3884;
+    }
+    if count != 3 { return false; }
+    let mut tag: u64 = 0;
+    if bundle_is(&s, 1, b"\"and\"") { tag = 3; }
+    else if bundle_is(&s, 1, b"\"or\"") { tag = 4; }
+    else if bundle_is(&s, 1, b"\"iff\"") { tag = 5; }
+    else { return false; }
+    let arg_end: usize = bundle_end(&s, arg);
+    if arg_end >= s.len() { return false; }
+    let other: usize = arg_end + 1;
+    let mut __mkc_test_4271: bool = false;
+    __mkc_test_4271 = put_decimal(&mut dst, tag);
+    if __mkc_test_4271 {
+        __mkc_test_4271 = append_bytes(&mut dst, b",");
+    }
+    if __mkc_test_4271 {
+        __mkc_test_4271 = put_index(&mut dst, &s, arg);
+    }
+    if __mkc_test_4271 {
+        __mkc_test_4271 = append_bytes(&mut dst, b",");
+    }
+    if __mkc_test_4271 {
+        __mkc_test_4271 = put_index(&mut dst, &s, other);
+    }
+    return __mkc_test_4271;
+}
+
+fn put_nodes(dst: &mut Vec<u8>, s: &[u8], first: usize, root: bool) -> bool uses alloc {
+    if first >= s.len() { return false; }
+    let mut p: usize = first + 1;
+    while p < s.len() && s[p] != 93
+        decreases s.len() - p
+    {
+        let after: usize = bundle_end(&s, p);
+        if after <= p || after >= s.len() { return false; }
+        let mut __mkc_test_4756: bool = false;
+        let __mkc_call_4760 = put_node(&mut dst, &s[p..after], root);
+        __mkc_test_4756 = !__mkc_call_4760;
+        if !__mkc_test_4756 {
+            let __mkc_call_4803 = append_bytes(&mut dst, b"\n");
+            __mkc_test_4756 = !__mkc_call_4803;
+        }
+        if __mkc_test_4756 { return false; }
+        p = after;
+        if s[p] == 44 { p += 1; }
+    }
+    return p < s.len();
+}
+
+pub fn record_graph(s: &[u8], id: &[u8], evidence: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || bundle_end(&s, 0) != s.len() { return false; }
+    if !bundle_is(&s, bundle_field(&s, 0, b"id"), &id) { return false; }
+    if !bundle_is(&s, bundle_field(&s, 0, b"evidence"), &evidence) { return false; }
+    let graph: usize = bundle_field(&s, 0, b"graph");
+    let columns: usize = list_count(&s, bundle_field(&s, graph, b"columns"));
+    let nodes: usize = bundle_field(&s, graph, b"nodes");
+    let roots: usize = bundle_field(&s, graph, b"roots");
+    let n: usize = list_count(&s, nodes);
+    let r: usize = list_count(&s, roots);
+    if columns > 64 || n > 512 || r > 512 { return false; }
+    let mut __mkc_test_5659: bool = false;
+    let __mkc_call_5663 = put_decimal(&mut dst, (columns + 1) as u64);
+    __mkc_test_5659 = !__mkc_call_5663;
+    if !__mkc_test_5659 {
+        let __mkc_call_5711 = append_bytes(&mut dst, b",");
+        __mkc_test_5659 = !__mkc_call_5711;
+    }
+    if !__mkc_test_5659 {
+        let __mkc_call_5752 = put_decimal(&mut dst, n as u64);
+        __mkc_test_5659 = !__mkc_call_5752;
+    }
+    if !__mkc_test_5659 {
+        let __mkc_call_5788 = append_bytes(&mut dst, b",");
+        __mkc_test_5659 = !__mkc_call_5788;
+    }
+    if !__mkc_test_5659 {
+        let __mkc_call_5829 = put_decimal(&mut dst, r as u64);
+        __mkc_test_5659 = !__mkc_call_5829;
+    }
+    if !__mkc_test_5659 {
+        let __mkc_call_5865 = append_bytes(&mut dst, b"\n");
+        __mkc_test_5659 = !__mkc_call_5865;
+    }
+    if __mkc_test_5659 { return false; }
+    let mut __mkc_test_5917: bool = false;
+    __mkc_test_5917 = put_nodes(&mut dst, &s, nodes, false);
+    if __mkc_test_5917 {
+        __mkc_test_5917 = put_nodes(&mut dst, &s, roots, true);
+    }
+    return __mkc_test_5917;
+}

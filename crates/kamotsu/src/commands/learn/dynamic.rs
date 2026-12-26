@@ -65,6 +65,16 @@ pub(super) fn load(
     id: FnId,
     sampling: &Sampling,
 ) -> Result<Option<(&'static str, Encoding)>, String> {
+    // Preserve the established pool distances for minimization.
+    load_with_folds(p, id, sampling, false)
+}
+
+pub(super) fn load_with_folds(
+    p: &Program,
+    id: FnId,
+    sampling: &Sampling,
+    with_folds: bool,
+) -> Result<Option<(&'static str, Encoding)>, String> {
     let f = p.func(id);
     let params: Vec<_> = f
         .params
@@ -77,7 +87,7 @@ pub(super) fn load(
             let vector = matches!(params[0].1, Ty::Vec(_));
             (
                 "sequence",
-                sequence::load(sampling, Scalar::new(t)?, vector, teacher)?,
+                sequence::load(sampling, Scalar::new(t)?, vector, teacher, with_folds)?,
             )
         }
         [(ParamMode::Ref, Ty::Slice(nodes)), (ParamMode::Ref, Ty::Slice(from)), (ParamMode::Ref, Ty::Slice(to)), (ParamMode::Value, Ty::Int(IntTy::U32))]

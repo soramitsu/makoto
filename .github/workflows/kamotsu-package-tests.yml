@@ -18,6 +18,14 @@ on:
       - 'Cargo.lock'
       - 'crates/**'
       - 'std/**'
+      - 'selfhost/**'
+      - 'libraries/flate2/src/flate_crc*.mkt'
+      - 'libraries/reqwest/src/rq_bytes*.mkt'
+      - 'libraries/language_tags/**'
+      - 'libraries/ipaddr/**'
+      - 'libraries/kagemusha/src/kg_crc64*.mkt'
+      - 'libraries/kagemusha/src/kg_refusal*.mkt'
+      - 'libraries/serde_urlencoded/src/ue_tables*.mkt'
       - 'formal/lean/**'
       - 'formal/native/reconciliation/path_evidence.py'
       - 'formal/native/reconciliation/retail_kernel*.py'
@@ -91,6 +99,21 @@ env:
     (vars.MAKOTO_WINDOWS_POLICIES != '' || vars.MAKOTO_WINDOWS_SIGNATURES != '')) }}
 
 jobs:
+  bootstrap:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Bootstrap Makoto using only the system toolchain
+        run: |
+          export PATH=/usr/bin:/bin
+          sh selfhost/bootstrap.sh --snapshot
+          gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
+          sh selfhost/kit.sh
+
   package-tests:
     if: github.event_name != 'workflow_dispatch'
     runs-on: macos-15
@@ -189,12 +212,23 @@ jobs:
                   break
               if component["status"] != "resolved":
                   raise SystemExit(f"Unexpected {key} status")
+              if key == "native_tools":
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                      print("native_tools_ready=true", file=out)
           else:
               if "openssl" not in {entry["name"] for entry in plan["host_libraries"]["libraries"]}:
                   raise SystemExit("Missing measured TLS provider")
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   print("ready=true", file=out)
           PY
+      - name: Check the Makoto bootstrap compiler and its examples
+        run: target/release/kamotsu --package selfhost test
+      - name: Rebuild the compiler in Makoto and compare both generations
+        if: steps.apple_frameworks.outputs.native_tools_ready == 'true'
+        run: KAMOTSU="$PWD/target/release/kamotsu" PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --from-kamotsu
+      - name: Compare the generated bootstrap image against the production compiler build
+        if: steps.apple_frameworks.outputs.native_tools_ready == 'true'
+        run: gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
       - name: Compare every Apple framework example and reproduce both verified builds
         if: steps.apple_frameworks.outputs.ready == 'true'
         env:

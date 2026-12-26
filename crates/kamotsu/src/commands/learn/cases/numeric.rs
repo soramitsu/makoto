@@ -167,7 +167,7 @@ fn feature_use_includes_hidden_units_and_tree_children() {
         divisor: 1,
     };
     assert_eq!(active(&relu), [true, true, false]);
-    let tree = Model::Tree(Tree::Split {
+    let split = Tree::Split {
         feature: 1,
         threshold: 0,
         left: Box::new(Tree::Leaf(1)),
@@ -177,9 +177,26 @@ fn feature_use_includes_hidden_units_and_tree_children() {
             left: Box::new(Tree::Leaf(2)),
             right: Box::new(Tree::Leaf(3)),
         }),
-    });
+    };
+    let tree = Model::Tree(split.clone());
     assert_eq!(active(&tree), [false, true, true]);
     assert_eq!(parameters(&tree)["tree"]["right"]["right"], 3);
+    let boosted = Model::Boosted {
+        bias: -4,
+        trees: vec![
+            Tree::Split {
+                feature: 0,
+                threshold: 3,
+                left: Box::new(Tree::Leaf(0)),
+                right: Box::new(Tree::Leaf(-2)),
+            },
+            split,
+        ],
+    };
+    assert_eq!(active(&boosted), [true; 3]);
+    assert_eq!(parameters(&boosted)["bias"], -4);
+    assert_eq!(parameters(&boosted)["trees"][0]["right"], -2);
+    assert_eq!(parameters(&boosted)["trees"][1], parameters(&tree)["tree"]);
     assert_eq!(active(&Model::Constant(7)), [false; 3]);
     assert_eq!(parameters(&Model::Constant(7)), json!({"value": 7}));
 }

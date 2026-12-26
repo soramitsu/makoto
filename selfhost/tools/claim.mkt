@@ -1,0 +1,81 @@
+use logic::contradiction_from_claim;
+use statement::statement_tree;
+use reduce::reduce_constants;
+use variant::contextual_weights;
+use variant::other_weights;
+use bundle::bundle_digest;
+use files::bytes_equal;
+use files::append_bytes;
+
+// Ukehi rules 2 with the native prelude and empty package definitions.
+// binding.mkt checks these two profile constants against the pinned
+// toolchain and the exact definition bytes from the syntax observer.
+// Statements in this grammar contain no JSON escapes except line breaks.
+pub fn matches_statement(s: &[u8], goal: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 || goal.len() != 71 || !bytes_equal(&goal[0..7], b"sha256:") {
+        return false;
+    }
+    let mut payload: Vec<u8> = vec_new();
+    let mut __mkc_test_766: bool = false;
+    let __mkc_call_770 = append_bytes(&mut payload, b"{\"definitions\":\"sha256:6ad32853a39239ba8faed87316232c3af2752e61b3981298d8bea8812167148f\",");
+    __mkc_test_766 = !__mkc_call_770;
+    if __mkc_test_766 {
+        return false;
+    }
+    let mut __mkc_test_929: bool = false;
+    let __mkc_call_933 = append_bytes(&mut payload, b"\"prelude\":\"sha256:e34334bf6cb7d4c13ab776306208f1026b99f853817a715413b9595721a603cf\",\"rules\":2,\"statement\":\"");
+    __mkc_test_929 = !__mkc_call_933;
+    if __mkc_test_929 {
+        return false;
+    }
+    let mut p: usize = 0;
+    let mut start: usize = 0;
+    while p < s.len()
+        invariant start <= p && p <= s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 10 {
+            let mut __mkc_test_1261: bool = false;
+            let __mkc_call_1265 = append_bytes(&mut payload, &s[start..p]);
+            __mkc_test_1261 = !__mkc_call_1265;
+            if !__mkc_test_1261 {
+                let __mkc_call_1310 = append_bytes(&mut payload, b"\\n");
+                __mkc_test_1261 = !__mkc_call_1310;
+            }
+            if __mkc_test_1261 {
+                return false;
+            }
+            start = p + 1;
+        } else if s[p] < 32 || s[p] == 34 || s[p] == 92 { return false; }
+        p += 1;
+    }
+    let mut __mkc_test_1518: bool = false;
+    let __mkc_call_1522 = append_bytes(&mut payload, &s[start..p]);
+    __mkc_test_1518 = !__mkc_call_1522;
+    if !__mkc_test_1518 {
+        let __mkc_call_1567 = append_bytes(&mut payload, b"\"}");
+        __mkc_test_1518 = !__mkc_call_1567;
+    }
+    if __mkc_test_1518 { return false; }
+    return bundle_digest(b"makoto.goal.v1", &payload, &goal[7..71]);
+}
+
+pub fn establish_statement(s: &[u8]) -> bool {
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || claim > 65529 || s.len() == 0 || s.len() > 262143 { return false; }
+    reduce_constants(&s, &mut a);
+    if a[claim] == 2 && a[claim + 1] == 1 { return true; }
+    return contradiction_from_claim(&s, &a);
+}
+
+// Establish the original supplied statement directly. The expected goal,
+// base and id come from an independently authenticated obligation. The
+// weight bytes are validated for shape but never used as premises.
+pub fn verify_statement(s: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> bool {
+    let mut p: usize = contextual_weights(&cert, &base, &goal, &id, false);
+    if p >= cert.len() { p = contextual_weights(&cert, &base, &goal, &id, true); }
+    if p >= cert.len() { p = other_weights(&cert, &base, &goal, &id); }
+    if p >= cert.len() { return false; }
+    return matches_statement(&s, &goal) && establish_statement(&s);
+}

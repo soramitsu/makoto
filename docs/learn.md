@@ -13,6 +13,7 @@
 | Find a loop invariant | [Discover a loop invariant](#discover-a-loop-invariant) |
 | Prove that two functions agree | [Compare existing functions](#compare-existing-functions), [prove equivalence](#prove-equivalence-to-a-teacher) |
 | Understand the report | [What is measured and what is proved](#what-is-measured-and-what-is-proved), [selection report](#read-the-selection-report) |
+| Compare learning algorithms | [Expression ranking](learn-ranking.md), [boosted trees](learn-boosted.md), [sequence folds and error-bounded trees](learn-ordered-trees.md), [research survey](learn-algorithms.md) |
 
 To find an input with a sufficiently low measured output, use
 [`kamotsu learn --minimize`](../examples/learn-minimize/README.md).
@@ -644,11 +645,37 @@ The [search](../crates/makoto-learn/src/induction/search.rs) begins with
 one training record. Two expressions of the same type belong to one
 class when they have the same result or fault on every current witness.
 Keep one representative of each class and compose representatives in
-order of increasing expression size. A conditional can also finish a
+order of increasing expression size by default. A conditional can also finish a
 program as soon as both arms match on the subsets selected by its guard.
 Check the resulting program against all training records and additional
 answers. On a mismatch, add that witness and rebuild the classes. This
 allows previously indistinguishable expressions to separate.
+
+Add `--ranking learned` to prioritize operators used in previously solved
+tasks. Use `--ranking size` for the original order. Both options require
+`--induce`. For example, to learn absolute difference from channel readings,
+run the following from the repository root.
+
+```sh
+out="$(mktemp -d)"
+kamotsu --package examples/learn-general learn \
+  --item contrast::distance --as contrast::preview \
+  --induce --ranking learned --samples 128 --max-error 0 --out "$out/fit"
+```
+
+The [cost model](../crates/makoto-learn/src/induction/costs.rs) learns
+from 46 separate single-operator tasks. The cost of a compound expression
+is the operator cost plus the costs of its operands. Fields and constants
+cost one. The table favors wrapping arithmetic and bit operations.
+Checked operations and comparisons remain available. In the
+[benchmark](learn-ranking.md), guarded expressions such as the example
+above generally required less work with size ordering.
+
+Both orders have 16,777,216 units of search work across all rounds.
+Learned ranking reserves one quarter for a retry. If the first search
+runs out of work or class storage, it discards the current classes and
+continues in size order from the same witnesses with all remaining work.
+The observations and teacher answers are reused.
 
 The search uses the executable unary and binary operators declared in
 Makoto Core where their types allow, integer casts between observed word
@@ -661,7 +688,12 @@ a fault without affecting the result.
 The `program` in `learn.json` lists instructions in evaluation order.
 Each `args` entry indexes an earlier instruction. The last instruction
 produces the answer. The `refinement` array records the witnesses, terms
-examined, distinct classes and selected instruction count per round.
+examined, distinct classes and selected instruction count per completed
+round. Under `model`, `ranking` names the requested order and
+`cost_table_digest` identifies the learned table by SHA-256 or is null for
+size ordering. The `search` counters include unsuccessful attempts.
+`rounds` counts all attempts, `fallbacks` counts switches to size order,
+and `peak_classes` is the most representatives retained in any one attempt.
 `observations` includes `training_rows` and `additional_queries`.
 The random and boundary panels are used only after fitting. The emitted
 function still has to pass proof replay against its sealed contract.
@@ -769,8 +801,9 @@ inputs. Only binary trees support a 64-bit result or a layout with
 no numeric coordinates of at most 32 bits.
 
 Each family predicts whole answers on the same validation rows before
-refitting. The numeric refit uses up to 4,096 observations and the bit
-trees use all observations. A refit must match every supplied answer.
+refitting. Bit trees and error-bounded trees refit on all observations.
+Other numeric refits here use up to 4,096 observations. A refit must
+match every supplied answer.
 Among eligible models, more exact validation answers win, then lower
 worst validation error. Static cost breaks ties, or source length first
 for `--optimize size`. The tree cost counts splits before word packing.
@@ -1124,7 +1157,7 @@ integer.
 
 | Input signature | Example JSON row | Features |
 | --- | --- | --- |
-| `&[T]` or Makoto 0.2 `&Vec<T>` | `[7,0,3]` | Length, first, last, minimum, maximum, nonzero count and sum. Empty sequences use zero for each. |
+| `&[T]` or Makoto 0.2 `&Vec<T>` | `[7,0,3]` | Length, first, last, minimum, maximum, nonzero count, optional sum and [nine order-sensitive counts](#learn-an-order-sensitive-fold). Empty sequences use zero for each. |
 | `&[T], &[u32], &[u32], u32` | `{"nodes":[7,3],"edges":[[0,1],[1,0]],"root":1}` | Node and edge counts, root value, outgoing and incoming degrees, self-loop count, outgoing and incoming neighbor sums |
 | Makoto 0.2 `&Node`, `&Box<Node>` or `&Option<Box<Node>>` | `{"value":7,"tail":{"value":3,"tail":null}}` | Scalar fields and presence bits along each observed path through one or two direct `Option<Box<Node>>` links |
 
@@ -1143,7 +1176,6 @@ edge contributes once per occurrence. A self-loop counts in both directions.
 Only immediate neighbors contribute to the sums in this table. Two different
 graphs can have identical features. Use a [multi-hop network](#learn-a-multi-hop-graph-network)
 when those graphs need different answers.
-Similarly a sequence reduction can lose information about interior order.
 
 The [linked history](../examples/learn-recursive/README.md) and
 [binary tree](../examples/learn-tree/README.md) examples use explicit JSON
@@ -1162,6 +1194,30 @@ For some graph scores the generator can combine degree and neighbor sums
 in one accumulator. In native mode the guarded version competes with these
 variants. See `attempts[].optimization` and the
 [comparison driver](../examples/learn-shapes/benchmark.py).
+
+### Learn an order-sensitive fold
+
+The sequences `[1,2,3,4]` and `[1,3,2,4]` agree on their endpoints, sum,
+extrema and nonzero count. Only the second has a drop. For a single shared
+slice or vector, `auto` makes the following additional columns available to
+numeric models. Use `--architecture fold` to restrict the readout to an
+integer affine expression, including simply returning one count.
+
+| Columns in `model.features` | What they count |
+| --- | --- |
+| `rises`, `drops`, `changes`, `equal_pairs` | Adjacent pairs where the previous value is smaller, larger, unequal or equal to the current value |
+| `nondecreasing_pairs`, `nonincreasing_pairs` | Adjacent pairs satisfying ≤ or ≥, respectively |
+| `nonzero_runs` | Contiguous blocks of nonzero elements. A nonzero first element starts a block |
+| `longest_nonzero`, `longest_equal` | Maximum length of a nonzero block or a block of identical elements, respectively. A block of zeros counts for `longest_equal` |
+
+The [encoder](../crates/makoto-learn/src/ordered.rs) counts overlapping
+pairs, so a singleton has no pairs. The emitted loop keeps only the state
+needed by `model.active_features` and shares a single pass across outputs.
+The guarded implementation calls the teacher above 4,096 elements.
+Include permutations and several distinct nonzero values when training.
+For example, `[0,0,1,0]` and `[0,1,0,0]` still agree on every column.
+A rule that reads just the second element cannot fit both exactly.
+See the [comparison on longer inputs](learn-ordered-trees.md#sequences).
 
 ## Learn a multi-hop graph network
 
@@ -4288,15 +4344,45 @@ Other numeric signatures default to automatic selection. The `geometry`,
 | `constant` | Midpoint of the observed minimum and maximum, minimizing the worst absolute error for a constant |
 | `affine` | Weighted sum of inputs plus a bias, divided by a positive integer |
 | `bit-tree` | A binary decision tree for each output bit, also considered in automatic wide-record search |
-| `tree` | Axis-aligned regression tree with depth limits 1, 2, 3, 4, 6 and 8. The last depth can use balanced splits to fit an arbitrary one-coordinate mapping of up to 256 distinct inputs |
+| `tree` | Compare greedy regression trees at depths 1, 2, 3, 4, 6 and 8 with the error-bounded tree below |
+| `error-tree` | Fit constant leaves directly to `--max-error`, up to 256 leaves and depth eight |
+| `boosted` | An integer bias plus a sum of up to eight [shallow trees](#combine-shallow-integer-trees), each of depth at most one or two |
 | `geometry` | Tree with the same depth limits over learned integer projections and maxima of two linear forms |
 | `conic` | Threshold on one learned quadratic coordinate of two centered integer readings |
 | `radial` | Up to six thresholds on a sum of centered powers of degree 2, 4 or 6 |
 | `relu` | A linear term plus a weighted sum of up to 1, 2, 4 or 8 rectified affine functions, followed by integer division |
 | `deep` | Two to four hidden layers with one learned ReLU per layer, skip connections from the inputs and an integer output layer |
 | `gnn` | One to eight rounds of incoming messages, one to four hidden bytes per vertex and up to eight outputs at a root, each vertex or each generated step |
-| `fold` | A shared bottom-up rule over child results or one to four hidden bytes per subtree, optionally followed by a sequence decoder |
+| `fold` | [Sequence reductions with an affine readout](#learn-an-order-sensitive-fold) for scalar slices and vectors. For recursive records, a shared bottom-up rule over child results or one to four hidden bytes per subtree, optionally followed by a sequence decoder |
 | `scale` | The special unsigned channel model `x / d` with a divisor between 256 and 65,535 |
+
+For `--architecture error-tree`, the [fitter](../crates/makoto-learn/src/tree/bounded.rs)
+sorts each coordinate separately and keeps tied inputs together. It extends
+each leaf as far as the label range permits. A midpoint is within error
+`E` for every label in a leaf exactly when the range has width at most
+`2E`. This gives the minimum number of contiguous leaves for that
+coordinate. Balancing the leaves minimizes the worst path length for
+that partition. If the best single coordinate needs more than three leaves
+or none works, the fitter also tries all depth-two splits across coordinates
+when the scan fits its work limit. Failure can mean the search hit a limit.
+There is no global optimality guarantee for multiple coordinates.
+
+`auto` and `tree` retain the greedy proposals, including the balanced
+depth-eight fallback for up to 256 distinct scalar inputs. Choose
+`--optimize accuracy` when preserving more exact labels matters more than
+reducing depth. The [benchmarks](learn-ordered-trees.md#trees) show how
+the tradeoff changes with the data.
+
+For example, these six labels allow a tree with one split. The generated
+function returns 1 for inputs up to 3 and 4 otherwise. All six predictions
+are off by one, which the requested budget permits.
+
+```sh
+work=$(mktemp -d)
+printf '%s\n' '[[0,0],[1,0],[2,0],[3,2],[4,3],[5,5]]' > "$work/rows.json"
+kamotsu --package "$work" learn --examples "$work/rows.json" \
+    --architecture error-tree --max-error 1 --out "$work/fit"
+```
 
 The [regression fitter](../crates/makoto-learn/src/regression.rs) adds one
 hidden unit at a time. It tries individual coordinates, pair sums and pair
@@ -4318,6 +4404,51 @@ successive maxima and checks their result against the original contract.
 The separate `--keys FILE` mode learns a guarded rank predictor for sorted
 slices. It accepts `--optimize latency` and uses its own
 [training and fallback rules](../examples/learn/README.md).
+
+### Combine shallow integer trees
+
+Use `--architecture boosted` when several inputs contribute separate
+steps to one output. For instance, a single decision tree needs at least
+64 leaves to count how many of six sensors read at least two on the full
+four-level grid. Six one-split trees can each contribute zero or one.
+Try the same example with a standalone table.
+
+```sh
+work=$(mktemp -d)
+python3 - <<'PY' > "$work/sensors.json"
+import itertools, json
+rows = itertools.product(range(4), repeat=6)
+print(json.dumps([[x, sum(v >= 2 for v in x)] for x in rows]))
+PY
+kamotsu --package "$work" learn --examples "$work/sensors.json" \
+    --architecture boosted --optimize size --max-error 0 --out "$work/fit"
+cat "$work/fit/src/model.mkt"
+```
+
+The [fitter](../crates/makoto-learn/src/boosted.rs) grows a tree on the
+remaining signed errors, then revisits the leaf values of earlier trees.
+It retains six fractional bits during fitting. At budgets of two, four
+and eight trees it rounds leaf differences to integers, refits the integer
+corrections and chooses a bias that centers the remaining error range.
+It collapses identical branches and removes zero corrections.
+The emitter checks every partial sum in signed 64-bit arithmetic and
+applies the output bounds once, after the last correction.
+
+`model.bias` and `model.trees` describe the selected ensemble in addition
+order. The selected trial reports `capacity` (tree limit) and
+`depth_limit` (per-tree limit). Fewer trees may remain after pruning.
+Each scalar output has its own independent search. The ordinary numeric
+refit uses up to 4,096 observations, and every supplied row must pass
+the error check before publication.
+
+Automatic search tries ensembles of at least two trees for inputs with
+multiple numeric columns. For a single coordinate, `auto` already considers
+an interval partition. Request `boosted` explicitly to try it there.
+Use `--optimize size` to favor a compact expression. Static latency
+ranking counts additions and can prefer a single tree. Greedy residual
+splits can miss interactions, and a fit on observed combinations alone
+does not establish accuracy on new combinations. See the
+[held-out and native benchmarks](learn-boosted.md).
 
 ## Compare two objectives on the same function
 
@@ -4349,8 +4480,9 @@ accuracy. The same verification and native timing steps follow.
 1. Kamotsu deterministically shuffles the rows, takes up to 4,096 and sets
    aside one fifth (rounded up) for validation. Each trial records its
    `validation_before_refit` errors on those excluded rows when available.
-2. It refits each model with the validation rows included. Both `scale`
-   and `radial` fitting use all measured rows for this pass. Every refitted model
+2. It refits each model with the validation rows included. Explicit `scale`
+   and `radial` searches and every `error-tree` trial use all measured rows
+   for this pass. Each trial records its own `refit_rows`. Every refitted model
    is scored over **all** observed rows. Infeasible, duplicate or unsafe
    candidates are marked in `trials`. The refit score includes training rows.
 3. It orders feasible proposals according to `--optimize`. The default

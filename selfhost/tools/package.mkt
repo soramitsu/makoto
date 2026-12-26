@@ -1,0 +1,139 @@
+mod catalog;
+mod tree;
+mod resolver;
+mod manifest;
+mod digest;
+mod files;
+mod compiler;
+mod statements;
+mod expr;
+mod storage;
+mod scan;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+
+use tree::tree_digest;
+use catalog::verify_catalog;
+use resolver::resolve;
+use resolver::resolve_locked;
+use digest::print_digest;
+use digest::digest_append;
+use files::append_bytes;
+use files::bytes_equal;
+use files::argument;
+use files::argument_absent;
+use compiler::compile;
+
+// A caller may keep a new source pin without redirecting stdout. Finish
+// the entire resolution and encoding before asking the host to create it.
+// Mode 1 never opens an existing file, even when the name is a symlink.
+fn write_pin(h: i64, data: &[u8]) -> bool uses fs {
+    let mut sent: usize = 0;
+    while sent < data.len()
+        invariant sent <= data.len()
+        decreases data.len() - sent
+    {
+        let left: usize = data.len() - sent;
+        let n: i64 = os_write(h, &data, sent, left);
+        if n <= 0 { return false; }
+        let amount: usize = n as usize;
+        if amount > data.len() - sent { return false; }
+        sent += amount;
+    }
+    let synced: i64 = os_sync(h);
+    return synced == 0;
+}
+
+fn freeze_pin(log: &[u8], path: &[u8]) -> bool uses alloc, fs {
+    if path.len() == 0 { return false; }
+    let mut data: Vec<u8> = vec_new();
+    let prefix: bool = append_bytes(&mut data, b"makoto-seed/1 sha256:");
+    if !prefix { return false; }
+    let hash: bool = digest_append(&log, &mut data);
+    if !hash { return false; }
+    let newline: bool = append_bytes(&mut data, b"\n");
+    if !newline || data.len() != 86 { return false; }
+    let h: i64 = os_open(&path, path.len(), 1);
+    if h <= 0 { return false; }
+    let saved: bool = write_pin(h, &data);
+    let closed: i64 = os_close(h);
+    return saved && closed == 0;
+}
+
+fn dispatch(mode: &[u8], dir: &[u8], lock: &[u8]) -> u8 uses io, fs, alloc {
+    let mut stream: Vec<u8> = vec_new();
+    if bytes_equal(&mode, b"locked") || bytes_equal(&mode, b"build-locked") {
+        let checked: bool = resolve_locked(&dir, &lock, &mut stream);
+        if !checked {
+            eprint_bytes(b"makoto-package: cannot resolve package or source lock mismatch\n");
+            return 1;
+        }
+    } else {
+        let mut log: Vec<u8> = vec_new();
+        let loaded: bool = resolve(&dir, &mut log, &mut stream);
+        if !loaded || log.len() > 16777216 {
+            eprint_bytes(b"makoto-package: invalid package, dependency, source or capability\n");
+            return 1;
+        }
+        if bytes_equal(&mode, b"freeze") {
+            let saved: bool = freeze_pin(&log, &lock);
+            if saved { return 0; }
+            eprint_bytes(b"makoto-package: cannot create new source lock\n");
+            return 1;
+        }
+        if bytes_equal(&mode, b"lock") {
+            print_str("makoto-seed/1 sha256:");
+            print_digest(&log);
+            println();
+            return 0;
+        }
+    }
+    if bytes_equal(&mode, b"build") || bytes_equal(&mode, b"build-locked") { return compile(&stream); }
+    print_bytes(&stream);
+    return 0;
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode: Vec<u8> = vec_new();
+    let mut dir: Vec<u8> = vec_new();
+    let mut lock: Vec<u8> = vec_new();
+    let has_mode: bool = argument(1, &mut mode);
+    let has_dir: bool = argument(2, &mut dir);
+    if has_mode && has_dir && dir.len() > 0 {
+        let has_lock: bool = argument(3, &mut lock);
+        if !argument_absent(4) || (!has_lock && !argument_absent(3)) { return 2; }
+        if has_lock && bytes_equal(&mode, b"verify-catalog") {
+            let count: usize = verify_catalog(&dir, &lock);
+            if count == 0 {
+                eprint_bytes(b"makoto-package: invalid export list or library tree mismatch\n");
+                return 1;
+            }
+            print_uint(count as u64);
+            print_str(" exported library trees verified.\n");
+            return 0;
+        }
+        if (!has_lock && bytes_equal(&mode, b"tree")) || (has_lock && bytes_equal(&mode, b"verify-tree")) {
+            let mut result_hash: Vec<u8> = vec_new();
+            let complete: bool = tree_digest(&dir, &mut result_hash);
+            if !complete || (has_lock && !bytes_equal(&result_hash, &lock)) {
+                eprint_bytes(b"makoto-package: invalid export tree or tree digest mismatch\n");
+                return 1;
+            }
+            print_bytes(&result_hash);
+            println();
+            return 0;
+        }
+        if !has_lock && (bytes_equal(&mode, b"lock") || bytes_equal(&mode, b"source") || bytes_equal(&mode, b"build")) {
+            return dispatch(&mode, &dir, &lock);
+        }
+        if has_lock && (bytes_equal(&mode, b"freeze") || bytes_equal(&mode, b"locked") || bytes_equal(&mode, b"build-locked")) {
+            return dispatch(&mode, &dir, &lock);
+        }
+    }
+    eprint_bytes(b"usage: makoto-package (tree DIR | verify-tree DIR SHA256 | verify-catalog DIR EXPORTS | source DIR | lock DIR | freeze DIR NEW_LOCK | locked DIR FILE | build DIR | build-locked DIR FILE)\n");
+    return 2;
+}

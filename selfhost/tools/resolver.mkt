@@ -1,0 +1,588 @@
+use manifest::manifest_name;
+use manifest::manifest_end;
+use manifest::manifest_module;
+use manifest::manifest_dep_count;
+use manifest::manifest_dep;
+use manifest::manifest_path;
+use manifest::manifest_02;
+use manifest::manifest_cap;
+use digest::digest_matches;
+use files::bytes_equal;
+use files::append_bytes;
+use files::read_file;
+use files::read_optional;
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::skip;
+use lex::valid_source;
+use lex::ident;
+use symbols::record_name;
+
+// Resolution is local. Never run a generator, invoke a shell, fetch a
+// dependency, or update a production lock while processing a manifest.
+fn resolver_grants(m: &[u8]) -> usize {
+    let mut mask: usize = 0;
+    if manifest_cap(&m, b"io") { mask |= 1; }
+    if manifest_cap(&m, b"alloc") { mask |= 2; }
+    if manifest_cap(&m, b"fs") { mask |= 4; }
+    if manifest_cap(&m, b"env") { mask |= 8; }
+    if manifest_cap(&m, b"net") { mask |= 16; }
+    if manifest_cap(&m, b"time") { mask |= 32; }
+    if manifest_cap(&m, b"thread") { mask |= 64; }
+    if manifest_cap(&m, b"rand") { mask |= 128; }
+    return mask;
+}
+
+// These attributes belong to the original package sources. Keep them
+// verbatim in the lock and compiler stream. Only the compiler decides
+// whether the requested declarations can be compiled.
+fn resolver_attribute(s: &[u8], p: usize) -> bool {
+    if record_name(&s, p) < s.len() { return true; }
+    let open: usize = next(&s, p);
+    let attr: usize = next(&s, open);
+    let close: usize = next(&s, attr);
+    if !at(&s, open, b"[") || !at(&s, close, b"]") { return false; }
+    let mut item: usize = next(&s, close);
+    if at(&s, attr, b"test") { return at(&s, item, b"fn"); }
+    if at(&s, item, b"pub") { item = next(&s, item); }
+    let name: usize = next(&s, item);
+    if !ident(&s, name) { return false; }
+    if at(&s, attr, b"linear") { return at(&s, item, b"struct") && at(&s, next(&s, name), b"{"); }
+    return at(&s, attr, b"err_only_on_alloc_failure") && at(&s, item, b"fn") && at(&s, next(&s, name), b"(");
+}
+
+fn resolver_allowed(s: &[u8], mask: usize) -> bool {
+    if !valid_source(&s) { return false; }
+    let mut p: usize = skip(&s, 0);
+    let mut effect: bool = false;
+    let mut comma: bool = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        // Framing belongs exclusively to this resolver.
+        if at(&s, p, b"#") && !resolver_attribute(&s, p) { return false; }
+        if effect {
+            if at(&s, p, b"io") {
+                if (mask & 1) == 0 { return false; }
+            } else if at(&s, p, b"alloc") {
+                if (mask & 2) == 0 { return false; }
+            } else if at(&s, p, b"fs") {
+                if (mask & 4) == 0 { return false; }
+            } else if at(&s, p, b"env") {
+                if (mask & 8) == 0 { return false; }
+            } else if at(&s, p, b"net") {
+                if (mask & 16) == 0 { return false; }
+            } else if at(&s, p, b"time") {
+                if (mask & 32) == 0 { return false; }
+            } else if at(&s, p, b"thread") {
+                if (mask & 64) == 0 { return false; }
+            } else if at(&s, p, b"rand") {
+                if (mask & 128) == 0 { return false; }
+            } else { return false; }
+            effect = false;
+            comma = true;
+        } else {
+            effect = at(&s, p, b"uses") || (comma && at(&s, p, b","));
+            comma = false;
+        }
+        let step: usize = next(&s, p);
+        if step <= p { return false; }
+        p = step;
+    }
+    return !effect;
+}
+
+// A single spelling owns each package name, route and module stem.
+fn resolver_fold(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn resolver_alias(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut p: usize = 0;
+    while p < a.len()
+        invariant p <= a.len() && a.len() == b.len()
+        decreases a.len() - p
+    {
+        if resolver_fold(a[p]) != resolver_fold(b[p]) { return false; }
+        p += 1;
+    }
+    return true;
+}
+
+fn resolver_join(out: &mut Vec<u8>, a: &[u8], b: &[u8], c: &[u8]) -> bool uses alloc {
+    let first: bool = append_bytes(&mut out, &a);
+    if !first { return false; }
+    let second: bool = append_bytes(&mut out, &b);
+    if !second { return false; }
+    let last: bool = append_bytes(&mut out, &c);
+    return last;
+}
+
+fn resolver_directory(out: &mut Vec<u8>, dir: &[u8], route: &[u8]) -> bool uses alloc {
+    if route.len() == 0 {
+        let root: bool = append_bytes(&mut out, &dir);
+        return root;
+    }
+    let child: bool = resolver_join(&mut out, &dir, b"/", &route);
+    return child;
+}
+
+// Cancel each leading .. against a named component, from the right.
+// Never cancel two parent steps against each other. The same lexical
+// route identifies a shared package regardless of which edge found it.
+fn resolver_edge(parent: &[u8], m: &[u8], i: usize, name: &mut Vec<u8>, route: &mut Vec<u8>) -> bool uses alloc {
+    let key: usize = manifest_dep(&m, i);
+    let path: usize = manifest_path(&m, i);
+    let key_end: usize = manifest_end(&m, key);
+    if key >= key_end || key_end > m.len() { return false; }
+    let saved: bool = append_bytes(&mut name, &m[key..key_end]);
+    if !saved { return false; }
+    let stop: usize = manifest_end(&m, path);
+    if path >= stop || stop > m.len() { return false; }
+    let mut cut: usize = parent.len();
+    let mut part: usize = path;
+    while part < stop && m[part] == 46
+        invariant part <= stop && cut <= parent.len()
+        decreases stop - part
+    {
+        if stop - part < 2 || m[part + 1] != 46 { return false; }
+        let mut start: usize = cut;
+        while start > 0 && parent[start - 1] != 47
+            invariant start <= cut
+            decreases start
+        {
+            start -= 1;
+        }
+        if cut == 0 {
+            let outer: bool = append_bytes(&mut route, &m[part..stop]);
+            return outer;
+        }
+        if bytes_equal(&parent[start..cut], b"..") {
+            let higher: bool = resolver_join(&mut route, &parent[0..cut], b"/", &m[part..stop]);
+            return higher;
+        }
+        cut = 0;
+        if start > 0 { cut = start - 1; }
+        part += 2;
+        if part < stop {
+            if m[part] != 47 || stop - part == 1 { return false; }
+            part += 1;
+        }
+    }
+    if part > stop || cut > parent.len() { return false; }
+    if part == stop {
+        if cut == 0 { return false; }
+        let up: bool = append_bytes(&mut route, &parent[0..cut]);
+        return up;
+    }
+    if cut == 0 {
+        let local: bool = append_bytes(&mut route, &m[part..stop]);
+        return local;
+    }
+    let nested: bool = resolver_join(&mut route, &parent[0..cut], b"/", &m[part..stop]);
+    return nested;
+}
+
+// Snapshot each manifest once. Each package occupies eight words in nodes:
+// route start, manifest start, manifest end, name start (all in pool),
+// language generation, capability mask, longest path, remaining edges.
+// Remaining = 129 means finished. All active nodes are on the DFS stack.
+fn resolver_find(pool: &[u8], nodes: &[u64; 8192], count: usize, name: &[u8]) -> usize {
+    if count > 1024 { return 8192; }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let start: usize = nodes[8 * i + 3] as usize;
+        let stop: usize = manifest_end(&pool, start);
+        if start >= stop || stop > pool.len() { return 8192; }
+        if resolver_alias(&pool[start..stop], &name) { return 8 * i; }
+        i += 1;
+    }
+    return 8 * count;
+}
+
+fn resolver_load(dir: &[u8], route: &[u8], name: &[u8], slot: usize,
+    pool: &mut Vec<u8>, nodes: &mut [u64; 8192]) -> bool uses fs, alloc
+{
+    if slot > 8184 { return false; }
+    let mut i: usize = 0;
+    while i < slot
+        decreases slot - i
+    {
+        let start: usize = nodes[i] as usize;
+        let stop: usize = nodes[i + 1] as usize;
+        if start > stop || stop > pool.len() { return false; }
+        if resolver_alias(&pool[start..stop], &route) { return false; }
+        i += 8;
+    }
+    let mut file: Vec<u8> = vec_new();
+    let location: bool = resolver_directory(&mut file, &dir, &route);
+    if !location { return false; }
+    let suffix: bool = append_bytes(&mut file, b"/Kamotsu.toml");
+    if !suffix { return false; }
+    let mut m: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&file, &mut m);
+    if !loaded { return false; }
+    let actual: usize = manifest_name(&m);
+    let last: usize = manifest_end(&m, actual);
+    if actual >= last || last > m.len() { return false; }
+    if slot != 0 {
+        if !bytes_equal(&m[actual..last], &name) { return false; }
+        if manifest_module(&m, 0) == m.len() { return false; }
+    }
+    nodes[slot] = pool.len() as u64;
+    let path_ok: bool = append_bytes(&mut pool, &route);
+    if !path_ok { return false; }
+    if pool.len() > 16777216 || m.len() > 16777216 - pool.len() { return false; }
+    nodes[slot + 1] = pool.len() as u64;
+    nodes[slot + 3] = (pool.len() + actual) as u64;
+    let saved: bool = append_bytes(&mut pool, &m);
+    if !saved { return false; }
+    nodes[slot + 2] = pool.len() as u64;
+    if manifest_02(&m) { nodes[slot + 4] = 1; }
+    nodes[slot + 5] = resolver_grants(&m) as u64;
+    nodes[slot + 7] = manifest_dep_count(&m) as u64;
+    return true;
+}
+
+// Visit siblings right to left. Reversing the order of completion places
+// every consumer before all its dependencies. For trees this is precisely
+// the old preorder, preserving source streams and makoto-seed/1 locks.
+fn resolver_discover(dir: &[u8], pool: &mut Vec<u8>, nodes: &mut [u64; 8192],
+    order: &mut [u64; 1024]) -> usize uses fs, alloc
+{
+    let root_ok: bool = resolver_load(&dir, b"", b"", 0, &mut pool, &mut nodes);
+    if !root_ok { return 0; }
+    let mut stack: [u64; 17] = [0; 17];
+    let mut height: usize = 1;
+    let mut count: usize = 1;
+    let mut done: usize = 0;
+    // At most 128 edges and one completion per distinct package.
+    let mut budget: usize = 1024 * 129;
+    while height > 0 && budget > 0
+        invariant height <= 17 && count <= 1024
+        decreases budget
+    {
+        budget -= 1;
+        let slot: usize = stack[height - 1] as usize;
+        if slot > 8184 { return 0; }
+        let left: usize = nodes[slot + 7] as usize;
+        if left == 0 {
+            if done >= order.len() { return 0; }
+            nodes[slot + 7] = 129;
+            order[done] = slot as u64;
+            done += 1;
+            height -= 1;
+        } else {
+            nodes[slot + 7] = (left - 1) as u64;
+            let a: usize = nodes[slot] as usize;
+            let b: usize = nodes[slot + 1] as usize;
+            let c: usize = nodes[slot + 2] as usize;
+            if a > b || b > c || c > pool.len() { return 0; }
+            let mut name: Vec<u8> = vec_new();
+            let mut route: Vec<u8> = vec_new();
+            let edge: bool = resolver_edge(&pool[a..b], &pool[b..c], left - 1, &mut name, &mut route);
+            if !edge { return 0; }
+            let child: usize = resolver_find(&pool, &nodes, count, &name);
+            if child > 8184 { return 0; }
+            if child == 8 * count {
+                if height >= 17 || count >= 1024 { return 0; }
+                let fresh: bool = resolver_load(&dir, &route, &name, child, &mut pool, &mut nodes);
+                if !fresh { return 0; }
+                stack[height] = child as u64;
+                height += 1;
+                count += 1;
+            } else {
+                // A shared package must be finished and have exactly one
+                // name and location, even for equal versions or equal bytes.
+                let start: usize = nodes[child] as usize;
+                let stop: usize = nodes[child + 1] as usize;
+                let key: usize = nodes[child + 3] as usize;
+                let key_end: usize = manifest_end(&pool, key);
+                if start > stop || stop > pool.len() || key >= key_end || key_end > pool.len() { return 0; }
+                if nodes[child + 7] != 129 || !bytes_equal(&pool[start..stop], &route)
+                    || !bytes_equal(&pool[key..key_end], &name) { return 0; }
+            }
+            // A 0.1 consumer cannot link a 0.2 dependency.
+            if nodes[slot + 4] < nodes[child + 4] { return 0; }
+        }
+    }
+    if count != done { return 0; }
+    return count;
+}
+
+// The first path to a shared package may be shorter or more permissive.
+// Propagate the intersection and longest distance through every edge
+// before checking the child's sources, including its private functions.
+fn resolver_inherit(pool: &[u8], m: &[u8], nodes: &mut [u64; 8192], count: usize, slot: usize) -> bool {
+    if slot > 8184 || count > 1024 { return false; }
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let key: usize = manifest_dep(&m, i);
+        if key == m.len() { return true; }
+        let stop: usize = manifest_end(&m, key);
+        if key >= stop || stop > m.len() { return false; }
+        let child: usize = resolver_find(&pool, &nodes, count, &m[key..stop]);
+        let parent_depth: u64 = nodes[slot + 6];
+        if child >= 8 * count || child > 8184 || parent_depth >= 16 { return false; }
+        nodes[child + 5] = nodes[child + 5] & nodes[slot + 5];
+        let depth: u64 = parent_depth + 1;
+        if depth > nodes[child + 6] { nodes[child + 6] = depth; }
+        i += 1;
+    }
+    return true;
+}
+
+// Each source, manifest and name is a distinct NUL-terminated element of
+// the source lock. NULs inside a file would make this ambiguous.
+fn resolver_record(log: &mut Vec<u8>, s: &[u8]) -> bool uses alloc {
+    if log.len() >= 16777216 || s.len() >= 16777216 - log.len() { return false; }
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 0 { return false; }
+        i += 1;
+    }
+    let saved: bool = append_bytes(&mut log, &s);
+    if !saved { return false; }
+    let ok: bool = vec_try_reserve(&mut log, 1);
+    if !ok { return false; }
+    vec_push(&mut log, 0);
+    return true;
+}
+
+// Module names are global in a framed stream, including across packages.
+fn resolver_claim(names: &mut Vec<u8>, name: &[u8]) -> bool uses alloc {
+    if !ident(&name, 0) || end(&name, 0) != name.len() || resolver_alias(&name, b"main") { return false; }
+    let mut p: usize = 0;
+    let mut start: usize = 0;
+    while p < names.len()
+        invariant start <= p
+        decreases names.len() - p
+    {
+        if names[p] == 0 {
+            if resolver_alias(&names[start..p], &name) { return false; }
+            start = p + 1;
+        }
+        p += 1;
+    }
+    let saved: bool = resolver_record(&mut names, &name);
+    return saved;
+}
+
+fn resolver_file(dir: &[u8], name: &[u8], suffix: &[u8], data: &mut Vec<u8>) -> u8 uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let prefix: bool = resolver_join(&mut path, &dir, b"/src/", &name);
+    if !prefix { return 2; }
+    let complete: bool = append_bytes(&mut path, &suffix);
+    if !complete { return 2; }
+    let status: u8 = read_optional(&path, &mut data);
+    return status;
+}
+
+fn resolver_frame(stream: &mut Vec<u8>, marker: &[u8], name: &[u8], data: &[u8]) -> bool uses alloc {
+    let header: bool = resolver_join(&mut stream, &marker, &name, b"\n");
+    if !header { return false; }
+    let body: bool = append_bytes(&mut stream, &data);
+    return body;
+}
+
+fn resolver_module(dir: &[u8], name: &[u8], mask: usize, names: &mut Vec<u8>,
+    log: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses fs, alloc
+{
+    let unique: bool = resolver_claim(&mut names, &name);
+    if !unique { return false; }
+    let mut body: Vec<u8> = vec_new();
+    let loaded: u8 = resolver_file(&dir, &name, b".mkt", &mut body);
+    if loaded != 1 || !resolver_allowed(&body, mask) { return false; }
+    let key: bool = resolver_record(&mut log, &name);
+    if !key { return false; }
+    let source: bool = resolver_record(&mut log, &body);
+    if !source { return false; }
+    let framed: bool = resolver_frame(&mut bodies, b"\n#file ", &name, &body);
+    if !framed { return false; }
+    let mut clauses: Vec<u8> = vec_new();
+    let status: u8 = resolver_file(&dir, &name, b".spec.mkt", &mut clauses);
+    if status == 2 { return false; }
+    if status == 1 {
+        if clauses.len() == 0 || !resolver_allowed(&clauses, mask) { return false; }
+        let companion: bool = resolver_frame(&mut specs, b"\n#spec ", &name, &clauses);
+        if !companion { return false; }
+    }
+    let saved: bool = resolver_record(&mut log, &clauses);
+    if !saved { return false; }
+    let mut lemmas: Vec<u8> = vec_new();
+    let proof_status: u8 = resolver_file(&dir, &name, b".proof.mkt", &mut lemmas);
+    if proof_status == 0 { return true; }
+    if proof_status != 1 || status != 1 || !resolver_allowed(&lemmas, mask) { return false; }
+    let mut first: usize = skip(&lemmas, 0);
+    // A proof companion may import lemmas before its own definitions.
+    // Keep the imports in the exact framed bytes. The compiler checks
+    // whether these referenced lemmas exist and are visible.
+    while first < lemmas.len() && at(&lemmas, first, b"use")
+        decreases lemmas.len() - first
+    {
+        let module: usize = next(&lemmas, first);
+        let sep: usize = next(&lemmas, module);
+        let item: usize = next(&lemmas, sep);
+        let semi: usize = next(&lemmas, item);
+        if !ident(&lemmas, module) || !at(&lemmas, sep, b"::") ||
+            !ident(&lemmas, item) || !at(&lemmas, semi, b";") { return false; }
+        let after: usize = next(&lemmas, semi);
+        if after <= first { return false; }
+        first = after;
+    }
+    if at(&lemmas, first, b"pub") { first = next(&lemmas, first); }
+    if !at(&lemmas, first, b"lemma") { return false; }
+    let section: bool = resolver_frame(&mut specs, b"\n#proof ", &name, &lemmas);
+    if !section { return false; }
+    let tag: bool = resolver_record(&mut log, b"#proof");
+    if !tag { return false; }
+    return resolver_record(&mut log, &lemmas);
+}
+
+fn resolver_library(dir: &[u8], m: &[u8], mask: usize, names: &mut Vec<u8>, log: &mut Vec<u8>,
+    imports: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses fs, alloc
+{
+    let saved: bool = resolver_record(&mut log, &m);
+    if !saved { return false; }
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let a: usize = manifest_module(&m, i);
+        if a == m.len() { return i != 0; }
+        let b: usize = manifest_end(&m, a);
+        if a >= b || b > m.len() { return false; }
+        let declared: bool = resolver_join(&mut imports, b"mod ", &m[a..b], b";\n");
+        if !declared { return false; }
+        let loaded: bool = resolver_module(&dir, &m[a..b], mask, &mut names, &mut log, &mut bodies, &mut specs);
+        if !loaded { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Preserve the binary root's exact bytes, inserting generated imports
+// immediately after its local declarations. Return the insertion offset.
+fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec<u8>,
+    log: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> usize uses fs, alloc
+{
+    if !resolver_allowed(&root, mask) { return root.len(); }
+    let saved: bool = resolver_record(&mut log, &m);
+    if !saved { return root.len(); }
+    let source: bool = resolver_record(&mut log, &root);
+    if !source { return root.len(); }
+    let mut pos: usize = skip(&root, 0);
+    while pos < root.len() && at(&root, pos, b"mod")
+        decreases root.len() - pos
+    {
+        let a: usize = next(&root, pos);
+        let semi: usize = next(&root, a);
+        let b: usize = end(&root, a);
+        if a >= b || b > root.len() || !at(&root, semi, b";") { return root.len(); }
+        let loaded: bool = resolver_module(&dir, &root[a..b], mask, &mut names, &mut log, &mut bodies, &mut specs);
+        if !loaded { return root.len(); }
+        let step: usize = next(&root, semi);
+        if step <= pos { return root.len(); }
+        pos = step;
+    }
+    return pos;
+}
+
+pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
+    if dir.len() == 0 || log.len() != 0 || stream.len() != 0 { return false; }
+    let mut pool: Vec<u8> = vec_new();
+    let mut nodes: [u64; 8192] = [0; 8192];
+    let mut order: [u64; 1024] = [0; 1024];
+    let count: usize = resolver_discover(&dir, &mut pool, &mut nodes, &mut order);
+    if count == 0 || count > 1024 { return false; }
+    // The root manifest and every manifest in its closure are pinned.
+    // Discovery already rejects any 0.1 to 0.2 edge. Source files cannot
+    // inject this frame because resolver_allowed rejects custom markers.
+    if nodes[4] == 0 && (nodes[5] & 1) != 0 {
+        let marked: bool = append_bytes(&mut stream, b"#io01\n");
+        if !marked { return false; }
+    }
+    let domain: bool = resolver_record(&mut log, b"makoto.seed.sources.v1");
+    if !domain { return false; }
+    let mut root: Vec<u8> = vec_new();
+    let mut unused: Vec<u8> = vec_new();
+    let main_status: u8 = resolver_file(&dir, b"main", b".mkt", &mut root);
+    let spec_status: u8 = resolver_file(&dir, b"main", b".spec.mkt", &mut unused);
+    let proof_status: u8 = resolver_file(&dir, b"main", b".proof.mkt", &mut unused);
+    if spec_status != 0 || proof_status != 0 { return false; }
+    let mut names: Vec<u8> = vec_new();
+    let mut bodies: Vec<u8> = vec_new();
+    let mut specs: Vec<u8> = vec_new();
+    let mut pos: usize = 0;
+    let mut i: usize = count;
+    while i > 0
+        invariant i <= count
+        decreases i
+    {
+        i -= 1;
+        let slot: usize = order[i] as usize;
+        if slot > 8184 { return false; }
+        let a: usize = nodes[slot] as usize;
+        let b: usize = nodes[slot + 1] as usize;
+        let c: usize = nodes[slot + 2] as usize;
+        if a > b || b > c || c > pool.len() { return false; }
+        let inherited: bool = resolver_inherit(&pool, &pool[b..c], &mut nodes, count, slot);
+        if !inherited { return false; }
+        let mask: usize = nodes[slot + 5] as usize;
+        if slot == 0 && manifest_module(&pool[b..c], 0) == c - b {
+            if main_status != 1 { return false; }
+            pos = resolver_root(&dir, &pool[b..c], &root, mask, &mut names, &mut log, &mut bodies, &mut specs);
+            if pos >= root.len() { return false; }
+            let inserted: bool = append_bytes(&mut stream, &root[0..pos]);
+            if !inserted { return false; }
+        } else {
+            // A standalone library has no main. Supply an empty entry point
+            // so the same compiled stream also supports -DMAKOTO_TEST.
+            if slot == 0 {
+                if main_status != 0 { return false; }
+                let synthetic: bool = append_bytes(&mut root, b"fn main() {}\n");
+                if !synthetic { return false; }
+            }
+            let mut location: Vec<u8> = vec_new();
+            let path: bool = resolver_directory(&mut location, &dir, &pool[a..b]);
+            if !path { return false; }
+            let listed: bool = resolver_library(&location, &pool[b..c], mask, &mut names, &mut log, &mut stream, &mut bodies, &mut specs);
+            if !listed { return false; }
+        }
+    }
+    if pos > root.len() { return false; }
+    let finished: bool = resolver_join(&mut stream, &root[pos..root.len()], &bodies, &specs);
+    return finished;
+}
+
+// Release a locked compiler input only after the complete snapshot matches.
+// Consumers can keep the exact lock bytes alongside the resolved stream.
+pub fn resolve_pinned(dir: &[u8], pin: &[u8], stream: &mut Vec<u8>) -> bool {
+    if dir.len() == 0 { return false; }
+    if stream.len() != 0 || pin.len() != 86 || pin[85] != 10
+        || !bytes_equal(&pin[0..21], b"makoto-seed/1 sha256:") { return false; }
+    let mut log: Vec<u8> = vec_new();
+    let mut input: Vec<u8> = vec_new();
+    let resolved: bool = resolve(&dir, &mut log, &mut input);
+    if !resolved || !digest_matches(&log, &pin[21..85]) { return false; }
+    let saved: bool = append_bytes(&mut stream, &input);
+    return saved;
+}
+
+pub fn resolve_locked(dir: &[u8], lock: &[u8], stream: &mut Vec<u8>) -> bool {
+    if dir.len() == 0 || lock.len() == 0 || stream.len() != 0 { return false; }
+    let mut pin: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&lock, &mut pin);
+    if !loaded { return false; }
+    let verified: bool = resolve_pinned(&dir, &pin, &mut stream);
+    return verified;
+}

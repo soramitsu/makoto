@@ -1,0 +1,263 @@
+use claim::matches_statement;
+use bundle::bundle_at;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_string;
+use bundle::bundle_end;
+use bundle::bundle_is;
+use bundle::bundle_digest;
+use files::append_bytes;
+use files::bytes_equal;
+
+// Exact byte strings separated by NUL. Definitions come first, followed by
+// one id and original Ukehi statement for each obligation, in Ofuda order.
+pub fn statement_stop(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return s.len(); }
+    let mut p: usize = start;
+    while p < s.len()
+        invariant start <= p
+        decreases s.len() - p
+    {
+        if s[p] == 0 { return p; }
+        p += 1;
+    }
+    return s.len();
+}
+
+// Only the fixed empty definitions and native prelude used by claim.mkt
+// are supported. Bind both and the kernel identity to the pinned Ofuda.
+fn statement_profile(s: &[u8], tools: usize, defs: usize, prelude: usize, build: usize) -> bool {
+    let kernel: usize = bundle_field(&s, tools, b"kernel");
+    if bundle_hex(&s, build) == 0 || bundle_hex(&s, defs) == 0 || bundle_hex(&s, prelude) == 0 {
+        return false;
+    }
+    return bundle_is(&s, defs, b"\"sha256:6ad32853a39239ba8faed87316232c3af2752e61b3981298d8bea8812167148f\"")
+        && bundle_is(&s, prelude, b"\"sha256:e34334bf6cb7d4c13ab776306208f1026b99f853817a715413b9595721a603cf\"")
+        && bundle_is(&s, bundle_field(&s, tools, b"makoto"), b"\"0.2.0\"")
+        && bundle_is(&s, bundle_field(&s, tools, b"ukehi_rules"), b"2")
+        && bundle_is(&s, bundle_field(&s, tools, b"portfolio"), b"\"linear-elimination/4\"")
+        && bundle_is(&s, bundle_field(&s, tools, b"saniwa_profile"), b"\"makoto-linear/4\"")
+        && bundle_is(&s, bundle_field(&s, kernel, b"version"), b"\"4\"")
+        && bundle_is(&s, bundle_field(&s, kernel, b"name"), b"\"makoto-linear\"")
+        && bundle_is(&s, bundle_field(&s, kernel, b"build"), &s[build..build + 73]);
+}
+
+// Call only after bundle_check on this Ofuda and its independent pin.
+// Return the first id offset, or the file length on any failure.
+pub fn bind_statements(s: &[u8], statements: &[u8]) -> usize {
+    return bind_selected(&s, &statements, 0);
+}
+
+// The example mode omits body statements. Its input comes directly
+// from the checked source companions. The base still binds all goals.
+pub fn bind_examples(s: &[u8], statements: &[u8]) -> usize {
+    return bind_selected(&s, &statements, 1);
+}
+
+// The declaration pass requires every well-formedness condition from the
+// source contracts. Loop and assertion conditions have statement ids.
+pub fn bind_generated(s: &[u8], statements: &[u8]) -> usize {
+    return bind_selected(&s, &statements, 2);
+}
+
+fn declaration_id(id: &[u8]) -> bool {
+    let mut p: usize = 0;
+    while p < id.len() && id[p] != 35
+        decreases id.len() - p
+    {
+        p += 1;
+    }
+    return p < id.len() && id.len() - p > 11 && bytes_equal(&id[p..p + 11], b"#d.spec_wf.");
+}
+
+fn owner_end(s: &[u8], first: usize, limit: usize) -> usize {
+    if first >= limit || limit > s.len() { return limit; }
+    let mut p: usize = first;
+    while p < limit && s[p] != 35
+        invariant first <= p && p <= limit
+        decreases limit - p
+    {
+        p += 1;
+    }
+    return p;
+}
+
+// Select executable claims by whole function. Require every released
+// statement for a selected function in addition to every contract index.
+fn selected_bodies(statements: &[u8], first: usize, owners: &mut Vec<u8>) -> bool uses alloc {
+    let mut p: usize = first;
+    let mut last: usize = 0;
+    while p < statements.len()
+        invariant last <= p
+        decreases statements.len() - p
+    {
+        let name: usize = statement_stop(&statements, p);
+        let hash: usize = owner_end(&statements, p, name);
+        if hash <= p || hash >= name || name - hash <= 2 || name >= statements.len() { return false; }
+        if statements[hash + 1] == 115 && (last == 0 || !bytes_equal(&statements[p..hash], &statements[last..owner_end(&statements, last, name)])) {
+            let mut __mkc_test_3828: bool = false;
+            let __mkc_call_3832 = append_bytes(&mut owners, &statements[p..hash]);
+            __mkc_test_3828 = !__mkc_call_3832;
+            if !__mkc_test_3828 {
+                let __mkc_call_3884 = append_bytes(&mut owners, &statements[name..name + 1]);
+                __mkc_test_3828 = !__mkc_call_3884;
+            }
+            if __mkc_test_3828 { return false; }
+            last = p;
+        }
+        let end: usize = statement_stop(&statements, name + 1);
+        if end >= statements.len() { return false; }
+        p = end + 1;
+    }
+    return true;
+}
+
+fn selected_owner(owners: &[u8], id: &[u8]) -> bool {
+    let hash: usize = owner_end(&id, 0, id.len());
+    if hash >= id.len() || id.len() - hash <= 2 || id[hash + 1] != 115 { return false; }
+    let mut p: usize = 0;
+    while p < owners.len()
+        decreases owners.len() - p
+    {
+        let end: usize = statement_stop(&owners, p);
+        if end < p || end >= owners.len() { return false; }
+        if bytes_equal(&id[0..hash], &owners[p..end]) { return true; }
+        p = end + 1;
+    }
+    return false;
+}
+
+fn body_class(s: &[u8], class: usize, id: &[u8]) -> bool {
+    let mut p: usize = owner_end(&id, 0, id.len());
+    while p < id.len() && id[p] != 46
+        decreases id.len() - p
+    {
+        p += 1;
+    }
+    if p >= id.len() { return false; }
+    let mut q: usize = p + 1;
+    while q < id.len() && id[q] != 46
+        invariant p < q
+        decreases id.len() - q
+    {
+        q += 1;
+    }
+    let stop: usize = bundle_string(&s, class);
+    return q < id.len() && stop > class && stop - class > 2 && bytes_equal(&id[p + 1..q], &s[class + 1..stop - 1]);
+}
+
+fn bind_selected(s: &[u8], statements: &[u8], mode: usize) -> usize {
+    let invalid: usize = statements.len();
+    let tools: usize = bundle_field(&s, 0, b"toolchain");
+    let defs: usize = bundle_field(&s, 0, b"definitions");
+    let prelude: usize = bundle_field(&s, tools, b"prelude");
+    let build: usize = bundle_field(&s, tools, b"build");
+    if !statement_profile(&s, tools, defs, prelude, build) { return invalid; }
+    let last: usize = statement_stop(&statements, 0);
+    if last >= invalid || !bundle_digest(b"makoto.definitions.v1", &statements[0..last], &s[defs + 8..defs + 72]) {
+        return invalid;
+    }
+    let mut cursor: usize = last + 1;
+    let mut owners: Vec<u8> = vec_new();
+    let mut __mkc_test_5802: bool = false;
+    __mkc_test_5802 = mode == 2;
+    if __mkc_test_5802 {
+        let __mkc_call_5819 = selected_bodies(&statements, cursor, &mut owners);
+        __mkc_test_5802 = !__mkc_call_5819;
+    }
+    if __mkc_test_5802 { return invalid; }
+    let base: usize = bundle_hex(&s, bundle_field(&s, 0, b"base"));
+    let goals: usize = bundle_field(&s, 0, b"obligations");
+    if base == 0 || bundle_at(&s, goals) != 91 { return invalid; }
+    let mut payload: Vec<u8> = vec_new();
+    let mut __mkc_test_6130: bool = false;
+    let __mkc_call_6134 = append_bytes(&mut payload, b"{\"definitions\":");
+    __mkc_test_6130 = !__mkc_call_6134;
+    if !__mkc_test_6130 {
+        let __mkc_call_6187 = append_bytes(&mut payload, &s[defs..defs + 73]);
+        __mkc_test_6130 = !__mkc_call_6187;
+    }
+    if !__mkc_test_6130 {
+        let __mkc_call_6247 = append_bytes(&mut payload, b",\"goals\":[");
+        __mkc_test_6130 = !__mkc_call_6247;
+    }
+    if __mkc_test_6130 { return invalid; }
+    let mut p: usize = goals + 1;
+    while p < s.len() && s[p] != 93
+        decreases s.len() - p
+    {
+        let id: usize = bundle_field(&s, p, b"id");
+        let stop: usize = bundle_string(&s, id);
+        let goal: usize = bundle_field(&s, p, b"goal");
+        if stop <= id || stop - id <= 2 || bundle_hex(&s, goal) == 0 { return invalid; }
+        let class: usize = bundle_field(&s, p, b"class");
+        let declaration: bool = declaration_id(&s[id + 1..stop - 1]);
+        if mode == 2 && declaration && !bundle_is(&s, class, b"\"spec_wf\"") { return invalid; }
+        let body: bool = mode == 2 && selected_owner(&owners, &s[id + 1..stop - 1]);
+        if body && !body_class(&s, class, &s[id + 1..stop - 1]) { return invalid; }
+        if mode == 0 || body || (mode == 1 && bundle_is(&s, class, b"\"example\"")) || (mode == 2 && declaration) {
+            let name: usize = statement_stop(&statements, cursor);
+            if name >= invalid || !bytes_equal(&statements[cursor..name], &s[id + 1..stop - 1]) { return invalid; }
+            let end: usize = statement_stop(&statements, name + 1);
+            if end >= invalid || !matches_statement(&statements[name + 1..end], &s[goal + 1..goal + 72]) {
+                return invalid;
+            }
+            cursor = end + 1;
+        } else if mode == 1 && cursor != last + 1 { return invalid; }
+        let mut __mkc_test_7671: bool = false;
+        __mkc_test_7671 = p != goals + 1;
+        if __mkc_test_7671 {
+            let __mkc_call_7693 = append_bytes(&mut payload, b",");
+            __mkc_test_7671 = !__mkc_call_7693;
+        }
+        if __mkc_test_7671 { return invalid; }
+        let mut __mkc_test_7754: bool = false;
+        let __mkc_call_7758 = append_bytes(&mut payload, b"[");
+        __mkc_test_7754 = !__mkc_call_7758;
+        if !__mkc_test_7754 {
+            let __mkc_call_7795 = append_bytes(&mut payload, &s[id..stop]);
+            __mkc_test_7754 = !__mkc_call_7795;
+        }
+        if !__mkc_test_7754 {
+            let __mkc_call_7852 = append_bytes(&mut payload, b",");
+            __mkc_test_7754 = !__mkc_call_7852;
+        }
+        if !__mkc_test_7754 {
+            if goal > s.len() || s.len() - goal < 73 { return invalid; }
+            let __mkc_call_7889 = append_bytes(&mut payload, &s[goal..goal + 73]);
+            __mkc_test_7754 = !__mkc_call_7889;
+        }
+        if !__mkc_test_7754 {
+            let __mkc_call_7953 = append_bytes(&mut payload, b"]");
+            __mkc_test_7754 = !__mkc_call_7953;
+        }
+        if __mkc_test_7754 { return invalid; }
+        let next: usize = bundle_end(&s, p);
+        if next <= p || next >= s.len() { return invalid; }
+        p = next;
+        if s[p] == 44 { p += 1; }
+    }
+    if cursor != invalid || p >= s.len() || p == goals + 1 { return invalid; }
+    let mut __mkc_test_8252: bool = false;
+    let __mkc_call_8256 = append_bytes(&mut payload, b"],\"kernel\":");
+    __mkc_test_8252 = !__mkc_call_8256;
+    if !__mkc_test_8252 {
+        let __mkc_call_8305 = append_bytes(&mut payload, &s[build..build + 73]);
+        __mkc_test_8252 = !__mkc_call_8305;
+    }
+    if !__mkc_test_8252 {
+        let __mkc_call_8367 = append_bytes(&mut payload, b",\"prelude\":");
+        __mkc_test_8252 = !__mkc_call_8367;
+    }
+    if !__mkc_test_8252 {
+        let __mkc_call_8416 = append_bytes(&mut payload, &s[prelude..prelude + 73]);
+        __mkc_test_8252 = !__mkc_call_8416;
+    }
+    if !__mkc_test_8252 {
+        let __mkc_call_8482 = append_bytes(&mut payload, b",\"support\":[]}");
+        __mkc_test_8252 = !__mkc_call_8482;
+    }
+    if __mkc_test_8252 { return invalid; }
+    if !bundle_digest(b"makoto.base.v1", &payload, &s[base..base + 64]) { return invalid; }
+    return last + 1;
+}

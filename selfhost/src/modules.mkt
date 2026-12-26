@@ -1,0 +1,684 @@
+use symbols::variant;
+use symbols::is_enum;
+use lex::at;
+use lex::ch;
+use lex::end;
+use lex::literal_next;
+use emit::emit_literal;
+use symbols::record_name;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use lex::skip;
+use number::number_type;
+use number::number_value;
+use symbols::after_effects;
+use symbols::body_start;
+use symbols::find_fn;
+use symbols::type_code;
+use tokens::closing;
+
+fn frame_marker(s: &[u8], p: usize) -> bool {
+    return at(&s, p, b"#") && !at(&s, next(&s, p), b"[");
+}
+
+// The root lists the flat modules in stream order. A #file marker carries
+// the stem of the next file. Imports are forward or terminate at a leaf.
+// Declaration offsets distinguish private functions with equal names
+// in separate modules. Public imports remain explicit and acyclic.
+fn file_of(catalog: &[u64], s: &[u8], item: usize) -> usize {
+    let mut p: usize = skip(&s, 0);
+    let mut file: usize = 0;
+    if !at(&s, p, b"mod") { return 0; }
+    if catalog.len() > 0 {
+        let mut i: usize = 1;
+        while i < catalog.len()
+            decreases catalog.len() - i
+        {
+            let entry: usize = catalog[i] as usize;
+            if entry >= item { return file; }
+            if entry < s.len() && s[entry] == 35 { file = next(&s, next(&s, entry)); }
+            i = i + 1;
+        }
+        return file;
+    }
+    while p < item && p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if frame_marker(&s, p) { file = next(&s, next(&s, p)); }
+        if at(&s, p, b"{") { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= before { return s.len(); }
+    }
+    return file;
+}
+
+pub fn root_items(s: &[u8]) -> usize {
+    let mut p: usize = skip(&s, 0);
+    while at(&s, p, b"mod")
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        let name: usize = next(&s, p);
+        let semi: usize = next(&s, name);
+        if !ident(&s, name) || at(&s, name, b"main") || !at(&s, semi, b";") { return s.len(); }
+        let mut q: usize = skip(&s, 0);
+        while q < p
+            decreases s.len() - q
+        {
+            let before: usize = q;
+            if same_token(&s, next(&s, q), name) { return s.len(); }
+            q = next(&s, next(&s, next(&s, q)));
+            if q <= before { return s.len(); }
+        }
+        let after: usize = next(&s, semi);
+        if after <= p { return s.len(); }
+        p = after;
+    }
+    return p;
+}
+
+fn imported_name(s: &[u8], p: usize) -> usize {
+    return next(&s, next(&s, next(&s, p)));
+}
+
+fn imported(s: &[u8], start: usize, limit: usize, name: usize) -> bool {
+    let mut p: usize = start;
+    while p < limit && p < s.len() && at(&s, p, b"use")
+        decreases s.len() - p
+    {
+        let item: usize = imported_name(&s, p);
+        if same_token(&s, item, name) { return true; }
+        let after: usize = next(&s, next(&s, item));
+        if after <= p { return false; }
+        p = after;
+    }
+    return false;
+}
+
+// Locate a file by its marker. Declaration catalogs have entries for
+// each section and preserve declaration order.
+fn interface(catalog: &[u64], s: &[u8], path: usize, is_spec: bool) -> usize {
+    if path == 0 || path >= s.len() { return s.len(); }
+    let mut slot: usize = 1;
+    let mut p: usize = skip(&s, 0);
+    while p < s.len() && (catalog.len() == 0 || slot < catalog.len())
+        decreases s.len() - p
+    {
+        let prior: usize = p;
+        let mut item: usize = p;
+        if catalog.len() > 0 {
+            item = catalog[slot] as usize;
+            slot = slot + 1;
+        }
+        if frame_marker(&s, item) {
+            let marker: usize = next(&s, item);
+            let name: usize = next(&s, marker);
+            if same_token(&s, name, path) && ((is_spec && at(&s, marker, b"spec")) || (!is_spec && at(&s, marker, b"file"))) {
+                return name;
+            }
+        }
+        if catalog.len() == 0 && at(&s, item, b"{") { item = closing(&s, item); }
+        p = next(&s, item);
+        if p <= prior { return s.len(); }
+    }
+    return s.len();
+}
+
+fn imported_path(catalog: &[u64], s: &[u8], file: usize, name: usize) -> usize {
+    let mut p: usize = root_items(&s);
+    if file != 0 { p = next(&s, interface(&catalog, &s, file, true)); }
+    while p < s.len() && at(&s, p, b"use")
+        decreases s.len() - p
+    {
+        let item: usize = imported_name(&s, p);
+        if same_token(&s, item, name) { return next(&s, p); }
+        let step: usize = next(&s, next(&s, item));
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    return s.len();
+}
+
+// Only public declarations can cross an import boundary. The kind
+// distinguishes constants, spec functions and executable contracts.
+fn interface_item(catalog: &[u64], s: &[u8], path: usize, name: usize, kind: usize) -> usize {
+    let module: usize = interface(&catalog, &s, path, true);
+    let mut p: usize = next(&s, module);
+    while p < s.len() && !frame_marker(&s, p)
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if at(&s, p, b"pub") {
+            let item: usize = next(&s, p);
+            let mut decl: usize = next(&s, item);
+            if kind == 4 && (at(&s, item, b"enum") || at(&s, item, b"struct")) && same_token(&s, decl, name) { return decl; }
+            if kind == 2 && at(&s, item, b"spec") && at(&s, decl, b"fn") {
+                decl = next(&s, decl);
+                if same_token(&s, decl, name) { return decl; }
+            } else if (kind == 1 && at(&s, item, b"const")) || (kind == 3 && at(&s, item, b"fn")) {
+                if same_token(&s, decl, name) { return decl; }
+            }
+        }
+        if at(&s, p, b"{") { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= before { return s.len(); }
+    }
+    return s.len();
+}
+
+// An import cannot shadow a declaration in its own implementation
+// or companion. Ignore nested blocks, including fields of records.
+fn local_item(s: &[u8], file: usize, name: usize) -> bool {
+    let mut p: usize = skip(&s, 0);
+    if file != 0 { p = next(&s, file); }
+    while p < s.len() && !frame_marker(&s, p)
+        decreases s.len() - p
+    {
+        let prior: usize = p;
+        if at(&s, p, b"fn") || at(&s, p, b"const") || at(&s, p, b"struct") || at(&s, p, b"enum") || at(&s, p, b"lemma") {
+            if same_token(&s, next(&s, p), name) { return true; }
+        }
+        if at(&s, p, b"{") { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= prior { return true; }
+    }
+    return false;
+}
+
+// Interface imports reference earlier interfaces. Require the imported
+// implementation to have no additional outgoing edges of its own.
+fn interface_imports(catalog: &[u64], s: &[u8], file: usize) -> usize {
+    let start: usize = next(&s, file);
+    if !at(&s, start, b"use") { return start; }
+    let current: usize = interface(&catalog, &s, file, false);
+    if at(&s, next(&s, current), b"use") { return s.len(); }
+    let mut p: usize = start;
+    while p < s.len() && at(&s, p, b"use")
+        decreases s.len() - p
+    {
+        let path: usize = next(&s, p);
+        let name: usize = imported_name(&s, p);
+        if !ident(&s, path) || !at(&s, next(&s, path), b"::") || !ident(&s, name) || !at(&s, next(&s, name), b";") { return s.len(); }
+        if imported(&s, start, p, name) || same_token(&s, file, path) { return s.len(); }
+        if local_item(&s, current, name) || local_item(&s, file, name) { return s.len(); }
+        let dest: usize = interface(&catalog, &s, path, false);
+        let companion: usize = interface(&catalog, &s, path, true);
+        if dest >= s.len() || companion >= s.len() || !independent(&s, dest) { return s.len(); }
+        if interface_item(&catalog, &s, path, name, 4) < s.len() {
+            // A leaf type declaration can be referenced by both halves
+            // of a module, regardless of where the resolver places it.
+            if at(&s, next(&s, companion), b"use") { return s.len(); }
+        } else {
+            if dest >= current || companion >= file { return s.len(); }
+            if interface_item(&catalog, &s, path, name, 1) >= s.len()
+                && interface_item(&catalog, &s, path, name, 2) >= s.len()
+                && interface_item(&catalog, &s, path, name, 3) >= s.len() { return s.len(); }
+        }
+        let after: usize = next(&s, next(&s, name));
+        if after <= p { return s.len(); }
+        p = after;
+    }
+    return p;
+}
+
+pub fn visible(catalog: &[u64], s: &[u8], owner: usize, decl: usize) -> bool {
+    if owner >= s.len() || decl >= s.len() { return false; }
+    let file: usize = file_of(&catalog, &s, owner);
+    if file == file_of(&catalog, &s, decl) { return true; }
+    if file == 0 { return imported(&s, root_items(&s), owner, decl); }
+    if imported(&s, next(&s, file), owner, decl) { return true; }
+    let path: usize = imported_path(&catalog, &s, file, decl);
+    return path < s.len() && same_token(&s, path, file_of(&catalog, &s, decl)) && interface_item(&catalog, &s, path, decl, 3) < s.len();
+}
+
+fn exported(s: &[u8], file: usize, name: usize) -> bool {
+    let mut p: usize = next(&s, file);
+    while p < s.len() && !frame_marker(&s, p)
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if at(&s, p, b"pub") {
+            let mut item: usize = next(&s, p);
+            if at(&s, item, b"partial") { item = next(&s, item); }
+            if at(&s, item, b"fn") && same_token(&s, next(&s, item), name) { return true; }
+        }
+        if at(&s, p, b"{") { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= before { return false; }
+    }
+    return false;
+}
+
+// In addition to forward edges, an import may target an earlier leaf.
+// Such a module cannot depend on another file, either by an explicit use
+// or by a qualified call. Every possible cycle would need a backward
+// edge followed by an edge out of that leaf.
+fn independent(s: &[u8], file: usize) -> bool {
+    if file == 0 || file >= s.len() { return false; }
+    let mut p: usize = next(&s, file);
+    while p < s.len() && !frame_marker(&s, p)
+        decreases s.len() - p
+    {
+        if at(&s, p, b"use") { return false; }
+        let step: usize = next(&s, p);
+        if step <= p { return false; }
+        if at(&s, step, b"::") {
+            let member: usize = next(&s, step);
+            if at(&s, next(&s, member), b"(") { return false; }
+            // A scoped enum variant is local data, not a module edge.
+            if !at(&s, member, b"MIN") && !at(&s, member, b"MAX")
+                && variant(&s, type_code(&s, p), member) == 0 { return false; }
+        }
+        p = step;
+    }
+    return true;
+}
+
+fn permitted(catalog: &[u64], s: &[u8], owner: usize, file: usize) -> bool {
+    if file >= s.len() { return false; }
+    if file > owner { return true; }
+    return file != file_of(&catalog, &s, owner) && independent(&s, file);
+}
+
+// A qualified call must name the module exporting the exact definition.
+// Keep the same acyclic import order as an explicit use declaration.
+pub fn qualified(catalog: &[u64], s: &[u8], owner: usize, path: usize, decl: usize) -> bool {
+    if owner >= s.len() || decl >= s.len() || !ident(&s, path) { return false; }
+    let file: usize = file_of(&catalog, &s, decl);
+    return permitted(&catalog, &s, owner, file) && same_token(&s, file, path) && exported(&s, file, decl);
+}
+
+// Validate even unused imports. A source file must contain declarations.
+pub fn imports(catalog: &[u64], s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return s.len(); }
+    let mut p: usize = start;
+    while at(&s, p, b"use")
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        let path: usize = next(&s, p);
+        let name: usize = imported_name(&s, p);
+        if !at(&s, next(&s, path), b"::") || !ident(&s, name) || !at(&s, next(&s, name), b";") { return s.len(); }
+        if imported(&s, start, p, name) { return s.len(); }
+        let decl: usize = find_fn(&catalog, &s, name);
+        if decl == s.len() {
+            let code: usize = type_code(&s, name);
+            if code >= 100 {
+                let mut decl_pos: usize = code - 100;
+                if is_enum(code) { decl_pos = code - 20000100; }
+                let dest: usize = file_of(&catalog, &s, decl_pos);
+                if !same_token(&s, dest, path) || same_token(&s, file_of(&catalog, &s, p), path) { return s.len(); }
+            } else if lemma_target(&catalog, &s, p, name, path) == s.len() {
+                if file_of(&catalog, &s, p) != 0 || local_item(&s, 0, name) || interface_item(&catalog, &s, path, name, 1) >= s.len() { return s.len(); }
+            }
+        } else {
+            let file: usize = file_of(&catalog, &s, decl);
+            if !permitted(&catalog, &s, p, file) || !same_token(&s, file, path) || !exported(&s, file, name) { return s.len(); }
+        }
+        let after: usize = next(&s, next(&s, name));
+        if after <= p { return s.len(); }
+        p = after;
+    }
+    return p;
+}
+
+// A module and its companion share one constant namespace. Offset zero
+// denotes the root. Never inspect declarations inside a function body.
+fn find_constant(s: &[u8], file: usize, name: usize) -> usize {
+    let mut p: usize = skip(&s, 0);
+    let mut active: bool = file == 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if frame_marker(&s, p) {
+            let marker: usize = next(&s, p);
+            p = next(&s, marker);
+            active = file != 0 && same_token(&s, p, file);
+        } else if active && at(&s, p, b"const") && same_token(&s, next(&s, p), name) {
+            return next(&s, p);
+        } else if at(&s, p, b"{") {
+            p = closing(&s, p);
+        }
+        p = next(&s, p);
+        if p <= before { return s.len(); }
+    }
+    return s.len();
+}
+
+pub fn constant(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> usize {
+    let file: usize = file_of(&catalog, &s, owner);
+    if owner >= s.len() || file >= s.len() || name >= s.len() { return s.len(); }
+    let local: usize = find_constant(&s, file, name);
+    if local < s.len() { return local; }
+    return interface_item(&catalog, &s, imported_path(&catalog, &s, file, name), name, 1);
+}
+
+fn constant_item(catalog: &[u64], s: &[u8], file: usize, name: usize, signed: bool) -> usize {
+    let colon: usize = next(&s, name);
+    let ann: usize = next(&s, colon);
+    let eq: usize = next(&s, ann);
+    let t: usize = type_code(&s, ann);
+    let mut value: usize = next(&s, eq);
+    let neg: bool = signed && (t == 18 || t == 28) && at(&s, value, b"-");
+    if neg { value = next(&s, value); }
+    let mut semi: usize = next(&s, value);
+    if t >= 100 {
+        if !same_token(&s, value, ann) || !at(&s, semi, b"{") { return s.len(); }
+        semi = next(&s, closing(&s, semi));
+    }
+    if !ident(&s, name) || !at(&s, colon, b":") || !at(&s, eq, b"=") || !at(&s, semi, b";") { return s.len(); }
+    if find_constant(&s, file, name) != name || find_fn(&catalog, &s, name) != s.len() { return s.len(); }
+    if t >= 100 { return semi; }
+    let literal: usize = number_type(&s, value);
+    let n: u64 = number_value(&s, value);
+    if signed && (t == 18 || t == 28) {
+        if t == 28 && (n > 2147483648 || (!neg && n > 2147483647)) { return s.len(); }
+        if (literal != 9 && literal != t) || n > 9223372036854775808 || (!neg && n > 9223372036854775807) { return s.len(); }
+        return semi;
+    }
+    if t < 3 || (t > 6 && t != 27 && t != 39) || (literal != 9 && literal != t) { return s.len(); }
+    if (t == 27 && n > 65535) || (t == 3 && n > 255) || (t == 4 && n > 4294967295) { return s.len(); }
+    return semi;
+}
+
+// Private module constants may also hold fixed numeric tables. Emit a
+// single read-only C definition during the prototype pass, identified by
+// the declaration offset so unrelated modules can reuse a spelling.
+pub fn private_constant(catalog: &[u64], s: &[u8], p: usize, proto: bool) -> usize {
+    if p >= s.len() || !at(&s, p, b"const") { return s.len(); }
+    let file: usize = file_of(&catalog, &s, p);
+    let name: usize = next(&s, p);
+    let colon: usize = next(&s, name);
+    let ann: usize = next(&s, colon);
+    if !at(&s, ann, b"[") { return constant_item(&catalog, &s, file, name, true); }
+    if !ident(&s, name) || !at(&s, colon, b":") { return s.len(); }
+    if find_constant(&s, file, name) != name || find_fn(&catalog, &s, name) != s.len() { return s.len(); }
+    let item: usize = next(&s, ann);
+    let sep: usize = next(&s, item);
+    let size: usize = next(&s, sep);
+    let close: usize = next(&s, size);
+    let equals: usize = next(&s, close);
+    let list: usize = next(&s, equals);
+    let element: usize = type_code(&s, item);
+    if (element != 3 && element != 4 && element != 5) || !at(&s, sep, b";") || !at(&s, close, b"]") { return s.len(); }
+    if !at(&s, equals, b"=") { return s.len(); }
+    let kind: usize = number_type(&s, size);
+    let count: u64 = number_value(&s, size);
+    if (kind != 6 && kind != 9) || count == 0 || count > 65535 { return s.len(); }
+    if element == 3 && list < s.len() && s[list] == 98 && ch(&s, list + 1) == 34 {
+        let stop: usize = end(&s, list);
+        let semi: usize = next(&s, list);
+        if !at(&s, semi, b";") || stop > s.len() || stop <= list || stop - list < 3 { return s.len(); }
+        let mut i: usize = list + 2;
+        let mut left: u64 = count;
+        while i < stop - 1 && left > 0
+            decreases left
+        {
+            let step: usize = literal_next(&s, i);
+            if step <= i || step >= stop { return s.len(); }
+            left -= 1;
+            i = step;
+        }
+        if i != stop - 1 || left != 0 { return s.len(); }
+        if proto {
+            print_str("static const m_u8 k_");
+            print_uint(name as u64);
+            print_str("[] = ");
+            if !emit_literal(&s, list + 1, stop) { return s.len(); }
+            print_str(";\n");
+        }
+        return semi;
+    }
+    if !at(&s, list, b"[") { return s.len(); }
+    if proto {
+        if element == 3 { print_str("static const m_u8 k_"); }
+        else if element == 5 { print_str("static const m_u64 k_"); }
+        else { print_str("static const m_u32 k_"); }
+        print_uint(name as u64);
+        print_str("[] = {\n");
+    }
+    let mut cursor: usize = next(&s, list);
+    let mut left: u64 = count;
+    while left > 0
+        decreases left
+    {
+        let t: usize = number_type(&s, cursor);
+        let n: u64 = number_value(&s, cursor);
+        if (t != element && t != 9) || (element == 4 && n > 4294967295) || (element == 3 && n > 255) { return s.len(); }
+        if proto { print_uint(n); print_str("ULL,\n"); }
+        left = left - 1;
+        cursor = next(&s, cursor);
+        if at(&s, cursor, b",") { cursor = next(&s, cursor); }
+        else if left != 0 { return s.len(); }
+    }
+    let semi: usize = next(&s, cursor);
+    if !at(&s, cursor, b"]") || !at(&s, semi, b";") { return s.len(); }
+    if proto { print_str("};\n"); }
+    return semi;
+}
+
+// A pure predicate is local to its companion's module. Lookup uses the
+// declaration offset, so distinct modules can reuse a predicate name.
+pub fn spec_target(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> usize {
+    if owner >= s.len() || name >= s.len() { return s.len(); }
+    let file: usize = file_of(&catalog, &s, owner);
+    if file == 0 || file >= s.len() { return s.len(); }
+    let mut p: usize = skip(&s, 0);
+    let mut active: bool = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prior: usize = p;
+        if frame_marker(&s, p) {
+            let marker: usize = next(&s, p);
+            p = next(&s, marker);
+            active = at(&s, marker, b"spec") && same_token(&s, file, p);
+        } else if active && at(&s, p, b"spec") && at(&s, next(&s, p), b"fn") {
+            let target: usize = next(&s, next(&s, p));
+            if same_token(&s, target, name) { return target; }
+        } else if at(&s, p, b"{") { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= prior { return s.len(); }
+    }
+    return interface_item(&catalog, &s, imported_path(&catalog, &s, file, name), name, 2);
+}
+
+// A proof companion belongs to its preceding specification. Resolve a
+// lemma by declaration offset. Outside the defining module the lemma
+// must be public and explicitly imported. A second definition is invalid.
+pub fn lemma_target(catalog: &[u64], s: &[u8], owner: usize, name: usize, path: usize) -> usize {
+    if name >= s.len() || owner >= s.len() { return s.len(); }
+    let origin: usize = file_of(&catalog, &s, owner);
+    let mut p: usize = skip(&s, 0);
+    let mut proof_file: usize = s.len();
+    let mut found: usize = s.len();
+    let mut public: bool = false;
+    let mut allowed: bool = false;
+    while p < s.len()
+        invariant found <= s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if frame_marker(&s, p) {
+            let marker: usize = next(&s, p);
+            p = next(&s, marker);
+            proof_file = s.len();
+            if at(&s, marker, b"proof") { proof_file = p; }
+        } else if at(&s, p, b"{") { p = closing(&s, p); }
+        else if proof_file < s.len() {
+            if at(&s, p, b"lemma") && same_token(&s, next(&s, p), name) {
+                if found < s.len() { return s.len(); }
+                found = next(&s, p);
+                if path < s.len() { allowed = public && same_token(&s, proof_file, path); }
+                else {
+                    allowed = same_token(&s, proof_file, origin)
+                        || (public && visible(&catalog, &s, owner, found));
+                }
+            }
+            public = at(&s, p, b"pub");
+        }
+        p = next(&s, p);
+        if p <= before { return s.len(); }
+    }
+    if allowed { return found; }
+    return s.len();
+}
+
+// The header emitter validates every parameter and the complete result
+// type before any body is used. This pass establishes name ownership.
+fn predicate_item(catalog: &[u64], s: &[u8], keyword: usize) -> usize {
+    let item: usize = next(&s, keyword);
+    let name: usize = next(&s, item);
+    if !at(&s, item, b"fn") || !ident(&s, name) || find_fn(&catalog, &s, name) != s.len() { return s.len(); }
+    if spec_target(&catalog, &s, name, name) != name { return s.len(); }
+    return closing(&s, body_start(&s, name));
+}
+
+// Read the declaration headers and integer constants in the companion
+// streams. The checked compiler entry also executes postconditions.
+fn contract_item(catalog: &[u64], s: &[u8], file: usize, item: usize) -> usize {
+    let mut p: usize = item;
+    let mut pre: bool = false;
+    let record: usize = record_name(&s, p);
+    if record < s.len() { return closing(&s, next(&s, record)); }
+    if at(&s, p, b"example") {
+        p = next(&s, p);
+        let subject: usize = find_fn(&catalog, &s, p);
+        if subject >= s.len() || !same_token(&s, file_of(&catalog, &s, subject), file) { return s.len(); }
+    } else {
+        let public: bool = at(&s, p, b"pub");
+        if public { p = next(&s, p); }
+        if at(&s, p, b"spec") { return predicate_item(&catalog, &s, p); }
+        if at(&s, p, b"const") {
+            let decl: usize = next(&s, p);
+            let ann: usize = next(&s, next(&s, decl));
+            if at(&s, ann, b"[") {
+                let mut value: usize = next(&s, next(&s, closing(&s, ann)));
+                if at(&s, value, b"[") { value = closing(&s, value); }
+                let semi: usize = next(&s, value);
+                if !at(&s, semi, b";") { return s.len(); }
+                return semi;
+            }
+            return constant_item(&catalog, &s, file, decl, true);
+        }
+        if at(&s, p, b"partial") { p = next(&s, p); }
+        if !at(&s, p, b"fn") { return s.len(); }
+        p = next(&s, p);
+        let impl_name: usize = find_fn(&catalog, &s, p);
+        if impl_name >= s.len() { return s.len(); }
+        let origin: usize = file_of(&catalog, &s, impl_name);
+        if origin == 0 || !same_token(&s, origin, file) || public != exported(&s, origin, impl_name) { return s.len(); }
+        let mut q: usize = impl_name;
+        while q < s.len() && !at(&s, q, b"{")
+            decreases s.len() - q
+        {
+            // A sealed declaration cannot replace inline contracts.
+            if at(&s, q, b"requires") || at(&s, q, b"ensures") || at(&s, q, b"decreases") || !same_token(&s, p, q) { return s.len(); }
+            p = next(&s, p);
+            let after: usize = next(&s, q);
+            if after <= q { return s.len(); }
+            q = after;
+        }
+        if at(&s, p, b"uses") { p = after_effects(&s, p); }
+        pre = at(&s, p, b"requires");
+        if !pre && !at(&s, p, b"ensures") && !at(&s, p, b"decreases") && !at(&s, p, b";") { return s.len(); }
+    }
+    // A flat array repeat inside an example has an internal semicolon.
+    // Inspect all of its tokens too, so it cannot hide another declaration.
+    let mut array: bool = false;
+    while p < s.len() && (array || !at(&s, p, b";"))
+        decreases s.len() - p
+    {
+        if at(&s, p, b"ensures") || at(&s, p, b"decreases") { pre = false; }
+        if at(&s, p, b"#") || at(&s, p, b"const") || at(&s, p, b"uses") || at(&s, p, b"fn") || at(&s, p, b"assume")
+            || at(&s, p, b"axiom") || (!pre && at(&s, p, b"requires")) { return s.len(); }
+        if at(&s, p, b";") && !at(&s, item, b"example") { return s.len(); }
+        if at(&s, p, b"[") {
+            if array { return s.len(); }
+            array = true;
+        } else if at(&s, p, b"]") {
+            if !array { return s.len(); }
+            array = false;
+        }
+        let step: usize = next(&s, p);
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    return p;
+}
+
+fn companion_file(s: &[u8], first: usize, file: usize) -> bool {
+    let mut p: usize = skip(&s, 0);
+    let mut declared: bool = false;
+    while p < file && p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if p < first {
+            if !at(&s, p, b"mod") { p = first; }
+            else {
+                let name: usize = next(&s, p);
+                if same_token(&s, name, file) { declared = true; }
+                p = next(&s, next(&s, name));
+            }
+        } else {
+            if at(&s, p, b"#") {
+                let prior: usize = next(&s, next(&s, p));
+                if prior < file && same_token(&s, prior, file) { return false; }
+            }
+            p = next(&s, p);
+        }
+        if p <= before { return false; }
+    }
+    return declared;
+}
+
+pub fn companions(catalog: &[u64], s: &[u8], first: usize) -> bool {
+    if first >= s.len() || !at(&s, skip(&s, 0), b"mod") { return false; }
+    let mut p: usize = first;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if !at(&s, p, b"#") || !at(&s, next(&s, p), b"spec") { return false; }
+        let file: usize = next(&s, next(&s, p));
+        if !ident(&s, file) || !companion_file(&s, first, file) { return false; }
+        p = interface_imports(&catalog, &s, file);
+        if p >= s.len() || frame_marker(&s, p) { return false; }
+        while p < s.len() && !frame_marker(&s, p)
+            decreases s.len() - p
+        {
+            let semi: usize = contract_item(&catalog, &s, file, p);
+            if semi >= s.len() { return false; }
+            let after: usize = next(&s, semi);
+            if after <= p { return false; }
+            p = after;
+        }
+        if at(&s, p, b"#") && at(&s, next(&s, p), b"proof") {
+            let module_name: usize = next(&s, next(&s, p));
+            if !same_token(&s, file, module_name) { return false; }
+            p = next(&s, module_name);
+            if p >= s.len() || at(&s, p, b"#") { return false; }
+            while p < s.len() && !at(&s, p, b"#")
+                decreases s.len() - p
+            {
+                let prior: usize = p;
+                if at(&s, p, b"pub") { p = next(&s, p); }
+                if !at(&s, p, b"lemma") { return false; }
+                let name: usize = next(&s, p);
+                if !ident(&s, name) || find_fn(&catalog, &s, name) < s.len() { return false; }
+                if spec_target(&catalog, &s, name, name) < s.len() { return false; }
+                if lemma_target(&catalog, &s, name, name, s.len()) != name { return false; }
+                let stop: usize = closing(&s, body_start(&s, name));
+                if stop >= s.len() { return false; }
+                p = next(&s, stop);
+                if p <= prior { return false; }
+            }
+        }
+        if p <= before { return false; }
+    }
+    return true;
+}

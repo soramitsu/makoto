@@ -1,0 +1,1173 @@
+use files::append_bytes;
+use files::bytes_equal;
+use files::put_decimal;
+use files::read_file;
+use lex::at;
+use lex::ch;
+use lex::digit;
+use lex::end;
+use lex::literal_next;
+use lex::literal_byte;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use lex::skip;
+use lex::valid_source;
+use number::number_value;
+use number::number_type;
+use tokens::opener;
+use tokens::closing;
+
+// A closed companion example specifies concrete input, result and final
+// argument values. Check their domains, the optional input requirement,
+// then the instantiated postconditions. A forbidden example negates only
+// the last goal. This does not invoke or verify the implementation.
+pub fn out_byte(dst: &mut Vec<u8>, c: u8) -> bool {
+    if dst.len() >= 16777216 { return false; }
+    let ok: bool = vec_try_reserve(&mut dst, 1);
+    if ok { vec_push(&mut dst, c); }
+    return ok;
+}
+
+// Expand the eight non-ASCII operators of the Ukehi printer. Only fixed
+// fragments internal to this module are accepted as templates.
+pub fn out_text(dst: &mut Vec<u8>, text: &[u8]) -> bool {
+    let mut p: usize = 0;
+    while p < text.len()
+        decreases text.len() - p
+    {
+        let c: u8 = text[p];
+        let mut mid: u8 = 0;
+        let mut low: u8 = 0;
+        if c == 36 { mid = 137; low = 164; }      // $ <=
+        else if c == 35 { mid = 137; low = 165; } // # >=
+        else if c == 63 { mid = 137; low = 160; } // ? !=
+        else if c == 38 { mid = 136; low = 167; } // & and
+        else if c == 124 { mid = 136; low = 168; }
+        else if c == 94 { mid = 136; low = 128; } // ^ forall
+        else if c == 59 { mid = 134; low = 146; } // ; implies
+        else if c == 64 { mid = 134; low = 148; } // @ iff
+        if mid != 0 {
+            let mut __mkc_test_1722: bool = false;
+            let __mkc_call_1726 = out_byte(&mut dst, 226);
+            __mkc_test_1722 = !__mkc_call_1726;
+            if !__mkc_test_1722 {
+                let __mkc_call_1754 = out_byte(&mut dst, mid);
+                __mkc_test_1722 = !__mkc_call_1754;
+            }
+            if !__mkc_test_1722 {
+                let __mkc_call_1782 = out_byte(&mut dst, low);
+                __mkc_test_1722 = !__mkc_call_1782;
+            }
+            if __mkc_test_1722 { return false; }
+        } else if c == 126 {
+            let mut __mkc_test_1865: bool = false;
+            let __mkc_call_1869 = out_byte(&mut dst, 194);
+            __mkc_test_1865 = !__mkc_call_1869;
+            if !__mkc_test_1865 {
+                let __mkc_call_1897 = out_byte(&mut dst, 172);
+                __mkc_test_1865 = !__mkc_call_1897;
+            }
+            if __mkc_test_1865 { return false; }
+        } else {
+            let mut __mkc_test_1954: bool = false;
+            let __mkc_call_1958 = out_byte(&mut dst, c);
+            __mkc_test_1954 = !__mkc_call_1958;
+            if __mkc_test_1954 { return false; } }
+        p += 1;
+    }
+    return text.len() == 0 || dst.len() > 0;
+}
+
+pub fn ex_int(dst: &mut Vec<u8>, n: u64) -> bool {
+    let mut __mkc_test_2106: bool = false;
+    __mkc_test_2106 = out_byte(&mut dst, 40);
+    if __mkc_test_2106 {
+        __mkc_test_2106 = put_decimal(&mut dst, n);
+    }
+    if __mkc_test_2106 {
+        __mkc_test_2106 = append_bytes(&mut dst, b" : Int)");
+    }
+    return __mkc_test_2106;
+}
+
+pub fn ex_list(s: &[u8], first: usize, bytes: bool, dst: &mut Vec<u8>) -> bool {
+    let mut __mkc_test_2302: bool = false;
+    let __mkc_call_2306 = append_bytes(&mut dst, b"([");
+    __mkc_test_2302 = !__mkc_call_2306;
+    if __mkc_test_2302 { return false; }
+    if bytes && ch(&s, first) == 98 && ch(&s, first + 1) == 34 {
+        let stop: usize = end(&s, first);
+        if stop <= first || stop - first <= 2 { return false; }
+        let mut i: usize = first + 2;
+        while i < stop - 1
+            decreases stop - i
+        {
+            let step: usize = literal_next(&s, i);
+            if step <= i || step >= stop { return false; }
+            if i > first + 2 {
+                let comma: bool = append_bytes(&mut dst, b", ");
+                if !comma { return false; }
+            }
+            let appended: bool = ex_int(&mut dst, literal_byte(&s, i) as u64);
+            if !appended { return false; }
+            i = step;
+        }
+    } else {
+        if !at(&s, first, b"[") { return false; }
+        let stop_list: usize = closing(&s, first);
+        let mut p: usize = next(&s, first);
+        while p < stop_list
+            decreases stop_list - p
+        {
+            if number_type(&s, p) != 9 { return false; }
+            let value: u64 = number_value(&s, p);
+            let mut __mkc_test_3109: bool = false;
+            __mkc_test_3109 = bytes;
+            if __mkc_test_3109 {
+                __mkc_test_3109 = value > 255;
+            }
+            if !__mkc_test_3109 {
+                let __mkc_call_3139 = ex_int(&mut dst, value);
+                __mkc_test_3109 = !__mkc_call_3139;
+            }
+            if __mkc_test_3109 { return false; }
+            let prior: usize = p;
+            p = next(&s, p);
+            if p < stop_list {
+                let mut __mkc_test_3257: bool = false;
+                __mkc_test_3257 = !at(&s, p, b",");
+                if !__mkc_test_3257 {
+                    let __mkc_call_3281 = append_bytes(&mut dst, b", ");
+                    __mkc_test_3257 = !__mkc_call_3281;
+                }
+                if __mkc_test_3257 { return false; }
+                p = next(&s, p);
+                if p == stop_list { return false; }
+            }
+            if p <= prior { return false; }
+        }
+        if p >= s.len() || p != stop_list { return false; }
+    }
+    return append_bytes(&mut dst, b"] : List Int)");
+}
+
+pub fn ex_max(ty: u64) -> u64 {
+    if ty == 3 || ty == 7 { return 255; }
+    if ty == 4 { return 4294967295; }
+    return 18446744073709551615u64;
+}
+
+// A closed byte vector uses the supplied list as its elements and its
+// literal length as capacity. Pre- and post-state literals stay distinct.
+fn ex_vector(s: &[u8], value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut __mkc_test_3938: bool = false;
+    __mkc_test_3938 = !at(&s, value, b"[");
+    if !__mkc_test_3938 {
+        let __mkc_call_3966 = out_text(&mut dst, b"({ elems := ");
+        __mkc_test_3938 = !__mkc_call_3966;
+    }
+    if !__mkc_test_3938 {
+        let __mkc_call_4014 = ex_list(&s, value, true, &mut dst);
+        __mkc_test_3938 = !__mkc_call_4014;
+    }
+    if __mkc_test_3938 { return false; }
+    let stop: usize = closing(&s, value);
+    let mut p: usize = next(&s, value);
+    let mut count: u64 = 0;
+    while p < stop
+        invariant count <= p as u64
+        decreases stop - p
+    {
+        count += 1;
+        let prior: usize = p;
+        p = next(&s, p);
+        if p < stop { p = next(&s, p); }
+        if p <= prior { return false; }
+    }
+    let mut __mkc_test_4325: bool = false;
+    __mkc_test_4325 = out_text(&mut dst, b", cap := ");
+    if __mkc_test_4325 {
+        __mkc_test_4325 = ex_int(&mut dst, count);
+    }
+    if __mkc_test_4325 {
+        __mkc_test_4325 = out_text(&mut dst, b" } : Makoto.V2.Vec Int)");
+    }
+    return __mkc_test_4325;
+}
+
+fn ex_vec_domain(s: &[u8], value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    let mut xs: Vec<u8> = vec_new();
+    let mut __mkc_test_4612: bool = false;
+    let __mkc_call_4616 = ex_vector(&s, value, &mut v);
+    __mkc_test_4612 = !__mkc_call_4616;
+    if !__mkc_test_4612 {
+        let __mkc_call_4649 = out_byte(&mut xs, 40);
+        __mkc_test_4612 = !__mkc_call_4649;
+    }
+    if !__mkc_test_4612 {
+        let __mkc_call_4683 = append_bytes(&mut xs, &v);
+        __mkc_test_4612 = !__mkc_call_4683;
+    }
+    if !__mkc_test_4612 {
+        let __mkc_call_4713 = out_text(&mut xs, b".elems)");
+        __mkc_test_4612 = !__mkc_call_4713;
+    }
+    if __mkc_test_4612 { return false; }
+    let mut __mkc_test_4765: bool = false;
+    __mkc_test_4765 = out_text(&mut dst, b"((Makoto.Seq.len ");
+    if __mkc_test_4765 {
+        __mkc_test_4765 = append_bytes(&mut dst, &xs);
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = out_text(&mut dst, b") $ (Makoto.V2.cap ");
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = append_bytes(&mut dst, &v);
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = out_text(&mut dst, b")) & (((Makoto.V2.cap ");
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = append_bytes(&mut dst, &v);
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = out_text(&mut dst, b") $ (18446744073709551615 : Int)) & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len ");
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = append_bytes(&mut dst, &xs);
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = out_text(&mut dst, b")) ; (((0 : Int) $ (Makoto.Seq.get ");
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = append_bytes(&mut dst, &xs);
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = out_text(&mut dst, b" w0)) & ((Makoto.Seq.get ");
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = append_bytes(&mut dst, &xs);
+    }
+    if __mkc_test_4765 {
+        __mkc_test_4765 = out_text(&mut dst, b" w0) $ (255 : Int))))))");
+    }
+    return __mkc_test_4765;
+}
+
+fn ex_bound(s: &[u8], ty: u64, value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if ty == 16 || ty == 17 { return ex_vec_domain(&s, value, &mut dst); }
+    let mut __mkc_test_5590: bool = false;
+    let __mkc_call_5594 = out_text(&mut dst, b"((0 : Int) $ ");
+    __mkc_test_5590 = !__mkc_call_5594;
+    if __mkc_test_5590 { return false; }
+    if ty < 7 {
+        if number_type(&s, value) != 9 { return false; }
+        let n: u64 = number_value(&s, value);
+        let mut __mkc_test_5776: bool = false;
+        __mkc_test_5776 = n <= ex_max(ty);
+        if __mkc_test_5776 {
+            __mkc_test_5776 = ex_int(&mut dst, n);
+        }
+        if __mkc_test_5776 {
+            __mkc_test_5776 = out_text(&mut dst, b") & (");
+        }
+        if __mkc_test_5776 {
+            __mkc_test_5776 = ex_int(&mut dst, n);
+        }
+        if __mkc_test_5776 {
+            __mkc_test_5776 = out_text(&mut dst, b" $ ");
+        }
+        if __mkc_test_5776 {
+            __mkc_test_5776 = ex_int(&mut dst, ex_max(ty));
+        }
+        if __mkc_test_5776 {
+            __mkc_test_5776 = out_byte(&mut dst, 41);
+        }
+        return __mkc_test_5776;
+    }
+    let mut list: Vec<u8> = vec_new();
+    let mut __mkc_test_6039: bool = false;
+    let __mkc_call_6043 = ex_list(&s, value, ty == 7, &mut list);
+    __mkc_test_6039 = !__mkc_call_6043;
+    if __mkc_test_6039 { return false; }
+    let mut __mkc_test_6104: bool = false;
+    __mkc_test_6104 = out_text(&mut dst, b"(Makoto.Seq.len ");
+    if __mkc_test_6104 {
+        __mkc_test_6104 = append_bytes(&mut dst, &list);
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = out_text(&mut dst, b")) & (((Makoto.Seq.len ");
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = append_bytes(&mut dst, &list);
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = out_text(&mut dst, b") $ (18446744073709551615 : Int)) & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len ");
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = append_bytes(&mut dst, &list);
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = out_text(&mut dst, b")) ; (((0 : Int) $ (Makoto.Seq.get ");
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = append_bytes(&mut dst, &list);
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = out_text(&mut dst, b" w0)) & ((Makoto.Seq.get ");
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = append_bytes(&mut dst, &list);
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = out_text(&mut dst, b" w0) $ ");
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = ex_int(&mut dst, ex_max(ty));
+    }
+    if __mkc_test_6104 {
+        __mkc_test_6104 = out_text(&mut dst, b")))))");
+    }
+    return __mkc_test_6104;
+}
+
+// Header holds the offset after the last record, first clause, forbidden
+// flag and terminating semicolon. Each record is name, type and literal.
+fn ex_domains(s: &[u8], ctx: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
+    if ctx.len() != 128 || ctx[0] > 128 { return false; }
+    let mut i: usize = 4;
+    let mut left: usize = 0;
+    while i < ctx[0] as usize
+        invariant left <= i
+        decreases ctx[0] as usize - i
+    {
+        if i > 125 { return false; }
+        if ctx[i + 1] > 2 { left += 1; }
+        i += 3;
+    }
+    if left == 0 { return out_text(&mut dst, b"True"); }
+    let mut depth: usize = 0;
+    i = 4;
+    while i < ctx[0] as usize
+        invariant depth <= i
+        decreases ctx[0] as usize - i
+    {
+        if i > 125 { return false; }
+        if ctx[i + 1] > 2 {
+            let mut __mkc_test_7377: bool = false;
+            __mkc_test_7377 = left > 1;
+            if __mkc_test_7377 {
+                let __mkc_call_7393 = out_byte(&mut dst, 40);
+                __mkc_test_7377 = !__mkc_call_7393;
+            }
+            if __mkc_test_7377 { return false; }
+            let mut __mkc_test_7446: bool = false;
+            let __mkc_call_7450 = ex_bound(&s, ctx[i + 1], ctx[i + 2] as usize, &mut dst);
+            __mkc_test_7446 = !__mkc_call_7450;
+            if __mkc_test_7446 { return false; }
+            if left > 1 {
+                let mut __mkc_test_7566: bool = false;
+                let __mkc_call_7570 = out_text(&mut dst, b") & (");
+                __mkc_test_7566 = !__mkc_call_7570;
+                if __mkc_test_7566 { return false; }
+                depth += 1;
+            }
+            if left == 0 { return false; }
+            left -= 1;
+        }
+        i += 3;
+    }
+    while depth > 0
+        decreases depth
+    {
+        let mut __mkc_test_7772: bool = false;
+        let __mkc_call_7776 = out_byte(&mut dst, 41);
+        __mkc_test_7772 = !__mkc_call_7776;
+        if __mkc_test_7772 { return false; }
+        depth -= 1;
+    }
+    return true;
+}
+
+pub fn ex_rank(s: &[u8], p: usize) -> usize {
+    if at(&s, p, b"==>") { return 1; }
+    if at(&s, p, b"||") { return 2; }
+    if at(&s, p, b"&&") { return 3; }
+    if at(&s, p, b"==") || at(&s, p, b"!=") || at(&s, p, b"<")
+        || at(&s, p, b">") || at(&s, p, b"<=") || at(&s, p, b">=") { return 4; }
+    if at(&s, p, b"+") || at(&s, p, b"-") { return 5; }
+    if at(&s, p, b"as") { return 6; }
+    return 0;
+}
+
+pub fn ex_operator(s: &[u8], op: usize, left: usize, dst: &mut Vec<u8>) -> bool {
+    if op >= s.len() { return false; }
+    if at(&s, op, b"==>") { return out_text(&mut dst, b" ; "); }
+    if at(&s, op, b"&&") { return out_text(&mut dst, b" & "); }
+    if at(&s, op, b"||") { return out_text(&mut dst, b" | "); }
+    if at(&s, op, b"==") {
+        if left == 2 { return out_text(&mut dst, b" @ "); }
+        return out_text(&mut dst, b" = ");
+    }
+    if left == 2 { return false; }
+    if at(&s, op, b"!=") { return out_text(&mut dst, b" ? "); }
+    if at(&s, op, b"<=") { return out_text(&mut dst, b" $ "); }
+    if at(&s, op, b">=") { return out_text(&mut dst, b" # "); }
+    let mut __mkc_test_8932: bool = false;
+    __mkc_test_8932 = out_byte(&mut dst, 32);
+    if __mkc_test_8932 {
+        __mkc_test_8932 = out_byte(&mut dst, s[op]);
+    }
+    if __mkc_test_8932 {
+        __mkc_test_8932 = out_byte(&mut dst, 32);
+    }
+    return __mkc_test_8932;
+}
+
+// Returns 1 for Int, 2 for a proposition and zero for an unsupported term.
+// Concrete examples use source token offsets. Symbolic arguments are
+// separate NUL-terminated strings after the disjoint source offset range.
+pub fn symbolic(env: &[u8], i: usize, dst: &mut Vec<u8>) -> bool {
+    let mut stop: usize = i;
+    while stop < env.len() && env[stop] != 0
+        decreases env.len() - stop
+    {
+        stop += 1;
+    }
+    let mut __mkc_test_9464: bool = false;
+    __mkc_test_9464 = stop > i;
+    if __mkc_test_9464 {
+        __mkc_test_9464 = stop < env.len();
+    }
+    if __mkc_test_9464 {
+        __mkc_test_9464 = append_bytes(&mut dst, &env[i..stop]);
+    }
+    return __mkc_test_9464;
+}
+
+fn argument_text(s: &[u8], env: &[u8], value: usize, ty: u64, dst: &mut Vec<u8>) -> bool uses alloc {
+    if value >= s.len() { return symbolic(&env, value - s.len(), &mut dst); }
+    if ty == 2 {
+        let finish: usize = end(&s, value);
+        if value >= finish { return false; }
+        return append_bytes(&mut dst, &s[value..finish]);
+    }
+    if ty < 7 { return ex_int(&mut dst, number_value(&s, value)); }
+    return ex_list(&s, value, ty == 7, &mut dst);
+}
+
+fn ex_expr(s: &[u8], ctx: &[u64], first: usize, limit: usize, nested: bool,
+    depth: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    return rendered(&s, &ctx, b"", first, limit, nested, depth, &mut dst);
+}
+
+pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, nested: bool,
+    depth: usize, dst: &mut Vec<u8>) -> usize {
+    if depth == 0 || first >= limit || limit > s.len() { return 0; }
+    let second: usize = next(&s, first);
+    if at(&s, first, b"(") {
+        let close: usize = closing(&s, first);
+        if next(&s, close) == limit { return rendered(&s, &ctx, &env, second, close, nested, depth - 1, &mut dst); }
+    }
+    if at(&s, first, b"if") {
+        let mut open: usize = second;
+        while open < limit && !at(&s, open, b"{")
+            decreases limit - open
+        {
+            let prior: usize = open;
+            open = next(&s, open);
+            if open <= prior { return 0; }
+        }
+        let last: usize = closing(&s, open);
+        let word: usize = next(&s, last);
+        let other: usize = next(&s, word);
+        if !at(&s, word, b"else") || other >= limit { return 0; }
+        let mut guard: Vec<u8> = vec_new();
+        let mut yes: Vec<u8> = vec_new();
+        let mut no: Vec<u8> = vec_new();
+        let mut __mkc_test_11136: bool = false;
+        let __mkc_call_11139 = rendered(&s, &ctx, &env, second, open, false, depth - 1, &mut guard);
+        __mkc_test_11136 = __mkc_call_11139 != 2;
+        if __mkc_test_11136 { return 0; }
+        let kind: usize = rendered(&s, &ctx, &env, next(&s, open), last, true, depth - 1, &mut yes);
+        let mut start: usize = other;
+        let mut finish: usize = limit;
+        if at(&s, other, b"{") {
+            finish = closing(&s, other);
+            if next(&s, finish) != limit { return 0; }
+            start = next(&s, other);
+        } else if !at(&s, other, b"if") { return 0; }
+        let mut __mkc_test_11633: bool = false;
+        __mkc_test_11633 = kind == 0;
+        if !__mkc_test_11633 {
+            let __mkc_call_11649 = rendered(&s, &ctx, &env, start, finish, true, depth - 1, &mut no);
+            __mkc_test_11633 = __mkc_call_11649 != kind;
+        }
+        if __mkc_test_11633 { return 0; }
+        if kind == 1 {
+            let mut __mkc_test_11772: bool = false;
+            let __mkc_call_11776 = out_text(&mut dst, b"(if ");
+            __mkc_test_11772 = !__mkc_call_11776;
+            if !__mkc_test_11772 {
+                let __mkc_call_11808 = append_bytes(&mut dst, &guard);
+                __mkc_test_11772 = !__mkc_call_11808;
+            }
+            if !__mkc_test_11772 {
+                let __mkc_call_11843 = out_text(&mut dst, b" then ");
+                __mkc_test_11772 = !__mkc_call_11843;
+            }
+            if !__mkc_test_11772 {
+                let __mkc_call_11893 = append_bytes(&mut dst, &yes);
+                __mkc_test_11772 = !__mkc_call_11893;
+            }
+            if !__mkc_test_11772 {
+                let __mkc_call_11926 = out_text(&mut dst, b" else ");
+                __mkc_test_11772 = !__mkc_call_11926;
+            }
+            if !__mkc_test_11772 {
+                let __mkc_call_11976 = append_bytes(&mut dst, &no);
+                __mkc_test_11772 = !__mkc_call_11976;
+            }
+            if !__mkc_test_11772 {
+                let __mkc_call_12008 = out_byte(&mut dst, 41);
+                __mkc_test_11772 = !__mkc_call_12008;
+            }
+            if __mkc_test_11772 { return 0; }
+            return 1;
+        }
+        let mut __mkc_test_12085: bool = false;
+        __mkc_test_12085 = nested;
+        if __mkc_test_12085 {
+            let __mkc_call_12100 = out_byte(&mut dst, 40);
+            __mkc_test_12085 = !__mkc_call_12100;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12128 = out_text(&mut dst, b"((");
+            __mkc_test_12085 = !__mkc_call_12128;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12170 = append_bytes(&mut dst, &guard);
+            __mkc_test_12085 = !__mkc_call_12170;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12205 = out_text(&mut dst, b") ; ");
+            __mkc_test_12085 = !__mkc_call_12205;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12237 = append_bytes(&mut dst, &yes);
+            __mkc_test_12085 = !__mkc_call_12237;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12282 = out_text(&mut dst, b") & ((~(");
+            __mkc_test_12085 = !__mkc_call_12282;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12318 = append_bytes(&mut dst, &guard);
+            __mkc_test_12085 = !__mkc_call_12318;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12365 = out_text(&mut dst, b")) ; ");
+            __mkc_test_12085 = !__mkc_call_12365;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12398 = append_bytes(&mut dst, &no);
+            __mkc_test_12085 = !__mkc_call_12398;
+        }
+        if !__mkc_test_12085 {
+            let __mkc_call_12442 = out_byte(&mut dst, 41);
+            __mkc_test_12085 = !__mkc_call_12442;
+        }
+        if !__mkc_test_12085 {
+            __mkc_test_12085 = nested;
+            if __mkc_test_12085 {
+                let __mkc_call_12480 = out_byte(&mut dst, 41);
+                __mkc_test_12085 = !__mkc_call_12480;
+            }
+        }
+        if __mkc_test_12085 { return 0; }
+        return 2;
+    }
+    let mut p: usize = first;
+    let mut best: usize = 7;
+    let mut op: usize = limit;
+    while p < limit && best > 1
+        decreases limit - p
+    {
+        let prior: usize = p;
+        if opener(&s, p) { p = closing(&s, p); }
+        else {
+            let rank: usize = ex_rank(&s, p);
+            if rank > 0 && rank <= best { best = rank; op = p; }
+        }
+        p = next(&s, p);
+        if p <= prior || p > limit { return 0; }
+    }
+    if best == 6 {
+        if !at(&s, next(&s, op), b"int") || next(&s, next(&s, op)) != limit { return 0; }
+        return rendered(&s, &ctx, &env, first, op, nested, depth - 1, &mut dst);
+    }
+    if best < 6 {
+        let mut __mkc_test_13215: bool = false;
+        __mkc_test_13215 = nested;
+        if __mkc_test_13215 {
+            let __mkc_call_13229 = out_byte(&mut dst, 40);
+            __mkc_test_13215 = !__mkc_call_13229;
+        }
+        if __mkc_test_13215 { return 0; }
+        let lhs: usize = rendered(&s, &ctx, &env, first, op, true, depth - 1, &mut dst);
+        let mut __mkc_test_13363: bool = false;
+        __mkc_test_13363 = lhs == 0;
+        if !__mkc_test_13363 {
+            __mkc_test_13363 = best < 4;
+            if __mkc_test_13363 {
+                __mkc_test_13363 = lhs != 2;
+            }
+        }
+        if !__mkc_test_13363 {
+            let __mkc_call_13405 = ex_operator(&s, op, lhs, &mut dst);
+            __mkc_test_13363 = !__mkc_call_13405;
+        }
+        if __mkc_test_13363 { return 0; }
+        let mut __mkc_test_13462: bool = false;
+        let __mkc_call_13465 = rendered(&s, &ctx, &env, next(&s, op), limit, true, depth - 1, &mut dst);
+        __mkc_test_13462 = __mkc_call_13465 != lhs;
+        if __mkc_test_13462 { return 0; }
+        let mut __mkc_test_13567: bool = false;
+        __mkc_test_13567 = nested;
+        if __mkc_test_13567 {
+            let __mkc_call_13581 = out_byte(&mut dst, 41);
+            __mkc_test_13567 = !__mkc_call_13581;
+        }
+        if __mkc_test_13567 { return 0; }
+        if best == 5 { return 1; }
+        return 2;
+    }
+    if at(&s, first, b"!") {
+        let mut __mkc_test_13714: bool = false;
+        __mkc_test_13714 = nested;
+        if __mkc_test_13714 {
+            let __mkc_call_13728 = out_byte(&mut dst, 40);
+            __mkc_test_13714 = !__mkc_call_13728;
+        }
+        if __mkc_test_13714 { return 0; }
+        let mut __mkc_test_13773: bool = false;
+        let __mkc_call_13777 = out_text(&mut dst, b"~");
+        __mkc_test_13773 = !__mkc_call_13777;
+        if !__mkc_test_13773 {
+            let __mkc_call_13805 = rendered(&s, &ctx, &env, second, limit, true, depth - 1, &mut dst);
+            __mkc_test_13773 = __mkc_call_13805 != 2;
+        }
+        if __mkc_test_13773 { return 0; }
+        let mut __mkc_test_13899: bool = false;
+        __mkc_test_13899 = nested;
+        if __mkc_test_13899 {
+            let __mkc_call_13913 = out_byte(&mut dst, 41);
+            __mkc_test_13899 = !__mkc_call_13913;
+        }
+        if __mkc_test_13899 { return 0; }
+        return 2;
+    }
+    if digit(ch(&s, first)) {
+        let mut __mkc_test_14012: bool = false;
+        __mkc_test_14012 = second != limit;
+        if !__mkc_test_14012 {
+            __mkc_test_14012 = number_type(&s, first) != 9;
+        }
+        if !__mkc_test_14012 {
+            let __mkc_call_14066 = ex_int(&mut dst, number_value(&s, first));
+            __mkc_test_14012 = !__mkc_call_14066;
+        }
+        if __mkc_test_14012 { return 0; }
+        return 1;
+    }
+    let initial_value: bool = at(&s, first, b"old");
+    let mut reference: usize = first;
+    let mut tail: usize = second;
+    if initial_value {
+        if !at(&s, second, b"(") { return 0; }
+        reference = next(&s, second);
+        let closed: usize = next(&s, reference);
+        if !at(&s, closed, b")") { return 0; }
+        tail = next(&s, closed);
+    }
+    if ctx.len() != 128 || ctx[0] > 128 { return 0; }
+    let mut i: usize = 4;
+    while i < ctx[0] as usize
+        decreases ctx[0] as usize - i
+    {
+        if i > 125 { return 0; }
+        let name: usize = ctx[i] as usize;
+        if initial_value == (ctx[i + 1] == 16) && ((name == s.len() && at(&s, reference, b"result"))
+            || (name < s.len() && same_token(&s, name, reference))) {
+            let ty: u64 = ctx[i + 1];
+            let value: usize = ctx[i + 2] as usize;
+            if ty == 2 {
+                let mut __mkc_test_14959: bool = false;
+                __mkc_test_14959 = second != limit;
+                if !__mkc_test_14959 {
+                    __mkc_test_14959 = nested;
+                    if __mkc_test_14959 {
+                        let __mkc_call_14993 = out_byte(&mut dst, 40);
+                        __mkc_test_14959 = !__mkc_call_14993;
+                    }
+                }
+                if __mkc_test_14959 { return 0; }
+                let mut __mkc_test_15047: bool = false;
+                let __mkc_call_15051 = argument_text(&s, &env, value, ty, &mut dst);
+                __mkc_test_15047 = !__mkc_call_15051;
+                if !__mkc_test_15047 {
+                    let __mkc_call_15100 = out_text(&mut dst, b" = true");
+                    __mkc_test_15047 = !__mkc_call_15100;
+                }
+                if __mkc_test_15047 { return 0; }
+                let mut __mkc_test_15161: bool = false;
+                __mkc_test_15161 = nested;
+                if __mkc_test_15161 {
+                    let __mkc_call_15175 = out_byte(&mut dst, 41);
+                    __mkc_test_15161 = !__mkc_call_15175;
+                }
+                if __mkc_test_15161 { return 0; }
+                return 2;
+            }
+            if ty < 7 {
+                let mut __mkc_test_15292: bool = false;
+                __mkc_test_15292 = second != limit;
+                if !__mkc_test_15292 {
+                    let __mkc_call_15315 = argument_text(&s, &env, value, ty, &mut dst);
+                    __mkc_test_15292 = !__mkc_call_15315;
+                }
+                if __mkc_test_15292 { return 0; }
+                return 1;
+            }
+            if ty < 16 && at(&s, second, b"[") {
+                let close_index: usize = closing(&s, second);
+                let mut __mkc_test_15541: bool = false;
+                __mkc_test_15541 = next(&s, close_index) != limit;
+                if !__mkc_test_15541 {
+                    let __mkc_call_15579 = out_text(&mut dst, b"(Makoto.Seq.get ");
+                    __mkc_test_15541 = !__mkc_call_15579;
+                }
+                if !__mkc_test_15541 {
+                    let __mkc_call_15643 = argument_text(&s, &env, value, ty, &mut dst);
+                    __mkc_test_15541 = !__mkc_call_15643;
+                }
+                if !__mkc_test_15541 {
+                    let __mkc_call_15692 = out_byte(&mut dst, 32);
+                    __mkc_test_15541 = !__mkc_call_15692;
+                }
+                if __mkc_test_15541 { return 0; }
+                let mut __mkc_test_15745: bool = false;
+                let __mkc_call_15748 = rendered(&s, &ctx, &env, next(&s, second), close_index, true, depth - 1, &mut dst);
+                __mkc_test_15745 = __mkc_call_15748 != 1;
+                if !__mkc_test_15745 {
+                    let __mkc_call_15860 = out_byte(&mut dst, 41);
+                    __mkc_test_15745 = !__mkc_call_15860;
+                }
+                if __mkc_test_15745 { return 0; }
+                return 1;
+            }
+            let len: usize = next(&s, tail);
+            let args: usize = next(&s, len);
+            if !at(&s, tail, b".") || !at(&s, len, b"len") || !at(&s, args, b"(")
+                || !at(&s, next(&s, args), b")") || next(&s, next(&s, args)) != limit { return 0; }
+            if ty >= 16 {
+                // The symbolic environment contains the vector name.
+                // Concrete examples continue to use their literal elements.
+                if value >= s.len() {
+                    let begin_len: bool = out_text(&mut dst, b"(Makoto.Seq.len ");
+                    if !begin_len { return 0; }
+                    let vector_name: bool = symbolic(&env, value - s.len(), &mut dst);
+                    if !vector_name { return 0; }
+                    let end_len: bool = out_text(&mut dst, b".elems)");
+                    if !end_len { return 0; }
+                    return 1;
+                }
+                let mut __mkc_test_16251: bool = false;
+                let __mkc_call_16255 = out_text(&mut dst, b"(Makoto.Seq.len (");
+                __mkc_test_16251 = !__mkc_call_16255;
+                if !__mkc_test_16251 {
+                    let __mkc_call_16300 = ex_vector(&s, value, &mut dst);
+                    __mkc_test_16251 = !__mkc_call_16300;
+                }
+                if !__mkc_test_16251 {
+                    let __mkc_call_16355 = out_text(&mut dst, b".elems))");
+                    __mkc_test_16251 = !__mkc_call_16355;
+                }
+                if __mkc_test_16251 { return 0; }
+                return 1;
+            }
+            let mut __mkc_test_16453: bool = false;
+            let __mkc_call_16457 = out_text(&mut dst, b"(Makoto.Seq.len ");
+            __mkc_test_16453 = !__mkc_call_16457;
+            if !__mkc_test_16453 {
+                let __mkc_call_16501 = argument_text(&s, &env, value, ty, &mut dst);
+                __mkc_test_16453 = !__mkc_call_16501;
+            }
+            if !__mkc_test_16453 {
+                let __mkc_call_16566 = out_byte(&mut dst, 41);
+                __mkc_test_16453 = !__mkc_call_16566;
+            }
+            if __mkc_test_16453 { return 0; }
+            return 1;
+        }
+        i += 3;
+    }
+    return 0;
+}
+
+fn ex_posts(s: &[u8], ctx: &[u64], start: usize, nested: bool, depth: usize, dst: &mut Vec<u8>) -> bool {
+    if depth == 0 { return false; }
+    if ctx.len() != 128 { return false; }
+    let stop: usize = ctx[3] as usize;
+    if start == stop { return out_text(&mut dst, b"True"); }
+    if !at(&s, start, b"ensures") { return false; }
+    let first: usize = next(&s, start);
+    let mut p: usize = first;
+    while p < stop && !at(&s, p, b"ensures")
+        decreases stop - p
+    {
+        let prior: usize = p;
+        p = next(&s, p);
+        if p <= prior { return false; }
+    }
+    let mut __mkc_test_17162: bool = false;
+    __mkc_test_17162 = nested;
+    if __mkc_test_17162 {
+        __mkc_test_17162 = p < stop;
+    }
+    if __mkc_test_17162 {
+        let __mkc_call_17188 = out_byte(&mut dst, 40);
+        __mkc_test_17162 = !__mkc_call_17188;
+    }
+    if __mkc_test_17162 { return false; }
+    let mut __mkc_test_17233: bool = false;
+    let __mkc_call_17236 = ex_expr(&s, &ctx, first, p, nested || p < stop, 64, &mut dst);
+    __mkc_test_17233 = __mkc_call_17236 != 2;
+    if __mkc_test_17233 { return false; }
+    if p == stop { return true; }
+    let mut __mkc_test_17359: bool = false;
+    __mkc_test_17359 = out_text(&mut dst, b" & ");
+    if __mkc_test_17359 {
+        __mkc_test_17359 = ex_posts(&s, &ctx, p, true, depth - 1, &mut dst);
+    }
+    if __mkc_test_17359 {
+        __mkc_test_17359 = !nested;
+        if !__mkc_test_17359 {
+            __mkc_test_17359 = out_byte(&mut dst, 41);
+        }
+    }
+    return __mkc_test_17359;
+}
+
+pub fn ex_kind(s: &[u8], p: usize) -> u64 {
+    if at(&s, p, b"bool") { return 2; }
+    if at(&s, p, b"u8") { return 3; }
+    if at(&s, p, b"u32") { return 4; }
+    if at(&s, p, b"u64") || at(&s, p, b"usize") { return 5; }
+    if !at(&s, p, b"&") { return 0; }
+    let open: usize = next(&s, p);
+    let elem: usize = next(&s, open);
+    if at(&s, open, b"mut") && at(&s, elem, b"Vec") {
+        let angle: usize = next(&s, elem);
+        let byte: usize = next(&s, angle);
+        if at(&s, angle, b"<") && at(&s, byte, b"u8") && at(&s, next(&s, byte), b">") { return 16; }
+    }
+    if at(&s, open, b"[") && at(&s, next(&s, elem), b"]") {
+        if at(&s, elem, b"u8") { return 7; }
+        if at(&s, elem, b"u64") { return 11; }
+    }
+    return 0;
+}
+
+fn ex_binding(s: &[u8], table: &mut [u64; 128], name: usize, ty: u64, value: usize) -> bool {
+    let i: usize = table[0] as usize;
+    if ty == 0 || i > 125 || value >= s.len() { return false; }
+    if ty == 2 && !at(&s, value, b"true") && !at(&s, value, b"false") { return false; }
+    let mut k: usize = 4;
+    while k < i
+        decreases i - k
+    {
+        if name < s.len() && same_token(&s, table[k] as usize, name) { return false; }
+        k += 3;
+    }
+    table[i] = name as u64;
+    table[i + 1] = ty;
+    table[i + 2] = value as u64;
+    table[0] = (i + 3) as u64;
+    return true;
+}
+
+// Collect positional arguments using the declaration in this companion.
+// No source expression is substituted by name inside a string.
+fn ex_args(s: &[u8], table: &mut [u64; 128], decl: usize, call: usize, semi: usize) -> bool {
+    let open: usize = next(&s, decl);
+    let args: usize = next(&s, call);
+    if !at(&s, open, b"(") || !at(&s, args, b"(") { return false; }
+    let mut pos: usize = next(&s, open);
+    let mut arg: usize = next(&s, args);
+    table[0] = 4;
+    while pos < call && !at(&s, pos, b")")
+        decreases call - pos
+    {
+        let name: usize = pos;
+        let colon: usize = next(&s, pos);
+        if !ident(&s, name) || at(&s, name, b"result") || !at(&s, colon, b":") { return false; }
+        let param: usize = next(&s, colon);
+        let ty: u64 = ex_kind(&s, param);
+        let mut __mkc_test_19671: bool = false;
+        let __mkc_call_19675 = ex_binding(&s, &mut table, name, ty, arg);
+        __mkc_test_19671 = !__mkc_call_19675;
+        if __mkc_test_19671 { return false; }
+        pos = next(&s, param);
+        if ty == 16 {
+            pos = next(&s, next(&s, next(&s, next(&s, next(&s, pos)))));
+            if !at(&s, arg, b"[") { return false; }
+            let arrow: usize = next(&s, closing(&s, arg));
+            if !at(&s, arrow, b"=>") { return false; }
+            arg = next(&s, arrow);
+            if !at(&s, arg, b"[") { return false; }
+        } else if ty >= 7 { pos = next(&s, closing(&s, pos)); }
+        if at(&s, arg, b"[") { arg = closing(&s, arg); }
+        arg = next(&s, arg);
+        if at(&s, pos, b",") {
+            if !at(&s, arg, b",") { return false; }
+            pos = next(&s, pos);
+            arg = next(&s, arg);
+        } else if !at(&s, pos, b")") { return false; }
+        if pos <= name { return false; }
+    }
+    if !at(&s, pos, b")") || !at(&s, arg, b")") { return false; }
+    pos = next(&s, pos);
+    arg = next(&s, arg);
+    if at(&s, pos, b"->") {
+        pos = next(&s, pos);
+        let result_type: u64 = ex_kind(&s, pos);
+        if result_type >= 7 { return false; }
+        if at(&s, arg, b"forbids") { table[2] = 1; }
+        else if !at(&s, arg, b"admits") { return false; }
+        let value: usize = next(&s, arg);
+        let mut __mkc_test_20903: bool = false;
+        let __mkc_call_20907 = ex_binding(&s, &mut table, s.len(), result_type, value);
+        __mkc_test_20903 = !__mkc_call_20907;
+        if __mkc_test_20903 { return false; }
+        arg = next(&s, value);
+        pos = next(&s, pos);
+    }
+    if arg != semi { return false; }
+    // Ukehi orders final mutable values after all parameters and result.
+    let initial: usize = table[0] as usize;
+    let mut j: usize = 4;
+    while j < initial
+        decreases initial - j
+    {
+        if j > 125 { return false; }
+        if table[j + 1] == 16 {
+            let k2: usize = table[0] as usize;
+            if k2 > 125 { return false; }
+            let before: usize = table[j + 2] as usize;
+            table[k2] = table[j];
+            table[k2 + 1] = 17;
+            table[k2 + 2] = next(&s, next(&s, closing(&s, before))) as u64;
+            table[0] = (k2 + 3) as u64;
+        }
+        j += 3;
+    }
+    if at(&s, pos, b"uses") {
+        let mut more: bool = true;
+        while pos < call && more
+            decreases call - pos
+        {
+            let kind: usize = next(&s, pos);
+            if !at(&s, kind, b"io") && !at(&s, kind, b"fs") && !at(&s, kind, b"env")
+                && !at(&s, kind, b"alloc") { return false; }
+            let prior: usize = pos;
+            pos = next(&s, kind);
+            if pos <= prior { return false; }
+            more = at(&s, pos, b",");
+        }
+    }
+    if at(&s, pos, b"decreases") {
+        // A scalar decrease generates body obligations only.
+        let measure: usize = next(&s, pos);
+        let mut found: bool = false;
+        let mut k: usize = 4;
+        while k < table[0] as usize
+            decreases table[0] as usize - k
+        {
+            if k > 125 { return false; }
+            if table[k + 1] >= 3 && table[k + 1] <= 5 && table[k] < s.len() as u64
+                && same_token(&s, measure, table[k] as usize) { found = true; }
+            k += 3;
+        }
+        if !found { return false; }
+        pos = next(&s, measure);
+    }
+    table[1] = pos as u64;
+    while pos < call && !at(&s, pos, b";")
+        decreases call - pos
+    {
+        let prior: usize = pos;
+        pos = next(&s, pos);
+        if pos <= prior { return false; }
+    }
+    table[3] = pos as u64;
+    return pos < call;
+}
+
+fn ex_name(dst: &mut Vec<u8>, name: &[u8], index: u64, n: u8) -> bool uses alloc {
+    let mut __mkc_test_22943: bool = false;
+    __mkc_test_22943 = append_bytes(&mut dst, &name);
+    if __mkc_test_22943 {
+        __mkc_test_22943 = append_bytes(&mut dst, b"::@example");
+    }
+    if __mkc_test_22943 {
+        __mkc_test_22943 = put_decimal(&mut dst, index);
+    }
+    if __mkc_test_22943 {
+        __mkc_test_22943 = append_bytes(&mut dst, b"#d.example.");
+    }
+    if __mkc_test_22943 {
+        __mkc_test_22943 = out_byte(&mut dst, n);
+    }
+    if __mkc_test_22943 {
+        __mkc_test_22943 = out_byte(&mut dst, 0);
+    }
+    return __mkc_test_22943;
+}
+
+fn ex_one(s: &[u8], name: &[u8], call: usize, semi: usize, index: u64, dst: &mut Vec<u8>) -> usize uses alloc {
+    let mut decl: usize = 0;
+    let mut p: usize = skip(&s, 0);
+    while p < call
+        decreases call - p
+    {
+        if at(&s, p, b"pub") {
+            let word: usize = next(&s, p);
+            let pos: usize = next(&s, word);
+            if at(&s, word, b"fn") && same_token(&s, call, pos) {
+                if decl != 0 { return 0; }
+                decl = pos;
+            }
+        }
+        let prior: usize = p;
+        p = next(&s, p);
+        if p <= prior { return 0; }
+    }
+    let mut table: [u64; 128] = [0; 128];
+    let mut __mkc_test_23751: bool = false;
+    __mkc_test_23751 = decl == 0;
+    if !__mkc_test_23751 {
+        let __mkc_call_23768 = ex_args(&s, &mut table, decl, call, semi);
+        __mkc_test_23751 = !__mkc_call_23768;
+    }
+    if __mkc_test_23751 { return 0; }
+    let mut __mkc_test_23828: bool = false;
+    let __mkc_call_23832 = ex_name(&mut dst, &name, index, 49);
+    __mkc_test_23828 = !__mkc_call_23832;
+    if !__mkc_test_23828 {
+        let __mkc_call_23872 = ex_domains(&s, &table, &mut dst);
+        __mkc_test_23828 = !__mkc_call_23872;
+    }
+    if !__mkc_test_23828 {
+        let __mkc_call_23917 = out_byte(&mut dst, 0);
+        __mkc_test_23828 = !__mkc_call_23917;
+    }
+    if !__mkc_test_23828 {
+        let __mkc_call_23943 = ex_name(&mut dst, &name, index, 50);
+        __mkc_test_23828 = !__mkc_call_23943;
+    }
+    if __mkc_test_23828 { return 0; }
+    let mut total: usize = 2;
+    if at(&s, table[1] as usize, b"requires") {
+        // Restrict requirements to input-only unit examples. Other
+        // forms need a separate lookup for the incoming environment.
+        let mut k: usize = 4;
+        while k < table[0] as usize
+            decreases table[0] as usize - k
+        {
+            if k > 125 { return 0; }
+            if table[k] >= s.len() as u64 || table[k + 1] >= 16 { return 0; }
+            k += 3;
+        }
+        total = 3;
+        let first: usize = next(&s, table[1] as usize);
+        let mut final_clause: usize = first;
+        while final_clause < table[3] as usize && !at(&s, final_clause, b"ensures")
+            decreases table[3] as usize - final_clause
+        {
+            let prior: usize = final_clause;
+            final_clause = next(&s, final_clause);
+            if final_clause <= prior { return 0; }
+        }
+        let mut __mkc_test_24775: bool = false;
+        let __mkc_call_24778 = ex_expr(&s, &table, first, final_clause, false, 64, &mut dst);
+        __mkc_test_24775 = __mkc_call_24778 != 2;
+        if !__mkc_test_24775 {
+            let __mkc_call_24861 = out_byte(&mut dst, 0);
+            __mkc_test_24775 = !__mkc_call_24861;
+        }
+        if !__mkc_test_24775 {
+            let __mkc_call_24887 = ex_name(&mut dst, &name, index, 51);
+            __mkc_test_24775 = !__mkc_call_24887;
+        }
+        if __mkc_test_24775 { return 0; }
+        table[1] = final_clause as u64;
+    }
+    let mut __mkc_test_24987: bool = false;
+    __mkc_test_24987 = table[2] == 1;
+    if __mkc_test_24987 {
+        let __mkc_call_25008 = out_text(&mut dst, b"~");
+        __mkc_test_24987 = !__mkc_call_25008;
+    }
+    if __mkc_test_24987 { return 0; }
+    let mut __mkc_test_25051: bool = false;
+    let __mkc_call_25055 = ex_posts(&s, &table, table[1] as usize, table[2] == 1, 32, &mut dst);
+    __mkc_test_25051 = !__mkc_call_25055;
+    if !__mkc_test_25051 {
+        let __mkc_call_25136 = out_byte(&mut dst, 0);
+        __mkc_test_25051 = !__mkc_call_25136;
+    }
+    if __mkc_test_25051 { return 0; }
+    return total;
+}
+
+pub fn ex_module(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize {
+    if s.len() == 0 || !valid_source(&s) { return 0; }
+    let mut p: usize = skip(&s, 0);
+    let mut count: u64 = 0;
+    let mut proofs: usize = 0;
+    while p < s.len()
+        invariant count <= p as u64
+        decreases s.len() - p
+    {
+        let start: usize = p;
+        while p < s.len() && !at(&s, p, b";")
+            invariant start <= p
+            decreases s.len() - p
+        {
+            let prior: usize = p;
+            if opener(&s, p) { p = closing(&s, p); }
+            p = next(&s, p);
+            if p <= prior { return 0; }
+        }
+        if p >= s.len() { return 0; }
+        if at(&s, start, b"example") {
+            count += 1;
+            let call: usize = next(&s, start);
+            let n: usize = ex_one(&s, &name, call, p, count, &mut dst);
+            if n == 0 {
+                eprint_bytes(&s[start..p]);
+                eprint_bytes(b"\n");
+                return 0;
+            }
+            if proofs > 18446744073709551615usize - n { return 0; }
+            proofs += n;
+        } else if !at(&s, start, b"pub") && !at(&s, start, b"fn") { return 0; }
+        p = next(&s, p);
+        if p <= start { return 0; }
+    }
+    if proofs < 2 { return 0; }
+    return proofs;
+}

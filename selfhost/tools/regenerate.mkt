@@ -1,0 +1,209 @@
+mod examples;
+mod binding;
+mod claim;
+mod logic;
+mod reduce;
+mod statement;
+mod variant;
+mod witness;
+mod inventory;
+mod bundle;
+mod digest;
+mod files;
+mod number;
+mod tokens;
+mod lex;
+
+use examples::ex_module;
+use binding::bind_examples;
+use binding::statement_stop;
+use claim::establish_statement;
+use inventory::inventory_check;
+use bundle::bundle_at;
+use bundle::bundle_check;
+use bundle::bundle_digest;
+use bundle::bundle_end;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_string;
+use files::append_bytes;
+use files::argument;
+use files::argument_absent;
+use files::bytes_equal;
+use files::read_file;
+use lex::at;
+use lex::skip;
+use lex::ident;
+use lex::next;
+use lex::end;
+
+// inventory_check already verified all source names and roles. Re-hash
+// the specific bytes being translated to protect against a changed file.
+fn source_part(s: &[u8], dir: &[u8], name: &[u8], dst: &mut Vec<u8>) -> bool uses alloc, fs {
+    let mut path: Vec<u8> = vec_new();
+    let mut __mkc_test_986: bool = false;
+    let __mkc_call_990 = append_bytes(&mut path, &dir);
+    __mkc_test_986 = !__mkc_call_990;
+    if !__mkc_test_986 {
+        let __mkc_call_1024 = append_bytes(&mut path, b"/");
+        __mkc_test_986 = !__mkc_call_1024;
+    }
+    if !__mkc_test_986 {
+        let __mkc_call_1066 = append_bytes(&mut path, &name);
+        __mkc_test_986 = !__mkc_call_1066;
+    }
+    if !__mkc_test_986 {
+        let __mkc_call_1101 = read_file(&path, &mut dst);
+        __mkc_test_986 = !__mkc_call_1101;
+    }
+    if __mkc_test_986 { return false; }
+    let files: usize = bundle_field(&s, bundle_field(&s, 0, b"sources"), b"files");
+    if files >= s.len() { return false; }
+    let mut p: usize = files + 1;
+    while p < s.len() && s[p] == 123
+        decreases s.len() - p
+    {
+        let key: usize = bundle_field(&s, p, b"path");
+        let stop: usize = bundle_string(&s, key);
+        if stop <= key || stop - key <= 2 { return false; }
+        if bytes_equal(&name, &s[key + 1..stop - 1]) {
+            let digest: usize = bundle_hex(&s, bundle_field(&s, p, b"digest"));
+            return digest > 0 && bundle_digest(b"makoto.source.v1", &dst, &s[digest..digest + 64]);
+        }
+        let after: usize = bundle_end(&s, p);
+        if after <= p || after >= s.len() || bundle_at(&s, after) != 44 { return false; }
+        p = after + 1;
+    }
+    return false;
+}
+
+// The source bytes alone determine example order, names and formulas.
+// No observer, witness translation or generated graph is an input here.
+fn regenerate(s: &[u8], dir: &[u8], dst: &mut Vec<u8>) -> usize uses io, fs, alloc {
+    let mut root: Vec<u8> = vec_new();
+    let mut __mkc_test_2170: bool = false;
+    let __mkc_call_2174 = source_part(&s, &dir, b"src/main.mkt", &mut root);
+    __mkc_test_2170 = !__mkc_call_2174;
+    if __mkc_test_2170 { return 0; }
+    let mut __mkc_test_2242: bool = false;
+    let __mkc_call_2246 = append_bytes(&mut dst, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nend\nend MakotoPkg\n");
+    __mkc_test_2242 = !__mkc_call_2246;
+    if __mkc_test_2242 {
+        return 0;
+    }
+    let ok: bool = vec_try_reserve(&mut dst, 1);
+    if !ok { return 0; }
+    vec_push(&mut dst, 0);
+    let mut p: usize = skip(&root, 0);
+    let mut count: usize = 0;
+    while p < root.len() && at(&root, p, b"mod")
+        decreases root.len() - p
+    {
+        let name: usize = next(&root, p);
+        let semi: usize = next(&root, name);
+        if !ident(&root, name) || !at(&root, semi, b";") { return 0; }
+        let stop: usize = end(&root, name);
+        if stop <= name { return 0; }
+        let mut path: Vec<u8> = vec_new();
+        let mut companion: Vec<u8> = vec_new();
+        let mut __mkc_test_2983: bool = false;
+        let __mkc_call_2987 = append_bytes(&mut path, b"src/");
+        __mkc_test_2983 = !__mkc_call_2987;
+        if !__mkc_test_2983 {
+            let __mkc_call_3024 = append_bytes(&mut path, &root[name..stop]);
+            __mkc_test_2983 = !__mkc_call_3024;
+        }
+        if !__mkc_test_2983 {
+            let __mkc_call_3083 = append_bytes(&mut path, b".spec.mkt");
+            __mkc_test_2983 = !__mkc_call_3083;
+        }
+        if !__mkc_test_2983 {
+            let __mkc_call_3125 = source_part(&s, &dir, &path, &mut companion);
+            __mkc_test_2983 = !__mkc_call_3125;
+        }
+        if __mkc_test_2983 { return 0; }
+        let n: usize = ex_module(&companion, &root[name..stop], &mut dst);
+        if n == 0 || count > 18446744073709551615usize - n { return 0; }
+        count += n;
+        let after: usize = next(&root, semi);
+        if after <= p { return 0; }
+        p = after;
+    }
+    return count;
+}
+
+fn check_examples(s: &[u8], dir: &[u8]) -> usize uses io, fs, alloc {
+    let mut claims: Vec<u8> = vec_new();
+    let expected: usize = regenerate(&s, &dir, &mut claims);
+    if expected == 0 { return 0; }
+    let mut p: usize = bind_examples(&s, &claims);
+    let mut count: usize = 0;
+    while p < claims.len()
+        invariant count <= p
+        decreases claims.len() - p
+    {
+        let start: usize = statement_stop(&claims, p);
+        if start < p || start >= claims.len() { return 0; }
+        let stop: usize = statement_stop(&claims, start + 1);
+        if stop <= start || stop >= claims.len() || !establish_statement(&claims[start + 1..stop]) { return 0; }
+        count += 1;
+        p = stop + 1;
+    }
+    if count != expected { return 0; }
+    return count;
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut binary: Vec<u8> = vec_new();
+    let mut evidence: Vec<u8> = vec_new();
+    let mut package: Vec<u8> = vec_new();
+    let mut __mkc_test_4295: bool = false;
+    let __mkc_call_4299 = argument(1, &mut path);
+    __mkc_test_4295 = !__mkc_call_4299;
+    if !__mkc_test_4295 {
+        let __mkc_call_4326 = argument(2, &mut pin);
+        __mkc_test_4295 = !__mkc_call_4326;
+    }
+    if !__mkc_test_4295 {
+        let __mkc_call_4352 = argument(3, &mut binary);
+        __mkc_test_4295 = !__mkc_call_4352;
+    }
+    if !__mkc_test_4295 {
+        let __mkc_call_4389 = argument(4, &mut evidence);
+        __mkc_test_4295 = !__mkc_call_4389;
+    }
+    if !__mkc_test_4295 {
+        let __mkc_call_4420 = argument(5, &mut package);
+        __mkc_test_4295 = !__mkc_call_4420;
+    }
+    if !__mkc_test_4295 {
+        __mkc_test_4295 = !argument_absent(6);
+    }
+    if __mkc_test_4295 {
+        eprint_bytes(b"usage: makoto-examples OFUDA PIN ARTIFACT EVIDENCE_DIR PACKAGE\n");
+        return 2;
+    }
+    let mut s: Vec<u8> = vec_new();
+    let mut artifact: Vec<u8> = vec_new();
+    let mut __mkc_test_4669: bool = false;
+    let __mkc_call_4673 = read_file(&path, &mut s);
+    __mkc_test_4669 = !__mkc_call_4673;
+    if !__mkc_test_4669 {
+        let __mkc_call_4702 = read_file(&binary, &mut artifact);
+        __mkc_test_4669 = !__mkc_call_4702;
+    }
+    if !__mkc_test_4669 {
+        __mkc_test_4669 = !bundle_check(&s, &pin, &artifact, &evidence);
+    }
+    if !__mkc_test_4669 {
+        __mkc_test_4669 = !inventory_check(&s, &package);
+    }
+    if __mkc_test_4669 { return 1; }
+    let checks: usize = check_examples(&s, &package);
+    if checks == 0 { return 1; }
+    print_uint(checks as u64);
+    print_str(" companion example statements regenerated and established.\n");
+    return 0;
+}

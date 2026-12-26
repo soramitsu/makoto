@@ -1,0 +1,421 @@
+// The bootstrap reads a bounded subset of Kamotsu.toml. All public
+// positions index the original bytes. A missing field, invalid document
+// or out-of-range index returns the length. Callers never unescape text.
+fn manifest_byte(s: &[u8], p: usize) -> u8 {
+    if p < s.len() { return s[p]; }
+    return 0;
+}
+
+fn manifest_letter(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn manifest_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+// Every accepted key, quoted value and relative path uses this alphabet.
+pub fn manifest_end(s: &[u8], p: usize) -> usize {
+    if p >= s.len() { return s.len(); }
+    let mut i: usize = p;
+    while i < s.len()
+        invariant p <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if !manifest_letter(c) && !manifest_digit(c) && c != 95 && c != 45 && c != 46 && c != 47 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn manifest_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn manifest_equal(s: &[u8], p: usize, word: &[u8], fold: bool) -> bool {
+    let stop: usize = manifest_end(&s, p);
+    if p >= stop || stop > s.len() || stop - p != word.len() { return false; }
+    let mut i: usize = 0;
+    while i < word.len()
+        decreases word.len() - i
+    {
+        let c: u8 = s[p + i];
+        if c != word[i] && (!fold || manifest_lower(c) != manifest_lower(word[i])) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn manifest_is(s: &[u8], p: usize, word: &[u8]) -> bool {
+    return manifest_equal(&s, p, &word, false);
+}
+
+// Reject case aliases as well as exact duplicates on case-insensitive hosts.
+fn manifest_seen(s: &[u8], previous: &[u64], count: usize, p: usize) -> bool {
+    let stop: usize = manifest_end(&s, p);
+    if p >= stop || stop > s.len() || count > previous.len() { return true; }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if manifest_equal(&s, previous[i] as usize, &s[p..stop], true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn manifest_skip(s: &[u8], start: usize, lines: bool) -> usize {
+    let mut i: usize = start;
+    let mut comment: bool = false;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if lines && c == 35 { comment = true; }
+        if !comment && c != 9 && c != 32 && (!lines || (c != 10 && c != 13)) { return i; }
+        if c == 10 { comment = false; }
+        i = i + 1;
+    }
+    return i;
+}
+
+// Return the closing quote or zero. Empty values are unsupported.
+fn manifest_quote(s: &[u8], p: usize) -> usize {
+    if p >= s.len() { return 0; }
+    let quote: u8 = manifest_byte(&s, p);
+    if quote != 34 && quote != 39 { return 0; }
+    let stop: usize = manifest_end(&s, p + 1);
+    if stop <= p + 1 || manifest_byte(&s, stop) != quote { return 0; }
+    return stop;
+}
+
+fn manifest_ident(s: &[u8], p: usize, module: bool) -> bool {
+    let stop: usize = manifest_end(&s, p);
+    if p >= stop || stop > s.len() || stop - p > 64 { return false; }
+    if !manifest_letter(s[p]) && !(module && s[p] == 95 && p + 1 < stop) { return false; }
+    if module && manifest_equal(&s, p, b"main", true) { return false; }
+    let mut i: usize = p + 1;
+    while i < stop
+        decreases stop - i
+    {
+        let c: u8 = s[i];
+        if !manifest_letter(c) && !manifest_digit(c) && c != 95 && (module || c != 45) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// An explicit parent path (..) and leading ../ prefixes are permitted.
+// All remaining components must be ordinary directory names.
+fn manifest_directory(s: &[u8], p: usize, stop: usize) -> bool {
+    if p >= stop || stop > s.len() || stop - p > 255 { return false; }
+    let mut i: usize = p;
+    if stop - p == 2 && s[p] == 46 && s[p + 1] == 46 { return true; }
+    while i < stop && s[i] == 46
+        invariant i <= stop
+        decreases stop - i
+    {
+        if stop - i <= 3 || s[i + 1] != 46 || s[i + 2] != 47 { return false; }
+        i += 3;
+    }
+    let mut first: bool = true;
+    while i < stop
+        decreases stop - i
+    {
+        let c: u8 = s[i];
+        if c == 46 || (first && (c == 47 || c == 45)) { return false; }
+        first = c == 47;
+        i = i + 1;
+    }
+    return !first;
+}
+
+fn manifest_version(s: &[u8], p: usize, stop: usize) -> bool {
+    if stop > s.len() { return false; }
+    let mut i: usize = p;
+    let mut parts: usize = 0;
+    while parts < 3
+        decreases 3 - parts
+    {
+        if i >= stop || !manifest_digit(s[i]) { return false; }
+        let start: usize = i;
+        let mut n: u64 = 0;
+        while i < stop && s[i] >= 48 && s[i] <= 57
+            invariant n <= 4294967295
+            decreases stop - i
+        {
+            if i != start && s[start] == 48 { return false; }
+            n = n * 10 + ((s[i] - 48) as u64);
+            if n > 4294967295 { return false; }
+            i = i + 1;
+        }
+        parts = parts + 1;
+        if parts < 3 {
+            if i >= stop || s[i] != 46 { return false; }
+            i = i + 1;
+        }
+    }
+    return i == stop;
+}
+
+// One bit per table and per singleton key. Dependencies use their own
+// name and path inventories because each entry introduces a new key.
+fn manifest_table(s: &[u8], p: usize) -> usize {
+    if manifest_is(&s, p, b"package") { return 1; }
+    if manifest_is(&s, p, b"toolchain") { return 2; }
+    if manifest_is(&s, p, b"capabilities") { return 4; }
+    if manifest_is(&s, p, b"verification") { return 8; }
+    if manifest_is(&s, p, b"library") { return 16; }
+    if manifest_is(&s, p, b"dependencies") { return 32; }
+    return 0;
+}
+
+fn manifest_key(s: &[u8], p: usize, table: usize) -> usize {
+    if table == 1 {
+        if manifest_is(&s, p, b"name") { return 1; }
+        if manifest_is(&s, p, b"version") { return 2; }
+        if manifest_is(&s, p, b"edition") { return 4; }
+    } else if table == 2 {
+        if manifest_is(&s, p, b"makoto") { return 8; }
+        if manifest_is(&s, p, b"proof_profile") { return 16; }
+    } else if table == 4 {
+        if manifest_is(&s, p, b"io") { return 32; }
+        if manifest_is(&s, p, b"alloc") { return 64; }
+        if manifest_is(&s, p, b"env") { return 128; }
+        if manifest_is(&s, p, b"fs") { return 256; }
+        if manifest_is(&s, p, b"net") { return 131072; }
+        if manifest_is(&s, p, b"time") { return 262144; }
+        if manifest_is(&s, p, b"thread") { return 524288; }
+        if manifest_is(&s, p, b"rand") { return 1048576; }
+    } else if table == 8 {
+        if manifest_is(&s, p, b"memory_safety") { return 512; }
+        if manifest_is(&s, p, b"arithmetic_safety") { return 1024; }
+        if manifest_is(&s, p, b"functional_correctness") { return 2048; }
+        if manifest_is(&s, p, b"concurrency_safety") { return 4096; }
+        if manifest_is(&s, p, b"verified_dependencies") { return 8192; }
+        if manifest_is(&s, p, b"verified_codegen") { return 16384; }
+        if manifest_is(&s, p, b"allow_unproven_assumptions") { return 32768; }
+    } else if table == 16 && manifest_is(&s, p, b"modules") {
+        return 65536;
+    }
+    return 0;
+}
+
+fn manifest_profile(s: &[u8], tool: usize, profile: usize) -> bool {
+    if manifest_is(&s, tool, b"0.2.0") {
+        return profile == s.len() || manifest_is(&s, profile, b"makoto-linear/4")
+            || manifest_is(&s, profile, b"makoto-linear/5");
+    }
+    if !manifest_is(&s, tool, b"0.1.0") { return false; }
+    return profile == s.len() || manifest_is(&s, profile, b"makoto-linear/1")
+        || manifest_is(&s, profile, b"makoto-linear/2") || manifest_is(&s, profile, b"makoto-linear/3");
+}
+
+// For index 128 return the position after the list, or zero on error.
+// Ordinary queries run only once the entire manifest has been validated.
+fn manifest_list(s: &[u8], p: usize, index: usize) -> usize {
+    if p >= s.len() || s[p] != 91 { return 0; }
+    let mut names: [u64; 128] = [0; 128];
+    let mut count: usize = 0;
+    let mut i: usize = manifest_skip(&s, p + 1, true);
+    while i < s.len() && s[i] != 93
+        decreases s.len() - i
+    {
+        let before: usize = i;
+        let stop: usize = manifest_quote(&s, i);
+        if stop <= i || stop >= s.len() || count >= 128 || !manifest_ident(&s, i + 1, true) { return 0; }
+        if manifest_seen(&s, &names, count, i + 1) { return 0; }
+        names[count] = (i + 1) as u64;
+        count = count + 1;
+        i = manifest_skip(&s, stop + 1, true);
+        if i < s.len() && s[i] == 44 {
+            i = manifest_skip(&s, i + 1, true);
+        } else if manifest_byte(&s, i) != 93 { return 0; }
+        if i <= before || i > s.len() { return 0; }
+    }
+    if count == 0 || i >= s.len() { return 0; }
+    if index == 128 { return i + 1; }
+    if index >= count || index >= 128 { return s.len(); }
+    return names[index] as usize;
+}
+
+fn manifest_local(s: &[u8], p: usize) -> usize {
+    if p >= s.len() || s[p] != 123 { return s.len(); }
+    let field: usize = manifest_skip(&s, p + 1, false);
+    if field >= s.len() || s.len() - field < 4 || !manifest_is(&s, field, b"path") { return s.len(); }
+    let eq: usize = manifest_skip(&s, field + 4, false);
+    if eq >= s.len() || s[eq] != 61 { return s.len(); }
+    let value: usize = manifest_skip(&s, eq + 1, false);
+    let stop: usize = manifest_quote(&s, value);
+    if stop <= value || stop >= s.len() || !manifest_directory(&s, value + 1, stop) { return s.len(); }
+    return value + 1;
+}
+
+// One parser for validation and lookups. Each query sees the same grammar,
+// including trailing bytes and duplicate declarations after the requested key.
+fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
+    if s.len() > 65535 { return s.len(); }
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if c == 13 && manifest_byte(&s, i + 1) != 10 { return s.len(); }
+        if c > 126 || (c < 32 && c != 9 && c != 10 && c != 13) { return s.len(); }
+        i = i + 1;
+    }
+    let mut table: usize = 0;
+    let mut tables: usize = 0;
+    let mut keys: usize = 0;
+    let mut name: usize = s.len();
+    let mut tool: usize = s.len();
+    let mut profile: usize = s.len();
+    let mut modules: usize = s.len();
+    let mut grant: usize = s.len();
+    let mut extended: bool = false;
+    let mut deps: [u64; 128] = [0; 128];
+    let mut paths: [u64; 128] = [0; 128];
+    let mut count: usize = 0;
+    let mut p: usize = manifest_skip(&s, 0, true);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        if s[p] == 91 {
+            let header: usize = manifest_skip(&s, p + 1, false);
+            table = manifest_table(&s, header);
+            if table == 0 || (tables & table) != 0 { return s.len(); }
+            tables = tables | table;
+            let close: usize = manifest_skip(&s, manifest_end(&s, header), false);
+            if close >= s.len() || s[close] != 93 { return s.len(); }
+            p = close + 1;
+        } else {
+            let eq: usize = manifest_skip(&s, manifest_end(&s, p), false);
+            if eq >= s.len() || s[eq] != 61 { return s.len(); }
+            let value: usize = manifest_skip(&s, eq + 1, false);
+            if value >= s.len() { return s.len(); }
+            if table == 32 {
+                if count >= 128 || !manifest_ident(&s, p, false) { return s.len(); }
+                let path: usize = manifest_local(&s, value);
+                if path >= s.len() || manifest_seen(&s, &deps, count, p) || manifest_seen(&s, &paths, count, path) {
+                    return s.len();
+                }
+                deps[count] = p as u64;
+                paths[count] = path as u64;
+                count = count + 1;
+                let path_end: usize = manifest_end(&s, path);
+                if path_end >= s.len() { return s.len(); }
+                let brace: usize = manifest_skip(&s, path_end + 1, false);
+                if brace >= s.len() || s[brace] != 125 { return s.len(); }
+                p = brace + 1;
+            } else {
+                let key: usize = manifest_key(&s, p, table);
+                if key == 0 || (keys & key) != 0 { return s.len(); }
+                keys = keys | key;
+                if table == 16 {
+                    modules = value;
+                    p = manifest_list(&s, value, 128);
+                    if p == 0 { return s.len(); }
+                } else if table == 4 || key >= 8192 {
+                    let enabled: bool = manifest_is(&s, value, b"true");
+                    if !enabled && !manifest_is(&s, value, b"false") { return s.len(); }
+                    if table == 4 {
+                        // Even an explicit false entry uses the 0.2
+                        // capability grammar unless the key is io.
+                        if key != 32 { extended = true; }
+                        if key == index && enabled { grant = value; }
+                    } else if enabled != (key == 8192) { return s.len(); }
+                    p = manifest_end(&s, value);
+                } else {
+                    let end: usize = manifest_quote(&s, value);
+                    if end <= value || end >= s.len() { return s.len(); }
+                    let start: usize = value + 1;
+                    if key == 1 {
+                        if !manifest_ident(&s, start, false) { return s.len(); }
+                        name = start;
+                    } else if key == 2 {
+                        if !manifest_version(&s, start, end) { return s.len(); }
+                    } else if key == 4 {
+                        if !manifest_is(&s, start, b"2027") { return s.len(); }
+                    } else if key == 8 {
+                        tool = start;
+                    } else if key == 16 {
+                        profile = start;
+                    } else if !manifest_is(&s, start, b"required") { return s.len(); }
+                    p = end + 1;
+                }
+            }
+        }
+        p = manifest_skip(&s, p, false);
+        if p < s.len() && s[p] != 35 && s[p] != 10 && s[p] != 13 { return s.len(); }
+        p = manifest_skip(&s, p, true);
+        if p <= before || p > s.len() { return s.len(); }
+    }
+    if (keys & 15) != 15 || !manifest_profile(&s, tool, profile) { return s.len(); }
+    if (tables & 16) != 0 && modules == s.len() { return s.len(); }
+    if manifest_is(&s, tool, b"0.1.0") && extended { return s.len(); }
+    if manifest_seen(&s, &deps, count, name) { return s.len(); }
+    if query == 0 { return name; }
+    if query == 1 { return modules; }
+    if query == 4 { return grant; }
+    if query == 5 { return count; }
+    if query == 6 { return tool; }
+    if index >= count || index >= 128 { return s.len(); }
+    if query == 2 { return deps[index] as usize; }
+    return paths[index] as usize;
+}
+
+pub fn manifest_name(s: &[u8]) -> usize {
+    let offset: usize = manifest_read(&s, 0, 0);
+    if offset > s.len() { return s.len(); }
+    return offset;
+}
+
+pub fn manifest_valid(s: &[u8]) -> bool {
+    return manifest_name(&s) < s.len();
+}
+
+pub fn manifest_module(s: &[u8], index: usize) -> usize {
+    if index >= 128 { return s.len(); }
+    let list: usize = manifest_read(&s, 1, 0);
+    if list >= s.len() { return s.len(); }
+    let offset: usize = manifest_list(&s, list, index);
+    if offset > s.len() { return s.len(); }
+    return offset;
+}
+
+pub fn manifest_dep(s: &[u8], index: usize) -> usize {
+    if index >= 128 { return s.len(); }
+    let offset: usize = manifest_read(&s, 2, index);
+    if offset > s.len() { return s.len(); }
+    return offset;
+}
+
+pub fn manifest_path(s: &[u8], index: usize) -> usize {
+    if index >= 128 { return s.len(); }
+    let offset: usize = manifest_read(&s, 3, index);
+    if offset > s.len() { return s.len(); }
+    return offset;
+}
+
+// Call only after manifest_name has validated the entire document.
+pub fn manifest_dep_count(s: &[u8]) -> usize {
+    let count: usize = manifest_read(&s, 5, 0);
+    if count > 128 { return s.len(); }
+    return count;
+}
+
+pub fn manifest_02(s: &[u8]) -> bool {
+    if s.len() < 5 { return false; }
+    return manifest_is(&s, manifest_read(&s, 6, 0), b"0.2.0");
+}
+
+pub fn manifest_cap(s: &[u8], name: &[u8]) -> bool {
+    if name.len() == 0 || manifest_end(&name, 0) != name.len() { return false; }
+    let key: usize = manifest_key(&name, 0, 4);
+    return key != 0 && manifest_read(&s, 4, key) < s.len();
+}

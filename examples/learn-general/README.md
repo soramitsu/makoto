@@ -21,6 +21,16 @@ because the preview contract explicitly allows it.
 
 The [learning guide](../../docs/learn.md) covers supported types, architecture
 selection, sampling and the contents of the fit report.
+The [tree benchmark](../../docs/learn-ordered-trees.md#trees) compares
+greedy splits with `--architecture error-tree`, including the exposure
+thresholds and two cases with a one-level error allowance.
+The [boosted tree benchmark](../../docs/learn-boosted.md) compares
+separate sensor corrections with single trees and neural models on full
+grids and on combinations withheld from training.
+The [expression ranking benchmark](../../docs/learn-ranking.md) compares
+`--induce --ranking learned` with size ordering and other wide-record
+learners. It also checks both generated versions of `contrast::preview`
+against the absolute difference contract.
 
 ## Fit the same calibration two ways
 

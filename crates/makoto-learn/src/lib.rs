@@ -5,6 +5,7 @@
 
 pub mod action;
 pub mod bit_tree;
+mod boosted;
 pub mod conic;
 pub mod discover;
 mod emit;
@@ -22,6 +23,7 @@ mod interventions;
 pub mod length;
 pub mod memory;
 pub mod oblique;
+pub mod ordered;
 pub mod radial;
 mod regression;
 pub mod representation;

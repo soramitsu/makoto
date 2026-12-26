@@ -1,0 +1,98 @@
+use affine::sa_kind;
+use affine::sa_constant;
+use affine::sa_bit;
+use affine::sa_ge;
+use affine::sa_gate;
+use formula::sa_lookup;
+use modules::spec_target;
+use symbols::param_type;
+use symbols::result_type;
+use symbols::body_start;
+use symbols::clauses_start;
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::ident;
+use lex::same_token;
+use tokens::closing;
+
+// This rule recognizes the complete definition up to renaming, never
+// merely its name or arity. Validate the signature before using its body.
+fn order_pattern(s: &[u8], first: usize, limit: usize, arg: usize, pattern: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    let mut p: usize = first;
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p >= limit { return false; }
+        if at(&pattern, q, b"A") {
+            if !same_token(&s, p, arg) { return false; }
+        } else if at(&pattern, q, b"I") {
+            if i == 0 { i = p; }
+            if !ident(&s, p) || !same_token(&s, p, i) || same_token(&s, p, arg) { return false; }
+        } else if at(&pattern, q, b"J") {
+            if j == 0 { j = p; }
+            if !ident(&s, p) || !same_token(&s, p, j) || same_token(&s, p, arg) || same_token(&s, p, i) { return false; }
+        } else if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+        p = next(&s, p);
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        q = step;
+    }
+    return p == limit;
+}
+
+pub fn order_body(s: &[u8], decl: usize) -> usize {
+    let open: usize = next(&s, decl);
+    let arg: usize = next(&s, open);
+    if param_type(&s, decl, 0) != 20 || param_type(&s, decl, 1) != 0 || result_type(&s, decl) != 2
+        || !at(&s, next(&s, next(&s, arg)), b"Seq") || body_start(&s, decl) != clauses_start(&s, decl) { return s.len(); }
+    let arrow: usize = next(&s, closing(&s, open));
+    let brace: usize = next(&s, next(&s, arrow));
+    let close: usize = closing(&s, brace);
+    if close >= s.len() || !at(&s, brace, b"{") { return s.len(); }
+    if !order_pattern(&s, next(&s, brace), close, arg,
+        b"forall |I in 0..A.len(), J in I..A.len()| A[I] <= A[J]") { return s.len(); }
+    return close;
+}
+
+// Symbolic immutable parameters get the ordering assumption only at
+// declaration entry. Every actual argument needs its own proof. On finite
+// vectors adjacent inequalities imply the nested predicate by transitivity.
+pub fn order_pre(s: &[u8], w: &mut [u64; 65535], owner: usize, first: usize, stop: usize, mode: usize) -> usize {
+    let empty: [u64; 1] = [0; 1];
+    let decl: usize = spec_target(&empty[0..0], &s, owner, first);
+    if decl >= s.len() || order_body(&s, decl) >= s.len() { return 0; }
+    let open: usize = next(&s, first);
+    let arg: usize = next(&s, open);
+    let close: usize = next(&s, arg);
+    if !at(&s, open, b"(") || !at(&s, close, b")") || next(&s, close) != stop { return 0; }
+    let slot: usize = sa_lookup(&s, &w, arg);
+    if slot == 0 || w[slot + 2] == 0 || w[slot + 3] != 0 { return 0; }
+    let x: usize = w[slot + 1] as usize;
+    if sa_kind(&w, x) != 19 { return 0; }
+    let p: usize = 4096 + 64 * x;
+    if mode == 0 {
+        if w[p + 3] == 0 { return 0; }
+        w[p + 5] = 1;
+        return sa_bit(&mut w, true);
+    }
+    if w[p + 3] != 0 { return 0; }
+    let n: usize = sa_constant(&w, w[p + 2] as usize);
+    if n > 16 { return 0; }
+    let mut pred: usize = sa_bit(&mut w, true);
+    if n == 0 { return pred; }
+    let mut i: usize = 1;
+    while i < n
+        decreases n - i
+    {
+        let a: usize = w[p + 5 + i] as usize;
+        let b: usize = w[p + 6 + i] as usize;
+        let le: usize = sa_ge(&mut w, b, a);
+        pred = sa_gate(&mut w, 3, pred, le);
+        i += 1;
+    }
+    return pred;
+}

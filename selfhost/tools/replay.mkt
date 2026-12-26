@@ -1,0 +1,123 @@
+mod witness;
+
+use witness::witness_weights;
+use witness::witness_branch;
+use witness::witness_unsigned;
+
+// Standalone arithmetic replay. The caller provides the expected identities
+// and the ordered matrices independently. This program cannot establish that
+// a matrix follows from the named source goal.
+fn replay_line(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 10 { return p; }
+        p = p + 1;
+    }
+    return s.len();
+}
+
+// Match the signed i128 transport into the unchanged checker, including
+// the sole magnitude with bit 127 set (-2^127). Zero has one encoding.
+fn replay_cell(sign: u64, lo: u64, hi: u64) -> bool {
+    if sign > 1 || (sign == 1 && lo == 0 && hi == 0) { return false; }
+    if hi < 9223372036854775808u64 { return true; }
+    return hi == 9223372036854775808u64 && sign == 1 && lo == 0;
+}
+
+// Each matrix line is columns,sign,lo,hi,... followed by LF. Include
+// zero-weight rows. All branches of a direct goal share the same columns.
+fn replay_direct(cert: &[u8], base: &[u8], goal: &[u8], id: &[u8], data: &[u8]) -> bool {
+    let mut offset: usize = witness_weights(&cert, &base, &goal, &id);
+    if offset >= cert.len() { return false; }
+    let mut weights: [u64; 129] = [0; 129];
+    let mut cells: [u64; 24960] = [0; 24960];
+    let mut value: [u64; 1] = [0; 1];
+    let mut pos: usize = 0;
+    let mut columns: usize = 0;
+    while offset < cert.len()
+        decreases cert.len() - offset
+    {
+        let after: usize = witness_branch(&cert, offset + 1, &mut weights);
+        if after <= offset || after >= cert.len() { return false; }
+        let rows: usize = weights[0] as usize;
+        if rows == 0 || rows > 128 { return false; }
+        pos = witness_unsigned(&data, pos, &mut value);
+        if pos >= data.len() { return false; }
+        if columns != 0 && columns != value[0] as usize { return false; }
+        columns = value[0] as usize;
+        if columns == 0 || columns > 65 { return false; }
+        // Count the cells row by row. Each row has at most 65 triples.
+        let width: usize = 3usize * columns;
+        let mut n: usize = 0;
+        let mut counted: usize = 0;
+        while counted < rows
+            invariant counted <= rows && n <= counted * 195
+            decreases rows - counted
+        {
+            n += width;
+            counted += 1;
+        }
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            if pos >= data.len() || data[pos] != 44 { return false; }
+            pos = witness_unsigned(&data, pos + 1, &mut value);
+            if pos >= data.len() { return false; }
+            cells[i] = value[0];
+            i = i + 1;
+            if i >= 3 && i % 3 == 0 && !replay_cell(cells[i - 3], cells[i - 2], cells[i - 1]) {
+                return false;
+            }
+        }
+        if pos >= data.len() || data[pos] != 10 { return false; }
+        pos = pos + 1;
+        if !contradiction(&cells[0..n], &weights[1..rows + 1], columns) { return false; }
+        if cert[after] == 93 { return pos == data.len(); }
+        if cert[after] != 44 { return false; }
+        offset = after;
+    }
+    return false;
+}
+
+// Four LF-terminated lines precede the matrices. The evidence line must
+// preserve every byte of the serialized witness, excluding the separator.
+fn replay_packet(s: &[u8]) -> bool {
+    let base: usize = replay_line(&s, 0);
+    if base >= s.len() { return false; }
+    let goal: usize = replay_line(&s, base + 1);
+    if goal <= base || goal >= s.len() { return false; }
+    let id: usize = replay_line(&s, goal + 1);
+    if id <= goal || id >= s.len() { return false; }
+    let evidence: usize = replay_line(&s, id + 1);
+    if evidence <= id || evidence >= s.len() { return false; }
+    return replay_direct(&s[id + 1..evidence], &s[0..base], &s[base + 1..goal],
+        &s[goal + 1..id], &s[evidence + 1..s.len()]);
+}
+
+fn main() -> u8 uses io, alloc {
+    // 50 MiB covers 128 matrices of 128 by 65 signed cells in decimal,
+    // two copies of the longest possible id and the final EOF probe.
+    let mut packet: Vec<u8> = vec_new();
+    let mut left: usize = 52428801;
+    while left > 0
+        decreases left
+    {
+        left = left - 1;
+        match read_byte() {
+            Some(byte) => {
+                if left == 0 { return 1; }
+                let ok: bool = vec_try_reserve(&mut packet, 1);
+                if !ok { return 1; }
+                vec_push(&mut packet, byte);
+            }
+            None => {
+                if replay_packet(&packet) { return 0; }
+                return 1;
+            }
+        }
+    }
+    return 1;
+}

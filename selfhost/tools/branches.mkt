@@ -1,0 +1,701 @@
+use witness::witness_weights;
+use witness::witness_binding;
+use witness::witness_text;
+use witness::witness_arrays;
+use witness::witness_branch;
+use witness::witness_unsigned;
+
+// Expand a supplied direct propositional graph into replay.mkt matrix lines.
+// This starts after formula lowering and column selection. No witness, source
+// identity or expected branches are inputs to expansion.
+//
+// LF-terminated records with comma-separated canonical unsigned decimals:
+//   columns,node_count,root_count
+//   one node per line in topological order (zero-based references)
+//     0,bit       constant
+//     1,s,l,h,... nonnegative atom, constant first, then variable coefficients
+//     2,a         not
+//     3,a,b       and
+//     4,a,b       or
+//     5,a,b       iff
+//   one node,bit per root in the original order
+// Each cell is sign,low,high with a two-word absolute magnitude.
+fn fields(s: &[u8], start: usize, count: usize, out: &mut [u64; 195]) -> usize {
+    if count > out.len() { return 0; }
+    let mut pos: usize = start;
+    let mut word: [u64; 1] = [0; 1];
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let stop: usize = witness_unsigned(&s, pos, &mut word);
+        if stop >= s.len() { return 0; }
+        let mut sep: u8 = 44;
+        if i + 1 == count { sep = 10; }
+        if s[stop] != sep { return 0; }
+        out[i] = word[0];
+        pos = stop + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+// Validate each input row, including atoms never visited by expansion.
+fn graph_atom(data: &mut [u64; 65535], offset: usize, row: &[u64], width: usize) -> bool {
+    if width > row.len() || width > 195 || offset > 65534 - width { return false; }
+    let mut i: usize = 0;
+    while i < width
+        decreases width - i
+    {
+        if width - i < 3 { return false; }
+        let sign: u64 = row[i];
+        let lo: u64 = row[i + 1];
+        let hi: u64 = row[i + 2];
+        if sign > 1 || (sign == 1 && lo == 0 && hi == 0) { return false; }
+        if hi >= 9223372036854775808u64
+            && (hi != 9223372036854775808u64 || sign != 1 || lo != 0) {
+            return false;
+        }
+        data[offset + i] = sign;
+        data[offset + i + 1] = lo;
+        data[offset + i + 2] = hi;
+        i += 3;
+    }
+    return true;
+}
+
+// Materialize a negation only when expansion needs it. The constant
+// becomes -1-c, even across a limb boundary. A variable coefficient of
+// -2^127 cannot be negated. The last arena word holds the next free slot.
+// The positive and negative rows are immutable across sibling branches.
+fn negative_row(data: &mut [u64; 65535], row: usize, width: usize) -> usize {
+    let dest: usize = data[65534] as usize;
+    if width == 0 || width > 195 || dest > 65534 - width || dest < width
+        || row > dest - width { return 0; }
+    let mut i: usize = 0;
+    while i < width
+        decreases width - i
+    {
+        if width - i < 3 { return 0; }
+        let sign: u64 = data[row + i];
+        let mut lo: u64 = data[row + i + 1];
+        let mut hi: u64 = data[row + i + 2];
+        if sign > 1 || (sign == 1 && lo == 0 && hi == 0) { return 0; }
+        if hi >= 9223372036854775808u64
+            && (i != 0 || hi != 9223372036854775808u64 || sign != 1 || lo != 0) { return 0; }
+        if i == 0 {
+            if sign == 0 {
+                if lo == 18446744073709551615u64 { lo = 0; hi = hi + 1; }
+                else { lo = lo + 1; }
+            } else {
+                if lo == 0 { lo = 18446744073709551615u64; hi = hi - 1; }
+                else { lo = lo - 1; }
+            }
+        }
+        let neg: usize = dest + i;
+        data[neg] = 0;
+        if lo != 0 || hi != 0 { data[neg] = 1u64 - sign; }
+        data[neg + 1] = lo;
+        data[neg + 2] = hi;
+        i = i + 3;
+    }
+    data[65534] = (dest + width) as u64;
+    return dest;
+}
+
+// Case state stores four counters followed by known values, a LIFO change
+// stack, a FIFO split queue (512 entries each) and up to 128 row offsets.
+// A gate can enter the queue only when assigned with both children unknown.
+// Known values use 0 for unknown, 1 for false and 2 for true.
+fn assign(state: &mut [u64; 1668], id: usize, value: u64) -> bool {
+    // Malformed state must propagate as a resource failure, never as
+    // a Boolean contradiction. Stack depth 513 is outside the arena.
+    if id >= 512 || value == 0 || value > 2 { state[0] = 513; return false; }
+    if state[4 + id] != 0 { return state[4 + id] == value; }
+    state[4 + id] = value;
+    let slot: usize = state[0] as usize;
+    if slot >= 512 { state[0] = 513; return false; }
+    state[516 + slot] = id as u64;
+    state[0] = (slot + 1) as u64;
+    return true;
+}
+
+// Graph words hold columns and node count, then triples (tag, left, right).
+// Atom operands point to the positive and negative rows respectively.
+// Return 0 on malformed input, 1 on success, 2 on inconsistent assignments.
+fn parse_graph(s: &[u8], nodes: &mut [u64; 1538], data: &mut [u64; 65535],
+    state: &mut [u64; 1668]) -> usize {
+    let mut record: [u64; 195] = [0; 195];
+    let mut pos: usize = fields(&s, 0, 3, &mut record);
+    if pos == 0 || record[0] == 0 || record[0] > 65 || record[1] == 0
+        || record[1] > 512 || record[2] == 0 || record[2] > 512 { return 0; }
+    nodes[0] = record[0];
+    nodes[1] = record[1];
+    let columns: usize = record[0] as usize;
+    let width: usize = 3 * columns;
+    let count: usize = record[1] as usize;
+    let roots: usize = record[2] as usize;
+    if count > 512 || width > 195 { return 0; }
+    // Reserve the first row for the propositionally impossible case.
+    data[0] = 1;
+    data[1] = 1;
+    let mut used: usize = width;
+    let mut id: usize = 0;
+    while id < count
+        invariant used <= 65535
+        decreases count - id
+    {
+        if pos >= s.len() || s.len() - pos < 2 || s[pos] < 48 || s[pos] > 53 || s[pos + 1] != 44 {
+            return 0;
+        }
+        let tag: u64 = (s[pos] - 48) as u64;
+        let index: usize = 2 + 3 * id;
+        nodes[index] = tag;
+        let mut n: usize = 1;
+        if tag == 1 { n = width; } else if tag >= 3 { n = 2; }
+        pos = fields(&s, pos + 2, n, &mut record);
+        if pos == 0 { return 0; }
+        if tag == 0 {
+            let bit: u64 = record[0];
+            if bit > 1 { return 0; }
+            let initial: bool = assign(&mut state, id, bit + 1);
+            if !initial { return 0; }
+        } else if tag == 1 {
+            if used + width > 65534 { return 0; }
+            let stored: bool = graph_atom(&mut data, used, &record, width);
+            if !stored { return 0; }
+            nodes[index + 1] = used as u64;
+            nodes[index + 2] = 0;
+            used += width;
+        } else {
+            if record[0] >= id as u64 { return 0; }
+            nodes[index + 1] = record[0];
+            if tag >= 3 {
+                if record[1] >= id as u64 { return 0; }
+                nodes[index + 2] = record[1];
+            }
+        }
+        id = id + 1;
+    }
+    data[65534] = used as u64;
+    let mut status: usize = 1;
+    let mut j: usize = 0;
+    while j < roots
+        decreases roots - j
+    {
+        pos = fields(&s, pos, 2, &mut record);
+        let bit: u64 = record[1];
+        if pos == 0 || record[0] >= count as u64 || bit > 1 { return 0; }
+        let consistent: bool = assign(&mut state, record[0] as usize, bit + 1);
+        if !consistent {
+            if state[0] > 512 { return 0; }
+            status = 2;
+        }
+        j = j + 1;
+    }
+    if pos != s.len() { return 0; }
+    return status;
+}
+
+fn equal_bits(a: u64, b: u64) -> u64 {
+    if a == b { return 2; }
+    return 1;
+}
+
+fn propagate(nodes: &[u64], state: &mut [u64; 1668], id: usize) -> bool {
+    if nodes.len() != 1538 || id >= 512 { state[0] = 513; return false; }
+    let base: usize = 2 + 3 * id;
+    let tag: u64 = nodes[base];
+    if tag < 2 { return true; }
+    let known: u64 = state[4 + id];
+    let a: usize = nodes[base + 1] as usize;
+    if a >= id || known > 2 || tag > 5 { state[0] = 513; return false; }
+    let left: u64 = state[4 + a];
+    if left > 2 { state[0] = 513; return false; }
+    if tag == 2 {
+        if known != 0 { return assign(&mut state, a, 3u64 - known); }
+        if left != 0 { return assign(&mut state, id, 3u64 - left); }
+        return true;
+    }
+    let b: usize = nodes[base + 2] as usize;
+    if b >= id { state[0] = 513; return false; }
+    let right: u64 = state[4 + b];
+    if tag == 5 {
+        if left != 0 && right != 0 { return assign(&mut state, id, equal_bits(left, right)); }
+        if known == 0 { return true; }
+        if left != 0 { return assign(&mut state, b, equal_bits(known, left)); }
+        if right != 0 { return assign(&mut state, a, equal_bits(known, right)); }
+    } else {
+        let decisive: u64 = tag - 2;
+        if left == decisive || right == decisive { return assign(&mut state, id, decisive); }
+        if left != 0 && right != 0 { return assign(&mut state, id, 3u64 - decisive); }
+        if known == 0 { return true; }
+        if known != decisive {
+            let ok: bool = assign(&mut state, a, known);
+            if !ok { return false; }
+            return assign(&mut state, b, known);
+        }
+        if left != 0 { return assign(&mut state, b, known); }
+        if right != 0 { return assign(&mut state, a, known); }
+    }
+    let slot: usize = state[2] as usize;
+    if slot >= 512 { state[0] = 513; return false; }
+    state[1028 + slot] = id as u64;
+    state[2] = (slot + 1) as u64;
+    return true;
+}
+
+fn smaller(lo: u64, hi: u64, other_lo: u64, other_hi: u64) -> bool {
+    return hi < other_hi || (hi == other_hi && lo < other_lo);
+}
+
+// A pair whose variable coefficients cancel with strictly negative
+// constant sum ends this branch at its current prefix. Keep both rows.
+pub fn opposite(data: &[u64], a: usize, b: usize, width: usize) -> bool {
+    if width < 6 || width > data.len() || a > data.len() - width || b > data.len() - width {
+        return false;
+    }
+    let mut nonzero: bool = false;
+    let mut j: usize = 3;
+    while j < width
+        decreases width - j
+    {
+        if width - j < 3 { return false; }
+        if data[a + j + 1] != data[b + j + 1] || data[a + j + 2] != data[b + j + 2] {
+            return false;
+        }
+        if width - j < 3 { return false; }
+        if data[a + j + 1] != 0 || data[a + j + 2] != 0 {
+            if data[a + j] == data[b + j] { return false; }
+            nonzero = true;
+        }
+        j = j + 3;
+    }
+    if !nonzero { return false; }
+    if data[a] == data[b] { return data[a] == 1; }
+    if data[a] == 1 { return smaller(data[b + 1], data[b + 2], data[a + 1], data[a + 2]); }
+    return smaller(data[a + 1], data[a + 2], data[b + 1], data[b + 2]);
+}
+
+// Difference constraints x_to <= x_from + c can expose a negative cycle
+// before the next split. Distances start at zero and only decrease, so
+// store their absolute values. Return 0 on signed overflow, 1 unchanged,
+// 2 decreased. Overflow disables this prefix test, never closes a branch.
+pub fn relax(dist: &mut [u64; 130], from: usize, to: usize, data: &[u64], row: usize) -> usize {
+    if from >= 65 || to >= 65 || row >= data.len() || data.len() - row < 3 { return 0; }
+    let mut lo: u64 = dist[2 * from];
+    let mut hi: u64 = dist[2 * from + 1];
+    let low: u64 = data[row + 1];
+    let high: u64 = data[row + 2];
+    if high > 9223372036854775808u64 { return 0; }
+    if data[row] == 1 {
+        if hi > 9223372036854775808u64 - high { return 0; }
+        hi = hi + high;
+        if lo > 18446744073709551615u64 - low {
+            lo = lo - (18446744073709551615u64 - low) - 1;
+            hi = hi + 1;
+        } else { lo = lo + low; }
+        if hi > 9223372036854775808u64 || (hi == 9223372036854775808u64 && lo != 0) {
+            return 0;
+        }
+    } else {
+        if hi < high || (hi == high && lo < low) { return 1; }
+        hi = hi - high;
+        if lo < low {
+            lo = 18446744073709551615u64 - (low - lo) + 1;
+            hi = hi - 1;
+        } else { lo = lo - low; }
+    }
+    if !smaller(dist[2 * to], dist[2 * to + 1], lo, hi) { return 1; }
+    dist[2 * to] = lo;
+    dist[2 * to + 1] = hi;
+    return 2;
+}
+
+// Encode x_to <= x_from + c as 65 * from + to. Vertex zero
+// represents the constant. All other inequalities use the sentinel.
+pub fn difference_edge(data: &[u64], row: usize, width: usize) -> usize {
+    if width < 3 || width > 195 || width > data.len() || row > data.len() - width { return 4225; }
+    let mut from: usize = 0;
+    let mut to: usize = 0;
+    let mut j: usize = 3;
+    while j < width
+        decreases width - j
+    {
+        if width - j < 3 { return 4225; }
+        let sign: u64 = data[row + j];
+        let lo: u64 = data[row + j + 1];
+        if data[row + j + 2] != 0 || lo > 1 { return 4225; }
+        if lo == 1 {
+            if sign == 0 && from == 0 { from = j / 3; }
+            else if sign == 1 && to == 0 { to = j / 3; }
+            else { return 4225; }
+        }
+        j = j + 3;
+    }
+    if from >= 65 || to >= 65 { return 4225; }
+    return from * 65 + to;
+}
+
+// Budget words count remaining gate visits, remaining edge relaxations,
+// and branches saved for emission. No proof search or witness cuts.
+fn cycle(data: &[u64], width: usize, state: &[u64], budget: &mut [u64; 3]) -> bool {
+    if state.len() < 1668 { return false; }
+    let rows: usize = state[3] as usize;
+    if rows < 3 || rows > 128 || budget[1] < state[3] { return false; }
+    let mut edges: [u64; 384] = [0; 384];
+    let mut n: usize = 0;
+    let mut largest: usize = 0;
+    let mut i: usize = 0;
+    while i < rows
+        decreases rows - i
+    {
+        let row: usize = state[1540 + i] as usize;
+        let pair: usize = difference_edge(&data, row, width);
+        if pair < 4225 {
+            let from: usize = pair / 65;
+            let to: usize = pair % 65;
+            if from > largest { largest = from; }
+            if to > largest { largest = to; }
+            if n >= 128 { return false; }
+            edges[3 * n] = from as u64;
+            edges[3 * n + 1] = to as u64;
+            edges[3 * n + 2] = row as u64;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if n == 0 || n > 128 || largest >= 65 { return false; }
+    let mut dist: [u64; 130] = [0; 130];
+    let mut rounds: usize = largest + 1;
+    while rounds > 0
+        decreases rounds
+    {
+        let available: u64 = budget[1];
+        if available < n as u64 { return false; }
+        budget[1] = available - n as u64;
+        let mut changed: bool = false;
+        let mut e: usize = 0;
+        while e < n
+            decreases n - e
+        {
+            let status: usize = relax(&mut dist, edges[3 * e] as usize,
+                edges[3 * e + 1] as usize, &data, edges[3 * e + 2] as usize);
+            if status == 0 { return false; }
+            if status == 2 { changed = true; }
+            e = e + 1;
+        }
+        if !changed { return false; }
+        rounds = rounds - 1;
+    }
+    return true;
+}
+
+// Return 0 on exhausted resources, 1 on Boolean inconsistency, 2 on
+// arithmetic prefix, 3 at the fixed point. Visit parents in node order.
+fn settle(nodes: &mut [u64; 1538], data: &mut [u64; 65535], state: &mut [u64; 1668], budget: &mut [u64; 3]) -> usize {
+    if nodes.len() != 1538 { return 0; }
+    let columns: usize = nodes[0] as usize;
+    let count: usize = nodes[1] as usize;
+    if columns == 0 || columns > 65 || count > 512 { return 0; }
+    let width: usize = 3 * columns;
+    let mut left: usize = count;
+    while state[0] > 0
+        decreases left
+    {
+        if left == 0 { return 0; }
+        left = left - 1;
+        let top: usize = state[0] as usize;
+        if top == 0 || top > 512 { return 0; }
+        state[0] = (top - 1) as u64;
+        let id: usize = state[516 + top - 1] as usize;
+        if id >= count { return 0; }
+        let base: usize = 2 + 3 * id;
+        if nodes[base] == 1 {
+            let rows: usize = state[3] as usize;
+            if rows >= 128 { return 0; }
+            let mut row: usize = nodes[base + 1] as usize;
+            if state[4 + id] == 1 {
+                if nodes[base + 2] == 0 {
+                    let negated: usize = negative_row(&mut data, row, width);
+                    if negated == 0 { return 0; }
+                    nodes[base + 2] = negated as u64;
+                }
+                row = nodes[base + 2] as usize;
+                if row > 65534 - width { return 0; }
+            }
+            state[1540 + rows] = row as u64;
+            state[3] = (rows + 1) as u64;
+            let mut i: usize = 0;
+            while i < rows
+                decreases rows - i
+            {
+                if opposite(&data, row, state[1540 + i] as usize, width) { return 2; }
+                i = i + 1;
+            }
+        }
+        let mut gate: usize = id;
+        while gate < count
+            decreases count - gate
+        {
+            let slot: usize = 2 + gate * 3;
+            if gate == id || (nodes[slot] >= 2 && nodes[slot + 1] == id as u64)
+                || (nodes[slot] >= 3 && nodes[slot + 2] == id as u64) {
+                let remaining: u64 = budget[0];
+                if remaining == 0 { return 0; }
+                budget[0] = remaining - 1;
+                let consistent: bool = propagate(&nodes, &mut state, gate);
+                if !consistent {
+                    if state[0] > 512 { return 0; }
+                    return 1;
+                }
+            }
+            gate = gate + 1;
+        }
+    }
+    return 3;
+}
+
+// Split only when both inputs are still unknown. The first child is false
+// first for conjunction, true first for disjunction and equivalence. Clone
+// the small case state at each split, keeping the coefficient table shared.
+fn expand(nodes: &mut [u64; 1538], data: &mut [u64; 65535], initial: &[u64], budget: &mut [u64; 3],
+    output: &mut [u64; 16512], depth: usize) -> bool {
+    if initial.len() != 1668 || nodes.len() != 1538 { return false; }
+    let columns: usize = nodes[0] as usize;
+    if columns == 0 || columns > 65 { return false; }
+    let mut state: [u64; 1668] = [0; 1668];
+    let mut i: usize = 0;
+    while i < 1668
+        decreases 1668 - i
+    {
+        state[i] = initial[i];
+        i = i + 1;
+    }
+    let status: usize = settle(&mut nodes, &mut data, &mut state, &mut budget);
+    if status == 0 { return false; }
+    if status == 1 { return true; }
+    let mut done: bool = status == 2;
+    let mut head: usize = state[1] as usize;
+    let tail: usize = state[2] as usize;
+    if head > tail || tail > 512 { return false; }
+    while !done && head < tail
+        decreases tail - head
+    {
+        let gate: usize = state[1028 + head] as usize;
+        if gate >= 512 { return false; }
+        head += 1;
+        state[1] = head as u64;
+        let slot: usize = 2 + gate * 3;
+        let a: usize = nodes[slot + 1] as usize;
+        let b: usize = nodes[slot + 2] as usize;
+        if a >= gate || b >= gate { return false; }
+        if state[4 + a] == 0 && state[4 + b] == 0 {
+            done = cycle(&data, 3 * columns, &state, &mut budget);
+            if !done {
+                if depth == 0 { return false; }
+                let mut first: u64 = 2;
+                if nodes[slot] == 3 { first = 1; }
+                let assigned: bool = assign(&mut state, a, first);
+                if !assigned { return false; }
+                let explored: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, depth - 1);
+                if !explored { return false; }
+                state[4 + a] = 3u64 - first;
+                return expand(&mut nodes, &mut data, &state, &mut budget, &mut output, depth - 1);
+            }
+        }
+    }
+    // A surviving empty conjunction cannot be refuted by replay.
+    let rows: usize = state[3] as usize;
+    let saved: usize = budget[2] as usize;
+    if rows == 0 || rows > 128 || saved >= 128 { return false; }
+    let offset: usize = 129 * saved;
+    output[offset] = state[3];
+    let mut j: usize = 0;
+    while j < rows
+        decreases rows - j
+    {
+        output[offset + 1 + j] = state[1540 + j];
+        j = j + 1;
+    }
+    budget[2] = (saved + 1) as u64;
+    return true;
+}
+
+pub fn derive(graph: &[u8], nodes: &mut [u64; 1538], data: &mut [u64; 65535],
+    output: &mut [u64; 16512]) -> usize {
+    if graph.len() == 0 || graph.len() > 1048576 { return 0; }
+    let mut state: [u64; 1668] = [0; 1668];
+    let status: usize = parse_graph(&graph, &mut nodes, &mut data, &mut state);
+    if status == 0 { return 0; }
+    let mut budget: [u64; 3] = [0; 3];
+    budget[0] = 65536;
+    budget[1] = 262144;
+    if status == 1 {
+        let complete: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, 128);
+        if !complete { return 0; }
+    }
+    if budget[2] == 0 {
+        budget[2] = 1;
+        output[0] = 1;
+        output[1] = 0;
+    }
+    let count: usize = budget[2] as usize;
+    if count > 128 { return 0; }
+    return count;
+}
+
+// Emit only after the complete expansion succeeds.
+pub fn matrices(graph: &[u8]) -> bool {
+    let mut nodes: [u64; 1538] = [0; 1538];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut output: [u64; 16512] = [0; 16512];
+    let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);
+    if count == 0 || count > 128 { return false; }
+    let columns: usize = nodes[0] as usize;
+    if columns == 0 || columns > 65 { return false; }
+    let width: usize = 3 * columns;
+    let mut branch: usize = 0;
+    while branch < count
+        decreases count - branch
+    {
+        print_uint(nodes[0]);
+        let start: usize = branch * 129;
+        let mut r: usize = 0;
+        let rows: usize = output[start] as usize;
+        if rows > 128 { return false; }
+        while r < rows
+            decreases rows - r
+        {
+            let offset: usize = output[start + r + 1] as usize;
+            if offset > data.len() - width { return false; }
+            let mut j: usize = 0;
+            while j < width
+                decreases width - j
+            {
+                print_str(",");
+                print_uint(data[offset + j]);
+                j = j + 1;
+            }
+            r = r + 1;
+        }
+        print_str("\n");
+        branch = branch + 1;
+    }
+    return true;
+}
+
+// Check the supplied direct envelope against every branch in order. The
+// caller is responsible for associating this graph with the named goal.
+// The build appends the production Makoto kernel without its empty main.
+pub fn verify_graph(graph: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> bool {
+    return verify_graph_as(&graph, &cert, &base, &goal, &id, false);
+}
+
+// Only a caller with an authenticated or independently regenerated graph
+// for an explicitly prepared direct receipt may select this profile.
+pub fn verify_graph_as(graph: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8], prepared: bool) -> bool {
+    if cert.len() == 0 || cert.len() > 1048576 { return false; }
+    let mut pos: usize = 0;
+    if prepared {
+        let header: usize = witness_binding(&cert, &base, &goal, &id);
+        let weights: usize = witness_text(&cert, header, b"\"prepared\":true,\"profile\":\"makoto-linear/4\",\"translation\":\"direct\",\"weights\":");
+        pos = witness_arrays(&cert, weights);
+    } else {
+        pos = witness_weights(&cert, &base, &goal, &id);
+    }
+    if pos >= cert.len() { return false; }
+    let mut nodes: [u64; 1538] = [0; 1538];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut output: [u64; 16512] = [0; 16512];
+    let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);
+    if count == 0 || count > 128 { return false; }
+    let columns: usize = nodes[0] as usize;
+    if columns == 0 || columns > 65 { return false; }
+    let width: usize = 3 * columns;
+    let mut cells: [u64; 24960] = [0; 24960];
+    let mut weights: [u64; 129] = [0; 129];
+    let mut branch: usize = 0;
+    while branch < count
+        invariant pos < cert.len()
+        decreases count - branch
+    {
+        let after: usize = witness_branch(&cert, pos + 1, &mut weights);
+        let start: usize = branch * 129;
+        if after >= cert.len() || weights[0] != output[start] { return false; }
+        let rows: usize = output[start] as usize;
+        if rows == 0 || rows > 128 { return false; }
+        let mut used: usize = 0;
+        let mut r: usize = 0;
+        while r < rows
+            decreases rows - r
+        {
+            let offset: usize = output[start + r + 1] as usize;
+            if offset > data.len() - width { return false; }
+            let mut j: usize = 0;
+            while j < width
+                decreases width - j
+            {
+                if used >= cells.len() { return false; }
+                cells[used] = data[offset + j];
+                used += 1;
+                j = j + 1;
+            }
+            r = r + 1;
+        }
+        if used > cells.len() { return false; }
+        if !contradiction(&cells[0..used], &weights[1..rows + 1], columns) {
+            return false;
+        }
+        if cert[after] == 93 { return branch + 1 == count; }
+        if cert[after] != 44 { return false; }
+        pos = after;
+        branch = branch + 1;
+    }
+    return false;
+}
+
+pub fn read_graph_packet(packet: &mut Vec<u8>, limit: usize) -> bool {
+    if limit == 0 { return false; }
+    let initial: usize = packet.len();
+    let mut left: usize = limit;
+    while left > 0
+        decreases left
+    {
+        left = left - 1;
+        match read_byte() {
+            Some(byte) => {
+                if left == 0 { return false; }
+                let ok: bool = vec_try_reserve(&mut packet, 1);
+                if !ok { return false; }
+                vec_push(&mut packet, byte);
+            }
+            None => { return packet.len() >= initial && packet.len() - initial < limit; }
+        }
+    }
+    return false;
+}
+
+// A selector such as congruence must independently establish the claim
+// before using the single negative constant matrix. Decode exactly the
+// original one-row, one-branch suffix and pass its weight to the kernel.
+pub fn replay_singleton(cert: &[u8], pos: usize) -> bool {
+    return replay_constant(&cert, pos, 1);
+}
+
+// A propositionally impossible direct counterexample retains all used
+// columns. The caller must reconstruct their count before replay.
+pub fn replay_constant(cert: &[u8], pos: usize, columns: usize) -> bool {
+    if columns == 0 || columns > 65 { return false; }
+    if pos >= cert.len() || cert.len() > 1048576 || cert.len() - pos < 6 || cert[pos] != 91 {
+        return false;
+    }
+    let mut weights: [u64; 129] = [0; 129];
+    let end: usize = witness_branch(&cert, pos + 1, &mut weights);
+    if end >= cert.len() || cert.len() - end != 2 || weights[0] != 1
+        || cert[end] != 93 || cert[end + 1] != 125 { return false; }
+    let mut cells: [u64; 195] = [0; 195];
+    cells[0] = 1;
+    cells[1] = 1;
+    return contradiction(&cells[0..3 * columns], &weights[1..2], columns);
+}

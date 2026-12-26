@@ -77,6 +77,28 @@ interpreter, and the native toolchain. [Source proof audits](docs/native-proof-s
 and [ARM64 qualification](docs/arm64-qualification-inventory.md) identify the
 specific statements and binaries checked independently.
 
+## Rebuilding a compiler in Makoto
+
+The [experimental toolchain](selfhost/README.md) contains a self-compiling
+Makoto compiler, a local package driver and a source verifier for a subset of the language.
+From a clean checkout, `sh selfhost/bootstrap.sh --snapshot` rebuilds the compiler
+and package driver without Rust, compares successive generations,
+regenerates and proves the pinned statements for the compiler, package
+driver, two statement checkers and witness audit, and tests
+the arithmetic kernel, six individual library modules and the complete
+`ipaddr`, `language_tags` and `http1` packages. A C11 compiler
+and POSIX host provide the native target. Use `sh selfhost/kit.sh` to
+package and retest a standalone bootstrap.
+
+The starting snapshot is generated C. To regenerate it independently,
+`sh selfhost/bootstrap.sh --from-kamotsu` uses installed Kamotsu. The seed accepts a
+subset of the language. The [source proof example](selfhost/README.md#verify-a-locked-source-package)
+builds and verifies all seven unchanged acceptance packages, including
+`ledger`, using the bootstrap tools and the system C toolchain. The separate
+[source audit](selfhost/README.md) also replays direct, congruence, bounds and
+division-free integer relations witnesses for the five frozen programs. It requires authenticated release pins. Keep using Kamotsu for full library packages,
+production source proofs, releases and verification. See the [measured coverage](docs/native-proof-tasks.md#makoto-bootstrap-compiler).
+
 ## Trying the 0.2 services profile
 
 The [services profile](kotowari/09-services.md) is in development. The

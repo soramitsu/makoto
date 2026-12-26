@@ -1,0 +1,67 @@
+// Vectors are immutable. Lookahead returns zero outside their bounds.
+pub fn bundle_at(s: &[u8], p: usize) -> u8
+    ensures p < s.len() ==> result == s[p]
+    ensures p >= s.len() ==> result == 0;
+
+example bundle_at(b"[]", 1) admits 93;
+example bundle_at([], 0) forbids 93;
+
+fn bundle_prefix(s: &[u8], p: usize, text: &[u8]) -> bool
+    ensures result ==> p + text.len() <= s.len();
+
+// An unescaped ASCII string includes both quotes. Zero denotes refusal.
+pub fn bundle_string(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+    ensures result != 0 ==> start + 2 <= result;
+
+example bundle_string(b"\"ab\",", 0) admits 4;
+example bundle_string(b"\"ab", 0) admits 0;
+example bundle_string(b"abc", 2) forbids 3;
+
+// The end offset excludes following punctuation and the next value.
+pub fn bundle_end(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+    ensures result != 0 ==> start < result;
+
+example bundle_end(b"{\"x\":[1]},", 0) admits 9;
+example bundle_end(b"{\"x\":0,\"x\":1}", 0) admits 0;
+example bundle_end(b"{}", 1) forbids 1;
+
+pub fn bundle_field(s: &[u8], object: usize, key: &[u8]) -> usize
+    ensures result <= s.len()
+    ensures result < s.len() ==> object < result;
+
+example bundle_field(b"{\"x\":0}", 0, b"x") admits 5;
+example bundle_field(b"{\"y\":0}", 0, b"x") admits 7;
+example bundle_field(b"{}", 0, b"x") forbids 0;
+
+pub fn bundle_is(s: &[u8], at: usize, text: &[u8]) -> bool
+    ensures result ==> at + text.len() <= s.len();
+
+example bundle_is(b"[123]", 1, b"123") admits true;
+example bundle_is(b"[123]", 1, b"12") admits false;
+example bundle_is(b"123", 1, b"123") forbids true;
+
+// The full quoted digest is available, and exactly 64 characters precede
+// its closing quote from the returned offset.
+pub fn bundle_hex(s: &[u8], at: usize) -> usize
+    ensures result != 0 ==> result == at + 8 && at + 73 <= s.len();
+
+example bundle_hex(b"\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", 0) admits 8;
+example bundle_hex(b"\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaA\"", 0) admits 0;
+example bundle_hex(b"short", 0) forbids 8;
+
+pub fn bundle_digest(tag: &[u8], data: &[u8], expected: &[u8]) -> bool uses alloc
+    ensures result ==> expected.len() == 64 && tag.len() <= 63 && data.len() <= 0x1fffffffffffffff - 64;
+
+example bundle_digest(b"example", b"abc", b"e00a94888436c319e124926a0cea108d419641cdc788476cb080d48e1b7f21b2") admits true;
+example bundle_digest(b"example", b"abd", b"e00a94888436c319e124926a0cea108d419641cdc788476cb080d48e1b7f21b2") admits false;
+example bundle_digest(b"example", b"abc", b"e00a") forbids true;
+
+pub fn bundle_check(source: &[u8], expected: &[u8], binary: &[u8], directory: &[u8]) -> bool uses fs, alloc
+    ensures result ==> expected.len() == 64 && source.len() > 0
+    ensures result ==> directory.len() > 0 && directory.len() <= 4030;
+
+example bundle_check([], [], [], b".") admits false;
+example bundle_check(b"{}", b"e00a94888436c319e124926a0cea108d419641cdc788476cb080d48e1b7f21b2", [], b".") admits false;
+example bundle_check(b"{}", b"e00a", [], b".") forbids true;

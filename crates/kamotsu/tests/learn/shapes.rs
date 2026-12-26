@@ -84,6 +84,100 @@ pub(super) fn check(pkg: &Path, module: &str, cases: Vec<(Vec<Value>, Value)>) {
 }
 
 #[test]
+fn ordered_slice_fold_distinguishes_permutations_and_keeps_the_length_guard() {
+    let temp = Dir::new("learn-order");
+    let root = temp.path();
+    let out = root.join("out");
+    super::copy_package(&repo().join("examples/learn-shapes"), root);
+    fs::write(
+        root.join("src/samples.mkt"),
+        r#"
+pub fn drops(xs: &[u8]) -> u32 {
+    if xs.len() > 4096 { return 0; }
+    let mut i: usize = 0;
+    let mut count: u32 = 0;
+    while i < xs.len()
+        invariant i <= xs.len()
+        invariant count <= i
+        decreases xs.len() - i
+    {
+        if i > 0 && xs[i - 1] > xs[i] { count = count + 1; }
+        i = i + 1;
+    }
+    count
+}
+pub fn preview(xs: &[u8]) -> u32 { drops(&xs) }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/samples.spec.mkt"),
+        r#"
+pub fn drops(xs: &[u8]) -> u32
+    ensures result <= xs.len()
+    ensures xs.len() > 4096 ==> result == 0;
+pub fn preview(xs: &[u8]) -> u32
+    ensures result <= xs.len()
+    ensures xs.len() > 4096 ==> result == 0;
+example drops([]) admits 0;
+example drops([1,0]) forbids 3;
+example preview([]) admits 0;
+example preview([1,0]) forbids 3;
+"#,
+    )
+    .unwrap();
+    let mut inputs = vec![vec![2, 3, 0, 2]];
+    for n in 0..=4 {
+        for mask in 0..(1 << n) {
+            inputs.push((0..n).map(|i| (mask >> i) & 1).collect());
+        }
+    }
+    fs::write(
+        root.join("inputs.json"),
+        serde_json::to_vec(&inputs).unwrap(),
+    )
+    .unwrap();
+    success(learn(
+        root,
+        &[
+            "--item",
+            "samples::drops",
+            "--as",
+            "samples::preview",
+            "--inputs",
+            "inputs.json",
+            "--max-error",
+            "0",
+            "--selection",
+            "static",
+            "--architecture",
+            "fold",
+        ],
+        &out,
+    ));
+    let info = report(&out, "samples::drops", "samples::preview");
+    assert_eq!(info["model"]["architecture"], "fold");
+    assert_eq!(info["model"]["family"], "affine");
+    assert_eq!(info["model"]["encoder"], "sequence");
+    assert_eq!(info["model"]["active_features"], json!(["drops"]));
+    assert_eq!(info["validation"]["exact"], inputs.len());
+    assert_eq!(info["proof"]["assumptions"], 0);
+    same_file(root, &out, "src/samples.spec.mkt");
+    check(
+        &out,
+        "samples",
+        [
+            (vec![1, 1, 1, 1, 0, 0, 0, 0], 1),
+            ([1, 0].repeat(4), 4),
+            ([255, 0].repeat(2048), 2048),
+            ([255, 0].repeat(2049), 0),
+        ]
+        .map(|(xs, y)| (vec![array(&xs, IntTy::U8)], Value::int(y, IntTy::U32)))
+        .into(),
+    );
+}
+
+#[test]
 fn compose_sequences_graphs_and_a_deep_network_then_run_unseen_cases() {
     let temp = Dir::new("learn-shapes");
     let examples = repo().join("examples/learn-shapes");
@@ -732,12 +826,12 @@ fn incompatible_structured_modes_and_invalid_hops_are_rejected() {
         "16",
     ][..];
     for extra in [
-        ["--architecture", "fold"],
-        ["--architecture", "gnn"],
-        ["--hops", "2"],
-        ["--hidden-width", "2"],
+        &["--architecture", "fold", "--hidden-width", "2"][..],
+        &["--architecture", "gnn"],
+        &["--hops", "2"],
+        &["--hidden-width", "2"],
     ] {
-        let run = learn(&pkg, &[args, &extra].concat(), &out);
+        let run = learn(&pkg, &[args, extra].concat(), &out);
         assert!(run.has_error("K0603"));
         assert!(!out.exists());
     }

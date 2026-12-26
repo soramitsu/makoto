@@ -77,6 +77,7 @@ pub struct Options {
     pub(super) discover: bool,
     pub(super) learn_representation: bool,
     pub(super) induce: bool,
+    pub(super) learned_ranking: bool,
     pub(super) learn_memory: bool,
     pub(super) warm_start: bool,
     // The fixed-width fitter uses Task::max_error. Wide seeds have no
@@ -214,6 +215,7 @@ impl Options {
         let mut stop_predicate = None;
         let mut equivalence = None;
         let mut policy = None;
+        let mut ranking = None;
         let mut warm_start = false;
         let mut warm_error = None;
         let mut it = args.iter().map(String::as_str);
@@ -247,6 +249,13 @@ impl Options {
                 "--examples" if examples.is_none() => examples = Some(PathBuf::from(value)),
                 "--as" if target.is_none() => target = Some(qualified(value)?),
                 "--out" if out.is_none() => out = Some(value.into()),
+                "--ranking" if ranking.is_none() => {
+                    ranking = Some(match value {
+                        "size" => false,
+                        "learned" => true,
+                        _ => return Err("--ranking takes size or learned".into()),
+                    });
+                }
                 "--max-error" if limit.is_none() && keys.is_none() => {
                     if args.iter().any(|arg| arg == "--warm-start") {
                         let n = decimal(value)
@@ -343,11 +352,11 @@ impl Options {
                         continue;
                     }
                     architecture = Some(
-                        [Auto, Constant, Affine, Tree, Relu, Deep, Scale, Geometry, Conic, Radial]
+                        [Auto, Constant, Affine, Tree, ErrorTree, Boosted, Relu, Deep, Scale, Geometry, Conic, Radial]
                             .into_iter()
                             .find(|a| a.name() == value)
                             .ok_or(
-                                "--architecture takes auto, constant, affine, tree, relu, deep, scale, geometry, conic, radial, bit-tree, gnn or fold",
+                                "--architecture takes auto, constant, affine, tree, error-tree, boosted, relu, deep, scale, geometry, conic, radial, bit-tree, gnn or fold",
                             )?,
                     );
                 }
@@ -390,6 +399,9 @@ impl Options {
                 }
                 _ => return Err(format!("unexpected or repeated learn option `{flag}`")),
             }
+        }
+        if ranking.is_some() && policy != Some("--induce") {
+            return Err("--ranking requires --induce".into());
         }
         if warm_start {
             if item.is_none()
@@ -568,6 +580,7 @@ impl Options {
             discover: policy == Some("--discover"),
             learn_representation: policy == Some("--learn-representation"),
             induce: policy == Some("--induce"),
+            learned_ranking: ranking.unwrap_or(false),
             learn_memory: policy == Some("--learn-memory"),
             warm_start,
             warm_error,
@@ -619,6 +632,30 @@ mod tests {
             );
         }
         assert!(parse("--examples data.json --warm-start").is_err());
+    }
+
+    #[test]
+    fn ranking_is_an_explicit_induction_option_only() {
+        let args = "--item m::foo --as m::bar --samples 64 --max-error 0";
+        let options = |flags| parse(&format!("{args} {flags}"));
+        assert!(!options("--induce").unwrap().learned_ranking);
+        assert!(!options("--induce --ranking size").unwrap().learned_ranking);
+        assert!(
+            options("--ranking learned --induce")
+                .unwrap()
+                .learned_ranking
+        );
+        for flags in [
+            "--induce --ranking",
+            "--induce --ranking accuracy",
+            "--induce --ranking size --ranking learned",
+            "--ranking learned",
+            "--discover --ranking size",
+            "--learn-memory --ranking learned",
+            "--architecture bit-tree --ranking learned",
+        ] {
+            assert!(options(flags).is_err(), "{flags}");
+        }
     }
 
     #[test]

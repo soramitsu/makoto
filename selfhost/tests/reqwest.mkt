@@ -1,0 +1,70 @@
+mod rq_bytes;
+use rq_bytes::contains_from;
+use rq_bytes::copy_of;
+use rq_bytes::eq_ci;
+use rq_bytes::lower;
+use rq_bytes::put;
+use rq_bytes::zeroed;
+
+fn check_zeros(n: usize) uses alloc {
+    let zeros = zeroed(n);
+    assert zeros.len() == n;
+    assert vec_capacity(&zeros) >= n;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        assert zeros[i] == 0;
+        i += 1;
+    }
+}
+
+fn owned(src: &[u8], early: bool) -> Vec<u8>
+    uses alloc
+    ensures result@ == src@
+{
+    let first = copy_of(&src);
+    if early {
+        let second = copy_of(&first);
+        return second;
+    }
+    copy_of(&first)
+}
+
+fn main() uses alloc {
+    assert contains_from(b"abc", b"bc", 0);
+    assert !contains_from(b"a", b"ab", 0);
+    assert contains_from(b"abc", b"", 3);
+    assert !contains_from(b"abc", b"", 4);
+    assert !contains_from(b"aaab", b"aaa", 1);
+    assert contains_from(b"aaab", b"aab", 1);
+    assert eq_ci(b"Get", 0, b" GET ", 1, 3);
+    assert !eq_ci(b"ab", 0, b"AB", 0, 3);
+    assert !eq_ci(b"ab", 0, b"aB", usize::MAX, 1);
+    assert !eq_ci(b"ab", 0, b"AC", 0, 2);
+    assert eq_ci(b"a", 1, b"ab", 2, 0);
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        let c: u8 = i as u8;
+        let expected: u8 = if i >= 65 && i <= 90 { c + 32 } else { c };
+        assert lower(c) == expected;
+        i += 1;
+    }
+    check_zeros(0);
+    check_zeros(4095);
+    check_zeros(4096);
+    check_zeros(4097);
+    check_zeros(8193);
+    let blank: Vec<u8> = owned(b"", false);
+    assert blank.len() == 0;
+    let mut v = owned(b"HEAD", true);
+    let independent = owned(&v, false);
+    assert put(&mut v, b"");
+    assert put(&mut v, b" / HTTP/1.1");
+    assert put(&mut v, &independent);
+    assert v.len() == 19 && vec_capacity(&v) >= 19;
+    assert contains_from(&v, b"HEAD / HTTP/1.1HEAD", 0);
+    assert independent.len() == 4 && independent[3] == 68;
+}

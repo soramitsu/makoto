@@ -1,0 +1,558 @@
+// An elaborator for the regenerated, typed statements of the qualified
+// source path. The declaration block and statement must come from the
+// same rendering. No theorem or hypothesis is taken from an external file.
+use claim::establish_statement;
+use witness::witness_unsigned;
+use files::append_bytes;
+use files::bytes_equal;
+use files::put_decimal;
+
+fn matches(s: &[u8], p: usize, word: &[u8]) -> bool {
+    return p <= s.len() && word.len() <= s.len() - p && bytes_equal(&s[p..p + word.len()], &word);
+}
+
+fn find_text(s: &[u8], start: usize, word: &[u8]) -> usize {
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if matches(&s, p, &word) { return p; }
+        p += 1;
+    }
+    return s.len();
+}
+
+fn q_digit(c: u8) -> bool { return c >= 48 && c <= 57; }
+
+fn name_end(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if !q_digit(c) && c != 95 && (c < 65 || c > 90) && (c < 97 || c > 122) { return p; }
+        p += 1;
+    }
+    return p;
+}
+
+fn atom_end(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return 0; }
+    if s[start] != 40 { return name_end(&s, start); }
+    let mut depth: usize = 1;
+    let mut p: usize = start + 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 40 { depth += 1; }
+        if s[p] == 41 {
+            depth -= 1;
+            if depth == 0 { return p + 1; }
+        }
+        p += 1;
+    }
+    return 0;
+}
+
+// Search under the renderer's single MakotoPkg namespace. Reject a
+// missing or repeated definition, an indented declaration, and prefixes
+// of longer names. Each body is one complete line in this grammar.
+fn definition(defs: &[u8], name: &[u8]) -> usize {
+    let mut p: usize = 0;
+    let mut found: usize = 0;
+    while p < defs.len()
+        decreases defs.len() - p
+    {
+        let start: usize = find_text(&defs, p, b"\ndef ");
+        if start >= defs.len() { return found; }
+        p = start + 5;
+        if matches(&defs, p, &name) && p + name.len() < defs.len() && defs[p + name.len()] == 32 {
+            if found != 0 { return 0; }
+            found = p + name.len();
+        }
+    }
+    return found;
+}
+
+fn local_name(s: &[u8], i: usize) -> bool {
+    return i < s.len() && s.len() - i >= 2 && (s[i] == 98 || s[i] == 122) && q_digit(s[i + 1]);
+}
+
+// Replace only whole parameter names, simultaneously. Arguments are
+// atomic in the printer. A definition binding an index must not capture
+// a free index in a substituted argument.
+fn substitute(defs: &[u8], s: &[u8], args: &[u64], start: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if args.len() != 17 || args[0] > 4 || start >= defs.len() { return false; }
+    let stop: usize = find_text(&defs, start, b"\n");
+    if stop <= start || !matches(&defs, stop, b"\n\n") { return false; }
+    let universal: [u8; 3] = [226, 136, 128];
+    let bound: usize = find_text(&defs[start..stop], 0, &universal);
+    let scoped: bool = bound < stop - start;
+    let mut scope: [u64; 4] = [0; 4];
+    if scoped {
+        if quantified_at(&defs[start..stop]) != bound
+            || !split_quantifier(&defs[start..stop], bound, &mut scope) { return false; }
+    }
+    let mut p: usize = start;
+    let mut begin: usize = p;
+    let mut used: [u64; 17] = [0; 17];
+    while p < stop
+        decreases stop - p
+    {
+        let end: usize = name_end(&defs, p);
+        if end > stop || dst.len() > 262143 { return false; }
+        if end == p { p += 1; }
+        else {
+            let mut slot: usize = 0;
+            let mut j: usize = 1;
+            while j <= 4 * args[0] as usize
+                decreases 17 - j
+            {
+                if j > 13 { return false; }
+                let x: usize = args[j] as usize;
+                let y: usize = args[j + 1] as usize;
+                if x >= y || y > defs.len() { return false; }
+                if bytes_equal(&defs[x..y], &defs[p..end]) {
+                    if slot != 0 { return false; }
+                    slot = j;
+                }
+                j += 4;
+            }
+            if slot > 0 {
+                used[slot] = 1;
+                let lo: usize = args[slot + 2] as usize;
+                let hi: usize = args[slot + 3] as usize;
+                if lo >= hi || hi > s.len() { return false; }
+                if scoped {
+                    let mut r: usize = lo;
+                    while r < hi
+                        decreases hi - r
+                    {
+                        if local_name(&s, r) { return false; }
+                        r += 1;
+                    }
+                }
+                if !append_bytes(&mut dst, &defs[begin..p]) || !append_bytes(&mut dst, &s[lo..hi]) { return false; }
+                begin = end;
+            } else if end - p >= 2 && q_digit(defs[p + 1]) && !q_digit(defs[p]) {
+                // A local name is legal only inside its own quantifier.
+                // Do not resolve an unbound name in the caller's scope.
+                if !scoped || !local_name(&defs, p) || scope[1] > scope[3]
+                    || scope[3] > (stop - start) as u64 || scope[0] >= scope[1] { return false; }
+                let lo: usize = start + scope[0] as usize;
+                let hi: usize = start + scope[1] as usize;
+                if p < lo || end > start + scope[3] as usize
+                    || !bytes_equal(&defs[lo..hi], &defs[p..end]) { return false; }
+            }
+            else if end - p >= 3 && (matches(&defs, p, b"cr") || matches(&defs, p, b"cw"))
+                && q_digit(defs[p + 2]) { return false; }
+            p = end;
+        }
+    }
+    // Refuse unused parameters. Otherwise an unsupported argument
+    // could disappear before the typed statement parser sees it.
+    let mut item: usize = 1;
+    while item <= 4 * args[0] as usize
+        decreases 17 - item
+    {
+        if used[item] != 1 { return false; }
+        item += 4;
+    }
+    return append_bytes(&mut dst, &defs[begin..stop]);
+}
+
+// Keep sort errors from disappearing during substitution. Only literal
+// lists, integer literals, outer parameters, local integer indices and
+// integer sequence operations are actuals in this fragment.
+fn argument_kind(s: &[u8], actual: &[u8], list: bool) -> bool {
+    if actual.len() == 0 { return false; }
+    if actual[0] == 40 {
+        if list {
+            return actual.len() >= 15 && matches(&actual, 0, b"([")
+                && bytes_equal(&actual[actual.len() - 13..actual.len()], b"] : List Int)");
+        }
+        if matches(&actual, 0, b"(Makoto.Seq.get ") || matches(&actual, 0, b"(Makoto.Seq.len ") { return true; }
+        let mut n: [u64; 1] = [0; 1];
+        let mut start: usize = 1;
+        if matches(&actual, start, b"-") { start += 1; }
+        if start >= actual.len() { return false; }
+        let end: usize = witness_unsigned(&actual, start, &mut n);
+        return end < actual.len() && bytes_equal(&actual[end..actual.len()], b" : Int)");
+    }
+    let mut p: usize = 3;
+    while matches(&s, p, b" (")
+        decreases s.len() - p
+    {
+        let end: usize = name_end(&s, p + 2);
+        if bytes_equal(&s[p + 2..end], &actual) {
+            if list { return matches(&s, end, b" : List Int)"); }
+            return matches(&s, end, b" : Int)");
+        }
+        let next: usize = atom_end(&s, p + 1);
+        if next <= p { return false; }
+        p = next;
+    }
+    return !list && local_name(&actual, 0);
+}
+
+fn expand_call(s: &[u8], start: usize, defs: &[u8], dst: &mut Vec<u8>) -> usize uses alloc {
+    let mut p: usize = start;
+    while p < s.len() && s[p] != 32
+        decreases s.len() - p
+    {
+        if p - start >= 256 || (name_end(&s, p) == p && s[p] != 46) { return 0; }
+        p += 1;
+    }
+    if p <= start || p >= s.len() || p - start > 256 { return 0; }
+    let mut d: usize = definition(&defs, &s[start..p]);
+    if d == 0 { return 0; }
+    let mut args: [u64; 17] = [0; 17];
+    let mut n: usize = 0;
+    while n < 4 && matches(&defs, d, b" (")
+        decreases 4 - n
+    {
+        if p >= s.len() || s[p] != 32 { return 0; }
+        let end: usize = atom_end(&s, p + 1);
+        let stop: usize = name_end(&defs, d + 2);
+        if end <= p + 1 || stop <= d + 2 || defs[d + 2] != 120 { return 0; }
+        let mut prior: usize = 0;
+        while prior < n
+            decreases n - prior
+        {
+            let lo: usize = args[1 + prior * 4] as usize;
+            let hi: usize = args[2 + prior * 4] as usize;
+            if lo >= hi || hi > defs.len() || bytes_equal(&defs[lo..hi], &defs[d + 2..stop]) { return 0; }
+            prior += 1;
+        }
+        args[1 + n * 4] = (d + 2) as u64;
+        args[2 + n * 4] = stop as u64;
+        args[3 + n * 4] = (p + 1) as u64;
+        args[4 + n * 4] = end as u64;
+        if matches(&defs, stop, b" : Int)") {
+            if !argument_kind(&s, &s[p + 1..end], false) { return 0; }
+            d = stop + 7;
+        }
+        else if matches(&defs, stop, b" : List Int)") {
+            if !argument_kind(&s, &s[p + 1..end], true) { return 0; }
+            d = stop + 12;
+        }
+        else { return 0; }
+        p = end;
+        n += 1;
+    }
+    if n == 0 || p >= s.len() || s[p] != 41 { return 0; }
+    args[0] = n as u64;
+    let integer: bool = matches(&defs, d, b" : Int :=\n  ");
+    if integer { d += 12; }
+    else if matches(&defs, d, b" : Prop :=\n  ") { d += 13; }
+    else { return 0; }
+    // The identity operations enforce the declared result sort after
+    // expansion, even if a surrounding use could admit other types.
+    if !append_bytes(&mut dst, b"(") || !substitute(&defs, &s, &args, d, &mut dst) { return 0; }
+    if integer {
+        if !append_bytes(&mut dst, b") + (0 : Int)") { return 0; }
+    } else {
+        let and: [u8; 3] = [226, 136, 167];
+        if !append_bytes(&mut dst, b") ") || !append_bytes(&mut dst, &and)
+            || !append_bytes(&mut dst, b" True") { return 0; }
+    }
+    return p;
+}
+
+fn unfold(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut p: usize = 0;
+    let mut budget: usize = 32;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let call: usize = find_text(&s, p, b"(MakotoPkg.");
+        if call >= s.len() { return append_bytes(&mut dst, &s[p..s.len()]); }
+        if budget == 0 || dst.len() > 262143 || !append_bytes(&mut dst, &s[p..call + 1]) { return false; }
+        budget -= 1;
+        let stop: usize = expand_call(&s, call + 11, &defs, &mut dst);
+        if stop <= call || stop >= s.len() { return false; }
+        p = stop;
+    }
+    return true;
+}
+
+// Replace the local index, or rename an outer bN binder to a name in
+// the statement checker's grammar. Both prefixes are reserved on entry.
+fn replace(s: &[u8], local: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut start: usize = 0;
+    let mut p: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let end: usize = name_end(&s, p);
+        if end <= p { p += 1; }
+        else {
+            if bytes_equal(&s[p..end], &local) {
+                if !append_bytes(&mut dst, &s[start..p]) || !append_bytes(&mut dst, &value) { return false; }
+                start = end;
+            } else if local_name(&s, p) {
+                if !append_bytes(&mut dst, &s[start..p]) || !append_bytes(&mut dst, b"x997_") { return false; }
+                start = p;
+            }
+            p = end;
+        }
+    }
+    return append_bytes(&mut dst, &s[start..s.len()]);
+}
+
+fn quantified_at(s: &[u8]) -> usize {
+    let universal: [u8; 4] = [226, 136, 128, 32];
+    let mut p: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let i: usize = find_text(&s, p, &universal);
+        if i >= s.len() { return s.len(); }
+        if local_name(&s, i + 4) { return i; }
+        p = i + 4;
+    }
+    return s.len();
+}
+
+// Parse one entire quantified formula, including its lexical scope.
+// part records name-start, name-end, body-start, body-end.
+fn split_quantifier(s: &[u8], i: usize, part: &mut [u64; 4]) -> bool {
+    if i >= s.len() || s.len() - i < 5 { return false; }
+    let name: usize = i + 4;
+    let after: usize = name_end(&s, name);
+    if after == name || !matches(&s, after, b" : Int, ") { return false; }
+    let mut stop: usize = s.len();
+    if i > 0 {
+        if s[i - 1] != 40 { return false; }
+        let e: usize = atom_end(&s, i - 1);
+        if e <= i { return false; }
+        stop = e - 1;
+    }
+    let universal: [u8; 3] = [226, 136, 128];
+    if stop <= after + 8 || find_text(&s, 0, &universal) != i
+        || find_text(&s, after, &universal) < s.len() { return false; }
+    part[0] = name as u64;
+    part[1] = after as u64;
+    part[2] = (after + 8) as u64;
+    part[3] = stop as u64;
+    return true;
+}
+
+// Accept only literal nonnegative integers or the length of an explicit
+// list of such integers. Return 65 on failure or beyond the bound.
+fn endpoint(s: &[u8]) -> usize {
+    let mut value: [u64; 1] = [0; 1];
+    if matches(&s, 0, b"(Makoto.Seq.len ([") {
+        let mut p: usize = 18;
+        let mut n: usize = 0;
+        while p < s.len() && n <= 64
+            decreases 65 - n
+        {
+            if bytes_equal(&s[p..s.len()], b"] : List Int))") { return n; }
+            if n > 0 {
+                if !matches(&s, p, b", ") { return 65; }
+                p += 2;
+            }
+            if p >= s.len() || s[p] != 40 { return 65; }
+            let end: usize = witness_unsigned(&s, p + 1, &mut value);
+            if !matches(&s, end, b" : Int)") { return 65; }
+            p = end + 7;
+            n += 1;
+        }
+        return 65;
+    }
+    if s.len() < 2 || s[0] != 40 { return 65; }
+    let end: usize = witness_unsigned(&s, 1, &mut value);
+    if end >= s.len() || !bytes_equal(&s[end..s.len()], b" : Int)") || value[0] > 64 { return 65; }
+    return value[0] as usize;
+}
+
+// Check the entire range guard, including both references to the same
+// index. Outside [lo, hi) the implication is vacuous. Inside, replace
+// the universal by the conjunction of every instance of the full body.
+fn finite(s: &[u8], i: usize, part: &[u64]) -> bool uses alloc {
+    if part.len() != 4 { return false; }
+    let name: usize = part[0] as usize;
+    let after: usize = part[1] as usize;
+    let start: usize = part[2] as usize;
+    let stop: usize = part[3] as usize;
+    if name >= after || after > start || start >= stop || stop > s.len() || i > start { return false; }
+    let le: [u8; 5] = [32, 226, 137, 164, 32];
+    let and: [u8; 5] = [32, 226, 136, 167, 32];
+    let arrow: [u8; 5] = [32, 226, 134, 146, 32];
+    if !matches(&s, start, b"((") { return false; }
+    let lower: usize = atom_end(&s, start + 2);
+    if lower <= start + 2 || !matches(&s, lower, &le) { return false; }
+    let mut p: usize = lower + 5;
+    if !matches(&s, p, &s[name..after]) { return false; }
+    p += after - name;
+    if p >= stop || s[p] != 41 || !matches(&s, p + 1, &and) { return false; }
+    p += 6;
+    if p >= stop || s[p] != 40 || !matches(&s, p + 1, &s[name..after]) { return false; }
+    p = p + 1 + (after - name);
+    if !matches(&s, p, b" < ") { return false; }
+    p += 3;
+    let upper: usize = atom_end(&s, p);
+    if upper <= p || !matches(&s, upper, b"))") || !matches(&s, upper + 2, &arrow)
+        || upper + 7 >= stop || atom_end(&s, upper + 7) != stop { return false; }
+    let lo: usize = endpoint(&s[start + 2..lower]);
+    let hi: usize = endpoint(&s[p..upper]);
+    if lo > 64 || hi > 64 { return false; }
+    let mut dst: Vec<u8> = vec_new();
+    if !append_bytes(&mut dst, &s[0..i]) { return false; }
+    // For an empty interval keep one vacuously true guarded instance.
+    // This validates the predicate syntax and never subtracts lo from
+    // a smaller hi, even when loop measures are checked on entry.
+    let mut limit: usize = hi;
+    if limit <= lo { limit = lo + 1; }
+    let mut j: usize = lo;
+    while j < limit
+        decreases limit - j
+    {
+        let mut literal: Vec<u8> = vec_new();
+        if !append_bytes(&mut literal, b"(") || !put_decimal(&mut literal, j as u64)
+            || !append_bytes(&mut literal, b" : Int)") || dst.len() > 262143
+            || !append_bytes(&mut dst, b"((")
+            || !replace(&s[start..stop], &s[name..after], &literal, &mut dst)
+            || !append_bytes(&mut dst, b")") || !append_bytes(&mut dst, &and) { return false; }
+        j += 1;
+    }
+    if !append_bytes(&mut dst, b"True") { return false; }
+    while j > lo
+        decreases j - lo
+    {
+        if !append_bytes(&mut dst, b")") { return false; }
+        j -= 1;
+    }
+    if !append_bytes(&mut dst, &s[stop..s.len()]) { return false; }
+    return establish_statement(&dst);
+}
+
+fn joined(prefix: &[u8], claim: &[u8]) -> bool uses alloc {
+    let mut dst: Vec<u8> = vec_new();
+    if !append_bytes(&mut dst, &prefix) || !append_bytes(&mut dst, &claim) { return false; }
+    return establish_statement(&dst);
+}
+
+// Add an integer case to the context with its own next hypothesis id.
+fn instance_case(prefix: &[u8], n: usize, relation: &[u8], pivot: &[u8], claim: &[u8]) -> bool uses alloc {
+    let mut dst: Vec<u8> = vec_new();
+    let arrow: [u8; 3] = [226, 134, 146];
+    if !append_bytes(&mut dst, &prefix) || !append_bytes(&mut dst, b"(h")
+        || !put_decimal(&mut dst, n as u64) || !append_bytes(&mut dst, b" : x998")
+        || !append_bytes(&mut dst, &relation) || !append_bytes(&mut dst, &pivot)
+        || !append_bytes(&mut dst, b") ") || !append_bytes(&mut dst, &arrow)
+        || !append_bytes(&mut dst, b"\n  ") || !append_bytes(&mut dst, &claim) { return false; }
+    return establish_statement(&dst);
+}
+
+// There is at most one quantified subformula in the conclusion C[forall P].
+// Proving C[P(i)] for every fresh i suffices. If forall P holds any i
+// works, otherwise take a counterexample. We may instead prove C[False]
+// outright and prove C[P(k)] at a single index k. This second route is
+// useful for a negative proposition about a span with a mismatching byte.
+fn arbitrary(s: &[u8], i: usize, part: &[u64], prefix: &[u8], n: usize, pivot: &[u8]) -> bool uses alloc {
+    if part.len() != 4 { return false; }
+    let name: usize = part[0] as usize;
+    let after: usize = part[1] as usize;
+    let start: usize = part[2] as usize;
+    let stop: usize = part[3] as usize;
+    if name >= after || after > start || start >= stop || stop > s.len() || i > start { return false; }
+    let mut claim: Vec<u8> = vec_new();
+    if !replace(&s[0..i], b"", b"", &mut claim)
+        || !replace(&s[start..stop], &s[name..after], b"x998", &mut claim)
+        || !replace(&s[stop..s.len()], b"", b"", &mut claim) { return false; }
+    if joined(&prefix, &claim) { return true; }
+    if pivot.len() == 0 || !instance_case(&prefix, n, b" = ", &pivot, &claim) { return false; }
+    if instance_case(&prefix, n, b" < ", &pivot, &claim) && instance_case(&prefix, n, b" > ", &pivot, &claim) {
+        return true;
+    }
+    let mut negative: Vec<u8> = vec_new();
+    if !replace(&s[0..i], b"", b"", &mut negative) || !append_bytes(&mut negative, b"False")
+        || !replace(&s[stop..s.len()], b"", b"", &mut negative) { return false; }
+    return joined(&prefix, &negative);
+}
+
+fn q_symbolic(s: &[u8], end: usize, fresh: bool) -> bool uses alloc {
+    if end == 0 || end >= s.len() || s[end - 1] != 44 || !matches(&s, end, b"\n  ") { return false; }
+    let mut prefix: Vec<u8> = vec_new();
+    if !replace(&s[0..end - 1], b"", b"", &mut prefix) { return false; }
+    if fresh && !append_bytes(&mut prefix, b" (x998 : Int)") { return false; }
+    if !append_bytes(&mut prefix, b",\n  ") { return false; }
+    let arrow: [u8; 7] = [32, 226, 134, 146, 10, 32, 32];
+    let mut pivot: Vec<u8> = vec_new();
+    let mut n: usize = 1;
+    let mut p: usize = end + 3;
+    while p < s.len() && matches(&s, p, b"(h")
+        decreases s.len() - p
+    {
+        let stop: usize = atom_end(&s, p);
+        if stop <= p || !matches(&s, stop, &arrow) { return false; }
+        let colon: usize = find_text(&s, p, b" : ");
+        if colon + 3 >= stop - 1 || !append_bytes(&mut prefix, &s[p..colon + 3]) { return false; }
+        let lower: usize = colon + 3;
+        let upper: usize = stop - 1;
+        let at: usize = quantified_at(&s[lower..upper]);
+        if at == upper - lower {
+            if !replace(&s[lower..upper], b"", b"", &mut prefix) { return false; }
+        } else if !fresh || at != 0 {
+            // Omitting a complete premise strengthens the goal.
+            if !append_bytes(&mut prefix, b"True") { return false; }
+        } else {
+            let mut q: [u64; 4] = [0; 4];
+            if !split_quantifier(&s[lower..upper], 0, &mut q) { return false; }
+            let i: usize = lower + q[0] as usize;
+            let j: usize = lower + q[1] as usize;
+            let body: usize = lower + q[2] as usize;
+            if i >= j || j >= body || body >= upper { return false; }
+            // A complete, unconditional universal may be specialized at
+            // the fresh index. Never instantiate only part of a premise.
+            if !replace(&s[body..upper], &s[i..j], b"x998", &mut prefix) { return false; }
+            let lt: usize = find_text(&s, body, b" < ");
+            if pivot.len() == 0 && lt + 3 < upper {
+                let v: usize = name_end(&s, lt + 3);
+                if v > lt + 3 && v <= upper && !append_bytes(&mut pivot, &s[lt + 3..v]) { return false; }
+            }
+        }
+        if !append_bytes(&mut prefix, &s[upper..stop + 7]) { return false; }
+        n += 1;
+        p = stop + 7;
+    }
+    if p >= s.len() { return false; }
+    let at: usize = quantified_at(&s[p..s.len()]);
+    if !fresh {
+        if at != s.len() - p || !replace(&s[p..s.len()], b"", b"", &mut prefix) { return false; }
+        return establish_statement(&prefix);
+    }
+    if at >= s.len() - p { return false; }
+    let mut parts: [u64; 4] = [0; 4];
+    if !split_quantifier(&s[p..s.len()], at, &mut parts) { return false; }
+    return arbitrary(&s[p..s.len()], at, &parts, &prefix, n, &pivot);
+}
+
+pub fn prove_quantified(s: &[u8], defs: &[u8]) -> bool uses alloc {
+    if s.len() == 0 || s.len() > 262143 || defs.len() > 1048576 { return false; }
+    if find_text(&s, 0, b"(MakotoPkg.") < s.len()
+        && (!matches(&defs, 0, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\n")
+            || find_text(&defs, 0, b"\nend\nend MakotoPkg\n") + 19 != defs.len()) { return false; }
+    let mut once: Vec<u8> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    if !unfold(&s, &defs, &mut once) || once.len() > 262143 || !unfold(&once, &defs, &mut text)
+        || text.len() == 0 || text.len() > 262143 || find_text(&text, 0, b"(MakotoPkg.") < text.len()
+        || find_text(&text, 0, b"x997_") < text.len() || find_text(&text, 0, b"x998") < text.len() { return false; }
+    let end: usize = find_text(&text, 0, b"\n");
+    if end < text.len() {
+        let mut last: usize = text.len();
+        while last > 0 && text[last - 1] != 10
+            decreases last
+        { last -= 1; }
+        if last == 0 || last >= text.len() { return false; }
+        let fresh: bool = quantified_at(&text[last..text.len()]) < text.len() - last;
+        return q_symbolic(&text, end, fresh);
+    }
+    let at: usize = quantified_at(&text);
+    if at == text.len() { return establish_statement(&text); }
+    let mut parts: [u64; 4] = [0; 4];
+    if !split_quantifier(&text, at, &mut parts) { return false; }
+    return finite(&text, at, &parts);
+}

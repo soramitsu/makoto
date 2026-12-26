@@ -1,0 +1,38 @@
+mod branches;
+mod witness;
+
+use branches::read_graph_packet;
+use branches::verify_graph;
+
+// The same four LF-terminated lines as replay.mkt precede the graph.
+// Expected base, goal and obligation id are independent of the witness.
+fn direct_packet(s: &[u8]) -> bool {
+    let mut lines: [u64; 4] = [0; 4];
+    let mut n: usize = 0;
+    let mut p: usize = 0;
+    while n < 4 && p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 10 {
+            lines[n] = p as u64;
+            n = n + 1;
+        }
+        p = p + 1;
+    }
+    if p > s.len() || n != 4 { return false; }
+    let base: usize = lines[0] as usize;
+    let goal: usize = lines[1] as usize;
+    let id: usize = lines[2] as usize;
+    let cert: usize = lines[3] as usize;
+    if base >= goal || goal >= id || id >= cert || cert >= p { return false; }
+    return verify_graph(&s[p..s.len()], &s[id + 1..cert], &s[0..base],
+        &s[base + 1..goal], &s[goal + 1..id]);
+}
+
+fn main() -> u8 uses io, alloc {
+    // Up to one MiB each for graph, envelope and repeated id, plus headers.
+    let mut packet: Vec<u8> = vec_new();
+    let loaded: bool = read_graph_packet(&mut packet, 4194305);
+    if loaded && direct_packet(&packet) { return 0; }
+    return 1;
+}

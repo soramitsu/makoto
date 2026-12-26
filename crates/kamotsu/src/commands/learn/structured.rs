@@ -264,9 +264,18 @@ impl Structured {
             return Err("gnn, --hops and graph widths require 1..=8 node byte slices, two u32 endpoint slices, 0..=8 edge byte slices and either a u32 root with a byte or byte-vector result, or per-node byte arrays or vectors".into());
         }
         if *structure == Structure::Fold && !fold {
+            // Scalar sequences use a shared reduction loop and an affine
+            // readout. The recursive record fitter has a different layout.
+            let f = p.func(teacher);
+            if let [arg] = f.params.as_slice() {
+                if arg.mode == makoto_core::ParamMode::Ref
+                    && matches!(f.locals[arg.local.index()].ty, Ty::Slice(_) | Ty::Vec(_))
+                {
+                    return Ok(None);
+                }
+            }
             return Err(
-                "fold requires one shared recursive record and a scalar integer, byte array, byte record or per-node vector result"
-                    .into(),
+                "fold requires one shared recursive record or scalar slice or vector".into(),
             );
         }
         let use_fold = *structure == Structure::Fold

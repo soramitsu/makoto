@@ -1,0 +1,753 @@
+// The source verifier constructs a fresh arena for each function. No word
+// in it comes from evidence. Node 0 denotes failure, never a proposition.
+// Header words 0..4 hold node count, variable count, path and claim count.
+// Words 32..1024 are reserved for the symbolic executor's local bindings.
+// Claims start at 1024, nodes at 4096. The fixed layout bounds all growth.
+// A node has tag, type, two operands, 17 signed cells and known truth at
+// word 63 (0 unknown, 1 false, 2 true). Tags 0..5 match the graph reader,
+// 6 is an affine value and 7 a unit result. Cell 0 is the constant.
+// Arithmetic is mathematical in contracts. Machine operations additionally
+// emit a source obligation before their result may flow to a later use.
+
+pub fn sa_kind(w: &[u64], id: usize) -> usize {
+    if id == 0 || id > w[0] as usize { return 0; }
+    return w[4096 + id * 64 + 1] as usize;
+}
+
+pub fn sa_truth(w: &[u64], id: usize) -> usize {
+    if sa_kind(&w, id) != 2 { return 0; }
+    return w[4096 + id * 64 + 63] as usize;
+}
+
+fn fresh_node(w: &mut [u64; 65535], tag: u64, ty: usize, x: usize, y: usize) -> usize {
+    if w[0] >= 512 { return 0; }
+    w[0] = w[0] + 1;
+    let id: usize = w[0] as usize;
+    let p: usize = 4096 + 64 * id;
+    w[p] = tag;
+    w[p + 1] = ty as u64;
+    w[p + 2] = x as u64;
+    w[p + 3] = y as u64;
+    return id;
+}
+
+pub fn sa_bit(w: &mut [u64; 65535], b: bool) -> usize {
+    let mut bit: usize = 0;
+    if b { bit = 1; }
+    let id: usize = fresh_node(&mut w, 0, 2, bit, 0);
+    if id == 0 { return 0; }
+    w[4096 + 64 * id + 63] = (bit + 1) as u64;
+    return id;
+}
+
+pub fn sa_unit(w: &mut [u64; 65535]) -> usize {
+    return fresh_node(&mut w, 7, 1, 0, 0);
+}
+
+pub fn sa_gate(w: &mut [u64; 65535], tag: u64, a: usize, b: usize) -> usize {
+    if tag < 2 || tag > 5 || sa_kind(&w, a) != 2 { return 0; }
+    if tag != 2 && sa_kind(&w, b) != 2 { return 0; }
+    let av: usize = sa_truth(&w, a);
+    let bv: usize = sa_truth(&w, b);
+    let id: usize = fresh_node(&mut w, tag, 2, a, b);
+    if id == 0 { return 0; }
+    let t: usize = 4096 + id * 64 + 63;
+    if tag == 2 {
+        if av != 0 { w[t] = (3usize - av) as u64; }
+    } else if tag == 3 {
+        if av == 1 || bv == 1 { w[t] = 1; }
+        if av == 2 && bv == 2 { w[t] = 2; }
+    } else if tag == 4 {
+        if av == 2 || bv == 2 { w[t] = 2; }
+        if av == 1 && bv == 1 { w[t] = 1; }
+    } else if av != 0 && bv != 0 {
+        if av == bv { w[t] = 2; } else { w[t] = 1; }
+    }
+    return id;
+}
+
+pub fn sa_bound(ty: usize) -> u64 {
+    if ty == 3 { return 255; }
+    if ty == 4 { return 4294967295; }
+    return 18446744073709551615u64;
+}
+
+pub fn sa_literal(w: &mut [u64; 65535], n: u64, ty: usize) -> usize {
+    if ty != 9 && (ty < 3 || ty > 6 || n > sa_bound(ty)) { return 0; }
+    let id: usize = fresh_node(&mut w, 6, ty, 0, 0);
+    if id == 0 { return 0; }
+    w[4096 + id * 64 + 5] = n;
+    if ty == 4 {
+        w[4096 + id * 64 + 56] = n;
+        w[4096 + id * 64 + 57] = 1;
+    }
+    return id;
+}
+
+// Add signed magnitudes. A 126-bit magnitude cap leaves one full bit of
+// headroom in the high limb. Hitting the cap fails the entire translation.
+fn sum_cell(w: &mut [u64; 65535], dest: usize, x: usize, y: usize, subtract: bool) -> bool {
+    let mut neg: u64 = w[x];
+    let mut lo: u64 = w[x + 1];
+    let mut hi: u64 = w[x + 2];
+    let mut other: u64 = w[y];
+    let mut low: u64 = w[y + 1];
+    let mut high: u64 = w[y + 2];
+    if subtract { other = 1u64 - other; }
+    if hi >= 4611686018427387904u64 || high >= 4611686018427387904u64 { return false; }
+    if neg == other {
+        hi += high;
+        if lo > 18446744073709551615u64 - low {
+            lo = lo - (18446744073709551615u64 - low) - 1;
+            hi += 1;
+        } else { lo += low; }
+    } else {
+        if hi < high || (hi == high && lo < low) {
+            neg = other;
+            low = lo;
+            high = hi;
+            lo = w[y + 1];
+            hi = w[y + 2];
+        }
+        hi -= high;
+        if lo < low {
+            lo = 18446744073709551615u64 - (low - lo) + 1;
+            hi -= 1;
+        } else { lo -= low; }
+    }
+    if hi >= 4611686018427387904u64 { return false; }
+    if lo == 0 && hi == 0 { neg = 0; }
+    w[dest] = neg;
+    w[dest + 1] = lo;
+    w[dest + 2] = hi;
+    return true;
+}
+
+pub fn sa_sum(w: &mut [u64; 65535], a: usize, b: usize, sub: bool, ty: usize) -> usize {
+    if sa_kind(&w, a) == 8 || sa_kind(&w, b) == 8 { return 0; }
+    let left: usize = sa_kind(&w, a);
+    let right: usize = sa_kind(&w, b);
+    if left < 3 || right < 3 || (left > 9 && left != 28 && left != 90)
+        || (right > 9 && right != 28 && right != 90) { return 0; }
+    let id: usize = fresh_node(&mut w, 6, ty, 0, 0);
+    if id == 0 { return 0; }
+    let mut j: usize = 4;
+    let end: usize = 7 + 3 * w[1] as usize;
+    while j < end
+        decreases end - j
+    {
+        let ok: bool = sum_cell(&mut w, 4096 + id * 64 + j, 4096 + a * 64 + j, 4096 + b * 64 + j, sub);
+        if !ok { return 0; }
+        j += 3;
+    }
+    return id;
+}
+
+// Non-strict integer comparison a >= b. The negation represents a < b.
+// Tagging a freshly allocated row avoids rewriting either operand.
+pub fn sa_ge(w: &mut [u64; 65535], a: usize, b: usize) -> usize {
+    let id: usize = sa_sum(&mut w, a, b, true, 9);
+    if id == 0 { return 0; }
+    let p: usize = 4096 + id * 64;
+    w[p] = 1;
+    w[p + 1] = 2;
+    let mut i: usize = 0;
+    while i < w[1] as usize
+        decreases w[1] as usize - i
+    {
+        if w[p + 8 + 3 * i] != 0 || w[p + 9 + 3 * i] != 0 { return id; }
+        i += 1;
+    }
+    if w[p + 4] == 1 { w[p + 63] = 1; }
+    else { w[p + 63] = 2; }
+    return id;
+}
+
+pub fn sa_eq(w: &mut [u64; 65535], a: usize, b: usize) -> usize {
+    if sa_kind(&w, a) == 12 {
+        if sa_kind(&w, b) != 12 { return 0; }
+        if a == b { return sa_bit(&mut w, true); }
+        if w[4096 + 64 * a + 3] == 0 && w[4096 + 64 * b + 3] == 0 {
+            return sa_same_buffer(&mut w, a, b);
+        }
+        // Distinct versions may still agree. Use an unknown proposition
+        // until extensional comparison of two symbolic buffers is needed.
+        return sa_input(&mut w, 2);
+    }
+    if sa_lanes(sa_kind(&w, a)) {
+        if sa_kind(&w, a) != sa_kind(&w, b) { return 0; }
+        let p: usize = 4096 + 64 * a;
+        let q: usize = 4096 + 64 * b;
+        let low: usize = byte_equal(&mut w, p + 2, q + 2);
+        let high: usize = byte_equal(&mut w, p + 3, q + 3);
+        return sa_gate(&mut w, 3, low, high);
+    }
+    if sa_kind(&w, a) == 46 || sa_kind(&w, a) == 68 {
+        if sa_kind(&w, b) != sa_kind(&w, a) { return 0; }
+        let x: usize = w[4096 + 64 * a + 2] as usize;
+        let y: usize = w[4096 + 64 * b + 2] as usize;
+        if x == 0 || y == 0 { return sa_bit(&mut w, x == y); }
+        let xy: usize = sa_ge(&mut w, x, y);
+        let yx: usize = sa_ge(&mut w, y, x);
+        return sa_gate(&mut w, 3, xy, yx);
+    }
+    if sa_kind(&w, a) == 2 { return sa_gate(&mut w, 5, a, b); }
+    let ab: usize = sa_ge(&mut w, a, b);
+    let ba: usize = sa_ge(&mut w, b, a);
+    return sa_gate(&mut w, 3, ab, ba);
+}
+
+// Path extension only follows parameter domains, explicit preconditions
+// or branch polarity. The assertion being proved is never a premise.
+pub fn sa_assume(w: &mut [u64; 65535], test: usize) -> bool {
+    if sa_kind(&w, test) != 2 { return false; }
+    let prior: usize = w[2] as usize;
+    if prior == 0 { w[2] = test as u64; return true; }
+    let both: usize = sa_gate(&mut w, 3, prior, test);
+    if both == 0 { return false; }
+    w[2] = both as u64;
+    return true;
+}
+
+pub fn sa_claim(w: &mut [u64; 65535], site: usize, class: u64, goal: usize) -> bool {
+    if w[3] >= 512 || sa_kind(&w, goal) != 2 { return false; }
+    let p: usize = 1024 + 4 * w[3] as usize;
+    w[p] = site as u64;
+    w[p + 1] = class;
+    w[p + 2] = w[2];
+    w[p + 3] = goal as u64;
+    w[3] = w[3] + 1;
+    return true;
+}
+
+pub fn sa_input(w: &mut [u64; 65535], ty: usize) -> usize {
+    if ty == 28 { return sa_signed_input(&mut w, true); }
+    if w[1] >= 16 || ty < 2 || ty > 6 { return 0; }
+    let mut kind: usize = ty;
+    if ty == 2 { kind = 3; }
+    let x: usize = sa_literal(&mut w, 0, kind);
+    if x == 0 { return 0; }
+    if ty == 4 {
+        let mut bit: u64 = 1;
+        let mut index: usize = 0;
+        while index < w[1] as usize
+            decreases w[1] as usize - index
+        {
+            bit += bit;
+            index += 1;
+        }
+        w[4096 + x * 64 + 55] = bit;
+    }
+    w[1] = w[1] + 1;
+    w[4096 + x * 64 + 5 + 3 * w[1] as usize] = 1;
+    let lo: usize = sa_literal(&mut w, 0, kind);
+    let mut max: u64 = sa_bound(kind);
+    if ty == 2 { max = 1; }
+    let hi: usize = sa_literal(&mut w, max, kind);
+    let lower: usize = sa_ge(&mut w, x, lo);
+    let upper: usize = sa_ge(&mut w, hi, x);
+    let lower_ok: bool = sa_assume(&mut w, lower);
+    let upper_ok: bool = sa_assume(&mut w, upper);
+    if !lower_ok || !upper_ok { return 0; }
+    if ty == 2 { return sa_ge(&mut w, x, hi); }
+    return x;
+}
+
+pub fn sa_checked(w: &mut [u64; 65535], a: usize, b: usize, sub: bool, ty: usize, site: usize) -> usize {
+    let x: usize = sa_sum(&mut w, a, b, sub, ty);
+    if x == 0 { return 0; }
+    let mut n: u64 = sa_bound(ty);
+    if sub { n = 0; }
+    let bound: usize = sa_literal(&mut w, n, ty);
+    let mut goal: usize = 0;
+    let mut class: u64 = 4;
+    if sub { goal = sa_ge(&mut w, x, bound); class = 3; }
+    else { goal = sa_ge(&mut w, bound, x); }
+    let ok: bool = sa_claim(&mut w, site, class, goal);
+    if !ok { return 0; }
+    return x;
+}
+
+// A word buffer has a length term and either concrete elements or the
+// value at one arbitrary index k. Keeping k universally quantified permits
+// pointwise induction without assuming two different cells are equal.
+// The induction language allows array reads in specifications only at k.
+// Concrete buffers store up to 16 words at offsets 6..22.
+pub fn sa_buffer(w: &mut [u64; 65535], length: usize, k: usize, value: usize) -> usize {
+    if sa_kind(&w, length) != 6 { return 0; }
+    if k != 0 && (sa_kind(&w, k) != 6 || sa_kind(&w, value) != 4) { return 0; }
+    let id: usize = fresh_node(&mut w, 8, 19, length, k);
+    if id == 0 { return 0; }
+    w[4096 + 64 * id + 4] = value as u64;
+    return id;
+}
+
+pub fn sa_arbitrary_buffer(w: &mut [u64; 65535], prior: usize) -> usize {
+    let mut length: usize = 0;
+    let mut k: usize = 0;
+    if prior == 0 {
+        length = sa_input(&mut w, 6);
+        if w[8] == 0 {
+            let index: usize = sa_input(&mut w, 6);
+            w[8] = index as u64;
+        }
+        k = w[8] as usize;
+    } else {
+        if sa_kind(&w, prior) != 19 { return 0; }
+        let p: usize = 4096 + 64 * prior;
+        length = w[p + 2] as usize;
+        k = w[p + 3] as usize;
+    }
+    if k == 0 { return 0; }
+    let value: usize = sa_input(&mut w, 4);
+    return sa_buffer(&mut w, length, k, value);
+}
+
+pub fn sa_constant(w: &[u64], x: usize) -> usize {
+    if sa_kind(&w, x) != 6 { return 17; }
+    let p: usize = 4096 + 64 * x;
+    if w[p + 4] != 0 || w[p + 5] > 16 || w[p + 6] != 0 { return 17; }
+    let mut i: usize = 7;
+    while i < 55
+        decreases 55usize - i
+    {
+        if w[p + i] != 0 { return 17; }
+        i += 1;
+    }
+    return w[p + 5] as usize;
+}
+
+pub fn sa_read(w: &mut [u64; 65535], a: usize, pos: usize, site: usize) -> usize {
+    if sa_kind(&w, a) != 19 || sa_kind(&w, pos) != 6 { return 0; }
+    let p: usize = 4096 + a * 64;
+    let length: usize = w[p + 2] as usize;
+    let beyond: usize = sa_ge(&mut w, pos, length);
+    let in_range: usize = sa_gate(&mut w, 2, beyond, 0);
+    let ok: bool = sa_claim(&mut w, site, 9, in_range);
+    if !ok { return 0; }
+    if w[p + 3] == 0 {
+        let i: usize = sa_constant(&w, pos);
+        if i >= sa_constant(&w, length) || i >= 16 { return 0; }
+        return w[p + 6 + i] as usize;
+    }
+    if w[9] != 0 {
+        if w[p + 3] != pos as u64 { return 0; }
+        return w[p + 4] as usize;
+    }
+    // Reuse the exact read only for this immutable version and index.
+    // A new buffer node is allocated on every write. Dropping this cache
+    // loses precision, but never adds a relationship between reads.
+    if w[p + 22] == pos as u64 { return w[p + 23] as usize; }
+    let v: usize = sa_input(&mut w, 4);
+    if v == 0 { return 0; }
+    w[p + 22] = pos as u64;
+    w[p + 23] = v as u64;
+    if w[p + 5] == 1 {
+        // Instantiate the checked universal ordering at (k,pos) and
+        // (pos,k). The first range follows from k <= pos < length.
+        let k: usize = w[p + 3] as usize;
+        let cell: usize = w[p + 4] as usize;
+        let le: usize = sa_ge(&mut w, pos, k);
+        let ge: usize = sa_ge(&mut w, k, pos);
+        let gt: usize = sa_gate(&mut w, 2, le, 0);
+        let lt: usize = sa_gate(&mut w, 2, ge, 0);
+        let past: usize = sa_ge(&mut w, k, length);
+        let smaller: usize = sa_ge(&mut w, v, cell);
+        let larger: usize = sa_ge(&mut w, cell, v);
+        let absent: usize = sa_gate(&mut w, 4, lt, past);
+        let left: usize = sa_gate(&mut w, 4, gt, smaller);
+        let right: usize = sa_gate(&mut w, 4, absent, larger);
+        let lower_ok: bool = sa_assume(&mut w, left);
+        let valid: bool = sa_assume(&mut w, right);
+        if !lower_ok || !valid { return 0; }
+    }
+    return v;
+}
+
+pub fn sa_write(w: &mut [u64; 65535], a: usize, pos: usize, value: usize, site: usize) -> usize {
+    if sa_kind(&w, a) != 19 || sa_kind(&w, pos) != 6 || sa_kind(&w, value) != 4 { return 0; }
+    let p: usize = 4096 + a * 64;
+    let length: usize = w[p + 2] as usize;
+    let beyond: usize = sa_ge(&mut w, pos, length);
+    let in_range: usize = sa_gate(&mut w, 2, beyond, 0);
+    let ok: bool = sa_claim(&mut w, site, 9, in_range);
+    if !ok { return 0; }
+    let k: usize = w[p + 3] as usize;
+    if k == 0 {
+        let i: usize = sa_constant(&w, pos);
+        let n: usize = sa_constant(&w, length);
+        if i >= n || n > 16 { return 0; }
+        let copy: usize = sa_buffer(&mut w, length, 0, 0);
+        if copy == 0 { return 0; }
+        let base: usize = 4096 + copy * 64 + 6;
+        let mut j: usize = 0;
+        while j < n
+            decreases n - j
+        {
+            w[base + j] = w[p + 6 + j];
+            j += 1;
+        }
+        w[base + i] = value as u64;
+        return copy;
+    }
+    let previous: usize = w[p + 4] as usize;
+    let next_value: usize = sa_input(&mut w, 4);
+    let same: usize = sa_eq(&mut w, pos, k);
+    let other: usize = sa_gate(&mut w, 2, same, 0);
+    let stored: usize = sa_eq(&mut w, next_value, value);
+    let unchanged: usize = sa_eq(&mut w, next_value, previous);
+    let hit: usize = sa_gate(&mut w, 4, other, stored);
+    let miss: usize = sa_gate(&mut w, 4, same, unchanged);
+    let on_write: bool = sa_assume(&mut w, hit);
+    let on_rest: bool = sa_assume(&mut w, miss);
+    if !on_write || !on_rest { return 0; }
+    return sa_buffer(&mut w, length, k, next_value);
+}
+
+pub fn sa_same_buffer(w: &mut [u64; 65535], a: usize, b: usize) -> usize {
+    if (sa_kind(&w, a) != 19 && sa_kind(&w, a) != 12) || sa_kind(&w, b) != sa_kind(&w, a) { return 0; }
+    let p: usize = 4096 + a * 64;
+    let q: usize = 4096 + b * 64;
+    if w[p + 3] != 0 || w[q + 3] != 0 { return 0; }
+    let n: usize = sa_constant(&w, w[p + 2] as usize);
+    let m: usize = sa_constant(&w, w[q + 2] as usize);
+    if n != m || n > 16 { return 0; }
+    let mut pred: usize = sa_bit(&mut w, true);
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let x: usize = w[p + 6 + i] as usize;
+        let y: usize = w[q + 6 + i] as usize;
+        let eq: usize = sa_eq(&mut w, x, y);
+        pred = sa_gate(&mut w, 3, pred, eq);
+        i += 1;
+    }
+    return pred;
+}
+
+// Constructor payload zero is the missing node sentinel, distinct from
+// Some(0), whose payload is the node for a machine zero.
+pub fn sa_option(w: &mut [u64; 65535], ty: usize, value: usize) -> usize {
+    if ty != 46 && ty != 68 { return 0; }
+    if value != 0 && sa_kind(&w, value) != ty - 40 { return 0; }
+    return fresh_node(&mut w, 9, ty, value, 0);
+}
+
+// Overapproximate a + (b - a) / 2 by an arbitrary point of [a,b).
+// For nonempty unsigned intervals, 0 <= floor((b-a)/2) < b-a.
+// This also proves both operations in range. Require the strict order
+// as a separate goal before adding either consequence to the path.
+pub fn sa_mid(w: &mut [u64; 65535], a: usize, b: usize, site: usize) -> usize {
+    if sa_kind(&w, a) != 6 || sa_kind(&w, b) != 6 { return 0; }
+    let bad: usize = sa_ge(&mut w, a, b);
+    let good: usize = sa_gate(&mut w, 2, bad, 0);
+    let valid: bool = sa_claim(&mut w, site, 10, good);
+    if !valid { return 0; }
+    let lo: usize = sa_constant(&w, a);
+    let hi: usize = sa_constant(&w, b);
+    if hi <= 16 && lo < hi {
+        let mid: usize = lo + (hi - lo) / 2;
+        return sa_literal(&mut w, mid as u64, 6);
+    }
+    let x: usize = sa_input(&mut w, 6);
+    let lower: usize = sa_ge(&mut w, x, a);
+    let upper: usize = sa_ge(&mut w, x, b);
+    let below: usize = sa_gate(&mut w, 2, upper, 0);
+    let l: bool = sa_assume(&mut w, lower);
+    let r: bool = sa_assume(&mut w, below);
+    if !l || !r { return 0; }
+    return x;
+}
+
+// A word expression made only of XOR, constants and input words is a
+// parity set of input columns plus a 32-bit mask. The XOR identities hold
+// per bit. Equal normal forms reuse the exact same affine node. Distinct
+// forms are unrelated for arithmetic reasoning, even when they share bits.
+pub fn sa_xor(w: &mut [u64; 65535], a: usize, b: usize) -> usize {
+    if sa_kind(&w, a) != 4 || sa_kind(&w, b) != 4 { return 0; }
+    let p: usize = 4096 + 64 * a;
+    let q: usize = 4096 + 64 * b;
+    if w[p + 57] == 0 || w[q + 57] == 0 { return 0; }
+    let atoms: u64 = w[p + 55] ^ w[q + 55];
+    let mask: u64 = w[p + 56] ^ w[q + 56];
+    if atoms == 0 { return sa_literal(&mut w, mask, 4); }
+    let mut j: usize = w[0] as usize;
+    while j > 0
+        decreases j
+    {
+        let base: usize = 4096 + 64 * j;
+        if w[base + 1] == 4 && w[base + 57] == 1 && w[base + 55] == atoms && w[base + 56] == mask {
+            return j;
+        }
+        j -= 1;
+    }
+    let result_node: usize = sa_input(&mut w, 4);
+    if result_node == 0 { return 0; }
+    let start: usize = 4096 + 64 * result_node;
+    w[start + 55] = atoms;
+    w[start + 56] = mask;
+    return result_node;
+}
+
+// Byte pairs represent either an array, a word, a bounded mathematical
+// integer, or a two-element mathematical sequence. Their component nodes
+// are bytes. Keep them out of scalar arithmetic until explicitly widened.
+pub fn sa_lanes(ty: usize) -> bool {
+    return ty == 8 || ty == 27 || ty == 29 || ty == 30;
+}
+
+fn byte_equal(w: &mut [u64; 65535], p: usize, q: usize) -> usize {
+    let a: usize = w[p] as usize;
+    let b: usize = w[q] as usize;
+    let ab: usize = sa_ge(&mut w, a, b);
+    let ba: usize = sa_ge(&mut w, b, a);
+    return sa_gate(&mut w, 3, ab, ba);
+}
+
+pub fn sa_pair(w: &mut [u64; 65535], ty: usize, lo: usize, hi: usize) -> usize {
+    if !sa_lanes(ty) || sa_kind(&w, lo) != 3 || sa_kind(&w, hi) != 3 { return 0; }
+    return fresh_node(&mut w, 10, ty, lo, hi);
+}
+
+pub fn sa_low(w: &[u64], x: usize) -> usize {
+    if !sa_lanes(sa_kind(&w, x)) { return 0; }
+    return w[4096 + x * 64 + 2] as usize;
+}
+
+pub fn sa_high(w: &[u64], x: usize) -> usize {
+    if !sa_lanes(sa_kind(&w, x)) { return 0; }
+    return w[4096 + x * 64 + 3] as usize;
+}
+
+pub fn sa_pair_input(w: &mut [u64; 65535], ty: usize, narrow: bool) -> usize {
+    let lo: usize = sa_input(&mut w, 3);
+    let mut hi: usize = 0;
+    if narrow { hi = sa_literal(&mut w, 0, 3); }
+    else { hi = sa_input(&mut w, 3); }
+    return sa_pair(&mut w, ty, lo, hi);
+}
+
+pub fn sa_pair_number(w: &mut [u64; 65535], ty: usize, n: u64) -> usize {
+    if n > 65535 || (ty != 27 && ty != 29) { return 0; }
+    let lo: usize = sa_literal(&mut w, n % 256, 3);
+    let hi: usize = sa_literal(&mut w, n / 256, 3);
+    return sa_pair(&mut w, ty, lo, hi);
+}
+
+pub fn sa_zero_byte(w: &[u64], x: usize) -> bool {
+    if sa_kind(&w, x) != 3 { return false; }
+    let start: usize = 4096 + x * 64;
+    let mut i: usize = 4;
+    while i < 55
+        decreases 55usize - i
+    {
+        if w[start + i] != 0 { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn sa_extend(w: &mut [u64; 65535], ty: usize, b: usize) -> usize {
+    if ty != 27 && ty != 29 { return 0; }
+    let zero: usize = sa_literal(&mut w, 0, 3);
+    return sa_pair(&mut w, ty, b, zero);
+}
+
+pub fn sa_widen(w: &mut [u64; 65535], x: usize) -> usize {
+    if sa_kind(&w, x) != 27 { return 0; }
+    let lo: usize = sa_low(&w, x);
+    let mut scaled: usize = sa_high(&w, x);
+    let mut k: usize = 8;
+    while k > 0
+        decreases k
+    {
+        scaled = sa_sum(&mut w, scaled, scaled, false, 5);
+        if scaled == 0 { return 0; }
+        k -= 1;
+    }
+    return sa_sum(&mut w, scaled, lo, false, 5);
+}
+
+// Addition and bitwise OR agree when their nonzero byte positions are
+// disjoint. Refuse any carry or overlap outside this exact rule.
+pub fn sa_merge(w: &mut [u64; 65535], x: usize, y: usize) -> usize {
+    let ty: usize = sa_kind(&w, x);
+    if (ty != 27 && ty != 29) || sa_kind(&w, y) != ty { return 0; }
+    let mut lo: usize = sa_low(&w, x);
+    let mut hi: usize = sa_high(&w, y);
+    let other_lo: usize = sa_low(&w, y);
+    let other_hi: usize = sa_high(&w, x);
+    if sa_zero_byte(&w, lo) { lo = other_lo; }
+    else if !sa_zero_byte(&w, other_lo) { return 0; }
+    if sa_zero_byte(&w, hi) { hi = other_hi; }
+    else if !sa_zero_byte(&w, other_hi) { return 0; }
+    return sa_pair(&mut w, ty, lo, hi);
+}
+
+// Type 90 is an unbounded signed mathematical term. Type 28 is an i32.
+// A signed term never shares the unsigned byte-pair representation.
+pub fn sa_signed(w: &mut [u64; 65535], size: u64, negative: bool, ty: usize) -> usize {
+    if ty != 28 && ty != 90 { return 0; }
+    if ty == 28 && (size > 2147483648 || (size == 2147483648 && !negative)) { return 0; }
+    let id: usize = fresh_node(&mut w, 6, ty, 0, 0);
+    if id == 0 { return 0; }
+    let p: usize = 4096 + 64 * id;
+    if negative && size != 0 { w[p + 4] = 1; }
+    w[p + 5] = size;
+    return id;
+}
+
+pub fn sa_signed_input(w: &mut [u64; 65535], machine: bool) -> usize {
+    if w[1] >= 16 { return 0; }
+    let mut ty: usize = 90;
+    if machine { ty = 28; }
+    let x: usize = sa_signed(&mut w, 0, false, ty);
+    if x == 0 { return 0; }
+    w[1] = w[1] + 1;
+    w[4096 + 64 * x + 5 + 3 * w[1] as usize] = 1;
+    if machine {
+        let lo: usize = sa_signed(&mut w, 2147483648, true, 28);
+        let hi: usize = sa_signed(&mut w, 2147483647, false, 28);
+        let lower: usize = sa_ge(&mut w, x, lo);
+        let upper: usize = sa_ge(&mut w, hi, x);
+        if !sa_assume(&mut w, lower) || !sa_assume(&mut w, upper) { return 0; }
+    }
+    return x;
+}
+
+// An immutable u64 array version has a length at 2, and either a
+// concrete table (6..21) or a symbolic base with a read cache (28..59).
+// Updates point to the preceding version at 24 and record the exact
+// index, old value and new value at 25..27. Total sums are mathematical.
+pub fn sa_words(w: &mut [u64; 65535], length: usize, arbitrary: bool) -> usize {
+    if sa_kind(&w, length) != 6 { return 0; }
+    let mut symbolic: usize = 0;
+    if arbitrary {
+        symbolic = 1;
+        if w[8] == 0 {
+            let k: usize = sa_input(&mut w, 6);
+            if k == 0 { return 0; }
+            w[8] = k as u64;
+        }
+    }
+    return fresh_node(&mut w, 8, 12, length, symbolic);
+}
+
+pub fn sa_word_access(w: &mut [u64; 65535], id: usize, pos: usize, site: usize) -> usize {
+    if sa_kind(&w, id) != 12 || sa_kind(&w, pos) != 6 { return 0; }
+    let p: usize = 4096 + 64 * id;
+    let length: usize = w[p + 2] as usize;
+    let beyond: usize = sa_ge(&mut w, pos, length);
+    let in_range: usize = sa_gate(&mut w, 2, beyond, 0);
+    if !sa_claim(&mut w, site, 9, in_range) { return 0; }
+    if w[p + 3] == 0 {
+        let i: usize = sa_constant(&w, pos);
+        if i >= 16 || i >= sa_constant(&w, length) { return 0; }
+        return w[p + 6 + i] as usize;
+    }
+    let mut base: usize = p;
+    while w[base + 24] != 0
+        decreases base
+    {
+        let index: usize = w[base + 25] as usize;
+        if index == pos { return w[base + 27] as usize; }
+        // A different expression can denote the same index. An actual
+        // disequality proof is required before reading through a write.
+        let eq: usize = sa_eq(&mut w, index, pos);
+        let apart: usize = sa_gate(&mut w, 2, eq, 0);
+        if !sa_claim(&mut w, site, 14, apart) { return 0; }
+        let prior: usize = 4096 + 64 * w[base + 24] as usize;
+        if prior >= base { return 0; }
+        base = prior;
+    }
+    let mut j: usize = 28;
+    while j < 60
+        decreases 60 - j
+    {
+        if w[base + j] == pos as u64 { return w[base + j + 1] as usize; }
+        if w[base + j] == 0 {
+            let value: usize = sa_input(&mut w, 5);
+            if value == 0 { return 0; }
+            w[base + j] = pos as u64;
+            w[base + j + 1] = value as u64;
+            return value;
+        }
+        j += 2;
+    }
+    return 0;
+}
+
+pub fn sa_word_change(w: &mut [u64; 65535], prior: usize, pos: usize, amount: usize, sub: bool, site: usize) -> usize {
+    let old_value: usize = sa_word_access(&mut w, prior, pos, site);
+    if sa_kind(&w, old_value) != 5 || sa_kind(&w, amount) != 5 { return 0; }
+    let value: usize = sa_checked(&mut w, old_value, amount, sub, 5, site);
+    if value == 0 { return 0; }
+    let p: usize = 4096 + 64 * prior;
+    let length: usize = w[p + 2] as usize;
+    let symbolic: bool = w[p + 3] != 0;
+    let id: usize = sa_words(&mut w, length, symbolic);
+    if id == 0 { return 0; }
+    let q: usize = 4096 + 64 * id;
+    if !symbolic {
+        let i: usize = sa_constant(&w, pos);
+        let n: usize = sa_constant(&w, length);
+        if n > 16 || i >= n { return 0; }
+        let mut j: usize = 0;
+        while j < n
+            decreases n - j
+        {
+            w[q + 6 + j] = w[p + 6 + j];
+            j += 1;
+        }
+        w[q + 6 + i] = value as u64;
+    }
+    w[q + 24] = prior as u64;
+    w[q + 25] = pos as u64;
+    w[q + 26] = old_value as u64;
+    w[q + 27] = value as u64;
+    return id;
+}
+
+// An update can only use the prefix-sum induction after a checked call
+// with exactly this snapshot, index and replacement. For a concrete
+// sequence, also compute the literal sum independently.
+pub fn sa_total(w: &mut [u64; 65535], id: usize) -> usize {
+    if sa_kind(&w, id) != 12 { return 0; }
+    let p: usize = 4096 + 64 * id;
+    if w[p + 3] == 0 {
+        let n: usize = sa_constant(&w, w[p + 2] as usize);
+        let mut total: usize = sa_signed(&mut w, 0, false, 90);
+        if n > 16 { return 0; }
+        let mut j: usize = 0;
+        while j < n
+            decreases n - j
+        {
+            let x: usize = w[p + 6 + j] as usize;
+            total = sa_sum(&mut w, total, x, false, 90);
+            j += 1;
+        }
+        return total;
+    }
+    let mut node: usize = p;
+    let mut delta: usize = sa_signed(&mut w, 0, false, 90);
+    while w[node + 24] != 0
+        decreases node
+    {
+        if w[node + 62] != 1 { return 0; }
+        let old_value: usize = w[node + 26] as usize;
+        let value: usize = w[node + 27] as usize;
+        delta = sa_sum(&mut w, delta, old_value, true, 90);
+        delta = sa_sum(&mut w, delta, value, false, 90);
+        let parent: usize = 4096 + 64 * w[node + 24] as usize;
+        if parent >= node { return 0; }
+        node = parent;
+    }
+    if w[node + 60] == 0 {
+        let fresh: usize = sa_signed_input(&mut w, false);
+        if fresh == 0 { return 0; }
+        w[node + 60] = fresh as u64;
+    }
+    let base: usize = w[node + 60] as usize;
+    return sa_sum(&mut w, base, delta, false, 90);
+}

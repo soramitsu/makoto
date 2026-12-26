@@ -1,6 +1,9 @@
 //! Axis-aligned regression trees with integer sufficient statistics.
 use crate::Sample;
 
+mod bounded;
+pub(crate) use bounded::fit as bounded;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tree {
     Leaf(i64),
@@ -13,6 +16,14 @@ pub enum Tree {
 }
 
 impl Tree {
+    /// Maximum number of split tests on a root-to-leaf path. A leaf has depth zero.
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Split { left, right, .. } => 1 + left.depth().max(right.depth()),
+        }
+    }
+
     pub(crate) fn predict(&self, x: &[i64]) -> Option<i64> {
         self.evaluate(|i| x.get(i).copied())
     }
@@ -42,7 +53,7 @@ impl Tree {
 // Minimizing within-child squared error is equivalent to maximizing
 // sum(left)^2/n_left + sum(right)^2/n_right. Break ties toward balanced
 // children. Even a zero-gain split can reveal interactions such as XOR.
-fn partition(rows: &mut [&Sample]) -> Option<(usize, i64, usize)> {
+pub(crate) fn partition(rows: &mut [&Sample]) -> Option<(usize, i64, usize)> {
     let n = rows.len();
     let total: i128 = rows.iter().map(|s| s.y as i128).sum();
     let mut best = None;

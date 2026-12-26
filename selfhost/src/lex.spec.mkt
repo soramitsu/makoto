@@ -1,0 +1,147 @@
+// The public scanner uses byte offsets. The token and cursor contracts
+// below specify safe offsets even for callers inspecting incomplete input.
+
+/// Read a byte, using zero for lookahead beyond the end.
+pub fn ch(s: &[u8], pos: usize) -> u8
+    ensures pos < s.len() ==> result == s[pos]
+    ensures pos >= s.len() ==> result == 0;
+
+example ch(b"a", 0) admits 97;
+example ch(b"a", 1) forbids 97;
+
+pub fn digit(c: u8) -> bool
+    ensures result == (48 <= c && c <= 57);
+
+example digit(48) admits true;
+example digit(58) forbids true;
+
+/// Decimal and hexadecimal digits have their numeric value. Other bytes
+/// have the sentinel value 16.
+pub fn digit_value(c: u8) -> u8
+    ensures result == (if 48 <= c && c <= 57 { c - 48 }
+        else if 65 <= c && c <= 70 { c - 55 }
+        else if 97 <= c && c <= 102 { c - 87 }
+        else { 16 });
+
+example digit_value(70) admits 15;
+example digit_value(97) admits 10;
+example digit_value(103) forbids 0;
+
+/// Skip whitespace and comments without walking past the end.
+pub fn skip(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+    ensures start <= s.len() ==> start <= result
+    ensures start >= s.len() ==> result == s.len();
+
+example skip(b" /* */x", 0) admits 6;
+example skip(b"  x", 2) forbids 1;
+
+/// Move over a lowercase 0x, 0o or 0b prefix when present.
+pub fn number_start(s: &[u8], p: usize) -> usize
+    ensures result == (if p + 1 < s.len() && s[p] == 48 && (s[p + 1] == 120 || s[p + 1] == 98 || s[p + 1] == 111) { p + 2 } else { p as int })
+    ensures p <= result && (result == p || result <= s.len());
+
+example number_start(b"0xff", 0) admits 2;
+example number_start(b"0o17", 0) admits 2;
+example number_start(b"0b11", 0) admits 2;
+example number_start(b"19", 0) forbids 2;
+
+/// Scan digits without consuming the type suffix. A start outside the
+/// input is preserved, as is the start of a malformed radix prefix.
+pub fn number_end(s: &[u8], start: usize) -> usize
+    ensures start <= result && (result == start || result <= s.len());
+
+example number_end(b"0x2au8", 0) admits 4;
+example number_end(b"0b101u32", 0) admits 5;
+example number_end(b"0b2", 0) admits 0;
+example number_end(b"0o7_5_5u16", 0) admits 7;
+example number_end(b"67_108_864", 0) admits 10;
+example number_end(b"1__1", 0) admits 0;
+example number_end(b"0b1_", 0) admits 0;
+example number_end(b"123", 1) forbids 0;
+
+pub fn literal_next(s: &[u8], p: usize) -> usize
+    ensures result == 0 || p < result
+    ensures result <= s.len()
+    ensures result > p ==> result - p == 1 || result - p == 2 || result - p == 4;
+
+pub fn literal_byte(s: &[u8], p: usize) -> u8
+    ensures p >= s.len() ==> result == 0
+    ensures p < s.len() && s[p] != 92 ==> result == s[p];
+
+example literal_next(b"\\x80f", 0) admits 4;
+example literal_next(b"\\x80", 0) forbids 3;
+example literal_next(b"\\x1", 0) admits 0;
+example literal_byte(b"\\x80f", 0) admits 128;
+example literal_byte(b"\\xFf", 0) admits 255;
+example literal_byte(b"Z", 0) forbids 0;
+example literal_byte(b"\\07", 0) admits 0;
+
+fn lex_scalar(s: &[u8], p: usize) -> usize
+    ensures result == 0 || p < result
+    ensures result <= s.len();
+
+fn lex_string(s: &[u8], pos: usize, bytes: bool) -> usize
+    ensures result == 0 || pos < result
+    ensures result <= s.len();
+fn lex_suffix(s: &[u8], pos: usize) -> usize
+    ensures pos <= s.len() ==> result == 0 || pos <= result
+    ensures result <= s.len();
+fn lex_number(s: &[u8], start: usize) -> usize
+    ensures start < s.len() && 48 <= s[start] && s[start] <= 57 ==> result == 0 || start < result
+    ensures result <= s.len();
+fn lex_operator(s: &[u8], start: usize) -> usize
+    ensures start < s.len() ==> result == 0 || start < result
+    ensures result <= s.len();
+
+/// Return a token end, zero on lexical error and the length at EOF.
+pub fn end(s: &[u8], start: usize) -> usize
+    ensures start < s.len() ==> result == 0 || start < result
+    ensures result <= s.len()
+    ensures start >= s.len() ==> result == s.len();
+
+example end(b"abc()", 0) admits 3;
+example end(b"abc", 3) forbids 0;
+
+/// Consume the token and any following trivia.
+pub fn next(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+    ensures start >= s.len() ==> result == s.len();
+
+example next(b"fn  f", 0) admits 4;
+example next(b"x", 1) forbids 0;
+
+fn lex_equal(x: &[u8], y: &[u8]) -> bool
+    ensures result ==> x.len() == y.len();
+
+/// A successful match has a nonempty word in the remaining input.
+pub fn at(s: &[u8], start: usize, word: &[u8]) -> bool
+    ensures result ==> start < s.len() && 0 < word.len() && start + word.len() <= s.len() && s[start] == word[0];
+
+example at(b"let x", 0, b"let") admits true;
+example at(b"if", 0, b"iff") forbids true;
+
+pub fn same_token(s: &[u8], a: usize, b: usize) -> bool
+    ensures result ==> a < s.len() && b < s.len() && s[a] == s[b];
+
+example same_token(b"x x", 0, 2) admits true;
+example same_token(b"x", 0, 1) forbids true;
+
+fn lex_letter(c: u8) -> bool
+    ensures result ==> c == 95 || (65 <= c && c <= 90) || (97 <= c && c <= 122);
+
+pub fn ident(s: &[u8], start: usize) -> bool
+    ensures result ==> start < s.len() && (s[start] == 95 || (65 <= s[start] && s[start] <= 90) || (97 <= s[start] && s[start] <= 122));
+
+example ident(b"foo2", 0) admits true;
+example ident(b"9foo", 0) forbids true;
+
+/// Empty input is lexically valid. NUL cannot start or end a valid source.
+/// The parser separately checks whether a token stream forms a program.
+pub fn valid_source(s: &[u8]) -> bool
+    ensures s.len() == 0 ==> result
+    ensures result && s.len() > 0 ==> s[0] != 0 && s[s.len() - 1] != 0;
+
+example valid_source(b"fn f() {}") admits true;
+example valid_source(b"") forbids false;
+example valid_source([47, 47, 32, 0]) forbids true;

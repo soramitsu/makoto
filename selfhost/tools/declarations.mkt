@@ -1,0 +1,1441 @@
+use examples::out_byte;
+use examples::out_text;
+use examples::ex_int;
+use examples::ex_max;
+use examples::ex_list;
+use examples::ex_kind;
+use examples::ex_rank;
+use examples::ex_operator;
+use examples::rendered;
+use examples::symbolic;
+use files::append_bytes;
+use files::put_decimal;
+use files::bytes_equal;
+use lex::at;
+use lex::ch;
+use lex::digit;
+use lex::end;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use lex::skip;
+use lex::valid_source;
+use number::number_value;
+use number::number_type;
+use tokens::opener;
+use tokens::closing;
+
+// A flat record of usize fields. The checked source and the specification
+// table identify one unambiguous type. Unsupported nested types are refused.
+pub fn der_record(s: &[u8]) -> usize {
+    let mut name: usize = s.len();
+    let mut p: usize = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b"struct") {
+            if name < s.len() { return s.len(); }
+            name = next(&s, p);
+        }
+        p = next(&s, p);
+    }
+    return name;
+}
+
+fn record_type(s: &[u8], name: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut owner: usize = s.len();
+    let mut p: usize = skip(&s, 0);
+    while p < name
+        decreases name - p
+    {
+        if at(&s, p, b"mod") { owner = next(&s, p); }
+        p = next(&s, p);
+    }
+    return owner < name && name < s.len() && ident(&s, owner) && ident(&s, name)
+        && append_bytes(&mut dst, b"MakotoPkg.m_") && append_bytes(&mut dst, &s[owner..end(&s, owner)])
+        && append_bytes(&mut dst, b".T_") && append_bytes(&mut dst, &s[name..end(&s, name)]);
+}
+
+pub fn der_field(s: &[u8], value: &[u8], field: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let literal: bool = value.len() > 0 && value[0] == 40;
+    return ident(&s, field) && (!literal || out_byte(&mut dst, 40))
+        && append_bytes(&mut dst, &value) && append_bytes(&mut dst, b".f_")
+        && append_bytes(&mut dst, &s[field..end(&s, field)]) && (!literal || out_byte(&mut dst, 41));
+}
+
+pub fn der_record_var(s: &[u8], value: &[u8], vars: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
+    let name: usize = der_record(&s);
+    return append_bytes(&mut vars, b" (") && append_bytes(&mut vars, &value) && append_bytes(&mut vars, b" : ")
+        && record_type(&s, name, &mut vars) && out_byte(&mut vars, 41)
+        && der_fields(&s, &value, &mut dst);
+}
+
+pub fn der_fields(s: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let name: usize = der_record(&s);
+    let open: usize = next(&s, name);
+    let limit: usize = closing(&s, open);
+    let mut p: usize = next(&s, open);
+    if p >= limit || !at(&s, open, b"{") || limit >= s.len() { return false; }
+    let mut n: usize = 0;
+    while p < limit
+        decreases limit - p
+    {
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let colon: usize = next(&s, p);
+        let ty: usize = next(&s, colon);
+        let comma: usize = next(&s, ty);
+        let mut projection: Vec<u8> = vec_new();
+        if !at(&s, colon, b":") || !at(&s, ty, b"usize") || !at(&s, comma, b",")
+            || !der_field(&s, &value, p, &mut projection) { return false; }
+        p = next(&s, comma);
+        if n > 0 && !out_text(&mut dst, b") & (") { return false; }
+        if p < limit && !out_byte(&mut dst, 40) { return false; }
+        if !der_bound(5, &projection, &mut dst) { return false; }
+        n += 1;
+    }
+    while n > 1
+        decreases n
+    {
+        if !out_byte(&mut dst, 41) { return false; }
+        n -= 1;
+    }
+    return p == limit;
+}
+
+pub fn der_record_literal(s: &[u8], first: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    let name: usize = der_record(&s);
+    let open: usize = next(&s, first);
+    let stop: usize = closing(&s, open);
+    let mut p: usize = next(&s, open);
+    let mut f: usize = next(&s, next(&s, name));
+    if name >= s.len() || !same_token(&s, first, name) || !at(&s, open, b"{") || stop >= s.len()
+        || p >= stop || !append_bytes(&mut dst, b"({ ") { return 0; }
+    while p < stop
+        decreases stop - p
+    {
+        if at(&s, f, b"pub") { f = next(&s, f); }
+        let colon: usize = next(&s, p);
+        let item: usize = next(&s, colon);
+        let comma: usize = next(&s, item);
+        let decl: usize = next(&s, next(&s, f));
+        if !ident(&s, p) || !same_token(&s, p, f) || !at(&s, colon, b":") || number_type(&s, item) == 0
+            || !at(&s, decl, b"usize") || !append_bytes(&mut dst, b"f_") || !append_bytes(&mut dst, &s[p..end(&s, p)])
+            || !append_bytes(&mut dst, b" := ") || !ex_int(&mut dst, number_value(&s, item)) { return 0; }
+        f = next(&s, next(&s, decl));
+        p = comma;
+        if p < stop {
+            if !at(&s, p, b",") || !append_bytes(&mut dst, b", ") { return 0; }
+            p = next(&s, p);
+        }
+    }
+    if p != stop || !at(&s, f, b"}") || !append_bytes(&mut dst, b" } : ")
+        || !record_type(&s, name, &mut dst) || !out_byte(&mut dst, 41) { return 0; }
+    return next(&s, stop);
+}
+
+// Scalar records are numbered by source position in a single module.
+// No external type names or field paths are accepted in this grammar.
+pub fn shape_kind(s: &[u8], name: usize) -> u64 {
+    let first: u8 = ch(&s, name);
+    if first < 65 || first > 90 || !ident(&s, name) { return 0; }
+    let mut p: usize = skip(&s, 0);
+    let mut tag: u64 = 32;
+    while p < s.len() && tag < 128
+        decreases s.len() - p
+    {
+        if at(&s, p, b"struct") {
+            if same_token(&s, name, next(&s, p)) { return tag; }
+            tag += 1;
+        }
+        p = next(&s, p);
+    }
+    return 0;
+}
+
+pub fn shape_name(s: &[u8], ty: u64) -> usize {
+    let mut p: usize = skip(&s, 0);
+    let mut tag: u64 = 32;
+    while p < s.len() && tag < 128
+        decreases s.len() - p
+    {
+        if at(&s, p, b"struct") {
+            if ty == tag { return next(&s, p); }
+            tag += 1;
+        }
+        p = next(&s, p);
+    }
+    return s.len();
+}
+
+pub fn shape_label(s: &[u8], name: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let owner: usize = model_owner(&s);
+    return owner < s.len() && name < s.len() && append_bytes(&mut dst, b"MakotoPkg.m_")
+        && append_bytes(&mut dst, &s[owner..end(&s, owner)]) && append_bytes(&mut dst, b".T_")
+        && append_bytes(&mut dst, &s[name..end(&s, name)]);
+}
+
+pub fn shape_type(s: &[u8], first: usize) -> u64 {
+    if at(&s, first, b"u16") { return 23; }
+    if at(&s, first, b"i32") { return 24; }
+    let ty: u64 = ex_kind(&s, first);
+    if ty >= 2 && ty <= 5 { return ty; }
+    return 0;
+}
+
+pub fn shape_field(s: &[u8], ty: u64, field: usize) -> u64 {
+    let name: usize = shape_name(&s, ty);
+    let open: usize = next(&s, name);
+    let last: usize = closing(&s, open);
+    let mut p: usize = next(&s, open);
+    while p < last
+        decreases last - p
+    {
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let colon: usize = next(&s, p);
+        let kind: usize = next(&s, colon);
+        let comma: usize = next(&s, kind);
+        if !at(&s, colon, b":") || !at(&s, comma, b",") { return 0; }
+        if same_token(&s, p, field) { return shape_type(&s, kind); }
+        p = next(&s, comma);
+    }
+    return 0;
+}
+
+pub fn shape_var(s: &[u8], ty: u64, value: &[u8], vars: &mut Vec<u8>) -> bool uses alloc {
+    if ty < 32 || ty >= 128 { return der_variable(ty, &value, &mut vars); }
+    return append_bytes(&mut vars, b" (") && append_bytes(&mut vars, &value) && append_bytes(&mut vars, b" : ")
+        && shape_label(&s, shape_name(&s, ty), &mut vars) && out_byte(&mut vars, 41);
+}
+
+pub fn shape_bound(s: &[u8], ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if ty < 32 || ty >= 128 { return der_bound(ty, &value, &mut dst); }
+    let open: usize = next(&s, shape_name(&s, ty));
+    let last: usize = closing(&s, open);
+    let mut p: usize = next(&s, open);
+    let mut n: usize = 0;
+    let mut fields: [u64; 16] = [0; 16];
+    while p < last
+        decreases last - p
+    {
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let kind: usize = next(&s, next(&s, p));
+        let elem: u64 = shape_type(&s, kind);
+        if elem == 0 || n >= 16 { return false; }
+        if elem != 2 { fields[n] = p as u64; n += 1; }
+        p = next(&s, next(&s, kind));
+    }
+    if n == 0 { return false; }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let field: usize = fields[i] as usize;
+        let elem: u64 = shape_type(&s, next(&s, next(&s, field)));
+        let mut projection: Vec<u8> = vec_new();
+        if !der_field(&s, &value, field, &mut projection)
+            || (i > 0 && !out_text(&mut dst, b") & ("))
+            || (i + 1 < n && !out_byte(&mut dst, 40))
+            || !der_bound(elem, &projection, &mut dst) { return false; }
+        i += 1;
+    }
+    while i > 1
+        decreases i
+    {
+        if !out_byte(&mut dst, 41) { return false; }
+        i -= 1;
+    }
+    return true;
+}
+
+pub fn shape_const(s: &[u8], name: usize) -> usize {
+    let pos: usize = model_find(&s, name, b"const");
+    let annotation: usize = next(&s, next(&s, pos));
+    let eq: usize = next(&s, annotation);
+    let value: usize = next(&s, eq);
+    if !at(&s, eq, b"=") || !same_token(&s, annotation, value) || !at(&s, next(&s, value), b"{") { return s.len(); }
+    return value;
+}
+
+pub fn shape_literal(s: &[u8], ty: u64, first: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    let name: usize = shape_name(&s, ty);
+    let open: usize = next(&s, first);
+    let last: usize = closing(&s, open);
+    let mut f: usize = next(&s, next(&s, name));
+    let mut p: usize = next(&s, open);
+    if !same_token(&s, first, name) || !at(&s, open, b"{") || last >= s.len() || !append_bytes(&mut dst, b"({ ") { return 0; }
+    while p < last
+        decreases last - p
+    {
+        if at(&s, f, b"pub") { f = next(&s, f); }
+        let kind: usize = next(&s, next(&s, f));
+        let field: u64 = shape_type(&s, kind);
+        let colon: usize = next(&s, p);
+        let item: usize = next(&s, colon);
+        if field == 0 || !at(&s, colon, b":") || !same_token(&s, p, f)
+            || !append_bytes(&mut dst, b"f_") || !append_bytes(&mut dst, &s[f..end(&s, f)]) || !append_bytes(&mut dst, b" := ") { return 0; }
+        if field == 2 {
+            if (!at(&s, item, b"true") && !at(&s, item, b"false")) || !append_bytes(&mut dst, &s[item..end(&s, item)]) { return 0; }
+        } else if number_type(&s, item) == 0 || !ex_int(&mut dst, number_value(&s, item)) { return 0; }
+        f = next(&s, next(&s, kind));
+        p = next(&s, item);
+        if p < last {
+            if !at(&s, p, b",") || !append_bytes(&mut dst, b", ") { return 0; }
+            p = next(&s, p);
+        }
+    }
+    if p != last || !at(&s, f, b"}") || !append_bytes(&mut dst, b" } : ") || !shape_label(&s, name, &mut dst)
+        || !out_byte(&mut dst, 41) { return 0; }
+    return next(&s, last);
+}
+
+// The fixed-array encoding carries the declared length, the original
+// scalar kind and whether a parameter represents an exclusive loan.
+pub fn der_kind(s: &[u8], p: usize) -> u64 {
+    let mut open: usize = p;
+    let mut loan: u64 = 0;
+    if at(&s, p, b"&") {
+        open = next(&s, p);
+        if at(&s, open, b"mut") {
+            open = next(&s, open);
+            loan = 8;
+        }
+    }
+    if at(&s, open, b"Option") && at(&s, next(&s, open), b"<") {
+        let elem: usize = next(&s, next(&s, open));
+        if at(&s, elem, b"usize") && at(&s, next(&s, elem), b">") { return 21; }
+        return 0;
+    }
+    if open != p && loan == 0 && ident(&s, open) && !at(&s, open, b"Vec") {
+        let rec: usize = der_record(&s);
+        if rec < s.len() && same_token(&s, rec, open) { return 22; }
+    }
+    if at(&s, open, b"[") {
+        let ty: usize = next(&s, open);
+        let semi: usize = next(&s, ty);
+        if loan != 0 && at(&s, ty, b"u8") && at(&s, semi, b"]") { return 19; }
+        if at(&s, semi, b";") {
+            let count: usize = next(&s, semi);
+            if number_type(&s, count) != 9 || !at(&s, next(&s, count), b"]") { return 0; }
+            let n: u64 = number_value(&s, count);
+            let k: u64 = ex_kind(&s, ty);
+            if n == 0 || n > 65535 || k < 3 || k > 5 { return 0; }
+            return 128 + n * 16 + loan + k;
+        }
+    }
+    if at(&s, open, b"Vec") && at(&s, next(&s, open), b"<") {
+        let elem: usize = next(&s, next(&s, open));
+        if !at(&s, elem, b"u8") || !at(&s, next(&s, elem), b">") { return 0; }
+        if loan != 0 { return 16; }
+        return 15;
+    }
+    if at(&s, p, b"i32") { return 24; }
+    if at(&s, p, b"u16") { return 23; }
+    if at(&s, p, b"i64") { return 6; }
+    let ordinary: u64 = ex_kind(&s, p);
+    if ordinary != 0 { return ordinary; }
+    return shape_kind(&s, p);
+}
+
+pub fn der_annotation(s: &[u8], annotation: usize) -> usize {
+    let mut p: usize = annotation;
+    if at(&s, p, b"&") {
+        p = next(&s, p);
+        if at(&s, p, b"mut") { p = next(&s, p); }
+    }
+    if at(&s, p, b"Vec") || at(&s, p, b"Option") { p = next(&s, next(&s, next(&s, p))); }
+    if at(&s, p, b"[") { p = closing(&s, p); }
+    return next(&s, p);
+}
+
+fn der_array_bound(ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let n: u64 = (ty - 128) / 16;
+    return out_text(&mut dst, b"((Makoto.Seq.len ") && append_bytes(&mut dst, &value)
+        && out_text(&mut dst, b") = ") && ex_int(&mut dst, n)
+        && out_text(&mut dst, b") & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < ")
+        && ex_int(&mut dst, n) && out_text(&mut dst, b") ; (((0 : Int) $ (Makoto.Seq.get ")
+        && append_bytes(&mut dst, &value) && out_text(&mut dst, b" w0)) & ((Makoto.Seq.get ")
+        && append_bytes(&mut dst, &value) && out_text(&mut dst, b" w0) $ ")
+        && ex_int(&mut dst, ex_max(ty % 8)) && out_text(&mut dst, b"))))");
+}
+
+// Companion specifications have named parameters and an optional result.
+// Header [end of symbols, first ensures, result slot, semicolon] precedes
+// triples [source name, scalar kind, substitution offset] in source order.
+pub fn der_parameters(s: &[u8], name: usize, semi: usize, ctx: &mut [u64; 128]) -> bool {
+    let open: usize = next(&s, name);
+    if !ident(&s, name) || !at(&s, open, b"(") { return false; }
+    let close: usize = closing(&s, open);
+    if close >= semi { return false; }
+    let mut p: usize = next(&s, open);
+    let mut i: usize = 4;
+    while p < close
+        decreases close - p
+    {
+        let colon: usize = next(&s, p);
+        if !ident(&s, p) || !at(&s, colon, b":") || i > 122 { return false; }
+        let mut j: usize = 4;
+        while j < i
+            decreases i - j
+        {
+            if same_token(&s, ctx[j] as usize, p) { return false; }
+            j += 3;
+        }
+        let annotation: usize = next(&s, colon);
+        let ty: u64 = der_kind(&s, annotation);
+        if ty < 2 || (ty > 11 && ty < 128 && ty != 16 && ty != 15 && ty != 19 && ty != 22 && ty != 23 && ty != 24) { return false; }
+        ctx[i] = p as u64;
+        ctx[i + 1] = ty;
+        i += 3;
+        p = der_annotation(&s, annotation);
+        if p < close {
+            if !at(&s, p, b",") { return false; }
+            p = next(&s, p);
+        }
+    }
+    if p != close { return false; }
+    p = next(&s, close);
+    if !at(&s, p, b"->") {
+        ctx[2] = i as u64;
+        ctx[i] = s.len() as u64;
+        ctx[i + 1] = 1;
+        ctx[0] = (i + 3) as u64;
+        while p < semi && !at(&s, p, b"ensures")
+            decreases semi - p
+        {
+            if at(&s, p, b"decreases") { return false; }
+            p = next(&s, p);
+        }
+        ctx[1] = p as u64;
+        ctx[3] = semi as u64;
+        return true;
+    }
+    let result_type: usize = next(&s, p);
+    let kind: u64 = der_kind(&s, result_type);
+    if kind < 2 || (kind > 5 && kind != 21 && kind != 23 && kind != 24 && (kind < 32 || (kind >= 128 && !at(&s, result_type, b"[")))) { return false; }
+    ctx[2] = i as u64;
+    ctx[i] = s.len() as u64;
+    ctx[i + 1] = kind;
+    // A legacy byte-slice writer may have further read-only byte inputs.
+    let mut scan: usize = 4;
+    while scan < i && ctx[scan + 1] != 19
+        decreases i - scan
+    { scan += 3; }
+    if scan < i {
+        let mut q: usize = 4;
+        while q < i
+            decreases i - q
+        {
+            if ctx[q + 1] == 7 { ctx[q + 1] = 18; }
+            q += 3;
+        }
+    }
+    ctx[0] = (i + 3) as u64;
+    p = der_annotation(&s, result_type);
+    while p < semi && !at(&s, p, b"ensures")
+        decreases semi - p
+    {
+        p = next(&s, p);
+    }
+    ctx[1] = p as u64;
+    ctx[3] = semi as u64;
+    return p == semi || at(&s, p, b"ensures");
+}
+
+pub fn der_variable(ty: u64, name: &[u8], vars: &mut Vec<u8>) -> bool uses alloc {
+    if !append_bytes(&mut vars, b" (") || !append_bytes(&mut vars, &name) { return false; }
+    if ty == 2 { return append_bytes(&mut vars, b" : Bool)"); }
+    if ty == 15 || ty == 16 { return append_bytes(&mut vars, b" : Makoto.V2.Vec Int)"); }
+    if ty == 20 || ty == 21 { return append_bytes(&mut vars, b" : Option Int)"); }
+    if ty < 7 || ty == 23 || ty == 24 { return append_bytes(&mut vars, b" : Int)"); }
+    return append_bytes(&mut vars, b" : List Int)");
+}
+
+pub fn der_bound(ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if ty == 15 || ty == 16 {
+        return out_text(&mut dst, b"((Makoto.Seq.len ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b".elems) $ (Makoto.V2.cap ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b")) & (((Makoto.V2.cap ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b") $ ") && ex_int(&mut dst, 18446744073709551615) && out_text(&mut dst, b") & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len ")
+            && append_bytes(&mut dst, &value) && out_text(&mut dst, b".elems)) ; (((0 : Int) $ (Makoto.Seq.get ")
+            && append_bytes(&mut dst, &value) && out_text(&mut dst, b".elems w0)) & ((Makoto.Seq.get ")
+            && append_bytes(&mut dst, &value) && out_text(&mut dst, b".elems w0) $ (255 : Int))))))");
+    }
+    if ty == 23 {
+        return out_text(&mut dst, b"((0 : Int) $ ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b") & (") && append_bytes(&mut dst, &value) && out_text(&mut dst, b" $ (65535 : Int))");
+    }
+    if ty == 24 {
+        return out_text(&mut dst, b"((-2147483648 : Int) $ ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b") & (") && append_bytes(&mut dst, &value) && out_text(&mut dst, b" $ (2147483647 : Int))");
+    }
+    if ty == 6 {
+        return out_text(&mut dst, b"((-9223372036854775808 : Int) $ ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b") & (") && append_bytes(&mut dst, &value) && out_text(&mut dst, b" $ (9223372036854775807 : Int))");
+    }
+    if ty == 21 {
+        return out_text(&mut dst, b"^ w0 : Int, (") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b" = (some w0)) ; (((0 : Int) $ w0) & (w0 $ (18446744073709551615 : Int)))");
+    }
+    if ty == 22 { return false; }
+    if ty >= 128 { return der_array_bound(ty, &value, &mut dst); }
+    if !out_text(&mut dst, b"((0 : Int) $ ") { return false; }
+    if ty < 7 {
+        return append_bytes(&mut dst, &value) && out_text(&mut dst, b") & (")
+            && append_bytes(&mut dst, &value) && out_text(&mut dst, b" $ ") && ex_int(&mut dst, ex_max(ty))
+            && out_byte(&mut dst, 41);
+    }
+    let mut bound: u64 = 18446744073709551615;
+    let mut elem: u64 = ty;
+    if ty == 18 || ty == 19 { bound = 67108864; elem = 7; }
+    return out_text(&mut dst, b"(Makoto.Seq.len ") && append_bytes(&mut dst, &value)
+        && out_text(&mut dst, b")) & (((Makoto.Seq.len ") && append_bytes(&mut dst, &value)
+        && out_text(&mut dst, b") $ ") && ex_int(&mut dst, bound) && out_text(&mut dst, b") & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len ")
+        && append_bytes(&mut dst, &value) && out_text(&mut dst, b")) ; (((0 : Int) $ (Makoto.Seq.get ")
+        && append_bytes(&mut dst, &value) && out_text(&mut dst, b" w0)) & ((Makoto.Seq.get ")
+        && append_bytes(&mut dst, &value) && out_text(&mut dst, b" w0) $ ")
+        && ex_int(&mut dst, ex_max(elem)) && out_text(&mut dst, b")))))");
+}
+
+pub fn der_hypothesis(facts: &mut Vec<u8>, n: usize, formula: &[u8]) -> bool uses alloc {
+    return append_bytes(&mut facts, b"(h") && put_decimal(&mut facts, n as u64)
+        && append_bytes(&mut facts, b" : ") && append_bytes(&mut facts, &formula) && out_text(&mut facts, b") ;\n  ");
+}
+
+pub fn der_domain(s: &[u8], ctx: &mut [u64; 128], env: &mut Vec<u8>, vars: &mut Vec<u8>, facts: &mut Vec<u8>,
+    include_result: bool) -> usize uses alloc {
+    let mut i: usize = 4;
+    let mut n: usize = 1;
+    let mut count: usize = ctx[2] as usize;
+    if include_result { count = ctx[0] as usize; }
+    while i < count
+        decreases count - i
+    {
+        let name: usize = ctx[i] as usize;
+        let ty: u64 = ctx[i + 1];
+        let mut value: Vec<u8> = vec_new();
+        if name < s.len() {
+            if !append_bytes(&mut value, b"x0_") || !append_bytes(&mut value, &s[name..end(&s, name)]) { return 0; }
+        } else if !append_bytes(&mut value, b"r0") { return 0; }
+        ctx[i + 2] = (s.len() + env.len()) as u64;
+        if !append_bytes(&mut env, &value) || !out_byte(&mut env, 0) { return 0; }
+        if ty == 22 {
+            let mut fields: Vec<u8> = vec_new();
+            if !der_record_var(&s, &value, &mut vars, &mut fields)
+                || !der_hypothesis(&mut facts, n, &fields) { return 0; }
+            i += 3;
+            n += 1;
+        } else {
+        if !der_variable(ty, &value, &mut vars) { return 0; }
+        if ty > 2 {
+            let mut fact: Vec<u8> = vec_new();
+            if !der_bound(ty, &value, &mut fact) || !der_hypothesis(&mut facts, n, &fact) { return 0; }
+            n += 1;
+        }
+        i += 3;
+        }
+    }
+    return n;
+}
+
+pub fn der_prefix(dst: &mut Vec<u8>, id: &[u8], index: usize, vars: &[u8], facts: &[u8]) -> bool uses alloc {
+    if !append_bytes(&mut dst, &id) || !put_decimal(&mut dst, index as u64) || !out_byte(&mut dst, 0) { return false; }
+    if vars.len() > 0 && (!out_text(&mut dst, b"^") || !append_bytes(&mut dst, &vars) || !append_bytes(&mut dst, b",\n  ")) { return false; }
+    return append_bytes(&mut dst, &facts);
+}
+
+pub fn der_split_expr(s: &[u8], first: usize, limit: usize) -> usize {
+    let mut best: usize = 14;
+    let mut op: usize = limit;
+    let mut p: usize = first;
+    while p < limit && best > 1
+        decreases limit - p
+    {
+        let prior: usize = p;
+        if opener(&s, p) { p = closing(&s, p); }
+        else {
+            let mut rank: usize = ex_rank(&s, p);
+            if rank == 6 { rank = 13; }
+            if rank == 5 { rank = 11; }
+            if at(&s, p, b"*") || at(&s, p, b"/") || at(&s, p, b"%") { rank = 12; }
+            if at(&s, p, b">>") || at(&s, p, b"<<") { rank = 10; }
+            if at(&s, p, b"as%") { rank = 13; }
+            if at(&s, p, b"+%") { rank = 11; }
+            if at(&s, p, b"&") && p != first { rank = 9; }
+            if at(&s, p, b"|") { rank = 7; }
+            if at(&s, p, b"^") { rank = 8; }
+            if p == first && at(&s, p, b"-") { rank = 0; }
+            if rank > 0 && rank <= best { best = rank; op = p; }
+        }
+        p = next(&s, p);
+        if p <= prior || p > limit { return limit; }
+    }
+    return op;
+}
+
+fn der_conditional(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, negate: bool,
+    facts: &[u8], n: usize, more: &mut Vec<u8>) -> bool uses alloc {
+    let mut condition: Vec<u8> = vec_new();
+    if negate && !out_text(&mut condition, b"~") { return false; }
+    if negate {
+        if rendered(&s, &ctx, &env, first, limit, true, 64, &mut condition) != 2 { return false; }
+    } else if !der_predicate(&s, &ctx, &env, first, limit, &mut condition) { return false; }
+    return append_bytes(&mut more, &facts) && der_hypothesis(&mut more, n, &condition);
+}
+
+// Validate every indexed expression at its original path condition. The
+// right side of && or ==> assumes the left, the right of || its negation.
+pub fn der_accesses(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, id: &[u8],
+    vars: &[u8], facts: &[u8], n: usize, ordinal: usize, fuel: usize, dst: &mut Vec<u8>) -> usize uses alloc
+{
+    if first >= limit || fuel == 0 { return 0; }
+    if at(&s, first, b"forall") {
+        let mut inner: [u64; 128] = [0; 128];
+        let mut data: Vec<u8> = vec_new();
+        let mut name: Vec<u8> = vec_new();
+        let mut guard: Vec<u8> = vec_new();
+        let mut extended: Vec<u8> = vec_new();
+        let mut assumed: Vec<u8> = vec_new();
+        let pred: usize = model_scope(&s, &ctx, &env, first, limit, fuel - 1, &mut inner, &mut data, &mut name, &mut guard);
+        if pred == 0 || !append_bytes(&mut extended, &vars) || !der_variable(5, &name, &mut extended)
+            || !alpha_fact(&facts, &name, &mut assumed) || !der_hypothesis(&mut assumed, n, &guard) { return 0; }
+        return der_accesses(&s, &inner, &data, pred, limit, &id, &extended, &assumed, n + 1, ordinal, fuel - 1, &mut dst);
+    }
+    let second: usize = next(&s, first);
+    if at(&s, first, b"(") {
+        let close: usize = closing(&s, first);
+        if next(&s, close) == limit {
+            return der_accesses(&s, &ctx, &env, second, close, &id, &vars, &facts, n, ordinal, fuel - 1, &mut dst);
+        }
+    }
+    if at(&s, first, b"if") {
+        let mut open: usize = second;
+        while open < limit && !at(&s, open, b"{")
+            decreases limit - open
+        {
+            open = next(&s, open);
+        }
+        let last: usize = closing(&s, open);
+        let word: usize = next(&s, last);
+        let other: usize = next(&s, word);
+        let mut yes: Vec<u8> = vec_new();
+        let mut no: Vec<u8> = vec_new();
+        if !at(&s, word, b"else") || other >= limit
+            || !der_conditional(&s, &ctx, &env, second, open, false, &facts, n, &mut yes)
+            || !der_conditional(&s, &ctx, &env, second, open, true, &facts, n, &mut no) { return 0; }
+        let mut start: usize = other;
+        let mut finish: usize = limit;
+        if at(&s, other, b"{") {
+            finish = closing(&s, other);
+            if next(&s, finish) != limit { return 0; }
+            start = next(&s, other);
+        } else if !at(&s, other, b"if") { return 0; }
+        let test: usize = der_accesses(&s, &ctx, &env, second, open, &id, &vars, &facts, n, ordinal, fuel - 1, &mut dst);
+        if test == 0 { return 0; }
+        let done: usize = der_accesses(&s, &ctx, &env, next(&s, open), last, &id, &vars, &yes, n + 1, test, fuel - 1, &mut dst);
+        if done == 0 { return 0; }
+        return der_accesses(&s, &ctx, &env, start, finish, &id, &vars, &no, n + 1, done, fuel - 1, &mut dst);
+    }
+    let op: usize = der_split_expr(&s, first, limit);
+    if op < limit {
+        let left: usize = der_accesses(&s, &ctx, &env, first, op, &id, &vars, &facts, n, ordinal, fuel - 1, &mut dst);
+        if left == 0 { return 0; }
+        let tail: usize = next(&s, op);
+        if at(&s, op, b"as") && at(&s, tail, b"u64") && next(&s, tail) == limit {
+            let mut term: Vec<u8> = vec_new();
+            if rendered(&s, &ctx, &env, first, op, true, 64, &mut term) != 1
+                || !der_prefix(&mut dst, &id, left, &vars, &facts) || !der_bound(5, &term, &mut dst) || !out_byte(&mut dst, 0) { return 0; }
+            return left + 1;
+        }
+        if ex_rank(&s, op) > 0 && ex_rank(&s, op) <= 3 {
+            let mut more: Vec<u8> = vec_new();
+            if !der_conditional(&s, &ctx, &env, first, op, at(&s, op, b"||"), &facts, n, &mut more) { return 0; }
+            return der_accesses(&s, &ctx, &env, tail, limit, &id, &vars, &more, n + 1, left, fuel - 1, &mut dst);
+        }
+        return der_accesses(&s, &ctx, &env, tail, limit, &id, &vars, &facts, n, left, fuel - 1, &mut dst);
+    }
+    if at(&s, first, b"!") {
+        return der_accesses(&s, &ctx, &env, second, limit, &id, &vars, &facts, n, ordinal, fuel - 1, &mut dst);
+    }
+    let mut base: usize = first;
+    let mut open_index: usize = second;
+    let prior_value: bool = at(&s, first, b"old");
+    if !prior_value && at(&s, second, b"(") && next(&s, closing(&s, second)) == limit {
+        let stop: usize = closing(&s, second);
+        let mut p: usize = next(&s, second);
+        let mut count: usize = ordinal;
+        while p < stop
+            decreases stop - p
+        {
+            let q: usize = model_seek(&s, p, stop, b",");
+            count = der_accesses(&s, &ctx, &env, p, q, &id, &vars, &facts, n, count, fuel - 1, &mut dst);
+            if count == 0 { return 0; }
+            p = q;
+            if p < stop { p = next(&s, p); }
+        }
+        return count;
+    }
+    if prior_value {
+        base = next(&s, second);
+        open_index = next(&s, next(&s, base));
+    }
+    if !at(&s, open_index, b"[") { return ordinal; }
+    let close_index: usize = closing(&s, open_index);
+    if next(&s, close_index) != limit { return 0; }
+    let start_index: usize = next(&s, open_index);
+    let inner: usize = der_accesses(&s, &ctx, &env, start_index, close_index, &id, &vars, &facts, n, ordinal, fuel - 1, &mut dst);
+    let mut index: Vec<u8> = vec_new();
+    if inner == 0 { return 0; }
+    let mut simpler: Vec<u8> = vec_new();
+    if rendered(&s, &ctx, &env, start_index, close_index, true, 64, &mut simpler) == 1 {
+        if !append_bytes(&mut index, &simpler) { return 0; }
+    } else if model_term(&s, &ctx, &env, start_index, close_index, true, 64, &mut index) != 1 { return 0; }
+    if !der_prefix(&mut dst, &id, inner, &vars, &facts) || !out_text(&mut dst, b"((0 : Int) $ ")
+        || !append_bytes(&mut dst, &index) || !out_text(&mut dst, b") & (") || !append_bytes(&mut dst, &index)
+        || !append_bytes(&mut dst, b" < (Makoto.Seq.len ") || !der_array_name(&s, &ctx, &env, base, prior_value, &mut dst)
+        || !append_bytes(&mut dst, b"))") || !out_byte(&mut dst, 0) { return 0; }
+    return inner + 1;
+}
+
+pub fn der_clause_end(s: &[u8], first: usize, semi: usize) -> usize {
+    let mut p: usize = first;
+    while p < semi && !at(&s, p, b"ensures")
+        decreases semi - p
+    {
+        p = next(&s, p);
+    }
+    return p;
+}
+
+// Resolve the old or current value of an array. Its entry binding precedes
+// any post-call or post-return binding with the same source identifier.
+pub fn der_array_name(s: &[u8], ctx: &[u64], env: &[u8], name: usize, prior: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut pos: usize = 0;
+    let mut i: usize = 4;
+    while i < ctx[0] as usize
+        decreases ctx[0] as usize - i
+    {
+        if ctx[i] < s.len() as u64 && same_token(&s, name, ctx[i] as usize) && (pos == 0 || !prior) {
+            pos = ctx[i + 2] as usize;
+        }
+        i += 3;
+    }
+    return pos >= s.len() && symbolic(&env, pos - s.len(), &mut dst);
+}
+
+// Render plain option assertions and both arms of match-result postconditions.
+// A captured name is only in scope in the Some arm.
+fn der_pattern(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, capture: usize,
+    nested: bool, fuel: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if fuel == 0 || first >= limit { return false; }
+    let op: usize = der_split_expr(&s, first, limit);
+    let second: usize = next(&s, first);
+    if op < limit {
+        let rank: usize = ex_rank(&s, op);
+        return rank >= 2 && rank <= 5 && (!nested || out_byte(&mut dst, 40))
+            && der_pattern(&s, &ctx, &env, first, op, capture, true, fuel - 1, &mut dst)
+            && ex_operator(&s, op, 1, &mut dst)
+            && der_pattern(&s, &ctx, &env, next(&s, op), limit, capture, true, fuel - 1, &mut dst)
+            && (!nested || out_byte(&mut dst, 41));
+    }
+    if second == limit {
+        if capture < s.len() && same_token(&s, first, capture) {
+            return append_bytes(&mut dst, b"b0_") && append_bytes(&mut dst, &s[first..end(&s, first)]);
+        }
+        if at(&s, first, b"result") && ctx[2] > 0 {
+            return symbolic(&env, ctx[ctx[2] as usize + 2] as usize - s.len(), &mut dst);
+        }
+        if at(&s, first, b"None") { return append_bytes(&mut dst, b"(none : Option Int)"); }
+        if number_type(&s, first) != 0 { return ex_int(&mut dst, number_value(&s, first)); }
+        return der_array_name(&s, &ctx, &env, first, false, &mut dst);
+    }
+    let third: usize = next(&s, second);
+    if at(&s, first, b"-") && number_type(&s, second) == 9 && third == limit {
+        return append_bytes(&mut dst, b"(-") && put_decimal(&mut dst, number_value(&s, second))
+            && append_bytes(&mut dst, b" : Int)");
+    }
+    if at(&s, second, b".") {
+        if next(&s, third) == limit {
+            let mut base: Vec<u8> = vec_new();
+            return der_array_name(&s, &ctx, &env, first, false, &mut base) && der_field(&s, &base, third, &mut dst);
+        }
+        let paren: usize = next(&s, third);
+        return at(&s, third, b"len") && at(&s, paren, b"(") && at(&s, next(&s, paren), b")")
+            && next(&s, next(&s, paren)) == limit && append_bytes(&mut dst, b"(Makoto.Seq.len ")
+            && der_array_name(&s, &ctx, &env, first, false, &mut dst) && out_byte(&mut dst, 41);
+    }
+    let last: usize = next(&s, third);
+    if !at(&s, second, b"(") || !at(&s, last, b")") || next(&s, last) != limit { return false; }
+    if at(&s, first, b"old") { return der_array_name(&s, &ctx, &env, third, true, &mut dst); }
+    return at(&s, first, b"Some") && append_bytes(&mut dst, b"(some ")
+        && der_pattern(&s, &ctx, &env, third, last, capture, true, fuel - 1, &mut dst) && out_byte(&mut dst, 41);
+}
+
+fn der_optional(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let result_name: usize = next(&s, first);
+    let open: usize = next(&s, result_name);
+    let some: usize = next(&s, open);
+    let paren: usize = next(&s, some);
+    let capture: usize = next(&s, paren);
+    let close: usize = next(&s, capture);
+    let arrow: usize = next(&s, close);
+    let yes: usize = next(&s, arrow);
+    let mut middle: usize = yes;
+    while middle < limit && !at(&s, middle, b",")
+        decreases limit - middle
+    { middle = next(&s, middle); }
+    let none: usize = next(&s, middle);
+    let other: usize = next(&s, none);
+    let no: usize = next(&s, other);
+    let mut last: usize = no;
+    while last < limit && !at(&s, last, b",")
+        decreases limit - last
+    { last = next(&s, last); }
+    let i: usize = ctx[2] as usize;
+    return at(&s, result_name, b"result") && at(&s, open, b"{") && at(&s, some, b"Some")
+        && at(&s, paren, b"(") && ident(&s, capture) && at(&s, close, b")") && at(&s, arrow, b"=>")
+        && at(&s, none, b"None") && at(&s, other, b"=>") && at(&s, next(&s, last), b"}")
+        && next(&s, next(&s, last)) == limit && ctx[i + 1] == 21 && ctx[i + 2] >= s.len() as u64
+        && append_bytes(&mut dst, b"match ") && symbolic(&env, ctx[i + 2] as usize - s.len(), &mut dst)
+        && append_bytes(&mut dst, b" with | some b0_") && append_bytes(&mut dst, &s[capture..end(&s, capture)])
+        && append_bytes(&mut dst, b" => ")
+        && der_pattern(&s, &ctx, &env, yes, middle, capture, true, 48, &mut dst)
+        && append_bytes(&mut dst, b" | none => ")
+        && der_pattern(&s, &ctx, &env, no, last, s.len(), true, 48, &mut dst);
+}
+
+// Render the integer products used in arithmetic invariants and checks.
+// der_accesses independently emits the range check for every u64 cast.
+fn der_factor(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, fuel: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if first >= limit || fuel == 0 { return false; }
+    if at(&s, first, b"(") {
+        let close: usize = closing(&s, first);
+        if next(&s, close) == limit {
+            return der_factor(&s, &ctx, &env, next(&s, first), close, fuel - 1, &mut dst);
+        }
+    }
+    let op: usize = der_split_expr(&s, first, limit);
+    if op < limit {
+        let rhs: usize = next(&s, op);
+        if at(&s, op, b"as") && at(&s, rhs, b"u64") && next(&s, rhs) == limit {
+            return rendered(&s, &ctx, &env, first, op, true, 64, &mut dst) == 1;
+        }
+        if at(&s, op, b"*") {
+            return out_byte(&mut dst, 40) && der_factor(&s, &ctx, &env, first, op, fuel - 1, &mut dst)
+                && append_bytes(&mut dst, b" * ") && der_factor(&s, &ctx, &env, rhs, limit, fuel - 1, &mut dst)
+                && out_byte(&mut dst, 41);
+        }
+    }
+    return rendered(&s, &ctx, &env, first, limit, true, 64, &mut dst) == 1;
+}
+
+// An exact slice of specification terms. Use the declaration's own
+// argument environment for every call, postcondition and loop invariant.
+// When a well-formedness condition opens an existing binder, an earlier
+// quantifier of that same binder must be renamed to keep the two scopes apart.
+fn alpha_fact(facts: &[u8], name: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut p: usize = 0;
+    while p < facts.len()
+        decreases facts.len() - p
+    {
+        let c: u8 = facts[p];
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57) {
+            let mut end: usize = p + 1;
+            while end < facts.len() && ((facts[end] >= 65 && facts[end] <= 90) || (facts[end] >= 97 && facts[end] <= 122)
+                || facts[end] == 95 || (facts[end] >= 48 && facts[end] <= 57))
+                decreases facts.len() - end
+            { end += 1; }
+            if bytes_equal(&facts[p..end], &name) {
+                if !append_bytes(&mut dst, b"z0") { return false; }
+            } else if !append_bytes(&mut dst, &facts[p..end]) { return false; }
+            p = end;
+        } else {
+            if !out_byte(&mut dst, c) { return false; }
+            p += 1;
+        }
+    }
+    return true;
+}
+
+fn model_find(s: &[u8], token: usize, kind: &[u8]) -> usize {
+    let mut p: usize = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, &kind) {
+            let item: usize = next(&s, p);
+            if same_token(&s, token, item) { return item; }
+        }
+        p = next(&s, p);
+    }
+    return s.len();
+}
+
+fn model_owner(s: &[u8]) -> usize {
+    let mut p: usize = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b"mod") { return next(&s, p); }
+        p = next(&s, p);
+    }
+    return s.len();
+}
+
+// 2 is Prop, 1 is Int, 7 is a list. Record kinds are resolved separately.
+fn model_lookup(s: &[u8], ctx: &[u64], env: &[u8], pos: usize, dst: &mut Vec<u8>) -> u64 uses alloc {
+    let mut slot: usize = 0;
+    let mut i: usize = 4;
+    while i < ctx[0] as usize
+        decreases ctx[0] as usize - i
+    {
+        let name: usize = ctx[i] as usize;
+        if (name == s.len() && at(&s, pos, b"result")) || (name < s.len() && same_token(&s, pos, name)) { slot = i; }
+        i += 3;
+    }
+    if slot == 0 || ctx[slot + 2] < s.len() as u64 || !symbolic(&env, ctx[slot + 2] as usize - s.len(), &mut dst) { return 0; }
+    let ty: u64 = ctx[slot + 1];
+    if ty == 2 || (ty >= 32 && ty < 128) { return ty; }
+    if ty == 7 || ty == 11 || ty == 27 { return 7; }
+    return 1;
+}
+
+fn model_seek(s: &[u8], first: usize, limit: usize, target: &[u8]) -> usize {
+    let mut p: usize = first;
+    while p < limit
+        decreases limit - p
+    {
+        if at(&s, p, &target) { return p; }
+        if opener(&s, p) { p = closing(&s, p); }
+        p = next(&s, p);
+    }
+    return limit;
+}
+
+fn model_call(s: &[u8], ctx: &[u64], env: &[u8], first: usize, stop: usize, nested: bool,
+    fuel: usize, dst: &mut Vec<u8>) -> u64 uses alloc {
+    let name: usize = model_find(&s, first, b"fn");
+    let owner: usize = model_owner(&s);
+    let after: usize = next(&s, closing(&s, next(&s, name)));
+    let result_type: usize = next(&s, after);
+    if name == s.len() || owner == s.len() || !at(&s, after, b"->") || (!at(&s, result_type, b"bool") && !at(&s, result_type, b"int")) { return 0; }
+    if (nested && !out_byte(&mut dst, 40)) || !append_bytes(&mut dst, b"MakotoPkg.m_")
+        || !append_bytes(&mut dst, &s[owner..end(&s, owner)]) || !append_bytes(&mut dst, b".sf_")
+        || !append_bytes(&mut dst, &s[first..end(&s, first)]) { return 0; }
+    let mut p: usize = next(&s, next(&s, first));
+    while p < stop
+        decreases stop - p
+    {
+        let q: usize = model_seek(&s, p, stop, b",");
+        if !out_byte(&mut dst, 32) || model_term(&s, &ctx, &env, p, q, true, fuel, &mut dst) == 0 { return 0; }
+        p = q;
+        if p < stop { p = next(&s, p); }
+    }
+    if nested && !out_byte(&mut dst, 41) { return 0; }
+    if at(&s, result_type, b"bool") { return 2; }
+    return 1;
+}
+
+// Quantifier scope never escapes into a following precondition or example.
+fn model_scope(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, fuel: usize,
+    inner: &mut [u64; 128], data: &mut Vec<u8>, bound: &mut Vec<u8>, guard: &mut Vec<u8>) -> usize uses alloc {
+    let pipe: usize = next(&s, first);
+    let item: usize = next(&s, pipe);
+    let keyword: usize = next(&s, item);
+    let start: usize = next(&s, keyword);
+    let dots: usize = model_seek(&s, start, limit, b"..");
+    let high: usize = next(&s, dots);
+    let close: usize = model_seek(&s, high, limit, b"|");
+    let stop: usize = ctx[0] as usize;
+    if !at(&s, pipe, b"|") || !ident(&s, item) || !at(&s, keyword, b"in") || close >= limit || stop > 125 { return 0; }
+    let mut ordinal: u64 = 0;
+    if ctx[2] == 0 { ordinal = ctx[1]; }
+    if !out_byte(&mut bound, 98) || !put_decimal(&mut bound, ordinal) || !out_byte(&mut bound, 95)
+        || !append_bytes(&mut bound, &s[item..end(&s, item)]) || !out_byte(&mut guard, 40)
+        || model_term(&s, &ctx, &env, start, dots, true, fuel, &mut guard) != 1 || !out_text(&mut guard, b" $ ")
+        || !append_bytes(&mut guard, &bound) || !out_text(&mut guard, b") & (") || !append_bytes(&mut guard, &bound)
+        || !append_bytes(&mut guard, b" < ") || model_term(&s, &ctx, &env, high, close, true, fuel, &mut guard) != 1
+        || !out_byte(&mut guard, 41) || !append_bytes(&mut data, &env) { return 0; }
+    let mut i: usize = 0;
+    while i < stop
+        decreases stop - i
+    {
+        inner[i] = ctx[i];
+        i += 1;
+    }
+    inner[0] = (stop + 3) as u64;
+    inner[stop] = item as u64;
+    inner[stop + 1] = 26;
+    inner[stop + 2] = (s.len() + env.len()) as u64;
+    if !append_bytes(&mut data, &bound) || !out_byte(&mut data, 0) { return 0; }
+    return next(&s, close);
+}
+
+fn model_term(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize,
+    nested: bool, fuel: usize, dst: &mut Vec<u8>) -> u64 uses alloc {
+    if first >= limit || fuel == 0 { return 0; }
+    let second: usize = next(&s, first);
+    if at(&s, first, b"(") && next(&s, closing(&s, first)) == limit {
+        return model_term(&s, &ctx, &env, second, closing(&s, first), nested, fuel - 1, &mut dst);
+    }
+    if at(&s, first, b"forall") {
+        let mut inner: [u64; 128] = [0; 128];
+        let mut data: Vec<u8> = vec_new();
+        let mut bound: Vec<u8> = vec_new();
+        let mut guard: Vec<u8> = vec_new();
+        let pred: usize = model_scope(&s, &ctx, &env, first, limit, fuel - 1, &mut inner, &mut data, &mut bound, &mut guard);
+        if pred == 0 || (nested && !out_byte(&mut dst, 40)) || !out_text(&mut dst, b"^ ") || !append_bytes(&mut dst, &bound)
+            || !append_bytes(&mut dst, b" : Int, (") || !append_bytes(&mut dst, &guard) || !out_text(&mut dst, b") ; ")
+            || model_term(&s, &inner, &data, pred, limit, true, fuel - 1, &mut dst) != 2
+            || (nested && !out_byte(&mut dst, 41)) { return 0; }
+        return 2;
+    }
+    if at(&s, first, b"if") {
+        let yes: usize = model_seek(&s, second, limit, b"{");
+        let end_yes: usize = closing(&s, yes);
+        let word: usize = next(&s, end_yes);
+        let no: usize = next(&s, word);
+        let end_no: usize = closing(&s, no);
+        if !at(&s, word, b"else") || next(&s, end_no) != limit || (nested && !out_byte(&mut dst, 40))
+            || !append_bytes(&mut dst, b"if ") || model_term(&s, &ctx, &env, second, yes, false, fuel - 1, &mut dst) != 2
+            || !append_bytes(&mut dst, b" then ") || model_term(&s, &ctx, &env, next(&s, yes), end_yes, true, fuel - 1, &mut dst) != 1
+            || !append_bytes(&mut dst, b" else ") || model_term(&s, &ctx, &env, next(&s, no), end_no, true, fuel - 1, &mut dst) != 1
+            || (nested && !out_byte(&mut dst, 41)) { return 0; }
+        return 1;
+    }
+    let op: usize = der_split_expr(&s, first, limit);
+    if op < limit {
+        let next_op: usize = next(&s, op);
+        if at(&s, op, b"as") && at(&s, next_op, b"int") && next(&s, next_op) == limit {
+            return model_term(&s, &ctx, &env, first, op, nested, fuel - 1, &mut dst);
+        }
+        let rank: usize = ex_rank(&s, op);
+        if rank < 1 || rank > 5 || (nested && !out_byte(&mut dst, 40)) { return 0; }
+        let lhs: u64 = model_term(&s, &ctx, &env, first, op, true, fuel - 1, &mut dst);
+        let mut kind: usize = 1;
+        if lhs == 2 { kind = 2; }
+        if lhs == 0 || !ex_operator(&s, op, kind, &mut dst)
+            || model_term(&s, &ctx, &env, next_op, limit, true, fuel - 1, &mut dst) != lhs
+            || (nested && !out_byte(&mut dst, 41)) { return 0; }
+        if rank == 5 { return 1; }
+        return 2;
+    }
+    if at(&s, first, b"!") {
+        if (nested && !out_byte(&mut dst, 40)) || !out_text(&mut dst, b"~")
+            || model_term(&s, &ctx, &env, second, limit, true, fuel - 1, &mut dst) != 2
+            || (nested && !out_byte(&mut dst, 41)) { return 0; }
+        return 2;
+    }
+    if at(&s, second, b"(") && next(&s, closing(&s, second)) == limit {
+        return model_call(&s, &ctx, &env, first, closing(&s, second), nested, fuel - 1, &mut dst);
+    }
+    if number_type(&s, first) != 0 && second == limit {
+        if !ex_int(&mut dst, number_value(&s, first)) { return 0; }
+        return 1;
+    }
+    let mut value: Vec<u8> = vec_new();
+    let ty: u64 = model_lookup(&s, &ctx, &env, first, &mut value);
+    if ty == 0 {
+        let decl: usize = shape_const(&s, first);
+        if decl >= s.len() || second != limit { return 0; }
+        let tag: u64 = shape_kind(&s, decl);
+        if tag < 32 || shape_literal(&s, tag, decl, &mut dst) == 0 { return 0; }
+        return tag;
+    }
+    if ty >= 32 && at(&s, second, b".") && next(&s, next(&s, second)) == limit {
+        let field: usize = next(&s, second);
+        let kind: u64 = shape_field(&s, ty, field);
+        if kind == 0 || (nested && kind == 2 && !out_byte(&mut dst, 40))
+            || !der_field(&s, &value, field, &mut dst) { return 0; }
+        if kind == 2 {
+            if !append_bytes(&mut dst, b" = true") || (nested && !out_byte(&mut dst, 41)) { return 0; }
+            return 2;
+        }
+        return 1;
+    }
+    if second == limit || (at(&s, second, b"@") && next(&s, second) == limit) {
+        if ty == 2 && nested && !out_byte(&mut dst, 40) { return 0; }
+        if !append_bytes(&mut dst, &value) { return 0; }
+        if ty == 2 && (!append_bytes(&mut dst, b" = true") || (nested && !out_byte(&mut dst, 41))) { return 0; }
+        return ty;
+    }
+    if ty == 7 && at(&s, second, b"[") {
+        let last: usize = closing(&s, second);
+        if next(&s, last) != limit || (nested && !out_byte(&mut dst, 40))
+            || !append_bytes(&mut dst, b"Makoto.Seq.get ") || !append_bytes(&mut dst, &value)
+            || !out_byte(&mut dst, 32) || model_term(&s, &ctx, &env, next(&s, second), last, true, fuel - 1, &mut dst) != 1
+            || (nested && !out_byte(&mut dst, 41)) { return 0; }
+        return 1;
+    }
+    let third: usize = next(&s, second);
+    let open: usize = next(&s, third);
+    if !at(&s, second, b".") || !at(&s, third, b"len") || !at(&s, open, b"(")
+        || !at(&s, next(&s, open), b")") || next(&s, next(&s, open)) != limit
+        || !append_bytes(&mut dst, b"(Makoto.Seq.len ") || !append_bytes(&mut dst, &value)
+        || !out_byte(&mut dst, 41) { return 0; }
+    return 1;
+}
+
+pub fn der_predicate(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut simpler: Vec<u8> = vec_new();
+    if der_simple(&s, &ctx, &env, first, limit, &mut simpler) { return append_bytes(&mut dst, &simpler); }
+    return model_term(&s, &ctx, &env, first, limit, false, 64, &mut dst) == 2;
+}
+
+fn der_simple(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if at(&s, first, b"match") { return der_optional(&s, &ctx, &env, first, limit, &mut dst); }
+    if ctx[2] > 0 && (ctx[ctx[2] as usize + 1] == 23 || ctx[ctx[2] as usize + 1] == 24) {
+        return der_pattern(&s, &ctx, &env, first, limit, s.len(), false, 48, &mut dst);
+    }
+    let mut cursor: usize = first;
+    while cursor < limit
+        decreases limit - cursor
+    {
+        if at(&s, cursor, b"Some") || at(&s, cursor, b"None") {
+            return der_pattern(&s, &ctx, &env, first, limit, s.len(), false, 48, &mut dst);
+        }
+        cursor = next(&s, cursor);
+    }
+    let left: usize = next(&s, first);
+    if at(&s, left, b"[") {
+        let past: usize = closing(&s, left);
+        let op: usize = next(&s, past);
+        let prior: usize = next(&s, op);
+        if at(&s, op, b"<=") && next(&s, prior) == limit && digit(ch(&s, prior)) {
+            return append_bytes(&mut dst, b"(Makoto.Seq.get ") && der_array_name(&s, &ctx, &env, first, false, &mut dst)
+                && out_byte(&mut dst, 32) && rendered(&s, &ctx, &env, next(&s, left), past, true, 64, &mut dst) == 1
+                && out_text(&mut dst, b") $ ") && rendered(&s, &ctx, &env, prior, limit, true, 64, &mut dst) == 1;
+        }
+        if at(&s, op, b"==") && at(&s, prior, b"old") {
+            let paren: usize = next(&s, prior);
+            let name: usize = next(&s, paren);
+            let close: usize = next(&s, name);
+            let right: usize = next(&s, close);
+            let end_index: usize = closing(&s, right);
+            if !at(&s, paren, b"(") || !at(&s, close, b")") || !at(&s, right, b"[") || next(&s, end_index) != limit { return false; }
+            return append_bytes(&mut dst, b"(Makoto.Seq.get ") && der_array_name(&s, &ctx, &env, first, false, &mut dst)
+                && out_byte(&mut dst, 32) && rendered(&s, &ctx, &env, next(&s, left), past, true, 64, &mut dst) == 1
+                && append_bytes(&mut dst, b") = (Makoto.Seq.get ") && der_array_name(&s, &ctx, &env, name, true, &mut dst)
+                && out_byte(&mut dst, 32) && rendered(&s, &ctx, &env, next(&s, right), end_index, true, 64, &mut dst) == 1
+                && out_byte(&mut dst, 41);
+        }
+    }
+    let cmp: usize = der_split_expr(&s, first, limit);
+    if cmp < limit && ex_rank(&s, cmp) == 4 {
+        let right_start: usize = next(&s, cmp);
+        let lhs: usize = der_split_expr(&s, first, cmp);
+        let rhs: usize = der_split_expr(&s, right_start, limit);
+        if (lhs < cmp && at(&s, lhs, b"*")) || (rhs < limit && at(&s, rhs, b"*")) {
+            return der_factor(&s, &ctx, &env, first, cmp, 64, &mut dst) && ex_operator(&s, cmp, 1, &mut dst)
+                && der_factor(&s, &ctx, &env, right_start, limit, 64, &mut dst);
+        }
+    }
+    let mut p: usize = first;
+    while p < limit
+        decreases limit - p
+    {
+        if at(&s, p, b"as") && at(&s, next(&s, p), b"u64") && next(&s, next(&s, p)) == limit {
+            return rendered(&s, &ctx, &env, first, p, false, 64, &mut dst) == 2;
+        }
+        p = next(&s, p);
+    }
+    return rendered(&s, &ctx, &env, first, limit, false, 64, &mut dst) == 2;
+}
+
+fn der_output(s: &[u8], ctx: &mut [u64; 128], env: &mut Vec<u8>, vars: &mut Vec<u8>, facts: &mut Vec<u8>,
+    start: usize) -> usize uses alloc {
+    let mut n: usize = start;
+    let result_slot: usize = ctx[2] as usize;
+    let mut step: usize = 1;
+    while step < result_slot
+        decreases result_slot - step
+    {
+        let mut i: usize = step;
+        if step == 1 { i = result_slot; }
+        let ty: u64 = ctx[i + 1];
+        let mut symbol: Vec<u8> = vec_new();
+        let mut slot: usize = i;
+        if i == result_slot {
+            if ty != 1 && !append_bytes(&mut symbol, b"r0") { return 0; }
+        } else if (ty >= 128 && ty % 16 >= 8) || ty == 16 {
+            let name: usize = ctx[i] as usize;
+            if !append_bytes(&mut symbol, b"x1_") || !append_bytes(&mut symbol, &s[name..end(&s, name)]) { return 0; }
+            slot = ctx[0] as usize;
+            if slot > 125 { return 0; }
+            ctx[slot] = ctx[i];
+            ctx[slot + 1] = ty;
+            if ty == 16 { ctx[slot + 1] = 17; }
+            ctx[0] = ctx[0] + 3;
+        }
+        if symbol.len() != 0 {
+            ctx[slot + 2] = (s.len() + env.len()) as u64;
+            if !append_bytes(&mut env, &symbol) || !out_byte(&mut env, 0) || !shape_var(&s, ty, &symbol, &mut vars) { return 0; }
+            if ty > 2 {
+                let mut fact: Vec<u8> = vec_new();
+                if !shape_bound(&s, ty, &symbol, &mut fact) || !der_hypothesis(&mut facts, n, &fact) { return 0; }
+                n += 1;
+            }
+        }
+        step += 3;
+    }
+    return n;
+}
+
+pub fn der_declaration(s: &[u8], key: &[u8], name: usize, semi: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    let mut ctx: [u64; 128] = [0; 128];
+    if !der_parameters(&s, name, semi, &mut ctx) { return 0; }
+    let mut env: Vec<u8> = vec_new();
+    let mut vars: Vec<u8> = vec_new();
+    let mut facts: Vec<u8> = vec_new();
+    let mut id: Vec<u8> = vec_new();
+    if !append_bytes(&mut id, &key) || !append_bytes(&mut id, b"#d.spec_wf.") { return 0; }
+    let mut n: usize = der_domain(&s, &mut ctx, &mut env, &mut vars, &mut facts, false);
+    if n == 0 { return 0; }
+    let mut req: usize = name;
+    while req < ctx[1] as usize && !at(&s, req, b"requires")
+        decreases ctx[1] as usize - req
+    {
+        req = next(&s, req);
+    }
+    let mut ordinal: usize = 1;
+    while req < ctx[1] as usize
+        decreases ctx[1] as usize - req
+    {
+        let start: usize = next(&s, req);
+        let mut stop: usize = start;
+        while stop < ctx[1] as usize && !at(&s, stop, b"requires")
+            decreases ctx[1] as usize - stop
+        {
+            stop = next(&s, stop);
+        }
+        let mut pre: Vec<u8> = vec_new();
+        if !der_predicate(&s, &ctx, &env, start, stop, &mut pre) { return 0; }
+        ordinal = der_accesses(&s, &ctx, &env, start, stop, &id, &vars, &facts, n, ordinal, 64, &mut dst);
+        if ordinal == 0 || !der_hypothesis(&mut facts, n, &pre) { return 0; }
+        req = stop;
+        n += 1;
+    }
+    n = der_output(&s, &mut ctx, &mut env, &mut vars, &mut facts, n);
+    if n == 0 { return 0; }
+    let mut p: usize = ctx[1] as usize;
+    while p < semi
+        decreases semi - p
+    {
+        let first: usize = next(&s, p);
+        let limit: usize = der_clause_end(&s, first, semi);
+        let mut predicate: Vec<u8> = vec_new();
+        if !der_predicate(&s, &ctx, &env, first, limit, &mut predicate) { return 0; }
+        ordinal = der_accesses(&s, &ctx, &env, first, limit, &id, &vars, &facts, n, ordinal, 64, &mut dst);
+        if ordinal == 0 || !der_hypothesis(&mut facts, n, &predicate) { return 0; }
+        n += 1;
+        p = limit;
+    }
+    return ordinal;
+}
+
+// The only supported nonempty declaration block has one record type with
+// between one and sixteen uniquely named usize fields, in declared order.
+pub fn der_definitions(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut name: usize = s.len();
+    let mut pos: usize = skip(&s, 0);
+    while pos < s.len()
+        decreases s.len() - pos
+    {
+        if at(&s, pos, b"struct") {
+            if name < s.len() { return false; }
+            name = next(&s, pos);
+        }
+        pos = next(&s, pos);
+    }
+    if name == s.len() { return true; }
+    let mut ty: Vec<u8> = vec_new();
+    let mut zero: Vec<u8> = vec_new();
+    let mut fields: [u64; 16] = [0; 16];
+    let mut n: usize = 0;
+    let open: usize = next(&s, name);
+    let close: usize = closing(&s, open);
+    if !at(&s, open, b"{") || close >= s.len() || !record_type(&s, name, &mut ty) || ty.len() <= 10
+        || !append_bytes(&mut dst, b"structure ") || !append_bytes(&mut dst, &ty[10..ty.len()])
+        || !append_bytes(&mut dst, b" where\n") { return false; }
+    let mut p: usize = next(&s, open);
+    while p < close
+        decreases close - p
+    {
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let colon: usize = next(&s, p);
+        let elem: usize = next(&s, colon);
+        let comma: usize = next(&s, elem);
+        if n >= 16 || !ident(&s, p) || !at(&s, colon, b":") || !at(&s, elem, b"usize") || !at(&s, comma, b",")
+            || !append_bytes(&mut dst, b"  f_") || !append_bytes(&mut dst, &s[p..end(&s, p)])
+            || !append_bytes(&mut dst, b" : Int\n") || (n != 0 && !append_bytes(&mut zero, b", "))
+            || !append_bytes(&mut zero, b"f_") || !append_bytes(&mut zero, &s[p..end(&s, p)])
+            || !append_bytes(&mut zero, b" := (0 : Int)") { return false; }
+        let mut k: usize = 0;
+        while k < n
+            decreases n - k
+        {
+            if same_token(&s, p, fields[k] as usize) { return false; }
+            k += 1;
+        }
+        fields[n] = p as u64;
+        n += 1;
+        p = next(&s, comma);
+    }
+    return p == close && n > 0 && append_bytes(&mut dst, b"deriving DecidableEq\ninstance : Inhabited ")
+        && append_bytes(&mut dst, &ty) && append_bytes(&mut dst, b" :=\n  ")
+        && out_byte(&mut dst, 226) && out_byte(&mut dst, 159) && out_byte(&mut dst, 168)
+        && append_bytes(&mut dst, b"({ ") && append_bytes(&mut dst, &zero)
+        && append_bytes(&mut dst, b" } : ") && append_bytes(&mut dst, &ty) && out_byte(&mut dst, 41)
+        && out_byte(&mut dst, 226) && out_byte(&mut dst, 159) && out_byte(&mut dst, 169)
+        && append_bytes(&mut dst, b"\n\n");
+}
+
+// Generate each declaration and every index well-formedness statement
+// from its source arguments, before any implementation body claims.
+fn model_spec(s: &[u8], owner: usize, name: usize, defs: &mut Vec<u8>, claims: &mut Vec<u8>) -> usize uses alloc {
+    let mut ctx: [u64; 128] = [0; 128];
+    let mut env: Vec<u8> = vec_new();
+    let mut vars: Vec<u8> = vec_new();
+    let mut facts: Vec<u8> = vec_new();
+    let mut id: Vec<u8> = vec_new();
+    let mut i: usize = 4;
+    let mut n: usize = 1;
+    let open: usize = next(&s, name);
+    let close: usize = closing(&s, open);
+    let mut p: usize = next(&s, open);
+    let output: usize = next(&s, next(&s, close));
+    let body: usize = next(&s, output);
+    let stop: usize = closing(&s, body);
+    let boolean: bool = at(&s, output, b"bool");
+    if owner >= s.len() || !ident(&s, name) || !at(&s, open, b"(") || !at(&s, next(&s, close), b"->")
+        || !at(&s, body, b"{") || stop >= s.len() || (!boolean && !at(&s, output, b"int")) { return 0; }
+    if !append_bytes(&mut id, &s[owner..end(&s, owner)]) || !append_bytes(&mut id, b"::")
+        || !append_bytes(&mut id, &s[name..end(&s, name)]) || !append_bytes(&mut id, b"#d.spec_wf.") { return 0; }
+    while p < close
+        decreases close - p
+    {
+        let colon: usize = next(&s, p);
+        let annotation: usize = next(&s, colon);
+        let mut ty: u64 = shape_type(&s, annotation);
+        let mut comma: usize = next(&s, annotation);
+        if at(&s, annotation, b"Seq") {
+            let elem: usize = next(&s, comma);
+            let last: usize = next(&s, elem);
+            if !at(&s, comma, b"<") || !at(&s, elem, b"u8") || !at(&s, last, b">") { return 0; }
+            ty = 27;
+            comma = next(&s, last);
+        } else if at(&s, annotation, b"int") { ty = 26; }
+        if ty == 0 || i > 125 || !at(&s, colon, b":") || !ident(&s, p) { return 0; }
+        ctx[i] = p as u64;
+        ctx[i + 1] = ty;
+        ctx[i + 2] = (s.len() + env.len()) as u64;
+        i += 3;
+        let mut term: Vec<u8> = vec_new();
+        let mut sort: u64 = ty;
+        if sort == 26 { sort = 5; }
+        if !append_bytes(&mut term, b"x0_") || !append_bytes(&mut term, &s[p..end(&s, p)])
+            || !der_variable(sort, &term, &mut vars) || !append_bytes(&mut env, &term) || !out_byte(&mut env, 0) { return 0; }
+        if ty != 26 && ty != 2 {
+            let mut bound: Vec<u8> = vec_new();
+            if ty == 27 {
+                if !out_text(&mut bound, b"^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len ")
+                    || !append_bytes(&mut bound, &term) || !out_text(&mut bound, b")) ; (((0 : Int) $ (Makoto.Seq.get ")
+                    || !append_bytes(&mut bound, &term) || !out_text(&mut bound, b" w0)) & ((Makoto.Seq.get ")
+                    || !append_bytes(&mut bound, &term) || !out_text(&mut bound, b" w0) $ (255 : Int))))") { return 0; }
+            } else if !der_bound(ty, &term, &mut bound) { return 0; }
+            if !der_hypothesis(&mut facts, n, &bound) { return 0; }
+            n += 1;
+        }
+        p = comma;
+        if p < close {
+            if !at(&s, p, b",") { return 0; }
+            p = next(&s, p);
+        }
+    }
+    ctx[0] = i as u64;
+    if !append_bytes(&mut defs, b"def m_") || !append_bytes(&mut defs, &s[owner..end(&s, owner)])
+        || !append_bytes(&mut defs, b".sf_") || !append_bytes(&mut defs, &s[name..end(&s, name)])
+        || !append_bytes(&mut defs, &vars) { return 0; }
+    if boolean {
+        if !append_bytes(&mut defs, b" : Prop :=\n  ") { return 0; }
+    } else if !append_bytes(&mut defs, b" : Int :=\n  ") { return 0; }
+    let first: usize = next(&s, body);
+    if model_term(&s, &ctx, &env, first, stop, false, 64, &mut defs) == 0
+        || !append_bytes(&mut defs, b"\n\n") { return 0; }
+    return der_accesses(&s, &ctx, &env, first, stop, &id, &vars, &facts, n, 1, 64, &mut claims);
+}
+
+pub fn model_specs(s: &[u8], owner: usize, defs: &mut Vec<u8>, claims: &mut Vec<u8>) -> usize uses alloc {
+    let mut p: usize = skip(&s, 0);
+    let mut count: usize = 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let word: usize = next(&s, p);
+        if at(&s, p, b"spec") && at(&s, word, b"fn") {
+            let n: usize = model_spec(&s, owner, next(&s, word), &mut defs, &mut claims);
+            if n == 0 { return 0; }
+            count = count + (n - 1);
+        }
+        p = word;
+    }
+    return count;
+}
+
+fn model_record(s: &[u8], owner: usize, name: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut ty: Vec<u8> = vec_new();
+    let mut zero: Vec<u8> = vec_new();
+    let open: usize = next(&s, name);
+    let close: usize = closing(&s, open);
+    if !at(&s, open, b"{") || close >= s.len() || !shape_label(&s, name, &mut ty) || ty.len() <= 10
+        || !append_bytes(&mut dst, b"structure ") || !append_bytes(&mut dst, &ty[10..ty.len()])
+        || !append_bytes(&mut dst, b" where\n") { return false; }
+    let mut p: usize = next(&s, open);
+    let mut n: usize = 0;
+    let mut fields: [u64; 16] = [0; 16];
+    while p < close
+        decreases close - p
+    {
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let colon: usize = next(&s, p);
+        let elem: usize = next(&s, colon);
+        let comma: usize = next(&s, elem);
+        let kind: u64 = shape_type(&s, elem);
+        if n >= 16 || !ident(&s, p) || !at(&s, colon, b":") || kind == 0 || !at(&s, comma, b",")
+            || !append_bytes(&mut dst, b"  f_") || !append_bytes(&mut dst, &s[p..end(&s, p)])
+            || (n != 0 && !append_bytes(&mut zero, b", ")) || !append_bytes(&mut zero, b"f_")
+            || !append_bytes(&mut zero, &s[p..end(&s, p)]) { return false; }
+        if kind == 2 {
+            if !append_bytes(&mut dst, b" : Bool\n") || !append_bytes(&mut zero, b" := false") { return false; }
+        } else if !append_bytes(&mut dst, b" : Int\n") || !append_bytes(&mut zero, b" := (0 : Int)") { return false; }
+        let mut k: usize = 0;
+        while k < n
+            decreases n - k
+        {
+            if same_token(&s, p, fields[k] as usize) { return false; }
+            k += 1;
+        }
+        fields[n] = p as u64;
+        n += 1;
+        p = next(&s, comma);
+    }
+    return p == close && n > 0 && append_bytes(&mut dst, b"deriving DecidableEq\ninstance : Inhabited ")
+        && append_bytes(&mut dst, &ty) && append_bytes(&mut dst, b" :=\n  ")
+        && out_byte(&mut dst, 226) && out_byte(&mut dst, 159) && out_byte(&mut dst, 168)
+        && append_bytes(&mut dst, b"({ ") && append_bytes(&mut dst, &zero)
+        && append_bytes(&mut dst, b" } : ") && append_bytes(&mut dst, &ty) && out_byte(&mut dst, 41)
+        && out_byte(&mut dst, 226) && out_byte(&mut dst, 159) && out_byte(&mut dst, 169)
+        && append_bytes(&mut dst, b"\n\n");
+}
+
+pub fn model_definitions(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let owner: usize = model_owner(&s);
+    let mut p: usize = skip(&s, 0);
+    let mut ignored: Vec<u8> = vec_new();
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b"struct") && !model_record(&s, owner, next(&s, p), &mut dst) { return false; }
+        p = next(&s, p);
+    }
+    return model_specs(&s, owner, &mut dst, &mut ignored) != 0;
+}

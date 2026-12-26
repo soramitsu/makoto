@@ -1,0 +1,432 @@
+use branches::derive;
+use branches::difference_edge;
+use branches::relax;
+use branches::opposite;
+use branches::verify_graph_as;
+use files::append_bytes;
+use files::put_decimal;
+
+// Propose one unit multiplier for every edge of a negative cycle.
+// This is an incomplete search. It may skip rows that are not difference
+// constraints. The verifier will check all rows with the original columns.
+fn propose(data: &[u64], offsets: &[u64], cols: usize, selected: &mut [u64; 128]) -> bool {
+    if offsets.len() > 128 || cols == 0 || cols > 65 { return false; }
+    let mut edges: [u64; 128] = [0; 128];
+    let mut i: usize = 0;
+    while i < offsets.len()
+        decreases offsets.len() - i
+    {
+        let row: usize = offsets[i] as usize;
+        if row >= data.len() || 3 * cols > data.len() - row { return false; }
+        let edge: usize = difference_edge(&data, row, cols * 3);
+        edges[i] = edge as u64;
+        // A sum of two arbitrary rows can also be a contradiction.
+        // Keep the established difference-constraint search order.
+        if edge >= 4225 {
+            let mut j: usize = 0;
+            while j < i
+                decreases i - j
+            {
+                if opposite(&data, row, offsets[j] as usize, cols * 3) {
+                    selected[i] = 1;
+                    selected[j] = 1;
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        if edge == 0 && data[row] == 1 {
+            selected[i] = 1;
+            return true;
+        }
+        i += 1;
+    }
+    let mut dist: [u64; 130] = [0; 130];
+    let mut pred: [u64; 65] = [0; 65];
+    let mut rounds: usize = cols;
+    let mut v: usize = cols;
+    while rounds > 0
+        decreases rounds
+    {
+        v = cols;
+        let mut k: usize = 0;
+        while k < offsets.len()
+            decreases offsets.len() - k
+        {
+            let pair: usize = edges[k] as usize;
+            if pair < 4225 {
+                let status: usize = relax(&mut dist, pair / 65, pair % 65, &data, offsets[k] as usize);
+                if status == 0 { return false; }
+                if status == 2 {
+                    v = pair % 65;
+                    if v >= 65 { return false; }
+                    pred[v] = (k + 1) as u64;
+                }
+            }
+            k += 1;
+        }
+        if v == cols { return false; }
+        rounds -= 1;
+    }
+    // After one predecessor step per vertex, v is on the cycle.
+    let mut steps: usize = cols;
+    while steps > 0
+        decreases steps
+    {
+        if v >= 65 { return false; }
+        let prev: usize = pred[v] as usize;
+        if prev == 0 || prev > offsets.len() { return false; }
+        v = edges[prev - 1] as usize / 65;
+        steps -= 1;
+    }
+    let start: usize = v;
+    let mut left: usize = cols;
+    while left > 0
+        decreases left
+    {
+        if v >= 65 { return false; }
+        let prev: usize = pred[v] as usize;
+        if prev == 0 || prev > offsets.len() { return false; }
+        let e: usize = prev - 1;
+        selected[e] = 1;
+        v = edges[e] as usize / 65;
+        if v == start { return true; }
+        left -= 1;
+    }
+    return false;
+}
+
+// Bounded Fourier–Motzkin search for branches the cycle pass leaves open.
+// Each workspace row holds up to 64 nonconstant coefficients followed by
+// up to 128 multipliers of the original inequalities. Bit 31 is the sign,
+// the low 31 bits are the magnitude and 2^32 indicates exhausted precision.
+// Nothing from this workspace is available to the independent replay.
+fn mixed_cell(x: u64, y: u64, u: u64, v: u64) -> u64 {
+    let a: u64 = (x & 0x7fffffff) * (u & 0x7fffffff);
+    let b: u64 = (y & 0x7fffffff) * (v & 0x7fffffff);
+    let mut sign: u64 = x & 0x80000000;
+    let mut value: u64 = 0;
+    if sign == (y & 0x80000000) { value = a + b; }
+    else if a >= b { value = a - b; }
+    else { value = b - a; sign = y & 0x80000000; }
+    if value > 0x7fffffff { return 4294967296; }
+    if value == 0 { return 0; }
+    return sign | value;
+}
+
+// Accumulate one side of the weighted constant in base 2^32. Six limbs
+// suffice for 128 terms with 128-bit magnitudes and 31-bit multipliers.
+fn add_constant(sum: &mut [u64; 6], low: u64, high: u64, weight: u64) -> bool {
+    if weight > 0x7fffffff { return false; }
+    let mut carry: u64 = 0;
+    let mut word: u64 = low;
+    let mut i: usize = 0;
+    while i < 6
+        invariant carry <= 0xffffffff
+        decreases 6 - i
+    {
+        if i == 2 { word = high; }
+        let product: u64 = (word & 0xffffffff) * (weight & 0x7fffffff);
+        let value: u64 = product + (sum[i] & 0xffffffff) + carry;
+        sum[i] = value & 0xffffffff;
+        carry = value >> 32;
+        word = word >> 32;
+        i += 1;
+    }
+    return carry == 0;
+}
+
+// Only a row with all variable coefficients zero needs a constant test.
+fn negative_sum(data: &[u64], offsets: &[u64], multipliers: &[u64]) -> bool {
+    if offsets.len() != multipliers.len() { return false; }
+    let mut pos: [u64; 6] = [0; 6];
+    let mut neg: [u64; 6] = [0; 6];
+    let mut i: usize = 0;
+    while i < offsets.len()
+        decreases offsets.len() - i
+    {
+        if multipliers[i] > 0 {
+            let p: usize = offsets[i] as usize;
+            if p >= data.len() || data.len() - p < 3 { return false; }
+            let mut ok: bool = false;
+            if data[p] == 1 {
+                ok = add_constant(&mut neg, data[p + 1], data[p + 2], multipliers[i]);
+            } else {
+                ok = add_constant(&mut pos, data[p + 1], data[p + 2], multipliers[i]);
+            }
+            if !ok { return false; }
+        }
+        i += 1;
+    }
+    let mut j: usize = 6;
+    while j > 0
+        invariant j <= 6
+        decreases j
+    {
+        j -= 1;
+        if pos[j] != neg[j] { return neg[j] > pos[j]; }
+    }
+    return false;
+}
+
+// Choose a variable that produces the fewest pairs. A one-sided variable
+// can be eliminated without forming any combination.
+fn elimination_column(rows: &[u64], live: &[u64], vars: usize) -> usize {
+    if rows.len() != 49152 || live.len() != 256 || vars > 64 { return 64; }
+    let mut best: usize = 64;
+    let mut cost: usize = 65537;
+    let mut c: usize = 0;
+    while c < vars
+        decreases vars - c
+    {
+        let mut up: usize = 0;
+        let mut down: usize = 0;
+        let mut r: usize = 0;
+        while r < 256
+            invariant up <= r && down <= r
+            decreases 256 - r
+        {
+            if live[r] != 0 {
+                let value: u64 = rows[192 * r + c];
+                if value >= 0x80000000 { down += 1; }
+                else if value > 0 { up += 1; }
+            }
+            r += 1;
+        }
+        if up > 0 || down > 0 {
+            if up == 0 || down == 0 { return c; }
+            let pairs: usize = (up & 511) * (down & 511);
+            if pairs < cost { best = c; cost = pairs; }
+        }
+        c += 1;
+    }
+    return best;
+}
+
+fn initial_rows(data: &[u64], offsets: &[u64], vars: usize,
+    rows: &mut [u64; 49152], live: &mut [u64; 256]) -> bool {
+    if vars > 64 || offsets.len() > 128 { return false; }
+    let mut i: usize = 0;
+    while i < offsets.len()
+        decreases offsets.len() - i
+    {
+        let start: usize = offsets[i] as usize;
+        if start >= data.len() || data.len() - start < 3 * (vars + 1) { return false; }
+        let mut c: usize = 0;
+        while c < vars
+            decreases vars - c
+        {
+            let p: usize = start + 3 * (c + 1);
+            if data[p + 2] != 0 || data[p + 1] > 0x7fffffff { return false; }
+            let mut value: u64 = data[p + 1];
+            if data[p] == 1 && value != 0 { value = value | 0x80000000; }
+            rows[192 * i + c] = value;
+            c += 1;
+        }
+        rows[192 * i + vars + i] = 1;
+        live[i] = 1;
+        i += 1;
+    }
+    return true;
+}
+
+// Return 0 on exhausted precision, 1 for a new inequality, or 2 if
+// all variables cancelled. The original rows have opposite pivot signs.
+fn combine(rows: &mut [u64; 49152], a: usize, b: usize, dst: usize, column: usize,
+    vars: usize, width: usize) -> usize {
+    if a >= 256 || b >= 256 || dst >= 256 || column >= vars || vars > 64 || width > 192 { return 0; }
+    let mut u: u64 = rows[192 * b + column] & 0x7fffffff;
+    let mut v: u64 = rows[192 * a + column] & 0x7fffffff;
+    if u == 0 || v == 0 { return 0; }
+    if u == v { u = 1; v = 1; }
+    let mut kind: usize = 2;
+    let mut c: usize = 0;
+    while c < width
+        decreases width - c
+    {
+        let cell: u64 = mixed_cell(rows[192 * a + c], rows[192 * b + c], u, v);
+        if cell > 0xffffffff { return 0; }
+        if c < vars && cell != 0 { kind = 1; }
+        rows[192 * dst + c] = cell;
+        c += 1;
+    }
+    return kind;
+}
+
+// Live tags 2 and 3 distinguish the opposite sides of this pass. Fresh
+// rows use tag 1, so they cannot feed back into their own elimination.
+fn eliminate(data: &[u64], offsets: &[u64], cols: usize, selected: &mut [u64; 128]) -> bool {
+    if offsets.len() > 128 || cols < 2 || cols > 65 { return false; }
+    let vars: usize = cols - 1;
+    let width: usize = vars + offsets.len();
+    let mut rows: [u64; 49152] = [0; 49152];
+    let mut live: [u64; 256] = [0; 256];
+    let ready: bool = initial_rows(&data, &offsets, vars, &mut rows, &mut live);
+    if !ready { return false; }
+    let mut rounds: usize = vars;
+    let mut budget: usize = 4096;
+    while rounds > 0
+        decreases rounds
+    {
+        let column: usize = elimination_column(&rows, &live, vars);
+        if column >= vars { return false; }
+        let mut r: usize = 0;
+        while r < 256
+            decreases 256 - r
+        {
+            if live[r] != 0 {
+                let value: u64 = rows[192 * r + column];
+                if value >= 0x80000000 { live[r] = 3; }
+                else if value > 0 { live[r] = 2; }
+            }
+            r += 1;
+        }
+        let mut empty: usize = 0;
+        let mut a: usize = 0;
+        while a < 256
+            decreases 256 - a
+        {
+            if live[a] == 2 {
+                let mut b: usize = 0;
+                while b < 256
+                    decreases 256 - b
+                {
+                    if live[b] == 3 {
+                        if budget == 0 { return false; }
+                        budget -= 1;
+                        while empty < 256 && live[empty] != 0
+                            decreases 256 - empty
+                        {
+                            empty += 1;
+                        }
+                        if empty >= 256 { return false; }
+                        let kind: usize = combine(&mut rows, a, b, empty, column, vars, width);
+                        if kind == 0 { return false; }
+                        if kind == 1 { live[empty] = 1; }
+                        else {
+                            let first: usize = 192 * empty + vars;
+                            let stop: usize = first + offsets.len();
+                            if negative_sum(&data, &offsets, &rows[first..stop]) {
+                                let mut j: usize = 0;
+                                while j < offsets.len()
+                                    decreases offsets.len() - j
+                                {
+                                    selected[j] = rows[first + j];
+                                    j += 1;
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                    b += 1;
+                }
+            }
+            a += 1;
+        }
+        r = 0;
+        while r < 256
+            decreases 256 - r
+        {
+            if live[r] > 1 { live[r] = 0; }
+            r += 1;
+        }
+        rounds -= 1;
+    }
+    return false;
+}
+
+fn write_branch(dst: &mut Vec<u8>, data: &[u64], offsets: &[u64], cols: usize) -> bool uses alloc {
+    let mut selected: [u64; 128] = [0; 128];
+    if offsets.len() > selected.len() { return false; }
+    let proposed: bool = propose(&data, &offsets, cols, &mut selected);
+    if !proposed {
+        let fallback: bool = eliminate(&data, &offsets, cols, &mut selected);
+        if !fallback { return false; }
+    }
+    let opened: bool = append_bytes(&mut dst, b"[");
+    if !opened { return false; }
+    let mut r: usize = 0;
+    while r < offsets.len()
+        decreases offsets.len() - r
+    {
+        if r > 0 {
+            let separated: bool = append_bytes(&mut dst, b",");
+            if !separated { return false; }
+        }
+        if selected[r] > 1 {
+            let saved: bool = put_decimal(&mut dst, selected[r]);
+            if !saved { return false; }
+        } else if selected[r] == 1 {
+            let saved: bool = append_bytes(&mut dst, b"1");
+            if !saved { return false; }
+        } else {
+            let saved: bool = append_bytes(&mut dst, b"0");
+            if !saved { return false; }
+        }
+        r += 1;
+    }
+    return append_bytes(&mut dst, b"]");
+}
+
+fn candidate(graph: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut nodes: [u64; 1538] = [0; 1538];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut output: [u64; 16512] = [0; 16512];
+    let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);
+    if count == 0 || count > 128 { return false; }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let p: usize = i * 129;
+        let rows: usize = output[p] as usize;
+        if rows == 0 || rows > 128 { return false; }
+        let stop: usize = p + 1 + rows;
+        if i > 0 {
+            let separated: bool = append_bytes(&mut dst, b",");
+            if !separated { return false; }
+        }
+        let written: bool = write_branch(&mut dst, &data, &output[p + 1..stop], nodes[0] as usize);
+        if !written { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// The untrusted producer receives only the graph and expected identities.
+// Never publish partial output. Replay the serialized bytes from scratch.
+pub fn produce(graph: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool {
+    return produce_as(&graph, &base, &goal, &id, false, &mut dst);
+}
+
+// Keep the preparation bit of the pinned graph in the new envelope.
+pub fn produce_as(graph: &[u8], base: &[u8], goal: &[u8], id: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool {
+    if dst.len() != 0 { return false; }
+    let begin: bool = append_bytes(&mut dst, b"{\"base\":\"");
+    if !begin { return false; }
+    let base_ok: bool = append_bytes(&mut dst, &base);
+    if !base_ok { return false; }
+    let goal_key: bool = append_bytes(&mut dst, b"\",\"goal\":\"");
+    if !goal_key { return false; }
+    let goal_ok: bool = append_bytes(&mut dst, &goal);
+    if !goal_ok { return false; }
+    let id_key: bool = append_bytes(&mut dst, b"\",\"id\":\"");
+    if !id_key { return false; }
+    let id_ok: bool = append_bytes(&mut dst, &id);
+    if !id_ok { return false; }
+    if prepared {
+        let marker: bool = append_bytes(&mut dst, b"\",\"prepared\":true,");
+        if !marker { return false; }
+    }
+    else {
+        let sep: bool = append_bytes(&mut dst, b"\",");
+        if !sep { return false; }
+    }
+    let profile: bool = append_bytes(&mut dst, b"\"profile\":\"makoto-linear/4\",\"translation\":\"direct\",\"weights\":[");
+    if !profile { return false; }
+    let built: bool = candidate(&graph, &mut dst);
+    if !built { return false; }
+    let closed: bool = append_bytes(&mut dst, b"]}");
+    if !closed { return false; }
+    return verify_graph_as(&graph, &dst, &base, &goal, &id, prepared);
+}

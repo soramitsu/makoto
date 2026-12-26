@@ -1,0 +1,1726 @@
+use reduce::reduce_constants;
+use statement::statement_tree;
+use reduce::gate_value;
+use files::bytes_equal;
+
+// Ground congruence closure on the typed statement. A class contains
+// expressions required to agree under the current hypotheses. Class ids
+// 1 and 2 denote false and true propositions, 3 and 4 Bool values. Never
+// merge values of different sorts. The remaining ids are term offsets.
+fn class_slot(i: usize) -> usize {
+    if i < 6 { return i; }
+    return i / 6 + 4;
+}
+
+fn representative(parents: &[u64], i: usize) -> usize {
+    let mut k: usize = i;
+    while k > 0
+        invariant k <= i
+        decreases k
+    {
+        let slot: usize = class_slot(k);
+        if slot >= parents.len() { return k; }
+        let next: usize = parents[slot] as usize;
+        if next >= k { return k; }
+        k = next;
+    }
+    return 0;
+}
+
+fn equate(parents: &mut [u64; 10926], i: usize, j: usize) {
+    if i >= 65532 || j >= 65532 { return; }
+    let a: usize = representative(&parents, i);
+    let b: usize = representative(&parents, j);
+    if a == b { return; }
+    if a < b { parents[class_slot(b)] = a as u64; }
+    else { parents[class_slot(a)] = b as u64; }
+    parents[0] = 1;
+}
+
+fn truth(k: usize) -> usize {
+    if k == 1 || k == 3 { return 1; }
+    if k == 2 || k == 4 { return 2; }
+    return 0;
+}
+
+fn require_value(parents: &mut [u64; 10926], i: usize, sort: u64, bit: bool) {
+    let mut k: usize = 1;
+    if sort == 2 { k = 3; }
+    if bit { k += 1; }
+    equate(&mut parents, i, k);
+}
+
+// Equal, different, or no comparison when a span is out of range.
+fn compare_literals(a: &[u64], s: &[u8], x: usize, y: usize) -> usize {
+    if a.len() != 65535 || x > 65529 || y > 65529 { return 0; }
+    if a[x] != a[y] { return 2; }
+    if a[x] == 6 || a[x] == 28 {
+        let first: usize = a[x + 1] as usize;
+        let stop: usize = a[x + 2] as usize;
+        let other: usize = a[y + 1] as usize;
+        let last: usize = a[y + 2] as usize;
+        if first > stop || stop > s.len() || other > last || last > s.len() { return 0; }
+        if bytes_equal(&s[first..stop], &s[other..last]) { return 1; }
+        return 2;
+    }
+    if a[x + 1] != a[y + 1] || a[x + 2] != a[y + 2] { return 2; }
+    return 1;
+}
+
+fn commutative(op: u64) -> bool {
+    return op == 10 || op == 16 || op == 17 || op == 22 || op == 23 || op == 25 || op == 29;
+}
+
+// Hashes select candidate nodes only. Every merge compares the complete
+// head and all child classes, or the exact typed literal. Excessive probing
+// leaves a node unmerged, which can only miss a proof.
+fn intern_term(s: &[u8], a: &[u64], i: usize, parents: &mut [u64; 10926], table: &mut [u64; 16381]) {
+    if a.len() != 65535 || i > 65529 { return; }
+    let op: u64 = a[i];
+    if op == 2 || op == 3 || op == 4 { return; }
+    let leaf: bool = op == 1 || op == 5 || op == 6 || op == 28;
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    let mut z: usize = 0;
+    if leaf {
+        if op == 6 || op == 28 { x = a[i + 3] as usize; }
+        else { x = (a[i + 1] % 16381) as usize; }
+    } else {
+        x = representative(&parents, a[i + 1] as usize);
+        y = representative(&parents, a[i + 2] as usize);
+        z = representative(&parents, a[i + 3] as usize);
+        if x > y && commutative(op) {
+            let swap: usize = x;
+            x = y;
+            y = swap;
+        }
+    }
+    if op > 65535 || x > 131071 || y > 131071 || z > 131071 { return; }
+    let mut index: usize = (((op as usize * 257 + x) * 257 + y) * 257 + z) % 16381;
+    let mut left: usize = 256;
+    while left > 0
+        decreases left
+    {
+        if index >= 16381 { return; }
+        let j: usize = table[index] as usize;
+        if j == 0 { table[index] = i as u64; return; }
+        if j > 65529 { return; }
+        if op == a[j] {
+            if leaf {
+                if compare_literals(&a, &s, i, j) == 1 { equate(&mut parents, i, j); return; }
+            } else if z == representative(&parents, a[j + 3] as usize) {
+                let first: usize = representative(&parents, a[j + 1] as usize);
+                let second: usize = representative(&parents, a[j + 2] as usize);
+                if (x == first && y == second) || (commutative(op) && x == second && y == first) {
+                    equate(&mut parents, i, j);
+                    return;
+                }
+            }
+        }
+        index = (index + 1) % 16381;
+        left = left - 1;
+    }
+}
+
+// Enforce all valuations of each propositional gate still compatible
+// with its assigned inputs and output. A singleton mask fixes the bit.
+fn gate_step(parents: &mut [u64; 10926], op: u64, i: usize, x: usize, y: usize) -> bool {
+    let fixed: usize = truth(representative(&parents, i));
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    let mut both: usize = 0;
+    let mut n: usize = 0;
+    while n < 4
+        decreases 4 - n
+    {
+        let u: usize = 1 + n / 2;
+        let v: usize = 1 + n % 2;
+        let mut w: usize = 1;
+        if gate_value(op, u == 2, v == 2) { w = 2; }
+        if (truth(x) == 0 || truth(x) == u) && (truth(y) == 0 || truth(y) == v)
+            && (fixed == 0 || fixed == w) && (x != y || u == v) {
+            left = left | u;
+            right = right | v;
+            both = both | w;
+        }
+        n += 1;
+    }
+    if both == 0 { return false; }
+    if left < 3 { equate(&mut parents, x, left); }
+    if right < 3 { equate(&mut parents, y, right); }
+    if both < 3 { equate(&mut parents, i, both); }
+    return true;
+}
+
+fn int_lt(a: &[u64], x: usize, y: usize) -> bool {
+    if a[x + 2] != a[y + 2] { return a[x + 2] == 1; }
+    if a[x + 2] == 1 { return a[x + 1] > a[y + 1]; }
+    return a[x + 1] < a[y + 1];
+}
+
+// Return 1 on contradiction, a proposition id for a possible split,
+// otherwise zero. Unknown premises cannot justify a new equality.
+fn infer_node(s: &[u8], a: &[u64], i: usize, parents: &mut [u64; 10926], literal: &[u64]) -> usize {
+    if a.len() != 65535 || literal.len() != 10926 || i > 65529 { return 0; }
+    let op: u64 = a[i];
+    if op < 12 || op > 25 { return 0; }
+    if a[i + 1] > 65529 || a[i + 2] > 65529 { return 0; }
+    let fixed: usize = truth(representative(&parents, i));
+    let x: usize = representative(&parents, a[i + 1] as usize);
+    let y: usize = representative(&parents, a[i + 2] as usize);
+    if op >= 22 {
+        let mut __mkc_test_5413: bool = false;
+        let __mkc_call_5417 = gate_step(&mut parents, op, i, x, y);
+        __mkc_test_5413 = !__mkc_call_5417;
+        if __mkc_test_5413 { return 1; }
+        if fixed != 0 && truth(x) == 0 && truth(y) == 0 { return x; }
+        return 0;
+    }
+    if op == 12 {
+        let z: usize = representative(&parents, a[i + 3] as usize);
+        if truth(x) == 2 || y == z { equate(&mut parents, i, y); }
+        else if truth(x) == 1 { equate(&mut parents, i, z); }
+        else { return x; }
+        return 0;
+    }
+    if op >= 13 && op <= 15 {
+        if truth(x) != 0 {
+            require_value(&mut parents, i, a[i + 4], (truth(x) == 2) == (op == 13));
+        }
+        if fixed != 0 {
+            let source: usize = a[i + 1] as usize;
+            require_value(&mut parents, x, a[source + 4], (fixed == 2) == (op == 13));
+        }
+        return 0;
+    }
+    let lx: usize = literal[class_slot(x)] as usize;
+    let ly: usize = literal[class_slot(y)] as usize;
+    if lx > 65529 || ly > 65529 { return 0; }
+    if op == 16 || op == 17 {
+        if fixed != 0 && (fixed == 2) == (op == 16) { equate(&mut parents, x, y); }
+        if x == y { require_value(&mut parents, i, 4, op == 16); }
+        else if lx != 0 && ly != 0 {
+            let cmp: usize = compare_literals(&a, &s, lx, ly);
+            if cmp != 0 { require_value(&mut parents, i, 4, (cmp == 2) == (op == 17)); }
+        } else if truth(x) != 0 && truth(y) != 0 {
+            require_value(&mut parents, i, 4, op == 17);
+        } else if fixed != 0 && (fixed == 2) == (op == 17) {
+            if truth(x) != 0 { require_value(&mut parents, y, 2, truth(x) == 1); }
+            if truth(y) != 0 { require_value(&mut parents, x, 2, truth(y) == 1); }
+        }
+        return 0;
+    }
+    if x == y {
+        require_value(&mut parents, i, 4, op == 19 || op == 21);
+    } else if lx != 0 && ly != 0 {
+        let mut holds: bool = int_lt(&a, lx, ly);
+        if op == 19 { holds = !int_lt(&a, ly, lx); }
+        else if op == 20 { holds = int_lt(&a, ly, lx); }
+        else if op == 21 { holds = !int_lt(&a, lx, ly); }
+        require_value(&mut parents, i, 4, holds);
+    }
+    return 0;
+}
+
+// A difference edge from u to v with cost c is the necessary condition
+// v <= u + c. A negative cycle is impossible over the mathematical Ints.
+// Slot zero is the integer zero. Every other vertex is a congruence class.
+fn order_edge(edges: &mut [u64; 65535], u: usize, v: usize, cost: u64, negative: bool) {
+    let p: usize = edges[0] as usize;
+    if p > 65530 || u >= 10926 || v >= 10926 { return; }
+    edges[p + 1] = u as u64;
+    edges[p + 2] = v as u64;
+    edges[p + 3] = cost;
+    edges[p + 4] = 0;
+    if negative { edges[p + 4] = 1; }
+    edges[0] = (p + 4) as u64;
+}
+
+fn offset_edges(edges: &mut [u64; 65535], u: usize, v: usize, cost: u64, negative: bool) {
+    order_edge(&mut edges, u, v, cost, negative);
+    order_edge(&mut edges, v, u, cost, !negative);
+}
+
+fn integer_slot(parents: &[u64], child: u64) -> usize {
+    return class_slot(representative(&parents, child as usize));
+}
+
+// Distances start at zero and only decrease. Use two unsigned words for
+// the magnitude, so an entire path of u64 constants fits exactly.
+fn improve(dist: &mut [u64; 21852], from: usize, to: usize, cost: u64, negative: bool) -> bool {
+    if from >= 10926 || to >= 10926 { return false; }
+    let mut lo: u64 = dist[2 * from];
+    let mut hi: u64 = dist[2 * from + 1];
+    if negative {
+        if lo > 18446744073709551615u64 - cost {
+            if hi == 18446744073709551615u64 { return false; }
+            hi += 1;
+            lo = lo - (18446744073709551615u64 - cost) - 1;
+        } else { lo += cost; }
+    } else if lo < cost {
+        if hi == 0 { return false; }
+        hi = hi - 1;
+        lo = 18446744073709551615u64 - (cost - lo) + 1;
+    } else { lo = lo - cost; }
+    if hi < dist[2 * to + 1] || (hi == dist[2 * to + 1] && lo <= dist[2 * to]) { return false; }
+    dist[2 * to] = lo;
+    dist[2 * to + 1] = hi;
+    return true;
+}
+
+fn impossible_order(edges: &[u64], vertices: usize, work: &mut [u64; 1]) -> bool {
+    if edges.len() != 65535 { return false; }
+    let mut dist: [u64; 21852] = [0; 21852];
+    let mut rounds: usize = vertices;
+    while rounds > 0
+        decreases rounds
+    {
+        if work[0] < edges[0] / 4 { return false; }
+        work[0] = work[0] - edges[0] / 4;
+        let mut changed: bool = false;
+        let mut p: usize = 0;
+        while p < edges[0] as usize
+            decreases edges[0] as usize - p
+        {
+        if p > 65530 { return false; }
+            let mut __mkc_test_9536: bool = false;
+            __mkc_test_9536 = improve(&mut dist, edges[p + 1] as usize, edges[p + 2] as usize,
+                edges[p + 3], edges[p + 4] == 1);
+            if __mkc_test_9536 { changed = true; }
+            p += 4;
+        }
+        if !changed { return false; }
+        rounds = rounds - 1;
+    }
+    return true;
+}
+
+fn sum_key(x: usize, y: usize) -> usize {
+    if x >= 10926 || y >= 10926 { return 0; }
+    if x > y { return (y * 10926 + x) % 16381; }
+    return (x * 10926 + y) % 16381;
+}
+
+// When the statement mentions b + c explicitly, move the subtrahend
+// across a comparison of a - b with c. Match both operands after lookup.
+fn move_subtrahend(a: &[u64], parents: &[u64], sums: &[u64], edges: &mut [u64; 65535],
+    difference: usize, c: usize, strict: u64, reverse: bool) {
+    if a.len() != 65535 || sums.len() != 16381 || difference > 65529 { return; }
+    if a[difference + 1] > 65529 || a[difference + 2] > 65529 { return; }
+    let left: usize = integer_slot(&parents, a[difference + 1]);
+    let b: usize = integer_slot(&parents, a[difference + 2]);
+    if left == c {
+        // a - b <= a forces b >= 0. The converse order forces b <= 0.
+        if reverse { order_edge(&mut edges, 0, b, strict, true); }
+        else { order_edge(&mut edges, b, 0, strict, true); }
+    }
+    let i: usize = sums[sum_key(b, c)] as usize;
+    if i == 0 || i > 65529 || a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+    let x: usize = integer_slot(&parents, a[i + 1]);
+    let y: usize = integer_slot(&parents, a[i + 2]);
+    if !((x == b && y == c) || (x == c && y == b)) { return; }
+    let right: usize = class_slot(representative(&parents, i));
+    if reverse { order_edge(&mut edges, left, right, strict, true); }
+    else { order_edge(&mut edges, right, left, strict, true); }
+}
+
+// Record x <= y, optionally strict. Cancel equal terms in (a-b) <=
+// (a-c), (a-c) <= (b-c) and compare differences with literal bounds.
+fn difference_order(a: &[u64], parents: &[u64], literal: &[u64], diff: &[u64],
+    sums: &[u64], edges: &mut [u64; 65535], x: usize, y: usize, strict: u64) {
+    if a.len() != 65535 || diff.len() != 10926 || literal.len() != 10926 || x >= 10926 || y >= 10926 { return; }
+    order_edge(&mut edges, y, x, strict, true);
+    let dx: usize = diff[x] as usize;
+    let dy: usize = diff[y] as usize;
+    if dx > 65529 || dy > 65529 || literal[x] > 65529 || literal[y] > 65529 { return; }
+    if dx != 0 && (a[dx + 1] > 65529 || a[dx + 2] > 65529) { return; }
+    if dy != 0 && (a[dy + 1] > 65529 || a[dy + 2] > 65529) { return; }
+    if dx != 0 { move_subtrahend(&a, &parents, &sums, &mut edges, dx, y, strict, false); }
+    if dy != 0 { move_subtrahend(&a, &parents, &sums, &mut edges, dy, x, strict, true); }
+    if dx != 0 && literal[y] != 0 {
+        let upper: usize = literal[y] as usize;
+        let from: usize = integer_slot(&parents, a[dx + 2]);
+        let to: usize = integer_slot(&parents, a[dx + 1]);
+        if a[upper + 1] == 0 { order_edge(&mut edges, from, to, strict, true); }
+        else { order_edge(&mut edges, from, to, a[upper + 1], a[upper + 2] == 1); }
+    }
+    if dy != 0 && literal[x] != 0 {
+        let lower: usize = literal[x] as usize;
+        let src: usize = integer_slot(&parents, a[dy + 1]);
+        let dst: usize = integer_slot(&parents, a[dy + 2]);
+        if a[lower + 1] == 0 { order_edge(&mut edges, src, dst, strict, true); }
+        else { order_edge(&mut edges, src, dst, a[lower + 1], a[lower + 2] == 0); }
+    }
+    if dx != 0 && dy != 0 {
+        let ax: usize = integer_slot(&parents, a[dx + 1]);
+        let bx: usize = integer_slot(&parents, a[dx + 2]);
+        let ay: usize = integer_slot(&parents, a[dy + 1]);
+        let by_slot: usize = integer_slot(&parents, a[dy + 2]);
+        if ax == ay { order_edge(&mut edges, bx, by_slot, strict, true); }
+        if bx == by_slot { order_edge(&mut edges, ay, ax, strict, true); }
+    }
+}
+
+// A class has an independently known lower bound of zero, an optional
+// finite upper bound and its value. Never infer a bound from the machine
+// width. Every entry follows from an asserted edge or an integer operator.
+fn at_most(facts: &mut [u64; 32778], i: usize, bound: u64) {
+    if i > 32775 { return; }
+    if facts[i + 1] == 0 || bound < facts[i + 2] {
+        facts[i + 1] = 1;
+        facts[i + 2] = bound;
+    }
+}
+
+fn transfer_bounds(facts: &mut [u64; 32778], edges: &[u64]) {
+    if edges.len() != 65535 { return; }
+    let mut p: usize = 0;
+    while p < edges[0] as usize
+        decreases edges[0] as usize - p
+    {
+        if p > 65530 { return; }
+        if edges[p + 1] >= 10926 || edges[p + 2] >= 10926 { return; }
+        let u: usize = 3usize * edges[p + 1] as usize;
+        let v: usize = 3usize * edges[p + 2] as usize;
+        let cost: u64 = edges[p + 3];
+        let minus: bool = edges[p + 4] == 1;
+        // v <= u + c. Nonnegative v and nonpositive c force u >= 0.
+        if facts[v] == 1 && (minus || cost == 0) { facts[u] = 1; }
+        if facts[u + 1] == 1 {
+            let upper: u64 = facts[u + 2];
+            if minus && upper >= cost { at_most(&mut facts, v, upper - cost); }
+            else if !minus && upper <= 18446744073709551615u64 - cost {
+                at_most(&mut facts, v, upper + cost);
+            }
+        }
+        p += 4;
+    }
+}
+
+fn fact_edges(edges: &mut [u64; 65535], facts: &[u64], dest: usize) {
+    if facts.len() != 32778 || dest > 32775 { return; }
+    if facts[dest] == 1 { order_edge(&mut edges, dest / 3, 0, 0, false); }
+    if facts[dest + 1] == 1 { order_edge(&mut edges, 0, dest / 3, facts[dest + 2], false); }
+}
+
+fn arithmetic_edges(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535]) {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return; }
+    let mut facts: [u64; 32778] = [0; 32778];
+    facts[0] = 1;
+    facts[1] = 1;
+    let end: usize = a[0] as usize;
+    let mut rounds: usize = 4;
+    while rounds > 0
+        decreases rounds
+    {
+        transfer_bounds(&mut facts, &edges);
+        let mut i: usize = 6;
+        while i < end
+            decreases end - i
+        {
+            if i > 65529 { return; }
+            let op: u64 = a[i];
+            if op == 10 || op == 11 || op == 29 || op == 26 || op == 51 || op == 44 || op == 45 {
+                if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+                let x: usize = 3 * integer_slot(&parents, a[i + 1]);
+                let y: usize = 3 * integer_slot(&parents, a[i + 2]);
+                let dest: usize = 3 * class_slot(representative(&parents, i));
+                let lo: bool = facts[x] == 1 && facts[y] == 1;
+                let u: u64 = facts[x + 2];
+                let v: u64 = facts[y + 2];
+                if (op == 10 || op == 29) && lo { facts[dest] = 1; }
+                // Both unsigned masks use the corresponding low bits.
+                // A nonnegative input bounds those bits and their AND.
+                if op == 26 || op == 51 {
+                    // A premise can equate the result with either input.
+                    // Use the bound flags from the same state as u and v.
+                    let upper_x: bool = facts[x] == 1 && facts[x + 1] == 1;
+                    let upper_y: bool = facts[y] == 1 && facts[y + 1] == 1;
+                    facts[dest] = 1;
+                    if op == 51 { at_most(&mut facts, dest, 4294967295); }
+                    if upper_x { at_most(&mut facts, dest, u); }
+                    if upper_y { at_most(&mut facts, dest, v); }
+                }
+                // Euclidean division by a positive literal. Quotient
+                // bounds here additionally require a nonnegative input.
+                if op == 44 || op == 45 {
+                    let divisor: usize = literal[y / 3] as usize;
+                    if divisor != 0 && divisor <= 65529 && a[divisor + 2] == 0 && a[divisor + 1] > 0 {
+                        let n: u64 = a[divisor + 1];
+                        if op == 44 {
+                            facts[dest] = 1;
+                            at_most(&mut facts, dest, n - 1);
+                        } else if facts[x] == 1 {
+                            facts[dest] = 1;
+                            if facts[x + 1] == 1 { at_most(&mut facts, dest, u / n); }
+                        }
+                    }
+                }
+                if op == 11 && facts[x + 1] == 1 && facts[y] == 1 { at_most(&mut facts, dest, u); }
+                if facts[x + 1] == 1 && facts[y + 1] == 1 {
+                    if op == 10 && u <= 18446744073709551615u64 - v {
+                        at_most(&mut facts, dest, u + v);
+                    }
+                    if op == 29 && lo && (v == 0 || u <= 18446744073709551615u64 / v) {
+                        at_most(&mut facts, dest, u * v);
+                    }
+                }
+                if rounds == 1 {
+                    if op == 10 {
+                        if facts[x] == 1 { order_edge(&mut edges, dest / 3, y / 3, 0, false); }
+                        if facts[y] == 1 { order_edge(&mut edges, dest / 3, x / 3, 0, false); }
+                        if facts[x + 1] == 1 { order_edge(&mut edges, y / 3, dest / 3, u, false); }
+                        if facts[y + 1] == 1 { order_edge(&mut edges, x / 3, dest / 3, v, false); }
+                    }
+                    if op == 11 && facts[y] == 1 { order_edge(&mut edges, x / 3, dest / 3, 0, false); }
+                    fact_edges(&mut edges, &facts, dest);
+                }
+            }
+            i += 6;
+        }
+        rounds = rounds - 1;
+    }
+}
+
+// A zero-cost path from u to v entails v <= u. If an edge closes the
+// path, its endpoints are equal. Use the original class ids throughout
+// the pass. The next round rebuilds all tables after any new equalities.
+fn order_equalities(edges: &[u64], parents: &mut [u64; 10926], work: &mut [u64; 1]) {
+    if edges.len() != 65535 { return; }
+    let mut head: [u64; 10926] = [0; 10926];
+    let mut link: [u64; 16384] = [0; 16384];
+    let mut seen: [u64; 10926] = [0; 10926];
+    let mut queue: [u64; 10926] = [0; 10926];
+    let mut p: usize = 0;
+    while p < edges[0] as usize
+        decreases edges[0] as usize - p
+    {
+        if p > 65530 { return; }
+        if edges[p + 3] == 0 && edges[p + 1] != edges[p + 2] {
+            let u: usize = edges[p + 1] as usize;
+            if u >= 10926 || p / 4 >= 16384 { return; }
+            link[p / 4] = head[u];
+            head[u] = (p + 1) as u64;
+        }
+        p += 4;
+    }
+    let mut source: usize = 5;
+    while source < 10926
+        invariant source >= 5
+        decreases 10926 - source
+    {
+        if head[source] != 0 {
+            let mut n: usize = 1;
+            let mut k: usize = 0;
+            queue[0] = source as u64;
+            seen[source] = source as u64;
+            while k < n && k < 10926
+                decreases 10926 - k
+            {
+                let vertex: usize = queue[k] as usize;
+                if vertex >= 10926 { return; }
+                let mut edge: usize = head[vertex] as usize;
+                while edge != 0
+                    decreases edge
+                {
+                    if work[0] == 0 { return; }
+                    work[0] = work[0] - 1;
+                    if edge > 65533 { return; }
+                    let dest: usize = edges[edge + 1] as usize;
+                    if dest >= 10926 { return; }
+                    if dest == source && vertex >= 5 {
+                        equate(&mut parents, (source - 4) * 6, (vertex - 4) * 6);
+                    }
+                    if seen[dest] != source as u64 {
+                        seen[dest] = source as u64;
+                        if n >= 10926 { return; }
+                        queue[n] = dest as u64;
+                        n += 1;
+                    }
+                    let prior: usize = link[(edge - 1) / 4] as usize;
+                    if prior >= edge { return; }
+                    edge = prior;
+                }
+                k += 1;
+            }
+        }
+        source += 1;
+    }
+}
+
+// Exact inverse for integer addition. This also lets Seq.get compare
+// the index in a postcondition with the one used before an increment.
+fn cancel_sums(a: &[u64], parents: &mut [u64; 10926]) {
+    if a.len() != 65535 || a[0] > 65535 { return; }
+    let mut differences: [u64; 10926] = [0; 10926];
+    let mut sums: [u64; 10926] = [0; 10926];
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 11 { differences[class_slot(representative(&parents, i))] = i as u64; }
+        if a[i] == 10 { sums[class_slot(representative(&parents, i))] = i as u64; }
+        i += 6;
+    }
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        // Conversely (x - y) + y = x and y + (x - y) = x over Int.
+        if a[i] == 10 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+            let lhs: usize = differences[integer_slot(&parents, a[i + 1])] as usize;
+            let rhs: usize = differences[integer_slot(&parents, a[i + 2])] as usize;
+            if lhs != 0 && lhs <= 65529 && representative(&parents, a[lhs + 2] as usize) == representative(&parents, a[i + 2] as usize) {
+                equate(&mut parents, i, a[lhs + 1] as usize);
+            }
+            if rhs != 0 && rhs <= 65529 && representative(&parents, a[rhs + 2] as usize) == representative(&parents, a[i + 1] as usize) {
+                equate(&mut parents, i, a[rhs + 1] as usize);
+            }
+        }
+        if a[i] == 11 {
+            if a[i + 1] > 65529 { return; }
+            let plus: usize = sums[integer_slot(&parents, a[i + 1])] as usize;
+            if plus != 0 && plus <= 65529 {
+                let removed: usize = representative(&parents, a[i + 2] as usize);
+                let x: usize = representative(&parents, a[plus + 1] as usize);
+                let y: usize = representative(&parents, a[plus + 2] as usize);
+                if x == removed { equate(&mut parents, i, y); }
+                if y == removed { equate(&mut parents, i, x); }
+            }
+        }
+        i += 6;
+    }
+}
+
+// Look up a directly established bound v <= u or v < u.
+fn has_bound(edges: &[u64], u: usize, v: usize, strict: bool) -> bool {
+    if edges.len() != 65535 { return false; }
+    if !strict && u == v { return true; }
+    let mut p: usize = 0;
+    while p < edges[0] as usize
+        decreases edges[0] as usize - p
+    {
+        if p > 65530 { return false; }
+        if edges[p + 1] == u as u64 && edges[p + 2] == v as u64 {
+            if edges[p + 3] == 0 && !strict { return true; }
+            if edges[p + 3] != 0 && edges[p + 4] == 1 { return true; }
+        }
+        p += 4;
+    }
+    return false;
+}
+
+// list_slice xs lo hi = (xs.drop lo.toNat).take (hi - lo).toNat.
+// With lo <= hi its length is at most hi - lo. A nonempty result with
+// lo >= 0 starts at xs[lo] and ensures lo < len xs.
+fn slice_bounds(a: &[u64], parents: &mut [u64; 10926], literal: &[u64], edges: &mut [u64; 65535],
+    zero: usize, length: usize, slice: usize) {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 || slice > 65529 || length > 65529 { return; }
+    if a[slice + 1] > 65529 || a[slice + 2] > 65529 || a[slice + 3] > 65529 { return; }
+    let xs: usize = integer_slot(&parents, a[slice + 1]);
+    let lo: usize = integer_slot(&parents, a[slice + 2]);
+    let hi: usize = integer_slot(&parents, a[slice + 3]);
+    let seq: usize = class_slot(representative(&parents, slice));
+    let size: usize = class_slot(representative(&parents, length));
+    let bounded: bool = has_bound(&edges, hi, lo, false);
+    let nonempty: bool = zero != 0 && has_bound(&edges, lo, zero, false) && has_bound(&edges, size, zero, true);
+    let low: usize = literal[lo] as usize;
+    let high: usize = literal[hi] as usize;
+    if low > 65529 || high > 65529 { return; }
+    let nonnegative: bool = has_bound(&edges, lo, 0, false)
+        || (zero != 0 && has_bound(&edges, lo, zero, false));
+    let mut source_length: usize = 0;
+    let mut exact: usize = 0;
+    let mut inner: usize = 0;
+    let mut outer: usize = 0;
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if (a[i] == 8 || a[i] == 9 || a[i] == 10) && (a[i + 1] > 65529 || a[i + 2] > 65529) { return; }
+        if a[i] == 10 && bounded {
+            let x: usize = integer_slot(&parents, a[i + 1]);
+            let y: usize = integer_slot(&parents, a[i + 2]);
+            if (x == lo && y == size) || (x == size && y == lo) {
+                order_edge(&mut edges, hi, class_slot(representative(&parents, i)), 0, false);
+            }
+            if class_slot(representative(&parents, i)) == hi {
+                if x == lo { exact = a[i + 2] as usize; }
+                if y == lo { exact = a[i + 1] as usize; }
+            }
+        }
+        if a[i] == 1 && a[i + 2] == 0 && low != 0 && high != 0 && a[low + 2] == 0
+            && a[high + 2] == 0 && a[low + 1] <= a[high + 1] && a[i + 1] == a[high + 1] - a[low + 1] {
+            exact = i;
+        }
+        if a[i] == 8 && integer_slot(&parents, a[i + 1]) == xs {
+            source_length = class_slot(representative(&parents, i));
+            if nonempty { order_edge(&mut edges, source_length, lo, 1, true); }
+        }
+        if a[i] == 9 && nonempty {
+            let list: usize = integer_slot(&parents, a[i + 1]);
+            let at: usize = integer_slot(&parents, a[i + 2]);
+            if list == seq && at == zero { inner = i; }
+            if list == xs && at == lo { outer = i; }
+        }
+        i += 6;
+    }
+    // Only when 0 <= lo <= hi <= len xs do both clipping operations
+    // preserve the exact difference. Match hi = lo + n or two literals.
+    if nonnegative && bounded && source_length != 0 && has_bound(&edges, source_length, hi, false) {
+        if has_bound(&edges, hi, lo, true) { order_edge(&mut edges, size, 0, 1, true); }
+        if low != 0 && a[low + 1] == 0 { exact = a[slice + 3] as usize; }
+        if exact != 0 { equate(&mut parents, length, exact); }
+    }
+    if inner != 0 && outer != 0 { equate(&mut parents, inner, outer); }
+}
+
+// A full-list bound applies at every integer index. Out-of-range Seq.get
+// returns zero. A prefix bound only applies below its stated upper limit.
+fn element_bounds(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535]) {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return; }
+    let mut ranges: [u64; 10926] = [0; 10926];
+    let mut lengths: [u64; 10926] = [0; 10926];
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        let op: u64 = a[i];
+        if (op == 7 || op == 39 || op == 40 || op == 43) && representative(&parents, i) == 2 {
+            if a[i + 1] > 65529 { return; }
+            ranges[integer_slot(&parents, a[i + 1])] = i as u64;
+        }
+        if op == 8 {
+            if a[i + 1] > 65529 { return; }
+            lengths[integer_slot(&parents, a[i + 1])] = class_slot(representative(&parents, i)) as u64;
+        }
+        i += 6;
+    }
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 9 || a[i] == 37 || a[i] == 42 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+            let xs: usize = integer_slot(&parents, a[i + 1]);
+            let dest: usize = class_slot(representative(&parents, i));
+            if a[i] == 9 {
+                let prop: usize = ranges[xs] as usize;
+                if prop > 65529 { return; }
+                if prop != 0 {
+                    let mut available: bool = a[prop] == 7 || a[prop] == 39;
+                    let index: usize = literal[integer_slot(&parents, a[i + 2])] as usize;
+                    let bound: usize = a[prop + 2] as usize;
+                    if bound > 65529 || index > 65529 { return; }
+                    if index != 0 && bound != 0 && a[bound] == 1 && int_lt(&a, index, bound) { available = true; }
+                    if available {
+                        let mut max: u64 = 18446744073709551615u64;
+                        if a[prop] == 7 || a[prop] == 43 { max = 255; }
+                        order_edge(&mut edges, dest, 0, 0, false);
+                        order_edge(&mut edges, 0, dest, max, false);
+                    }
+                }
+            } else if lengths[xs] != 0 && lengths[dest] != 0 {
+                // Push appends one item. Update preserves the length even
+                // if the index is outside the range of the original list.
+                let mut added: u64 = 0;
+                if a[i] == 37 { added = 1; }
+                offset_edges(&mut edges, lengths[xs] as usize, lengths[dest] as usize, added, false);
+            }
+        }
+        i += 6;
+    }
+}
+
+// Compare an equality and its negation after replacing both sides by
+// congruent terms. A hash collision merely discards a candidate.
+fn opposite_equalities(a: &[u64], parents: &mut [u64; 10926]) {
+    if a.len() != 65535 || a[0] > 65535 { return; }
+    let mut known: [u64; 16381] = [0; 16381];
+    let end: usize = a[0] as usize;
+    let mut round: usize = 2;
+    while round > 0
+        decreases round
+    {
+        let mut i: usize = 6;
+        while i < end
+            decreases end - i
+        {
+            if i > 65529 { return; }
+            if a[i] == 16 || a[i] == 17 {
+                if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+                let x: usize = integer_slot(&parents, a[i + 1]);
+                let y: usize = integer_slot(&parents, a[i + 2]);
+                let mut pair: usize = x * 10926 + y;
+                if x > y { pair = y * 10926 + x; }
+                let index: usize = pair % 16381;
+                if round == 2 {
+                    let value: usize = truth(representative(&parents, i));
+                    if value != 0 {
+                        known[index] = (pair * 2) as u64;
+                        if (value == 2) == (a[i] == 16) { known[index] = (pair * 2 + 1) as u64; }
+                    }
+                } else if known[index] != 0 && known[index] / 2 == pair as u64 {
+                    require_value(&mut parents, i, 4, (a[i] == 16) == (known[index] % 2 == 1));
+                }
+            }
+            i += 6;
+        }
+        round -= 1;
+    }
+}
+
+// In the integer order x != y entails x < y or y < x. Only report a
+// contradiction if adding either edge produces a negative cycle. Restore
+// the base graph before trying a different pair or returning to the caller.
+fn distinct_conflict(a: &[u64], parents: &[u64], edges: &mut [u64; 65535],
+    vertices: usize, work: &mut [u64; 1]) -> bool {
+    if a.len() != 65535 || a[0] > 65535 || edges[0] > 65530 { return false; }
+    let old_count: u64 = edges[0];
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        if a[i] == 16 || a[i] == 17 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return false; }
+            let value: usize = truth(representative(&parents, i));
+            if a[a[i + 1] as usize + 4] == 1 && value != 0 && (value == 1) == (a[i] == 16) {
+                let x: usize = integer_slot(&parents, a[i + 1]);
+                let y: usize = integer_slot(&parents, a[i + 2]);
+                order_edge(&mut edges, x, y, 1, true);
+                let first: bool = impossible_order(&edges, vertices, &mut work);
+                edges[0] = old_count;
+                if first {
+                    order_edge(&mut edges, y, x, 1, true);
+                    let second: bool = impossible_order(&edges, vertices, &mut work);
+                    edges[0] = old_count;
+                    if second { return true; }
+                }
+            }
+        }
+        i += 6;
+    }
+    return false;
+}
+
+// Return a proved relation (1 for <=, 2 for <, 0 if unknown).
+// Try a two-edge path x <= z <= y by retaining the strongest
+// available zero or negative edge from each z to x.
+fn relation(edges: &[u64], x: usize, y: usize) -> u64 {
+    if edges.len() != 65535 { return 0; }
+    let mut next: [u64; 10926] = [0; 10926];
+    let mut best: u64 = 0;
+    if x == y { best = 1; }
+    let mut rounds: usize = 2;
+    while rounds > 0
+        decreases rounds
+    {
+        let mut p: usize = 0;
+        while p < edges[0] as usize
+            decreases edges[0] as usize - p
+        {
+            if p > 65530 { return 0; }
+            let u: usize = edges[p + 1] as usize;
+            let v: usize = edges[p + 2] as usize;
+            if u >= 10926 || v >= 10926 { return 0; }
+            if edges[p + 3] == 0 || edges[p + 4] == 1 {
+                let mut kind: u64 = 1;
+                if edges[p + 3] != 0 { kind = 2; }
+                if rounds == 2 && v == x && kind > next[u] { next[u] = kind; }
+                if u == y && (v == x || next[v] != 0) {
+                    if kind == 2 || next[v] == 2 { return 2; }
+                    best = 1;
+                }
+            }
+            p += 4;
+        }
+        rounds -= 1;
+    }
+    return best;
+}
+
+// Match x-y with z+y. A bound on z gives a bound on the corresponding
+// sum and conversely, by translation invariance of the integer order.
+fn translate_bound(a: &[u64], parents: &[u64], edges: &mut [u64; 65535], diff: usize, other: usize, dest: usize) {
+    if a.len() != 65535 || diff == 0 || diff > 65529 || a[diff + 1] > 65529 { return; }
+    let x: usize = integer_slot(&parents, a[diff + 1]);
+    let d: usize = class_slot(representative(&parents, diff));
+    let from_diff: u64 = relation(&edges, other, d);
+    let from_sum: u64 = relation(&edges, dest, x);
+    if from_diff > 0 { order_edge(&mut edges, x, dest, from_diff - 1, true); }
+    if from_sum > 0 { order_edge(&mut edges, d, other, from_sum - 1, true); }
+}
+
+// The quotient uses Euclidean division. For m >= 0, v >= 0 and
+// u <= m / v it follows that u*v <= m. With v = 0 the product is zero.
+fn quotient_bound(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535],
+    div: usize, u: usize, v: usize, product: usize) {
+    if a.len() != 65535 || literal.len() != 10926 || div == 0 || div > 65529 || a[div + 1] > 65529 { return; }
+    let numerator: usize = integer_slot(&parents, a[div + 1]);
+    let num: usize = literal[numerator] as usize;
+    let quotient: usize = class_slot(representative(&parents, div));
+    if num != 0 && num <= 65529 && a[num + 2] == 0 && relation(&edges, 0, v) != 0
+        && has_bound(&edges, quotient, u, false) {
+        order_edge(&mut edges, numerator, product, 0, false);
+    }
+}
+
+fn translated_orders(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535], work: &mut [u64; 1]) {
+    if a.len() != 65535 || a[0] > 65535 { return; }
+    let mut diff: [u64; 10926] = [0; 10926];
+    let mut div: [u64; 10926] = [0; 10926];
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 11 || a[i] == 45 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+            let x: usize = integer_slot(&parents, a[i + 1]);
+            let y: usize = integer_slot(&parents, a[i + 2]);
+            if a[i] == 45 { div[y] = i as u64; }
+            else {
+                diff[y] = i as u64;
+                if edges[0] > work[0] { return; }
+                work[0] -= edges[0];
+                let dest: usize = class_slot(representative(&parents, i));
+                if has_bound(&edges, x, y, true) { order_edge(&mut edges, dest, 0, 1, true); }
+                if relation(&edges, 0, y) == 2 { order_edge(&mut edges, x, dest, 1, true); }
+            }
+        }
+        i += 6;
+    }
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 || edges[0] > 65535 { return; }
+        if a[i] == 10 || a[i] == 29 {
+            if work[0] < edges[0] { return; }
+            work[0] -= edges[0];
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+            let x: usize = integer_slot(&parents, a[i + 1]);
+            let y: usize = integer_slot(&parents, a[i + 2]);
+            let dest: usize = class_slot(representative(&parents, i));
+            if a[i] == 10 {
+                if relation(&edges, 0, x) == 2 { order_edge(&mut edges, dest, y, 1, true); }
+                if relation(&edges, 0, y) == 2 { order_edge(&mut edges, dest, x, 1, true); }
+                translate_bound(&a, &parents, &mut edges, diff[x] as usize, y, dest);
+                translate_bound(&a, &parents, &mut edges, diff[y] as usize, x, dest);
+            } else {
+                quotient_bound(&a, &parents, &literal, &mut edges, div[x] as usize, y, x, dest);
+                quotient_bound(&a, &parents, &literal, &mut edges, div[y] as usize, x, y, dest);
+            }
+        }
+        i += 6;
+    }
+}
+
+// Each entry records an exact identity term = base + bias. Zero is the
+// distinguished origin. Only flatten nonnegative constant offsets that
+// fit in one word. Ignore sums which would overflow that representation.
+fn shifted_sums(a: &[u64], parents: &[u64], edges: &mut [u64; 65535]) {
+    if a.len() != 65535 || a[0] > 65535 { return; }
+    let mut base: [u64; 10926] = [0; 10926];
+    let mut bias: [u64; 10926] = [0; 10926];
+    let mut prior: [u64; 65524] = [0; 65524];
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        let slot: usize = class_slot(representative(&parents, i));
+        if a[i] == 1 && a[i + 2] == 0 {
+            base[slot] = 0;
+            bias[slot] = a[i + 1];
+        } else if slot == class_slot(i) {
+            base[slot] = slot as u64;
+        }
+        i += 6;
+    }
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 10 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+            let x: usize = integer_slot(&parents, a[i + 1]);
+            let y: usize = integer_slot(&parents, a[i + 2]);
+            let dest: usize = class_slot(representative(&parents, i));
+            if bias[x] <= 18446744073709551615u64 - bias[y] {
+                let sum: u64 = bias[x] + bias[y];
+                let mut l: u64 = base[x];
+                let mut r: u64 = base[y];
+                if l > r { l = base[y]; r = base[x]; }
+                if l == 0 {
+                    base[dest] = r;
+                    bias[dest] = sum;
+                    offset_edges(&mut edges, r as usize, dest, sum, false);
+                } else {
+                    // (x+a) + (y+b) and (x+c) + (y+d) differ by
+                    // a+b-c-d. Compare both bases after hashing.
+                    let at: usize = 4 * sum_key(l as usize, r as usize);
+                    if prior[at] == l && prior[at + 1] == r {
+                        let other: usize = prior[at + 2] as usize;
+                        let old_sum: u64 = prior[at + 3];
+                        if sum >= old_sum { offset_edges(&mut edges, other, dest, sum - old_sum, false); }
+                        else { offset_edges(&mut edges, other, dest, old_sum - sum, true); }
+                    }
+                    prior[at] = l;
+                    prior[at + 1] = r;
+                    prior[at + 2] = dest as u64;
+                    prior[at + 3] = sum;
+                }
+            }
+        }
+        i += 6;
+    }
+}
+
+// A nonzero entry L means value >= L - 1. This encodes the zero
+// lower bound without assuming that an arbitrary Int is nonnegative.
+fn lower_bounds(edges: &[u64], lower: &mut [u64; 10926]) {
+    if edges.len() != 65535 { return; }
+    lower[0] = 1;
+    let mut rounds: usize = 4;
+    while rounds > 0
+        decreases rounds
+    {
+        let mut p: usize = 0;
+        while p < edges[0] as usize
+            decreases edges[0] as usize - p
+        {
+            if p > 65530 { return; }
+            let u: usize = edges[p + 1] as usize;
+            let v: usize = edges[p + 2] as usize;
+            let cost: u64 = edges[p + 3];
+            if u >= 10926 || v >= 10926 { return; }
+            let value: u64 = lower[v];
+            let mut bound: u64 = 0;
+            if value != 0 {
+                // v <= u + cost means u >= v - cost.
+                if edges[p + 4] == 1 {
+                    if value <= 18446744073709551615u64 - cost { bound = value + cost; }
+                } else if value > cost { bound = value - cost; }
+                if bound > lower[u] { lower[u] = bound; }
+            }
+            p += 4;
+        }
+        rounds -= 1;
+    }
+}
+
+// Reading a list before or after a write at a strictly larger index
+// gives the same value. Follow at most 32 such writes. Compare the
+// exact residual sequence and read index before merging reads.
+fn update_frames(a: &[u64], parents: &mut [u64; 10926], literal: &[u64], edges: &[u64]) {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return; }
+    let mut updates: [u64; 10926] = [0; 10926];
+    let mut lower: [u64; 10926] = [0; 10926];
+    let mut reads: [u64; 49143] = [0; 49143];
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    let mut found: bool = false;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 42 {
+            let dest: usize = class_slot(representative(&parents, i));
+            updates[dest] = i as u64;
+            found = true;
+        }
+        i += 6;
+    }
+    if !found { return; }
+    lower_bounds(&edges, &mut lower);
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 9 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return; }
+            let index: usize = integer_slot(&parents, a[i + 2]);
+            let lit: usize = literal[index] as usize;
+            if lit != 0 && lit <= 65529 && a[lit + 2] == 0 {
+                let mut xs: usize = integer_slot(&parents, a[i + 1]);
+                let mut left: usize = 32;
+                while left > 0
+                    invariant xs < 10926
+                    decreases left
+                {
+                    let write: usize = updates[xs] as usize;
+                    if write == 0 { left = 0; }
+                    else {
+                        if write > 65529 || a[write + 1] > 65529 || a[write + 2] > 65529 { return; }
+                        let target: usize = integer_slot(&parents, a[write + 2]);
+                        let limit: u64 = lower[target];
+                        if limit == 0 || limit - 1 <= a[lit + 1] { left = 0; }
+                        else {
+                            xs = integer_slot(&parents, a[write + 1]);
+                            left -= 1;
+                        }
+                    }
+                }
+                let pos: usize = 3 * sum_key(xs, index);
+                if reads[pos] == xs as u64 && reads[pos + 1] == index as u64 && reads[pos + 2] != 0 {
+                    equate(&mut parents, i, reads[pos + 2] as usize);
+                }
+                reads[pos] = xs as u64;
+                reads[pos + 1] = index as u64;
+                reads[pos + 2] = i as u64;
+            }
+        }
+        i += 6;
+    }
+}
+
+// For a chosen x, dist[y] = 2^63 + k records x + k <= y.
+// Follow a bounded number of paths backwards. Unrepresentable offsets
+// are skipped, including the sentinel zero, so every stored bound is exact
+// or weaker than its justification. No absence of a path is a premise.
+fn order_distances(edges: &[u64], x: usize, dist: &mut [u64; 10926]) {
+    if edges.len() != 65535 || x >= 10926 { return; }
+    dist[x] = 9223372036854775808u64;
+    let mut rounds: usize = 3;
+    while rounds > 0
+        decreases rounds
+    {
+        let mut p: usize = 0;
+        while p < edges[0] as usize
+            decreases edges[0] as usize - p
+        {
+            if p > 65530 { return; }
+            let u: usize = edges[p + 1] as usize;
+            let v: usize = edges[p + 2] as usize;
+            if u >= 10926 || v >= 10926 { return; }
+            let cost: u64 = edges[p + 3];
+            let here: u64 = dist[v];
+            if here != 0 {
+                let mut there: u64 = 0;
+                if edges[p + 4] == 1 {
+                    if here <= 18446744073709551615u64 - cost { there = here + cost; }
+                } else if here >= cost { there = here - cost; }
+                if there > dist[u] { dist[u] = there; }
+            }
+            p += 4;
+        }
+        rounds -= 1;
+    }
+}
+
+// If x + k <= d = t - z and y + l <= z then x + y + k + l <= t.
+fn add_gaps(edges: &mut [u64; 65535], t: usize, sum: usize, first: u64, second: u64) {
+    if first >= 9223372036854775808u64 && second >= 9223372036854775808u64 {
+        let k: u64 = first - 9223372036854775808u64;
+        let l: u64 = second - 9223372036854775808u64;
+        order_edge(&mut edges, t, sum, k + l, true);
+    }
+}
+
+// For m >= 0, r < n and c < m, we have r*m + c < n*m. A
+// nonnegative literal k thus gives k*(r*m+c) + k <= (k*n)*m.
+// Require the exact matching factor and stride in the two products.
+fn stride_bound(a: &[u64], parents: &[u64], literal: &[u64], forms: &[u64],
+    x: usize, y: usize, t: usize, m: usize, dest: usize, limit: usize,
+    edges: &mut [u64; 65535], work: &mut [u64; 1]) {
+    if a.len() != 65535 || literal.len() != 10926 || forms.len() != 10926 { return; }
+    if x >= 10926 || y >= 10926 || t >= 10926 { return; }
+    let num: usize = literal[x] as usize;
+    let sum: usize = forms[y] as usize;
+    let size: usize = forms[t] as usize;
+    if num == 0 || num > 65529 || a[num] != 1 || a[num + 2] != 0 { return; }
+    if sum == 0 || sum > 65529 || a[sum] != 10 || size == 0 || size > 65529 || a[size] != 29 { return; }
+    if a[sum + 1] > 65529 || a[sum + 2] > 65529 || a[size + 1] > 65529 || a[size + 2] > 65529 { return; }
+    if integer_slot(&parents, a[size + 1]) != x { return; }
+    let product: usize = forms[integer_slot(&parents, a[sum + 1])] as usize;
+    if product == 0 || product > 65529 || a[product] != 29 { return; }
+    if a[product + 1] > 65529 || a[product + 2] > 65529 || integer_slot(&parents, a[product + 2]) != m { return; }
+    let r: usize = integer_slot(&parents, a[product + 1]);
+    let n: usize = integer_slot(&parents, a[size + 2]);
+    let c: usize = integer_slot(&parents, a[sum + 2]);
+    if work[0] < edges[0] { return; }
+    work[0] -= edges[0];
+    if relation(&edges, 0, m) != 0 && relation(&edges, r, n) == 2 && relation(&edges, c, m) == 2 {
+        order_edge(&mut edges, limit, dest, a[num + 1], true);
+    }
+}
+
+fn combine_orders(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535],
+    forms: &[u64], i: usize, work: &mut [u64; 1]) {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 || i > 65529 { return; }
+    if a[i + 1] > 65529 || a[i + 2] > 65529 || edges[0] > 65535 { return; }
+    let cost: u64 = 2 * edges[0] + a[0];
+    if work[0] < cost { return; }
+    work[0] -= cost;
+    let x: usize = integer_slot(&parents, a[i + 1]);
+    let y: usize = integer_slot(&parents, a[i + 2]);
+    let dest: usize = class_slot(representative(&parents, i));
+    let mut dx: [u64; 10926] = [0; 10926];
+    let mut dy: [u64; 10926] = [0; 10926];
+    order_distances(&edges, x, &mut dx);
+    order_distances(&edges, y, &mut dy);
+    let mut j: usize = 6;
+    let end: usize = a[0] as usize;
+    while j < end
+        decreases end - j
+    {
+        if j > 65529 { return; }
+        if (a[i] == 10 && a[j] == 11) || (a[i] == 29 && a[j] == 29) {
+            if a[j + 1] > 65529 || a[j + 2] > 65529 { return; }
+            let t: usize = integer_slot(&parents, a[j + 1]);
+            let z: usize = integer_slot(&parents, a[j + 2]);
+            let d: usize = class_slot(representative(&parents, j));
+            if a[i] == 10 {
+                add_gaps(&mut edges, t, dest, dx[d], dy[z]);
+                add_gaps(&mut edges, t, dest, dy[d], dx[z]);
+            } else if dest != d {
+                stride_bound(&a, &parents, &literal, &forms, x, y, t, z, dest, d, &mut edges, &mut work);
+                // A shared nonnegative literal scales each proved gap.
+                let mut factor: usize = 0;
+                let mut gap: u64 = 0;
+                if x == t { factor = x; gap = dy[z]; }
+                else if x == z { factor = x; gap = dy[t]; }
+                else if y == t { factor = y; gap = dx[z]; }
+                else if y == z { factor = y; gap = dx[t]; }
+                let num: usize = literal[factor] as usize;
+                if num != 0 && num <= 65529 && a[num] == 1 && a[num + 2] == 0
+                    && gap >= 9223372036854775808u64 {
+                    let n: u64 = a[num + 1];
+                    let k: u64 = gap - 9223372036854775808u64;
+                    if k == 0 || n <= 18446744073709551615u64 / k {
+                        order_edge(&mut edges, d, dest, n * k, true);
+                    }
+                }
+            }
+        }
+        j += 6;
+    }
+}
+
+// Compute product and quotient bounds before translating sums.
+fn composed_orders(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535], work: &mut [u64; 1]) {
+    if a.len() != 65535 || a[0] > 65535 { return; }
+    let end: usize = a[0] as usize;
+    let mut forms: [u64; 10926] = [0; 10926];
+    let mut pos: usize = 6;
+    while pos < end
+        decreases end - pos
+    {
+        if pos > 65529 { return; }
+        if a[pos] == 10 || a[pos] == 29 { forms[class_slot(representative(&parents, pos))] = pos as u64; }
+        pos += 6;
+    }
+    let mut pass: usize = 2;
+    while pass > 0
+        decreases pass
+    {
+        let mut i: usize = 6;
+        while i < end
+            decreases end - i
+        {
+            if i > 65529 { return; }
+            if (pass == 2 && a[i] == 29) || (pass == 1 && a[i] == 10) {
+                combine_orders(&a, &parents, &literal, &mut edges, &forms, i, &mut work);
+            }
+            if pass == 2 && a[i] == 45 {
+                if a[i + 1] > 65529 || a[i + 2] > 65529 || work[0] < edges[0] { return; }
+                work[0] -= edges[0];
+                let n: usize = integer_slot(&parents, a[i + 1]);
+                let d: usize = integer_slot(&parents, a[i + 2]);
+                let q: usize = class_slot(representative(&parents, i));
+                // Euclidean division of a nonnegative integer by a
+                // positive integer never increases the dividend.
+                if relation(&edges, 0, n) > 0 && relation(&edges, 0, d) == 2 {
+                    order_edge(&mut edges, n, q, 0, false);
+                }
+            }
+            i += 6;
+        }
+        pass -= 1;
+    }
+}
+
+// A sequence bound covers all its elements. Zero is the default read
+// outside the list and is also covered. Store bound+1 to reserve zero
+// for absent information. An unrepresentable bound is simply discarded.
+fn read_max(reads: &[u64], xs: usize, length: usize) -> u64 {
+    if reads.len() != 49143 || length > 64 || xs == 0 { return 0; }
+    let mut best: u64 = 1;
+    let mut index: usize = 0;
+    while index < length
+        decreases length - index
+    {
+        let p: usize = 3 * sum_key(xs, index);
+        if reads[p] != xs as u64 || reads[p + 1] != index as u64 || reads[p + 2] == 0 { return 0; }
+        if reads[p + 2] > best { best = reads[p + 2]; }
+        index += 1;
+    }
+    return best;
+}
+
+fn finite_limit(facts: &[u64], slot: usize) -> u64 {
+    if facts.len() != 32778 || slot >= 10926 { return 0; }
+    let k: usize = 3 * slot;
+    if facts[k + 1] == 0 || facts[k + 2] == 18446744073709551615u64 { return 0; }
+    return facts[k + 2] + 1;
+}
+
+fn bounded_lists(a: &[u64], parents: &[u64], literal: &[u64], edges: &mut [u64; 65535]) {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return; }
+    let mut facts: [u64; 32778] = [0; 32778];
+    let mut reads: [u64; 49143] = [0; 49143];
+    let mut limits: [u64; 10926] = [0; 10926];
+    facts[0] = 1;
+    facts[1] = 1;
+    let mut rounds: usize = 4;
+    while rounds > 0
+        decreases rounds
+    {
+        transfer_bounds(&mut facts, &edges);
+        rounds -= 1;
+    }
+    let end: usize = a[0] as usize;
+    let mut phase: usize = 4;
+    let mut added: bool = false;
+    while phase > 0
+        decreases phase
+    {
+        let mut i: usize = 6;
+        while i < end
+            decreases end - i
+        {
+            if i > 65529 { return; }
+            let op: u64 = a[i];
+            if op == 9 || op == 8 || op == 37 || op == 41 || op == 42 {
+                if a[i + 1] > 65529 || a[i + 2] > 65529 || a[i + 3] > 65529 { return; }
+                let xs: usize = integer_slot(&parents, a[i + 1]);
+                let dest: usize = class_slot(representative(&parents, i));
+                if phase == 4 && op == 9 {
+                    // Record the exact index and list, even on collisions.
+                    let index: usize = literal[integer_slot(&parents, a[i + 2])] as usize;
+                    if index != 0 && index <= 65529 && a[index] == 1 && a[index + 2] == 0 && a[index + 1] < 64 {
+                        let p: usize = 3 * sum_key(xs, a[index + 1] as usize);
+                        reads[p] = xs as u64;
+                        reads[p + 1] = a[index + 1];
+                        reads[p + 2] = finite_limit(&facts, dest);
+                    }
+                }
+                if phase == 3 && op == 8 {
+                    // An upper bound on the length suffices if every
+                    // potentially in-range index has a proved upper bound.
+                    let length: u64 = finite_limit(&facts, dest);
+                    if length != 0 { limits[xs] = read_max(&reads, xs, (length - 1) as usize); }
+                }
+                if phase == 2 && (op == 41 || op == 37 || op == 42) {
+                    // Replicate, push and update only introduce their
+                    // explicit item. Update can also leave the list intact.
+                    let mut item: usize = integer_slot(&parents, a[i + 2]);
+                    if op == 42 { item = integer_slot(&parents, a[i + 3]); }
+                    let mut bound: u64 = finite_limit(&facts, item);
+                    if bound != 0 && (op == 41 || limits[xs] != 0) {
+                        if op != 41 && limits[xs] > bound { bound = limits[xs]; }
+                        if limits[dest] == 0 || bound < limits[dest] { limits[dest] = bound; }
+                    }
+                }
+                if phase == 1 && op == 9 && limits[xs] != 0 {
+                    order_edge(&mut edges, 0, dest, limits[xs] - 1, false);
+                    added = true;
+                }
+            }
+            i += 6;
+        }
+        phase -= 1;
+    }
+    if added { arithmetic_edges(&a, &parents, &literal, &mut edges); }
+}
+
+fn order_conflict(extended: bool, a: &[u64], parents: &mut [u64; 10926], literal: &[u64], work: &mut [u64; 1]) -> bool {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return false; }
+    let mut edges: [u64; 65535] = [0; 65535];
+    let mut diff: [u64; 10926] = [0; 10926];
+    let mut different: [u64; 16381] = [0; 16381];
+    let mut sums: [u64; 16381] = [0; 16381];
+    let mut zero: usize = 0;
+    let mut vertices: usize = 1;
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        if (a[i] == 10 || a[i] == 11 || a[i] == 16 || a[i] == 17)
+            && (a[i + 1] > 65529 || a[i + 2] > 65529) { return false; }
+        if vertices > 10926 { return false; }
+        let k: usize = representative(&parents, i);
+        let slot: usize = class_slot(k);
+        if a[i + 4] == 1 && k == i { vertices += 1; }
+        if (a[i] == 16 || a[i] == 17) && a[a[i + 1] as usize + 4] == 1
+            && ((a[i] == 16 && truth(k) == 1) || (a[i] == 17 && truth(k) == 2)) {
+            let left: usize = integer_slot(&parents, a[i + 1]);
+            let right: usize = integer_slot(&parents, a[i + 2]);
+            let mut key: usize = left * 10926 + right;
+            if left > right { key = right * 10926 + left; }
+            different[key % 16381] = key as u64;
+        }
+        if a[i] == 1 {
+            if a[i + 1] == 0 { zero = slot; }
+            offset_edges(&mut edges, 0, slot, a[i + 1], a[i + 2] == 1);
+        } else if a[i] == 8 {
+            order_edge(&mut edges, slot, 0, 0, false);
+        } else if a[i] == 10 || a[i] == 11 {
+            if a[i] == 11 { diff[slot] = i as u64; }
+            let x: usize = integer_slot(&parents, a[i + 1]);
+            let y: usize = integer_slot(&parents, a[i + 2]);
+            if a[i] == 10 { sums[sum_key(x, y)] = i as u64; }
+            // A literal value for x - y fixes the offset between the arguments.
+            if a[i] == 11 && literal[slot] != 0 {
+                let delta: usize = literal[slot] as usize;
+                if delta > 65529 { return false; }
+                offset_edges(&mut edges, y, x, a[delta + 1], a[delta + 2] == 1);
+            }
+            let c: usize = literal[y] as usize;
+            let d: usize = literal[x] as usize;
+            if c > 65529 || d > 65529 { return false; }
+            if c != 0 {
+                offset_edges(&mut edges, x, slot, a[c + 1], (a[c + 2] == 1) != (a[i] == 11));
+            } else if d != 0 && a[i] == 10 {
+                offset_edges(&mut edges, y, slot, a[d + 1], a[d + 2] == 1);
+            }
+        }
+        i += 6;
+    }
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        let op: u64 = a[i];
+        if op >= 18 && op <= 21 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return false; }
+            let value: usize = truth(representative(&parents, i));
+            if value != 0 {
+                let x: usize = integer_slot(&parents, a[i + 1]);
+                let y: usize = integer_slot(&parents, a[i + 2]);
+                let mut strict: u64 = 0;
+                if (op == 18 || op == 20) == (value == 2) { strict = 1; }
+                // x <= y and x != y imply x < y. Require the exact
+                // stored pair, even if the table entry was overwritten.
+                let mut key: usize = x * 10926 + y;
+                if x > y { key = y * 10926 + x; }
+                if different[key % 16381] == key as u64 { strict = 1; }
+                if (op <= 19) == (value == 2) {
+                    difference_order(&a, &parents, &literal, &diff, &sums, &mut edges, x, y, strict);
+                } else {
+                    difference_order(&a, &parents, &literal, &diff, &sums, &mut edges, y, x, strict);
+                }
+            }
+        }
+        i += 6;
+    }
+    element_bounds(&a, &parents, &literal, &mut edges);
+    arithmetic_edges(&a, &parents, &literal, &mut edges);
+    i = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        if a[i] == 8 && a[i + 1] <= 65529 && a[a[i + 1] as usize] == 30 {
+            if edges[0] > 65535 { return false; }
+            if work[0] < a[0] + edges[0] { return false; }
+            work[0] = work[0] - a[0] - edges[0];
+            slice_bounds(&a, &mut parents, &literal, &mut edges, zero, i, a[i + 1] as usize);
+        }
+        i += 6;
+    }
+    let mut __mkc_test_28032: bool = false;
+    __mkc_test_28032 = impossible_order(&edges, vertices, &mut work);
+    if __mkc_test_28032 { return true; }
+    update_frames(&a, &mut parents, &literal, &edges);
+    if parents[0] != 0 { return false; }
+    // Run the costlier arithmetic deductions only at leaves. Repeating
+    // them before each propositional split can exhaust the shared budget.
+    if extended {
+        shifted_sums(&a, &parents, &mut edges);
+        translated_orders(&a, &parents, &literal, &mut edges, &mut work);
+        let impossible: bool = impossible_order(&edges, vertices, &mut work);
+        if impossible { return true; }
+        let contradiction: bool = distinct_conflict(&a, &parents, &mut edges, vertices, &mut work);
+        if contradiction { return true; }
+        bounded_lists(&a, &parents, &literal, &mut edges);
+        composed_orders(&a, &parents, &literal, &mut edges, &mut work);
+        let closed: bool = impossible_order(&edges, vertices, &mut work);
+        if closed { return true; }
+    }
+    order_equalities(&edges, &mut parents, &mut work);
+    return false;
+}
+
+// Under one condition, x = true and x = false cannot both follow.
+// Match the exact pair of class ids before using a cached consequence.
+fn guarded_equalities(a: &[u64], parents: &mut [u64; 10926]) {
+    if a.len() != 65535 || a[0] > 65535 { return; }
+    let mut gates: [u64; 16381] = [0; 16381];
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return; }
+        if a[i] == 24 && representative(&parents, i) == 2 {
+            let guard: usize = representative(&parents, a[i + 1] as usize);
+            let expr: usize = a[i + 2] as usize;
+            if expr > 65529 || guard > 65529 { return; }
+            if a[expr] == 16 && (a[expr + 1] > 65529 || a[expr + 2] > 65529) { return; }
+            if guard >= 6 && a[expr] == 16 && a[a[expr + 1] as usize + 4] == 2 {
+                let x: usize = representative(&parents, a[expr + 1] as usize);
+                let y: usize = representative(&parents, a[expr + 2] as usize);
+                let mut value: usize = truth(x);
+                let mut target: usize = y;
+                if value == 0 { value = truth(y); target = x; }
+                if value != 0 && target >= 6 && target <= 65529 {
+                    let key: usize = class_slot(guard) * 10926 + class_slot(target);
+                    let slot: usize = key % 16381;
+                    let prior: usize = gates[slot] as usize;
+                    if prior / 3 == key && prior % 3 != value { equate(&mut parents, guard, 1); }
+                    gates[slot] = (key * 3 + value) as u64;
+                }
+            }
+        }
+        i += 6;
+    }
+}
+
+// Ordered congruence for the division-free subset of integer_relations.
+// Comparisons and literal shifts contribute difference constraints. Other
+// operations remain uninterpreted. No prefix bounds or array rules apply.
+fn relation_conflict(a: &[u64], parents: &mut [u64; 10926], literal: &[u64], work: &mut [u64; 1]) -> bool {
+    if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return false; }
+    let mut edges: [u64; 65535] = [0; 65535];
+    let mut vertices: usize = 1;
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 || vertices > 10926 { return false; }
+        let op: u64 = a[i];
+        let root: usize = representative(&parents, i);
+        let k: usize = class_slot(root);
+        if a[i + 4] == 1 && root == i { vertices += 1; }
+        if op == 1 {
+            offset_edges(&mut edges, 0, k, a[i + 1], a[i + 2] == 1);
+        } else if op == 10 || op == 11 || op == 18 || op == 19 {
+            if a[i + 1] > 65529 || a[i + 2] > 65529 { return false; }
+            let x: usize = integer_slot(&parents, a[i + 1]);
+            let y: usize = integer_slot(&parents, a[i + 2]);
+            if op == 18 || op == 19 {
+                let value: usize = truth(root);
+                let mut delta: u64 = 0;
+                if (value == 2) == (op == 18) { delta = 1; }
+                if value == 2 { order_edge(&mut edges, y, x, delta, true); }
+                if value == 1 { order_edge(&mut edges, x, y, delta, true); }
+            } else {
+                let right: usize = literal[y] as usize;
+                let left: usize = literal[x] as usize;
+                if right > 65529 || left > 65529 { return false; }
+                if right != 0 {
+                    offset_edges(&mut edges, x, k, a[right + 1], (a[right + 2] == 1) != (op == 11));
+                } else if op == 10 && left != 0 {
+                    offset_edges(&mut edges, y, k, a[left + 1], a[left + 2] == 1);
+                }
+            }
+        }
+        i += 6;
+    }
+    let closed: bool = impossible_order(&edges, vertices, &mut work);
+    if closed { return true; }
+    order_equalities(&edges, &mut parents, &mut work);
+    return false;
+}
+
+fn logic_round(s: &[u8], a: &[u64], mode: usize, parents: &mut [u64; 10926], work: &mut [u64; 1]) -> usize {
+    if a.len() != 65535 || a[0] > 65535 { return 0; }
+    let mut table: [u64; 16381] = [0; 16381];
+    let mut literal: [u64; 10926] = [0; 10926];
+    let end: usize = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return 0; }
+        intern_term(&s, &a, i, &mut parents, &mut table);
+        if a[i] == 1 || a[i] == 6 || a[i] == 28 {
+            let slot: usize = class_slot(representative(&parents, i));
+            if literal[slot] != 0 && compare_literals(&a, &s, i, literal[slot] as usize) == 2 { return 1; }
+            literal[slot] = i as u64;
+        }
+        i += 6;
+    }
+    let mut split: usize = 0;
+    while i > 6
+        decreases i
+    {
+        i = i - 6;
+        let choice: usize = infer_node(&s, &a, i, &mut parents, &literal);
+        if choice == 1 { return 1; }
+        if choice > 1 && split == 0 { split = choice; }
+    }
+    if representative(&parents, 2) == 1 || representative(&parents, 4) == 3 { return 1; }
+    // The congruence selector stops at uninterpreted equality,
+    // truth tables, rigid literals and explicit branch splits.
+    if parents[0] == 0 { guarded_equalities(&a, &mut parents); }
+    if mode == 1 { return split; }
+    if parents[0] == 0 { opposite_equalities(&a, &mut parents); }
+    if mode == 2 {
+        if parents[0] == 0 {
+            let closed: bool = relation_conflict(&a, &mut parents, &literal, &mut work);
+            if closed { return 1; }
+        }
+        return split;
+    }
+    if parents[0] == 0 { cancel_sums(&a, &mut parents); }
+    let mut __mkc_test_30710: bool = false;
+    __mkc_test_30710 = parents[0] == 0;
+    if __mkc_test_30710 {
+        __mkc_test_30710 = order_conflict(split == 0, &a, &mut parents, &literal, &mut work);
+    }
+    if __mkc_test_30710 { return 1; }
+    return split;
+}
+
+// Both subcases must close. Hitting any search bound leaves the statement
+// open, including when one side of a split has already been discharged.
+fn refute(s: &[u8], a: &[u64], initial: &[u64], assumption: usize, bit: usize,
+    depth: usize, mode: usize, work: &mut [u64; 1]) -> bool {
+    if a.len() != 65535 || a[0] > 65535 || initial.len() != 10926 { return false; }
+    let mut parents: [u64; 10926] = [0; 10926];
+    let end: usize = a[0] as usize;
+    let mut j: usize = 1;
+    while j < 5
+        decreases 5 - j
+    {
+        parents[j] = initial[j];
+        j += 1;
+    }
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        let slot: usize = class_slot(i);
+        parents[slot] = initial[slot];
+        i += 6;
+    }
+    equate(&mut parents, assumption, bit);
+    let mut rounds: usize = 128;
+    while rounds > 0
+        decreases rounds
+    {
+        if work[0] < a[0] { return false; }
+        work[0] = work[0] - a[0];
+        rounds = rounds - 1;
+        parents[0] = 0;
+        let status: usize = logic_round(&s, &a, mode, &mut parents, &mut work);
+        if status == 1 { return true; }
+        if parents[0] == 0 {
+            if status == 0 || depth == 0 { return false; }
+            let mut __mkc_test_31959: bool = false;
+            __mkc_test_31959 = refute(&s, &a, &parents, status, 2, depth - 1, mode, &mut work);
+            if __mkc_test_31959 {
+                __mkc_test_31959 = refute(&s, &a, &parents, status, 1, depth - 1, mode, &mut work);
+            }
+            return __mkc_test_31959;
+        }
+    }
+    return false;
+}
+
+// Mode 0 is the standalone statement checker. Modes 1 and 2 restrict
+// the deductions to congruence and ordered congruence respectively.
+fn start_refutation(s: &[u8], a: &[u64], mode: usize) -> bool {
+    if a.len() != 65535 || a[0] > 65535 || a[3] >= a[0] { return false; }
+    let mut parents: [u64; 10926] = [0; 10926];
+    parents[1] = 1;
+    parents[2] = 2;
+    parents[3] = 3;
+    parents[4] = 4;
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        parents[class_slot(i)] = i as u64;
+        if a[i] == 2 { require_value(&mut parents, i, 4, a[i + 1] == 1); }
+        if a[i] == 3 || a[i] == 4 { require_value(&mut parents, i, 2, a[i] == 4); }
+        if a[i + 5] == 1 { equate(&mut parents, i, 2); }
+        i += 6;
+    }
+    let mut work: [u64; 1] = [0; 1];
+    work[0] = 12000000;
+    if mode != 0 { return refute(&s, &a, &parents, a[3] as usize, 1, 8, mode, &mut work); }
+    return refute(&s, &a, &parents, a[3] as usize, 1, 16, mode, &mut work);
+}
+
+pub fn contradiction_from_claim(s: &[u8], a: &[u64]) -> bool {
+    return start_refutation(&s, &a, 0);
+}
+
+// Parse the original statement before any constant reduction. The pure
+// congruence selector uses at most eight nested Boolean case splits.
+pub fn congruence_only(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || claim != a[3] as usize { return false; }
+    return start_refutation(&s, &a, 1);
+}
+
+// No division or remainder, even in hypotheses. These are exactly the
+// inputs on which the integer selector adds no Euclidean division laws.
+// Constant reduction and the restricted order check must refute the
+// original counterexample without any extra assumptions.
+pub fn integer_only(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || a[0] > 65535 { return false; }
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 || a[i] == 44 || a[i] == 45 { return false; }
+        i += 6;
+    }
+    reduce_constants(&s, &mut a);
+    return start_refutation(&s, &a, 2);
+}
+
+// The ordered congruence rule can use comparisons between terms even
+// when a term refers to division. In this mode division and remainder
+// are uninterpreted functions. No Euclidean equations are introduced.
+pub fn ordered_only(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 65535 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || a[0] > 65535 { return false; }
+    reduce_constants(&s, &mut a);
+    return start_refutation(&s, &a, 2);
+}

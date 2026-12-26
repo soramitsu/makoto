@@ -6,6 +6,10 @@ teacher's outputs, checks it against the sealed specification, and writes
 a new package. See the [learning guide](../../docs/learn.md) for limits and
 the selection protocol.
 
+The [order-sensitive fold benchmark](../../docs/learn-ordered-trees.md#sequences)
+uses [temporary teachers](ordered.py) to learn adjacent comparisons and
+run lengths, then tests the generated loops on longer sequences.
+
 | Teacher | Training data | What to look for in the generated code |
 | --- | --- | --- |
 | [`samples::energy`](src/samples.mkt) | [Variable-length slices](sequences.json), including empty and repeated values | One sum over the readings, followed by `3 × sum + 2 × length` |

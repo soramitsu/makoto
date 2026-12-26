@@ -11,6 +11,1148 @@ after native replay. For this profile, Lean checks the entire regenerated packag
 when the embedded checker cannot admit its definitions. The machine-code audits
 in `formal/native` have their own Lean dependencies.
 
+## Makoto bootstrap compiler
+
+The [bootstrap toolchain](../selfhost/README.md) includes a compiler,
+a local package driver and direct arithmetic proof tools in Makoto.
+These commands start with the generated C11 snapshot in a clean checkout
+and rebuild and test the tools on macOS ARM64 without a Rust installation.
+The portable kit repeats the bootstrap in isolation.
+
+```sh
+PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
+gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
+PATH=/usr/bin:/bin sh selfhost/kit.sh
+```
+
+For the S0 starting executable, use an immutable installed Kamotsu.
+`KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --qualify`
+rehearses the native release, verification and locked build in a disposable
+directory. The following longer version retains the source copy for
+the graph audit. The Cargo invocation builds the existing test-only
+[observer](../crates/kamotsu/src/native_proof/audit/direct_receipts.rs).
+It requires the Rust development toolchain. The sample archive contains
+the observer output and can be checked offline using the bootstrap kit.
+
+```sh
+set -eu
+mkdir -p target/selfhost
+work=$(mktemp -d "$PWD/target/selfhost/qualification.XXXXXXXX")
+pkg=$work/seed
+mkdir "$pkg"
+cp -R selfhost/src selfhost/Kamotsu.toml selfhost/Kotowari.toml "$pkg/"
+export KAMOTSU="$(command -v kamotsu)"
+(
+    export PATH=/usr/bin:/bin
+    "$KAMOTSU" --package "$pkg" test --native
+    "$KAMOTSU" --package "$pkg" build --release --native-proofs --unreviewed
+    seed=$pkg/target/release/makoto_seed
+    "$KAMOTSU" --package "$pkg" verify --unreviewed "$seed.ofuda" "$seed" --policy "$pkg/Kotowari.toml"
+    cp "$seed" "$work/start"
+    cp "$seed.ofuda" "$work/start.ofuda"
+    "$KAMOTSU" --package "$pkg" build --release --locked --unreviewed
+    cmp "$seed" "$work/start"
+    cmp "$seed.ofuda" "$work/start.ofuda"
+)
+export MAKOTO_AUDIT_PACKAGE=$pkg
+export MAKOTO_AUDIT_ARCHIVE=$pkg/target/release/makoto_seed.ofuda
+export MAKOTO_AUDIT_TRACE=$work/direct-release.jsonl
+CARGO_TARGET_DIR="$work/observer" cargo test --release --locked --offline -p kamotsu \
+    --lib native_proof::audit::export_direct_receipts -- --exact --ignored
+PATH=/usr/bin:/bin sh selfhost/reproof-test.sh "$pkg" "$MAKOTO_AUDIT_TRACE"
+PATH=/usr/bin:/bin sh selfhost/sample.sh "$pkg" "$MAKOTO_AUDIT_TRACE"
+```
+
+For the independent supplied-statement check, export the original
+statements from that same frozen package and observer.
+
+```sh
+MAKOTO_AUDIT_TRACE="$work/statements.json" CARGO_TARGET_DIR="$work/observer" \
+    cargo test --release --locked --offline -p kamotsu --lib \
+    native_proof::audit::export_statement_syntax -- --exact --ignored
+target/selfhost/makoto-claims extract < "$work/statements.json" > "$work/statements.bin"
+PATH=/usr/bin:/bin sh selfhost/sample.sh "$pkg" "$work/direct-release.jsonl" "$work/statements.bin"
+KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin \
+    sh selfhost/maintainer/package.sh "$pkg" "$work/driver"
+driver=$work/driver/package
+artifact=$driver/target/release/seed_package
+pin=$(basename "$(readlink "$driver/target/release")")
+MAKOTO_AUDIT_PACKAGE="$driver" MAKOTO_AUDIT_ARCHIVE="$artifact.ofuda" \
+    MAKOTO_AUDIT_TRACE="$work/driver.json" \
+    CARGO_TARGET_DIR="$work/observer" cargo test --release --locked --offline \
+    -p kamotsu --lib native_proof::audit::export_statement_syntax -- --exact --ignored
+target/selfhost/makoto-claims extract < "$work/driver.json" > "$work/driver.bin"
+target/selfhost/makoto-claims verify "$artifact.ofuda" "$pin" "$artifact" \
+    "$artifact.evidence" "$driver" "$work/driver.bin"
+for package in "$pkg" "$driver"; do
+    name=makoto_seed
+    if [ "$package" = "$driver" ]; then name=seed_package; fi
+    artifact=$package/target/release/$name
+    pin=$(basename "$(readlink "$package/target/release")")
+    target/selfhost/makoto-examples "$artifact.ofuda" "$pin" "$artifact" \
+        "$artifact.evidence" "$package"
+    target/selfhost/makoto-derive replay "$artifact.ofuda" "$pin" "$artifact" \
+        "$artifact.evidence" "$package"
+    list=$work/statements.bin
+    expected=selfhost/seed.qualification
+    if [ "$package" = "$driver" ]; then
+        list=$work/driver.bin
+        expected=selfhost/package.qualification
+    fi
+    PATH=/usr/bin:/bin sh selfhost/maintainer/qualification.sh \
+        "$package" "$name" "$pin" "$list" > "$work/candidate"
+    cmp "$work/candidate" "$expected"
+done
+MAKOTO_AUDIT_PACKAGE="$driver" MAKOTO_AUDIT_ARCHIVE="$artifact.ofuda" \
+    MAKOTO_AUDIT_TRACE="$work/direct-package.jsonl" CARGO_TARGET_DIR="$work/observer" \
+    cargo test --release --locked --offline -p kamotsu --lib \
+    native_proof::audit::export_direct_receipts -- --exact --ignored
+PATH=/usr/bin:/bin sh selfhost/reproof-test.sh "$driver" "$work/direct-package.jsonl" seed_package
+```
+
+### Source and package milestones on 2026-12-26
+
+The experimental [source verifier](../selfhost/tools/source.mkt) builds
+a separate `makoto-seed-affine/7` proof from the exact package lock and
+compiler input. Run `PATH=/usr/bin:/bin sh selfhost/source-test.sh target/selfhost`.
+The [release driver](../selfhost/release.sh) checks a fresh proof, emits C
+from the checked snapshot and reproduces the program from that proof and
+an external lock. The first revision checked 75 obligations on the unchanged
+`examples/transfer`. Revision 2 reproduced those, checked 103 on
+`examples/fill`, nine for preconditions, early returns and short circuiting,
+and 14 for a scalar loop. The induction rule checks entry, preservation,
+decrease and exit at an arbitrary loop head. Array writes split on equality
+with the arbitrary index used for pointwise properties. Bounds and the
+frame outside the write range are separate obligations. These are per-path obligations under the experimental
+translation. Their count differs from the production count. The driver
+refused false claims, overflowing credit, wrong example results, aliasing,
+altered weights, incorrect loop measures, writes past the end, substituted sources and a changed artifact.
+Revision 3 retained those four counts and proved 101 obligations for
+the unchanged `examples/search`. It checks arbitrary ordered inputs, both
+option constructors, narrowing, midpoint safety and early returns. The
+order predicate is matched by definition, including dependent bounds.
+Renaming its binders preserved all 101 claims. Removing midpoint receipts
+and changing any of 21 source cases caused rejection.
+Revision 4 retained those counts and checked 17 more for the unchanged
+`examples/mask`, including the accompanying lemma at arbitrary arguments.
+It treats XOR as parity of input words plus a constant mask. Only identical
+representations share a term. The controls change operands, lemma visibility,
+guards, example results, hints and a high bit of a nonzero literal.
+Revision 5 checked 86 additional obligations for the unchanged
+`examples/codec`. Pairs of bytes model both an arbitrary 16-bit word
+and a two-element sequence. The verifier separately proves narrowing,
+component equalities and bounds for the arithmetic lemmas. All 21
+source mutations failed, and commuting the disjoint sum succeeded.
+Revision 6 checked 51 more for `examples/divrem`, including signed
+division by zero, the minimum-word exception, both dividend signs and
+the remainder law. It matches complete definitions up to renaming
+and follows the [signed truncation rule](../kotowari/A3-native-linear.md).
+All 24 source mutations failed, as did removal of sign or divisor
+certificates. Renaming the three arithmetic models preserved all 51.
+Revision 7 proved another 218 obligations on `examples/ledger`, bringing
+the seven acceptance packages to 651. It matches the prefix sum definition
+and update induction up to renaming. It checks descent, index bounds,
+the balance equation and which reads a store preserves. All 28 source
+mutations failed, as did removal of the four tested certificate classes.
+Both original tests and all three transition examples ran successfully.
+No production graph, statement, Lean or Rust tool was used by these commands.
+The bundles are unsigned. See the [supported source rules](../selfhost/README.md#verify-a-locked-source-package).
+
+The production regression with the installed verifier and no Lean on PATH
+passed transfer 28, mask 11, fill 54, codec 52, divrem 42, search 53 and
+ledger 77 (317/317). The pinned library closure passed 2,804/2,804 for
+`libraries/norito`. Use `kamotsu --package DIR proof-coverage --report FILE`
+on a disposable copy of each, with the three sibling exports below.
+These are the production `makoto-linear/3` coverage reports for 0.1 packages.
+All eight reports matched byte for byte across the bootstrap profile runs through revision 7.
+
+| Frozen compiler | Production native replay | Native examples | ID comparison with preceding compiler |
+| --- | --- | --- | --- |
+| Scalar loans, byte tables, inline contracts | 1,213/1,213 | 153/153 | 860 unchanged digests, 102 changed, 162 removed, 251 new |
+| Owned byte vectors, capacity and checked byte sequences | 1,231/1,231 | 153/153 | 1,096 unchanged digests, 11 changed, 106 removed, 124 new |
+| Indexed declaration lookup | 1,284/1,284 | 158/158 | 883 unchanged digests, 337 changed, 11 removed, 64 new |
+| Word slices, chained comparisons, quantified predicates | 1,379/1,379 | 168/168 | 960 unchanged digests, 164 changed, 160 removed, 255 new |
+| Scalar options, dependent ranges, named predicates | 1,514/1,514 | 182/182 | 940 unchanged digests, 181 changed, 258 removed, 393 new |
+| Binary literals, scalar models, proof blocks and lemmas | 1,581/1,581 | 192/192 | 1,272 unchanged digests, 78 changed, 164 removed, 231 new |
+| Fixed byte results, mathematical models and signed division | 1,690/1,690 | 204/204 | 937 unchanged digests, 334 changed, 310 removed, 419 new |
+| Unsigned recursive measures | 1,698/1,698 | 204/204 | 1,680 unchanged digests, 4 changed, 6 removed, 14 new |
+| Record values and language tags | 1,810/1,810 | 208/208 | 1,051 unchanged digests, 264 changed, 383 removed, 495 new |
+| Fixed byte loans and address parsing | 1,858/1,858 | 211/211 | 1,121 unchanged digests, 409 changed, 280 removed, 328 new |
+| Mutable word slices, snapshots and ledger | 2,029/2,029 | 214/214 | 1,189 unchanged digests, 396 changed, 273 removed, 444 new |
+| Private module names, option propagation, HTTP/1 and inferred arrays | 2,149/2,149 | 221/221 | 1,093 unchanged digests, 400 changed, 536 removed, 656 new |
+| Exclusive locks, file synchronization and explicit memory clearing | 2,157/2,157 | 224/224 | 2,012 unchanged digests, 39 changed, 98 removed, 106 new |
+| Fieldless enums and exhaustive matches | 2,247/2,247 | 232/232 | 1,213 unchanged digests, 393 changed, 551 removed, 641 new |
+| Word operations, option arrays and decoded literals | 2,464/2,464 | 249/249 | 1,243 unchanged digests, 281 changed, 723 removed, 940 new |
+
+All retained obligations passed. Each frozen package independently
+verified and reproduced the executable and Ofuda under a locked S0 rebuild.
+The first two unreviewed IDs were `d6a62105fd39267b4bda9edaf12db4f0f5cc5518ae2c82f724c4e7a918f568ae`
+and `c5e601d208b652bf342be5b4d416a458403a5bf3b50441723002c5d9b0091d14`.
+For the scalar-loan compiler, Makoto reconstructed 1,114 direct matrices
+with 1,205,454 signed cells from 740 pinned graphs. All matched the observer.
+It produced and replayed 740 witnesses. The production verifier accepted
+the substitution including 28 changed witnesses and reproduced the
+executable (replacement Ofuda `fd13f06a6163d5bc63a2bed08668048d71795ee9451ca5263fff53a9316a560e`).
+The corresponding JSONL SHA-256 was `41dc4084f39311cf7f16b20f1929284ef4729d81daa0c44ec1a1f6fb2b4b8f4e`.
+
+The indexed and word-slice Ofuda IDs were
+`1983dd7165d9cc4e9b54425acbbba8422d965006493066762822be6fb785cfe2`
+and `aef928c56fb6e07e198f53518440cf94c84a351c062dbc2917e6824687a2fb2a`.
+The [strict statement check](../selfhost/tools/claims.mkt) established
+all 1,213, 1,231, 1,284 and 1,379 propositions from the four authenticated
+statement lists without using a direct graph. The word-slice list has
+file SHA-256 `eaf82767df9de64415379e2671c091d115c678e04005681cfd0de594ed3c8d12`.
+This check trusts the production translation from sources to original
+statements. It does not check the source correspondence or derive
+the semantics of every witness selector.
+
+The [package driver](../selfhost/tools/package.mkt) also resolves standalone
+libraries, shared dependencies and nested layouts. Its independent frozen
+package with the indexed compiler passed 1,942/1,942 production goals
+and 201/201 interpreter/native comparisons. That locked rebuild matched
+its 192,024-byte executable, Ofuda, lock and all evidence files. The word-slice
+version passed 2,037/2,037 production goals and 211/211 examples. Its
+208,680-byte executable, Ofuda, lock and evidence reproduced. Makoto also
+established all 2,037 supplied statements. For the word-slice compiler,
+Makoto produced and replayed 765 direct witnesses from the pinned JSONL
+(`267ba4810052e91f70212703830ada741ae5168c1aeeb8159e19e957213b4f1a`).
+The production verifier accepted the substitution, including 28 changed
+witnesses, in Ofuda `07b623fbadd8b87ae65f9160620f93376fa55c45cc9b06c6670ef1ef4bb495ef`.
+The runtime suites added
+unchanged `actix_web::aw_date` and `reqwest::rq_bytes` to the four modules
+below, including strict companion checks. None is a complete library closure.
+
+### Independent source regeneration on 2026-12-26
+
+The [strict check](../selfhost/tools/derive.mkt) regenerated the full
+ordered inventories from both frozen ledger-revision packages. It compared
+the obligation identities and digests with each separately verified Ofuda
+and proved every regenerated statement. The cold bootstrap also derived
+and proved both inventories from their framed Makoto inputs. The only
+external statement data in that check are the expected SHA-256 digest
+and count for each inventory. Authenticate the qualification files and
+starter independently. These pins establish the expected source and
+statement identities for two exact programs. They do not establish
+correct translation for arbitrary inputs or prove the generated C.
+
+| Frozen ledger revision | Compiler | Package driver |
+| --- | --- | --- |
+| Production S0 goals | 2,029/2,029 | 2,696/2,696 |
+| Interpreter and native comparisons | 214/214 | 257/257 |
+| Native executable bytes | 204,712 | 276,424 |
+| Ofuda ID | `c69c33efe2f75abf1e049f3fd1259c221f71443f78e43e17c6cb4d7332581eb3` | `807005eb4dd90fb46d33cbfd7a795e30049953430b0609b87e778313c0f8c602` |
+| Ordered statement file SHA-256 | `bd6230d3aa90abc5b65b1b144c7333d2f07ae3a49278279c8a787faf3e0f81a8` | `ae3fd8c34bff8e7bd346c7527a61a00ac610ea09e677424d0d989c8646d46869` |
+| Regenerated declaration, body and example goals | 53 + 1,548 + 428 | 53 + 2,128 + 515 |
+| Missing source statements | 0 | 0 |
+| Direct export SHA-256 | `06929ac657f881dacf25bffb60c687b903e6eafb9fb0f7cb98104f0321d6e8ba` | `924040efb89c965afdf488d63f0b70a053fc2a76dce91a296f706a2742876683` |
+| Direct receipts reproduced, changed bytes | 900/900, 34 | 1,262/1,262, 74 |
+| Independently accepted replacement Ofuda | `95da074b2a950dab8a658c65038f33727829beb83cfc447ab794de37a2b4edef` | `51743a2233c99fabca8ba88f495f276bca2b79fca9541087bb305aa2a6af3729` |
+
+The driver retained 1,856 goal digests, changed 396, removed 273 IDs
+and added 444. Both S0 releases verified and reproduced under locked
+rebuilds. The compiler, driver and self-compiled seed emitted 1,010,173
+identical C bytes with SHA-256
+`7a0aa86da2c69d90eb26d700067e161a846c0d78902d03b2e6aff8ee799aa879`.
+The cold bootstrap and isolated kit passed. The 13 installed tools linked
+only to libSystem. Rebinding the input and statement pins to a false
+postcondition failed. The [regression suite](../selfhost/derive-test.sh)
+also changed the OS error domain and the source check for a file close.
+The graph-based reproof used the original non-direct witnesses. Their
+individual selector semantics still need independent verification.
+
+### Source-derived direct witnesses on 2026-12-26
+
+The HTTP/1 compiler and driver verified all their pinned statements from
+the original source without a statement or graph export. The new
+[lowerer](../selfhost/tools/lower.mkt) reproduced the direct graphs byte
+for byte, including the prepared slice case. The
+[reader](../selfhost/tools/receipts.mkt) then replayed the released weights
+through the unchanged kernel. The strict statement check runs separately.
+The [controls](../selfhost/derive-test.sh) rehash bad weights, unrecognized
+preparation, wrong dimensions and false source claims. Parser controls
+accept 1,024 outer binders and reject an extra binder or a free name.
+The largest compiled termination statement in this run had 535 binders.
+
+| Frozen HTTP/1 revision | Compiler | Package driver |
+| --- | --- | --- |
+| Production S0 goals | 2,149/2,149 | 2,816/2,816 |
+| Interpreter and native comparisons | 221/221 | 264/264 |
+| Native executable bytes | 221,656 | 293,400 |
+| Ofuda ID | `0788f9ef323bc97fdf4311e1794768dae175f960c8f350a7dfd01187437c8d49` | `90524969cbb3bbda265773365adad4474811944721a1dcbc2ea40ebcbb7f5724` |
+| Regenerated declaration, body and example goals | 53 + 1,654 + 442 | 53 + 2,234 + 529 |
+| Statement file SHA-256 | `110acbde5e0910bc222f4c9c4b7c4561cc9e2907f46f514ac3f67f07a91cf266` | `45afc3052f4c281fbce00745fdebabed5d0bebef1b4b3012faa1aa408841ccac` |
+| Direct export SHA-256 | `ebb47982f799503e619047486ce2ac4cbd3287382f3b4bc98e7a5245cac03618` | `1a85dd16c63b304d1b698b312d66d497c1566cce679caaddcf5549c9a8c198ce` |
+| Direct witnesses replayed from source | 940/940 | 1,302/1,302 |
+| Other envelopes decoded only | 1,209 | 1,514 |
+| Fresh direct witnesses with changed bytes | 36 | 76 |
+| Independently accepted replacement Ofuda | `8326022ef6853ff12433ab7ec2c8612add610aeb1c4fe72ff3d64b93b4e1ed0b` | `bd564aa0a58ec9e5396716e3fed9f380c305327e3c21a83de172715843ff5fa0` |
+
+The driver retained 1,760 digests, changed 400, removed 536 IDs and
+added 656. The compiler, driver and self-compiled seed agreed on 1,157,025
+C bytes with SHA-256
+`f3f3b5d45b838a73b5f8155c36bf6edc945bf45e4c89f93e075ac61e8687c833`.
+Both production releases verified and reproduced from their locks.
+Cold bootstrap and the isolated kit passed. All 13 binaries linked only
+to libSystem. The seven production coverage reports and the 2,804-goal
+pinned Norito report were unchanged.
+
+To verify the three tool packages at S0, use fresh directories.
+
+```sh
+export KAMOTSU="$(command -v kamotsu)"
+for tool in claims examples audit; do
+    PATH=/usr/bin:/bin sh selfhost/maintainer/verifier.sh "$tool" selfhost "$work/$tool-s0"
+done
+```
+
+| HTTP/1 tool | Production replay | Native tests | Verified and locked Ofuda |
+| --- | --- | --- | --- |
+| claims | 3,141/3,141 | 116/116 | `f9b450c33ae937faac613647b9414c0cffd3ced22a06a649392324d0eb783eda` |
+| examples | 3,802/3,802 | 165/165 | `c7349752e144cacb122769fc9f625dd7090793ec5739d021ca6ab22a0e5ba730` |
+| audit | 4,530/4,530 | 138/138 | `be5a7db1f3c395a98a8fd5590b306184e9ff6b9049b865c362b15018648b23bd` |
+
+### Checking the verifier programs on 2026-12-26
+
+The cold bootstrap independently regenerated and established 12,911
+statements from four locked source streams. To reproduce the verifier
+pins from the S0 releases above, run the following in the same shell.
+Use the source tree that produced the archives. The observer is only
+needed to compare candidate pins with production translations.
+
+```sh
+for tool in claims examples audit; do
+    source_dir=$work/$tool-s0/$tool
+    artifact=$source_dir/target/release/makoto_$tool
+    pin=$(basename "$(readlink "$source_dir/target/release")")
+    MAKOTO_AUDIT_PACKAGE="$source_dir" MAKOTO_AUDIT_ARCHIVE="$artifact.ofuda" \
+        MAKOTO_AUDIT_TRACE="$work/$tool.json" CARGO_TARGET_DIR="$work/observer" \
+        cargo test --release --locked --offline -p kamotsu --lib \
+        native_proof::audit::export_statement_syntax -- --exact --ignored
+    target/selfhost/makoto-claims extract < "$work/$tool.json" > "$work/$tool.bin"
+    PATH=/usr/bin:/bin sh selfhost/maintainer/qualification.sh \
+        "$source_dir" "makoto_$tool" "$pin" "$work/$tool.bin" > "$work/$tool.pin"
+    cmp "$work/$tool.pin" "selfhost/$tool.qualification"
+done
+```
+
+| Exclusive lock revision | Compiler | Package driver |
+| --- | --- | --- |
+| Production S0 goals | 2,157/2,157 | 2,831/2,831 |
+| Native tests and examples | 224/224 | 267/267 |
+| Native executable bytes | 221,768 | 293,656 |
+| Ofuda ID | `8d793aac80457b7a7f909ba894e431acc8277350eb9786e04dd9a7e84b92a6b1` | `5cb59a9cc529eacc5e5614f49ad4999961ee112123d8da14e1f817f8be3982c0` |
+| Regenerated declaration, body and example goals | 53 + 1,656 + 448 | 53 + 2,243 + 535 |
+| Statement file SHA-256 | `2bf6b4dcfb5716a6d14cb87725dda9ebc560e1e3ad3301d3ed64e5951be298b1` | `5f7dd1ef044dd75c38dd7df1c9e80c1f49c9d5980e7b5d3b6a79940e5ad6b02d` |
+| Direct export SHA-256 | `1a96f5493014f7cd4e571eb8f365d1232b91454fdc3fbf8436500dfaa6e476fb` | `8bf863a427ec5cde1bf312777c1924233e4986132aaa6696101b7837b5fcd4c4` |
+| Direct, congruence and bounds witnesses replayed | 943 + 605 + 86 | 1,312 + 663 + 177 |
+| Other envelopes decoded only | 523 | 679 |
+| Direct witnesses with different bytes after proof search | 36 | 82 |
+| Independently accepted replacement Ofuda | `c26296c13d70a6e4443e6ccf206161c960e0a27ee9b0adc4cb0abd7fab57f018` | `3e2e850edf8944f444d296377b4191bd7e4864cdb6287b54b7256a222532481d` |
+
+The driver kept 2,678 digests, changed 39, removed 99 IDs and added
+114. Both releases verified and reproduced under their locks. The S0
+compiler, driver and self-compiled seed emitted identical C, 1,165,306
+bytes with SHA-256 `a950b43392f5620387ccc6acc16ffc6be221da76a7c408c1608a2a60c7b815f1`.
+The cold build and isolated kit passed. All eight production coverage
+reports were unchanged. The [replay checker](../selfhost/tools/receipts.mkt)
+requires a separate derivation of each congruence or bounds claim before
+checking the singleton witness. A decoded envelope alone supplies no proof.
+
+| Tool | Production replay | Native tests | Verified and locked Ofuda |
+| --- | --- | --- | --- |
+| claims | 3,631/3,631 | 118/118 | `85765f85d92e54f98baa8034d6ce758dbbd9d54a69b33beb3ce1932600585227` |
+| examples | 4,292/4,292 | 167/167 | `13416b4d352e7953979ad71ee78ea38972a5d7849358e3305e4037992542503e` |
+| audit with arithmetic annotations | 5,037/5,037 | 142/142 | `61d7722a7c54d7e7e3780947d19c421a9d26295f32bfc67cf4960efa6d46c076` |
+
+The two verifier pins establish all original statements. In this revision
+their arithmetic-class evidence still exceeded the supported wire format.
+The annotated audit was outside the cold check. Its independent statement
+probe left 139 open, including 79 list expressions using bound variables.
+The checked kernel in the production compiler is unchanged.
+
+### Independent source audit of five tools on 2026-12-26
+
+The enum revision passed 2,247 compiler and 2,921 driver goals. Its
+driver retained 1,887 digests, changed 393, removed 551 IDs and added
+641. Both locked releases reproduced. The compiler's Ofuda was
+`32d52ccf35f99cddf25672e0c48085e81ecec6608979f9e7c16d34e964f8a21f`
+and the driver's was
+`2c511b1f0591b1fed069664b75cc7d00671a471928a6e116a89b82715acce24e`.
+A relational selector in `scan::infer` stopped the initial envelope
+check. The following revision includes that reader and its controls.
+
+The word and literal revision established all 19,978 source statements
+with Makoto under the five checked inputs. Reproduce with the commands
+above, including `audit` in the qualification loop. Each release below
+also passed independent S0 verification and the locked rebuild.
+The [arithmetic assembly](../selfhost/audit-kernel.sh) checks the original
+and annotated source digests and compares the stripped bytes with the
+original kernel. Only the standalone audit program in this table uses
+the additional clauses. The production kernel and its audited Core have
+not changed.
+
+| Frozen program | S0 and regenerated goals | Native tests | Executable bytes | Verified Ofuda |
+| --- | --- | --- | --- | --- |
+| Compiler | 2,464 | 249 | 239,032 | `cd838e04b1124a640d2711ca46a9c0c88c41261133a5780f9277be210081bb84` |
+| Package driver | 3,138 | 292 | 310,904 | `fc2a550ec2a5ac8621bfc71a69b5ac9162579a232481a41c07ef48421f5b8685` |
+| Statement checker | 4,101 | 127 | 159,336 | `9e55315ad6e241d83e19749ae452677fb5fe075d20b8488294278db0726f1b7e` |
+| Example checker | 4,768 | 180 | 178,312 | `0b1ce9142c1b5769131a273e4fa7a6af6941ac6027039fd6411400f04b56f5f4` |
+| Witness audit | 5,507 | 151 | 210,328 | `84d46ced85f44689ed197602a986689962b68827fb6a558d9fe63fb199d9ebb1` |
+
+The package driver retained 1,917 digests, changed 281, removed 723 IDs
+and added 940 since the enum revision. No retained goal reopened.
+The compiler, driver and self-compiled seed produced 1,316,710 identical
+C bytes, SHA-256 `97b23edecda12698fe02ca4a75ee510fa15897a59400ee27e13d1879ce1ddb6d`.
+The standalone bootstrap and the isolated kit both regenerated all five
+inventories from source. All 13 installed programs linked only to libSystem.
+The [literal tests](../selfhost/literal-test.sh) also matched the production
+executable on all 277 output bytes including every possible escaped byte.
+All seven acceptance reports and the pinned Norito report matched the
+prior production reports byte for byte.
+
+| Release | Direct | Congruence | Bounds | Integer relations | Decoded only |
+| --- | --- | --- | --- | --- | --- |
+| Compiler | 1,104 | 652 | 105 | 16 | 587 |
+| Package driver | 1,473 | 710 | 196 | 21 | 738 |
+| Statement checker | 2,098 | 345 | 732 | 36 | 890 |
+| Example checker | 2,380 | 453 | 832 | 40 | 1,063 |
+| Witness audit | 2,635 | 475 | 1,163 | 39 | 1,195 |
+
+The first four columns require a derivation for the selector and kernel
+replay of its serialized evidence. Integer relations currently require
+division-free claims. The last column contains 4,473 envelopes whose
+original statements passed independently. Their selector derivations
+remain open, including contextual, focused, sliced, tree and affine.
+Guarded congruence [controls](../selfhost/guarded-test.sh) change the
+antecedent, target, polarity and consistency of the implications.
+
+The direct exports had SHA-256
+`a5758a84107774bae6285b2e9bffb4920f9aedcacaf090973f34cf4a8f145f70`
+and `b5b65fa08b2cdabb0fc848fbd64db794c61b59e6082e5d1393d2a260a8db32b4`.
+Makoto produced fresh direct witnesses for all 1,104 compiler and 1,473 driver
+goals, changing 53 and 99. Independent production verification accepted
+the rebuilt receipts with Ofuda IDs
+`251492b8a263b22c3312827c638403c81db26b6a309d327f70e66d1981b95e20`
+and `15f8a16f2b07e3f5be0f5ed16ac4966c3660232d60bab087fe8372e98e819a2d`.
+
+### Record borrowing and manifest resolution on 2026-12-26
+
+The five-tool qualification above regenerated and proved 20,425 statements.
+The frozen S0 releases passed verification and locked rebuilds. Both builds
+from the snapshot ran with `PATH=/usr/bin:/bin`. All 13 installed executables
+linked only to libSystem. The production compiler, the production-built
+Makoto driver and the self-compiled seed agreed on 1,387,567 C bytes
+(SHA-256 `a2838cd6c725c0799bbeb5e8fac8b8ea258a7eec4472a983bc228dd9d47680c9`).
+All seven production fixture reports and pinned Norito (2,804/2,804)
+matched the previous reports byte for byte.
+
+| Program | Goals | Native tests | Bytes | Verified Ofuda |
+| --- | ---: | ---: | ---: | --- |
+| Compiler | 2,595 | 262 | 255,752 | `84996b2604d8e8ada36edb60ae30a0a5b8671f9ea4f4bf399aa5277d5e9a819c` |
+| Package driver | 3,282 | 305 | 327,752 | `8d803a063ca8d7c56156b2af15fc6da9a2d97acf3c8041a02fc000ef08f45ed6` |
+| Statement checker | 4,150 | 132 | 159,368 | `70e270c6d7f0cfc372c49b0e33a0cfcbb255c24bb8d971eb98eb3c5ff817a7da` |
+| Example checker | 4,842 | 190 | 178,344 | `0f2d8b7faec733cc73fc3b6d4d06e2ec5d001502b06199be8ce23edd26266a84` |
+| Witness audit | 5,556 | 156 | 210,408 | `da16971c5bab947238384dd57966865da64544167f1e1c7f1328f25d346765a7` |
+
+Compared by ID with the word and literal revision, the compiler kept
+1,598 goal digests, changed 326, removed 540 IDs and added 671. The
+driver kept 2,213, changed 331, removed 594 and added 738. No retained
+goal reopened.
+
+| Program | Direct | Congruence | Bounds | Integer relations | Decoded only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 1,135 | 684 | 117 | 19 | 640 |
+| Package driver | 1,515 | 742 | 208 | 24 | 793 |
+| Statement checker | 2,118 | 347 | 738 | 39 | 908 |
+| Example checker | 2,398 | 468 | 839 | 43 | 1,094 |
+| Witness audit | 2,655 | 477 | 1,169 | 42 | 1,213 |
+
+4,648 envelopes still require selector-specific replay. This includes
+the pruned proof for `number::number_read#s92.overflow.1`. The
+[wire checks](../selfhost/variant-test.sh) reject malformed cut lists.
+Their correspondence to the prepared goal remains open.
+The direct exports had SHA-256
+`12db717e8e2d3e8f3c466075ae1d0c4f62a2b2a85d16ae365844158809fc9dd6`
+and `b961506848b5ace386927de8bb64fcccfc411b1f135a3ad4868b682fdfa9133a`.
+The direct producer replayed all 2,650 compiler and driver witnesses
+before substitution. 60 compiler and 103 driver witnesses changed bytes.
+Independent verification accepted the replacements in Ofuda
+`ea510562ccfe5cd55ee83932b264dce63a796e5dd5146cb1bbe13acd2dbc6c2f`
+and `23548da34dfa1cd40deaa1e2b9591e4f9762b03b867129a78eab91c21afbd1d1`.
+
+### Wide integers, fixed arrays and source inventories on 2026-12-26
+
+Both clean builds passed with 13 executables linked only to libSystem.
+The production compiler, its verified Makoto package driver and the
+self-compiled seed emitted 1,466,596 identical C bytes with SHA-256
+`1dfdd9f8a12487520bf2cf5fa4847d89ee10f12999c0a7a74a86eedd0faf57e6`.
+Both S0 verification and locked rebuild passed for all five frozen tools.
+The seven acceptance reports and pinned Norito were byte-identical to
+the previous production reports.
+
+The [qualification script](../selfhost/maintainer/qualification.sh) now
+generates the statement inventory from the locked sources. In the commands
+above, supplying the optional fourth argument also compares the generated
+bytes with the independent observer. All five matched. For a retained,
+independently verified release and authenticated Ofuda identity, the
+following checks need neither Cargo nor the observer.
+
+```sh
+out=target/selfhost
+"$out/makoto-package" locked selfhost "$out/compiler.seed.lock" > "$work/compiler.input"
+"$out/makoto-derive" inventory "$work/compiler.input" > "$work/generated.bin"
+seed_pin=$(basename "$(readlink "$pkg/target/release")")
+PATH=/usr/bin:/bin sh selfhost/maintainer/qualification.sh \
+    "$pkg" makoto_seed "$seed_pin" > "$work/regenerated.pin"
+cmp "$work/regenerated.pin" selfhost/seed.qualification
+```
+
+The inventory command generates candidate data. It cannot establish
+completeness independently of the authenticated release. 20,937 statements
+were regenerated and proved. Of those, 18,013 had selector replay.
+
+| Program | Proved | Native tests | Bytes | Verified Ofuda |
+| --- | ---: | ---: | ---: | --- |
+| Compiler | 2,750 | 282 | 256,040 | `38c5be27b7af2ae43a19597055c22e03a96f4afe2a4ccae873811b299c766507` |
+| Package driver | 3,438 | 325 | 344,584 | `f822d178262c2a02ac2770b3f912cf60678cd2e87d202a4d1072b702f1c4a30c` |
+| Statement checker | 4,194 | 134 | 159,368 | `d43648df1e3b00404208b328aa0b34aefc8eb69ee043a161cb3e526bc1c8691c` |
+| Example checker | 4,955 | 197 | 194,920 | `f3d042415efa77754baa13717d6167120e8211b92d6cd278670f2769a96460ea` |
+| Witness audit | 5,600 | 158 | 210,408 | `46e37d26331c2fed8b15026d8bab0d3ba5780591ffd9b5ade8ca2a280e953e67` |
+
+| Program | Direct | Congruence | Bounds | Integer relations | Closed contextual | Sliced | Decoded only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 1,205 | 718 | 124 | 19 | 313 | 41 | 330 |
+| Package driver | 1,585 | 776 | 215 | 24 | 336 | 62 | 440 |
+| Statement checker | 2,126 | 351 | 754 | 39 | 131 | 208 | 585 |
+| Example checker | 2,434 | 486 | 861 | 43 | 202 | 216 | 713 |
+| Witness audit | 2,663 | 481 | 1,185 | 42 | 143 | 230 | 856 |
+
+The [closed contextual checker](../selfhost/tools/receipts.mkt) evaluates
+closed examples. The [slice checker](../selfhost/tools/component.mkt)
+reconstructs literal bindings and selects connected premises before
+ordered congruence. Both require unprepared evidence and exact singleton
+replay. 2,924 envelopes still need rule-specific replay, including
+prepared examples, slices with larger matrices and focused or pruned
+branches. Every corresponding original statement was checked separately.
+
+The compiler kept 1,344 digests, changed 588, removed 663 IDs and added
+818. The package driver kept 2,031, changed 588, removed 663 and added
+819. No retained goal reopened. The graph exports had SHA-256
+`114af914420ca7ec6a96ef98abb1d59728146693207b16aed365ac6e41d314b9`
+and `1a30bbc8d0def1f3bda7bb9ef5d1736259c6079b83059259be825dcf134cb757`.
+Makoto regenerated and replayed 1,205 and 1,585 direct witnesses,
+changing 66 and 109. The production verifier accepted both replacement
+Ofuda files with IDs `c10fa55d993d835f8e7918b6fd1b906400af51081eddd1f8e72f147110483e86`
+and `36a265f27d32ffec2cea9545d1443043d0a303fcba291e80c0f970c16efc235c`.
+
+### Results, record arrays and focused replay on 2026-12-26
+
+The [Result checks](../selfhost/result-test.sh) exercise typed success
+and error values, a fieldless error enum, matching postconditions and
+propagation through `?` with a change of success type. Both compilation
+modes passed five runtime faults and 22 refusals. The earlier snapshot,
+the newly verified S0 compiler and the verified package driver produced
+the same 1,580,622 bytes after self-compilation, SHA-256
+`b5d898c522f72dfeac496d613f9bcb351b2ff25497e368ef31f97a85d78fcf16`.
+Reproduce the cold build and five release qualifications as above.
+For isolated regressions after bootstrap, run
+
+```sh
+out=target/selfhost
+PATH=/usr/bin:/bin sh selfhost/result-test.sh "$out/makoto-seed" "$out/makoto-checked"
+PATH=/usr/bin:/bin sh selfhost/derive-test.sh "$out/makoto-derive"
+```
+
+All five unreviewed releases passed production verification and
+locked reproduction with empty ledgers. The Makoto inventories matched
+the observer bytes. All 21,106 statements were proved separately from
+witness replay. The verifier replayed 18,223 witnesses. It only decoded
+the other 2,883, including pruned branches and unsupported preparation
+profiles. The [focused rule](../selfhost/tools/component.mkt) checks the
+retained definitions of a natural countdown and reconstructs the width
+of its contradiction matrix. The [closed constructor rule](../selfhost/tools/receipts.mkt)
+checks explicit vector literals and their capacities. Changed weights,
+row counts, preparation flags and rebound false examples are rejected.
+
+| Program | Proved | Native tests | Bytes | Verified Ofuda |
+| --- | ---: | ---: | ---: | --- |
+| Compiler | 2,827 | 307 | 289,352 | `d9e783331f389d5289c376cbe01a897476bffcbf260a4cfc3cb4189f8d604be4` |
+| Package driver | 3,515 | 350 | 361,352 | `bb7f2783abe6f2b6cd527e07653e577c0452861d7d704be2bb2cb52c56facc4d` |
+| Statement checker | 4,194 | 134 | 159,368 | `d43648df1e3b00404208b328aa0b34aefc8eb69ee043a161cb3e526bc1c8691c` |
+| Example checker | 4,955 | 197 | 194,920 | `f3d042415efa77754baa13717d6167120e8211b92d6cd278670f2769a96460ea` |
+| Witness audit | 5,615 | 160 | 210,408 | `e01ccbf6a0a99c873546a4e6897fbfbbb4b5f2a3e36a0d0dfa0e41a902cc0488` |
+
+| Program | Direct | Congruence | Bounds | Integer relations | Closed contextual | Sliced | Focused | Decoded only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 1,252 | 708 | 129 | 16 | 335 | 24 | 2 | 361 |
+| Package driver | 1,632 | 766 | 220 | 21 | 376 | 45 | 2 | 453 |
+| Statement checker | 2,126 | 351 | 754 | 39 | 145 | 208 | 6 | 565 |
+| Example checker | 2,434 | 486 | 861 | 43 | 234 | 216 | 6 | 675 |
+| Witness audit | 2,669 | 481 | 1,189 | 42 | 167 | 229 | 9 | 829 |
+
+The compiler retained 1,591 goal digests at the same IDs and the driver
+2,279. Each changed 370, retired 789 IDs and introduced 866. The witness
+audit retained 5,587 and replaced 13 IDs with 28. The other two inventories
+were unchanged. Every current ID closed. The seven production acceptance
+reports and the 2,804-goal pinned Norito report matched the previous
+reports byte for byte. These still use the production toolchain.
+
+The compiler and driver direct graph exports had SHA-256 digests
+`26399f77abf2e29e77db76dc85bf82d9ad3064cdb3066447b691beec059162c7`
+and `97292ea3db83c40d9a85a221b264792de73ca0a746174f523913e5bc82af5651`.
+The independent verifier accepted the Makoto replacement witnesses with
+65 and 108 changed objects and Ofuda IDs
+`8fa0e2627880dad82941e3cc61ec00f01baf340e6c146ed3dbb4a0984764b562`
+and `6588b746baa31b45db8f5eb71a6ccc4f0616c2ed0d7a768efd6b8cd59f65b377`.
+
+### Nested records and bounded quantifiers on 2026-12-26
+
+The resolver marks an all-0.1 package with I/O permission using a
+`#io01` header. Both compiler and source verifier consume the header.
+The proof identity covers the complete stream, including that header.
+The isolated build and the standalone kit ran all seven unchanged
+source fixtures, including the 75 transfer checks.
+
+```sh
+out=target/selfhost
+PATH=/usr/bin:/bin sh selfhost/quantified-test.sh "$out/makoto-seed"
+PATH=/usr/bin:/bin sh selfhost/language-proof-test.sh "$out/makoto-derive" \
+    "$out/makoto-package" libraries/language_tags
+```
+
+The [qualified checker](../selfhost/tools/quantified.mkt) proved 399/399
+pinned `language_tags` statements, comprising 364 body obligations, seven
+declaration obligations and 28 example obligations. It expands record
+projections, checks predicate congruence on outer arguments and handles
+closed and symbolic bounded quantifiers. Six false inputs failed under
+the original pin and again with independently recomputed pins. These
+rules depend on typed, authenticated source. They do not discharge
+production obligations from unpinned inputs.
+
+The clean bootstrap and standalone kit reproduced the 1,645,860-byte
+C translation, SHA-256
+`27e391f1730718b2fd377612a9b8c6ac3fd564c5d59f35fd090ec1e7cdf43909`.
+The five authenticated source inventories matched the independent observer.
+Makoto established all 21,233 statements and replayed 18,324 original
+witnesses. The remaining 2,909 envelopes were decoded only. The
+first open replay families still include pruned cuts and unsupported
+contextual preparations. These are unreviewed S0 artifacts. Their native
+back end remains in the trusted base.
+
+The compiler kept 2,110 goal digests at the same IDs, changed 61,
+removed 656 IDs and added 718. Makoto generated and replayed 1,268
+direct witnesses, changing 65 objects. The production verifier accepted
+the replacement Ofuda
+`f75fd66a4a980ea01b90af1e984948ca2f278c334437c41c41eae6b274e30a80`.
+
+The package driver kept 2,752 goal digests at the same IDs, changed 63,
+removed 700 IDs and added 765. Makoto generated and replayed 1,647
+direct witnesses, changing 108 objects. The production verifier accepted
+the replacement Ofuda
+`7653fec958b6a904a7dd42704de94d2408b2c31f3ed9260a62511b7f337c982f`.
+
+The three verifier program inventories were unchanged. The seven acceptance
+reports and pinned Norito report matched the production references byte for byte.
+
+| Program | Proved | Native tests | Bytes | Verified Ofuda |
+| --- | ---: | ---: | ---: | --- |
+| Compiler | 2,889 | 315 | 289,720 | `97630125cc3d26d24e980257a7ad16c484647241dafb5e386efa7c7f950ca45b` |
+| Package driver | 3,580 | 358 | 361,752 | `b2f7ff3ff32bbe93d0948988c666235c72c30ff784bb614618e88074eec5332c` |
+| Statement checker | 4,194 | 134 | 159,368 | `d43648df1e3b00404208b328aa0b34aefc8eb69ee043a161cb3e526bc1c8691c` |
+| Example checker | 4,955 | 197 | 194,920 | `f3d042415efa77754baa13717d6167120e8211b92d6cd278670f2769a96460ea` |
+| Witness audit | 5,615 | 160 | 210,408 | `e01ccbf6a0a99c873546a4e6897fbfbbb4b5f2a3e36a0d0dfa0e41a902cc0488` |
+
+| Program | Direct | Congruence | Bounds | Integer relations | Closed contextual | Sliced | Focused | Decoded only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 1,268 | 725 | 135 | 13 | 343 | 28 | 3 | 374 |
+| Package driver | 1,647 | 785 | 228 | 18 | 384 | 49 | 3 | 466 |
+| Statement checker | 2,126 | 351 | 754 | 39 | 145 | 208 | 6 | 565 |
+| Example checker | 2,434 | 486 | 861 | 43 | 234 | 216 | 6 | 675 |
+| Witness audit | 2,669 | 481 | 1,189 | 42 | 167 | 229 | 9 | 829 |
+
+### Exported library trees and filesystem operations on 2026-12-26
+
+The Makoto driver verified 76/76 upstream trees against the original
+export pins. The [tree reader](../selfhost/tools/tree.mkt) hashes raw
+relative paths in Git order, file modes and binary content digests. It
+requires a frozen directory and an independently trusted catalog.
+The catalog check runs offline and excludes the local and standard
+packages from this count. Use the pinned export procedure below first.
+
+```sh
+out=target/selfhost
+PATH=/usr/bin:/bin sh selfhost/directory-test.sh "$out/makoto-seed" "$out/makoto-checked"
+PATH=/usr/bin:/bin sh selfhost/tree-test.sh "$out/makoto-package"
+"$out/makoto-package" verify-catalog "$CATALOG" libraries/export-sources.toml
+```
+
+Both compiler modes passed the metadata, positioned read, directory
+and hard link tests. The tree suite rejected 21 invalid inputs. The
+[host call translation](../selfhost/tools/body.mkt) covers the output
+buffer and signed result of directory enumeration and metadata queries.
+The [derivation tests](../selfhost/derive-test.sh) exercise three
+positive statements and five false controls for those calls.
+
+The clean bootstrap and standalone kit reproduced the 1,690,874-byte
+C translation, SHA-256
+`0271f2de5061c014a4212b7d6504bc5ced3a337da7fcf82349529e01eafd8989`.
+The five authenticated source inventories matched the independent observer.
+Makoto established all 21,451 statements and replayed 18,516 original
+witnesses. The remaining 2,935 envelopes were decoded only. The
+first open replay families still include pruned cuts and unsupported
+contextual preparations. These are unreviewed S0 artifacts. Their native
+back end remains in the trusted base.
+
+The compiler kept 2,357 goal digests at the same IDs, changed 118,
+removed 414 IDs and added 441. Makoto generated and replayed 1,274
+direct witnesses, changing 65 objects. The production verifier accepted
+the replacement Ofuda
+`5ad68f9d945af5aa3f877baed0a1dbb19abe717403f49248aad0ea977bf07a59`.
+
+The package driver kept 3,048 goal digests at the same IDs, changed 118,
+removed 414 IDs and added 605. Makoto generated and replayed 1,757
+direct witnesses, changing 122 objects. The production verifier accepted
+the replacement Ofuda
+`d7df33247851b73fd2e3edf9e38b07aab58883073f24194d52514a3d77872402`.
+
+The three verifier program inventories were unchanged. The seven acceptance
+reports and pinned Norito report matched the production references byte for byte.
+
+| Program | Proved | Native tests | Bytes | Verified Ofuda |
+| --- | ---: | ---: | ---: | --- |
+| Compiler | 2,916 | 321 | 306,552 | `9ff2973b144068682f754320206b9d2f3c193b6419a237725ede56f2615a1be7` |
+| Package driver | 3,771 | 368 | 379,096 | `820789c2a291ae1399aee433799d7df793fbea3d9d25671218f1a5d305430342` |
+| Statement checker | 4,194 | 134 | 159,368 | `d43648df1e3b00404208b328aa0b34aefc8eb69ee043a161cb3e526bc1c8691c` |
+| Example checker | 4,955 | 197 | 194,920 | `f3d042415efa77754baa13717d6167120e8211b92d6cd278670f2769a96460ea` |
+| Witness audit | 5,615 | 160 | 210,408 | `e01ccbf6a0a99c873546a4e6897fbfbbb4b5f2a3e36a0d0dfa0e41a902cc0488` |
+
+| Program | Direct | Congruence | Bounds | Integer relations | Closed contextual | Sliced | Focused | Decoded only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 1,274 | 731 | 139 | 13 | 349 | 28 | 3 | 379 |
+| Package driver | 1,757 | 814 | 237 | 18 | 394 | 60 | 4 | 487 |
+| Statement checker | 2,126 | 351 | 754 | 39 | 145 | 208 | 6 | 565 |
+| Example checker | 2,434 | 486 | 861 | 43 | 234 | 216 | 6 | 675 |
+| Witness audit | 2,669 | 481 | 1,189 | 42 | 167 | 229 | 9 | 829 |
+
+### Library packages on 2026-12-26
+
+The [library inventory](../selfhost/maintainer/libraries.sh) reports the
+first failing stage and returns nonzero if any package fails. Run it
+without arguments for a local checkout. For the pinned run, prepare
+a disposable directory from the exact upstream commits and SHA-256
+values in [export-sources.toml](../libraries/export-sources.toml).
+`LIBRARY_REPOS` is the directory containing the independent Git checkouts.
+The existing maintainer exporter uses Python 3.12 and Git. The subsequent
+build probes use the bootstrap and system toolchain.
+
+```sh
+export CATALOG="$(mktemp -d)" LIBRARY_REPOS="${LIBRARY_REPOS:-$PWD/libraries}"
+python3.12 -B - <<'PY'
+from pathlib import Path
+from libraries import checkout
+import os, shutil
+here = Path('libraries').resolve()
+repos = Path(os.environ['LIBRARY_REPOS']).resolve()
+dest = Path(os.environ['CATALOG']).resolve()
+for name, pin in checkout.load_export_sources(here).items():
+    checkout.export_package(repos, dest, name, pin, None)
+for manifest in sorted(here.glob('*/Kamotsu.toml')):
+    target = dest / manifest.parent.name
+    if not target.exists():
+        target.mkdir()
+        shutil.copy(manifest, target)
+        shutil.copytree(manifest.parent / 'src', target / 'src')
+PY
+PATH=/usr/bin:/bin sh selfhost/maintainer/linked.sh "$CATALOG"
+PATH=/usr/bin:/bin sh selfhost/maintainer/libraries.sh "$CATALOG"/* \
+    std/bigint std/collections std/text std/uint > target/selfhost/libraries.tsv
+```
+
+This covers 76 upstream revisions before any release patches, 33 local
+packages and four standard packages. The ledger compiler built 2/113
+in both modes, stopped at lock creation for 50 and at translation for
+61. The HTTP/1 revision built 5/113, with 50 lock failures and 58
+translation failures. The new packages were `adler2`, `memchr` and
+`http1`. All four original upstream tests passed in ordinary and checked
+modes. The [HTTP/1 suite](../selfhost/http1-test.sh) ran all ten modules,
+both proof companions and three original tests. The checked conformance
+program agreed with all 530 records across nine operations.
+The exclusive lock revision built 7/113, with 50 lock failures and 56
+translation failures. The linked suite added the original `unicode_ident`
+tests and `zeroize` checks on empty and partial slices. All three complete
+local conformance suites matched the previous results.
+The enum revision added `hex` and `base64` for 9/113. The word and literal
+revision added `byteorder`, `ctr`, `http`, `httparse`, `num_bigint` and
+`subtle`, bringing the total to 15/113 with 40 lock failures and 58
+translation failures. The linked suite checks each new lock and runs
+the original tests, including `http` via `httparse`, plus independent
+counter vectors for `ctr`. These are execution checks.
+
+The record borrowing revision resolved 101/113 and built 19/113 in
+ordinary and checked modes. There were 12 lock failures and 82 translation
+failures. The [new tests](../selfhost/records-test.sh) cover `arrayvec`,
+`aead`, `crc32fast` and `bytes`, 12 original tests counting dependency
+repeats, ten contract examples, ten contrary mutations, five runtime faults
+and 18 compiler refusals. The [parent path test](../selfhost/language-tags-test.sh)
+now distinguishes two valid ascending routes, rejects stale locks, wrong
+package names and cycles. Resolving a declared capability does not provide
+a runtime implementation. All three conformance totals below were unchanged.
+
+The [CTR test](../selfhost/ctr-test.sh) in the linked suite also regenerates
+and establishes all 26 pinned safety statements. The changed left shift
+fails with the original pins and with the changed source and statement
+digests. The package still needs contract examples for production admission.
+The wide integer revision resolved 102/113 packages and built 21/113,
+with 11 lock failures and 81 translation failures. The linked suite
+added `simdutf8` and `chacha20`. The UTF-8 check ran every single byte
+and every byte pair, six contrary contract edits and twelve compiler
+refusals. The fixed word array check ran four examples, five runtime
+faults and sixteen compiler refusals. The wide arithmetic suite covered
+four radices, twelve runtime checks and eleven refusals. Explicit
+`u128` words work in executable code. Specification `int` remains bounded
+to signed 128-bit values. The three checked conformance suites below
+produced the same totals.
+
+The record array revision built 27/113 in both modes, with 11 lock
+refusals and 75 translation failures. The [aggregate tests](../selfhost/aggregate-test.sh)
+added `sha1` and `sm3` with three tests, eight runtime faults and 24
+refusals. The [64-bit array tests](../selfhost/fixed64-test.sh) added
+`keccak`, `poly1305`, `sm4` and `polyval`. Both modes agreed on 704 batch
+cases. Five tests, six examples, nine runtime faults and sixteen
+refusals passed. The three checked conformance reports were unchanged.
+
+The nested record revision built 31/113 in both modes. The 11 lock
+refusals remained and 71 packages failed translation. The [nested
+record suite](../selfhost/nested-test.sh) added `blake2`, `ghash` and
+`chacha20poly1305`, with 19 tests including dependencies, 14 examples,
+384 batch cases, six runtime faults and 24 refusals. The [I/O
+suite](../selfhost/io-compat-test.sh) ran both the `chacha20poly1305` and
+`argon2` conformance drivers under their original manifests. It also
+tested scratch storage and rejection of missing effects under 0.2.
+
+The filesystem and array projection revision built 37/113 in both
+modes, with 11 lock failures and 65 translation failures.
+The [projection checks](../selfhost/projections-test.sh) ran `blake3`,
+`bech32`, `percent_encoding`, `sha3` and `ed25519` in both modes. They
+rejected 40 invalid programs and trapped three false contracts. The
+sixth addition, `itoa`, built in both modes. Two unit tests and 364
+output rows passed in ordinary mode. Its checked decimal model can
+overflow signed 128-bit specification integers at the two wide extrema.
+
+The linked [AEAD check](../selfhost/aead-test.sh) independently establishes
+all 54 pinned statements, including the positive and negative examples.
+The [optional value rules](../selfhost/tools/optional.mkt) expand the
+record fields and distinguish absent and present payloads. Five changed
+programs failed with stale pins and again with the corresponding changed
+pins. The remaining linked safety proofs, full production releases and
+artifact verification are open.
+
+
+The standalone compiler and driver now build the unmodified `language_tags`
+and `ipaddr` packages and their conformance programs. They resolve the
+parent dependency `..`, check the full source lock, and compile in
+ordinary and checked modes. Reproduce the execution checks with
+
+```sh
+out=target/selfhost
+for test in language-tags ipaddr http1; do
+    PATH=/usr/bin:/bin sh "selfhost/$test-test.sh" "$out/makoto-seed" \
+        "$out/makoto-package" "$out/makoto-checked"
+done
+sh selfhost/maintainer/conformance.sh "$out"
+```
+
+The optional last command invokes the existing independent Python 3.12
+references on the checked outputs. It found zero mismatches in 984,597
+language tag records (83,158 items kept) and 3,920,706 address inputs
+(1,269,897 addresses). S0 coverage on separate library copies passed
+399/399 and 673/673, respectively. These execution and S0 results
+leave independent library proof regeneration open.
+
+The record compiler and driver Ofuda IDs were
+`ee5557ce753aebb30c5a4a3c5fd6b3fca6959e617da2dc0764dd0c8f1b2e6350`
+and `2810c80354be5b76e062619de35ba7c5efef7da68a1b3c90b6a05e75205471ff`.
+The driver passed 2,477/2,477 and 251/251 native examples. It kept
+1,682 unchanged goal digests and 268 changed goals, removed 406 IDs
+and added 527. Both authenticated statement lists passed, including
+the new difference substitution in the parent directory bounds check.
+The replacement verifier accepted all 892 direct witnesses, including
+36 changed, in Ofuda `66c9ac2eca9abfd4d58e4e0c36557c10b8866b99e31a8c50831b56bf838cd3ff`.
+
+The fixed byte loan driver retained 1,788 unchanged goal digests and
+409 changed, removed 280 IDs and added 328. Both frozen S0 releases
+passed independent verification and locked rebuild. S0, the S0 driver
+and the self-compiled compiler agreed on 925,105 C bytes (SHA-256
+`d89dc1b6906201342b2e819d28ad4f6d3446cac6b7523cc3ebbd621752bd71f5`).
+The cold bootstrap passed with 13 executables linking only to libSystem.
+
+| Fixed byte loan revision | Compiler | Package driver |
+| --- | --- | --- |
+| Production S0 goals | 1,858/1,858 | 2,525/2,525 |
+| Interpreter and native comparisons | 211/211 | 254/254 |
+| Executable bytes | 187,800 | 259,528 |
+| Ofuda ID | `7b29625bc9cddf8e999602e2d87d223778b6662e82c433cd2048b2c63bdee165` | `2bb51814b12e2eff61fea09bcf3a953c20440192e86b893b0f02bb0b6df1bda3` |
+| Supplied statements established | 1,858 | 2,525 |
+| Statement file SHA-256 | `dab5ff74333f1f62e2a7f6af5892a5ab273ed728d84f308bbbf66cf4c1cc83f4` | `81dfe5889c722fef82dfaff72e46e2bf55d83b3a13b41762e91557540626ab6e` |
+| Example statements derived from pinned source | 422 | 509 |
+| Declaration checks derived from pinned source | 51 | 51 |
+| Body statements derived from pinned source | 1,256 | 1,308 |
+| Remaining source correspondence gaps | 129 | 657 |
+
+The [body translator](../selfhost/tools/body.mkt) derives statements for
+supported functions, including calls, branches and loops. Its independent
+[controls](../selfhost/derive-test.sh) change identities, classes, bounds,
+return expressions and overflow checks. Unsupported functions can be
+omitted in this audit. In this earlier revision, the missing bodies included private helpers,
+the root entry point and package resolution. It still required an observer
+to check the complete statement list. The pinned compiler direct export
+has SHA-256 `a78a5db051532fc539171876a5eba32eb2a6f8afe89718d5055b7b384386f086`.
+All 892 new witnesses replayed. Independent production verification
+accepted the reassembled Ofuda with 34 changed witnesses
+(`d057f0d9f36b964ff169ab8d445da29a058467628aeb3d0fca05b1278e50148c`).
+
+### Signed arithmetic and recursion on 2026-12-26
+
+The signed compiler and driver pins were
+`f59288bbb1e69b9c0d0e37ea916a3de3c23450e0df7119c5b9c915cb5591024d`
+and `6b6de6324e0c0050b9ab5371ae3260b1893d1a250c41a202fd19a9afa99639ed`.
+The driver checked 2,348/2,348 production goals and 247/247 native
+examples. Compared with the bitwise revision, 1,595 driver goals kept
+their digest, 334 changed, 310 IDs disappeared and 419 appeared.
+
+Adding the recursive measure changed four more driver goals, retained
+2,338 digests, removed six IDs and added 14. Independent S0 verification
+and locked rebuilds passed. The compiler, driver and self-compiled
+compiler agreed on 820,201 bytes of C with SHA-256
+`f8e96f09bb773fb34eda702ab3966e736fc6202394301a743a6d516eab6671a3`.
+The cold snapshot and isolated kit tests passed with only system tools
+on PATH. All 12 installed executables linked only to libSystem.
+
+| Recursive revision | Compiler | Driver |
+| --- | --- | --- |
+| Production goals | 1,698/1,698 | 2,356/2,356 |
+| Native examples | 204/204 | 247/247 |
+| Ofuda ID | `5094e3d1b3f2d679b108d3368b2d5585d889aea1bcb45e00d3819a70765a6afb` | `cdad4f5ff598525b256284b7c5b3d768e9b878edac9f8256510a7f968c0f4e5a` |
+| Supplied statements established | 1,698 | 2,356 |
+| Statement file SHA-256 | `e9fc8f32f3f82de0de763d8857bab53b4192791d7ca9dc9228dbd8aae8e0f614` | `a81780d986782364800e4488f5490cc99d61fac86383de9d80d3a0abb9f7bb3d` |
+| Companion examples derived and established | 408 | 495 |
+
+The 17,218,158-byte driver statement inventory exceeded the old 16 MiB
+reader bound. Only the statement stream now permits 32 MiB. The graph
+for `scan::byte_count#s81.postcondition.1` required 190 atoms at 64
+columns. The [expander](../selfhost/tools/branches.mkt) validates every
+atom and stores its negation only if reached. The [controls](../selfhost/graph-test.sh)
+exercise 334, 335 and 336 full-width atoms. A temporary independent
+comparison of the compiler export (JSONL SHA-256
+`34e921c4cfaa4c6f9413ade54fc83132194c7df00a465f8d79bb36917aee1dd8`)
+with `makoto-graph` matched 1,399 matrices across 1,470,685 signed
+cells. The `reproof-test.sh` run regenerated and replayed all 856
+direct witnesses. The production verifier accepted the replacement
+including 29 changed witnesses in Ofuda
+`c9d5a56f66d14b0730e9f91b04753e3aace3511c203d146f8ac54dae3a85f863`.
+The other 842 envelopes comprised 251 contextual and 591 other cases.
+
+### Bitwise revision on 2026-12-26
+
+The S0 compiler and package driver and the self-compiled seed emitted
+the same 706,016-byte C. The snapshot is 157,525 bytes compressed and
+has uncompressed SHA-256 `f2b49a418f429e12777461b80e2ab671454a82760a85f37aee3ba39d621383b7`.
+The cold bootstrap reproduced that C and two generations of compiler
+executables. On macOS ARM64, `otool -L` listed only libSystem for the 12 tools.
+
+| Check | Compiler | Package driver |
+| --- | --- | --- |
+| S0 production replay | 1,581/1,581 | 2,239/2,239 |
+| Interpreter and native comparisons | 192/192 | 235/235 |
+| Executable bytes | 154,104 | 225,848 |
+| Ofuda ID | `5ab1d4977c72190c9ebb4df254071a40807b490d77717aedfe95b0ebf701af5d` | `95fb2f731cf053acf3e5184dc10367a0857207265f393ad0811e62a4ae9cfcec` |
+| Supplied statements established in Makoto | 1,581 | 2,239 |
+| Statement file SHA-256 | `57d9e4b139607cd8632f73b7c1e2b72ca673e848335496d58ed3be55d424f882` | `b170cae447c7a3ed0291aee131c45adaa302f8883a50da629695c1396990fcf4` |
+| Regenerated companion example statements | 384 | 471 |
+| Statements still needing source regeneration | 1,197 | 1,768 |
+
+Both independent S0 verifications and locked rebuilds passed. The driver
+retained 1,930 unchanged goal digests and 78 changed goals, removed 164 IDs
+and added 231. No retained goal reopened. The compiler graph export has
+file SHA-256 `2afae700a2689ae6f6c1d7c25d8e74b90dee2b09b458586d4a96fb3af5fda49c`.
+Makoto generated and replayed all 836 direct witnesses, including 29
+changed witnesses. The production verifier accepted all 1,581 obligations
+in the reassembled Ofuda `e3a0af3e6ffd63085cb971d5c75dd1b44092e4b57723a2b735444a8a5b503356`.
+The 745 remaining envelopes comprise 239 contextual and 506 other cases.
+The longest statement exceeded 65,535 bytes. The new 131,071-byte cap
+has controls at the limit and one byte beyond it.
+
+### Arithmetic tools on 2026-12-26
+
+Run the separate S0 checks on frozen inputs. These scripts use disposable
+directories. The arithmetic run requires the host `patch` command.
+
+```sh
+export KAMOTSU="$(command -v kamotsu)"
+work=$(mktemp -d "$PWD/target/selfhost/tools.XXXXXXXX")
+PATH=/usr/bin:/bin sh selfhost/maintainer/integrity.sh selfhost "$work/integrity"
+PATH=/usr/bin:/bin sh selfhost/maintainer/arithmetic.sh target/selfhost/makoto-seed "$work/arith"
+PATH=/usr/bin:/bin sh selfhost/maintainer/lift-loans.sh target/selfhost/makoto-seed "$work/loans"
+```
+
+The private [annotation overlay](../selfhost/maintainer/arithmetic/kernel.patch)
+adds contracts, loop invariants and assertions to an isolated copy.
+Removing those additions reproduced the repository kernel exactly.
+The production checker, audited Core digest and ordinary bootstrap kernel
+remain unchanged. The original kernel in isolation left seven arithmetic
+obligations open. The annotated version passed 325/325. Both variants
+passed the 14 execution controls and the direct wire and producer controls.
+
+| Frozen S0 package | Production proofs | Native examples | Independently verified and locked Ofuda ID |
+| --- | --- | --- | --- |
+| Direct checker | 1,098/1,098 | 26/26 | `5eb3284ef4f3055fdb5399f5c2ca8061af4ceaea5900e5a15c4d6304c2834b62` |
+| Producer | 1,275/1,275 | 42/42 | `35f69fe537cb192d46966a0e7437dd667f8d122985608e509c3e8fb0f8712256` |
+| Direct checker with lazy negation | 1,112/1,112 | 26/26 | `e1052bcfcb15d39baa68ecf02321c3d18ec83cc8b2457644726b57d0bb87c5fb` |
+| Producer with lazy negation | 1,289/1,289 | 42/42 | `5137175faab179801291494a77b25d42c6b850f77c43e6e72fbf5850fa83705a` |
+| Integrity checker with recursive revision lexer | 944/944 | 74/74 | `e08cb0888fe8f44088329c867ea766d0be702b09d7260b5626b30b47c036f69c` |
+
+These are unreviewed source safety and declared contract checks. They
+do not prove correctness of proof search or the source-to-graph mapping.
+The [mutable-call transformer](../selfhost/maintainer/lift-loans/rewriter.mkt)
+passed 573/573 obligations and 43/43 examples with the bitwise compiler
+modules. The original control was refused with E0655, and its transformed
+counterpart preserved the short-circuit trace. Mutual recursion still
+requires separate lowering. The strict bootstrap compiler now enforces the
+private recursive measure on `expand` at runtime.
+
+### Option revision on 2026-12-26
+
+The installed S0 compiler verified both unreviewed releases without
+search or cache. Locked rebuilds reproduced their Ofuda and executable
+bytes. The driver rebuild also matched the lock and every evidence file.
+The driver retained 1,598 unchanged goal digests and 181 changed goals,
+removed 258 IDs and added 393. No retained goal reopened.
+
+| Check | Compiler | Package driver |
+| --- | --- | --- |
+| S0 obligations | 1,514/1,514 | 2,172/2,172 |
+| Interpreter and native comparisons | 182/182 | 225/225 |
+| Executable bytes | 153,960 | 225,560 |
+| Ofuda ID | `d1aa4c8a392f0c5f0fcd867591b9ddf9af782b05ddf0ec4a9285beef1088fd12` | `4bfae0e602cd6745ee9552bec27051eb627053cf503e651bca59d2e753727f57` |
+| Supplied statements established in Makoto | 1,514 | 2,172 |
+| Statement file SHA-256 | `6981551bccf320b3e07b50664357d270cdfa7736e77738e9564d3afb071236fd` | `02ac2ab032c84cd99ca31491013324f0e8ef28f4f8cdf21cad3f2f202d394102` |
+| Example statements regenerated from sources and established in Makoto | 364 | 451 |
+| Remaining statements needing independent source regeneration | 1,150 | 1,721 |
+
+The [example reader](../selfhost/tools/regenerate.mkt) derives goals
+from pinned companion sources without using an observer or a graph.
+It checks the goal order, identities and original contract instances.
+Implementation postconditions, overflow, bounds, loop invariants,
+termination and other body claims still require source correspondence.
+The [controls](../selfhost/examples-test.sh) include false claims with
+new source, goal, evidence and Ofuda digests.
+
+Makoto reproduced and replayed all 818 direct witnesses from the compiler
+graph export (file SHA-256 `73d36dc476ba8a8412bf2de58c4abdb77b46ca6ff3f9825d4fe112a0e37f419f`).
+The S0 verifier accepted the 29 changed witnesses in replacement Ofuda
+`ff958934646b792aedae9affd67163e18551b574a8f82bbc63d609ceca0d5367`,
+replaying 1,514 goals and reproducing the executable. The remaining 696
+envelopes consist of 225 contextual and 471 other cases.
+
+The S0 compiler, S0 package driver and self-compiled compiler emitted
+identical 670,828-byte C (SHA-256
+`797fc7083342bc24bb1f39d2870ea6f37b50bf1063e7cf30cc51d6d4431a7bf3`).
+The 150,213-byte compressed snapshot is a trusted bootstrap input.
+An incorrect digest stopped the previous cold bootstrap before compilation.
+The production toolchain still depends on Rust. Independent statement
+checks cover neither the production lowering nor the native backend.
+
+### Earlier 1,124-goal compiler on 2026-12-26
+
+The local run used the existing Kamotsu build fingerprint
+`a892c2e1f2f1e96ce872ab08dfd1aa2eea7ba5d2dc241a63db77e64c073011f9`
+and a frozen test observer executable with file SHA-256
+`4f13337a97ba3866d3610e91b7ba309a58ae7ed7e64684a2cf68c3f13c893068`.
+The package was **unreviewed**. All production translation and proof rules
+and the embedded [kernel](../crates/kamotsu/src/native_proof/kernel.mkt)
+were unchanged. The S0 checked build, the S0 release and the locked
+Makoto package build all emitted the same compiler C, with file SHA-256
+`f960f30a920aed5a88bcf33dac76364d7bc87f146f315551a9d201a327742476`.
+The standalone kit rebuilt from that C with `PATH=/usr/bin:/bin`.
+On this machine `otool -L` listed only the system library for each of
+the eight installed executables.
+
+| Check | Observed result |
+| --- | --- |
+| Compiler package | 25 source records, 120 implementation functions, no partial functions. Core `68b36ed0c5bd44cca3f287ed52727d718d4ebdc19cd1bc5e123482bdb5ff2131` |
+| Production replay under `makoto-linear/4` | All 1,124 proved, 0 open, 0 assumptions. Includes 530 postconditions, 280 example obligations, 81 overflow, 73 termination, 68 bounds, 53 specification well-formedness, 38 loop invariant and 1 precondition |
+| Checked execution | All 140 examples agreed with the interpreter |
+| S0 release | Independent verification replayed all 1,124 with no search and reproduced the 119,944-byte executable. The locked rebuild reproduced it and the Ofuda. Ofuda ID `b3afff442135fdbf234ec5f4999b147e9eb555ad3af6430554b12349ba025907` |
+| Self-compilation | Two generations emitted identical 429,732-byte C and identical 135,192-byte executables. The package driver rebuilt itself byte for byte and its locked build reproduced the seed C |
+| Local packages | The three-package tree resolved through two path edges, relocated with the same lock, built the same C by both routes and returned the expected result. Edits to manifests, modules and companions invalidated the lock |
+| Library execution | Unchanged Kagemusha CRC-64 and refusal modules, the `serde_urlencoded` Unicode tables and `flate2` CRC-32, including their companions. The tests covered all 12 refusal codes, 1,114,112 code points, split updates to CRC-32, the original test entry point and rejected preconditions |
+| Direct replay in Makoto | 703 of 1,124 against pinned graphs. All 1,010 derived matrices matched the observer across 1,103,423 signed cells. False graph substitutions were refused. JSONL SHA-256 `c6948184e2caa236a13bdef8f63e743ad623494cbab3e1ffc98d6a6ac739ad8e` |
+| Independent production in Makoto | The producer generated and replayed 703 fresh direct witnesses without reading the released weights. 678 were identical, 25 differed. The ordinary verifier accepted all 1,124 in the disposable replacement bundle and rebuilt the same executable. Replacement Ofuda ID `5992911c38ccb03c48eb7ac9e6506ae29f983d07cc40a585655b537dbf1c553a` |
+
+Against the earlier 982-goal seed, 819 obligation IDs kept the same
+goal digest, 43 retained their ID with a different goal, 120 disappeared
+and 262 appeared. Every retained ID was proved in the new S0 release.
+The release covers the compiler's declared contracts, including simple
+status and range contracts. It does not establish general compiler
+correctness or cover the tools in `selfhost/tools`.
+
+### First open proof families
+
+* Extend strict source regeneration beyond the frozen seed compiler and
+  driver to the production compiler, loader, verifier and library closure.
+  In particular, handle structured control flow, options, general sequence
+  reasoning, recursive definitions, effects and rule-specific evidence.
+  The seven production fixtures and linked libraries remain required.
+* The earlier 1,124-goal audit left 421 obligations open. It decoded the
+  envelopes and weights for 175 contextual, 152 congruence, 29 focused,
+  28 bounds, 24 sliced, 4 grounded, 2 integer relations, 2 arithmetic
+  classes, 2 abstract and one each of cases, components and frames.
+  Regenerate their premises, definitions, preparation and rule-specific
+  claims before replay. A selector's constant contradiction alone cannot
+  establish the original proposition.
+* General direct arithmetic still uses externally supplied nodes, roots
+  and column counts. The five pinned bootstrap programs support
+  direct source replay. Prove the correspondence from source to Core to Ukehi,
+  including the generated definitions, column selection and every branch.
+  The [producer](../selfhost/tools/search.mkt) searches for negative
+  cycles and attempts bounded Fourier–Motzkin elimination. Search cannot
+  change the verdict on an existing witness. Exhaustion,
+  invalid inputs and unsupported matrices must leave production open.
+* Extend the source inventory and package resolver beyond flat modules
+  and bounded local path graphs. Cover the production lock and registry,
+  complete policy and signature checks, and reproducible artifact generation.
+  Qualify the Makoto tool programs independently of the seed. The seed
+  permits `&mut` calls inside conditions and expressions, sequences their
+  arguments and conservatively rejects another occurrence of an exclusively
+  borrowed root in the same call. The installed 0.2 frontend rejects this
+  extension with E0655. The integrity reader, package driver and arithmetic
+  producer now use explicit statements. Qualify the remaining tools.
+  An earlier coverage run on the SHA-256 test program in
+  [digest-test.sh](../selfhost/digest-test.sh) and `tools/digest.mkt` replayed
+  113 of 149. Its 36 open goals comprised 20 overflow, 10 assertion,
+  5 bounds and 1 shift obligations. The revised digest module now passes
+  as part of the package-driver coverage command above.
+* In the tracked tree, `std` has 76 Makoto files and the direct
+  `libraries/*/src` trees have 311. Neither has Rust source. The 40 Rust
+  files elsewhere under `libraries` are studies and conformance tests.
+  This excludes external checkouts. The package builds and individual module checks
+  leave complete package proofs and the [pinned catalog](../libraries/export-sources.toml)
+  open. Of 178 implementation files, the earlier one-module compilation probe
+  skipped 2 roots and 31 files with unsupported proof companions.
+  Of 145 remaining modules, 4 compiled and linked and 141 were refused.
+  Reproduce by putting `mod STEM; fn main() {}` in a disposable root,
+  copying each module and its matching spec, and running
+  `selfhost/input.sh DIR STEM` through the seed and then C11. This also
+  counts unresolved imports as refusals. It measures isolated modules only.
+  Priorities include enum payloads, result types, owned handles,
+  methods, traits, proof companions and sequence contracts.
+* Verify preservation of evaluation order, traps, ownership, storage and
+  host calls through C emission and linking. Review the
+  [source soundness audit](native-proof-soundness.md) and
+  [machine-code inventory](arm64-qualification-inventory.md). The
+  production compiler, package services and source verifier still depend
+  on Rust. These measurements do not raise the stage above S0.
+
 ## Assurance status on 2026-12-22
 
 The [charter](../kotowari/00-charter.md) still places both profiles at

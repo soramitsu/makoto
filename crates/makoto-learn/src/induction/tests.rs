@@ -110,7 +110,8 @@ fn no_unsupported_or_contradictory_observations() {
         row: vec![7],
         answer: 9,
     };
-    let result = search::solve(&[8], 8, &[&e], &mut 0);
+    let grammar = search::Grammar::new(&[8], 8, Ranking::Size);
+    let result = search::solve(&[8], 8, &[&e], &mut 0, &grammar, &mut Stats::default());
     assert!(result.unwrap_err().contains("budget"));
 }
 
@@ -120,4 +121,109 @@ fn shift_counts_are_u32_even_for_byte_inputs() {
     let p = fit(&rows, &[8], 8, |r| r[0] >> 1);
     assert_eq!(p.steps().last().unwrap().op.name(), ">>");
     assert_eq!(p.steps()[p.steps().last().unwrap().args[1]].width, 32);
+}
+
+#[test]
+fn a_biased_ranking_retries_in_size_order_without_querying_again() {
+    let rows = [
+        vec![23, 35],
+        vec![23, 89],
+        vec![120, 10],
+        vec![0, 2],
+        vec![29, 30],
+    ];
+    let product = fit(&rows, &[8, 8], 8, |r| (r[0] * r[1]) & 255);
+    let xor = fit(&rows, &[8, 8], 8, |r| r[0] ^ r[1]);
+    let costs = Costs::train([&product, &xor].into_iter().cycle().take(14)).unwrap();
+    let labels = rows.each_ref().map(|r| r[0] + r[1]);
+    let run = |ranking, budget| {
+        let mut trace = vec![];
+        let mut stats = Stats::default();
+        let result = learn_with(
+            &rows,
+            &[8, 8],
+            &labels,
+            8,
+            |r| {
+                trace.push(r.to_vec());
+                Ok((r[0] + r[1]) & 255)
+            },
+            ranking,
+            budget,
+            &mut stats,
+        );
+        assert_eq!(trace.len(), stats.queries);
+        assert!(stats.work <= budget);
+        (result, stats, trace)
+    };
+    let (baseline, size, queries) = run(Ranking::Size, WORK_LIMIT);
+    let baseline = baseline.unwrap();
+    let budget = 4 * size.work;
+    let (fit, stats, trace) = run(Ranking::Learned(&costs), budget);
+    let fit = fit.unwrap();
+    assert_eq!(stats.fallbacks, 1, "{stats:?}, {size:?}");
+    assert_eq!(stats.rounds, fit.rounds.len() + 1);
+    assert!(stats.candidates > size.candidates);
+    assert!(stats.work > 3 * size.work);
+    assert_eq!(queries, trace);
+    let names = ["x".into(), "y".into()];
+    assert_eq!(
+        fit.expression(&names).unwrap(),
+        baseline.expression(&names).unwrap()
+    );
+    let (failed, short, trace) = run(Ranking::Learned(&costs), 8);
+    assert_eq!(queries, trace);
+    assert_eq!(short.fallbacks, 1);
+    assert_eq!(short.rounds, 2);
+    assert_eq!(failed.unwrap_err(), search::OUT_OF_WORK);
+}
+
+#[test]
+fn learned_order_preserves_lazy_checked_division_and_counts_every_candidate() {
+    let costs = Costs::builtin();
+    let rows: Vec<_> = (0..128).map(|i| vec![(i * 13 + 1) % 256, i % 13]).collect();
+    let quotient = |r: &[u64]| r[0].checked_div(r[1]).unwrap_or(0);
+    let labels: Vec<_> = rows.iter().map(|r| quotient(r)).collect();
+    let mut stats = Stats::default();
+    let p = learn_with(
+        &rows,
+        &[8, 8],
+        &labels,
+        8,
+        |r| Ok(quotient(r)),
+        Ranking::Learned(&costs),
+        WORK_LIMIT,
+        &mut stats,
+    )
+    .unwrap();
+    assert_eq!(stats.fallbacks, 0);
+    assert_eq!(stats.queries, p.queries);
+    assert_eq!(stats.rounds, p.rounds.len());
+    assert_eq!(
+        stats.candidates,
+        p.rounds.iter().map(|r| r.candidates).sum::<usize>()
+    );
+    assert_eq!(
+        stats.peak_classes,
+        p.rounds.iter().map(|r| r.classes).max().unwrap()
+    );
+    for x in 0..=255 {
+        for y in 0..=255 {
+            assert_eq!(p.predict(&[x, y]), Some(quotient(&[x, y])));
+        }
+    }
+    for budget in [0, WORK_LIMIT + 1] {
+        assert!(learn_with(
+            &rows,
+            &[8, 8],
+            &labels,
+            8,
+            |_| panic!("unexpected query"),
+            Ranking::Learned(&costs),
+            budget,
+            &mut stats
+        )
+        .is_err());
+        assert_eq!(stats, Stats::default());
+    }
 }

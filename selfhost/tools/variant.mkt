@@ -1,0 +1,458 @@
+use witness::witness_binding;
+use witness::witness_text;
+use witness::witness_arrays;
+use witness::witness_unsigned;
+
+// Read contextual makoto-linear/4 evidence only. The caller must select
+// the matching goal independently, including preparation when requested.
+// A successful offset permits witness_branch decoding. It establishes no
+// source claim, even for [[1]]. Replay requires contextual lowering first.
+pub fn contextual_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], prepared: bool) -> usize {
+    let mut p: usize = witness_binding(&s, &base, &goal, &id);
+    if prepared {
+        p = witness_text(&s, p, b"\"prepared\":true,");
+        let closed: usize = witness_text(&s, p, b"\"profile\":\"makoto-linear/4-closed-constructor/1\",\"translation\":\"contextual\",\"weights\":");
+        if closed < s.len() {
+            if s.len() - closed == 6 && witness_text(&s, closed, b"[[1]]") == closed + 5 {
+                return witness_arrays(&s, closed);
+            }
+            return s.len();
+        }
+    }
+    p = witness_text(&s, p, b"\"profile\":\"makoto-linear/4\",\"translation\":\"contextual\",\"weights\":");
+    return witness_arrays(&s, p);
+}
+
+// These four selectors always supply a one-row, one-branch matrix after
+// establishing the claim. Its shape alone says nothing about that claim.
+fn singleton_rule(s: &[u8], p: usize) -> usize {
+    let bounds: usize = witness_text(&s, p, b"\"bounds\"");
+    if bounds < s.len() { return bounds; }
+    let congruence: usize = witness_text(&s, p, b"\"congruence\"");
+    if congruence < s.len() { return congruence; }
+    let affine: usize = witness_text(&s, p, b"\"affine\"");
+    if affine < s.len() { return affine; }
+    return witness_text(&s, p, b"\"integer_relations\"");
+}
+
+// Other matrix translations seen in the bootstrap releases. No nested
+// component lists, proof trees or cut indices are accepted here.
+fn matrix_rule(s: &[u8], p: usize, component: bool) -> usize {
+    let expanded: usize = witness_text(&s, p, b"\"expanded\"");
+    if expanded < s.len() { return expanded; }
+    let focused: usize = witness_text(&s, p, b"\"focused\"");
+    if focused < s.len() { return focused; }
+    let sliced: usize = witness_text(&s, p, b"\"sliced\"");
+    if sliced < s.len() { return sliced; }
+    let grounded: usize = witness_text(&s, p, b"\"grounded\"");
+    if grounded < s.len() { return grounded; }
+    let frames: usize = witness_text(&s, p, b"\"frames\"");
+    if frames < s.len() { return frames; }
+    let abstract_rule: usize = witness_text(&s, p, b"\"abstract\"");
+    if abstract_rule < s.len() { return abstract_rule; }
+    let polynomial: usize = witness_text(&s, p, b"\"polynomial\"");
+    if polynomial < s.len() { return polynomial; }
+    let computed: usize = witness_text(&s, p, b"\"computed\"");
+    if computed < s.len() { return computed; }
+    if !component {
+        let cuts: usize = witness_text(&s, p, b"\"integer_cuts\"");
+        if cuts < s.len() { return cuts; }
+        return witness_text(&s, p, b"\"relational\"");
+    }
+    let concrete: usize = witness_text(&s, p, b"\"concrete_encodings\"");
+    if concrete < s.len() { return concrete; }
+    if component {
+        let sparse: usize = witness_text(&s, p, b"\"sparse\"");
+        if sparse < s.len() { return sparse; }
+        let direct: usize = witness_text(&s, p, b"\"direct\"");
+        if direct < s.len() { return direct; }
+        let contextual: usize = witness_text(&s, p, b"\"contextual\"");
+        if contextual < s.len() { return contextual; }
+    }
+    return s.len();
+}
+
+// Canonical components precede goal and id, so witness_binding cannot
+// match this prefix. Validate the expected identities before matching them.
+fn component_digest(value: &[u8]) -> bool {
+    if value.len() != 71 || witness_text(&value, 0, b"sha256:") != 7 { return false; }
+    let mut i: usize = 7;
+    while i < value.len()
+        decreases value.len() - i
+    {
+        let c: u8 = value[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// rules[0] counts leaves. One marks an exact singleton, two an ordinary
+// matrix, three the separate product profile and four arithmetic classes.
+// Preserve the order and repeated leaf selectors.
+fn component_binding(s: &[u8], base: &[u8], goal: &[u8], id: &[u8],
+    rules: &mut [u64; 65]) -> usize {
+    if !component_digest(&base) || !component_digest(&goal) || id.len() == 0 { return s.len(); }
+    let mut i: usize = 0;
+    while i < id.len()
+        decreases id.len() - i
+    {
+        let c: u8 = id[i];
+        if c < 33 || c > 126 || c == 34 || c == 92 { return s.len(); }
+        i = i + 1;
+    }
+    let mut p: usize = witness_text(&s, 0, b"{\"base\":\"");
+    p = witness_text(&s, p, &base);
+    p = witness_text(&s, p, b"\",\"components\":[");
+    let mut count: usize = 0;
+    while count < 64 && p < s.len()
+        decreases 64 - count
+    {
+        count = count + 1;
+        let single: usize = singleton_rule(&s, p);
+        let product: usize = witness_text(&s, p, b"\"lifted_products\"");
+        let wide: usize = witness_text(&s, p, b"\"arithmetic_classes\"");
+        if wide < s.len() {
+            rules[count] = 4;
+            p = wide;
+        } else if product < s.len() {
+            if count != 1 { return s.len(); }
+            rules[count] = 3;
+            p = product;
+        } else if single < s.len() {
+            rules[count] = 1;
+            p = single;
+        } else {
+            rules[count] = 2;
+            p = matrix_rule(&s, p, true);
+        }
+        if p >= s.len() { return s.len(); }
+        if s[p] == 93 {
+            rules[0] = count as u64;
+            p = witness_text(&s, p, b"],\"goal\":\"");
+            p = witness_text(&s, p, &goal);
+            p = witness_text(&s, p, b"\",\"id\":\"");
+            p = witness_text(&s, p, &id);
+            return witness_text(&s, p, b"\",");
+        }
+        if s[p] != 44 || rules[count] == 3 { return s.len(); }
+        p = p + 1;
+    }
+    return s.len();
+}
+
+// A branch in congruence/arithmetic.rs has up to 224 base rows
+// followed by at most three disequality splits. Count canonical weights
+// without copying the branch into the 128-row direct replay buffer.
+fn branch_width(s: &[u8], start: usize, width: &mut [u64; 1]) -> usize {
+    if start >= s.len() || s[start] != 91 { return s.len(); }
+    let mut p: usize = start + 1;
+    let mut n: u64 = 0;
+    let mut value: [u64; 1] = [0; 1];
+    let mut used: bool = false;
+    while n < 227
+        decreases 227 - n
+    {
+        p = witness_unsigned(&s, p, &mut value);
+        if p >= s.len() || value[0] > 9223372036854775807 { return s.len(); }
+        if value[0] > 0 { used = true; }
+        n += 1;
+        if s[p] == 93 {
+            if !used { return s.len(); }
+            width[0] = n;
+            return p + 1;
+        }
+        if s[p] != 44 { return s.len(); }
+        p += 1;
+    }
+    return s.len();
+}
+
+// A nonzero possible[i] is the smallest branch count for the current
+// leaf i among partitions of this prefix into i leaves. A wide branch
+// may only belong to an arithmetic class leaf. The wire reader does not
+// know actual boundaries or which disequalities needed splitting.
+fn component_shape(s: &[u8], start: usize, rules: &[u64]) -> bool {
+    if start >= s.len() || s[start] != 91 { return false; }
+    if rules.len() != 65 || rules[0] == 0 || rules[0] > 64 { return false; }
+    let count: usize = rules[0] as usize;
+    let mut possible: [u64; 65] = [0; 65];
+    possible[0] = 1;
+    let mut width: [u64; 1] = [0; 1];
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let after: usize = branch_width(&s, p + 1, &mut width);
+        if after <= p || after >= s.len() { return false; }
+        let mut i: usize = count;
+        while i > 0
+            invariant i <= count
+            decreases i
+        {
+            let mut limit: u64 = 0;
+            if rules[i] == 1 && width[0] == 1 { limit = 1; }
+            if rules[i] == 2 && width[0] <= 128 { limit = 128; }
+            if rules[i] == 4 { limit = 32; }
+            if limit > 0 && possible[i - 1] != 0 {
+                possible[i] = 1;
+            } else if possible[i] != 0 && possible[i] < limit {
+                possible[i] = possible[i] + 1;
+            } else {
+                possible[i] = 0;
+            }
+            i = i - 1;
+        }
+        possible[0] = 0;
+        if s[after] == 93 {
+            return possible[count] != 0 && s.len() - after == 2 && s[after + 1] == 125;
+        }
+        if s[after] != 44 { return false; }
+        p = after;
+    }
+    return false;
+}
+
+// Bounded preorder wire check for binary premise splits, with an
+// optional initial introduction. Track the current path and both child
+// depths. Only source regeneration can check that each split is justified.
+fn tree_rules(s: &[u8], start: usize, rules: &mut [u64; 65]) -> usize {
+    let mut p: usize = start;
+    let mut stack: [u64; 13] = [0; 13];
+    let mut pending: usize = 1;
+    let mut leaves: usize = 0;
+    let mut fuel: usize = 128;
+    let intro: usize = witness_text(&s, p, b"\"intro\",");
+    if intro < s.len() {
+        p = intro;
+        stack[0] = 1;
+        fuel = 127;
+        if witness_text(&s, p, b"{\"premise\":") < s.len() {
+            pending = 2;
+            stack[1] = 1;
+        }
+    } else if witness_text(&s, p, b"{\"premise\":") >= s.len() { return s.len(); }
+    let mut index: [u64; 1] = [0; 1];
+    while pending > 0 && fuel > 0
+        decreases fuel
+    {
+        if pending > 13 { return s.len(); }
+        fuel -= 1;
+        let split: usize = witness_text(&s, p, b"{\"premise\":");
+        if split < s.len() {
+            p = witness_unsigned(&s, split, &mut index);
+            if p >= s.len() || index[0] > 65535 || pending >= 13 { return s.len(); }
+            let depth: u64 = stack[pending - 1];
+            if depth >= 12 { return s.len(); }
+            stack[pending - 1] = depth + 1;
+            stack[pending] = depth + 1;
+            pending += 1;
+        } else {
+            if leaves >= 64 { return s.len(); }
+            p = witness_text(&s, p, b"{\"by\":");
+            let single: usize = singleton_rule(&s, p);
+            let wide: usize = witness_text(&s, p, b"\"arithmetic_classes\"");
+            leaves += 1;
+            if wide < s.len() {
+                p = wide;
+                rules[leaves] = 4;
+            } else if single < s.len() {
+                p = single;
+                rules[leaves] = 1;
+            } else {
+                p = matrix_rule(&s, p, true);
+                rules[leaves] = 2;
+            }
+            pending -= 1;
+        }
+        // A binary introduction may have an immediate first leaf
+        // followed by the second subtree. Keep both paths at depth one.
+        if pending == 0 && leaves == 1 && intro < s.len() && witness_text(&s, p, b"},") < s.len() {
+            pending = 1;
+            stack[0] = 1;
+        }
+        if pending == 0 {
+            rules[0] = leaves as u64;
+            return witness_text(&s, p, b"}],\"translation\":\"tree\"");
+        }
+        p = witness_text(&s, p, b"},");
+        if p >= s.len() { return s.len(); }
+    }
+    return s.len();
+}
+
+// Lifted product matrices have a distinct profile and a wider row limit.
+// The wire reader verifies only shape, canonical numbers and nonzero rows.
+fn product_arrays(s: &[u8], start: usize) -> bool {
+    let mut p: usize = witness_text(&s, start, b"[");
+    let mut branches: usize = 0;
+    let mut value: [u64; 1] = [0; 1];
+    while branches < 128
+        decreases 128 - branches
+    {
+        p = witness_text(&s, p, b"[");
+        let mut n: usize = 0;
+        let mut used: bool = false;
+        while n < 224
+            decreases 224 - n
+        {
+            p = witness_unsigned(&s, p, &mut value);
+            if p >= s.len() || value[0] > 9223372036854775807 { return false; }
+            if value[0] > 0 { used = true; }
+            if s[p] == 93 { n = 224; }
+            else {
+                if s[p] != 44 || n >= 223 { return false; }
+                p += 1;
+                n += 1;
+            }
+        }
+        if !used || p >= s.len() { return false; }
+        p += 1;
+        if p >= s.len() { return false; }
+        if s[p] == 93 { return s.len() - p == 2 && s[p + 1] == 125; }
+        if s[p] != 44 { return false; }
+        p += 1;
+        branches += 1;
+    }
+    return false;
+}
+
+// A terminal prefix consumes a leaf. A full binary traversal with B
+// leaves can visit at most 2B - 1 split positions, counting the terminals.
+// This checks the wire shape only. The prepared graph is needed to
+// determine whether the claimed split positions actually exist.
+fn pruned_tail(s: &[u8], pos: usize, goal: &[u8], id: &[u8], last: u64, final_cut: bool) -> usize {
+    let mut p: usize = witness_text(&s, pos, b"],\"goal\":\"");
+    p = witness_text(&s, p, &goal);
+    p = witness_text(&s, p, b"\",\"id\":\"");
+    p = witness_text(&s, p, &id);
+    p = witness_text(&s, p, b"\",");
+    let prepared: usize = witness_text(&s, p, b"\"prepared\":true,");
+    if prepared < s.len() { p = prepared; }
+    p = witness_text(&s, p, b"\"profile\":\"makoto-linear/4\",\"translation\":\"pruned\",\"weights\":");
+    if witness_arrays(&s, p) >= s.len() || p >= s.len() { return s.len(); }
+    let mut i: usize = p + 1;
+    let mut slots: u64 = 0;
+    while i < s.len()
+        invariant slots <= 256
+        decreases s.len() - i
+    {
+        if s[i] == 91 {
+            if slots > 254 { return s.len(); }
+            slots += 2;
+        }
+        i += 1;
+    }
+    if last >= slots || (final_cut && last + 1 != slots) { return s.len(); }
+    return p;
+}
+
+// Strictly increasing, one-based ordinals. By the kth selected terminal
+// there have been at least k - 1 actual splits. Equality closes the tree.
+fn pruned_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
+    let mut p: usize = witness_text(&s, 0, b"{\"base\":\"");
+    p = witness_text(&s, p, &base);
+    p = witness_text(&s, p, b"\",\"cuts\":[");
+    if p >= s.len() || !component_digest(&base) || !component_digest(&goal) || id.len() == 0 { return s.len(); }
+    let mut i: usize = 0;
+    while i < id.len()
+        decreases id.len() - i
+    {
+        let c: u8 = id[i];
+        if c < 33 || c > 126 || c == 34 || c == 92 { return s.len(); }
+        i += 1;
+    }
+    let mut word: [u64; 1] = [0; 1];
+    let mut previous: u64 = 0;
+    let mut minimum: u64 = 1;
+    while minimum <= 255
+        decreases 257 - minimum
+    {
+        p = witness_unsigned(&s, p, &mut word);
+        let cut: u64 = word[0];
+        if p >= s.len() || cut <= previous || cut < minimum || cut > 255 { return s.len(); }
+        if s[p] == 93 { return pruned_tail(&s, p, &goal, &id, cut, cut == minimum); }
+        if s[p] != 44 || cut == minimum { return s.len(); }
+        p += 1;
+        previous = cut;
+        minimum += 2;
+    }
+    return s.len();
+}
+
+// Decode other supported makoto-linear/4 envelopes only. Preparation is
+// optional and must use the canonical true spelling. Success exposes the
+// weight bytes for subsequent replay, without validating any proof rule.
+pub fn other_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
+    if s.len() > 1048576 || id.len() > s.len() { return s.len(); }
+    let mut rules: [u64; 65] = [0; 65];
+    let mut p: usize = witness_binding(&s, &base, &goal, &id);
+    if p >= s.len() {
+        p = component_binding(&s, &base, &goal, &id, &mut rules);
+        if p >= s.len() {
+            let selected: usize = pruned_weights(&s, &base, &goal, &id);
+            if selected >= s.len() || s.len() - selected < 6 { return s.len(); }
+            return selected;
+        }
+    }
+    let prepared: usize = witness_text(&s, p, b"\"prepared\":true,");
+    if prepared < s.len() { p = prepared; }
+    if rules[1] == 3 {
+        if prepared >= s.len() || rules[0] != 1 { return s.len(); }
+        p = witness_text(&s, p, b"\"profile\":\"makoto-linear/4-big-integers/1\",\"translation\":\"control\",\"weights\":");
+        if p >= s.len() || s.len() - p < 6 || !product_arrays(&s, p) { return s.len(); }
+        return p;
+    }
+    if prepared < s.len() && rules[0] == 0 {
+        let lifted: usize = witness_text(&s, p, b"\"profile\":\"makoto-linear/4-big-integers/1\",\"translation\":\"lifted_products\",\"weights\":");
+        if lifted < s.len() {
+            if s.len() - lifted < 6 || !product_arrays(&s, lifted) { return s.len(); }
+            return lifted;
+        }
+        let guard: usize = witness_text(&s, p, b"\"profile\":\"makoto-linear/4-guarded-push/1\",\"translation\":\"sliced\",\"weights\":");
+        if guard < s.len() {
+            if s.len() - guard != 6 || witness_text(&s, guard, b"[[1]]") != guard + 5 { return s.len(); }
+            return witness_arrays(&s, guard);
+        }
+    }
+    p = witness_text(&s, p, b"\"profile\":\"makoto-linear/4\",");
+    let tree: usize = witness_text(&s, p, b"\"steps\":[");
+    if tree < s.len() {
+        if rules[0] != 0 { return s.len(); }
+        let parsed: usize = tree_rules(&s, tree, &mut rules);
+        if parsed >= s.len() { return s.len(); }
+        p = parsed;
+    } else if rules[0] > 0 {
+        p = witness_text(&s, p, b"\"translation\":");
+        let cases: usize = witness_text(&s, p, b"\"cases\"");
+        let control: usize = witness_text(&s, p, b"\"control\"");
+        if cases < s.len() {
+            if rules[0] > 16 { return s.len(); }
+            p = cases;
+        } else if control < s.len() {
+            p = control;
+        } else {
+            p = witness_text(&s, p, b"\"components\"");
+        }
+    } else {
+        p = witness_text(&s, p, b"\"translation\":");
+        let single: usize = singleton_rule(&s, p);
+        let wide: usize = witness_text(&s, p, b"\"arithmetic_classes\"");
+        if wide < s.len() {
+            p = wide;
+            rules[0] = 1;
+            rules[1] = 4;
+        } else if single < s.len() {
+            p = single;
+            rules[0] = 1;
+            rules[1] = 1;
+        } else {
+            p = matrix_rule(&s, p, false);
+        }
+    }
+    p = witness_text(&s, p, b",\"weights\":");
+    if p > s.len() || s.len() - p < 6 { return s.len(); }
+    if rules[0] == 0 { return witness_arrays(&s, p); }
+    if component_shape(&s, p, &rules) { return p; }
+    return s.len();
+}

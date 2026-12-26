@@ -1,0 +1,66 @@
+mod kg_crc64;
+mod kg_refusal;
+
+use kg_crc64::crc64;
+use kg_crc64::payload_crc;
+use kg_refusal::applies_to;
+use kg_refusal::class;
+use kg_refusal::is_eligibility;
+use kg_refusal::known;
+use kg_refusal::parse_code;
+
+// Each row checks the canonical header, both platform decisions, refusal
+// class and eligibility against the table in kg_refusal.spec.mkt.
+fn refusal(text: &[u8], code: u64, group: u8, both: bool, eligible: bool) -> bool {
+    return parse_code(&text) == code && known(code) && class(code) == group
+        && applies_to(code, true) && applies_to(code, false) == both
+        && is_eligibility(code) == eligible;
+}
+
+fn unknown(code: u64) -> bool {
+    return !known(code) && class(code) == 0 && !is_eligibility(code)
+        && !applies_to(code, true) && !applies_to(code, false);
+}
+
+fn main() -> u8 {
+    // CRC-64/XZ vectors from kg_crc64.spec.mkt.
+    if crc64(b"") != 0 { return 1; }
+    if crc64(b"123456789") != 11051210869376104954 { return 2; }
+    if crc64(b"a") != 3675645893302102789 { return 3; }
+
+    // The first 40 bytes of a frame never contribute to the checksum.
+    let mut frame: [u8; 41] = [0; 41];
+    if payload_crc(&frame[0..12]) != 0 { return 4; }
+    if payload_crc(&frame[0..40]) != 0 { return 5; }
+    frame[40] = 97;
+    if payload_crc(&frame) != 3675645893302102789 { return 6; }
+    frame[0] = 255;
+    frame[39] = 128;
+    if payload_crc(&frame) != 3675645893302102789 { return 7; }
+    if payload_crc(b"0123456789012345678901234567890123456789123456789") != 11051210869376104954 {
+        return 8;
+    }
+
+    // Exit codes 11 through 22 correspond to refusal codes 1 through 12.
+    if !refusal(b"1", 1, 1, false, false) { return 11; }
+    if !refusal(b"2", 2, 1, false, false) { return 12; }
+    if !refusal(b"3", 3, 1, false, false) { return 13; }
+    if !refusal(b"4", 4, 1, false, false) { return 14; }
+    if !refusal(b"5", 5, 1, true, false) { return 15; }
+    if !refusal(b"6", 6, 1, false, false) { return 16; }
+    if !refusal(b"7", 7, 2, true, false) { return 17; }
+    if !refusal(b"8", 8, 2, false, false) { return 18; }
+    if !refusal(b"9", 9, 3, true, false) { return 19; }
+    if !refusal(b"10", 10, 3, true, false) { return 20; }
+    if !refusal(b"11", 11, 4, true, true) { return 21; }
+    if !refusal(b"12", 12, 4, true, true) { return 22; }
+    if !unknown(0) || !unknown(13) || !unknown(18446744073709551615) { return 23; }
+
+    if parse_code(b"") != 0 || parse_code(b"123") != 0 { return 24; }
+    if parse_code(b"0") != 0 || parse_code(b"03") != 0 { return 25; }
+    if parse_code(b"13") != 0 || parse_code(b"99") != 0 { return 26; }
+    if parse_code(b"-1") != 0 || parse_code(b"+1") != 0 { return 27; }
+    if parse_code(b" 3") != 0 || parse_code(b"3 ") != 0 { return 28; }
+    if parse_code(b"1a") != 0 || parse_code(&frame[0..1]) != 0 { return 29; }
+    return 0;
+}

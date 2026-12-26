@@ -1,0 +1,110 @@
+// Maintainer cross-check. The producer sees only a previously checked
+// Ofuda and graph export, never a directory or the old evidence bytes.
+// Generate and replay both direct encodings before the fixture selects
+// the preparation marker from the independently pinned receipt.
+mod records;
+mod statement;
+mod search;
+mod branches;
+mod witness;
+mod bundle;
+mod digest;
+mod files;
+
+use records::record_graph;
+use search::produce_as;
+use statement::read_statements;
+use bundle::bundle_at;
+use bundle::bundle_end;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_is;
+use bundle::bundle_string;
+use digest::print_digest;
+use files::argument;
+use files::read_file;
+use files::append_bytes;
+
+fn replace_direct(s: &[u8], base: usize, ob: usize, rec: &[u8]) -> bool uses alloc, io {
+    let id: usize = bundle_field(&s, ob, b"id");
+    let stop: usize = bundle_string(&s, id);
+    let goal: usize = bundle_field(&s, ob, b"goal");
+    let prior: usize = bundle_field(&s, ob, b"evidence");
+    let hash: usize = bundle_hex(&s, prior);
+    if hash == 0 || stop <= id + 2 || bundle_hex(&s, goal) == 0 { return false; }
+    let mut graph: Vec<u8> = vec_new();
+    if !record_graph(&rec, &s[id..stop], &s[prior..prior + 73], &mut graph) { return false; }
+    let mut plain: Vec<u8> = vec_new();
+    let mut prepared: Vec<u8> = vec_new();
+    let ordinary: bool = produce_as(&graph, &s[base + 1..base + 72], &s[goal + 1..goal + 72],
+        &s[id + 1..stop - 1], false, &mut plain);
+    if !ordinary { return false; }
+    let marked: bool = produce_as(&graph, &s[base + 1..base + 72], &s[goal + 1..goal + 72],
+        &s[id + 1..stop - 1], true, &mut prepared);
+    if !marked { return false; }
+    print_bytes(&s[hash..hash + 64]);
+    if !print_envelope(&plain) || !print_envelope(&prepared) { return false; }
+    println();
+    return true;
+}
+
+fn print_envelope(fresh: &[u8]) -> bool uses alloc, io {
+    let mut tagged: Vec<u8> = vec_new();
+    let zero: [u8; 1] = [0; 1];
+    if !append_bytes(&mut tagged, b"makoto.evidence.v1") || !append_bytes(&mut tagged, &zero)
+        || !append_bytes(&mut tagged, &fresh) { return false; }
+    print_str(" ");
+    print_digest(&tagged);
+    print_str(" ");
+    print_bytes(&fresh);
+    return true;
+}
+
+fn reprove(s: &[u8], trace: &[u8]) -> bool uses alloc, io {
+    if s.len() == 0 || bundle_end(&s, 0) != s.len() || trace.len() == 0 { return false; }
+    let base: usize = bundle_field(&s, 0, b"base");
+    let list: usize = bundle_field(&s, 0, b"obligations");
+    if bundle_hex(&s, base) == 0 || bundle_at(&s, list) != 91 { return false; }
+    let mut ob: usize = list + 1;
+    let mut p: usize = 0;
+    while p < trace.len()
+        decreases trace.len() - p
+    {
+        let mut stop: usize = p;
+        while stop < trace.len() && trace[stop] != 10
+            decreases trace.len() - stop
+        {
+            stop += 1;
+        }
+        if stop == p || stop >= trace.len() || bundle_end(&trace, p) != stop { return false; }
+        let id: usize = bundle_field(&trace, p, b"id");
+        let end: usize = bundle_string(&trace, id);
+        if end <= id + 2 { return false; }
+        let mut found: bool = false;
+        while !found && ob < s.len() && s[ob] != 93
+            decreases s.len() - ob
+        {
+            if bundle_is(&s, bundle_field(&s, ob, b"id"), &trace[id..end]) {
+                if !replace_direct(&s, base, ob, &trace[p..stop]) { return false; }
+                found = true;
+            }
+            let next: usize = bundle_end(&s, ob);
+            if next <= ob || next >= s.len() { return false; }
+            ob = next;
+            if s[ob] == 44 { ob += 1; }
+        }
+        if !found { return false; }
+        p = stop + 1;
+    }
+    return true;
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut path: Vec<u8> = vec_new();
+    let mut graphs: Vec<u8> = vec_new();
+    let mut s: Vec<u8> = vec_new();
+    let mut trace: Vec<u8> = vec_new();
+    if !argument(1, &mut path) || !argument(2, &mut graphs) || !read_file(&path, &mut s)
+        || !read_statements(&graphs, &mut trace) || !reprove(&s, &trace) { return 1; }
+    return 0;
+}

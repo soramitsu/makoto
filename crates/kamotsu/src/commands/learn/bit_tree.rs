@@ -34,7 +34,7 @@ enum Method {
     BitTree,
     Discover,
     Representation,
-    Induce,
+    Induce(bool),
     Memory,
 }
 
@@ -42,6 +42,7 @@ pub(super) struct Wide {
     layout: Layout,
     predictor: Model,
     search: Option<wide::Report>,
+    induction: Option<(induction::Stats, Option<String>)>,
     samples: usize,
 }
 
@@ -386,13 +387,14 @@ impl Wide {
         teacher: FnId,
         target: FnId,
         samples: usize,
+        learned: bool,
     ) -> Result<Self, String> {
         Self::train(
             p,
             teacher,
             Layout::new(p, teacher, target)?,
             samples,
-            Method::Induce,
+            Method::Induce(learned),
         )
     }
 
@@ -422,7 +424,7 @@ impl Wide {
             samples,
             !matches!(
                 method,
-                Method::Representation | Method::Induce | Method::Memory
+                Method::Representation | Method::Induce(_) | Method::Memory
             ),
         )?;
         let mut state = TRAIN;
@@ -438,8 +440,9 @@ impl Wide {
             labels.extend(evaluate(&interpreter, teacher, &batch, layout.result)?.0);
         }
         let bits = layout.result.bits();
+        let mut induction_report = None;
         let (predictor, search) = match method {
-            Method::Representation | Method::Induce | Method::Memory => {
+            Method::Representation | Method::Induce(_) | Method::Memory => {
                 // Only the checked teacher can label additional full-record
                 // interventions. It cannot expose its source to the fitter.
                 let query = |row: &[u64]| {
@@ -456,14 +459,22 @@ impl Wide {
                 };
                 let predictor = if matches!(method, Method::Memory) {
                     Model::Memory(memory::learn(&rows, &layout.widths, &labels, bits, query)?)
-                } else if matches!(method, Method::Induce) {
-                    Model::Program(induction::learn(
-                        &rows,
-                        &layout.widths,
-                        &labels,
-                        bits,
-                        query,
-                    )?)
+                } else if let Method::Induce(learned) = method {
+                    let costs = learned.then(induction::Costs::builtin);
+                    let ranking = costs
+                        .as_ref()
+                        .map_or(induction::Ranking::Size, induction::Ranking::Learned);
+                    let mut stats = induction::Stats::default();
+                    let program = induction::learn_with(
+                        &rows, &layout.widths, &labels, bits, query, ranking, induction::WORK_LIMIT, &mut stats
+                    ).map_err(|e| format!(
+                        "{e} (work={}, candidates={}, peak_classes={}, rounds={}, fallbacks={}, queries={})",
+                        stats.work, stats.candidates, stats.peak_classes, stats.rounds, stats.fallbacks, stats.queries
+                    ))?;
+                    let digest =
+                        costs.map(|c| format!("sha256:{:x}", Sha256::digest(c.table().as_bytes())));
+                    induction_report = Some((stats, digest));
+                    Model::Program(program)
                 } else {
                     Model::Expansion(representation::learn(
                         &rows,
@@ -493,6 +504,7 @@ impl Wide {
             layout,
             predictor,
             search,
+            induction: induction_report,
             samples,
         })
     }
@@ -662,6 +674,7 @@ impl Wide {
                 )
             }
             Model::Program(m) => {
+                let (stats, digest) = self.induction.as_ref().expect("induction report");
                 let mut columns = BTreeSet::new();
                 let code: Vec<_> = m
                     .steps()
@@ -691,6 +704,11 @@ impl Wide {
                     .collect();
                 (
                     json!({"family":"program","program":code,
+                    "ranking":if digest.is_some() { "learned" } else { "size" },
+                    "cost_table_digest":digest,
+                    "search":{"work":stats.work,"work_limit":induction::WORK_LIMIT,
+                        "candidates":stats.candidates,"peak_classes":stats.peak_classes,
+                        "rounds":stats.rounds,"fallbacks":stats.fallbacks},
                     "additional_queries":m.queries,"refinement":rounds}),
                     columns,
                 )
@@ -775,11 +793,7 @@ impl Wide {
             let metrics = |m: wide::Metrics| json!({"exact":m.exact,"max_error":m.max_error});
             info["training_rows"] = json!(search.training_rows);
             info["validation_rows"] = json!(search.validation_rows);
-            info["refit_rows"] = json!(if matches!(&self.predictor, Model::BitTree(_)) {
-                self.samples
-            } else {
-                self.samples.min(4096)
-            });
+            info["refit_rows"] = json!(search.trials[search.selected].refit_rows);
             info["numeric_columns"] = json!(search.numeric_columns);
             info["selected_trial"] = json!(search.selected);
             info["family"] = json!(search.trials[search.selected].family);
@@ -788,11 +802,16 @@ impl Wide {
                     .trials
                     .iter()
                     .map(|t| {
-                        json!({
+                        let mut entry = json!({
                             "family":t.family,"capacity":t.capacity,"cost":t.cost,"size":t.size,
+                            "refit_rows":t.refit_rows,
                             "validation_before_refit":t.validation.map(metrics),
                             "score":t.score.map(metrics),"rejection":t.rejection,
-                        })
+                        });
+                        if let Some(depth) = t.depth_limit {
+                            entry["depth_limit"] = json!(depth);
+                        }
+                        entry
                     })
                     .collect(),
             );

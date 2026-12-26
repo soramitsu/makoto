@@ -1,0 +1,107 @@
+use lex::at;
+use lex::next;
+
+// Source positions are offsets into the original byte slice. An expression
+// occupies [first, limit), where limit is the next non-trivia token.
+pub fn opener(s: &[u8], p: usize) -> bool {
+    return p < s.len() && (s[p] == 40 || s[p] == 91 || s[p] == 123);
+}
+
+fn balanced(s: &[u8], start: usize, fuel: usize) -> usize {
+    if start >= s.len() || !opener(&s, start) || fuel == 0 { return s.len(); }
+    let mut p: usize = next(&s, start);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if p <= start { return s.len(); }
+        let c: u8 = s[p];
+        if c == 41 || c == 93 || c == 125 {
+            if s[start] == 40 && c == 41 { return p; }
+            if s[start] == 91 && c == 93 { return p; }
+            if s[start] == 123 && c == 125 { return p; }
+            return s.len();
+        }
+        let mut last: usize = p;
+        if opener(&s, p) { last = balanced(&s, p, fuel - 1); }
+        let after: usize = next(&s, last);
+        if after <= p || after > s.len() { return s.len(); }
+        p = after;
+    }
+    return s.len();
+}
+
+pub fn closing(s: &[u8], start: usize) -> usize {
+    return balanced(&s, start, 128);
+}
+
+// A block arm ends at its own closing brace. A single expression arm
+// ends at the first comma or closing match brace outside nested groups.
+pub fn arm_end(s: &[u8], first: usize, limit: usize) -> usize {
+    if first >= s.len() { return s.len(); }
+    if at(&s, first, b"{") { return closing(&s, first); }
+    let mut p: usize = first;
+    if at(&s, first, b"forall") && at(&s, next(&s, first), b"|") {
+        p = next(&s, next(&s, first));
+        while p < limit && p < s.len() && !at(&s, p, b"|")
+            invariant p <= s.len()
+            decreases s.len() - p
+        {
+            let prior: usize = p;
+            if opener(&s, p) { p = closing(&s, p); }
+            p = next(&s, p);
+            if p <= prior { return s.len(); }
+        }
+        p = next(&s, p);
+    }
+    while p < limit && p < s.len()
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b",") || at(&s, p, b"}") { return p; }
+        let start: usize = p;
+        if opener(&s, p) { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= start { return s.len(); }
+    }
+    return p;
+}
+
+// Find the end of a contract or function body. Braced result matches
+// in a postcondition do not end its old-state snapshot scope.
+pub fn snapshot_end(s: &[u8], start: usize) -> usize {
+    if at(&s, start, b"{") { return closing(&s, start); }
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b";") || at(&s, p, b"{") { return p; }
+        let prior: usize = p;
+        if at(&s, p, b"match") { p = closing(&s, next(&s, next(&s, p))); }
+        else if at(&s, p, b"(") { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= prior { return s.len(); }
+    }
+    return s.len();
+}
+
+// Stop at a delimiter outside nested parentheses and indexes. A brace or
+// loop clause also terminates a condition. The caller checks the delimiter.
+pub fn boundary(s: &[u8], first: usize, limit: usize) -> usize {
+    if first >= limit || first >= s.len() { return first; }
+    let mut p: usize = first;
+    while p < limit && p < s.len()
+        invariant first <= p && p <= s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b";") || ((at(&s, p, b",") || at(&s, p, b"..")) && !at(&s, first, b"forall"))
+            || at(&s, p, b"{") || at(&s, p, b"invariant") || at(&s, p, b"decreases") {
+            return p;
+        }
+        let mut last: usize = p;
+        if opener(&s, p) { last = closing(&s, p); }
+        let after: usize = next(&s, last);
+        if after <= p || after > s.len() { return s.len(); }
+        p = after;
+    }
+    return p;
+}

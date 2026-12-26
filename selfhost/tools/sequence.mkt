@@ -1,0 +1,167 @@
+use affine::sa_assume;
+use affine::sa_claim;
+use affine::sa_kind;
+use affine::sa_eq;
+use affine::sa_gate;
+use affine::sa_ge;
+use affine::sa_signed;
+use affine::sa_signed_input;
+use affine::sa_sum;
+use affine::sa_unit;
+use modules::spec_target;
+use symbols::param_type;
+use symbols::result_type;
+use symbols::function_effects;
+use symbols::body_start;
+use tokens::closing;
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::ident;
+use lex::same_token;
+
+// Match the complete recursive definition or induction proof up to
+// renaming. The operator used by the lemma must itself be a checked
+// prefix sum. The local prefix, index and replacement have distinct names.
+fn seq_shape(s: &[u8], decl: usize, template: &[u8], is_lemma: bool) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if decl >= s.len() || function_effects(&empty[0..0], &s, decl) != 0 { return false; }
+    let limit: usize = next(&s, closing(&s, body_start(&s, decl)));
+    let mut ids: [u64; 4] = [0; 4];
+    let mut count: usize = 0;
+    let mut p: usize = next(&s, decl);
+    let mut q: usize = 0;
+    while q < template.len()
+        decreases template.len() - q
+    {
+        if p >= limit { return false; }
+        let mut id: usize = 4;
+        if at(&template, q, b"S") { id = 0; }
+        if at(&template, q, b"I") { id = 1; }
+        if at(&template, q, b"V") { id = 2; }
+        if at(&template, q, b"P") { id = 3; }
+        if id < 4 {
+            if !ident(&s, p) || id > count { return false; }
+            if id == count {
+                let mut j: usize = 0;
+                while j < count
+                    decreases count - j
+                {
+                    if same_token(&s, p, ids[j] as usize) { return false; }
+                    j += 1;
+                }
+                ids[id] = p as u64;
+                count += 1;
+            } else if !same_token(&s, p, ids[id] as usize) { return false; }
+        } else if at(&template, q, b"F") {
+            if !same_token(&s, decl, p) { return false; }
+        } else if at(&template, q, b"T") {
+            let sum: usize = spec_target(&empty[0..0], &s, decl, p);
+            if !is_lemma || !seq_sum_model(&s, sum) { return false; }
+        } else if !at(&s, p, &template[q..end(&template, q)]) { return false; }
+        let after: usize = next(&template, q);
+        if after <= q { return false; }
+        q = after;
+        p = next(&s, p);
+    }
+    return p == limit;
+}
+
+pub fn seq_sum_model(s: &[u8], decl: usize) -> bool {
+    return decl < s.len() && param_type(&s, decl, 0) == 34 && result_type(&s, decl) == 29
+        && seq_shape(&s, decl, b"(S: Seq<u64>) -> int decreases S.len() { if S.len() == 0 { 0 } else { F(S.subrange(0, S.len() - 1)) + S[S.len() - 1] } }", false);
+}
+
+pub fn seq_update_lemma(s: &[u8], decl: usize) -> bool {
+    return decl < s.len() && param_type(&s, decl, 0) == 34 && result_type(&s, decl) == 1
+        && seq_shape(&s, decl, b"(S: Seq<u64>, I: int, V: u64) requires 0 <= I < S.len() ensures T(S.update(I, V)) == T(S) - S[I] + V decreases S.len() { let P = S.subrange(0, S.len() - 1); if I == S.len() - 1 { assert S.update(I, V).subrange(0, S.len() - 1) == P; } else { F(P, I, V); assert S.update(I, V).subrange(0, S.len() - 1) == P.update(I, V); } }", true);
+}
+
+fn seq_lt(w: &mut [u64; 65535], a: usize, b: usize) -> usize {
+    let ge: usize = sa_ge(&mut w, a, b);
+    return sa_gate(&mut w, 2, ge, 0);
+}
+
+fn seq_fresh_index(w: &mut [u64; 65535], n: usize, zero: usize) -> usize {
+    let i: usize = sa_signed_input(&mut w, false);
+    let lo: usize = sa_ge(&mut w, i, zero);
+    let hi: usize = seq_lt(&mut w, i, n);
+    if !sa_assume(&mut w, lo) || !sa_assume(&mut w, hi) { return 0; }
+    return i;
+}
+
+// The empty sum takes no recursive step. Otherwise the prefix has
+// nonnegative length n-1 strictly less than n. This also proves the
+// last-element read is valid. No machine bound is imposed on n.
+pub fn seq_induction(s: &[u8], w: &mut [u64; 65535], decl: usize, is_lemma: bool) -> usize {
+    if is_lemma {
+        if !seq_update_lemma(&s, decl) { return 0; }
+    } else if !seq_sum_model(&s, decl) { return 0; }
+    let z: usize = sa_signed(&mut w, 0, false, 90);
+    let one: usize = sa_signed(&mut w, 1, false, 90);
+    let n: usize = sa_signed_input(&mut w, false);
+    let natural: usize = sa_ge(&mut w, n, z);
+    if !sa_assume(&mut w, natural) { return 0; }
+    let mut i: usize = 0;
+    if is_lemma {
+        i = seq_fresh_index(&mut w, n, z);
+        if i == 0 { return 0; }
+    } else {
+        let empty: usize = sa_eq(&mut w, n, z);
+        let step: usize = sa_gate(&mut w, 2, empty, 0);
+        if !sa_assume(&mut w, step) { return 0; }
+    }
+    let last: usize = sa_sum(&mut w, n, one, true, 90);
+    let lo: usize = sa_ge(&mut w, last, z);
+    let hi: usize = seq_lt(&mut w, last, n);
+    if !sa_claim(&mut w, decl, 15, lo) || !sa_claim(&mut w, decl, 8, hi) { return 0; }
+    if !is_lemma { return sa_unit(&mut w); }
+
+    // Extensionality reduces prefix equality to the element at an
+    // arbitrary k. Reading update(s,i,v) at k is v if k=i and s[k]
+    // otherwise. Taking the prefix preserves every such in-range read.
+    let prefix: usize = sa_signed_input(&mut w, false);
+    let prior: usize = sa_signed_input(&mut w, false);
+    let v: usize = sa_signed_input(&mut w, false);
+    let tail: usize = sa_signed_input(&mut w, false);
+    let same: usize = sa_eq(&mut w, i, last);
+    let path: u64 = w[2];
+    if !sa_assume(&mut w, same) { return 0; }
+    let at_last: u64 = w[2];
+    let k: usize = seq_fresh_index(&mut w, last, z);
+    let eq: usize = sa_eq(&mut w, k, i);
+    let unchanged: usize = sa_gate(&mut w, 2, eq, 0);
+    if !sa_claim(&mut w, decl, 16, unchanged) { return 0; }
+    w[2] = at_last;
+    let old_sum: usize = sa_sum(&mut w, prefix, prior, false, 90);
+    let replace: usize = sa_sum(&mut w, prefix, v, false, 90);
+    let without: usize = sa_sum(&mut w, old_sum, prior, true, 90);
+    let goal: usize = sa_sum(&mut w, without, v, false, 90);
+    let base: usize = sa_eq(&mut w, replace, goal);
+    if !sa_claim(&mut w, decl, 17, base) { return 0; }
+
+    w[2] = path;
+    let different: usize = sa_gate(&mut w, 2, same, 0);
+    if !sa_assume(&mut w, different) { return 0; }
+    let in_prefix: usize = seq_lt(&mut w, i, last);
+    let lower: usize = sa_ge(&mut w, i, z);
+    if !sa_claim(&mut w, decl, 1, lower) || !sa_claim(&mut w, decl, 1, in_prefix) { return 0; }
+    let earlier: u64 = w[2];
+    let j: usize = seq_fresh_index(&mut w, last, z);
+    let inside: usize = seq_lt(&mut w, j, n);
+    if !sa_claim(&mut w, decl, 16, inside) { return 0; }
+    // Both prefixes have length last. At j they use the same j=i
+    // selector, same replacement and same old element. Since i!=last
+    // the tail is unchanged. Instantiate the induction hypothesis at
+    // the strictly shorter prefix and compare the two unfolded sums.
+    w[2] = earlier;
+    let smaller: usize = sa_sum(&mut w, prefix, prior, true, 90);
+    let by_induction: usize = sa_sum(&mut w, smaller, v, false, 90);
+    let lhs: usize = sa_sum(&mut w, by_induction, tail, false, 90);
+    let before: usize = sa_sum(&mut w, prefix, tail, false, 90);
+    let rest: usize = sa_sum(&mut w, before, prior, true, 90);
+    let rhs: usize = sa_sum(&mut w, rest, v, false, 90);
+    let step: usize = sa_eq(&mut w, lhs, rhs);
+    if !sa_claim(&mut w, decl, 17, step) { return 0; }
+    return sa_unit(&mut w);
+}

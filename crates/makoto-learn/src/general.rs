@@ -50,6 +50,11 @@ pub enum Model {
         divisor: i64,
     },
     Tree(Tree),
+    /// Sum signed corrections in order. Only the final result is saturated.
+    Boosted {
+        bias: i64,
+        trees: Vec<Tree>,
+    },
     Conic(crate::conic::Cut),
     Radial(crate::radial::Cut),
     /// Learn a decision tree in integer coordinates derived from the inputs.
@@ -80,6 +85,9 @@ impl Model {
         let raw = match self {
             Self::Constant(c) => *c,
             Self::Tree(tree) => tree.predict(row)?,
+            Self::Boosted { bias, trees } => trees
+                .iter()
+                .try_fold(*bias, |sum, t| sum.checked_add(t.predict(row)?))?,
             Self::Conic(cut) => cut.predict(row)?,
             Self::Radial(cut) => cut.predict(row)?,
             Self::Geometry { coordinates, tree } => {
@@ -126,7 +134,12 @@ pub enum Architecture {
     Auto,
     Constant,
     Affine,
+    /// Compare greedy regression trees and the error-bounded fit.
     Tree,
+    /// Only search for trees fitted directly to the maximum error.
+    ErrorTree,
+    /// Stagewise residual fitting with stumps or depth-two trees.
+    Boosted,
     Relu,
     Deep,
     Scale,
@@ -141,6 +154,8 @@ impl Architecture {
             Self::Constant => "constant",
             Self::Affine => "affine",
             Self::Tree => "tree",
+            Self::ErrorTree => "error-tree",
+            Self::Boosted => "boosted",
             Self::Relu => "relu",
             Self::Deep => "deep",
             Self::Scale => "scale",
@@ -184,8 +199,12 @@ pub struct Score {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trial {
     pub architecture: Architecture,
-    /// Maximum hidden width or maximum depth, zero for fixed architectures.
+    /// Width, depth or tree count limit. ErrorTree reports actual fitted depth.
     pub capacity: usize,
+    /// Maximum depth of each tree in a boosted trial.
+    pub depth_limit: Option<usize>,
+    /// Rows used for this final fit. ErrorTree uses all observations.
+    pub refit_rows: usize,
     /// Error on rows excluded from the first fit, before the final refit.
     pub validation: Option<Score>,
     /// Error of the final integer model on all supplied observations.
@@ -205,6 +224,7 @@ pub struct Candidate {
 pub struct Search {
     pub training_rows: usize,
     pub validation_rows: usize,
+    /// Default refit size. For mixed searches see each trial's refit_rows.
     pub refit_rows: usize,
     pub trials: Vec<Trial>,
     /// Distinct feasible proposals, best first.
@@ -224,6 +244,7 @@ fn score(model: &Model, rows: &[Sample], output: Bounds) -> Option<Score> {
 
 const DEPTHS: &[usize] = &[1, 2, 3, 4, 6, 8];
 const WIDTHS: &[usize] = &[1, 2, 4, 8];
+const TREE_COUNTS: &[usize] = &[2, 4, 8];
 
 fn fit(
     rows: &[Sample],
@@ -331,6 +352,16 @@ pub fn search(
     output: Bounds,
     config: Config,
 ) -> Result<Search, String> {
+    search_with_projections(rows, inputs, output, config, false)
+}
+
+pub(crate) fn search_with_projections(
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+    ordered: bool,
+) -> Result<Search, String> {
     if !(1..=65536).contains(&rows.len())
         || !(1..=16).contains(&inputs.len())
         || !output.supported()
@@ -364,9 +395,11 @@ pub fn search(
         .collect();
     let n = subset.len().min(4096);
     let (train, valid) = subset[..n].split_at(split);
-    // The legacy one-dimensional scale fitter is an exact interval sweep.
-    // Retain its full-domain feasibility and tie-breaking guarantees.
-    let refit = if config.architecture == Architecture::Scale {
+    // Explicit interval searches need every observed boundary on refit.
+    let refit = if matches!(
+        config.architecture,
+        Architecture::Scale | Architecture::ErrorTree
+    ) {
         rows
     } else {
         &subset
@@ -379,18 +412,69 @@ pub fn search(
         ranked: vec![],
     };
     let labels: Vec<String> = (0..inputs.len()).map(|i| format!("x{i}")).collect();
-    let initial = fit(train, inputs, output, config);
-    let final_models = fit(refit, inputs, output, config);
-    if final_models.is_empty() {
+    let mut initial = fit(train, inputs, output, config);
+    let mut final_models = fit(refit, inputs, output, config);
+    if ordered
+        && matches!(
+            config.architecture,
+            Architecture::Auto | Architecture::Affine
+        )
+    {
+        // Choose a fold on the training split independently of final refitting.
+        let direct = |data: &[Sample]| (Architecture::Affine, 0, crate::ordered::projection(data));
+        initial.push(direct(train));
+        final_models.push(direct(refit));
+    }
+    if matches!(
+        config.architecture,
+        Architecture::Auto | Architecture::Tree | Architecture::ErrorTree
+    ) {
+        // Even one omitted label can change the feasible intervals. Keep the
+        // same validation split, then use all observations for this fit only.
+        let bounded = |data: &[Sample]| {
+            let model = tree::bounded(data, config.max_error);
+            let depth = model.as_ref().map_or(0, Tree::depth);
+            (Architecture::ErrorTree, depth, model.map(Model::Tree))
+        };
+        initial.push(bounded(train));
+        final_models.push(bounded(rows));
+    }
+    if final_models.is_empty() && config.architecture == Architecture::Scale {
         return Err("scale requires a u16 input and u8 output".into());
     }
-    for ((_, _, before), (architecture, capacity, model)) in initial.into_iter().zip(final_models) {
+    let mut proposals: Vec<_> = initial
+        .into_iter()
+        .zip(final_models)
+        .map(|((_, _, before), (family, capacity, model))| (family, capacity, None, before, model))
+        .collect();
+    // A sum on one axis is another interval partition. In auto mode the
+    // scalar interval fitter already searches that case directly.
+    let auto = config.architecture == Architecture::Auto;
+    if config.architecture == Architecture::Boosted || (auto && inputs.len() > 1) {
+        for depth in [1, 2] {
+            let path = |data: &[Sample]| crate::boosted::path(data, depth, TREE_COUNTS);
+            for ((&limit, before), model) in TREE_COUNTS.iter().zip(path(train)).zip(path(refit)) {
+                // Auto already tries individual trees and a constant.
+                if auto && matches!(&model, Some(Model::Boosted { trees, .. }) if trees.len() < 2) {
+                    continue;
+                }
+                proposals.push((Architecture::Boosted, limit, Some(depth), before, model));
+            }
+        }
+    }
+    for (architecture, capacity, depth_limit, before, model) in proposals {
         let validation = before
             .filter(|_| !valid.is_empty())
             .and_then(|m| score(&m, valid, output));
         let mut trial = Trial {
             architecture,
             capacity,
+            depth_limit,
+            refit_rows: if architecture == Architecture::ErrorTree {
+                rows.len()
+            } else {
+                refit.len()
+            },
             validation,
             score: None,
             cost: None,

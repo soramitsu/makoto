@@ -1,0 +1,888 @@
+use statement::statement_tree;
+// Supplemental proof elaboration for the qualified source path. This
+// consumes only declarations and terms just produced by the renderer.
+// Option Int is represented by a Bool tag and an integer. Payloads are
+// inspected only when the tag is true. Record variables are represented
+// by one independent integer per field of their source declaration.
+use claim::establish_statement;
+use examples::out_byte;
+use examples::out_text;
+use files::append_bytes;
+use files::bytes_equal;
+use files::put_decimal;
+
+fn starts(s: &[u8], p: usize, token: &[u8]) -> bool {
+    return p <= s.len() && token.len() <= s.len() - p && bytes_equal(&s[p..p + token.len()], &token);
+}
+
+fn word(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if c != 95 && (c < 65 || c > 90) && (c < 97 || c > 122) && (c < 48 || c > 57) { return p; }
+        p += 1;
+    }
+    return p;
+}
+
+fn group(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || s[start] != 40 { return 0; }
+    let mut p: usize = start + 1;
+    let mut n: usize = 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 40 { n += 1; }
+        if s[p] == 41 {
+            n -= 1;
+            if n == 0 { return p + 1; }
+        }
+        p += 1;
+    }
+    return 0;
+}
+
+fn scalar(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || s[start] != 40 { return 0; }
+    let mut p: usize = start + 1;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        decreases s.len() - p
+    { p += 1; }
+    if p <= start + 1 || !starts(&s, p, b" : Int)") { return 0; }
+    return p + 7;
+}
+
+// ctx[0..19] is the declaration's arity, field names and type span.
+// ctx[19..] contains the active binder count and (name, sort) pairs.
+fn shape(defs: &[u8], ctx: &mut [u64; 256]) -> bool {
+    let mut p: usize = 0;
+    while p < defs.len() && !starts(&defs, p, b"structure ")
+        decreases defs.len() - p
+    { p += 1; }
+    if p == defs.len() { return true; }
+    while p < defs.len() && defs[p] != 10
+        decreases defs.len() - p
+    { p += 1; }
+    p += 1;
+    let mut n: usize = 0;
+    while starts(&defs, p, b"  f_")
+        decreases defs.len() - p
+    {
+        n += 1;
+        if n > 16 { return false; }
+        ctx[n] = (p + 2) as u64;
+        let q: usize = word(&defs, p + 2);
+        if q <= p + 4 || !starts(&defs, q, b" : Int\n") { return false; }
+        p = q + 7;
+    }
+    let prefix: usize = 42;
+    if n == 0 || !starts(&defs, p, b"deriving DecidableEq\ninstance : Inhabited MakotoPkg.m_") { return false; }
+    p += prefix;
+    ctx[0] = n as u64;
+    ctx[17] = p as u64;
+    while p < defs.len() && defs[p] != 32
+        decreases defs.len() - p
+    { p += 1; }
+    ctx[18] = p as u64;
+    return p < defs.len();
+}
+
+fn field_index(s: &[u8], defs: &[u8], ctx: &[u64], p: usize) -> usize {
+    let stop: usize = word(&s, p);
+    let mut i: usize = 1;
+    while i <= ctx[0] as usize
+        decreases ctx[0] as usize + 1 - i
+    {
+        let f: usize = ctx[i] as usize;
+        if bytes_equal(&s[p..stop], &defs[f..word(&defs, f)]) { return i; }
+        i += 1;
+    }
+    return 0;
+}
+
+fn lookup(s: &[u8], ctx: &[u64], name: usize) -> usize {
+    let stop: usize = word(&s, name);
+    if stop <= name { return 0; }
+    let mut i: usize = 20;
+    while i < ctx[19] as usize
+        decreases ctx[19] as usize - i
+    {
+        let f: usize = ctx[i] as usize;
+        if bytes_equal(&s[name..stop], &s[f..word(&s, f)]) { return i; }
+        i += 2;
+    }
+    return 0;
+}
+
+fn fresh(i: usize, field: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    return out_byte(&mut out, 119) && put_decimal(&mut out, i as u64) && out_byte(&mut out, 95)
+        && put_decimal(&mut out, field as u64);
+}
+
+fn binders(s: &[u8], defs: &[u8], ctx: &mut [u64; 256], out: &mut Vec<u8>) -> usize uses alloc {
+    ctx[19] = 20;
+    if s.len() < 5 || s[0] != 226 || s[1] != 136 || s[2] != 128 || !starts(&s, 3, b" (") { return 0; }
+    if !out_text(&mut out, b"^") { return 0; }
+    let mut p: usize = 3;
+    while starts(&s, p, b" (")
+        decreases s.len() - p
+    {
+        let name: usize = p + 2;
+        let stop: usize = word(&s, name);
+        let i: usize = ctx[19] as usize;
+        let last: usize = group(&s, p + 1);
+        if stop <= name || s[name] == 119 || i > 254 || lookup(&s, &ctx, name) != 0 || last <= stop
+            || !starts(&s, stop, b" : ") { return 0; }
+        ctx[i] = name as u64;
+        ctx[19] = (i + 2) as u64;
+        if bytes_equal(&s[stop..last], b" : Option Int)") {
+            ctx[i + 1] = 2;
+            if !append_bytes(&mut out, b" (") || !fresh(i, 0, &mut out)
+                || !append_bytes(&mut out, b" : Bool) (") || !fresh(i, 1, &mut out)
+                || !append_bytes(&mut out, b" : Int)") { return 0; }
+        } else if ctx[0] != 0 && last >= stop + 4
+            && bytes_equal(&s[stop + 3..last - 1], &defs[ctx[17] as usize..ctx[18] as usize]) {
+            ctx[i + 1] = 1;
+            let mut j: usize = 1;
+            while j <= ctx[0] as usize
+                decreases ctx[0] as usize + 1 - j
+            {
+                if !append_bytes(&mut out, b" (") || !fresh(i, j, &mut out) || !append_bytes(&mut out, b" : Int)") { return 0; }
+                j += 1;
+            }
+        } else if !append_bytes(&mut out, &s[p..last]) { return 0; }
+        p = last;
+    }
+    if !starts(&s, p, b",\n  ") || !append_bytes(&mut out, b",\n  ") { return 0; }
+    return p + 4;
+}
+
+// A projection of a closed record is the corresponding literal. An
+// equality with a record literal is exactly the conjunction of field
+// equalities. Require all names and their declared order in either case.
+fn literal(s: &[u8], defs: &[u8], ctx: &[u64], first: usize, binding: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let mut start: usize = first;
+    if binding == 0 { start += 1; }
+    if ctx[0] == 0 || !starts(&s, start, b"({ ") { return 0; }
+    let mut p: usize = start + 3;
+    let mut values: [u64; 17] = [0; 17];
+    let mut n: usize = 1;
+    while n <= ctx[0] as usize
+        decreases ctx[0] as usize + 1 - n
+    {
+        if n > 1 {
+            if !starts(&s, p, b", ") { return 0; }
+            p += 2;
+        }
+        if field_index(&s, &defs, &ctx, p) != n { return 0; }
+        p = word(&s, p);
+        if !starts(&s, p, b" := (") { return 0; }
+        p += 4;
+        values[n] = p as u64;
+        p = scalar(&s, p);
+        if p == 0 { return 0; }
+        n += 1;
+    }
+    if !starts(&s, p, b" } : ") { return 0; }
+    p += 5;
+    if !starts(&s, p, &defs[ctx[17] as usize..ctx[18] as usize]) { return 0; }
+    p += (ctx[18] - ctx[17]) as usize;
+    if p >= s.len() || s[p] != 41 { return 0; }
+    p += 1;
+    if binding == 0 {
+        if !starts(&s, p, b".f_") { return 0; }
+        let item: usize = field_index(&s, &defs, &ctx, p + 1);
+        let last: usize = word(&s, p + 1);
+        if item == 0 || last >= s.len() || s[last] != 41 { return 0; }
+        let from: usize = values[item] as usize;
+        if !append_bytes(&mut out, &s[from..scalar(&s, from)]) { return 0; }
+        return last + 1;
+    }
+    let mut j: usize = 1;
+    while j < n
+        decreases n - j
+    {
+        let from: usize = values[j] as usize;
+        if (j != 1 && !out_text(&mut out, b" & ")) || (j + 1 < n && j != 1 && !out_byte(&mut out, 40))
+            || (n != 2 && !out_byte(&mut out, 40)) || !fresh(binding, j, &mut out) || !append_bytes(&mut out, b" = ")
+            || !append_bytes(&mut out, &s[from..scalar(&s, from)]) || (n != 2 && !out_byte(&mut out, 41)) { return 0; }
+        j += 1;
+    }
+    while j > 3
+        decreases j
+    {
+        if !out_byte(&mut out, 41) { return 0; }
+        j -= 1;
+    }
+    return p;
+}
+
+// Return the tag and payload of an option variable or Some of a scalar.
+// None is handled separately, since it has no payload to inspect.
+fn option_value(s: &[u8], ctx: &[u64], first: usize, tag: &mut Vec<u8>, value: &mut Vec<u8>) -> usize uses alloc {
+    if starts(&s, first, b"(some ") {
+        let p: usize = first + 6;
+        let mut q: usize = scalar(&s, p);
+        if q == 0 {
+            let binding: usize = lookup(&s, &ctx, p);
+            if binding == 0 || ctx[binding + 1] != 0 { return 0; }
+            q = word(&s, p);
+        }
+        if q >= s.len() || s[q] != 41 || !append_bytes(&mut tag, b"true") || !append_bytes(&mut value, &s[p..q]) { return 0; }
+        return q + 1;
+    }
+    let i: usize = lookup(&s, &ctx, first);
+    if i == 0 || ctx[i + 1] != 2 || !fresh(i, 0, &mut tag) || !fresh(i, 1, &mut value) { return 0; }
+    return word(&s, first);
+}
+
+fn option_equal(s: &[u8], ctx: &[u64], binding: usize, rhs: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    if starts(&s, rhs, b"(none : Option Int)") {
+        if !fresh(binding, 0, &mut out) || !append_bytes(&mut out, b" = false") { return 0; }
+        return rhs + 19;
+    }
+    let mut tag: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let past: usize = option_value(&s, &ctx, rhs, &mut tag, &mut value);
+    if past == 0 || !out_byte(&mut out, 40) || !fresh(binding, 0, &mut out)
+        || !append_bytes(&mut out, b" = ") || !append_bytes(&mut out, &tag)
+        || !out_text(&mut out, b") & (") { return 0; }
+    let variable: bool = !bytes_equal(&tag, b"true");
+    if variable && (!out_byte(&mut out, 40) || !fresh(binding, 0, &mut out)
+        || !out_text(&mut out, b" = true) ; (")) { return 0; }
+    if !fresh(binding, 1, &mut out) || !append_bytes(&mut out, b" = ") || !append_bytes(&mut out, &value)
+        || !out_byte(&mut out, 41) || (variable && !out_byte(&mut out, 41)) { return 0; }
+    return past;
+}
+
+fn option_range(s: &[u8], ctx: &[u64], first: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let mut tag: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let p: usize = option_value(&s, &ctx, first + 15, &mut tag, &mut value);
+    let mut suffix: Vec<u8> = vec_new();
+    if p == 0 || !out_text(&mut suffix, b" = (some w0)) ; (((0 : Int) $ w0) & (w0 $ (18446744073709551615 : Int)))")
+        || !starts(&s, p, &suffix) { return 0; }
+    let variable: bool = !bytes_equal(&tag, b"true");
+    if variable && (!out_byte(&mut out, 40) || !append_bytes(&mut out, &tag)
+        || !out_text(&mut out, b" = true) ; (")) { return 0; }
+    if !out_text(&mut out, b"((0 : Int) $ ") || !append_bytes(&mut out, &value)
+        || !out_text(&mut out, b") & (") || !append_bytes(&mut out, &value)
+        || !out_text(&mut out, b" $ (18446744073709551615 : Int))") || (variable && !out_byte(&mut out, 41)) { return 0; }
+    return p + suffix.len();
+}
+
+// A match occurs only at the outer proposition of a postcondition.
+// Replace the capture by the payload in the Some arm only.
+fn cases(s: &[u8], defs: &[u8], ctx: &[u64], first: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let mut tag: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let stop: usize = option_value(&s, &ctx, first + 6, &mut tag, &mut value);
+    let binder: usize = stop + 13;
+    let end: usize = word(&s, binder);
+    let yes: usize = end + 4;
+    let middle: usize = group(&s, yes);
+    let no: usize = middle + 11;
+    let past: usize = group(&s, no);
+    if stop == 0 || !starts(&s, stop, b" with | some b0_") || end <= binder + 3
+        || !starts(&s, end, b" => (") || middle <= yes + 1 || !starts(&s, middle, b" | none => (")
+        || past <= no + 1 { return 0; }
+    let mut positive: Vec<u8> = vec_new();
+    let mut negative: Vec<u8> = vec_new();
+    if !expand(&s, &defs, &ctx, yes + 1, middle - 1, &s[binder..end], &value, false, &mut positive)
+        || !expand(&s, &defs, &ctx, no + 1, past - 1, b"", b"", false, &mut negative) { return 0; }
+    if bytes_equal(&tag, b"true") {
+        if !append_bytes(&mut out, &positive) { return 0; }
+        return past;
+    }
+    if !append_bytes(&mut out, b"((") || !append_bytes(&mut out, &tag) || !out_text(&mut out, b" = true) ; (")
+        || !append_bytes(&mut out, &positive) || !out_text(&mut out, b")) & ((") || !append_bytes(&mut out, &tag)
+        || !out_text(&mut out, b" = false) ; (") || !append_bytes(&mut out, &negative) || !append_bytes(&mut out, b"))") { return 0; }
+    return past;
+}
+
+fn expand(s: &[u8], defs: &[u8], ctx: &[u64], first: usize, limit: usize,
+    capture: &[u8], value: &[u8], outer: bool, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p: usize = first;
+    while p < limit
+        decreases limit - p
+    {
+        let before: usize = p;
+        if starts(&s, p, b"match ") {
+            if !outer { return false; }
+            p = cases(&s, &defs, &ctx, p, &mut out);
+        } else if starts(&s, p, b"(({ ") {
+            p = literal(&s, &defs, &ctx, p, 0, &mut out);
+        } else if starts(&s, p, b"(Option.isSome ") {
+            let opt: usize = p + 15;
+            let entry: usize = lookup(&s, &ctx, opt);
+            let last: usize = word(&s, opt);
+            if entry == 0 || ctx[entry + 1] != 2 || last >= limit || s[last] != 41
+                || !fresh(entry, 0, &mut out) { return false; }
+            p = last + 1;
+        } else if s[p] == 226 && p + 15 < limit && s[p + 1] == 136 && s[p + 2] == 128
+            && starts(&s, p + 3, b" w0 : Int, (")
+            && (word(&s, p + 15) > p + 15 || starts(&s, p + 15, b"(some ")) {
+            p = option_range(&s, &ctx, p, &mut out);
+        } else {
+            let stop: usize = word(&s, p);
+            if stop == p {
+                if !out_byte(&mut out, s[p]) { return false; }
+                p += 1;
+            } else if bytes_equal(&s[p..stop], &capture) {
+                if !append_bytes(&mut out, &value) { return false; }
+                p = stop;
+            } else {
+                let i: usize = lookup(&s, &ctx, p);
+                if i != 0 && ctx[i + 1] == 2 {
+                    if !starts(&s, stop, b" = ") { return false; }
+                    p = option_equal(&s, &ctx, i, stop + 3, &mut out);
+                } else if i != 0 && ctx[i + 1] == 1 {
+                    if starts(&s, stop, b" = ({ ") {
+                        p = literal(&s, &defs, &ctx, stop + 3, i, &mut out);
+                    } else {
+                        if !starts(&s, stop, b".f_") { return false; }
+                        let index: usize = field_index(&s, &defs, &ctx, stop + 1);
+                        if index == 0 || !fresh(i, index, &mut out) { return false; }
+                        p = word(&s, stop + 1);
+                    }
+                } else {
+                    // Fresh names all begin with w followed by a positive
+                    // binder slot. Keep w0, the ordinary range quantifier.
+                    if s[p] == 119 && !bytes_equal(&s[p..stop], b"w0") { return false; }
+                    if !append_bytes(&mut out, &s[p..stop]) { return false; }
+                    p = stop;
+                }
+            }
+        }
+        if p <= before || p > limit { return false; }
+    }
+    return p == limit;
+}
+
+pub fn prove_optional(s: &[u8], defs: &[u8]) -> bool uses alloc {
+    if s.len() == 0 || s.len() > 262143 || defs.len() > 262143 { return false; }
+    let mut ctx: [u64; 256] = [0; 256];
+    let mut out: Vec<u8> = vec_new();
+    if !shape(&defs, &mut ctx) { return false; }
+    let first: usize = binders(&s, &defs, &mut ctx, &mut out);
+    if first == 0 && out.len() != 0 { return false; }
+    return expand(&s, &defs, &ctx, first, s.len(), b"", b"", true, &mut out)
+        && establish_statement(&out);
+}
+
+// General flat records. Bind every record variable as a tuple, preserving
+// all its fields in order. Equality between two records is fieldwise
+// equality of two tuples of the same declared type. The field list comes
+// directly from the definitions generated in this source qualification.
+// Slots 2..306 hold at most eight shapes. Slots 320..512 store bindings.
+fn tuple_types(defs: &[u8], ctx: &mut [u64; 512]) -> bool {
+    let mut p: usize = 0;
+    let mut at_type: usize = 2;
+    while p < defs.len()
+        decreases defs.len() - p
+    {
+        if starts(&defs, p, b"structure m_") {
+            if at_type > 268 { return false; }
+            p += 10;
+            ctx[at_type] = p as u64;
+            let module: usize = word(&defs, p);
+            if !starts(&defs, module, b".T_") { return false; }
+            p = word(&defs, module + 1);
+            ctx[at_type + 1] = p as u64;
+            if !starts(&defs, p, b" where\n") { return false; }
+            p += 7;
+            let mut slot: usize = at_type + 3;
+            while starts(&defs, p, b"  f_")
+                decreases defs.len() - p
+            {
+                if slot >= at_type + 35 { return false; }
+                ctx[slot] = (p + 2) as u64;
+                p = word(&defs, p + 2);
+                if starts(&defs, p, b" : Bool\n") {
+                    ctx[slot + 1] = 2;
+                    p += 8;
+                } else if starts(&defs, p, b" : Int\n") {
+                    ctx[slot + 1] = 1;
+                    p += 7;
+                } else { return false; }
+                slot += 2;
+            }
+            if slot <= at_type + 3 || !starts(&defs, p, b"deriving DecidableEq\n") { return false; }
+            ctx[at_type + 2] = slot as u64;
+            at_type += 38;
+        } else { p += 1; }
+    }
+    ctx[0] = at_type as u64;
+    ctx[1] = 320;
+    return at_type > 2;
+}
+
+fn tuple_type(s: &[u8], defs: &[u8], ctx: &[u64], p: usize, stop: usize) -> usize {
+    if stop <= p + 10 || !starts(&s, p, b"MakotoPkg.") { return 0; }
+    let mut i: usize = 2;
+    while i < ctx[0] as usize
+        decreases ctx[0] as usize - i
+    {
+        if bytes_equal(&s[p + 10..stop], &defs[ctx[i] as usize..ctx[i + 1] as usize]) { return i; }
+        i += 38;
+    }
+    return 0;
+}
+
+fn tuple_lookup(s: &[u8], ctx: &[u64], p: usize) -> usize {
+    let stop: usize = word(&s, p);
+    if p >= stop { return 0; }
+    let mut i: usize = 320;
+    while i < ctx[1] as usize
+        decreases ctx[1] as usize - i
+    {
+        let j: usize = ctx[i] as usize;
+        if bytes_equal(&s[p..stop], &s[j..word(&s, j)]) { return i; }
+        i += 2;
+    }
+    return 0;
+}
+
+fn tuple_binders(s: &[u8], defs: &[u8], ctx: &mut [u64; 512], out: &mut Vec<u8>) -> usize uses alloc {
+    let mut p: usize = 3;
+    if !out_text(&mut out, b"^") { return 0; }
+    while starts(&s, p, b" (")
+        decreases s.len() - p
+    {
+        let name: usize = p + 2;
+        let sep: usize = word(&s, name);
+        let end: usize = group(&s, p + 1);
+        if end <= sep + 4 || sep <= name || !starts(&s, sep, b" : ") || s[name] == 119
+            || tuple_lookup(&s, &ctx, name) != 0 { return 0; }
+        let ty: usize = tuple_type(&s, &defs, &ctx, sep + 3, end - 1);
+        if ty != 0 {
+            let i: usize = ctx[1] as usize;
+            if i >= 511 { return 0; }
+            ctx[i] = name as u64;
+            ctx[i + 1] = ty as u64;
+            ctx[1] = (i + 2) as u64;
+            let mut field: usize = ty + 3;
+            while field < ctx[ty + 2] as usize
+                decreases ctx[ty + 2] as usize - field
+            {
+                if !append_bytes(&mut out, b" (") || !fresh(i, field, &mut out) { return 0; }
+                if ctx[field + 1] == 2 {
+                    if !append_bytes(&mut out, b" : Bool)") { return 0; }
+                } else if !append_bytes(&mut out, b" : Int)") { return 0; }
+                field += 2;
+            }
+        } else if !append_bytes(&mut out, &s[p..end]) { return 0; }
+        p = end;
+    }
+    if !starts(&s, p, b",\n  ") { return 0; }
+    return p + 4;
+}
+
+// The argument descriptor is [type, variable slot, start and end of
+// each literal component]. A record cannot contain other records here.
+fn tuple_argument(s: &[u8], defs: &[u8], ctx: &[u64], p: usize, arg: &mut [u64; 34]) -> usize {
+    if !starts(&s, p, b"({ ") {
+        let i: usize = tuple_lookup(&s, &ctx, p);
+        if i == 0 { return 0; }
+        arg[0] = ctx[i + 1];
+        arg[1] = i as u64;
+        return word(&s, p);
+    }
+    let end: usize = group(&s, p);
+    if end <= p + 3 { return 0; }
+    let mut start: usize = p + 3;
+    while start < end && s[start] != 125
+        decreases end - start
+    { start += 1; }
+    if !starts(&s, start, b"} : ") { return 0; }
+    let ty: usize = tuple_type(&s, &defs, &ctx, start + 4, end - 1);
+    if ty == 0 { return 0; }
+    arg[0] = ty as u64;
+    arg[1] = 0;
+    let mut field: usize = ty + 3;
+    let mut item: usize = p + 3;
+    while field < ctx[ty + 2] as usize
+        decreases ctx[ty + 2] as usize - field
+    {
+        let f: usize = ctx[field] as usize;
+        let q: usize = word(&s, item);
+        if !bytes_equal(&s[item..q], &defs[f..word(&defs, f)]) || !starts(&s, q, b" := ") { return 0; }
+        let value: usize = q + 4;
+        let mut stop: usize = word(&s, value);
+        if stop == value && ctx[field + 1] == 1 { stop = scalar(&s, value); }
+        if stop <= value || stop >= start { return 0; }
+        arg[field - ty - 1] = value as u64;
+        arg[field - ty] = stop as u64;
+        field += 2;
+        if field < ctx[ty + 2] as usize && !starts(&s, stop, b", ") { return 0; }
+        item = stop + 2;
+    }
+    if item != start + 1 || s[start - 1] != 32 { return 0; }
+    return end;
+}
+
+fn component(s: &[u8], arg: &[u64], field: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if arg[1] != 0 { return fresh(arg[1] as usize, field, &mut out); }
+    let offset: usize = field - arg[0] as usize;
+    return append_bytes(&mut out, &s[arg[offset - 1] as usize..arg[offset] as usize]);
+}
+
+fn tuple_term(s: &[u8], defs: &[u8], ctx: &[u64], first: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let mut arg: [u64; 34] = [0; 34];
+    let mut rhs: [u64; 34] = [0; 34];
+    let p: usize = tuple_argument(&s, &defs, &ctx, first, &mut arg);
+    if p == 0 { return 0; }
+    let ty: usize = arg[0] as usize;
+    let mut field: usize = ty + 3;
+    let stop: usize = ctx[ty + 2] as usize;
+    if starts(&s, p, b".f_") {
+        let end: usize = word(&s, p + 1);
+        while field < stop
+            decreases stop - field
+        {
+            let f: usize = ctx[field] as usize;
+            if bytes_equal(&s[p + 1..end], &defs[f..word(&defs, f)]) {
+                if !component(&s, &arg, field, &mut out) { return 0; }
+                return end;
+            }
+            field += 2;
+        }
+        return 0;
+    }
+    if !starts(&s, p, b" = ") { return 0; }
+    let end: usize = tuple_argument(&s, &defs, &ctx, p + 3, &mut rhs);
+    if end == 0 || arg[0] != rhs[0] { return 0; }
+    let mut depth: usize = 0;
+    while field < stop
+        decreases stop - field
+    {
+        if field + 2 < stop && !out_byte(&mut out, 40) { return 0; }
+        if !component(&s, &arg, field, &mut out) || !append_bytes(&mut out, b" = ")
+            || !component(&s, &rhs, field, &mut out) { return 0; }
+        field += 2;
+        if field < stop {
+            if !out_text(&mut out, b") & (") { return 0; }
+            depth += 1;
+        }
+    }
+    while depth > 0
+        decreases depth
+    {
+        if !out_byte(&mut out, 41) { return 0; }
+        depth -= 1;
+    }
+    return end;
+}
+
+fn tuple_reduce(s: &[u8], defs: &[u8], ctx: &[u64], first: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p: usize = first;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before: usize = p;
+        let end: usize = word(&s, p);
+        if starts(&s, p, b"(({ ") && starts(&s, group(&s, p + 1), b".f_") {
+            let last: usize = tuple_term(&s, &defs, &ctx, p + 1, &mut out);
+            if last == 0 || last >= s.len() || s[last] != 41 { return false; }
+            p = last + 1;
+        } else if starts(&s, p, b"({ ") || (end > p && tuple_lookup(&s, &ctx, p) != 0) {
+            p = tuple_term(&s, &defs, &ctx, p, &mut out);
+        } else if end > p {
+            if s[p] == 119 && !bytes_equal(&s[p..end], b"w0") { return false; }
+            if !append_bytes(&mut out, &s[p..end]) { return false; }
+            p = end;
+        } else {
+            if !out_byte(&mut out, s[p]) { return false; }
+            p += 1;
+        }
+        if p <= before { return false; }
+    }
+    return true;
+}
+
+// For an open statement, each application of a predicate may be
+// abstracted by a Bool provided equal operands force equal results.
+// This proves the claim for any interpretation of the same predicate.
+fn argument_end(s: &[u8], start: usize) -> usize {
+    if start >= s.len() { return 0; }
+    if s[start] == 40 { return group(&s, start); }
+    return word(&s, start);
+}
+
+// Check the applied symbol's whole declaration signature. Its definition
+// is immaterial to congruence, but a function returning Int or a different
+// predicate arity cannot be replaced by these Bool variables.
+fn tuple_predicate(defs: &[u8], symbol: &[u8]) -> bool {
+    let mut p: usize = 0;
+    let mut found: bool = false;
+    while p < defs.len()
+        decreases defs.len() - p
+    {
+        if starts(&defs, p, b"\ndef ") && starts(&defs, p + 5, &symbol)
+            && starts(&defs, p + 5 + symbol.len(), b" (") {
+            if found { return false; }
+            found = true;
+            let mut start: usize = p + 5 + symbol.len();
+            let mut i: usize = 0;
+            while i < 3
+                decreases 3 - i
+            {
+                if !starts(&defs, start, b" (x0_") { return false; }
+                let end: usize = word(&defs, start + 2);
+                if i == 0 {
+                    if !starts(&defs, end, b" : List Int)") { return false; }
+                    start = end + 12;
+                } else {
+                    if !starts(&defs, end, b" : Int)") { return false; }
+                    start = end + 7;
+                }
+                i += 1;
+            }
+            if !starts(&defs, start, b" : Prop :=\n") { return false; }
+        }
+        p += 1;
+    }
+    return found;
+}
+
+// An application abstracted once per outer valuation cannot depend on
+// a locally quantified index. Check each argument against the original
+// outer binder types or an integer literal.
+fn tuple_parameter(prefix: &[u8], actual: &[u8], list: bool) -> bool {
+    if actual.len() == 0 { return false; }
+    if word(&actual, 0) != actual.len() { return false; }
+    let mut p: usize = 3;
+    while starts(&prefix, p, b" (")
+        decreases prefix.len() - p
+    {
+        let end: usize = word(&prefix, p + 2);
+        if bytes_equal(&prefix[p + 2..end], &actual) {
+            if list { return starts(&prefix, end, b" : List Int)"); }
+            return starts(&prefix, end, b" : Int)");
+        }
+        let next: usize = group(&prefix, p + 1);
+        if next <= p { return false; }
+        p = next;
+    }
+    return false;
+}
+
+fn tuple_operand(prefix: &[u8], actual: &[u8], list: bool) -> bool {
+    if actual.len() == 0 { return false; }
+    if !list && scalar(&actual, 0) == actual.len() { return true; }
+    if !list && actual.len() > 17 && starts(&actual, 0, b"(Makoto.Seq.len ") && actual[actual.len() - 1] == 41 {
+        return tuple_parameter(&prefix, &actual[16..actual.len() - 1], true);
+    }
+    return tuple_parameter(&prefix, &actual, list);
+}
+
+fn tuple_calls(s: &[u8], defs: &[u8], prefix: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut table: [u64; 64] = [0; 64];
+    let mut p: usize = 0;
+    let mut last: usize = 0;
+    let mut n: usize = 0;
+    let mut hyps: usize = 0;
+    let mut body: Vec<u8> = vec_new();
+    if !append_bytes(&mut out, &prefix) { return false; }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if starts(&s, p, b"(MakotoPkg.m_") {
+            let dot: usize = word(&s, p + 11);
+            let name: usize = word(&s, dot + 1);
+            if n >= 16 || !starts(&s, dot, b".sf_") || !starts(&s, name, b" ") { return false; }
+            if !tuple_predicate(&defs, &s[p + 11..name]) { return false; }
+            table[n * 4] = (p + 1) as u64;
+            p = name + 1;
+            let mut i: usize = 1;
+            while i <= 3
+                decreases 4 - i
+            {
+                table[n * 4 + i] = p as u64;
+                let end: usize = argument_end(&s, p);
+                if end <= p || end >= s.len() || (i != 3 && s[end] != 32) || (i == 3 && s[end] != 41) { return false; }
+                if !tuple_operand(&prefix, &s[p..end], i == 1) { return false; }
+                p = end + 1;
+                i += 1;
+            }
+            if !append_bytes(&mut out, b" (") || !fresh(900, n, &mut out) || !append_bytes(&mut out, b" : Bool)")
+                || !out_byte(&mut body, 40) || !fresh(900, n, &mut body) || !append_bytes(&mut body, b" = true)") { return false; }
+            n += 1;
+        } else {
+            if starts(&s, p, b"(h") { hyps += 1; }
+            if s[p] == 10 { last = body.len() + 3; }
+            if !out_byte(&mut body, s[p]) { return false; }
+            p += 1;
+        }
+    }
+    if last > body.len() || !append_bytes(&mut out, b",\n  ") || !append_bytes(&mut out, &body[0..last]) { return false; }
+    let mut x: usize = 0;
+    while x < n
+        decreases n - x
+    {
+        let mut y: usize = 0;
+        while y < x
+            decreases x - y
+        {
+            if bytes_equal(&s[table[x * 4] as usize..table[x * 4 + 1] as usize], &s[table[y * 4] as usize..table[y * 4 + 1] as usize]) {
+                hyps += 1;
+                if !append_bytes(&mut out, b"(h") || !put_decimal(&mut out, hyps as u64) || !append_bytes(&mut out, b" : ((") { return false; }
+                let mut k: usize = 1;
+                while k <= 3
+                    decreases 4 - k
+                {
+                    let a: usize = table[x * 4 + k] as usize;
+                    let b: usize = table[y * 4 + k] as usize;
+                    if !append_bytes(&mut out, &s[a..argument_end(&s, a)]) || !append_bytes(&mut out, b" = ")
+                        || !append_bytes(&mut out, &s[b..argument_end(&s, b)]) { return false; }
+                    if k < 3 && !out_text(&mut out, b") & (") { return false; }
+                    if k == 1 && !out_byte(&mut out, 40) { return false; }
+                    k += 1;
+                }
+                if !out_text(&mut out, b"))) ; (") || !fresh(900, x, &mut out) || !append_bytes(&mut out, b" = ")
+                    || !fresh(900, y, &mut out) || !out_text(&mut out, b")) ;\n  ") { return false; }
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    return append_bytes(&mut out, &body[last..body.len()]);
+}
+
+pub fn project_record(s: &[u8], defs: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if s.len() < 4 || s.len() > 262143 || defs.len() > 262143 { return false; }
+    let mut ctx: [u64; 512] = [0; 512];
+    if !tuple_types(&defs, &mut ctx) { return false; }
+    let mut p: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let stop: usize = word(&s, p);
+        if stop > p {
+            if s[p] == 119 && !bytes_equal(&s[p..stop], b"w0") { return false; }
+            p = stop;
+        } else { p += 1; }
+    }
+    if s[0] == 226 && s[1] == 136 && s[2] == 128 && s[3] == 32 {
+        let mut prefix: Vec<u8> = vec_new();
+        let mut body: Vec<u8> = vec_new();
+        let first: usize = tuple_binders(&s, &defs, &mut ctx, &mut prefix);
+        return first > 0 && ctx[1] > 320 && tuple_reduce(&s, &defs, &ctx, first, &mut body)
+            && tuple_calls(&body, &defs, &prefix, &mut out);
+    }
+    return tuple_reduce(&s, &defs, &ctx, 0, &mut out);
+}
+
+// Checked integer-order consequences used only after the canonical
+// statement has parsed. Insert implications, never standalone conclusions.
+// Additional operands must still parse as Int terms in the same scope.
+// Both rules hold over all integers, including negative operands.
+fn order_fact(out: &mut Vec<u8>, ordinal: usize) -> bool uses alloc {
+    return append_bytes(&mut out, b"(h") && put_decimal(&mut out, ordinal as u64) && append_bytes(&mut out, b" : (");
+}
+
+fn difference_text(out: &mut Vec<u8>, x: &[u8], y: &[u8]) -> bool uses alloc {
+    return out_byte(&mut out, 40) && append_bytes(&mut out, &x) && append_bytes(&mut out, b" - ")
+        && append_bytes(&mut out, &y) && out_byte(&mut out, 41);
+}
+
+// z <= x - y implies y <= x - z by adding y and subtracting z.
+fn permute_difference(out: &mut Vec<u8>, ordinal: usize, x: &[u8], y: &[u8], z: &[u8]) -> bool uses alloc {
+    return order_fact(&mut out, ordinal) && append_bytes(&mut out, &z) && out_text(&mut out, b" $ ")
+        && difference_text(&mut out, &x, &y) && out_text(&mut out, b") ; (")
+        && append_bytes(&mut out, &y) && out_text(&mut out, b" $ ")
+        && difference_text(&mut out, &x, &z) && out_text(&mut out, b")) ;\n  ");
+}
+
+// Subtracting the same term on both sides preserves non-strict order.
+fn translate_difference(out: &mut Vec<u8>, ordinal: usize, x: &[u8], u: &[u8], y: &[u8]) -> bool uses alloc {
+    return order_fact(&mut out, ordinal) && append_bytes(&mut out, &x) && out_text(&mut out, b" $ ")
+        && append_bytes(&mut out, &u) && out_text(&mut out, b") ; (")
+        && difference_text(&mut out, &x, &y) && out_text(&mut out, b" $ ")
+        && difference_text(&mut out, &u, &y) && out_text(&mut out, b")) ;\n  ");
+}
+
+fn difference_open(s: &[u8], p: usize) -> usize {
+    if p >= s.len() || s[p] != 40 { return 0; }
+    let first: usize = p + 1;
+    let end: usize = argument_end(&s, first);
+    if end <= first || !starts(&s, end, b" - ") { return 0; }
+    let second: usize = end + 3;
+    let close: usize = word(&s, second);
+    if close <= second || close >= s.len() || s[close] != 41 { return 0; }
+    return second;
+}
+
+pub fn prove_differences(s: &[u8]) -> bool uses alloc {
+    if s.len() > 262143 { return false; }
+    let mut arena: [u64; 65535] = [0; 65535];
+    if statement_tree(&s, &mut arena) == 0 { return false; }
+    let mut terms: [u64; 32] = [0; 32];
+    let mut n: usize = 0;
+    let mut cut: usize = 0;
+    let mut p: usize = 0;
+    let mut count: usize = 0;
+    let mut added: usize = 0;
+    let mut out: Vec<u8> = vec_new();
+    let mut less: Vec<u8> = vec_new();
+    if !out_text(&mut less, b" $ (") { return false; }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if starts(&s, p, b"\n  ") { cut = p + 3; }
+        if starts(&s, p, b"(h") { count += 1; }
+        p += 1;
+    }
+    if cut == 0 || !append_bytes(&mut out, &s[0..cut]) { return false; }
+    p = 0;
+    while p < cut
+        decreases cut - p
+    {
+        let q: usize = word(&s, p);
+        if q > p {
+            if starts(&s, q, &less) {
+                let first: usize = q + less.len();
+                let y: usize = difference_open(&s, first - 1);
+                if y > first && word(&s, first) == y - 3 {
+                    added += 1;
+                    if added > 32 || !permute_difference(&mut out, count + added, &s[first..y - 3],
+                        &s[y..word(&s, y)], &s[p..q]) { return false; }
+                }
+            }
+            p = q;
+        } else {
+            let rhs: usize = difference_open(&s, p);
+            if rhs > 0 && word(&s, p + 1) == rhs - 3 && n < 32 {
+                terms[n] = (p + 1) as u64;
+                n += 1;
+            }
+            p += 1;
+        }
+    }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let rhs: usize = difference_open(&s, p);
+        if rhs > 0 {
+            let last: usize = word(&s, rhs);
+            let mut i: usize = 0;
+            while i < n
+                decreases n - i
+            {
+                let start: usize = terms[i] as usize;
+                let end: usize = word(&s, start);
+                let y: usize = end + 3;
+                if bytes_equal(&s[y..word(&s, y)], &s[rhs..last]) {
+                    added += 1;
+                    if added > 32 || !translate_difference(&mut out, count + added, &s[start..end],
+                        &s[p + 1..rhs - 3], &s[rhs..last]) { return false; }
+                }
+                i += 1;
+            }
+        }
+        p += 1;
+    }
+    return added != 0 && append_bytes(&mut out, &s[cut..s.len()]) && establish_statement(&out);
+}

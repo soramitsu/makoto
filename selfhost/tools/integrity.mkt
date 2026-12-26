@@ -1,0 +1,64 @@
+// Compare a release to an Ofuda ID obtained through an independent channel.
+mod inventory;
+mod bundle;
+mod digest;
+mod files;
+mod lex;
+
+use inventory::inventory_check;
+use files::argument_absent;
+
+use bundle::bundle_check;
+use files::argument;
+use files::read_file;
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut certificate: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut artifact: Vec<u8> = vec_new();
+    let mut directory: Vec<u8> = vec_new();
+    let mut package: Vec<u8> = vec_new();
+    let check_sources: bool = !argument_absent(5);
+    let mut bad_arguments: bool = !argument_absent(6);
+    if !bad_arguments && check_sources {
+        let has_package: bool = argument(5, &mut package);
+        bad_arguments = !has_package || package.len() == 0;
+    }
+    if bad_arguments {
+        eprint_bytes(b"Expected one optional package directory.\n");
+        return 2;
+    }
+    let has_certificate: bool = argument(1, &mut certificate);
+    let has_pin: bool = argument(2, &mut pin);
+    let has_artifact: bool = argument(3, &mut artifact);
+    let has_directory: bool = argument(4, &mut directory);
+    if !has_certificate || !has_pin || !has_artifact || !has_directory || pin.len() != 64 {
+        eprint_bytes(b"makoto-integrity OFUDA EXPECTED_ID_HEX ARTIFACT EVIDENCE_DIRECTORY [PACKAGE]\n");
+        return 2;
+    }
+
+    let mut source: Vec<u8> = vec_new();
+    let mut binary: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&certificate, &mut source);
+    if !loaded {
+        eprint_bytes(b"Cannot read Ofuda.\n");
+        return 2;
+    }
+    let built: bool = read_file(&artifact, &mut binary);
+    if !built {
+        eprint_bytes(b"Cannot read artifact.\n");
+        return 2;
+    }
+
+    if !bundle_check(&source, &pin, &binary, &directory) {
+        eprint_bytes(b"Integrity check failed. Check the pinned ID, release format, artifact and referenced evidence.\n");
+        return 1;
+    }
+    if check_sources && !inventory_check(&source, &package) {
+        eprint_bytes(b"Source inventory mismatch or unsupported package.\n");
+        return 1;
+    }
+    if check_sources { print_str("Declared source files match.\n"); }
+    print_str("Pinned Ofuda, artifact and referenced evidence match. Source proofs were not replayed.\n");
+    return 0;
+}

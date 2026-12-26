@@ -1,0 +1,258 @@
+use branches::replay_constant;
+use component::focused_countdown;
+use component::sliced_only;
+use statement::statement_tree;
+use reduce::reduce_constants;
+use witness::witness_text;
+use witness::witness_unsigned;
+use lower::statement_graph;
+use logic::congruence_only;
+use logic::integer_only;
+use ranges::bounds_only;
+use branches::replay_singleton;
+use branches::verify_graph_as;
+use variant::contextual_weights;
+use variant::other_weights;
+use binding::statement_stop;
+use bundle::bundle_at;
+use bundle::bundle_end;
+use bundle::bundle_string;
+use bundle::bundle_field;
+use bundle::bundle_hex;
+use bundle::bundle_is;
+use bundle::bundle_digest;
+use files::append_bytes;
+use files::bytes_equal;
+use files::read_file;
+
+// Read by digest and recheck the exact bytes passed to the checker.
+fn receipt_read(dir: &[u8], hash: &[u8], cert: &mut Vec<u8>) -> bool uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let root: bool = append_bytes(&mut path, &dir);
+    if !root { return false; }
+    let slash: bool = append_bytes(&mut path, b"/");
+    if !slash { return false; }
+    let leaf: bool = append_bytes(&mut path, &hash);
+    if !leaf { return false; }
+    let ok: bool = read_file(&path, &mut cert);
+    return ok && bundle_digest(b"makoto.evidence.v1", &cert, &hash);
+}
+
+// A closed contextual claim with no package definitions can
+// reduce to True before interval inference. Its only counterexample row
+// is then [-1]. The serialized singleton still has to refute that row.
+//
+// Bound the literal grammar before parsing. A recognized forall w0 has
+// the precise guard and predicate checked by statement_tree. Its upper
+// endpoint must be a literal or the length of a literal list. Require
+// at most eight such ranges and at most 256 indices in each.
+//
+// The prepared constructor profile additionally permits projections of
+// explicit vector literals. statement_tree parses the exact field types
+// and order and supplies the projected value. Check capacity against the
+// actual element count, not a claimed range or a different literal.
+fn closed_literals(s: &[u8], constructor: bool) -> bool {
+    if s.len() == 0 || s.len() > 32768 { return false; }
+    let mut ranges: usize = 0;
+    let mut commas: usize = 0;
+    let mut inside: bool = false;
+    let mut vector: bool = false;
+    let mut projections: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if c == 76 && witness_text(&s, i, b"List.replicate ") < s.len() { return false; }
+        if c == 123 {
+            if !constructor || vector || inside || projections >= 96
+                || witness_text(&s, i, b"{ elems := ([") >= s.len() { return false; }
+            vector = true;
+            projections += 1;
+        }
+        if c == 91 {
+            if inside { return false; }
+            inside = true;
+            commas = 0;
+        }
+        if c == 93 {
+            if !inside { return false; }
+            if vector {
+                let first: usize = witness_text(&s, i, b"] : List Int), cap := (");
+                if first >= s.len() || i == 0 { return false; }
+                let mut cap: [u64; 1] = [0; 1];
+                let stop: usize = witness_unsigned(&s, first, &mut cap);
+                let mut count: usize = 0;
+                if s[i - 1] != 91 { count = commas + 1; }
+                if stop >= s.len() || cap[0] != count as u64 { return false; }
+                vector = false;
+            }
+            inside = false;
+        }
+        if inside && c == 44 {
+            if commas >= 255 { return false; }
+            commas += 1;
+        }
+        if c == 119 {
+            let p: usize = witness_text(&s, i, b"w0 < (");
+            if p < s.len() {
+                if ranges >= 8 { return false; }
+                ranges += 1;
+                if witness_text(&s, p, b"Makoto.Seq.len ([") >= s.len()
+                    && witness_text(&s, p, b"Makoto.Seq.len (({ elems := ([") >= s.len() {
+                    let mut upper: [u64; 1] = [0; 1];
+                    let end: usize = witness_unsigned(&s, p, &mut upper);
+                    if end >= s.len() || upper[0] > 256 { return false; }
+                }
+            }
+        }
+        i += 1;
+    }
+    return !inside && !vector && (constructor == (projections > 0));
+}
+
+fn contextual_closed(s: &[u8], constructor: bool) -> bool {
+    if !closed_literals(&s, constructor) { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || claim > 65529 || a[2] != 6 || a[0] > 768 { return false; }
+    // Right introduction in constructor preparation is inert on a
+    // conjunction. Do not peel a leading implication or quantifier.
+    if constructor && a[claim] != 22 { return false; }
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        let op: u64 = a[i];
+        if a[i + 5] != 0 || op == 5 || op == 7 || (op > 25 && op != 28) { return false; }
+        i += 6;
+    }
+    reduce_constants(&s, &mut a);
+    return a[claim] == 2 && a[claim + 1] == 1;
+}
+
+// Result 2 requires a direct proof, including every weight of every
+// counterexample branch. Results 3, 4 and 5 require a congruence, bounds
+// or integer relations proof and replay of its exact singleton matrix.
+// Result 6 requires closed contextual evaluation and singleton replay.
+// Result 7 requires a strictly smaller component, ordered congruence
+// on that component and exact singleton replay.
+// Result 8 requires a focused scalar countdown and replay at its actual width.
+// Result 1 is a decoded envelope only.
+// Statement validity is checked independently for all translations.
+fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize uses alloc {
+    let rule: usize = bundle_field(&cert, 0, b"translation");
+    let prepared: bool = bundle_is(&cert, bundle_field(&cert, 0, b"prepared"), b"true");
+    if bundle_is(&cert, rule, b"\"direct\"") {
+        let mut graph: Vec<u8> = vec_new();
+        let ok: bool = statement_graph(&statement, prepared, &mut graph);
+        if !ok || !verify_graph_as(&graph, &cert, &base, &goal, &id, prepared) { return 0; }
+        return 2;
+    }
+    let by_bounds: bool = bundle_is(&cert, rule, b"\"bounds\"");
+    let by_integer: bool = bundle_is(&cert, rule, b"\"integer_relations\"");
+    if by_bounds || by_integer || bundle_is(&cert, rule, b"\"congruence\"") {
+        if prepared { return 0; }
+        let pos: usize = other_weights(&cert, &base, &goal, &id);
+        if pos >= cert.len() { return 0; }
+        if by_integer {
+            if !integer_only(&statement) || !replay_singleton(&cert, pos) { return 0; }
+            return 5;
+        }
+        if by_bounds {
+            if !bounds_only(&statement) || !replay_singleton(&cert, pos) { return 0; }
+            return 4;
+        }
+        if !congruence_only(&statement) || !replay_singleton(&cert, pos) { return 0; }
+        return 3;
+    }
+    if bundle_is(&cert, rule, b"\"contextual\"") {
+        let pos: usize = contextual_weights(&cert, &base, &goal, &id, prepared);
+        if pos >= cert.len() { return 0; }
+        let constructor: bool = prepared && bundle_is(&cert, bundle_field(&cert, 0, b"profile"),
+            b"\"makoto-linear/4-closed-constructor/1\"");
+        if (!prepared || constructor) && contextual_closed(&statement, constructor) {
+            if !replay_singleton(&cert, pos) { return 0; }
+            return 6;
+        }
+    } else {
+        let pos: usize = other_weights(&cert, &base, &goal, &id);
+        if pos >= cert.len() { return 0; }
+        if !prepared && bundle_is(&cert, rule, b"\"focused\"") {
+            let columns: usize = focused_countdown(&statement);
+            if columns > 0 {
+                if !replay_constant(&cert, pos, columns) { return 0; }
+                return 8;
+            }
+        }
+        if !prepared && bundle_is(&cert, rule, b"\"sliced\"") {
+            let ordered: bool = sliced_only(&statement);
+            if ordered {
+                if !replay_singleton(&cert, pos) { return 0; }
+                return 7;
+            }
+        }
+    }
+    return 1;
+}
+
+// Called after bundle_check and bind_statements on the same pinned
+// Ofuda and regenerated archive. No graph or statement file is read.
+// No counts are published unless at least one full witness replays.
+pub fn replay_receipts(s: &[u8], dir: &[u8], claims: &[u8], first: usize, totals: &mut [u64; 7]) -> bool uses fs, alloc {
+    let base: usize = bundle_field(&s, 0, b"base");
+    let goals: usize = bundle_field(&s, 0, b"obligations");
+    if bundle_hex(&s, base) == 0 || bundle_at(&s, goals) != 91 { return false; }
+    let mut p: usize = goals + 1;
+    let mut cursor: usize = first;
+    let mut direct: u64 = 0;
+    let mut congruence: u64 = 0;
+    let mut bounds: u64 = 0;
+    let mut integer: u64 = 0;
+    let mut closed: u64 = 0;
+    let mut sliced: u64 = 0;
+    let mut focused: u64 = 0;
+    while p < s.len() && s[p] != 93
+        decreases s.len() - p
+    {
+        let name: usize = statement_stop(&claims, cursor);
+        if name <= cursor || name >= claims.len() { return false; }
+        let end: usize = statement_stop(&claims, name + 1);
+        if end <= name + 1 || end >= claims.len() { return false; }
+        let id: usize = bundle_field(&s, p, b"id");
+        let stop: usize = bundle_string(&s, id);
+        let goal: usize = bundle_field(&s, p, b"goal");
+        let hash: usize = bundle_hex(&s, bundle_field(&s, p, b"evidence"));
+        if stop <= id || stop - id <= 2 || hash == 0 || bundle_hex(&s, goal) == 0
+            || !bytes_equal(&claims[cursor..name], &s[id + 1..stop - 1]) { return false; }
+        let mut cert: Vec<u8> = vec_new();
+        let ok: bool = receipt_read(&dir, &s[hash..hash + 64], &mut cert);
+        if !ok { return false; }
+        let k: usize = receipt_kind(&claims[name + 1..end], &cert,
+            &s[base + 1..base + 72], &s[goal + 1..goal + 72], &claims[cursor..name]);
+        if k == 0 { return false; }
+        if k == 2 { direct += 1; }
+        if k == 3 { congruence += 1; }
+        if k == 4 { bounds += 1; }
+        if k == 5 { integer += 1; }
+        if k == 6 { closed += 1; }
+        if k == 7 { sliced += 1; }
+        if k == 8 { focused += 1; }
+        cursor = end + 1;
+        let after: usize = bundle_end(&s, p);
+        if after <= p || after >= s.len() { return false; }
+        p = after;
+        if s[p] == 44 { p += 1; }
+    }
+    if cursor != claims.len() || p >= s.len() { return false; }
+    if direct == 0 && congruence == 0 && bounds == 0 && integer == 0 && closed == 0 && sliced == 0 && focused == 0 { return false; }
+    totals[0] = direct;
+    totals[1] = congruence;
+    totals[2] = bounds;
+    totals[3] = integer;
+    totals[4] = closed;
+    totals[5] = sliced;
+    totals[6] = focused;
+    return true;
+}

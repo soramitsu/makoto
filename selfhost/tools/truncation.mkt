@@ -1,0 +1,226 @@
+use affine::sa_kind;
+use affine::sa_gate;
+use affine::sa_signed;
+use affine::sa_signed_input;
+use affine::sa_ge;
+use affine::sa_eq;
+use affine::sa_sum;
+use affine::sa_assume;
+use affine::sa_claim;
+use modules::spec_target;
+use symbols::body_start;
+use symbols::clauses_start;
+use symbols::param_type;
+use symbols::function_effects;
+use symbols::result_type;
+use tokens::closing;
+use lex::at;
+use lex::next;
+use lex::ident;
+use lex::same_token;
+use lex::end;
+
+// Check the entire model, including the precondition and the binding of
+// the quotient called from the remainder. X and Y denote its parameters.
+fn signed_pattern(s: &[u8], decl: usize, pattern: &[u8], quotient: bool) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    let x: usize = next(&s, next(&s, decl));
+    let y: usize = next(&s, next(&s, next(&s, next(&s, x))));
+    if !ident(&s, x) || (param_type(&s, decl, 1) != 0 && (!ident(&s, y) || same_token(&s, x, y))) { return false; }
+    let limit: usize = next(&s, closing(&s, body_start(&s, decl)));
+    let mut p: usize = clauses_start(&s, decl);
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p >= limit { return false; }
+        if at(&pattern, q, b"X") {
+            if !same_token(&s, p, x) { return false; }
+        } else if at(&pattern, q, b"Y") {
+            if !same_token(&s, p, y) { return false; }
+        } else if at(&pattern, q, b"Q") {
+            let target: usize = spec_target(&empty[0..0], &s, decl, p);
+            if !quotient || !is_quotient(&s, target) { return false; }
+        } else if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+        p = next(&s, p);
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        q = step;
+    }
+    return p == limit;
+}
+
+fn signed_signature(s: &[u8], decl: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    return decl < s.len() && param_type(&s, decl, 0) == 28 && param_type(&s, decl, 1) == 28
+        && param_type(&s, decl, 2) == 0 && function_effects(&empty[0..0], &s, decl) == 0;
+}
+
+fn is_quotient(s: &[u8], decl: usize) -> bool {
+    return signed_signature(&s, decl) && result_type(&s, decl) == 29
+        && signed_pattern(&s, decl, b"requires Y != 0 { if X >= 0 { X / Y } else { -(-X / Y) } }", false);
+}
+
+// 1 definedness, 2 absolute value, 3 quotient, 4 remainder.
+pub fn signed_model(s: &[u8], decl: usize) -> usize {
+    let empty: [u64; 1] = [0; 1];
+    if decl >= s.len() { return 0; }
+    let ty: usize = result_type(&s, decl);
+    if ty == 29 && param_type(&s, decl, 0) == 29 && param_type(&s, decl, 1) == 0
+        && function_effects(&empty[0..0], &s, decl) == 0
+        && signed_pattern(&s, decl, b"{ if X < 0 { -X } else { X } }", false) { return 2; }
+    if !signed_signature(&s, decl) { return 0; }
+    if ty == 2 && signed_pattern(&s, decl, b"{ Y != 0 && !(X == i32::MIN && Y == -1) }", false) { return 1; }
+    if is_quotient(&s, decl) { return 3; }
+    if ty == 29 && signed_pattern(&s, decl, b"requires Y != 0 { X - Q(X, Y) * Y }", true) { return 4; }
+    return 0;
+}
+
+fn nonzero(w: &mut [u64; 65535], x: usize) -> usize {
+    let zero: usize = sa_signed(&mut w, 0, false, 28);
+    let eq: usize = sa_eq(&mut w, x, zero);
+    return sa_gate(&mut w, 2, eq, 0);
+}
+
+pub fn signed_defined(w: &mut [u64; 65535], x: usize, y: usize) -> usize {
+    if sa_kind(&w, x) != 28 || sa_kind(&w, y) != 28 { return 0; }
+    let nz: usize = nonzero(&mut w, y);
+    let min: usize = sa_signed(&mut w, 2147483648, true, 28);
+    let one: usize = sa_signed(&mut w, 1, true, 28);
+    let a: usize = sa_eq(&mut w, x, min);
+    let b: usize = sa_eq(&mut w, y, one);
+    let overflow: usize = sa_gate(&mut w, 3, a, b);
+    let ok: usize = sa_gate(&mut w, 2, overflow, 0);
+    return sa_gate(&mut w, 3, nz, ok);
+}
+
+fn signed_concrete(w: &[u64], x: usize) -> bool {
+    let p: usize = 4096 + 64 * x;
+    if w[p + 6] != 0 { return false; }
+    let mut j: usize = 0;
+    while j < w[1] as usize
+        decreases w[1] as usize - j
+    {
+        if w[p + 8 + 3 * j] != 0 || w[p + 9 + 3 * j] != 0 { return false; }
+        j += 1;
+    }
+    return true;
+}
+
+// Store the absolute value in a separate column. Cache only the value,
+// never path-dependent premises. Reassert its defining relation at use.
+pub fn signed_abs(w: &mut [u64; 65535], x: usize) -> usize {
+    if sa_kind(&w, x) != 28 && sa_kind(&w, x) != 90 { return 0; }
+    let p: usize = 4096 + 64 * x;
+    if signed_concrete(&w, x) {
+        let n: u64 = w[p + 5];
+        return sa_signed(&mut w, n, false, 90);
+    }
+    let mut a: usize = w[p + 61] as usize;
+    if a == 0 {
+        a = sa_signed_input(&mut w, false);
+        if a == 0 { return 0; }
+        w[p + 61] = a as u64;
+    }
+    let z: usize = sa_signed(&mut w, 0, false, 90);
+    let minus: usize = sa_sum(&mut w, z, x, true, 90);
+    let pos: usize = sa_eq(&mut w, a, x);
+    let neg: usize = sa_eq(&mut w, a, minus);
+    let either: usize = sa_gate(&mut w, 4, pos, neg);
+    let lower: usize = sa_ge(&mut w, a, z);
+    if !sa_assume(&mut w, either) || !sa_assume(&mut w, lower) { return 0; }
+    return a;
+}
+
+// For nonzero y, truncation gives -|y| < r < |y|. The sign of r
+// agrees with the sign of x whenever r is nonzero. These are bounds on
+// a fresh remainder. No supplied assertion or return expression is used.
+fn remainder_domain(w: &mut [u64; 65535], x: usize, y: usize, r: usize) -> bool {
+    let z: usize = sa_signed(&mut w, 0, false, 90);
+    let ay: usize = signed_abs(&mut w, y);
+    // Express the pair of strict bounds using the same absolute-value
+    // column as the checked conditional. This avoids sums of two variables
+    // in the difference constraints presented to proof search.
+    let ar: usize = signed_abs(&mut w, r);
+    let outside: usize = sa_ge(&mut w, ar, ay);
+    let inside: usize = sa_gate(&mut w, 2, outside, 0);
+    let xp: usize = sa_ge(&mut w, x, z);
+    let xn: usize = sa_gate(&mut w, 2, xp, 0);
+    let rp: usize = sa_ge(&mut w, r, z);
+    let rn: usize = sa_ge(&mut w, z, r);
+    let p: usize = sa_gate(&mut w, 4, xn, rp);
+    let n: usize = sa_gate(&mut w, 4, xp, rn);
+    return sa_assume(&mut w, inside) && sa_assume(&mut w, p) && sa_assume(&mut w, n);
+}
+
+// The quotient column names this exact ordered pair. Cell 60 points to
+// its matching remainder. A symbolic product is reduced only for this
+// same divisor. A mathematical quotient can exceed i32::MAX.
+pub fn signed_divide(w: &mut [u64; 65535], x: usize, y: usize, site: usize, machine: bool, rem: bool) -> usize {
+    if sa_kind(&w, x) != 28 || sa_kind(&w, y) != 28 { return 0; }
+    let mut guard: usize = 0;
+    if machine { guard = signed_defined(&mut w, x, y); }
+    else { guard = nonzero(&mut w, y); }
+    if !sa_claim(&mut w, site, 12, guard) { return 0; }
+    let mut q: usize = 1;
+    while q <= w[0] as usize && (w[4096 + 64 * q + 58] != x as u64 || w[4096 + 64 * q + 59] != y as u64)
+        decreases 513usize - q
+    {
+        q += 1;
+    }
+    let concrete: bool = signed_concrete(&w, x) && signed_concrete(&w, y);
+    if q > w[0] as usize {
+        let mut r: usize = 0;
+        if concrete {
+            let a: usize = 4096 + 64 * x;
+            let b: usize = 4096 + 64 * y;
+            let u: u64 = w[a + 5];
+            let v: u64 = w[b + 5];
+            let neg: bool = w[a + 4] == 1;
+            let diff: bool = w[a + 4] != w[b + 4];
+            if v == 0 {
+                q = sa_signed(&mut w, 0, false, 90);
+                r = sa_signed(&mut w, u, neg, 90);
+            } else {
+                q = sa_signed(&mut w, u / v, diff, 90);
+                r = sa_signed(&mut w, u % v, neg, 90);
+            }
+        } else {
+            q = sa_signed_input(&mut w, false);
+            r = sa_signed_input(&mut w, false);
+        }
+        if q == 0 || r == 0 { return 0; }
+        let p: usize = 4096 + 64 * q;
+        w[p + 58] = x as u64;
+        w[p + 59] = y as u64;
+        w[p + 60] = r as u64;
+    }
+    let mut result_id: usize = q;
+    if rem {
+        result_id = w[4096 + 64 * q + 60] as usize;
+        if !concrete && !remainder_domain(&mut w, x, y, result_id) { return 0; }
+    }
+    if !machine { return result_id; }
+    let z: usize = sa_signed(&mut w, 0, false, 28);
+    return sa_sum(&mut w, z, result_id, false, 28);
+}
+
+pub fn signed_product(w: &mut [u64; 65535], q: usize, y: usize) -> usize {
+    if sa_kind(&w, q) != 90 || sa_kind(&w, y) != 28 { return 0; }
+    let p: usize = 4096 + 64 * q;
+    if w[p + 59] != y as u64 { return 0; }
+    let x: usize = w[p + 58] as usize;
+    let r: usize = w[p + 60] as usize;
+    return sa_sum(&mut w, x, r, true, 90);
+}
+
+// A raw Euclidean division can only use the truncation column after a
+// separate sign proof. The negative case is the complete -(-x / y).
+pub fn signed_euclidean(w: &mut [u64; 65535], x: usize, y: usize, site: usize, neg: bool) -> usize {
+    let z: usize = sa_signed(&mut w, 0, false, 90);
+    let mut sign: usize = 0;
+    if neg { sign = sa_ge(&mut w, z, x); }
+    else { sign = sa_ge(&mut w, x, z); }
+    if !sa_claim(&mut w, site, 13, sign) { return 0; }
+    return signed_divide(&mut w, x, y, site, false, false);
+}

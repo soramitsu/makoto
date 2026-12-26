@@ -1,6 +1,6 @@
 use super::data::{evaluate, Measurements, Observations};
 use super::dynamic::{self, Emitter, Encoding};
-use super::options::{Sampling, Task};
+use super::options::{Sampling, Structure, Task};
 use super::shape::Shape;
 use makoto_base::{digest, DigestKind, FileId};
 use makoto_core::{FnId, Program, Ty};
@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 struct Features {
     kind: &'static str,
+    explicit_fold: bool,
     input_digest: String,
     names: Vec<String>,
     emit: Emitter,
@@ -63,7 +64,7 @@ impl Numeric {
             objective: *objective,
         };
         Self::check_architecture(&shape, config.architecture)?;
-        let searches = Self::search(&shape, &rows, &labels, config)?;
+        let searches = Self::search(&shape, &rows, &labels, config, false)?;
         Ok(Self {
             shape,
             encoding: None,
@@ -84,6 +85,7 @@ impl Numeric {
 
     pub fn train(p: &Program, teacher: FnId, target: FnId, task: &Task) -> Result<Self, String> {
         let Task::Approx {
+            structure,
             max_error,
             architecture,
             objective,
@@ -96,7 +98,7 @@ impl Numeric {
             unreachable!()
         };
         let (shape, mut data, encoding) =
-            if let Some((kind, encoding)) = dynamic::load(p, teacher, sampling)? {
+            if let Some((kind, encoding)) = dynamic::load_with_folds(p, teacher, sampling, true)? {
                 let Encoding {
                     input_digest,
                     arguments,
@@ -121,6 +123,7 @@ impl Numeric {
                     data,
                     Some(Features {
                         kind,
+                        explicit_fold: *structure == Structure::Fold,
                         input_digest,
                         names,
                         emit: emitter,
@@ -133,7 +136,9 @@ impl Numeric {
             };
         // Preserve the original exhaustive channel command unless a search
         // or a different objective/distribution was explicitly requested.
-        let default = if probes.is_none()
+        let default = if *structure == Structure::Fold {
+            Architecture::Affine
+        } else if probes.is_none()
             && shape.is_channel()
             && *objective == Objective::Latency
             && *sampling == Sampling::Exhaustive
@@ -160,7 +165,8 @@ impl Numeric {
             config.architecture,
             *band_prior,
         )?;
-        let searches = Self::search(&shape, &data.rows, &labels, config)?;
+        let ordered = encoding.as_ref().is_some_and(|e| e.kind == "sequence");
+        let searches = Self::search(&shape, &data.rows, &labels, config, ordered)?;
         Ok(Self {
             shape,
             encoding,
@@ -195,6 +201,7 @@ impl Numeric {
         rows: &[Vec<i64>],
         labels: &[Vec<i64>],
         config: Config,
+        ordered: bool,
     ) -> Result<Vec<Search>, String> {
         let inputs = shape.inputs();
         let outputs = shape.outputs();
@@ -215,7 +222,11 @@ impl Numeric {
             if output.min == 0 && output.max == 1 {
                 settings.max_error = 0;
             }
-            let result = makoto_learn::search(&rows, &inputs, output, settings)?;
+            let result = if ordered {
+                makoto_learn::ordered::search(&rows, &inputs, output, settings)?
+            } else {
+                makoto_learn::search(&rows, &inputs, output, settings)?
+            };
             if result.ranked.is_empty() {
                 let best = result
                     .trials
@@ -468,15 +479,20 @@ impl Numeric {
             head["selected_trial"] = json!(c.trial);
             head["training_rows"] = json!(s.training_rows);
             head["validation_rows"] = json!(s.validation_rows);
-            head["refit_rows"] = json!(s.refit_rows);
+            head["refit_rows"] = json!(t.refit_rows);
             let trials = s.trials.iter().enumerate().map(|(index, trial)| {
-                json!({
+                let mut entry = json!({
                     "family": trial.architecture.name(), "capacity": trial.capacity,
+                    "refit_rows": trial.refit_rows,
                     "rank": s.ranked.iter().position(|c| c.trial == index),
                     "validation_before_refit": trial.validation.map(stats),
                     "score": trial.score.map(stats),
                     "cost": trial.cost, "size": trial.size, "rejection": trial.rejection
-                })
+                });
+                if let Some(depth) = trial.depth_limit {
+                    entry["depth_limit"] = json!(depth);
+                }
+                entry
             });
             head["trials"] = Json::Array(trials.collect());
             heads.push(head);
@@ -499,7 +515,12 @@ impl Numeric {
                 .filter_map(|(n, b)| b.then_some(n))
                 .collect::<Vec<_>>());
         }
-        result["architecture"] = json!(self.config.architecture.name());
+        result["architecture"] =
+            json!(if self.encoding.as_ref().is_some_and(|e| e.explicit_fold) {
+                "fold"
+            } else {
+                self.config.architecture.name()
+            });
         result["max_error"] = json!(self.config.max_error);
         result["observations"] = json!(self.labels.len());
         result
@@ -549,6 +570,10 @@ pub(super) fn parameters(m: &Model) -> Json {
             "readout":coefficients(readout), "divisor":divisor
         }),
         Model::Tree(tree) => json!({"tree":branch(tree)}),
+        Model::Boosted { bias, trees } => json!({
+            "bias": bias,
+            "trees": trees.iter().map(branch).collect::<Vec<_>>(),
+        }),
         Model::Radial(cut) => json!({
             "center":cut.center,"degree":cut.degree,"thresholds":cut.thresholds,"values":cut.values
         }),
@@ -595,6 +620,11 @@ pub(super) fn mark_columns(model: &Model, used: &mut [bool]) {
     match model {
         Model::Constant(_) => {}
         Model::Tree(tree) => visit(tree, used),
+        Model::Boosted { trees, .. } => {
+            for tree in trees {
+                visit(tree, used);
+            }
+        }
         Model::Radial(_) => used.fill(true),
         Model::Conic(cut) => {
             let [a, b, c] = cut.weights;
