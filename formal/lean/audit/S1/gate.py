@@ -99,6 +99,10 @@ def main():
     parser.add_argument("--gate", type=Path, required=True, help="matching reviewed gate.zip")
     parser.add_argument("--work", type=Path, required=True, help="new proof directory")
     args = parser.parse_args()
+    check(args)
+
+
+def check(args):
     modules = sources()
     files = inputs(args.inputs, args.gate)
     goals = bind(modules, *files)
@@ -113,6 +117,7 @@ def main():
     print(*result, sep="\n")
     print(f"Refused {refused} changes to the binding.")
     print("gate main::draw", *goals)
+    return ["main::draw#s6.bounds.1", "main::draw#s13.bounds.1"]
 
 
 if __name__ == "__main__":

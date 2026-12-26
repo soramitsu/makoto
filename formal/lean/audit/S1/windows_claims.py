@@ -1,0 +1,96 @@
+"""Account for each rules v2 question outside the general Windows comparison.
+
+This is a supplemental direct proof audit. It never turns a generator refusal
+into a match, changes the general checker's verdict, or promotes a package.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import crypto_released
+import echo_released
+import echo_stats
+import files_released
+import gate
+import real_goals as real
+import released_claims as released
+import tls_released
+
+
+def account(rows, compared, proofs):
+    """Join by obligation ID within the package. Counts alone can hide a missing proof."""
+    order = [r["id"] for r in rows]
+    matched = compared["matched_ids"] + compared["declaration_ids"]
+    for observed in (order, matched, proofs):
+        real.require(len(observed) == len(set(observed)), "repeated obligation")
+    real.require(set(matched) | set(proofs) == set(order), "missing or extraneous obligation")
+    direct = set(proofs)
+    general = set(matched)
+    return [{"id": r["id"], "goal": r["goal"], "general": r["id"] in general,
+             "direct": r["id"] in direct} for r in rows]
+
+
+def audit(args):
+    inventory = {}
+    compiler = None
+    total = gaps = direct = 0
+    for name in real.SERVICES:
+        folder = args.work.resolve() / name
+        folder.mkdir()
+        for ext in (".json", ".ukehi", ".statements"):
+            src = args.work.resolve() / (name + ext)
+            (folder / src.name).write_bytes(src.read_bytes())
+        run = argparse.Namespace(**vars(args))
+        run.work = folder
+        run.inputs = folder
+        run.gate = args.reviewed / "gate.zip"
+        data = released.packet(run, name)
+        raw, observed, _, doc = data
+        build = (doc["codegen"]["target"], doc["toolchain"]["build"])
+        real.require(compiler in (None, build), "mixed targets or compiler builds")
+        compiler = build
+        original = real.read(args.inputs / (name + ".json.lean-observation"))
+        comparison = real.compare(name, raw, observed, original, declarations=True)
+        if name in ("gate", "files"):
+            legacy = argparse.Namespace(**vars(run))
+            legacy.work = folder / "proof"
+        if name == "gate":
+            ids = gate.check(legacy)
+        elif name == "files":
+            ids = files_released.check(legacy)
+        elif name == "echo":
+            ids = echo_stats.check(run) + echo_released.check(run)
+        elif name == "crypto":
+            ids = crypto_released.check(run)
+        else:
+            real.require(name == "tls", "unhandled service")
+            ids = tls_released.check(run)
+        real.require(data == released.packet(run, name), "changed release packet")
+        rows = account(observed["goals"], comparison, ids)
+        missing = sum(not r["general"] for r in rows)
+        total += len(rows)
+        gaps += missing
+        direct += len(ids)
+        inventory[name] = dict(core=doc["core"], base=doc["base"], questions=rows,
+                               refused=comparison["refused"], accepted=comparison["accepted"])
+        print(f"{name} covered {missing} generator omissions in {len(ids)} direct proofs.", flush=True)
+    output = dict(compiler=compiler, packages=inventory)
+    (args.work / "coverage.json").write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    print(f"General comparison {total-gaps}/{total}. Direct proofs {direct}/{total}, "
+          f"including all {gaps} missing questions.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, required=True, help="new directory")
+    parser.add_argument("--inputs", type=Path, required=True, help="windows-release --declarations inputs")
+    parser.add_argument("--reviewed", type=Path, required=True, help="reviewed Windows archives")
+    parser.add_argument("--provider", type=Path, required=True, help="Windows provider archives")
+    parser.add_argument("--checked", type=Path, required=True, help="trusted data_package.py proof directory")
+    args = parser.parse_args()
+    released.produce(args, real.SERVICES)
+    audit(args)
+
+
+if __name__ == "__main__":
+    main()

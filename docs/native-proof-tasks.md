@@ -18100,6 +18100,37 @@ matches **648/847**. The general execution and generation proofs for host
 calls, tasks, refinement and allocation remain open under
 [S1-04 and S1-06](assurance-ledger.md).
 
+### Windows direct proofs and ordered constructors (2026-12-26)
+
+Use the [combined audit](../formal/lean/audit/S1/real_goals.md#direct-coverage-of-the-remaining-windows-questions)
+with the Windows and pinned archive comparisons.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/windows_claims.py" --work /tmp/s1-claims \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/windows_claims_tests.py"
+python3 -B "$audit/stats_constructor.py" --work /tmp/s1-constructors \
+  --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
+  --checked /tmp/s1-package --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+Direct Lean proofs cover **254/419** original rules v2 questions,
+including all **199/199** omitted by the general comparison. Of those
+199, two are in gate, 11 in files, 74 in echo, 26 in crypto and 86 in
+TLS. The drivers rejected 292 changes. [The separate constructor
+rule](../formal/lean/audit/S1/StatsConstructorRun.lean) proves a
+validity and execution equivalence. The comparison scanned 74 Windows
+and 213 pinned archive bodies. It independently generated the three
+`echo::empty_stats` rows and detected five altered programs.
+
+The general comparison remains **54/74 bodies and 648/847 questions**
+across the 15 Windows packages. General generation, calls returning
+refined values, allocation, task effects, production correspondence and
+the all-Core theorem remain open. The five rules v2 packages still fail
+the whole-program check. See [S1-04, S1-06 and S1-07](assurance-ledger.md).
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

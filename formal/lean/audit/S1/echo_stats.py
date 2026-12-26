@@ -98,6 +98,7 @@ def check(args):
                                            args.work.resolve() / "echo.json"]), sep="\n")
     print(f"Bound all {len(all_rows)} echo goals. Proved {len(rows)} Stats statements. "
           f"Refused {refused} mutations.")
+    return ids
 
 
 if __name__ == "__main__":

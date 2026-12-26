@@ -375,3 +375,74 @@ These are direct proofs of released questions and local semantic rules.
 The identity checks do not replay the native witnesses. General generation,
 execution of arbitrary programs, provider behavior and the S1 implication
 still require proofs.
+
+## Direct coverage of the remaining Windows questions
+
+Run the [combined audit](windows_claims.py) with the output of
+`real_goals.py --suite windows-release --declarations`. It requires the
+five `.json` and `.json.lean-observation` pairs, the corresponding reviewed
+releases, and a trusted package audit directory. It builds the Rust
+observer once, checks the ordered release identities and evidence,
+and elaborates the original propositions in Lean. Each proof module is
+replayed by `leanchecker` and checked for unexpected dependencies.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/windows_claims.py" --work /tmp/s1-claims \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/windows_claims_tests.py"
+```
+
+| Program | Questions | General matches | Direct proofs | Direct only |
+| --- | ---: | ---: | ---: | ---: |
+| gate | 8 | 6 | 2 | 2 |
+| files | 16 | 5 | 16 | 11 |
+| echo | 233 | 159 | 74 | 74 |
+| crypto | 43 | 17 | 43 | 26 |
+| tls | 119 | 33 | 119 | 86 |
+| Total | 419 | 220 | 254 | 199 |
+
+The general column compares generated terms. The direct column proves
+original propositions using the published context. A question can be in
+both columns. The audit records both flags for each ID and goal digest in
+`coverage.json`, along with every refused body, including those with no
+questions. Duplicate, missing and additional IDs fail the check.
+The runs refused 7 gate, 25 file, 86 Echo, 49 crypto and 125 TLS changes.
+
+Alongside the gate, file and counter proofs, [Echo guards](EchoGuards.lean)
+justify the digit window and slice used in the send and receive paths.
+[Prefix](Prefix.lean) proves the short-buffer failure and unchanged suffix
+rules for fixed-width outputs. [TLS paths](TlsPaths.lean) cover status
+checks, credential lengths, port casts, and the five decimal weights.
+These proofs use the declared host contracts. They do not establish actual
+provider behavior, replay the native proof witnesses or discharge the
+implication from valid goals to correct execution of arbitrary Core.
+
+## Ordered counter constructors
+
+[The constructor rule](StatsConstructor.lean) inspects a three-statement
+body with no parameters and checks its declaration and postcondition.
+It permits two unsigned fields of the same width, 32 or 64, literal
+initializers, a coercion to the ordered refinement and an exact return.
+It emits separate questions for introduction, the returned refinement
+and field equalities. [The execution theorem](StatsConstructorRun.lean)
+relates validity of the three questions to the actual three-step
+`Calls.enter` result, interpreted predicate and postcondition.
+[The verdict](StatsConstructorVerdict.lean) distinguishes an unsupported
+shape from false questions.
+
+```sh
+python3 -B formal/lean/audit/S1/stats_constructor.py --work /tmp/s1-constructors \
+  --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
+  --checked /tmp/s1-package --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+Use the saved archive comparison from the seven fixtures and pinned
+libraries for `--archive`. The driver checked 519 theorem declarations,
+74 Windows bodies and 213 archived bodies. Only `echo::empty_stats`
+matched. Its three generated rows matched Ukehi in order. Two changed
+programs had false questions and three had unsupported shapes. The
+kernel controls include a positive case, two false cases and seven
+unsupported shapes. The ordinary generator and package verdicts are
+unchanged. Applications through arbitrary calls still require a proof.

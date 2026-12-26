@@ -148,6 +148,10 @@ def main():
     parser.add_argument("--reviewed", type=Path, required=True, help="folder containing files.zip")
     parser.add_argument("--work", type=Path, required=True, help="new Lean proof directory")
     args = parser.parse_args()
+    check(args)
+
+
+def check(args):
     modules = sources()
     files = inputs(args)
     original = bind(modules, *files)
@@ -160,6 +164,7 @@ def main():
     print(*result, sep="\n")
     print(f"FILES proved all {len(original)} original statements, including 8 files and 3 main questions.")
     print(f"Matched the ordered goals, evidence and base {BASE}. Rejected {refused} changes.")
+    return [key for key, _ in original]
 
 
 if __name__ == "__main__":

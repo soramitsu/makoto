@@ -1701,6 +1701,12 @@ check the original file example and the three Echo counter functions.
 The corresponding semantic lemmas cover the read window and both
 assignments to ordered counters.
 
+[The combined audit](real_goals.md#direct-coverage-of-the-remaining-windows-questions)
+accounts for each Windows rules v2 question by ID, including direct
+proofs for all 199 that the general generator omitted. The
+[constructor rule](real_goals.md#ordered-counter-constructors) proves a
+separate validity and execution equivalence for ordered records.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
