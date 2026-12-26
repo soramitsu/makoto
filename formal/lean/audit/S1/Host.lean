@@ -158,7 +158,9 @@ def facts (f : Observe X) (c : Call X) (s t : State) :=
     (¬Inside w s.buf.length → t.buf = s.buf ∧ t.status < 0) ∧
     (deterministic (shape c.op).window = true → 0 ≤ t.status → data = f c.op c.inputs)
 
-theorem permitted (f : Observe X) (c : Call X) (s : State) : ∃ r, Admitted f c s r := by
+/-- A concrete admissible reply for the host model. It returns an error
+    whenever permitted. Only wipe requires success. -/
+def fallback (f : Observe X) (c : Call X) (s : State) : {r : Reply // Admitted f c s r} := by
   by_cases wipe : (shape c.op).window = .wipe
   · have eq : c.op = .wipe := by
       cases h : c.op <;> simp_all [shape]
@@ -177,6 +179,9 @@ theorem permitted (f : Observe X) (c : Call X) (s : State) : ∃ r, Admitted f c
     · intro _ h
       contradiction
     · exact fun h => False.elim (wipe h)
+
+theorem permitted (f : Observe X) (c : Call X) (s : State) : ∃ r, Admitted f c s r := by
+  exact ⟨_,(fallback f c s).property⟩
 
 theorem frame {f : Observe X} {c : Call X} {s : State} {r : Reply} (h : Admitted f c s r) :
     let t := applyReply c s r

@@ -322,10 +322,43 @@ output at three. These 183 controls supplement the 186 structural checks.
 and byte until the first successful nonzero result or the end of the
 supplied replies. The decoded gate probe uses the initial frame and
 first assignment. Nine traces passed and four malformed replies were
-rejected. The proof covers the projected test and return value. Full
-execution of the other instructions, reachability of store conditions
-from arbitrary entries, the general call stack, contract generation
-and production providers remain separate questions.
+rejected. That projection checks the test and return value.
+
+### Host calls in the call machine
+
+The same driver builds [HostEngine](HostEngine.lean) on the ordinary
+call stack. Host instructions use the live borrowed views, store and
+permissions of the active frame. A tape supplies replies independently of
+the continuation. [HostWP](HostWP.lean) proves a bounded weakest
+precondition rule for a ready call. The budget must allow the step and
+the continuation must hold for every admissible outcome. The
+[nested clock example](HostWPCases.lean) needs every signed timestamp
+and one time effect. It rejects six weaker premises, including lost
+permissions and a tagged function with an executable body.
+
+[GateBytesResult](GateBytesResult.lean) connects a successful byte check
+to a unique decoded program and to execution of function 5. For every
+admitted prefix through a successful nonzero byte there is a tape and a
+sufficient budget. The machine returns the first such byte in 1 through
+255 with the exact number of random effects and leaves the chosen tape
+suffix. This includes the initial assignment, loop, checked loads,
+predicate call and return. [The budget proof](GateDriveNoWP.lean) also
+shows why there is no uniform bound at depth two. A run of zero replies
+can outlast any fixed step or fuel limit.
+
+[HostPrefixProof](HostPrefixProof.lean) checks the actual declaration,
+body and contract of Crypto function 7, `sign_prefix`. For legal inputs
+satisfying the decoded requirement, execution satisfies all four
+postconditions for every admissible reply. The proof checks pre-state
+reads, guarded indexing, the returned status and the length of the
+output. The probe includes buffers of length 0, 1, 95, 96, 97 and 128.
+
+On the x64 inputs the expanded run audited 2,964 theorem declarations.
+It added nine typed draw runs, four reply and eight premise refusals,
+twelve local checks, 24 declaration refusals and two dispatch refusals.
+Crypto added 18 runs and ten changes each to declarations and contracts.
+Both recognizers depend on the released layouts. General contract
+generation, arbitrary caller reachability and provider behavior remain open.
 
 ## Released file and counter statements
 

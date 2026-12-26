@@ -207,7 +207,10 @@ their results separately.
   checks all 51 host declarations against Rust and visits the 57 call sites
   in the five Windows rules v2 programs. The same archive command checks
   [typed host calls](real_goals.md#host-calls-on-typed-stores), buffer
-  updates and immediate reuse after success or error.
+  updates and immediate reuse after success or error. The
+  [call machine](real_goals.md#host-calls-in-the-call-machine) proves a
+  bounded host rule and executes the decoded Gate draw and Crypto
+  signing wrapper under the declared reply contracts.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.

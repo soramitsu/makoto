@@ -7,6 +7,7 @@ import subprocess
 
 import data_cert as cert
 import data_goal as goal
+import data_package as package
 import gate
 import host_table
 import real_goals as real
@@ -37,9 +38,14 @@ def check_table(work, raw, cache):
     sources = gate.sources(["HostDispatch", "HostSignatureCases", "GateLoop"])
     live = """HostActual HostSite HostOperands HostOperandsCases HostArgList HostWrite HostWriteTyped
               HostWriteCases HostRequest HostRequestProof HostRequestCases HostStep HostRepeat
-              GateLive HostLiveInputs""".split()
+              GateLive HostLiveInputs GateRawData GateRawCalls GateRawStore GateRawPath
+              GateRawBranch GateRawControl GateRaw GateRawTypedShape GateRawTypedPath
+              GateRawTypedBranch GateRawTyped HostEngine HostWP HostWPCases
+              GateDrivePlain GateDrivePath GateDrive GateDriveBudget GateDriveNoWP GateBytes GateBytesResult
+              HostPrefix HostPrefixBounds HostPrefixCheck HostPrefixReturn HostPrefixRun
+              HostPrefixBytes HostPrefixWindow HostPrefixSpec HostPrefixProof""".split()
     sources.update({n: (gate.HERE / (n + ".lean")).read_text(encoding="utf-8") for n in live})
-    parents = cert.machine.closure(goal.parents(), ["DataConst"])
+    parents = cert.machine.closure(package.sources(), ["DataConst", "DataCallRun", "DataBytes"])
     for n in sources.keys() & parents.keys():
         real.require(sources[n] == parents[n], "inconsistent host dependency " + n)
     cert.machine.load_dependencies(tree, [cache.resolve()],
@@ -52,16 +58,33 @@ def check_table(work, raw, cache):
                "HostDispatch.acceptsMetadata", "HostDispatch.shapeRecord", "HostDispatch.distinct",
                "HostDispatch.schemaRecord", "HostDispatch.recordSchema", "HostDispatch.sameIndex",
                "HostObserved.agrees", "HostObserved.route", "Host.agreement"]
-    modules.extend(n for n in live if n not in ("HostActual", "HostLiveInputs"))
+    modules.extend(n for n in live if n not in ("HostActual", "HostLiveInputs", "HostPrefix"))
     targets.extend("HostLive." + name for name in (
         "inspectReady", "readShared", "readBuffer", "Ready.scalarValid", "Ready.inputSeparate",
         "write_ok", "write_replace", "typedAfter", "inputsEq", "noOutput", "sameWrites",
         "progress", "exactStep", "safe", "wp", "reprepare"))
     targets.extend(["GateLive.draw", "GateLive.simulate", "GateLive.accepted"])
+    targets.extend("GateRaw." + name for name in (
+        "bounds", "indexed", "activate", "comparison", "resume", "returnValue", "Path.replay",
+        "start", "host", "again", "breakLoop", "finishPath", "simulate", "draw", "zeros"))
+    targets.extend(["GateRaw.Typed.Walk.path", "GateRaw.Typed.Walk.final", "GateRaw.Typed.draw"])
+    targets.extend("HostLive.Machine." + name for name in (
+        "lawful", "correct", "wpCorrect", "wpHost", "wpNext", "wpReturn", "wpInvalid",
+        "Cases.nestedReturn", "Cases.mayFail", "Cases.ticks", "Cases.fuel", "Cases.sharedView",
+        "Cases.activePermission", "Cases.noFallback"))
+    targets.extend("GateRaw.Drive." + name for name in (
+        "realize", "returning", "waiting", "zeroCounterexample", "noWP", "noWindowWP"))
+    targets.extend("HostPrefix." + name for name in (
+        "contract", "prepared", "entry", "checked", "returnStep", "wp", "correct",
+        "acceptsIff", "canonical", "verified", "window", "fromBytes"))
+    targets.extend("HostPrefix.Specification." + name for name in (
+        "needs", "keeps", "recognize", "actual", "sound"))
+    targets.extend(["GateRaw.Release.shape", "GateRaw.Release.identify", "GateRaw.Release.sound"])
     audit = cert.machine.scalar.verified.theorem_audit(
         modules, ["Makoto.S1." + t for t in targets],
         ["HostObserved", "HostSignatureCases", "HostRequestCases", "HostWriteCases",
-         "HostOperandsCases", "HostRepeat", "GateLive"])
+         "HostOperandsCases", "HostRepeat", "GateBytesResult", "HostWPCases",
+         "HostPrefixProof"])
     cert.machine.replay(tree, sources, 2)
     print(*cert.machine.execute(tree, ["--stdin"], audit), sep="\n")
     return tree
@@ -193,14 +216,16 @@ def sites(args, tree, raw):
         obj = cache / (module.replace(".", "/") + ".olean")
         real.require(obj.is_file() and obj.with_suffix(".lean").read_text(encoding="utf-8") == source,
                      "missing or stale package module " + module)
-    command = ["lean", "-j1", "-s131072", "-M6800", "-DwarningAsError=true", "--run",
-               root / "HostInputs.lean", *paths]
+    runner = ["lean", "-j1", "-s131072", "-M6800", "-DwarningAsError=true", "--run"]
+    command = [*runner, root / "HostInputs.lean", *paths]
     env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [tree, cache])), LEAN_NUM_THREADS="1")
     observed = subprocess.check_output(command, env=env, text=True).splitlines()
     real.require(observed == wanted, "host inventory mismatch")
-    for reader in ("GateInputs.lean", "GateLiveProbe.lean"):
-        subprocess.run([*command[:6], root / reader, (args.inputs / "gate.json").resolve()],
+    for reader in ("GateInputs", "GateLiveProbe", "GateRawProbe", "GateRawTypedProbe", "GateDriveProbe"):
+        subprocess.run([*runner, root / (reader + ".lean"), (args.inputs / "gate.json").resolve()],
                        env=env, check=True)
+    subprocess.run([*runner, root / "HostPrefixProbe.lean", (args.inputs / "crypto.json").resolve()],
+                   env=env, check=True)
     declarations = [x for x in wanted if " host " in x]
     used = {x.split()[-1] for x in declarations}
     calls = sum(" call " in x for x in wanted)

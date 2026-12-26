@@ -18162,6 +18162,24 @@ limit for arbitrary allocation replies in branches, switches and loops.
 The checker still excludes calls into other user functions, Shared and
 Vec allocation, and scheduling. See [S1-04](assurance-ledger.md).
 
+#### Windows host execution from Core bytes
+
+```sh
+python3 -B formal/lean/audit/S1/windows_host.py --work /tmp/s1-host-machine \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+The x64 run audited 2,964 theorem declarations, 36 released host
+declarations, 57 call sites and 114 synthetic replies. The
+[call machine](../formal/lean/audit/S1/real_goals.md#host-calls-in-the-call-machine)
+also replayed nine typed Gate draws and 18 Crypto signing wrapper calls.
+The first result is conditional on a returning reply prefix. Zero replies
+defeat every fixed execution bound. The second establishes the four
+decoded postconditions for all admitted replies. Neither adds generic
+package rows. First open work includes generating host rules for arbitrary
+caller frames, effects across tasks and production provider correspondence.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
