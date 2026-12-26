@@ -532,3 +532,13 @@ both task orders and four unlocks, and rejected 13 malformed cases and
 eight insufficient budgets. The probe supplies a test frame. General
 shared handle resolution, service entry reachability and fairness remain
 open.
+
+### Reading a constructor result
+
+The [consumer rule](stats_consumer.md) checks a call and move before a
+field projection or an outward coercion. It establishes the exact
+value in the destination and invokes ordinary generation on the remaining
+statements. The [package theorem](StatsConsumerPackage.lean) retains
+the constructor guarantee and checks every consumer row. The Windows
+comparison found one prefix, in Echo. Its next instruction takes a
+mutable loan. This read rule accepts no complete released consumer.

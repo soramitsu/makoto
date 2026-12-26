@@ -332,19 +332,19 @@ python3.12 -B formal/lean/audit/S1/data_vec.py --archive target/services-02/data
 
 **Status:** open
 
-**Proof:** [possible](../formal/lean/audit/S1/FilesKernel.lean), [protectedBytes](../formal/lean/audit/S1/FilesReleased.lean), [recorded](../formal/lean/audit/S1/StatsRefinement.lean), [realized_iff](../formal/lean/audit/S1/StatsRefinementTerms.lean), [satJoin](../formal/lean/audit/S1/StatsJoins.lean), [digitWindow](../formal/lean/audit/S1/EchoGuards.lean), [unchanged](../formal/lean/audit/S1/Prefix.lean), [credential](../formal/lean/audit/S1/TlsPaths.lean), [sound](../formal/lean/audit/S1/StatsConstructorRun.lean), [accepts](../formal/lean/audit/S1/StatsConstructorVerdict.lean), [correct](../formal/lean/audit/S1/StatsConstructorPackage.lean), [exactPromise](../formal/lean/audit/S1/StatsConstructorBridge.lean)
+**Proof:** [possible](../formal/lean/audit/S1/FilesKernel.lean), [protectedBytes](../formal/lean/audit/S1/FilesReleased.lean), [recorded](../formal/lean/audit/S1/StatsRefinement.lean), [realized_iff](../formal/lean/audit/S1/StatsRefinementTerms.lean), [satJoin](../formal/lean/audit/S1/StatsJoins.lean), [digitWindow](../formal/lean/audit/S1/EchoGuards.lean), [unchanged](../formal/lean/audit/S1/Prefix.lean), [credential](../formal/lean/audit/S1/TlsPaths.lean), [sound](../formal/lean/audit/S1/StatsConstructorRun.lean), [accepts](../formal/lean/audit/S1/StatsConstructorVerdict.lean), [correct](../formal/lean/audit/S1/StatsConstructorPackage.lean), [exactPromise](../formal/lean/audit/S1/StatsConstructorBridge.lean), [binding](../formal/lean/audit/S1/StatsConsumerBind.lean), [sound](../formal/lean/audit/S1/StatsConsumerGoal.lean), [correct](../formal/lean/audit/S1/StatsConsumerPackage.lean)
 
-**Source:** [bind](../formal/lean/audit/S1/files_released.py), [check](../formal/lean/audit/S1/echo_stats.py), [recognize](../formal/lean/audit/S1/StatsRefinement.lean), [account](../formal/lean/audit/S1/windows_claims.py), [goals](../formal/lean/audit/S1/StatsConstructor.lean), [verifyAt](../formal/lean/audit/S1/StatsConstructorPackage.lean)
+**Source:** [bind](../formal/lean/audit/S1/files_released.py), [check](../formal/lean/audit/S1/echo_stats.py), [recognize](../formal/lean/audit/S1/StatsRefinement.lean), [account](../formal/lean/audit/S1/windows_claims.py), [goals](../formal/lean/audit/S1/StatsConstructor.lean), [verifyAt](../formal/lean/audit/S1/StatsConstructorPackage.lean), [generate](../formal/lean/audit/S1/StatsConsumerGoal.lean), [verifyAt](../formal/lean/audit/S1/StatsConsumerPackage.lean), [compare](../formal/lean/audit/S1/stats_consumer.py)
 
 **Depends on:** S1-01, S1-03, S1-04, S1-08, S1-09, S1-10, S1-11
 
 **Remaining:** S1-09 covers the Lean generator for a fragment with value and reference arguments, slices and direct recursion. S1-12 adds finite tables, calls with checked instantiations of lemma conclusions and two Windows reader packages. A theorem for all rules v2 Core is still missing, including heap operations, tasks, other intrinsics, refinements, general ghost code and recursive specifications. S1-10 still requires conditions at individual calls. Transcript comparisons do not prove that Ukehi agrees with the Lean generator on arbitrary inputs.
 
-**Evidence:** Direct proofs cover 254 Windows rules v2 questions, including all 199 absent from the general comparison. A separate rule connects three ordered counter constructor questions to the returned value and checked contract. A combined proof table accepts ordinary and constructor rows in the same package.
+**Evidence:** Direct proofs cover 254 Windows rules v2 questions, including all 199 absent from the general comparison. A separate rule connects three ordered counter constructor questions to the returned value and checked contract. A combined proof table accepts ordinary and constructor rows in the same package. A consumer row passes an exact constructor result through a field read or outward coercion to the ordinary generator.
 
-**Negative controls:** The release checks refused 292 changes. Echo execution covered nine counter inputs and four caller updates. The constructor audit found two false cases and three unsupported changes. The mixed table refused 14 changes.
+**Negative controls:** The release checks refused 292 changes. Echo execution covered nine counter inputs and four caller updates. The constructor audit found two false cases and three unsupported changes. The mixed table refused 14 changes. Three consumer runs, 17 changed fixtures and five changed Echo inputs. One prefix and no complete consumer among 287 original bodies.
 
-**Reproduce:** [real_goals.md](../formal/lean/audit/S1/real_goals.md)
+**Reproduce:** [real_goals.md](../formal/lean/audit/S1/real_goals.md), [stats_consumer.md](../formal/lean/audit/S1/stats_consumer.md)
 
 ### S1-09 Valid obligations make programs correct, also with calls that pass values and references
 

@@ -18200,6 +18200,20 @@ First open work includes static progress across allocating calls, deriving
 the mutex mapping from the caller and generating invariant preservation
 for arbitrary callbacks.
 
+#### Constructor calls and field reads
+
+```sh
+python3 -B formal/lean/audit/S1/stats_consumer.py --work /tmp/s1-consumer \
+  --checked /tmp/s1-package --constructor-run /tmp/s1-constructors
+```
+
+The [consumer rule](../formal/lean/audit/S1/stats_consumer.md) checked
+1,132 theorem declarations. Its five-function package exercised three
+successful calls and 17 refusals. Among 74 Windows and 213 archived
+bodies the rule recognized one prefix and zero complete consumers.
+Five changed Echo inputs were refused. The first open instruction in
+that prefix is the exclusive loan to the counter update routine.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
