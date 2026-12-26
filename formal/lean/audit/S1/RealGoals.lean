@@ -1,7 +1,7 @@
 import DataGoalRule
 import DataGoalLevel
 import DataLawRoutes
-import DataExampleGoals
+import DataExampleTranscript
 import DataLemmaQuestions
 import DataSpecQuestions
 import DataBytes
@@ -78,6 +78,25 @@ private def body (p : Program) (f : Func) (i : Nat) : Json :=
 private def declaration (kind : String) (name : QName) (rows : Option (List String)) : Json :=
   Json.mkObj [("kind", toJson kind), ("name", toJson s!"{name.modName}::{name.name}"), ("goals", toJson rows)]
 
+private def exampleRows (p : Program) (qs : List (ExampleGoals.Kind × Term)) : List String := Id.run do
+  let mut rows := #[]
+  let mut defined := 0
+  let mut refined := 0
+  let mut outcomes := 0
+  for (kind,t) in qs do
+    let suffix := s!" [] [] {realExampleTerm p t}"
+    match kind with
+    | .specWf =>
+      defined := defined + 1
+      rows := rows.push s!"#d.spec_wf.{defined}{suffix}"
+    | .refinement =>
+      refined := refined + 1
+      rows := rows.push s!"#d.refinement.{refined}{suffix}"
+    | .example =>
+      outcomes := outcomes + 1
+      rows := rows.push s!"#d.example.{outcomes}{suffix}"
+  return rows.toList
+
 private def declarations (p : Program) : List Json :=
   let specs := p.specFns.zipIdx.map fun (s,i) =>
     let rows := (SpecQuestions.goals p i).map fun qs =>
@@ -90,7 +109,7 @@ private def declarations (p : Program) : List Json :=
       (realGoalRows p (LemmaQuestions.asFunc l) gs).map fun row => row.replace "#d.lemma_law." "#d.lemma."
     declaration "lemma" l.name rows
   let examples := p.examples.map fun e =>
-    declaration "example" e.name ((ExampleGoals.questions p e).map (realExampleRows p))
+    declaration "example" e.name ((ExampleGoals.transcript p e).map (exampleRows p))
   specs ++ lemmas ++ examples
 
 def main (files : List String) : IO Unit := do

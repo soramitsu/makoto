@@ -14,7 +14,7 @@ class Comparison(unittest.TestCase):
         self.raw = json.dumps(dict(package="demo", fns=funcs, entry=0)).encode()
         bodies = [{"id": i, "name": "main::" + f["name"]["name"]} for i, f in enumerate(funcs)]
         text = "#s2.assert.1 [x0_a:Int] [(ge v0 i0)] (lt v0 i256)"
-        self.expected = dict(name="demo", entry=0, core="sha256:" + real.sha(b"makoto.core.v1\0" + self.raw),
+        self.expected = dict(name="demo", rules=1, entry=0, core="sha256:" + real.sha(b"makoto.core.v1\0" + self.raw),
                              definitions="defs", prelude="prelude", bodies=bodies, goals=[
                                  dict(id="main::main#s2.assert.1", item="main::main", kind="function",
                                       text=text, goal="first", **{"class": "assert"}),
@@ -103,15 +103,27 @@ class Comparison(unittest.TestCase):
     def test_released_order_includes_non_function_items(self):
         doc = dict(package=dict(name="demo", kind="bin"), codegen=dict(target="aarch64-pc-windows-msvc"),
                    toolchain=dict(ukehi_rules=1, prelude="prelude"), definitions="defs",
-                   core=self.expected["core"], obligations=self.expected["goals"])
+                   core=self.expected["core"], obligations=self.expected["goals"], assumptions=[])
         real.release("demo", self.expected, doc)
         for change in (lambda d: d["obligations"].reverse(), lambda d: d["obligations"].pop(),
                        lambda d: d["obligations"][1].update(goal="different"),
-                       lambda d: d["toolchain"].update(ukehi_rules=2), lambda d: d.update(core="changed")):
+                       lambda d: d["toolchain"].update(ukehi_rules=2), lambda d: d.update(core="changed"),
+                       lambda d: d.update(assumptions=["unchecked"])):
             bad = deepcopy(doc)
             change(bad)
             with self.assertRaises(ValueError):
                 real.release("demo", self.expected, bad)
+
+    def test_services_require_rules_two(self):
+        service = dict(self.expected, name="gate", rules=2)
+        doc = dict(package=dict(name="gate", kind="bin"), codegen=dict(target="x86_64-pc-windows-msvc"),
+                   toolchain=dict(ukehi_rules=2, prelude="prelude"), definitions="defs",
+                   core=service["core"], obligations=service["goals"], assumptions=[])
+        real.release("gate", service, doc)
+        for observed, published in ((1, 2), (2, 1), (1, 1), (2, True)):
+            doc["toolchain"]["ukehi_rules"] = published
+            with self.subTest(observed=observed, published=published), self.assertRaises(ValueError):
+                real.release("gate", dict(service, rules=observed), doc)
 
 
 if __name__ == "__main__":

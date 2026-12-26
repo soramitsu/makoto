@@ -19,6 +19,17 @@ class Reader(unittest.TestCase):
                 package.compare_reader(inputs, change)
 
 
+class Transfer(unittest.TestCase):
+    def test_example_identity_and_order(self):
+        names = ["@example" + str(i) for i in range(1, 5)]
+        core = dict(examples=[dict(name=dict(module="bank", name=n)) for n in names])
+        ids = [f"bank::{n}#d.example.{i}" for n in names for i in (1, 2)]
+        package.transfer_examples(core, ids)
+        for bad in (ids[:-1], ids + ids[:1], ids[::-1], ids[:1] + ids[:7], ids[:7] + ["bank::other#d.example.2"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "different transfer examples"):
+                package.transfer_examples(core, bad)
+
+
 class Binding(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

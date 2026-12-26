@@ -30,7 +30,7 @@ Core emission. This uses the library package, never `examples/norito`.
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
 python3 -B "$audit/real_goals.py" --work /tmp/s1-archive \
   --suite archive --makotoc target/release/makotoc --libraries /tmp/s1-pins \
-  --print-controls --require-all
+  --print-controls --declarations --require-all
 ```
 
 `--suite libraries` selects just SHA-2 and Norito. The default
@@ -45,6 +45,25 @@ python3 -B "$audit/real_goals.py" --work /tmp/s1-windows \
   --suite windows-reader --makotoc target/release/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 ```
+
+For the fifteen release packages, use the `reviewed/<arch>` and
+`provider/<arch>` directories from one Windows qualification. This
+includes the ten console programs, three services and two providers.
+`escape` is a separate reader regression. Use `--suite windows-services`
+for just the five rules v2 programs. The release comparison is a
+measurement and currently reports refusals. Add `--require-all` to
+make those refusals fail the command.
+
+```sh
+python3 -B "$audit/real_goals.py" --work /tmp/s1-releases \
+  --suite windows-release --makotoc target/release/makotoc --print-controls --declarations \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+The driver runs the service preparation code in a fresh directory and
+reproduces the CRLF offsets of the Windows-generated `files/src/main.mkt`.
+The provider inputs are the source packages used by the release driver.
+The comparison reads the Ofuda member of each zip without running a PE.
 
 For a second run, replace `--makotoc ...` and `--libraries ...` with
 `--cores /tmp/s1-archive/inputs` or another directory covering the selected
@@ -61,15 +80,16 @@ trusts the cached objects and skips independent kernel replay.
 * `inputs/` contains the Core, Rust `.ukehi` and `.lean-observation` files.
   Both observers require canonical bytes. The Lean observer uses a
   [proved equivalent packing operation](RealGoals.lean) for larger inputs.
-* The [Rust observer](real_goals.rs) runs production validation, requires
-  empty assumption ledgers and checks identical ordered statement IDs and
-  text under V1 and V2. It uses the same V2 term printer as the generated
+* The [Rust observer](real_goals.rs) runs production validation and requires
+  empty assumption ledgers. It uses V2 for services and providers. For
+  V1 packages it also checks identical ordered statement IDs and text
+  under V1 and V2. It uses the same V2 term printer as the generated
   comparison. The Python driver checks the body inventory in Core order
   and compares obligation IDs, binder spellings and carriers, hypotheses
   and claims in each function's enumeration order.
 * The optional Windows comparison checks a common target and compiler
   build across the packet, package name and kind, rule version, Core,
-  definitions and prelude, and every ordered V1 obligation ID, class and
+  definitions and prelude, and every ordered obligation ID, class and
   goal digest. It does not authenticate the packet, replay evidence from
   the Ofuda or inspect machine code.
 * `report.json` records the matched IDs and counts by class, refused
@@ -80,12 +100,13 @@ trusts the cached objects and skips independent kernel replay.
 * `--declarations` additionally checks the complete ordered inventory
   of [specification functions](DataSpecQuestions.lean),
   [lemma bodies](DataLemmaQuestions.lean) and
-  [contract examples](DataExampleGoals.lean). Each declaration must
+  [contract examples](DataExampleTranscript.lean). Each declaration must
   generate a list, including an empty one when appropriate. The report
   keeps `matched_ids` for executable functions, `declaration_ids` for
-  these declarations and `compared` for their combined count. The flag
-  is intended for the eleven Windows fixtures. Library runs below use
-  the function comparison.
+  these declarations and `compared` for their combined count.
+  Example definedness, refinement and outcome questions use separate
+  ordinals. An excluded outcome still requires every definedness and
+  refinement question.
 * `lemma_laws` records additional conclusions required at executable
   call sites. These have their own IDs and never replace production
   questions. `law_checks` lists those recognized by the proved rules
@@ -108,12 +129,18 @@ trusts the cached objects and skips independent kernel replay.
 | --- | ---: | ---: | ---: |
 | Seven acceptance programs | 35/35 | 192 | 317/317 |
 | Ten Windows programs | 42/42 | 264 | 428/428 |
-| Windows plus reader | 44/44 | 265 | 433/433 |
-| Linked SHA-2 | 25/25 | 395 | 395/661 |
-| Pinned Norito | 153/153 | 2,023 | 2,023/2,810 |
-| Seven programs plus both libraries, functions only | 213/213 | 2,610 | 2,610/3,788 |
+| Ten console programs plus reader | 44/44 | 265 | 433/433 |
+| Rules v2 gate | 3/4 | 2 | 6/8 |
+| Rules v2 files | 1/3 | 1 | 5/16 |
+| Rules v2 echo | 3/16 | 69 | 113/233 |
+| Rules v2 crypto | 1/4 | 0 | 17/43 |
+| Rules v2 TLS | 1/5 | 13 | 33/119 |
+| Fifteen Windows releases | 51/74 | 349 | 602/847 |
+| Linked SHA-2 | 25/25 | 395 | 661/661 |
+| Pinned Norito | 153/153 | 2,023 | 2,810/2,810 |
+| Seven programs plus both libraries | 213/213 | 2,610 | 3,788/3,788 |
 
-The Windows comparison used the x86-64 MSVC packet. It found matching
+The console and reader comparison used the x86-64 MSVC packet. It found matching
 ordered V1 identities for all 433 obligations. The 168 declaration
 questions comprise 108 examples, 40 lemma questions and 20 specification
 questions. The static and call order checks accepted every package.
@@ -121,6 +148,24 @@ The interpretation check succeeded on all eleven Windows programs.
 It remains open for the complete SHA-2 and Norito libraries. All five
 Windows and three Norito call laws matched the derivations. Matching a
 transcript alone proves neither goal validity nor execution safety.
+
+The fifteen release archives matched every ordered identity, including
+those for which Lean refused generation. The five rules v2 packages
+contribute 419 questions. All 89 declaration questions matched, including
+six refinement questions on the private structure behind `echo::Stats`.
+Nine executable bodies matched, with 85 questions. The 23 refused bodies
+account for the remaining 245 questions. One is a closure with zero
+questions, so the body count matters even when the question count agrees.
+All five packages fail the current whole-program static check. Their
+entry observations describe the limits of the Lean fragment. They do
+not predict a failure of the native Windows programs.
+
+The first refused bodies include `main::draw` in `gate` (random bytes),
+`main::files` (file handles and buffer updates), `main::send_all` in
+`echo` (network writes), `main::sign_prefix` in `crypto` (host signing)
+and `main::credential` in `tls` (environment reads). The report lists
+each refused function with its obligation count. It keeps failures of
+the static check in a separate list.
 
 Run the input controls using the proof directory produced by
 [data_package.py](data_package.md). These include all byte values,

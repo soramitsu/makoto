@@ -75,9 +75,9 @@ def calls : Nat → Env → Scope → Spec → Option (List Question)
     let visit := calls n E S
     let many := fun (xs : List Spec) => (xs.mapM visit).map List.flatten
     match e.kind with
-    | .Local _ | .Bound _ | .Int _ | .Bool _ | .Unit | .IntMin _ | .IntMax _ | .SeqEmpty => some []
-    | .Lift a | .Not a | .Neg a | .SeqLen a | .View a => visit a
-    | .Machine _ _ xs | .SeqLit xs => many xs
+    | .Local _ | .Bound _ | .Int _ | .Bool _ | .Unit | .IntMin _ | .IntMax _ | .SeqEmpty | .None => some []
+    | .Lift a | .Not a | .Neg a | .SeqLen a | .View a | .Field a _ | .Repeat a _ | .Some a | .Tag a => visit a
+    | .Machine _ _ xs | .SeqLit xs | .Array xs | .Struct _ xs | .Variant _ _ xs => many xs
     | .SeqIndex a b => many [a,b]
     | .SeqSubrange a b c | .SeqUpdate a b c => many [a,b,c]
     | .Call j args => do
@@ -97,7 +97,17 @@ def calls : Nat → Env → Scope → Spec → Option (List Question)
       let first ← visit a
       return first ++ (← calls n (E.bind x.id (← render p E false a)) S b)
     | .Forall bs a | .Exists bs a => binders n E S bs a
+    | .Match a arms => do
+      let value ← render p E false a
+      return (← visit a) ++ (← casesOf n E S a.ty value [] arms)
     | _ => none
+def casesOf : Nat → Env → Scope → Ty → Term → List Term → List SpecArm → Option (List Question)
+  | 0,_,_,_,_,_,_ => none
+  | _+1,_,_,_,_,_,[] => some []
+  | n+1,E,S,ty,value,before,a::arms => do
+    let test ← armTag p ty value before a.pattern
+    let (F,T) ← openArm p ty value a.pattern E (S.assume [test])
+    return (← calls n F T a.body) ++ (← casesOf n E S ty value (before ++ [test]) arms)
 def binders : Nat → Env → Scope → List Binder → Spec → Option (List Question)
   | 0,_,_,_,_ => none
   | n+1,E,S,[],body => calls n E S body

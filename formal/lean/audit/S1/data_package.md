@@ -62,7 +62,8 @@ writer laws alone cannot admit that package.
 | [Steps](DataPackageCases.lean) | The released ten certificates for `twice` suffice for the two-body package under the existing `Released` premise. Missing or extra rows, missing or spurious evidence and invalid Core are refused. |
 | [Octet](OctetComplete.lean) | The kernel proves package acceptance and correctness from the canonical x86-64 Windows Core. The public boundary function maps 255 to 0 and 256 to 77. The reader is checked for every modeled stream. |
 | [Escape](EscapeComplete.lean) | The kernel decodes the 6,890 Windows Core bytes and proves the single function postcondition directly from the exact XOR assignment equation. The entry has an empty row and still passes every function check. |
-| [Transfer](DataPackageFilesVM.lean) | The evaluator returned success for the x86-64 Windows Core, five bodies and all 20 function certificates. The kernel proves the general implication from success. The concrete success is a measured observation. |
+| [Reader examples](ReaderExamples.lean) | Both reader programs satisfy the executable theorem and every scalar example. Reversing each example's sign fails the check. |
+| [Transfer](DataPackageFilesVM.lean) | The evaluator accepted the x86-64 Windows Core, five bodies, 20 function certificates and eight example questions. The [kernel replay](transfer_kernel.py) constructs a separate proof for this concrete program. |
 
 The octet proof decodes 8,198 bytes of [Core](OctetData.lean), regenerates
 [both questions](OctetAsked.lean) including all hypotheses, checks the
@@ -75,14 +76,29 @@ follow by reflexivity in a disjunction. The checked addition uses the
 byte's range and the failed equality test against 255. These are direct
 [Lean proofs](DataGuarded.lean), independent of the reader's receipt
 files. Each row specifies its proof route. A rejected receipt cannot
-fall back to one of these rules. The six example questions remain separate.
+fall back to one of these rules.
+
+[Scalar.verifyAt](DataScalarExamples.lean) then reads all examples from the
+same decoded program. It checks argument and result ranges, preconditions
+and the declared polarity of each outcome. The proof relates both the
+logical value and truth of every successful evaluation to the existing
+term semantics. Unsupported expressions fail even under negation. This
+route requires empty lemma and specification function lists. The
+[extended example comparison](DataExampleTranscript.lean) separately
+checks question generation for refinements and definedness conditions.
+It grants no additional proof route.
+
+The combined theorems cover all eleven questions of `octet` and all five
+of `escape`. [EscapeExamples](EscapeExamples.lean) also identifies the
+two exact outcomes, refutes six changes and checks missing results.
 
 The transfer observer checks the Core digest, certificate digests, base,
 goal identities and proof status against the supplied Ofuda. It sends one
 row per function to Lean, including the five empty builtin rows. Four
 controls remove, duplicate or damage a certificate or append a byte to
-Core. The eight example claims are identified separately. This observation
-uses the Windows rules v1 archive. It supplies no general rules v2 proof.
+Core. Four more reverse individual example signs. The observer checks
+the eight example receipt identities. Lean proves these claims by
+evaluation of the regenerated terms. These results use rules v1.
 
 ## Reproduce
 
@@ -104,7 +120,18 @@ directory must be new.
 python3 -B "$audit/data_package.py" --work /tmp/s1-windows --jobs 2 \
   --octet "$REVIEWED/octet.zip" --transfer "$REVIEWED/transfer.zip" \
   --core "$CORES/transfer.json" --escape /tmp/s1-windows-comparison/inputs/escape.json
+python3 -B "$audit/transfer_kernel.py" --checked /tmp/s1-windows --work /tmp/s1-transfer \
+  --transfer "$REVIEWED/transfer.zip" --core "$CORES/transfer.json" --jobs 2
 ```
+
+The transfer driver uses the trusted object directory from the previous
+run and checks its source dependencies. Its [probe](TransferProbe.lean)
+proposes matrices and groups repeated calls. Each generated proof must
+establish the exact regenerated questions, serialized evidence and
+checker results using [TransferKernel](TransferKernel.lean). The 20
+receipts yield 33 branches with 26 distinct nonzero checker calls.
+The final module is `TransferComplete.lean` in the new work directory.
+Allow up to 15 GB per parallel process for this step.
 
 For `--escape`, use the canonical Core from the
 [Windows reader comparison](real_goals.md), here shown with its work

@@ -30,10 +30,18 @@ private def spelled (f : Func) (x : Var) : String :=
     | none => "?"
   | .logical i n => s!"b{i}_{n}"
 
+/-- Ukehi encodes synthetic type names and the private carrier of a
+    structure invariant with a leading zero and two digits per UTF-8 byte. -/
+private def typeComponent (name : String) (origin : Option TypeOrigin) : String :=
+  if origin.isNone && !name.startsWith "{fields#" then name else
+    let digit := fun n => Char.ofNat (if n < 10 then 48 + n else 87 + n)
+    String.ofList ('0' :: name.toUTF8.data.toList.flatMap fun b =>
+      [digit (b.toNat / 16),digit (b.toNat % 16)])
+
 private def entity (p : Program) (i : Nat) : String :=
   match p.types[i]? with
-  | some (.Struct d) => s!"{d.name.modName}.{d.name.name}"
-  | some (.Enum d) => s!"{d.name.modName}.{d.name.name}"
+  | some (.Struct d) => s!"{d.name.modName}.{typeComponent d.name.name d.origin}"
+  | some (.Enum d) => s!"{d.name.modName}.{typeComponent d.name.name d.origin}"
   | _ => "?"
 
 private def carrier (p : Program) : Ty → String
@@ -56,7 +64,7 @@ private def constructor (p : Program) (i k : Nat) : String :=
 
 private def helper (p : Program) (i : Nat) (kind tail : String) : String :=
   match p.types[i]? with
-  | some (.Enum d) => s!"MakotoPkg.m_{d.name.modName}.{kind}_{d.name.name}{tail}"
+  | some (.Enum d) => s!"MakotoPkg.m_{d.name.modName}.{kind}_{typeComponent d.name.name d.origin}{tail}"
   | _ => "?"
 
 private def spread (head : String) (xs : List String) : String := s!"({" ".intercalate (head::xs)})"

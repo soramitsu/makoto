@@ -17877,6 +17877,65 @@ require general allocation and failure, tasks, sharing and effects, and a
 rules v2 proof from all generated obligations to correctness of arbitrary
 decoded Core. Ukehi remains trusted at S0.
 
+### All fifteen Windows releases and scalar example proofs (2026-12-26)
+
+The [full Windows comparison](../formal/lean/audit/S1/real_goals.md)
+uses ten console packages under rules v1 and five additional packages
+under rules v2. The unreviewed `escape` reader regression is separate.
+All 847 ordered release identities matched the x86-64 MSVC packet. Lean
+regenerated 349 function questions and all 253 declaration questions.
+
+| Packages | Equal bodies | Questions compared | First open bodies |
+| --- | ---: | ---: | --- |
+| Console | 42/42 | 428/428 | None for generation |
+| Gate | 3/4 | 6/8 | `draw` |
+| Files | 1/3 | 5/16 | `files`, `main` |
+| Echo | 3/16 | 113/233 | `send_all`, `serve_connection`, `parse_port` |
+| Crypto | 1/4 | 17/43 | `vectors`, `sign`, `sign_prefix` |
+| TLS | 1/5 | 33/119 | `credential`, `upgrade`, `serve`, `main` |
+| All fifteen releases | 51/74 | 602/847 | 23 bodies with 245 questions |
+
+The separate archive comparison matched 213/213 bodies and 3,788/3,788
+questions. This includes 317 for the seven acceptance programs, 661 for
+SHA-2 and 2,810 for pinned Norito. The declaration comparison checks
+definedness and refinements even on excluded outcomes. A transcript match
+establishes no proof of validity.
+
+The [scalar example checker](../formal/lean/audit/S1/data_package.md)
+does establish validity for its accepted rows. The kernel proved ordinary
+package correctness and every example of `octet`, `escape` and `transfer`.
+The combined package audit covered 266 modules and 3,595 declarations
+in the selected modules. The concrete transfer replay checked 20
+function receipts, 33 branches, 26 distinct arithmetic calls and eight
+example questions. Its separate audit covered 2,109 declarations.
+
+Use the same frozen source and toolchain as above. Supply the reviewed
+and provider directories for one architecture from one run, and a
+fresh export of the three pinned library trees as above.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-releases --suite windows-release \
+  --makotoc target/release/makotoc --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --print-controls --declarations
+python3 -B "$audit/real_goals.py" --work /tmp/s1-all --suite archive \
+  --makotoc target/release/makotoc --libraries /tmp/s1-pins \
+  --print-controls --declarations --require-all
+python3 -B "$audit/data_package.py" --work /tmp/s1-checked --octet "$REVIEWED/octet.zip" \
+  --transfer "$REVIEWED/transfer.zip" --core /tmp/s1-releases/inputs/transfer.json \
+  --escape /tmp/s1-windows/inputs/escape.json
+python3 -B "$audit/transfer_kernel.py" --checked /tmp/s1-checked --work /tmp/s1-transfer \
+  --transfer "$REVIEWED/transfer.zip" --core /tmp/s1-releases/inputs/transfer.json
+```
+
+The [allocation oracle proof and reproduction](../formal/lean/audit/S1/data_box_oracle.md)
+cover direct `box_try_new` calls at entry followed by a checked one-frame
+continuation. The proof accounts for fresh and retired owners on both
+outcomes. Ten runs and 18 rejection controls passed. This leaves
+allocation inside general control flow, shared memory, task interleavings
+and host operations open, along with the rules v2 theorem for all Core.
+See [S1-04, S1-06 and S1-12](assurance-ledger.md). Windows remains at S0.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

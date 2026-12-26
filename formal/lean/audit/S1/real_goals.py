@@ -16,6 +16,8 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
+from zipfile import ZipFile
 
 import data_goal
 
@@ -23,8 +25,11 @@ import data_goal
 HERE, ROOT = data_goal.HERE, data_goal.ROOT
 ACCEPTANCE = ("mask", "divrem", "search", "transfer", "codec", "fill", "ledger")
 WINDOWS = (*ACCEPTANCE, "octet", "pair", "workspace")
+PROVIDER = ("crypto", "tls")
+SERVICES = ("gate", "files", "echo", *PROVIDER)
 LIBRARIES = ("sha2", "norito")
 SUITES = {"acceptance": ACCEPTANCE, "windows": WINDOWS, "windows-reader": (*WINDOWS, "escape"),
+          "windows-services": SERVICES, "windows-release": (*WINDOWS, *SERVICES),
           "libraries": LIBRARIES, "archive": (*ACCEPTANCE, *LIBRARIES)}
 
 
@@ -59,11 +64,32 @@ def library_pins(directory):
     return expected
 
 
+def service_sources(folder):
+    """Prepare the exact fixtures used for Windows service and provider releases."""
+    scripts = ROOT / "scripts"
+    original = sys.path.copy()
+    try:
+        sys.path.insert(0, str(scripts))
+        setup = runpy.run_path(str(scripts / "check-windows-services.py"))
+        setup["prepare"](folder)
+    finally:
+        sys.path[:] = original
+    # Path.write_text in the Windows recipe writes CRLF just for this
+    # generated body. Its byte offsets are part of the canonical Core.
+    body = folder / "files/src/main.mkt"
+    body.write_text(body.read_text(encoding="utf-8"), encoding="utf-8", newline="\r\n")
+    for name in PROVIDER:
+        shutil.copytree(scripts / "windows-crypto" / name, folder / name,
+                        ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+
+
 def core(name, args):
     if args.cores:
         return (args.cores / (name + ".json")).read_bytes()
     if name in LIBRARIES:
         base = args.libraries.resolve()
+    elif name in SERVICES:
+        base = args.work.resolve() / "services"
     else:
         base = ROOT / "examples" if name in ACCEPTANCE else ROOT / "formal/native/windows/fixtures"
     package = base / name
@@ -86,8 +112,12 @@ def rust(work, paths, jobs, declarations):
     printer = fragment("data_goal.rs", "fn carrier(", "fn check(")
     (examples / "real_goals_printer.inc").write_text(printer, encoding="utf-8")
     flags = ["--declarations"] if declarations else []
+    flags.extend(p for p in paths if p.stem not in SERVICES)
+    if any(p.stem in SERVICES for p in paths):
+        flags.append("--rules-2")
+        flags.extend(p for p in paths if p.stem in SERVICES)
     subprocess.run(["cargo", "run", "-q", "--locked", "--offline", "-j", str(jobs),
-                    "-p", "ukehi", "--example", "real_goals", "--", *flags, *paths],
+                    "-p", "ukehi", "--example", "real_goals", "--", *flags],
                    cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(tree / "target")), check=True)
     inputs = [examples / name for name in ("real_goals.rs", "real_goals_printer.inc")]
     inputs.extend([tree / "Cargo.toml", tree / "Cargo.lock", tree / data_goal.PRELUDE, tree / data_goal.LISTS])
@@ -108,14 +138,13 @@ def lean(work, paths, jobs, cache, declarations):
     printer = ("import DataGoalGen\nopen Makoto.S1 Schema Raw Full Goal\n" +
                fragment("DataGoalVM.lean", "private def spelled ", "private def functions ") +
                "\ndef realGoalRows := shown\n"
-               "def realExampleRows (p : Program) (ts : List Term) : List String := ts.zipIdx.map fun (t,j) =>\n"
-               '  s!"#d.example.{j+1} [] [] {term p [] 100000 [] t}"\n')
+               "def realExampleTerm (p : Program) (t : Term) := term p [] 100000 [] t\n")
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
     modules = {"RealGoalsPrinter": printer, "RealGoals": driver}
     laws = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8")
             for name in ("DataLemmaLaw", "DataLemmaSum", "DataLemmaDigitsMath", "DataLemmaDigitsCore",
                          "DataLemmaDigits", "DataLawRoutes", "DataWorkspaceModel", "DataExampleGoals",
-                         "DataLemmaQuestions", "DataSpecQuestions")}
+                         "DataLemmaQuestions", "DataSpecQuestions", "DataExampleTranscript")}
     sources = data_goal.machine.closure({**data_goal.parents(), **data_goal.sources(), **laws, **modules}, ["RealGoals"])
     if not cache:
         data_goal.machine.replay(tree, sources, jobs)
@@ -140,14 +169,25 @@ def lean(work, paths, jobs, cache, declarations):
     return {name: sha(text.encode()) for name, text in sorted(sources.items())}
 
 
+def released_bytes(name, args):
+    if args.reviewed:
+        folder = args.provider if name in PROVIDER else args.reviewed
+        with ZipFile(folder / (name + ".zip")) as archive:
+            require(archive.namelist().count(name + ".ofuda") == 1, f"{name}: ambiguous or absent Ofuda")
+            return archive.read(name + ".ofuda")
+    directory = args.reader_inputs if name == "escape" else args.windows_inputs
+    return (directory / (name + ".ofuda")).read_bytes()
+
+
 def release(name, expected, doc):
-    """Bind the complete ordered V1 goal inventory, including items outside DataGoalGen."""
+    """Bind the complete ordered inventory, including items outside DataGoalGen."""
     toolchain = doc["toolchain"]
     require(doc["package"]["name"] == name and doc["package"]["kind"] == "bin" and
             doc["codegen"]["target"] in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc") and
             doc["core"] == expected["core"] and doc["definitions"] == expected["definitions"] and
             toolchain["prelude"] == expected["prelude"] and type(toolchain["ukehi_rules"]) is int and
-            toolchain["ukehi_rules"] == 1,
+            toolchain["ukehi_rules"] == expected["rules"] == (2 if name in SERVICES else 1)
+            and doc["assumptions"] == [],
             f"{name}: different Ofuda identity or rule version")
 
     def pairs(rows):
@@ -183,6 +223,8 @@ def compare_declarations(name, program, expected, actual):
 def compare(name, raw, expected, actual, declarations=False):
     program = json.loads(raw, object_pairs_hook=unique)
     digest = "sha256:" + sha(b"makoto.core.v1\0" + raw)
+    require(type(expected["rules"]) is int and expected["rules"] == (2 if name in SERVICES else 1),
+            f"{name}: wrong enumeration rules")
     require(name == program["package"] == actual["name"] == expected["name"] and
             digest == expected["core"] and program["entry"] == actual["entry"] == expected["entry"],
             f"{name}: inconsistent Core or entry")
@@ -241,7 +283,7 @@ def compare(name, raw, expected, actual, declarations=False):
     classes = {row["id"]: row["class"] for row in expected["goals"]}
     side = compare_declarations(name, program, expected, actual) if declarations else []
     require(not declarations or len(side) == sum(others.values()), f"{name}: incomplete declaration accounting")
-    return dict(core=digest, bodies=len(bodies), equal=len(bodies)-len(refused), matched=len(matched),
+    return dict(core=digest, rules=expected["rules"], bodies=len(bodies), equal=len(bodies)-len(refused), matched=len(matched),
                 declaration_ids=side, compared=len(matched) + len(side),
                 matched_ids=matched, by_class=dict(Counter(classes[key] for key in matched)),
                 refused=refused, other=dict(others), total=len(seen), static_refused=static,
@@ -297,6 +339,8 @@ def main():
     parser.add_argument("--libraries", type=Path, help="pinned checkout.py --export-release norito directory")
     parser.add_argument("--windows-inputs", type=Path, help="also compare ordered Windows Ofuda identities")
     parser.add_argument("--reader-inputs", type=Path, help="separate escape Ofuda for windows-reader")
+    parser.add_argument("--reviewed", type=Path, help="directory of reviewed Windows release zips for one target")
+    parser.add_argument("--provider", type=Path, help="directory of Windows provider zips for the same target")
     parser.add_argument("--lean-cache", type=Path, action="append", default=[], help="trusted olean tree, overlay first")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--require-all", action="store_true", help="fail if any body was refused by goals")
@@ -311,7 +355,10 @@ def main():
     libraries = args.suite in ("libraries", "archive")
     if bool(args.libraries) != bool(libraries and args.makotoc):
         parser.error("use --libraries only and always for fresh emission of the library suites")
-    if args.windows_inputs and libraries:
+    services = args.suite in ("windows-services", "windows-release")
+    if bool(args.reviewed) != bool(args.provider) or (args.reviewed and not services):
+        parser.error("use --reviewed and --provider together for windows-services or windows-release")
+    if args.windows_inputs and (libraries or services):
         parser.error("--windows-inputs requires a console suite")
     if args.print_controls and "transfer" not in SUITES[args.suite]:
         parser.error("--print-controls requires transfer")
@@ -321,6 +368,8 @@ def main():
     files = work / "inputs"
     files.mkdir()
     paths = {name: files / (name + ".json") for name in SUITES[args.suite]}
+    if services and args.makotoc:
+        service_sources(work / "services")
     for name, path in paths.items():
         path.write_bytes(core(name, args))
     if args.libraries:
@@ -334,9 +383,8 @@ def main():
         expected = read(path.with_suffix(".ukehi"))
         actual = read(Path(str(path) + ".lean-observation"))
         row = packages[name] = compare(name, path.read_bytes(), expected, actual, args.declarations)
-        if args.windows_inputs:
-            directory = args.reader_inputs if name == "escape" else args.windows_inputs
-            ofuda = (directory / (name + ".ofuda")).read_bytes()
+        if args.windows_inputs or args.reviewed:
+            ofuda = released_bytes(name, args)
             doc = json.loads(ofuda, object_pairs_hook=unique)
             release(name, expected, doc)
             identity = dict(target=doc["codegen"]["target"], build=doc["toolchain"]["build"])
