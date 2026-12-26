@@ -346,6 +346,17 @@ comparison below.
   that a typed store has a hole at that coordinate. [Kernel controls](DataGhostCases.lean)
   check both element widths used by the fixtures and reject malformed
   destinations, read attempts and missing bindings.
+* A ghost `If` can guard a single assertion with an empty else arm.
+  [The generator](DataGoalGen.lean) checks the guard's definedness at
+  the outer site. It checks the assertion's definedness and truth at
+  the inner site with the guard among the hypotheses. The join keeps
+  the original variables and adds `C ∨ ¬C` and `C → A` for guard `C`
+  and assertion `A`. [The step proof](DataGoalFlow.lean) derives this
+  implication from the inner obligation. Its `UnguardedFact` control
+  fails if the join unconditionally assumes `A`.
+  [The kernel cases](DataGhostCases.lean) distinguish a reachable false
+  assertion from an unreachable one. They reject an assumption, extra
+  statements and a nonempty else arm.
 * A ghost `LemmaCall` in an executable body requires a lemma with a body.
   The generator checks argument definedness and raises the preconditions.
   Before adding the conclusions to the facts, it raises each one as a

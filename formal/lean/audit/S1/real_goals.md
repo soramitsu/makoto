@@ -132,10 +132,10 @@ trusts the cached objects and skips independent kernel replay.
 | Ten console programs plus reader | 44/44 | 265 | 433/433 |
 | Rules v2 gate | 3/4 | 2 | 6/8 |
 | Rules v2 files | 1/3 | 1 | 5/16 |
-| Rules v2 echo | 3/16 | 69 | 113/233 |
+| Rules v2 echo | 4/16 | 109 | 153/233 |
 | Rules v2 crypto | 1/4 | 0 | 17/43 |
 | Rules v2 TLS | 1/5 | 13 | 33/119 |
-| Fifteen Windows releases | 51/74 | 349 | 602/847 |
+| Fifteen Windows releases | 52/74 | 389 | 642/847 |
 | Linked SHA-2 | 25/25 | 395 | 661/661 |
 | Pinned Norito | 153/153 | 2,023 | 2,810/2,810 |
 | Seven programs plus both libraries | 213/213 | 2,610 | 3,788/3,788 |
@@ -153,8 +153,8 @@ The fifteen release archives matched every ordered identity, including
 those for which Lean refused generation. The five rules v2 packages
 contribute 419 questions. All 89 declaration questions matched, including
 six refinement questions on the private structure behind `echo::Stats`.
-Nine executable bodies matched, with 85 questions. The 23 refused bodies
-account for the remaining 245 questions. One is a closure with zero
+Ten executable bodies matched, with 125 questions. The 22 refused bodies
+account for the remaining 205 questions. One is a closure with zero
 questions, so the body count matters even when the question count agrees.
 All five packages fail the current whole-program static check. Their
 entry observations describe the limits of the Lean fragment. They do
@@ -165,7 +165,9 @@ The first refused bodies include `main::draw` in `gate` (random bytes),
 `echo` (network writes), `main::sign_prefix` in `crypto` (host signing)
 and `main::credential` in `tls` (environment reads). The report lists
 each refused function with its obligation count. It keeps failures of
-the static check in a separate list.
+the static check in a separate list. The guarded assertion at site 28
+of `echo::parse_port` accounts for the change from 602 to 642 questions.
+Its two test callers still require borrowed byte-array constants.
 
 Run the input controls using the proof directory produced by
 [data_package.py](data_package.md). These include all byte values,

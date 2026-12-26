@@ -738,6 +738,17 @@ def simple (site n : Nat) (vers : List Nat) (σ : Sym) : StmtKind → Option Out
     let (checks,facts) ← instantiateLemma p (σ.withGhosts f entry) σ site i args
     return ⟨some {σ with facts := σ.facts ++ facts},[],
             checks ++ facts.map (σ.raise site .lemmaLaw),0,vers⟩
+  | .Ghost (.If cond yes no) => do
+    let (atSite,prop) ← Static.assertion yes no
+    let env := σ.withGhosts f entry
+    let guardDs ← defined p env σ.scope cond
+    let test ← render p env true cond
+    let branch := σ.assume test
+    let ds ← defined p env branch.scope prop
+    let goal ← render p env true prop
+    let joined := (σ.assume (.bin .or test test.not)).assume (test.imp goal)
+    return ⟨some joined,[],σ.duties (some site) guardDs ++ branch.duties (some atSite) ds ++
+      [branch.raise atSite .assertion goal],0,vers⟩
   | .Ghost (.Assert c _) => do
     let ds ← defined p (σ.withGhosts f entry) σ.scope c
     let t ← render p (σ.withGhosts f entry) true c

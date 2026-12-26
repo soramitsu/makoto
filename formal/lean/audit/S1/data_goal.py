@@ -137,6 +137,7 @@ PROOFS = {
                     STACK,"correct"),
     "NoRequires": (STACK,"(pre : Requires p f args)\n    (input : Calls.Oracle := Calls.noInput) :\n    Ends (Promises p f args)",
                    "\n    (input : Calls.Oracle := Calls.noInput) :\n    Ends (Promises p f args)",STACK,"safeCalls"),
+    "UnguardedFact": (GEN,".assume (test.imp goal)",".assume goal",FLOW,"simples"),
     "AssumedLemma": (GEN,"checks ++ facts.map (σ.raise site .lemmaLaw)","checks",FLOW,"simples"),
     "FarSum": (CALLS,"bounds,[adds \"2\"]","bounds,[adds \"3\"]",CALLS,"twiceValid"),
     "RisingMeasure": (CALLS,"none,[var 0],[],some downCode","none,[arith .Sub (math (.Int \"0\")) (var 0)],[],some downCode",CALLS,"downValid"),

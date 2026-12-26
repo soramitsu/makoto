@@ -392,6 +392,23 @@ theorem simples {i : StmtKind} (ok : simple p f entry site c vers σ i = some o)
         rcases List.mem_append.mp ht with prior | fresh
         · exact h.facts _ prior
         · exact claim (List.mem_append_right _ (List.mem_map_of_mem (f := σ.raise site .lemmaLaw) fresh)) (by simp)
+    case If cond yes no =>
+      simp only [simple,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+      obtain ⟨⟨j,prop⟩,_,guardDs,_,test,_,ds,_,goal,_,rfl⟩ := ok
+      have split : (Term.bin .or test test.not).holds p ρ := by
+        rw [Term.holdsOr,Term.holdsNot]
+        exact Classical.em _
+      have guarded : (test.imp goal).holds p ρ := by
+        rw [Term.imp,Term.holdsImp]
+        intro yes
+        have branch := h.learn yes
+        exact good ((σ.assume test).raise j .assertion goal)
+          (List.mem_append_right _ (.head _)) (.inr (by simp [Sym.raise])) ρ branch.fine branch.facts
+      refine ⟨fun e bad real => ?_,fun d ran shape => ?_⟩
+      · simp only [Calls.inside,Full.perform,reduceCtorEq] at bad
+      · simp only [Calls.inside,Full.perform,Except.ok.injEq] at ran
+        subst ran
+        exact ⟨rfl,rfl,rfl,_,ρ,rfl,.refl,(h.learn split).learn guarded⟩
     case Assert =>
       simp only [simple,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
       obtain ⟨ds,_,t,_,rfl⟩ := ok

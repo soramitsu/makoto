@@ -17936,6 +17936,25 @@ allocation inside general control flow, shared memory, task interleavings
 and host operations open, along with the rules v2 theorem for all Core.
 See [S1-04, S1-06 and S1-12](assurance-ledger.md). Windows remains at S0.
 
+### A guarded assertion in the Windows echo service (2026-12-26)
+
+Repeat the `windows-release` and `archive` commands above. The new
+[guarded assertion rule](../formal/lean/audit/S1/data_goal.md#the-fragment)
+admits `echo::parse_port` with 40 obligations. Of these, the assertion
+at site 29 has two definedness conditions and one claim. They all use
+the guard at site 28. Only the implication may carry the assertion out
+of that branch. The kernel rejects a version that assumes the conclusion
+unconditionally. A reachable false assertion remains an invalid goal.
+
+The fifteen releases now match **52/74 bodies and 642/847 questions**.
+The change adds exactly the 40 IDs of `echo::parse_port` and preserves
+every earlier match and release digest. The 253 declaration questions
+are unchanged. The five services and providers still have 22 refused
+bodies with 205 questions. The two port test callers require
+`Arg::Const` loans of byte arrays. Other open families include host calls,
+refinements, sharing and task execution. The separate console plus reader
+run remains at 44/44 bodies and 433/433 questions.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

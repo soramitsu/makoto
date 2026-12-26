@@ -314,6 +314,10 @@ def snapshotView (dst : Nat) (value : Spec) : Option (Nat × Ty) := do
   return (src,t)
 
 /-- Statements with one normal successor. -/
+def assertion : List GhostStmt → List GhostStmt → Option (Nat × Spec)
+  | [⟨.Assert c _,site,_⟩],[] => some (site,c)
+  | _,_ => none
+
 def atomic (st : St) : StmtKind → Option St
   | .Let dst rv => do
     let d ← f.locals[dst]?
@@ -350,6 +354,7 @@ def atomic (st : St) : StmtKind → Option St
   | .Ghost (.Let dst value) =>
     if (snapshotView f dst value).any fun (src,_) => st.ready ⟨src,[]⟩ && !st.may dst then some st else none
   | .Ghost (.Assert ..) | .Ghost (.LemmaCall ..) => some st
+  | .Ghost (.If _ yes no) => if (assertion yes no).isSome then some st else none
   | _ => none
 
 /-- Payload fields enter their binders. A linear field needs a binder. -/

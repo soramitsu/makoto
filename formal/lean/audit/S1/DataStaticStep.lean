@@ -300,8 +300,8 @@ theorem atomicOk {k : StmtKind} (m : Models p f st s) (ok : atomic p f st k = so
     · exact refused' (by simpa using inside) (by simp [Named])
   case Ghost g =>
     cases g <;> simp only [Option.some.injEq,reduceCtorEq] at ok
-    case Let => split at ok <;> simp only [Option.some.injEq,reduceCtorEq] at ok
-                subst ok; exact ⟨rfl,rfl,m⟩
+    case Let | If => split at ok <;> simp only [Option.some.injEq,reduceCtorEq] at ok
+                     subst ok; exact ⟨rfl,rfl,m⟩
     all_goals subst ok; exact ⟨rfl,rfl,m⟩
   case VariantCheck q k =>
     obtain ⟨t,types,n,known,_,⟨safe,low⟩,rfl⟩ := ok

@@ -63,6 +63,41 @@ theorem erased :
     slotKinds 1 [src .U64,{dst .U64 with ty := .Int .U64}] = false := by
   exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
+private def truth (b : Bool) : Spec := ⟨.Bool b,.Bool,span⟩
+private def checkFalse : GhostStmt := ⟨.Assert (truth false) .Auto,7,span⟩
+private def branch (b : Bool) (xs ys : List GhostStmt) : StmtKind := .Ghost (.If (truth b) xs ys)
+private def make (b : Bool) (xs ys : List GhostStmt) :=
+  simple p (fn .U8) [] 6 0 [] ⟨[],[],[]⟩ (branch b xs ys)
+private def obligation (b : Bool) : Obligation :=
+  ⟨some 7,.assertion,[],[.prop b],.prop false⟩
+
+/-- The then arm is checked at its own site under the guard. Only the
+    implication survives the join, even when the guard is false. -/
+theorem guarded (b : Bool) :
+    (make b [checkFalse] []).map Out.goals = some [obligation b] ∧
+    ((make b [checkFalse] []).bind Out.next).map Sym.facts =
+      some [.bin .or (.prop b) (.not (.prop b)),.bin .imp (.prop b) (.prop false)] := by
+  cases b <;> exact ⟨rfl,rfl⟩
+
+theorem reachable [Meaning] : (obligation false).Valid p ∧ ¬(obligation true).Valid p := by
+  constructor
+  · intro ρ _ hs
+    exact hs _ (.head _)
+  · intro ok
+    have wrong := ok (fun _ => .unit) (by simp [obligation]) (by simp [obligation])
+    simp [obligation] at wrong
+
+theorem refuseBranches :
+    make false [] [] = none ∧ make false [checkFalse] [checkFalse] = none ∧
+    make true [checkFalse,checkFalse] [] = none ∧
+    make true [⟨.Assume (truth false),7,span⟩] [] = none ∧
+    Static.atomic p (fn .U8) (Static.begin (fn .U8)) (branch true [checkFalse] [checkFalse]) = none := by
+  exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+
+#print axioms guarded
+#print axioms reachable
+#print axioms refuseBranches
+
 #print axioms snapshots
 #print axioms missing
 #print axioms refuse
