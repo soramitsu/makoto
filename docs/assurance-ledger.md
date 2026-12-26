@@ -1,0 +1,619 @@
+# Proof-obligation ledger
+
+<!-- Generated from formal/ledger/ledger.toml by formal/ledger/ledger.py. -->
+
+This ledger lists the proof obligations between the current S0 toolchain and
+the later assurance stages of the [charter](../kotowari/00-charter.md). An
+entry marked proved is a theorem about the stated model. It does not raise the
+stage of a release. Both profiles remain at S0 and `verified_codegen` remains
+unsatisfiable.
+
+The recorded results were measured on the assurance sources based on `75826d8b`,
+before they were merged with master at `5b436b4d` and with the goal scope checks
+at `86823e5f`. Unless an entry says otherwise, they have not been measured again on
+the merged sources. The drivers compare source digests, so on the merged sources
+`--archive` reports `different sources` until the results are measured again.
+`assurance_packet.py` also checks a packet only against the sources it was made
+from and refuses later ones.
+
+Run `python3.12 -B formal/ledger/ledger.py --write` after editing the source
+file. The [task list](native-proof-tasks.md) holds the history and measured
+coverage.
+
+| Status | Meaning | Entries |
+| --- | --- | ---: |
+| proved | Proved for all inputs in the stated model | 7 |
+| conditional | Proved under premises that are still open | 8 |
+| refuted | Shown false or unsatisfiable, with a replacement named | 2 |
+| tested | Checked on finitely many executions | 10 |
+| trusted | Assumed | 2 |
+| open | No proof or complete check yet | 10 |
+| external | Needs hardware, objects, software or people outside this checkout | 2 |
+
+## ARM64 correspondence
+
+### ARM-01 A deterministic build cannot equal unrestricted Sail
+
+**Status:** refuted
+
+**Proof:** [no_single_result](../formal/native/reconciliation/SemanticsChoices.lean), [all_registers](../formal/native/reconciliation/SemanticsChoices.lean)
+
+**Evidence:** Word `0xc87f0441` (LDXP with equal destinations) reaches PC 0x200 under UNDEF and PC 4 under NOP. The replacement goals are ARM-04 and equality under a shared resolution of choices.
+
+**Negative controls:** A distinct-destination LDXP agrees on both builds.
+
+**Reproduce:** [semantics_choices.md](../formal/native/reconciliation/semantics_choices.md)
+
+### ARM-02 Ordered decoder and wrapper composition
+
+**Status:** conditional
+
+**Proof:** [steps](../formal/native/reconciliation/SemanticsLink.lean), [projected](../formal/native/reconciliation/SemanticsLink.lean)
+
+**Assumes:** `SemanticsLink.Laws`: state loading, clear entry, body refinement, cleanup, and existence of a checked path for each unchecked return.
+
+**Remaining:** Realize the laws from the LLVM text. Superseded as the main route by ARM-04.
+
+**Evidence:** All 19 groups, 3,939 clauses, 11,235 call sites and 2,573 targets connect.
+
+**Negative controls:** 12 false claims about symbols, risks, modes and paths.
+
+**Reproduce:** [semantics_link.md](../formal/native/reconciliation/semantics_link.md)
+
+### ARM-03 Exact readback from a fixed byte layout
+
+**Status:** refuted
+
+**Proof:** [storage_empty](../formal/native/reconciliation/SemanticsFinite.lean), [obligations_empty](../formal/native/reconciliation/SemanticsFinite.lean)
+
+**Source:** [Storage](../formal/native/reconciliation/SemanticsABI.lean), [Obligations](../formal/native/reconciliation/SemanticsReached.lean)
+
+**Evidence:** `Storage` has no instance once a state exists, because an input contains an unbounded depth. `Obligations` fails for every model that reaches an injective sequence of inputs. Results that assume `Storage` say nothing about a real image. The replacement is ARM-04.
+
+**Negative controls:** Two changed definitions fail in `code_injective` and `readback_bounded`.
+
+**Reproduce:** [semantics_threaded.md](../formal/native/reconciliation/semantics_threaded.md)
+
+### ARM-04 Every C behavior is permitted by unrestricted Sail, with one persistent heap
+
+**Status:** conditional
+
+**Proof:** [refinement](../formal/native/reconciliation/SemanticsThreaded.lean), [prefixes](../formal/native/reconciliation/SemanticsThreaded.lean), [infinite](../formal/native/reconciliation/SemanticsThreaded.lean), [progress](../formal/native/reconciliation/SemanticsThreaded.lean), [instance_runs](../formal/native/reconciliation/SemanticsInstances.lean)
+
+**Source:** [Duties](../formal/native/reconciliation/SemanticsThreaded.lean)
+
+**Assumes:** `Duties` for the compiled C: early checks, bodies, destructors, exception flag, close, leaves and external wrapper primitives.
+
+**Remaining:** ARM-06, ARM-08 and ARM-12. The instance that shows consistency is an abstract mirror, not compiled code.
+
+**Negative controls:** 21 changed definitions or statements and 4 changed compiled functions fail at named theorems.
+
+**Reproduce:** [semantics_threaded.md](../formal/native/reconciliation/semantics_threaded.md)
+
+### ARM-05 Body duty for five scalar targets from their LLVM text
+
+**Status:** proved
+
+**Proof:** [body](../formal/native/reconciliation/SemanticsBodyDuty.lean), [threaded](../formal/native/reconciliation/SemanticsBodyDuty.lean), [cfinv](../formal/native/reconciliation/SemanticsBodies.lean), [axflag](../formal/native/reconciliation/SemanticsBodies.lean), [xaflag](../formal/native/reconciliation/SemanticsBodies.lean), [setpan](../formal/native/reconciliation/SemanticsBodies.lean), [sevl](../formal/native/reconciliation/SemanticsBodies.lean)
+
+**Depends on:** ARM-09
+
+**Assumes:** The LLVM reader and semantics, the transcription of five Sail clauses, and 256 free aligned stack bytes for a guaranteed return.
+
+**Evidence:** All register states, heaps, link addresses and stack placements. Eight of 3,909 decoders reach these targets.
+
+**Negative controls:** 10 malformed inputs, 9 changed bodies and 9 changed statements.
+
+**Reproduce:** [semantics_bodies.md](../formal/native/reconciliation/semantics_bodies.md)
+
+### ARM-06 Body duty for the other 2,568 targets
+
+**Status:** open
+
+**Source:** [Duties](../formal/native/reconciliation/SemanticsThreaded.lean)
+
+**Depends on:** ARM-08
+
+**Remaining:** 2,566 targets reach GMP, one reaches string allocation and DMB loses its barrier event in the generated C. Struct copies, memory, loops and exceptions also need rules in the LLVM semantics.
+
+### ARM-07 Three complete SEVL decoders from their LLVM text
+
+**Status:** proved
+
+**Proof:** [follows](../formal/native/reconciliation/SemanticsDecoder.lean), [duty](../formal/native/reconciliation/SemanticsDecoder.lean), [decision](../formal/native/reconciliation/SemanticsDecoder.lean), [passed_seven](../formal/native/reconciliation/SemanticsCondition.lean)
+
+**Depends on:** ARM-05, ARM-09
+
+**Assumes:** The LLVM reader and semantics, the operand given by the caller, flags in the Sail environment that equal those in the heap, and 640 free aligned stack bytes for a guaranteed return.
+
+**Evidence:** All instruction words, register states, heaps, link addresses and stack placements. A failed Sail assertion is a process stop in both.
+
+**Negative controls:** 6 changed statements and 4 changed compiled functions. 2,344 native states agree with the interpreter, 144 of them stops.
+
+**Reproduce:** [semantics_bodies.md](../formal/native/reconciliation/semantics_bodies.md)
+
+### ARM-13 Five complete flag and PAN decoders from their LLVM text
+
+**Status:** conditional
+
+**Proof:** [follows](../formal/native/reconciliation/SemanticsFlagDecoder.lean), [duty](../formal/native/reconciliation/SemanticsFlagDecoder.lean), [again](../formal/native/reconciliation/SemanticsFlagDecoder.lean), [instances](../formal/native/reconciliation/SemanticsFlagDecoder.lean), [simulation](../formal/native/reconciliation/SemanticsFlagSimulation.lean)
+
+**Depends on:** ARM-05, ARM-08, ARM-09
+
+**Assumes:** `Lawful`: three GMP functions convert machine integers as documented. `Linked`: the linker keeps objects apart. `Boots` and `Shows`: the feature vector and the exception objects are initialized. `Passes` for SETPAN: the caller hands over the PAN bit. `Answers` for SETPAN T1: the environment gives the computed result of InITBlock. `instances` satisfies all of them together.
+
+**Remaining:** Prove the start of the generated model and the caller that supplies the operand. Prove or replace the three GMP contracts. Compare the environment of InITBlock with the pinned Sail path.
+
+**Evidence:** All instruction words, register states, heaps and placements, from the LLVM entry of CFINV, AXFLAG, XAFLAG and both encodings of SETPAN to the LLVM return, with Sail exceptions, their heap strings and the GMP calls. The only other stops are a refused stack slot, a refused heap object and a failed allocation inside GMP.
+
+**Negative controls:** 17 changed definitions or statements and 10 changed compiled functions fail at named theorems. The reader refuses 11 changed lines. The compiled decoders with the real GMP agree with the interpreter on 668 states.
+
+**Reproduce:** [semantics_flags.md](../formal/native/reconciliation/semantics_flags.md)
+
+```sh
+python3.12 -OBS formal/native/reconciliation/assurance_packet.py PACKET
+```
+
+### ARM-12 Dispatch, early checks, destructors, exception flag and return for the other decoders
+
+**Status:** open
+
+**Source:** [Duties](../formal/native/reconciliation/SemanticsThreaded.lean)
+
+**Depends on:** ARM-08
+
+**Remaining:** The other 3,901 decoders, and the code that selects a decoder from a fetched word. With contracts for 15 more library functions, among them GMP addition, comparison and bit tests, every library call of 69 decoders would have a meaning. The LLVM reader must also accept more instructions, and loops need invariants.
+
+### ARM-08 Runtime primitives and GMP contracts
+
+**Status:** conditional
+
+**Proof:** [updateCorrect](../formal/native/reconciliation/RuntimeRepairFixed.lean), [appendSSCorrect](../formal/native/reconciliation/RuntimeRepairFixed.lean), [emptyNotWrong](../formal/native/reconciliation/RuntimeRepairDefects.lean), [undefinedPositive](../formal/native/reconciliation/RuntimeRepairDefects.lean)
+
+**Assumes:** Contracts of 19 GMP functions, stated as definitions. Reading each C body as its Lean definition. LP64 and successful allocation.
+
+**Remaining:** Reachable operands meet each precondition by observation, not by proof. GMP integer arithmetic and comparison, reals, strings and the static vector functions of the generated file have no contract. The alias condition of eight helpers rests on a lexical scan of 7,748 calls.
+
+**Evidence:** Every bitvector helper that the model calls is proved for all widths below 2^64 and all operands that meet its precondition, except creation, destruction and printing. The repaired update_fbits repeats all 13 recorded execution sets with identical output. None of about 1.5 billion counted calls separates the original body from the repaired one. The repaired runtime is a candidate with its own hashes. The qualified runtime is unchanged.
+
+**Negative controls:** 32 changed definitions, results and preconditions, 16 false claims, seven wrong runtime bodies and eight altered archives.
+
+**Reproduce:** [runtime_repair.md](../formal/native/reconciliation/runtime_repair.md), [runtime_replay.md](../formal/native/reconciliation/runtime_replay.md)
+
+```sh
+python3.12 -OBS formal/native/reconciliation/runtime_replay_packet.py --evidence EVIDENCE --archive target/services-02/runtime-replay-20261222
+```
+
+### ARM-09 LLVM reader, optimizer, ARM64 backend, linker and loader
+
+**Status:** trusted
+
+**Assumes:** The printed module recompiles to the identical object, which shows reproducibility and does not verify the compiler.
+
+### ARM-10 Direct execution of every target
+
+**Status:** tested
+
+**Remaining:** Universal statements for the same functions (ARM-06). 47 functions only exited exceptionally.
+
+**Evidence:** 2,573 targets, 5,146 calls and 341 two-call programs.
+
+**Negative controls:** Listed in the linked guide.
+
+**Reproduce:** [closure_state.md](../formal/native/reconciliation/closure_state.md)
+
+## S1 foundational semantics
+
+### S1-01 Invariant rule for arbitrary decoded control
+
+**Status:** proved
+
+**Proof:** [sound](../formal/lean/audit/S1/DataRelations.lean), [complete](../formal/lean/audit/S1/DataRelations.lean), [total](../formal/lean/audit/S1/DataRelations.lean)
+
+**Evidence:** Necessary and sufficient for safety under any response relation. The rule and the invariant are inputs.
+
+**Negative controls:** Three rejected changes.
+
+**Reproduce:** [DATA-INVARIANTS.md](../formal/lean/audit/S1/DATA-INVARIANTS.md)
+
+### S1-02 Every value operation that stays in one frame
+
+**Status:** proved
+
+**Proof:** [sound](../formal/lean/audit/S1/DataFullRun.lean), [reached](../formal/lean/audit/S1/DataFullRun.lean), [refused](../formal/lean/audit/S1/DataFullRun.lean), [lawful](../formal/lean/audit/S1/DataFullConserve.lean), [entryAgrees](../formal/lean/audit/S1/DataFullAgree.lean)
+
+**Depends on:** S1-01
+
+**Evidence:** All operators, casts, enums, Option and Switch for arbitrary operands and widths. Exact fault conditions. Box identities conserved at every reached store, also when a run is rejected. 37,756 runs of 72 programs matched the Rust interpreter, which is a test.
+
+**Negative controls:** 21 changed definitions, 6 changed interpreters and one changed program.
+
+**Reproduce:** [data_full.md](../formal/lean/audit/S1/data_full.md)
+
+```sh
+python3.12 -B formal/lean/audit/S1/data_full.py --archive target/services-02/data-full-20261223
+```
+
+### S1-03 Programs that the Lean checker accepts never reach an invalid store
+
+**Status:** proved
+
+**Proof:** [neverInvalid](../formal/lean/audit/S1/DataStaticRun.lean), [progress](../formal/lean/audit/S1/DataStaticRun.lean), [outcome](../formal/lean/audit/S1/DataStaticRun.lean), [fromBytes](../formal/lean/audit/S1/DataStaticRun.lean), [statement](../formal/lean/audit/S1/DataStaticFlow.lean)
+
+**Source:** [accepts](../formal/lean/audit/S1/DataStaticCheck.lean)
+
+**Depends on:** S1-02
+
+**Remaining:** Calls, loans, slices and Vec have their own entry (S1-10). Shared, ghost state, tasks and host effects are open (S1-04). A program with one such form is refused as a whole. The theorem is about the Lean checker, not the Rust validator (S1-08).
+
+**Evidence:** For every complete program of the one-frame fragment, all admissible arguments and every step budget. A run returns a complete value of the declared type, or stops with one of six named faults or the budget. No premise mentions reached stores.
+
+**Negative controls:** 33 changed definitions of the checker or its proof, five changed validators and three changed observations.
+
+**Reproduce:** [data_static.md](../formal/lean/audit/S1/data_static.md)
+
+```sh
+python3.12 -B formal/lean/audit/S1/data_static.py --archive target/services-02/data-static-20261223
+```
+
+### S1-10 Programs with calls, loans, slices and Vec never reach an invalid store
+
+**Status:** conditional
+
+**Proof:** [placesFromBytesAt](../formal/lean/audit/S1/DataCallBytes.lean), [sureFromBytesAt](../formal/lean/audit/S1/DataCallBytes.lean), [valuesFromBytesAt](../formal/lean/audit/S1/DataCallBytes.lean), [neverInvalid](../formal/lean/audit/S1/DataCallSafe.lean), [published](../formal/lean/audit/S1/DataCallAsk.lean)
+
+**Source:** [accepts](../formal/lean/audit/S1/DataCallCheck.lean), [serve](../formal/lean/audit/S1/DataCallFrame.lean)
+
+**Depends on:** S1-02, S1-03
+
+**Assumes:** The Lean checker accepts the program, and the decoder reads its bytes with some amount of fuel. `Sound` holds at every call that the run reaches: two loans of one array do not meet, and the precondition of a heap operation holds. `published` derives that precondition from the clauses of the published record of an operation. Six operations have no record, and Ukehi refuses programs with them. In tests the comparisons of loans are the `disjoint` goals of Ukehi. That a valid goal implies the premise in the reached store is not proved. `sureFromBytesAt` and `valuesFromBytesAt` do not need `Sound`, for programs whose calls raise no such question.
+
+**Remaining:** The step from valid goals to the premise (S1-06), termination, and everything in S1-04. How much decoder fuel a package needs. The theorem is about the Lean checker, not the Rust validator (S1-08).
+
+**Evidence:** For every budget and all admissible arguments, also borrowed ones, the run from package bytes returns complete values, with every box once, or stops with one of six named faults or with `limit`, which means that depth, steps or the fuel of the Lean evaluator ran out.
+
+**Negative controls:** 49 changed definitions and statements, and changed validators, goals and observations in each guide.
+
+**Reproduce:** [data_call.md](../formal/lean/audit/S1/data_call.md), [data_loan.md](../formal/lean/audit/S1/data_loan.md), [data_slice.md](../formal/lean/audit/S1/data_slice.md), [data_vec.md](../formal/lean/audit/S1/data_vec.md)
+
+```sh
+python3.12 -B formal/lean/audit/S1/data_vec.py --archive target/services-02/data-vec-20261223
+```
+
+### S1-08 The Rust validator accepts no program that can reach an invalid store
+
+**Status:** tested
+
+**Source:** [may_contain](../crates/makoto-validate/src/validate.rs), [main](../formal/lean/audit/S1/data_static.rs)
+
+**Depends on:** S1-03
+
+**Remaining:** A proof about the Rust validator, or a verified checker that runs in its place. Forms outside the fragment of S1-03.
+
+**Evidence:** This comparison found that the validator compared indexed places by spelling (NP-06). After the repair, 1,173 generated functions give the same verdict except one with a recursive type and two that only the validator refuses. All 5,405 runs of accepted functions match and none is ill-formed. The validator before the repair accepts 40 functions that the checker refuses, 33 of them with an ill-formed run.
+
+**Negative controls:** The spelling rules restored in a copy of the validator are rejected in exactly the 39 functions that the repair changes.
+
+**Reproduce:** [data_static.md](../formal/lean/audit/S1/data_static.md)
+
+### S1-04 Allocation, sharing, tasks and host effects in the general semantics
+
+**Status:** open
+
+**Depends on:** S1-02, S1-10
+
+**Remaining:** Box, Vec and Shared allocation with failure, SharedClone, ghost state, byte strings, Arg::Const and Arg::Scratch, Spawn, WithLock, atomics, scheduling and console effects. Separate audits cover families of cooperative tasks.
+
+### S1-05 Scalar releases from bytes to total correctness
+
+**Status:** conditional
+
+**Proof:** [sound](../formal/lean/audit/S1/CoreVCEntryRelease.lean), [total](../formal/lean/audit/S1/CoreVCEntryRelease.lean)
+
+**Assumes:** A qualified arithmetic kernel and acceptance by the Lean checker of the scalar fragment.
+
+**Remaining:** Everything outside the projected scalar fragment, and correspondence with the Rust verifier (S1-07).
+
+**Negative controls:** Listed in the linked guides.
+
+**Reproduce:** [CORE-VC-VERIFIED.md](../formal/lean/audit/S1/CORE-VC-VERIFIED.md), [CORE-VC-ENTRY.md](../formal/lean/audit/S1/CORE-VC-ENTRY.md)
+
+### S1-06 AllGoals implies Correct for arbitrary Core programs
+
+**Status:** open
+
+**Depends on:** S1-01, S1-03, S1-04, S1-08, S1-09, S1-10, S1-11
+
+**Remaining:** S1-09 proves this for programs whose calls pass values, shared and exclusive references, also to slices and with direct recursion, for a Lean copy of the generator. Open are parts of slices, Vec and the other heap operations, further intrinsics, refinements, tasks, lemmas, ghost statements other than assertions, and the meaning of recursive specification functions. For slices, loans and heap operations S1-10 has conditions at each call as premises instead. That Ukehi equals the copy is tested, not proved. This is the central S1 theorem of the charter.
+
+### S1-09 Valid obligations make programs correct, also with calls that pass values and references
+
+**Status:** proved
+
+**Proof:** [safe](../formal/lean/audit/S1/DataGoalSound.lean), [faultless](../formal/lean/audit/S1/DataGoalSound.lean), [fromBytes](../formal/lean/audit/S1/DataGoalSound.lean), [total](../formal/lean/audit/S1/DataGoalSound.lean), [safeAlone](../formal/lean/audit/S1/DataGoalAlone.lean), [fromBytesCalls](../formal/lean/audit/S1/DataGoalAlone.lean), [totalCalls](../formal/lean/audit/S1/DataGoalAlone.lean), [safeCalls](../formal/lean/audit/S1/DataGoalStack.lean), [fromBytesStack](../formal/lean/audit/S1/DataGoalStack.lean), [totalStack](../formal/lean/audit/S1/DataGoalReturn.lean), [totalBytesStack](../formal/lean/audit/S1/DataGoalReturn.lean), [meaningFollows](../formal/lean/audit/S1/DataGoalMeaning.lean), [meaningUnique](../formal/lean/audit/S1/DataGoalMeaning.lean)
+
+**Source:** [goals](../formal/lean/audit/S1/DataGoalGen.lean), [symex.rs](../crates/ukehi/src/symex.rs)
+
+**Depends on:** S1-02, S1-03
+
+**Remaining:** Calls with ghost arguments, or in which another argument names the local of an exclusive reference, intrinsics, parts of slices, Vec, refined or recursive types, lemmas and ghost statements other than assertions (S1-06). A meaning for recursive specification functions. The types of contract expressions, which the validator checks. A proof that Ukehi equals the definition, and that the validator refuses every longer cycle of calls. In the test with nine real packages only SHA-2 has an answer of the generator for every function. So the theorems about whole programs do not reach Norito, where two of 153 functions are refused.
+
+**Evidence:** For every function that the Lean checker accepts and for which the Lean generator has an answer, in every program that the Lean decoder reads: scalars, structs, arrays, slices as reference parameters, Option, enums and boxes with all control statements, checks and assertions, and contracts with quantifiers, match and specification functions. Specification functions may have any meaning. One that follows their definitions exists, and is unique, if their bodies stay inside the fragment and none of them calls itself, directly or through others. For all admissible arguments that meet the preconditions, with slices no longer than the limit that the obligations assume, and every budget: if the obligations are valid, the run from package bytes returns a value that satisfies the postconditions, or stops with `limit`. That means that the stack depth, the steps or the fuel of the Lean evaluator ran out. A function that may not diverge returns when these are large enough, if its termination obligations are valid too. A function without calls, references and slices may stand in any program of S1-10. If the obligations of all functions with a body are valid, the same holds for functions that call each other with values, shared and exclusive references, and for termination calls must form no cycle except direct recursion. The generator is a Lean definition. In a test it gave the same 28,491 obligations as Ukehi for 4,976 executable functions.
+
+**Negative controls:** 85 changed definitions and statements, 38 changed versions of Ukehi and an archive from other Ukehi sources.
+
+**Reproduce:** [data_goal.md](../formal/lean/audit/S1/data_goal.md)
+
+```sh
+python3.12 -B formal/lean/audit/S1/data_goal.py --archive target/services-02/data-goal-20261223
+```
+
+### S1-11 Accepted certificates make obligations valid
+
+**Status:** proved
+
+**Proof:** [certified](../formal/lean/audit/S1/DataCertRun.lean), [certifiedRun](../formal/lean/audit/S1/DataCertRun.lean), [certifiedTotal](../formal/lean/audit/S1/DataCertRun.lean), [certificatesTotal](../formal/lean/audit/S1/DataCertRun.lean), [certificatesCalls](../formal/lean/audit/S1/DataCertAlone.lean), [certificatesCallsTotal](../formal/lean/audit/S1/DataCertAlone.lean), [certificatesStack](../formal/lean/audit/S1/DataCertAlone.lean), [certificatesStackTotal](../formal/lean/audit/S1/DataCertAlone.lean), [doubles](../formal/lean/audit/S1/DataCertInstance.lean)
+
+**Source:** [question](../formal/lean/audit/S1/DataCertGoal.lean)
+
+**Depends on:** S1-09, NP-01
+
+**Remaining:** The other certificate routes, quantified and structured obligations, and that the Rust verifier runs the same replay (S1-07).
+
+**Evidence:** For every scalar obligation that the raw goal language expresses, and every certificate that the replay in Lean accepts for the route `direct`. With S1-09 the certificates of a function, or of all functions that call each other, replace the validity of their obligations. For one released program all steps from the certificate files to the result are kernel theorems. `doubles` has the content of these files as a premise, and the driver generates and checks a module that proves it. That the files are those of the release is a finite check.
+
+**Negative controls:** 31 changed translations, statements and data, two changed inputs and eight changed release files.
+
+**Reproduce:** [data_cert.md](../formal/lean/audit/S1/data_cert.md)
+
+```sh
+python3.12 -B formal/lean/audit/S1/data_cert.py --archive target/services-02/data-cert-20261223
+```
+
+### S1-07 Real Rust interpreter calls refine the typed model
+
+**Status:** conditional
+
+**Proof:** [refinement_suffices](../formal/lean/audit/NativeProof/RuntimeRefinement.lean)
+
+**Source:** [Refines](../formal/lean/audit/NativeProof/RuntimeRefinement.lean)
+
+**Assumes:** `Refines` for the relation of every real call that returns true.
+
+**Remaining:** A semantics for the Rust interpreter and a proof of `Refines`. Current evidence extracts source shapes and compares executions.
+
+**Negative controls:** 25 source edits and five changed outcome conversions.
+
+```sh
+bash formal/lean/audit/NativeProof/check.sh
+```
+
+## Native source proofs
+
+### NP-01 Embedded arithmetic checker
+
+**Status:** conditional
+
+**Proof:** [sound](../formal/lean/audit/NativeProof/RuntimeVerdict.lean)
+
+**Source:** [AUDITED_CORE_DIGEST](../crates/kamotsu/src/native_proof/kernel.rs)
+
+**Depends on:** S1-07
+
+**Assumes:** The Rust interpreter runs the audited Core as the model does.
+
+**Remaining:** S1-07. The audited digest is unchanged.
+
+**Negative controls:** Mutations in the audit driver.
+
+```sh
+bash formal/lean/audit/NativeProof/check.sh
+```
+
+### NP-02 Branching recursive records
+
+**Status:** tested
+
+**Source:** [helper](../crates/ukehi/src/render/recursive.rs), [treeNodes](../formal/lean/audit/NativeProof/CarrierServiceFixture.lean.inc), [treeGuard](../formal/lean/audit/NativeProof/CarrierServiceFixture.lean.inc)
+
+**Remaining:** A theorem about the renderer for all record declarations.
+
+**Evidence:** The renderer began to accept two self links while the audit still pinned the one-link version. The audit now proves, for every tree of one emitted type, that the predicate checks every node and equals the unfolding used by the native checker.
+
+**Negative controls:** Eight changed declarations, nine changed choices and 100 changed source shapes.
+
+```sh
+cd formal/lean && lake env python3 -B audit/NativeProof/carrier_defaults.py --mutations --declarations
+```
+
+### NP-03 Obligation coverage of the fixtures and Norito
+
+**Status:** tested
+
+**Remaining:** Functional refinement of Norito (REF-01).
+
+**Evidence:** The seven fixtures close 317 obligations and the pinned Norito revision closes 2,804, each equal to the recorded baseline by ID and goal digest. The patched catalog export closes 2,810, was verified by a separate process with Lean hidden, and its locked rebuild gave the same 2,810 evidence files. SHA-2 closes 661.
+
+**Negative controls:** 38 production tests include altered evidence and false contracts.
+
+**Reproduce:** [native-proof-tasks.md](../docs/native-proof-tasks.md)
+
+### NP-04 Two signed Norito releases
+
+**Status:** tested
+
+**Source:** [qualify_signed_norito](../crates/kamotsu/tests/native_proofs.rs)
+
+**Remaining:** Functional refinement of Norito (REF-01).
+
+**Evidence:** The frozen compiler replays all 2,747 obligations of Norito `5d44e692` and all 2,804 of `00df9543` with Lean hidden, with an empty assumption ledger. Each release was verified, rebuilt from its lock with the same evidence files, and verified again. The tests need Norito `5d44e692` and SHA-2 `c73c4b95` and `cd075577`, which a shallow checkout does not contain.
+
+**Negative controls:** For each revision, evidence with zero weights is refused, and a wrong frame alignment and a wrong write position each leave their named postcondition open.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+```
+
+### NP-05 Goal translation, wire decoder and front end
+
+**Status:** trusted
+
+**Source:** [separate_identities](../crates/ukehi/src/scope.rs), [single_scope](../crates/kamotsu/src/native_proof/mod.rs), [fact](../crates/ukehi/src/ground/context.rs)
+
+**Assumes:** The components listed in docs/native-proof-soundness.md. The audits pin and model parts of them.
+
+**Evidence:** The rules look a variable up by its identity and do not track which binder is nearest. Two parts of the evaluator then read a bound variable as an outer one with the same identity. One took a later arm of a `match`. The other replaced the variable of a quantifier by the value of a goal variable, so `x = 0 ⊢ ∀ x, x = 0` was accepted. The checker now refuses a goal in which one identity stands for two variables at one place, at its entrance, for each subgoal and at each translation. Opening a quantifier gives the copies in the premises new identities. No goal of a source program is known to reach either place. The first was found by reading and the second by NP-10, neither by an independent review. All 6,592 recorded goals keep their result, and the 2,810 Norito certificates and the executable are unchanged except for the compiler digest.
+
+### NP-06 Checked places in the Core validator
+
+**Status:** tested
+
+**Source:** [may_contain](../crates/makoto-validate/src/validate.rs), [lapsed_check](../crates/makoto-front/src/lib.rs)
+
+**Assumes:** The validator is trusted for native certificates. S1-08 compares part of it with a proved checker.
+
+**Remaining:** A proof that validated Core never uses a lapsed check, for all of Core 0.2.
+
+**Evidence:** The validator kept a bounds or variant check in force after the place could have changed. Ukehi emits no obligation for a check that the validator keeps, so a program could be proved and still write out of bounds. Three defects are repaired. A later check of a Vec renewed an older index, which ordinary source could reach: all obligations of the example were proved and its release wrote past the end of a heap block. An index with another name for the same element kept its facts. A loan of a subslice kept facts about the elements. The front end reports such a program as `E0668`.
+
+**Negative controls:** Seven reverted parts of the repair each fail a named test. The unrepaired validator fails the search in NP-08.
+
+**Reproduce:** [03-core.md](../kotowari/03-core.md)
+
+```sh
+cargo test --release --locked --offline -p kamotsu --test stale_index
+```
+
+### NP-07 Writes below a payload
+
+**Status:** tested
+
+**Source:** [refined_prefixes](../crates/ukehi/src/symex.rs)
+
+**Remaining:** The general statement belongs to S1-06.
+
+**Evidence:** Ukehi refused every write below an in-place payload binding with the internal error `U0002`, because it asked for the type of the payload record itself. That refusal also hid the variant half of NP-06: with the encoder repaired and the validator not, a proved release could write through a null pointer. Both are repaired together. The refinement of each component on the path is still an obligation.
+
+**Negative controls:** A write that breaks a struct invariant below the payload stays open.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --test stale_index
+```
+
+### NP-08 Search for proved programs that fail
+
+**Status:** tested
+
+**Source:** [Runner](../formal/search/search.py), [main](../formal/search/controls.py)
+
+**Remaining:** This is an observation about these programs. It covers no allocation failure, tasks, host calls or Lean profile.
+
+**Evidence:** No accepted program broke a proved claim in 5,512 runs of generated programs: 2,067 programs with stored data, 1,945 with 13,999 arithmetic claims, 1,000 with 8,253 claims about calls and loops, 300 with 2,049 claims about collections, and 200 compiled programs with 1,310 compared functions. The compiler refused 965 of the 6,500 programs, and 23 reached the time limit. All of these were data programs with seeds from 1178 on. Those 1,822 seeds ran again on 2026-12-24 with a limit of 25 minutes: 1,248 ran without a finding, 574 were refused and none reached the limit.
+
+**Negative controls:** 11 defects planted in the compiler, one at a time, were each found.
+
+**Reproduce:** [README.md](../formal/search/README.md)
+
+```sh
+python3.12 -B formal/search/search.py --compiler target/release/kamotsu --family data --seeds 0 3000 --limit 180
+```
+
+### NP-09 Length of a Vec after an element is written
+
+**Status:** open
+
+**Source:** [Lowering](../crates/kamotsu/src/native_proof/lower.rs)
+
+**Remaining:** `v[i] = 1; v[j] = 2;` stays open for a Vec even under `i < v.len() && j < v.len()`. The translation reads the length of a slice after an element write and does not read it through the updated `elems` field of a Vec. This refuses correct programs and accepts no wrong one.
+
+### NP-10 False goals given to the native checker
+
+**Status:** tested
+
+**Source:** [main](../formal/search/goals.py), [run](../formal/search/goal_claims.rs)
+
+**Depends on:** NP-05
+
+**Remaining:** This is an observation about these goals. Certificates come from the proof search and from an attack that tries each profile, each translation and each single proof step. Deeper proof trees come only from the search. Goals outside the evaluator's language are skipped.
+
+**Evidence:** 15,205 goals of 303 programs were changed into 105,475 versions. The evaluator found values that satisfy the hypotheses of 79,451 of them and falsify 32,776. The checker accepted none of the false goals and 14,429 of the unchanged ones. The attack tried 25,434,609 translations and submitted 0 certificates for false goals. So no translation of a false goal gave inequalities that contradict each other, and the verifier had nothing to refuse.
+
+**Negative controls:** 31 defects planted in the rules, one at a time. Each led to an accepted false goal.
+
+**Reproduce:** [README.md](../formal/search/README.md)
+
+```sh
+python3.12 -B formal/search/goals.py --work /path/to/folder --seeds 0 40 --attack 2000
+```
+
+## Memory and runtime
+
+### MEM-01 Provenance, allocation failure, locks, cancellation and tasks in the real runtime
+
+**Status:** open
+
+**Remaining:** Prove the host contracts for the C runtime and allocators. Existing results cover models, sanitizer runs, finite schedules and one read-through of the C sources by the maintaining agent. Only programs with tasks are compiled with stack probes. Without them, exhaustion of the stack is not guaranteed to be fail-stop for a frame above 56 MB (macOS) or about 120 MB (Linux).
+
+## Later stages
+
+### S2-01 S2 validated front end
+
+**Status:** open
+
+**Depends on:** S1-06
+
+**Remaining:** Translation validation of parsing, typing, ownership and lowering for every accepted program.
+
+### S3-01 S3 verified code generation
+
+**Status:** open
+
+**Depends on:** S1-06, S2-01, ARM-04, MEM-01
+
+**Remaining:** Refinement from Core through the emitted C, the compiler and the linker to the binary. `verified_codegen` must stay false until then.
+
+### S3-02 Emitted C agrees with the reference interpreter
+
+**Status:** tested
+
+**Source:** [main](../formal/search/native.py), [check](../formal/search/native_claims.rs)
+
+**Remaining:** This is an observation about these functions and inputs on macOS ARM64. Functions with shared values, locks, tasks or ghost arguments and failed allocations are left out.
+
+**Evidence:** The interpreter and the emitted C agree on 3,226 functions of 835 programs, 496 of them with `Box`, `Vec` or nested data. 168,447 calls returned and 3,376 stopped with the same fault at the same place. Checked, release and library code ran with full optimization and with sanitizers, and no allocation was left over.
+
+**Negative controls:** 21 kinds of change to the emitted C are each noticed. The compiler before the repairs gives the same C for the same programs, except for two exported method names.
+
+**Reproduce:** [README.md](../formal/search/README.md)
+
+```sh
+python3.12 -B formal/search/native.py --work /path/to/folder --mutations 3 --jobs 4
+```
+
+### S4-01 S4 self-hosted compiler and verifier
+
+**Status:** open
+
+**Depends on:** S3-01
+
+**Remaining:** A compiler and verifier written in Makoto and verified against the same specification.
+
+## Applications and hosts
+
+### REF-01 Whole-package functional refinement of Norito
+
+**Status:** open
+
+**Remaining:** A specification of the complete codec and proofs that every public function refines it.
+
+### HOST-01 Linux ARM64 and x86-64 qualification and performance gates
+
+**Status:** external
+
+**Remaining:** A physical x86-64 host, and qualified static TLS builds on both Linux targets.
+
+### SEC-01 Independent review and leakage properties
+
+**Status:** external
+
+**Remaining:** No independent external review has taken place. Timing and leakage claims need a stated threat model.

@@ -10,6 +10,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 
 
@@ -131,6 +132,14 @@ def package_source(inventory, directory):
             copy = Path(temp) / str(index)
             copy.write_bytes(data)
             files.append((copy, prefix + source.relative_to(ROOT).as_posix(), 0o644))
+            # Cargo resolves declared benchmark targets while loading the
+            # workspace, even for --bin builds. Ship their entry points
+            # separately from the compiler's measured source inventory.
+            if source.name == "Cargo.toml":
+                for target in tomllib.loads(data.decode("utf-8")).get("bench", []):
+                    entry = target.get("path", f"benches/{target['name']}.rs")
+                    path = (source.parent / entry).resolve(strict=True)
+                    files.append((path, prefix + path.relative_to(ROOT).as_posix(), 0o644))
         write_archive(sorted(files, key=lambda entry: entry[1]), directory / "makoto-compiler-source.tar.gz")
 
 

@@ -9,6 +9,10 @@ Core identified by the release Ofuda and proves agreement with the PE on
 normal execution. Separate theorems describe the linked runtime's behavior
 when the environment fails.
 
+The [variable-read audit](Compiler.md#readers-with-a-variable-number-of-reads)
+also checks an unreviewed regression with a second read only on one branch.
+Its export and proof are separate from the ten packages.
+
 ## Reproduce locally
 
 From a native Windows checkout, use Clang and LLD 20.1.8 at the Windows
@@ -165,8 +169,8 @@ python -B formal/native/windows/sdk_abi.py --architecture aarch64
 Clang emits LLVM IR separately for the freestanding
 [service declarations](../../../crates/makoto-cgen/src/recipe/windows/services.c)
 and for the SDK headers. Each target compares the lowered return and
-argument types of all 70 service imports and 259 numeric observations.
-These cover scalar widths and alignment, eleven record layouts with field
+argument types of all 74 service imports and 304 numeric observations.
+These cover scalar widths and alignment, 14 record layouts with field
 sizes and offsets, and selected constants from the declarations and
 call sites. The SDK probe sets `FD_SETSIZE` to one to match the single
 socket passed in each set. Changes to a sampled call site can require an
@@ -187,19 +191,24 @@ uses the pinned Lean and `leanchecker` on the refinement host.
 ```powershell
 python -B formal/native/windows/scheduler.py --architecture x86_64
 python -B formal/native/windows/scheduler.py --architecture aarch64
+python -B formal/native/windows/scheduler_machine.py --architecture x86_64
+python -B formal/native/windows/scheduler_machine.py --architecture aarch64
 ```
 
 ```sh
 python3 -B -m unittest discover -s formal/native/windows -p 'scheduler_tests.py'
+python3 -B -m unittest discover -s formal/native/windows -p 'scheduler_machine_tests.py'
 ```
 
 The [test process](scheduler.c) runs the production scheduler with a single
 worker. The [file transfer and publication checks](FileIO.md) use a private
-pipe for six races, including cancellation between checking the task and
-submitting I/O. The four resolver imports have controlled responses for
-two races, with cancellation winning and with a successful answer arriving
-during cancellation. Both paths must observe completion and return
-`-ECANCELED`. Only the successful answer requires freeing. The ordinary
+pipe for eight transfers, including cancellation between checking the task
+and submitting I/O. The resolver controls cover cancellation, an answer
+arriving during cancellation, a failed wait and a direct lookup failure.
+Both cancellation paths must observe completion and return `-ECANCELED`.
+Only the successful answer requires freeing. The probe records the order
+of operations for both tasks. Lean replays all 38 distinct accepted histories
+and the tests check dropped and reordered events. The ordinary
 [loopback tests](../../../crates/makoto-cgen/tests/runtime/windows-net.h)
 exercise real Winsock resolution.
 
@@ -210,6 +219,15 @@ count cannot exceed the initial permits. Cancellation stays set and
 prevents new disk registrations. An unregistered task cannot receive a
 disk interruption before its next registration. A pending lookup must
 observe completion before its task re-enters a worker.
+
+For `mk_rt_yield`, the [object audit](scheduler_machine.py) checks the
+entire compiled function, worker storage and call relocations on both
+architectures. [SchedulerMachine](SchedulerMachine.lean) executes its
+instructions under modeled semaphore, sleep and exit calls. It covers a
+disabled worker pool, both semaphore outcomes and both wait outcomes.
+The history proof allows other tasks to run and cancellation to arrive
+between release and reacquisition. This uses a fixed relocation layout
+and a stable worker handle.
 
 The model treats semaphore operations and critical sections as atomic.
 It assumes the task and thread identities are paired correctly and the
@@ -289,9 +307,15 @@ The Lean-enabled unit suite checks the arithmetic and decoder controls.
 time and proves the signed range and floor conversions used for Unix
 milliseconds and seconds. Agreement assumes a common sample. The steady
 clock proof assumes ordered tick counts within a single interval between
-wraps of the 63-bit mask. These theorems check the arithmetic given the
-stated Windows call results. They leave the operating system and the
-compiled services code to separate qualification.
+wraps of the 63-bit mask.
+
+Run `python -B formal/native/windows/clocks.py --architecture x86_64` and
+repeat for `aarch64`. The [object check](clocks.py) compares the six
+Clang 20.1.8 COFF functions and nine relocations with the inputs to
+[ClockMachine](ClockMachine.lean). The Lean tests execute the relocated
+instructions symbolically for every 64-bit sample. This assumes the modeled
+calls, register and stack state, and a fixed layout for the relocations.
+It does not cover arbitrary linked layouts or the host clock implementation.
 
 ## Authenticate a hosted run
 
@@ -320,7 +344,9 @@ downloads the inputs again, verifies the expected producer identity and
 requires the entry report and both sets of schedule proofs for each target.
 The [final qualification](../../../docs/windows-services.md#ci-and-release-archives)
 also binds the reviewed archives, sealed specifications, machine inputs,
-six proof report digests and named conclusions on both hosts. Production
+eight proof report digests and named conclusions across both hosts.
+The separate `windows-reader` input and its archived proof are bound
+as an unreviewed regression. Production
 requires separate operator signatures.
 
 ## Correspondence with the released Core
@@ -645,14 +671,32 @@ The terminal theorems hold after any number of ready waits. Run the unit
 suite above with a C compiler and pinned Lean.
 
 On each Windows host the [probe](tls_probe.c) links the exact `tls.obj`
-from the provider lock. It supplies OpenSSL and scheduler responses for
+from the provider lock. Eight setup controls check the Windows ROOT URI,
+verification flags, role selection and error propagation. The test also
+changes the URI in a disposable object and requires the probe to detect it.
+The [loopback tests](../../../scripts/windows-crypto/check-tls.py) check
+that an environment-supplied issuer is refused and that the explicit-CA
+client can still use it. They install no roots in Windows.
+
+The probe supplies OpenSSL and scheduler responses for
 every read/write prefix of length 0 through 4 followed by success, provider
 failure, read/write cancellation or read/write timeout. It checks the call
 order, wait direction, deadline, stream state and return code. The [driver](tls_trace.py)
 compares all 47,616 outcomes with the table checked on the Lean host. The
-signed export binds the observations, object and lock. These histories are
-bounded. Network progress, the library's certificate checks and a general
-proof of the object code against the state machine remain open.
+signed export binds the observations, object and lock.
+
+The [retry check](tls_retry.py) compares the x64 and ARM64 blocks and
+their five calls per target with the locked COFF object.
+[TlsRetry](TlsRetry.lean) checks branch targets and proves the terminal
+result for arbitrary finite retry histories between setup and cleanup.
+[TlsMachine](TlsMachine.lean) decodes those instructions, explores both
+successors of each conditional jump and checks the retry arguments and
+live registers at the back edge. The resulting call trace and status
+agree with the retry model for arbitrary finite response histories. This
+assumes the entry register layout, the modeled effects of returning calls
+and their ABI, including preservation of nonvolatile registers. The native
+histories remain bounded. The surrounding setup and cleanup, network
+progress and the library's certificate checks remain outside this proof.
 
 ## Proof and assumptions
 

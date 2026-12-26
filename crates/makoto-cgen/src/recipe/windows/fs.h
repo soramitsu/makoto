@@ -12,6 +12,19 @@ typedef struct {
     DWORD offset, offset_high;
     HANDLE event;
 } file_overlapped;
+typedef struct { uint16_t size, cap; const WCHAR *data; } nt_name;
+typedef struct {
+    DWORD size;
+    HANDLE root;
+    nt_name *name;
+    DWORD flags;
+    void *security, *quality;
+} nt_attributes;
+typedef struct { void *status; uintptr_t info; } nt_io;
+WIN long NtOpenFile(HANDLE *, DWORD, nt_attributes *, nt_io *, DWORD, DWORD);
+WIN DWORD RtlNtStatusToDosError(long);
+WIN DWORD GetFullPathNameW(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+WIN unsigned GetDriveTypeW(const WCHAR *);
 WIN HANDLE GetCurrentProcess(void);
 WIN int OpenProcessToken(HANDLE, DWORD, HANDLE *);
 WIN int GetTokenInformation(HANDLE, int, void *, DWORD, DWORD *);
@@ -146,16 +159,86 @@ static int64_t open_path(const WCHAR *path, uint8_t mode, bool temporary) {
     if (mode == 4 && !private_file(h, access.user[0])) { CloseHandle(h); return -13; }
     return save_handle((uintptr_t)h, mode == 2 ? DIRECTORY : mode == 3 ? LOCKFILE : REGULAR);
 }
+// D-206. Resolve the drive root once, then give NT exactly one component
+// relative to the preceding open directory. Never reopen a checked prefix
+// by its name. Even a rename between calls cannot substitute a junction.
+static int64_t open_no_links(const WCHAR *path, uint8_t mode) {
+    WCHAR root[] = {'C', ':', '\\', 0};
+    bool drive = path[1] == ':';
+    if (drive) { root[0] = path[0]; path += 2; } // path_arg checked the drive letter
+    WCHAR sep = *path++;
+    if (sep != '/' && sep != '\\') return -22;
+    // Check the entire spelling before looking up even the first component.
+    for (const WCHAR *start = path, *p = path; *start; ++p) {
+        if (*p && *p != sep) {
+            if (*p == '/' || *p == '\\' || *p == ':' || *p == '?' || *p == '*') return -22;
+            continue;
+        }
+        if (p == start || p[-1] == '.' || p[-1] == ' ') return -22;
+        if (!*p) break;
+        start = p + 1;
+        if (!*start) return -22;
+    }
+    if (!drive && (GetFullPathNameW(L"\\", 4, root, NULL) != 3 || root[1] != ':')) return -22;
+    unsigned type = GetDriveTypeW(root);
+    if (type != 2 && type != 3 && type != 6) return -22; // local removable, fixed or RAM disk
+    if (!*path) return mode == 7 ? open_path(root, 2, false) : -22;
+    const DWORD traverse = 0xa0; // FILE_TRAVERSE | FILE_READ_ATTRIBUTES
+    const DWORD read_data = 0x100081; // SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA
+    const DWORD write_dir = 0x40000000; // GENERIC_WRITE for FlushFileBuffers
+    if (cancelled()) return -125;
+    HANDLE parent = CreateFileW(root, traverse, 7, NULL, 3, 0x02200000, NULL);
+    if (parent == (HANDLE)-1) return file_error();
+    for (;;) {
+        file_info info;
+        int64_t error = 0;
+        if (cancelled()) error = -125;
+        else if (GetFileType(parent) != 1) error = -22;
+        else if (!GetFileInformationByHandle(parent, &info)) error = file_error();
+        else if (info.attributes & 0x400) error = -40; // ELOOP, including junctions
+        else if (*path || mode == 7) {
+            if (!(info.attributes & 16)) error = -20; // ENOTDIR
+        } else if (info.attributes & 16) error = -22;
+        if (error) { CloseHandle(parent); return error; }
+        if (!*path) return save_handle((uintptr_t)parent, mode == 7 ? DIRECTORY : REGULAR);
+
+        const WCHAR *end = path;
+        while (*end && *end != sep) ++end;
+        uint16_t bytes = (uint16_t)((end - path) * sizeof(WCHAR));
+        nt_name component = {bytes, bytes, path};
+        nt_attributes attrs = {sizeof attrs, parent, &component, 0x1040, NULL, NULL};
+        // OBJ_DONT_REPARSE plus FILE_OPEN_REPARSE_POINT. Intermediate
+        // directories are synchronous. Regular files use overlapped I/O.
+        DWORD options = 0x00200000;
+        if (*end || mode == 7) options |= 0x20;
+        nt_io result;
+        HANDLE next;
+        DWORD rights = *end ? traverse | 0x100000 : read_data;
+        bool flushable = !*end && mode == 7;
+        long status = NtOpenFile(&next, flushable ? rights | write_dir : rights, &attrs, &result, 7, options);
+        // As for mode 2, preserve enumeration if write access is refused.
+        // Retry the same component with the same parent and reparse checks.
+        if (status && flushable && !cancelled()) {
+            int64_t why = file_status(RtlNtStatusToDosError(status));
+            if (why == -13 || why == -16 || why == -30)
+                status = NtOpenFile(&next, rights, &attrs, &result, 7, options);
+        }
+        CloseHandle(parent);
+        if (status == (long)0xc000050b) return -40; // STATUS_REPARSE_POINT_ENCOUNTERED
+        if (status != 0) return file_status(RtlNtStatusToDosError(status));
+        parent = next;
+        path = *end ? end + 1 : end;
+    }
+}
+
 int64_t mk_os_open(const uint8_t *p, uint64_t cap, uint64_t n, uint8_t mode) {
     if (mode > 7) return -22;
-    // Modes 6 and 7 (no link in any component, D-206) have no Windows walk yet.
-    if (mode > 5) return -95; // ENOTSUP
 
     if (cancelled()) return -125;
     WCHAR *path = path_arg(p, cap, n);
     if (!path) return -22;
     leave_worker();
-    int64_t result = begin_disk() ? open_path(path, mode, false) : -125;
+    int64_t result = !begin_disk() ? -125 : mode >= 6 ? open_no_links(path, mode) : open_path(path, mode, false);
     end_disk();
     enter_worker();
     free(path);

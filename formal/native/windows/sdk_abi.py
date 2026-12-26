@@ -16,6 +16,7 @@ SDK = """\
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winternl.h>
 #include <shellapi.h>
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -52,6 +53,12 @@ RECORDS = (
         ("internal", "Internal"), ("high", "InternalHigh"), ("offset", "Offset"),
         ("offset_high", "OffsetHigh"), ("event", "hEvent"),
     )),
+    ("nt_name", "UNICODE_STRING", (("size", "Length"), ("cap", "MaximumLength"), ("data", "Buffer"))),
+    ("nt_attributes", "OBJECT_ATTRIBUTES", (
+        ("size", "Length"), ("root", "RootDirectory"), ("name", "ObjectName"), ("flags", "Attributes"),
+        ("security", "SecurityDescriptor"), ("quality", "SecurityQualityOfService"),
+    )),
+    ("nt_io", "IO_STATUS_BLOCK", (("status", "Pointer"), ("info", "Information"))),
     ("directory_record", "FILE_FULL_DIR_INFO", (
         ("next", "NextEntryOffset"), ("index", "FileIndex"),
         ("times[0]", "CreationTime"), ("times[1]", "LastAccessTime"),
@@ -116,6 +123,18 @@ LITERALS = (
     ("fs.h", "if (!temporary && (mode == 1 || mode == 5)) flags |= %;", 1, ("FILE_FLAG_WRITE_THROUGH",)),
     ("fs.h", "if (temporary) flags |= %;", 1, ("FILE_FLAG_DELETE_ON_CLOSE",)),
     ("fs.h", "GetFileType(h) != %)", 1, ("FILE_TYPE_DISK",)),
+    ("fs.h", "const DWORD traverse = %;", 1, ("FILE_TRAVERSE | FILE_READ_ATTRIBUTES",)),
+    ("fs.h", "const DWORD read_data = %;", 1, ("SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA",)),
+    ("fs.h", "const DWORD write_dir = %;", 1, ("GENERIC_WRITE",)),
+    ("fs.h", "type != % && type != % && type != %", 1, ("DRIVE_REMOVABLE", "DRIVE_FIXED", "DRIVE_RAMDISK")),
+    ("fs.h", "CreateFileW(root, traverse, %, NULL, %, %, NULL)", 1, (
+        "FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE", "OPEN_EXISTING",
+        "FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT")),
+    ("fs.h", "parent, &component, %, NULL, NULL", 1, ("OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE",)),
+    ("fs.h", "DWORD options = %;", 1, ("FILE_OPEN_REPARSE_POINT",)),
+    ("fs.h", "if (*end || mode == 7) options |= %;", 1, ("FILE_SYNCHRONOUS_IO_NONALERT",)),
+    ("fs.h", "DWORD rights = *end ? traverse | % : read_data;", 1, ("SYNCHRONIZE",)),
+    ("fs.h", "&attrs, &result, %, options)", 2, ("FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE",)),
     ("fs.h", "(info.attributes & %) || ((info.attributes & %)", 1,
      ("FILE_ATTRIBUTE_REPARSE_POINT", "FILE_ATTRIBUTE_DIRECTORY")),
     ("fs.h", "if (error == %) {", 1, ("ERROR_IO_PENDING",)),
@@ -156,6 +175,8 @@ def observations(sources):
     yield "WS_SOL_SOCKET", "SOL_SOCKET"
     yield "WS_EXCLUSIVEADDRUSE", "SO_EXCLUSIVEADDRUSE"
     yield "WS_ERROR", "SO_ERROR"
+    yield "WS_IPPROTO_TCP", "IPPROTO_TCP"
+    yield "WS_TCP_NODELAY", "TCP_NODELAY"
     compact = {name: re.sub(r"/\*.*?\*/|//[^\n]*|\s+", "", source, flags=re.S)
                for name, source in sources.items()}
     for name, context, count, expected in LITERALS:
@@ -169,7 +190,7 @@ def observations(sources):
 
 def imports(directory, sources):
     names = []
-    for stem in ("services", "advapi32", "bcrypt", "shell32", "ws2_32"):
+    for stem in ("services", "ntdll", "advapi32", "bcrypt", "shell32", "ws2_32"):
         tokens = (directory / f"{stem}.def").read_text(encoding="ascii").split()
         if (len(tokens) < 4 or tokens[0] != "LIBRARY" or tokens[2] != "EXPORTS"
                 or any(not re.fullmatch(r"\w+", name) for name in tokens[3:])):

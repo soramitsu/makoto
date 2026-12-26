@@ -1,5 +1,14 @@
 # Core 0.2 execution and rules 2
 
+The data packets form one line of proofs about general Core. The
+[data semantics](data_full.md) and its [static checker](data_static.md) cover
+complete programs in one frame. [Calls](data_call.md), [loans](data_loan.md),
+[slices](data_slice.md) and [vectors](data_vec.md) extend them to a stack of
+frames. [Valid obligations](data_goal.md) make programs correct whose calls
+pass values, shared and exclusive references, and [accepted certificates](data_cert.md)
+of the route `direct` make scalar obligations valid. Each guide names its premises, its finite tests
+and what it leaves out.
+
 [The mixed-control proof](CORE-VC-MIXED.md) derives a unique finite
 execution and an ordered trace of all nested calls from accepted
 scalar releases. It combines ranked and recursive calls, branching and

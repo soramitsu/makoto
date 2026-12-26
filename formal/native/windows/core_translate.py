@@ -23,6 +23,9 @@ ARITHMETIC = {
     "Add": ("add8", U8),
     "AddWrap": ("addWrap8", U8),
     "SubWrap": ("subWrap8", U8),
+    "BitAnd": ("and8", U8),
+    "BitOr": ("or8", U8),
+    "BitXor": ("xor8", U8),
     "Sub": ("sub", SIZE),
 }
 

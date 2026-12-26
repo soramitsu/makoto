@@ -7,7 +7,7 @@ import Std
 namespace Windows.Scheduler
 
 inductive Phase where
-  | idle | running | disk | resolving | transferring | draining
+  | idle | running | disk | resolving | transferring | draining | signalled | closing
   deriving DecidableEq
 
 structure Task where
@@ -17,7 +17,7 @@ structure Task where
 inductive Event where
   | enter | leave | register | unregister
   | cancel (attemptDisk : Bool)
-  | submit | queued | requestCancel | complete
+  | submit | queued | requestCancel | drain | complete | close
 
 -- Atomic actions on one task and the number of available worker permits.
 -- The cancellation event is manual-reset. A pending request can complete
@@ -35,9 +35,12 @@ inductive Step : Task → Nat → Event → Task → Nat → Prop where
   -- Also drain after a failed wait, even without a task cancellation.
   | requestCancel : Step ⟨.resolving, c⟩ n .requestCancel ⟨.draining, c⟩ n
   | cancelIO : Step ⟨.transferring, c⟩ n .requestCancel ⟨.draining, c⟩ n
-  | transferred : Step ⟨.transferring, c⟩ n .complete ⟨.idle, c⟩ n
-  | resolved : Step ⟨.resolving, c⟩ n .complete ⟨.idle, c⟩ n
-  | drained : Step ⟨.draining, c⟩ n .complete ⟨.idle, c⟩ n
+  | transferred : Step ⟨.transferring, c⟩ n .drain ⟨.signalled, c⟩ n
+  | drained : Step ⟨.draining, c⟩ n .drain ⟨.signalled, c⟩ n
+  -- An uncancelled lookup may finish on the original multiple-object wait.
+  | resolved : Step ⟨.resolving, c⟩ n .complete ⟨.closing, c⟩ n
+  | result : Step ⟨.signalled, c⟩ n .complete ⟨.closing, c⟩ n
+  | close : Step ⟨.closing, c⟩ n .close ⟨.idle, c⟩ n
 
 -- Any peer can take a step between any two actions in the observed trace.
 -- Peers share the semaphore, but each owns its own registration and event.
@@ -90,13 +93,13 @@ theorem History.disarmed (h : History t peers n es v final k) (off : t.phase ≠
     cases step <;> simp_all
 
 def pending (t : Task) : Prop :=
-  t.phase = .resolving ∨ t.phase = .transferring ∨ t.phase = .draining
+  t.phase = .resolving ∨ t.phase = .transferring ∨ t.phase = .draining ∨ t.phase = .signalled
 
 -- Completion is required before releasing the stack-owned request or
 -- returning to a worker, including when cancellation won the first wait.
 theorem History.waits_for_completion (h : History t peers n es v final k)
     (start : pending t) (missing : Event.complete ∉ es) :
-    pending v ∧ Event.enter ∉ es := by
+    pending v ∧ Event.enter ∉ es ∧ Event.close ∉ es := by
   induction h with
   | done => exact ⟨start, by simp⟩
   | peer _ _ ih => exact ih start missing
@@ -112,22 +115,62 @@ theorem History.after_missed_cancel
     pending v ∧ v.stopped = true ∧ Event.enter ∉ es ∧ Event.cancel true ∉ es := by
   have stop := h.sticky rfl
   have wait := h.waits_for_completion (Or.inr (Or.inl rfl)) missing
-  exact ⟨wait.1, stop.1, wait.2, (h.disarmed (by decide) stop.2).2⟩
+  exact ⟨wait.1, stop.1, wait.2.1, (h.disarmed (by decide) stop.2).2⟩
 
--- BEFORE_SUBMIT in scheduler.c. The outstanding request completes only
--- after the task has observed cancellation and requested CancelIoEx.
-example : History ⟨.running, false⟩ [] 0
-    [.leave, .register, .cancel true, .queued, .requestCancel, .complete, .enter]
-    ⟨.running, true⟩ [] 0 :=
-  .own .leave (.own .register (.own .cancel (.own .queued
-    (.own .cancelIO (.own .drained (.own .enter .done))))))
+-- Once an asynchronous cancellation is requested, a successful wait
+-- must precede result retrieval, event disposal and worker reentry.
+theorem History.must_drain (h : History t peers n es v final k)
+    (waiting : t.phase = .draining) (missing : Event.drain ∉ es) :
+    v.phase = .draining ∧ Event.complete ∉ es ∧ Event.close ∉ es ∧ Event.enter ∉ es := by
+  induction h with
+  | done => exact ⟨waiting, by simp⟩
+  | peer _ _ ih => exact ih waiting missing
+  | own step _ ih => cases step <;> simp_all
 
--- A one-worker execution: another thread takes the permit during the
--- suspended lookup and gives it back before the target resumes.
-example : History ⟨.running, false⟩ [⟨.idle, false⟩] 0
-    [.leave, .submit, .cancel false, .requestCancel, .complete, .enter]
-    ⟨.running, true⟩ [⟨.idle, false⟩] 0 :=
-  .own .leave (.own .submit (.peer (l := []) .enter (.own .cancel
-    (.own .requestCancel (.own .drained (.peer (l := []) .leave (.own .enter .done)))))))
+theorem History.must_close (h : History t peers n es v final k)
+    (waiting : pending t ∨ t.phase = .closing) (missing : Event.close ∉ es) :
+    (pending v ∨ v.phase = .closing) ∧ Event.enter ∉ es := by
+  induction h with
+  | done => exact ⟨waiting, by simp⟩
+  | peer _ _ ih => exact ih waiting missing
+  | own step _ ih => cases step <;> simp_all [pending]
+
+-- Wire alphabet of scheduler.c. A cancel targets the observed task even
+-- though the caller of SetEvent is the root. The root's own semaphore
+-- operations are recorded separately and share the same permit count.
+def encode : Event → Char
+  | .enter => 'E' | .leave => 'L' | .register => 'R' | .unregister => 'U'
+  | .cancel true => 'C' | .cancel false => 'c'
+  | .submit => 'S' | .queued => 'Q' | .requestCancel => 'A'
+  | .drain => 'D' | .complete => 'F' | .close => 'X'
+
+inductive Record : Task → Task → Nat → List Char → Task → Task → Nat → Prop where
+  | done : Record t p n [] t p n
+  | own (step : Step t n e u m) (rest : Record u p m cs v q k) :
+      Record t p n (encode e :: cs) v q k
+  | enter (step : Step p n .enter r m) (rest : Record t r m cs v q k) :
+      Record t p n ('e' :: cs) v q k
+  | leave (step : Step p n .leave r m) (rest : Record t r m cs v q k) :
+      Record t p n ('l' :: cs) v q k
+
+-- No unlogged peer steps may be used to construct a Record. The
+-- corresponding History hides exactly the two root semaphore operations.
+theorem Record.history (h : Record t p n cs v q k) :
+    ∃ es, History t [p] n es v [q] k ∧
+      es.map encode = cs.filter (fun c => c != 'e' && c != 'l') := by
+  induction h with
+  | done => exact ⟨[], .done, rfl⟩
+  | own step _ ih =>
+    obtain ⟨es, run, he⟩ := ih
+    refine ⟨_ :: es, .own step run, ?_⟩
+    cases step <;> simp [encode, he]
+    split <;> simp
+  | enter step _ ih | leave step _ ih =>
+    obtain ⟨es, run, he⟩ := ih
+    exact ⟨es, .peer (l := []) step run, he⟩
+
+def Accepted (line : List Char) (stopped : Bool) : Prop :=
+  Record ⟨.idle, false⟩ ⟨.running, false⟩ 0 line
+    ⟨.idle, stopped⟩ ⟨.running, false⟩ 0
 
 end Windows.Scheduler

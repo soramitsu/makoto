@@ -85,6 +85,14 @@ for S2 and S3.
   finite input strings. The `workspace` release reduces the Boolean
   check directly. The `octet` and `pair` proofs use the same prefix theorem
   with symbolic coverage of the one- and two-read cases.
+* [Reader.validate](Reader.lean) allows the number of reads to depend on
+  the bytes. At a branch it checks EOF and requires a consecutive range of
+  256 children. At a leaf it proves no EOF was used and extends the result
+  to every unread suffix. A batch can share machine steps up to a blocked
+  request only when each subsequent execution completes and agrees with
+  Core. A missing child or exhausted bound cannot establish coverage.
+  Two validated images for the same Core agree at every event prefix,
+  even with different read bounds.
 * [Writer.checkTranslation](WriterRefinement.lean) checks projected
   execution, a zero exit status and the concatenated output. It checks
   the initial machine frame and closure of the supplied graph under
@@ -103,7 +111,7 @@ can change which bytes survive a failed write.
 With the pinned Lean tools on the path, run these checks from this directory.
 
 ```sh
-python3 -B -m unittest core_link_tests compare_tests refine_tests
+python3 -B -m unittest core_link_tests compare_tests refine_tests reader_tests
 ```
 
 The validators assume the admitted Core, fragment semantics and Windows
@@ -111,3 +119,35 @@ machine model described in the [entry audit](README.md). A successful
 validation covers the particular translation. Completeness for arbitrary
 compiler output, other Core constructs, and physical CPU and OS behavior
 remain open.
+
+## Readers with a variable number of reads
+
+Pass `--reader-inputs target/windows-reader` to the
+[Windows release check](README.md#reproduce-locally) and copy that separate
+directory to the Lean host. From the repository root use a fresh compiler
+for the same source revision.
+
+```sh
+cargo build --locked -p makotoc
+python3 -B formal/native/windows/reader.py x86_64 --bound 2 --jobs 3 \
+  --inputs target/windows-reader --makotoc target/debug/makotoc --unsigned \
+  --output target/windows-proofs/x86_64/reader
+```
+
+The [escape fixture](fixtures/escape/src/main.mkt) reads a second byte
+only after byte 125. The check binds fresh Core to the verified release,
+replays 513 cases in two branches and extends them to all finite input
+strings. The Windows run adds two longer inputs. Controls reject pruning
+at EOF, a missing second read, insufficient bounds and an absent image.
+This is an unreviewed regression outside the signed package set. For
+hosted runs replace `--unsigned` with the expected run ID, attempt and
+commit as in the [attestation check](README.md#authenticate-a-hosted-run).
+The final comparison regenerates all 65 proof batches and the exact
+conclusion, checks the per-target compiler identity and compares both
+the raw Core and ordered goal IDs and digests across architectures.
+
+For another admitted reader, supply `--image FILE --core FILE` instead
+of `--inputs` and `--makotoc`. This checks agreement of those bytes under
+the model. The caller must establish release provenance and source admission
+separately. The bound counts read attempts, including EOF. The number of
+checks can grow exponentially with the bound.

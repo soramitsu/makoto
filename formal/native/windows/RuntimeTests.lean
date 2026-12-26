@@ -1,5 +1,5 @@
 /- Regression controls for instruction effects and the Windows import ABI. -/
-import Windows
+import Arm64
 
 namespace Windows.RuntimeTests
 
@@ -8,6 +8,30 @@ private def program (arm : Bool) (scenario : Scenario := {}) : Image :=
 
 private def reg (s : State) (r : Nat) (v : Val) : State :=
   { s with regs := setReg s.regs r v }
+
+-- The escape reader toggles bit 5 in W0. Writing W0 clears the high
+-- half of X0 and leaves the prior comparison's Z and C flags alone.
+#guard (List.range 256).all fun b => (do
+  let p := program true
+  let s := reg (reg (reg (initial p) 0 (.num (2^63 + b))) 64 (.num 1)) 65 (.num 0)
+  let t ← execute p s (← Arm64.decode 0 0x521b0000)
+  guard (t.pc == .image 4 && getReg t.regs 0 == .num (b ^^^ 32))
+  guard (getReg t.regs 64 == .num 1 && getReg t.regs 65 == .num 0) : Option Unit).isSome
+
+-- EOR X1, X2, #0xaaaaaaaaaaaaaaaa repeats a rotated two-bit mask.
+-- EOR X2, XZR, #0x8000000000000001 rotates a single 64-bit element.
+#guard (do
+  let p := program true
+  let s := reg (initial p) 2 (.num 0x5555555555555555)
+  let t ← execute p s (← Arm64.decode 0 0xd201f041)
+  guard (getReg t.regs 1 == .num 0xffffffffffffffff)
+  let u ← execute p t (← Arm64.decode 4 0xd24107e2)
+  guard (getReg u.regs 2 == .num 0x8000000000000001) : Option Unit).isSome
+
+-- Reject X18, an unmodeled SP destination, N=1 on a W register,
+-- an all-ones bitmask encoding and ANDS with a non-ZR destination.
+#guard [0x521b0012, 0x521b0240, 0x521b001f, 0x525b0000, 0xd240fc00, 0x721b0000].all
+  fun w => (Arm64.decode 0 w).isNone
 
 -- An unknown operand may propagate, but cannot decide a branch or a guard.
 #guard

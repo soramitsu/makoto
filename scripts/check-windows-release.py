@@ -24,7 +24,7 @@ FIXTURES = {"transfer": 28, "search": 53, "divrem": 42, "mask": 11,
             "codec": 52, "fill": 54, "ledger": 77, **EXTRA}
 TARGETS = {"x86_64": 0x8664, "aarch64": 0xAA64}
 SUITE_COUNTS = {"transfer": 6, "search": 8, "divrem": 9, "mask": 3, "codec": 8, "fill": 6, "ledger": 5,
-                "octet": 2, "workspace": 6, "pair": 2}
+                "octet": 2, "workspace": 6, "pair": 2, "escape": 2}
 PAIR_SHA256 = "3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e"
 
 
@@ -45,7 +45,14 @@ def pair_status(data):
 
 
 def cases(name):
-    if name == "octet":
+    if name == "escape":
+        yield b"", 255
+        for byte in range(256):
+            yield bytes([byte]), 254 if byte == 125 else byte
+            yield bytes([125, byte]), byte ^ 32
+        yield bytes([124, 1]), 124
+        yield bytes([125, 32, 1]), 0
+    elif name == "octet":
         yield b"", 77
         for byte in range(256):
             yield bytes([byte]), (byte + 1) % 256
@@ -114,7 +121,7 @@ def check_suite(name, raw):
 
 def qualify(kamotsu, arch, directory, name, count, proof_inputs=None, pair_statuses=None):
     package = directory / name
-    source = (WINDOWS if name in EXTRA else ROOT / "examples") / name
+    source = (WINDOWS if name in EXTRA or name == "escape" else ROOT / "examples") / name
     shutil.copytree(source, package, ignore=shutil.ignore_patterns("target", ".git"))
     # The embedded checker and the absolute LLVM tool paths must suffice for this run.
     env = {**os.environ, "PATH": str(directory / "empty-path"), "KAMOTSU_EVIDENCE_CACHE": "off"}
@@ -192,6 +199,8 @@ def main():
     parser.add_argument("architecture", choices=TARGETS)
     parser.add_argument("--proof-inputs", type=Path,
                         help="export verified PE, Ofuda and verdict files to a new audit directory")
+    parser.add_argument("--reader-inputs", type=Path,
+                        help="also qualify the variable-read regression and export it separately")
     parser.add_argument("--pair-statuses", type=Path,
                         help="run pair.exe on all 65,793 inputs of length 0–2 and save exit bytes to a new file")
     args = parser.parse_args()
@@ -201,10 +210,14 @@ def main():
         parser.error("--pair-statuses requires a new file")
     if args.proof_inputs is not None:
         args.proof_inputs.mkdir(parents=True)
+    if args.reader_inputs is not None:
+        args.reader_inputs.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="makoto windows ") as tmp:
         for name, count in FIXTURES.items():
             qualify(args.kamotsu.resolve(), args.architecture, Path(tmp), name, count,
                     args.proof_inputs, args.pair_statuses)
+        if args.reader_inputs is not None:
+            qualify(args.kamotsu.resolve(), args.architecture, Path(tmp), "escape", 5, args.reader_inputs)
 
 
 if __name__ == "__main__":

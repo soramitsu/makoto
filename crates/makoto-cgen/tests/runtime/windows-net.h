@@ -55,6 +55,7 @@ static int tcp_test(void) {
     const uint8_t host[] = "127.0.0.1#ignored";
     uint8_t bytes[] = {1, 2, 3, 4, 5, 6};
     const uint8_t packet[] = {8, 0, 255, 9};
+    CHECK(mk_os_unix_connect((const uint8_t *)"/sock", 5, 5, 1000) == -95);
     CHECK(mk_os_listen(host, 8, 9, 0, 4) == -22);
     CHECK(mk_os_listen(host, sizeof host, sizeof host, 0, 4) == -22);
     CHECK(mk_os_listen((const uint8_t *)"\xff", 1, 1, 0, 4) == -22);
@@ -62,6 +63,7 @@ static int tcp_test(void) {
     CHECK(mk_os_connect(host, sizeof host, 9, 1, 0) == -22);
     int64_t listener = mk_os_listen(host, sizeof host, 9, 0, 4);
     CHECK(listener > 0);
+    CHECK(mk_os_tcp_nodelay(listener, 1) == -9);
     int64_t port = mk_os_local_port(listener);
     CHECK(port >= 1 && port <= 65535);
     int64_t duplicate = mk_os_listen(host, sizeof host, 9, (uint16_t)port, 4);
@@ -75,6 +77,9 @@ static int tcp_test(void) {
     uint64_t deadline = (uint64_t)mk_os_steady_ms() + 5000;
     int64_t server = mk_os_accept(listener, deadline);
     CHECK(server > 0 && server != client && server != listener);
+    CHECK(mk_os_tcp_nodelay(client, 2) == -22);
+    CHECK(mk_os_tcp_nodelay(client, 1) == 0 && mk_os_tcp_nodelay(client, 0) == 0);
+    CHECK(mk_os_tcp_nodelay(server, 1) == 0 && mk_os_tcp_nodelay(server, 0) == 0);
     CHECK(mk_os_local_port(server) == port);
     CHECK(interrupt_accept(listener) == 0);
     CHECK(mk_os_local_port(listener) == -9);
@@ -106,6 +111,7 @@ static int tcp_test(void) {
     CHECK(mk_os_recv(client, bytes, sizeof bytes, 1, 1, deadline) == 1 && bytes[1] == 255);
     CHECK(mk_os_net_close(client) == 0);
     CHECK(mk_os_net_close(client) == -9);
+    CHECK(mk_os_tcp_nodelay(client, 1) == -9);
     CHECK(mk_os_send(client, packet, sizeof packet, 0, 1, 0) == -9);
     CHECK(mk_os_net_close(server) == 0);
     return 0;

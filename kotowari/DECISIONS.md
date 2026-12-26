@@ -1557,8 +1557,10 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   Modes 6 and 7 returned `-EINVAL` before, which the unchanged `os_open` contract
   already allowed. The contracts keep H1–H5 (ch. 04 §9.12): a status range,
   `result = 0` or `result = 64`, the window `[0, 64)`, and no clause about the values
-  read. The interpreter refuses all three (`K0507`). The Windows runtime returns
-  `-ENOTSUP` for each until it has its own implementation. Rejected: a new effect for
+  read. The interpreter refuses all three (`K0507`). Windows implements modes 6 and
+  7 with a [handle-relative walk](../formal/native/windows/FileIO.md#opening-without-links)
+  from a trusted drive root. Process hardening and POSIX file metadata still
+  return `-ENOTSUP` on Windows. Rejected: a new effect for
   process attributes (no manifest could grant it without a language change);
   reporting success where hardening is unavailable, or doing only part of it (a
   service could not tell); lengthening `os_file_snapshot`; and opening by
@@ -1615,16 +1617,17 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   built with this toolchain; the frozen toolchain does not know the new operation, so the
   move and the toolchain change go together. Rejected: a flag argument on `os_tls_server`
   (changes a released signature) and keeping the empty-CA meaning (the failure is silent).
-- **D-211. `os_tls_verified` trusts one fixed file, never the environment.** D-160 made its
+- **D-211. `os_tls_verified` uses a fixed trust source independent of the environment.** D-160 made its
   trust store OpenSSL's default store, chosen at run time through `SSL_CERT_FILE` and
   `SSL_CERT_DIR`. Whoever controls a service's environment could then add an authority to
   what a verified upgrade trusts. On macOS and Linux it now loads exactly `cert.pem` in the
   directory compiled into `libcrypto` (`X509_get_default_cert_file`, with
   `X509_STORE_load_file`), and a missing file trusts nothing. Programs that trust a private
   authority name it to `os_tls_client`. The contract is unchanged (a status), so no proof
-  changes. The Windows runtime is not yet changed: its opt-in to the Windows ROOT store
-  goes through `SSL_CERT_FILE`, and choosing between that store and a fixed file there is
-  left to the owner. Rejected: refusing `os_tls_verified` altogether (it is a 0.1
+  changes. The Windows runtime uses Windows ROOT through the OpenSSL store loader.
+  This uses the existing system roots without requiring a separate file or any
+  environment configuration. Store failure leaves verification unsuccessful.
+  Rejected: refusing `os_tls_verified` altogether (it is a 0.1
   operation), and keeping D-160 (the environment widens trust without any error).
 - **D-212. `#[clear_registers]` clears the caller-saved registers at a function's
   returns.** A secret-handling entry point (p256's signing and key entries are the first

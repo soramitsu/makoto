@@ -21,6 +21,7 @@ def certificates(tool, directory):
     def openssl(*args):
         result = subprocess.run([tool, *args], cwd=directory, input=b"", capture_output=True, timeout=30)
         require(result.returncode == 0, (args, result.stderr))
+        return result.stdout
 
     server_names = {"server": "DNS:localhost,IP:127.0.0.1",
                     "partial": "DNS:f*.example.test", "wildcard": "DNS:*.example.test"}
@@ -38,17 +39,24 @@ def certificates(tool, directory):
             openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "root.pem", "-CAkey", "root.key",
                     "-CAcreateserial", "-days", "1", "-copy_extensions", "copy", "-out", f"{name}.pem")
 
+    # OpenSSL looks up an issuer by hash in a CA directory. Verify the
+    # directory independently so a misnamed file cannot make D-211 pass.
+    subject = openssl("x509", "-in", "root.pem", "-subject_hash", "-noout").strip().decode("ascii")
+    require(len(subject) == 8 and all(c in "0123456789abcdef" for c in subject), subject)
+    (directory / "roots").mkdir()
+    shutil.copyfile(directory / "root.pem", directory / "roots" / (subject + ".0"))
+    openssl("verify", "-no-CAfile", "-no-CAstore", "-CApath", "roots", "-verify_hostname", "localhost",
+            "server.pem")
+
 
 def exercise(binary, directory):
     def pem(name):
         return (directory / name).read_text(encoding="ascii")
 
     client_der = ssl.PEM_cert_to_DER_cert(pem("client.pem"))
-    empty = directory / "empty"
-    empty.mkdir()
     runs = 0
 
-    def case(mode, *, name="localhost", protocol="h2", expected=0, store="root", ca=None,
+    def case(mode, *, name="localhost", protocol="h2", expected=0, store="root", ca_dir=False, ca=None,
              mutual=False, key="client", tls12=False, credentials=None, leaf="server"):
         nonlocal runs
         runs += 1
@@ -94,9 +102,12 @@ def exercise(binary, directory):
                     secure.sendall(b"pong")
                     require(secure.recv(1) == b"", "missing TLS close_notify")
 
-        env = {k: v for k, v in os.environ.items() if not k.startswith("MAKOTO_TLS_")}
-        env.update(SSL_CERT_FILE="org.openssl.winstore:" if store == "windows" else str(directory / f"{store}.pem"),
-                   SSL_CERT_DIR=str(empty))
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("MAKOTO_TLS_") and k not in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+        if store:
+            env["SSL_CERT_FILE"] = "org.openssl.winstore:" if store == "windows" else str(directory / f"{store}.pem")
+        if ca_dir:
+            env["SSL_CERT_DIR"] = str(directory / "roots")
         if ca:
             env["MAKOTO_TLS_CA"] = pem(f"{ca}.pem")
         if mutual:
@@ -114,27 +125,36 @@ def exercise(binary, directory):
             require(result.returncode == 0 and not result.stderr, detail)
             peer.result()
         output = f"{expected}\n".encode()
-        if not expected:
+        if not expected or (mode == "V" and not tls12):
+            # A store setup failure before ClientHello must not pass the trust tests.
             require(names == [None if name == "127.0.0.1" else name], ("wrong SNI", names))
+        if not expected:
             server_der = ssl.PEM_cert_to_DER_cert(pem(f"{leaf}.pem"))
             output += server_der + (protocol or "").encode("ascii") + b"!pong!"
         require(result.stdout == output, detail)
 
     case("C", name="application-auth", store="other")
     case("C", protocol=None, expected=-71)
-    case("V")
-    case("V", protocol=None)
+    # The temporary issuer is absent from Windows ROOT. Neither variable
+    # separately nor both together may add it to os_tls_verified (D-211).
+    case("V", store=None, expected=-71)
+    case("V", store="root", expected=-71)
+    case("V", store=None, ca_dir=True, expected=-71)
+    case("V", store="root", ca_dir=True, expected=-71)
+    case("V", name="127.0.0.1", expected=-71)
+    case("V", protocol=None, expected=-71)
     case("V", name="mismatch", expected=-71)
     case("V", store="other", expected=-71)
-    # This fresh test authority was never installed in Windows.
     case("V", store="windows", expected=-71)
-    case("M", ca="root", store="windows")
     case("V", tls12=True, expected=-71)
-    # For DNS names both verified modes require a DNS SAN and reject partial wildcards (D-209).
-    for mode, roots in (("V", None), ("M", "root")):
-        case(mode, ca=roots, leaf="cn", name="cn.example.test", expected=-71)
-        case(mode, ca=roots, leaf="partial", name="foo.example.test", expected=-71)
-        case(mode, ca=roots, leaf="wildcard", name="foo.example.test")
+    # Trust the same issuer explicitly to isolate the name and protocol checks (D-209).
+    case("M", ca="root", store="windows")
+    case("M", ca="root", name="mismatch", expected=-71)
+    case("M", ca="root", tls12=True, expected=-71)
+    case("M", ca="root", leaf="cn", name="cn.example.test", expected=-71)
+    case("M", ca="root", leaf="partial", name="foo.example.test", expected=-71)
+    case("M", ca="root", leaf="wildcard", name="foo.example.test")
+    case("M", ca="root", leaf="wildcard", name="a.b.example.test", expected=-71)
     case("M", ca="root", store="other", mutual=True, protocol="http/1.1")
     case("M", ca="root", name="127.0.0.1")
     case("M", ca="root", protocol=None)
@@ -144,7 +164,7 @@ def exercise(binary, directory):
     case("M", ca="root", mutual=True, key="server", expected=-22)
     case("A", ca="root", expected=-22)
     case("T", ca="root", expected=-110)
-    # A malformed explicit root must not select the otherwise valid default.
+    # A malformed explicit root must not fall back to the environment.
     case("M", credentials={"MAKOTO_TLS_CA": ""}, expected=-22)
     case("M", credentials={"MAKOTO_TLS_CA": "x" * 4097}, expected=-22)
     print(f"{runs} Windows TLS loopback cases passed")

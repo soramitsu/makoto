@@ -108,26 +108,10 @@ static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *l
     return SSL_TLSEXT_ERR_OK;
 }
 
-/* An explicit file or directory never widens trust to the Windows ROOT
- * store. Its URI opts in to OpenSSL's read-only Windows store loader. */
+/* D-211. Only the Windows ROOT store supplies system trust. Private
+ * authorities must be supplied explicitly to os_tls_client. */
 static int default_roots(SSL_CTX *ctx) {
-    char *file = NULL, *dir = NULL;
-    if (_dupenv_s(&file, NULL, "SSL_CERT_FILE") || _dupenv_s(&dir, NULL, "SSL_CERT_DIR")) {
-        free(file);
-        free(dir);
-        return -12;
-    }
-    int ok;
-    if (file && strcmp(file, "org.openssl.winstore:") == 0) {
-        ok = SSL_CTX_load_verify_store(ctx, file);
-    } else if (file || dir) {
-        ok = SSL_CTX_load_verify_locations(ctx, file, dir);
-    } else {
-        ok = SSL_CTX_set_default_verify_paths(ctx);
-    }
-    free(file);
-    free(dir);
-    return ok == 1 ? 0 : -71;
+    return SSL_CTX_load_verify_store(ctx, "org.openssl.winstore:") == 1 ? 0 : -71;
 }
 
 static int configure(SSL_CTX *ctx, enum mk_tls_mode mode, const uint8_t *ca, uint64_t ca_len,

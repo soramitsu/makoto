@@ -315,6 +315,15 @@ Each implication adds its antecedent as a hypothesis. Earlier hypotheses retain
 their original scope, and the enlarged context must fit the binder and hypothesis
 limits below. [Quantifier introduction](../crates/kamotsu/src/native_proof/quantifiers.rs)
 
+**One identity for each variable in scope.** The rules look a variable up by
+identity and do not track which binder is nearest. No binder in a goal may repeat
+the identity of a goal variable or of a binder around it. The checker tests this
+for the regenerated goal, for a prepared goal, for each subgoal and at the start
+of each translation, and refuses a goal that fails. Copies of one quantifier in
+separate places may share an identity. When right introduction opens one of
+them, the copies in the premises get new identities.
+[Scopes](../crates/ukehi/src/scope.rs)
+
 When a predicate body is both the claim and the right side of a retained
 definition equivalence, its two quantifiers have independent scopes. If opening
 the claim causes a binder collision during option or datatype normalization,

@@ -861,6 +861,26 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
     Ok((program, Rest { charged, entry }))
 }
 
+/// The source error for a use the validator refuses because an earlier check of the place may
+/// no longer hold. The front end checks a place where the source names it and the program
+/// decides what runs before the use, so this refusal is about the source. A place that was
+/// never checked, or any other refusal, is a defect of the front end.
+fn lapsed_check(d: &Diagnostic) -> Option<Diagnostic> {
+    use makoto_validate::validate::{E_BOUNDS, E_RANGE_PROVENANCE, E_VARIANT_PROVENANCE};
+    let rest = match d.code.as_str() {
+        E_BOUNDS | E_RANGE_PROVENANCE => d.message.split_once(": the length of `").filter(|(_, r)| r.contains("` may have changed since "))?.1,
+        E_VARIANT_PROVENANCE => d.message.split_once(": no `VariantCheck` of `").filter(|(_, r)| r.ends_with("(or the place was written since)"))?.1,
+        _ => return None,
+    };
+    // `name#3.field[%t4#9]`: the source knows the name of the root.
+    let root = rest.split(['#', '.', '[', '`']).next().filter(|r| !r.is_empty() && !r.starts_with('%'));
+    let what = root.map_or("this place".to_string(), |r| format!("the part of `{r}` used here"));
+    Some(
+        Diagnostic::error(codes::CHECK_LAPSED, d.span, format!("{what} may have been replaced or removed after it was checked and before this use (ch. 01 §6.2)"))
+            .with_note("compute the new value into a local first, or index or match again after the change"),
+    )
+}
+
 /// Validate the program and collect the facts for the driver.
 fn finish(
     env: &mut Env,
@@ -873,6 +893,16 @@ fn finish(
     let validate = if env.v02() { makoto_validate::validate_02 } else { makoto_validate::validate };
     if let Err(ds) = validate(&program) {
         let mut out = Diagnostics::new();
+        let ds: Vec<Diagnostic> = ds.into_iter().collect();
+        if let Some(lapsed) = ds.iter().map(lapsed_check).collect::<Option<Vec<_>>>() {
+            let mut seen = BTreeSet::new();
+            for d in lapsed {
+                if seen.insert((d.span, d.message.clone())) {
+                    out.push(d);
+                }
+            }
+            return Err(out);
+        }
         for d in ds {
             out.push(Diagnostic::error(
                 codes::INTERNAL,

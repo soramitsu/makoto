@@ -1,0 +1,236 @@
+# Accepted certificates make a program correct
+
+[Valid obligations](data_goal.md) make a run correct. The
+[direct checker](../NativeProof/MixedReceipt.lean) proves that accepted
+certificate bytes make a raw goal true. This packet joins the two. For the
+scalar fragment, the bytes of a package and accepted certificates imply that
+each run returns with its postconditions or exhausts its budget. If termination
+is covered as well, a run with enough steps returns.
+
+## What is proved
+
+`question ids keep d g` in [DataCertGoal](DataCertGoal.lean) turns an
+`Obligation` into declarations, a claim and premises of `Raw`. It answers
+`none` for a form that the raw syntax cannot express with the same meaning.
+`ids` gives each variable its raw identity, `keep` selects hypotheses and `d`
+is the evaluation depth of the checker.
+
+| Theorem | Premises | Conclusion |
+| --- | --- | --- |
+| `distinct` in [DataCertGoal](DataCertGoal.lean) | `question ids keep d g = some q` | The identities of the binders are distinct. |
+| `agrees` in [DataCertTerm](DataCertTerm.lean) | `term xs ids d t = some (k,r)`, and the environment holds the values of the binders | The raw term `r` has a value, and it is the value of `t`. For a formula it is `true` exactly when `t` holds. |
+| `faithful` | `question ids keep d g = some q`, and a valuation that fits the binder types | There is a typed assignment on which the claim, and each selected hypothesis in its place, is `some (.p true)` exactly when the `Term` holds. |
+| `transfers` | `question ids keep d g = some q`, and `q` holds for every typed assignment | `g.Valid p` |
+| `exact` | `question` with all hypotheses gives `q` | `g.Valid p` if and only if `q` holds for every typed assignment |
+| `certified` in [DataCertRun](DataCertRun.lean) | `c.covers k g = true` | `g.Valid p` |
+| `certifiedRun` | the premises of `fromBytes`, with `Settled k p g` for every `g ∈ gs` outside the class `termination` in the place of validity | the conclusion of `fromBytes` |
+| `certifiedTotal` | the premises of `total`, with `Settled k p g` for every `g ∈ gs` in the place of validity | the conclusion of `total` |
+| `certificatesRun`, `certificatesTotal` | the same, with `coversAll k cs gs = true` for a list `cs` of certificates | the same |
+| `certificatesCalls`, `certificatesCallsTotal` in [DataCertAlone](DataCertAlone.lean) | the premises of the row above, with `Static.function p f = true` in the place of `accepts p = true` | the conclusions of `fromBytesCalls` and `totalCalls`. Other functions of the program may have calls, loans, slices and `Vec`. |
+| `certificatesStack`, `certificatesStackTotal` in the same module | the premises of `fromBytesStack` and `totalBytesStack`, with `Covered k p cs` in the place of `Proved p` and `Settled p`, and `layered p = true` in the place of `Layered`. `Covered` says that `coversAll` is `true` for each function with a body | the conclusions of `fromBytesStack` and `totalBytesStack`. The functions call each other with values and shared references, also recursively. |
+
+`c.covers k g` is a function with a Boolean result. It computes the question
+and runs `MixedReceipt.replaySource` on the bytes of `c`. `k` is a checker whose
+Core functions are the audited ones. `Settled k p g` means that some
+certificate covers `g`, or that a Lean proof of `g.Valid p` is given. So a
+function may have certificates for some obligations and Lean proofs for others.
+
+The other premises are those of [data_goal.md](data_goal.md):
+`decode bytes = some p`, `accepts p = true`, `p.fns[fid]? = some f`,
+`f.body = some code`, `goals p f = some gs`, `Admissible`, `Requires`, and
+`f.mayDiverge = false` for termination. In the last three rows no premise mentions
+validity, reached stores or the outcome of a run.
+
+No theorem assumes that identities are distinct. `question` checks it, and
+`distinct` states what the check gives. A raw term of this fragment binds no
+variable, so the identities of the binders are the only ones that could repeat.
+The compiler has the same check for all goals (`Goal::repeats_identity`).
+
+The identities, the selected hypotheses, the depth and the fuel are choices of
+the certificate. They are not trusted. A wrong choice only makes the replay fail.
+The same holds for the name and the digests in the certificate. The theorems
+do not use them. A certificate that was made for another goal is good
+evidence if the checker accepts it for this one.
+
+All proofs use at most `propext`, `Classical.choice` and `Quot.sound`.
+
+## The fragment
+
+A question exists for these forms:
+
+* variables of the machine integers, `MathInt` and `Bool`;
+* integer literals that fit in a signed integer of 128 bits, `true`, `false`,
+  `True`, `False` and the literal of `Unit`;
+* `+`, `-`, `*`, `/`, `%`, `Int.tdiv`, `Int.tmod`, negation and powers of two.
+  Division by zero and negative remainders have the same exact meaning on both
+  sides, that of Lean;
+* the bitwise functions of the prelude;
+* comparisons of integers, and `=` and `≠` between two data values of one kind;
+* the connectives, `decide`, `toBool`, `not` on `Bool`, and conditional
+  expressions with data in both branches.
+
+The answer is `none` for quantifiers, structs, arrays, options and every
+other aggregate, for wider literals, for the forms of the next section, for equal
+identities, for more than 4096 binders, and for terms deeper than `d`.
+
+A question may still have no accepted certificate. The replay also limits the
+size of a goal, for example to 64 variables in use and 128 hypotheses. The
+direct route reads linear arithmetic only. The replay in Lean stops at a
+nonlinear hypothesis, so `keep` leaves such hypotheses out. This is sound by
+`transfers`.
+
+## Where the languages differ
+
+Four forms are refused because their meanings differ. Each has a theorem in
+[DataCertRun](DataCertRun.lean) with an example and with the refusal.
+
+* `eqDiffers`: `True = False`, as an equality of two formulas, holds as a `Term`
+  and is false as a raw term. A `Term` compares the values, and a formula
+  has only one value. The raw language compares the truth of both sides.
+* `iteDiffers`: `if True then True else True` as a formula does not hold as a
+  `Term` and is true as a raw term.
+* `unitDiffers`: for a variable `u` of type `Unit`, `u = ()` holds as a `Term`. The
+  checker has no value for `u`, so the raw term is not true. Such a variable may be
+  declared when no term uses it.
+* `wideDiffers`: `2^127` equals itself as a `Term`. It does not fit in a signed
+  integer of 128 bits, so it has no raw value.
+
+None of the 28491 obligations in the comparison of [data_goal.md](data_goal.md)
+contains one of the first three forms.
+
+## The instance
+
+`twice(n)` adds 2 in a loop, for `n` from 0 to 1000, and promises `2 * n`. The
+compiler releases it with the native profile. It has ten obligations, one of
+them for termination. All ten certificates have the selector `direct`.
+
+These facts are Lean theorems, checked by the kernel on the released data:
+
+| Theorem | Statement |
+| --- | --- |
+| `decoded` in [DataCertDecode](DataCertDecode.lean) | The bytes of the Core file decode to `program`. |
+| `accepted` in [DataCertAsked](DataCertAsked.lean) | The static checker accepts `program`. |
+| `asked` | The questions of `goals program twice` are the ten raw goals in `DataCertSteps`, in order and with the same identities. |
+| `call0_0` to `call9_1` in [DataCertCalls](DataCertCalls.lean) and [DataCertMoves](DataCertMoves.lean) | The Core of the checker returns `true` on each matrix with the released weights. |
+| `good0` to `good9` | The question gives these matrices. |
+| `doubles` in [DataCertInstance](DataCertInstance.lean) | If ten files spell the ten certificates of one release, then for each `n` from 0 to 1000 there is a number of steps from which every run of the Core file returns `2 * n`. |
+| `spelled0` to `spelled9` and `released` in the generated module `DataCertEvidence` | The ten files of this release spell the certificates. |
+| `runs` in the same module | The conclusion of `doubles` without a premise about files. |
+| `sameChecker` in the generated module `DataCertMatched` | The four functions of the checker are those of the Core that the compiler embeds. |
+
+[DataCertSteps](DataCertSteps.lean) holds the data: the bytes of the Core, the
+raw goals that Ukehi gave to its checker, the matrices and the weights. The driver
+writes this file and the two modules with the calls again from a new release and
+requires equality. So it is a
+finite check, and no proof, that the data come from the compiler. The digest of a
+release depends on every source file of the compiler. For this reason the
+certificate files are not stored here. The driver writes `DataCertEvidence` for the
+compiler that it builds.
+
+The kernel cannot unfold the sort of the columns in the original checker.
+[DataCertQuick](DataCertQuick.lean) replaces it by a structural sort, and
+`sameRows` proves that the matrices are the same.
+
+## What is only tested
+
+These are finite checks by a program.
+
+* The data in `DataCertSteps` are those of the release.
+* The driver follows the release from the Ofuda to the raw goals: the digest of the
+  sources, the Core, the text of each statement, the digests of the goals, the base,
+  the certificate files and the arguments of each call.
+* [DataCertVM](DataCertVM.lean) compares the questions with the raw goals of
+  Ukehi and evaluates `covers` with compiled Lean:
+
+| Function | Obligations | Equal goals | Selector `direct` | Accepted |
+| --- | --- | --- | --- | --- |
+| `twice` | 10 | 10 | 10 | 10 |
+| `product` of [DataGoalInstance](DataGoalInstance.lean), from source text | 18 | 18 | 12 | 12 |
+| `bump`, `twice` and `down`, which call each other and themselves | 12 | 12 | 12 | 12 |
+
+  The other six certificates of `product` have the selectors `bounds` (2),
+  `sliced` (2), `cases` (1) and `polynomial` (1). They are not covered here.
+  `productValid` proves all obligations in Lean for the program of that module,
+  which the production builders write and not the front end. For the third package
+  the program also evaluates the static check for calls and `layered`. So all
+  premises of
+  `certificatesStackTotal` about the program were computed for this release, by
+  compiled Lean and not by the kernel.
+  The compiler ends a branch early when two of its inequalities contradict each
+  other. The weights fit only the matrices with the same stops. The program
+  computes this rule again and passes it as `hints` of the certificate. Without it
+  the certificate for the decrease of the measure of `down` is refused. The
+  theorems hold for all `hints`.
+* Of the 28491 obligations of [data_goal.md](data_goal.md), 9528 have a
+  question. The other 18963 are refused: 16096 for the type of a variable, 2243
+  for a wide literal, 534 for depth or kind, 16 for an aggregate, and 74 for
+  more than one of the last three reasons. Whether a certificate exists for a
+  question was not tested there.
+
+## Controls
+
+* Thirty-one changes to the translation, to a statement, or to the data must fail at
+  a named theorem. They include an equality or a conditional of formulas,
+  swapped operands, the wrong division, an unknown variable, a wide literal, a
+  `Unit` variable, equal identities, a wrong kind, the claim as a premise, a
+  replay whose answer is ignored, a missing certificate, also of a called
+  function, a missing premise of the main theorems, another matrix, another
+  weight, another goal, another program and another result.
+* Another certificate file and another base must fail at `spelled0`.
+* The program refuses a changed weight, exchanged files and a longer file, and
+  it reports a changed goal.
+* The comparison with the Ofuda refuses eight changed files, among them a
+  changed source of the compiler and a changed checker.
+* The compiler leaves exactly the false obligation open in three functions:
+  `twice` and `product` with a false postcondition, and `next` of
+  [DataGoalInstance](DataGoalInstance.lean), whose overflow obligation is not
+  valid.
+* `--archive` refuses a changed source.
+
+## Trusted
+
+* The kernel of Lean and `leanchecker`
+* `machine`, the Lean model of a run, and `Requires` and `Promises` as the
+  meaning of contracts
+* The programs that perform the finite checks: the driver, the compiled Lean
+  and the exporter of the compiler
+
+The verdict of Rust is not trusted. The theorems use the run of the checker in
+Lean.
+
+## Not covered
+
+* The selectors `sparse`, `bounds`, `sliced`, `cases`, `polynomial`,
+  `contextual` and all others. Such an obligation needs a Lean proof.
+* That Ukehi equals `goals` for every program. The equality of the raw goals is
+  proved for `twice` and tested for the other two packages.
+* That a certificate exists for each valid obligation
+* Everything that [data_goal.md](data_goal.md) leaves out, among it slices,
+  vectors and ghost code. Obligations about data structures and quantifiers have
+  no question and need a Lean proof.
+* The front end and the generated machine code. The theorem starts at the Core
+  file.
+* A signed review. The driver releases with `--unreviewed`, the option for a local
+  rehearsal. It changes no goal and no certificate.
+
+## Reproduction
+
+Lean 4.30.0, `leanchecker` and an offline Rust toolchain must be on the path. The
+Rust sources come from this repository, or from the folder after `--source`.
+The report pins each source file of the compiler, with every file of
+`crates/ukehi/src`.
+
+```
+python3 formal/lean/audit/S1/data_cert.py --work NEW-FOLDER
+python3 formal/lean/audit/S1/data_cert.py --archive NEW-FOLDER
+```
+
+The first command builds the compiler from a copy of the sources, releases the
+packages, compiles every Lean module with warnings as errors, replays them with
+`leanchecker`, runs the comparisons and the controls, and requires the pinned
+report. `--jobs` sets the number of parallel Lean processes. Each of them can
+need 7 GB of memory. `--tools FOLDER/source` uses the binaries of an earlier run
+again. The release still has to name the
+digest of the present sources. The second command checks a finished folder
+without Rust or Lean. If the data of a release change, `--data NEW-FOLDER` writes
+the three data modules again from that run.

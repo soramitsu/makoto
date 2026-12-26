@@ -788,6 +788,10 @@ jobs:
         run: |
           python -B formal/native/windows/sdk_abi.py --architecture ${{ matrix.arch }}
           if ($LASTEXITCODE -ne 0) { throw "Windows SDK comparison failed" }
+          python -B formal/native/windows/clocks.py --architecture ${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) { throw "Windows clock object comparison failed" }
+          python -B formal/native/windows/scheduler_machine.py --architecture ${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) { throw "Windows worker yield object comparison failed" }
           rustc --edition 2021 -O formal/native/windows/byte_order.rs -o "$env:RUNNER_TEMP/byte_order.exe"
           if ($LASTEXITCODE -ne 0) { throw "Cannot build byte order control" }
           & "$env:RUNNER_TEMP/byte_order.exe"
@@ -830,8 +834,16 @@ jobs:
         run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
       - name: Compare the full parallel-map entry with its native executable
         run: cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
-      - name: Qualify all ten releases and execute every short pair input on Windows
-        run: python -B scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --pair-statuses target/windows-pair.status
+      - name: Qualify the console releases, variable reads and every short pair input on Windows
+        run: python -B scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --reader-inputs target/windows-reader --pair-statuses target/windows-pair.status
+      - name: Bind the variable-read export to this producer
+        if: *trusted_windows_run
+        run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-reader
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-reader-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-reader
+          if-no-files-found: error
       - name: Exercise Windows I/O failures on the verified executables
         run: python -B formal/native/windows/native_io.py ${{ matrix.arch }} --inputs target/windows-inputs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -953,6 +965,14 @@ jobs:
           create-storage-record: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: windows-reader-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: reader
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: reader/provenance.json
+          create-storage-record: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: windows-reviewed-${{ matrix.arch }}-${{ github.run_attempt }}
           path: reviewed
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -1001,6 +1021,10 @@ jobs:
         run: |
           rustup toolchain install 1.94.1 --profile minimal
           cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-reader-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-reader
       - name: Prove the linked Windows entries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1027,6 +1051,9 @@ jobs:
           python -B formal/native/windows/refine.py "$ARCH" --mutations "${provenance[@]}" \
             --kamotsu target/debug/kamotsu --inputs target/windows-inputs \
             --output "target/windows-proofs/$ARCH"
+          python -B formal/native/windows/reader.py "$ARCH" "${provenance[@]}" \
+            --inputs target/windows-reader --makotoc target/debug/makotoc --bound 2 --jobs 3 \
+            --output "target/windows-proofs/$ARCH/reader"
       - name: Check all ten Core entries and compare every short pair input with the compiled Lean model
         run: |
           python -B formal/native/windows/pair_sweep.py "${{ matrix.arch }}" target/windows-inputs/pair.exe \
@@ -1126,7 +1153,7 @@ jobs:
             provenance=(--unsigned)
           fi
           for arch in x86_64 aarch64; do
-            for group in inputs reviewed provider; do
+            for group in inputs reader reviewed provider; do
               gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
                 --name "windows-$group-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/windows/$group/$arch"
             done

@@ -23,6 +23,9 @@ example : evaluate (binary .add8 255 1) [] = none := by rfl
 example : evaluate (binary .sub 0 1) [] = none := by rfl
 example : evaluate (binary .addWrap8 255 1) [] = some (0, ⟨[], [], 0⟩) := by rfl
 example : evaluate (binary .subWrap8 0 1) [] = some (255, ⟨[], [], 0⟩) := by rfl
+example : evaluate (binary .and8 240 170) [] = some (160, ⟨[], [], 0⟩) := by rfl
+example : evaluate (binary .or8 240 170) [] = some (250, ⟨[], [], 0⟩) := by rfl
+example : evaluate (binary .xor8 240 170) [] = some (90, ⟨[], [], 0⟩) := by rfl
 example : evaluate (single [.bind 0 (.cast8 (.lit 256)), .ret (.copy 0)]) [] = none := by rfl
 
 -- A nested reborrow must preserve changes to the caller's buffer.

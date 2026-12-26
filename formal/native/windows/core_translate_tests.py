@@ -58,6 +58,10 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(translate(raw(program) + b"\n"), term)
         with patch.dict(add, op="AddWrap"):
             self.assertEqual(translate(raw(program)), term.replace(".add8", ".addWrap8"))
+        for op, name in (("BitAnd", "and8"), ("BitOr", "or8"), ("BitXor", "xor8")):
+            with self.subTest(op=op), patch.dict(add, op=op):
+                self.assertEqual(translate(raw(program)), term.replace(".add8", "." + name))
+                self.reject(program, [(add, "rhs", literal(1, "Usize")), (main["locals"][3], "ty", SIZE)])
         with patch.dict(branch, then_block=branch["else_block"], else_block=branch["then_block"]):
             self.assertNotEqual(translate(raw(program)), term)
         self.reject(program, [

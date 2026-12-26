@@ -688,6 +688,15 @@ error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 | `os_tls_verified(handle, host, n, alpn, alpn_len)` | TLS 1.3 with the OpenSSL trust store (below) and DNS name or IP address verification. A DNS name matches only a `dNSName` of the leaf's subjectAltName, never its subject CN, and a wildcard only as the whole left-most label (D-209). When the server selects ALPN it must match the requested protocol. Failure closes the socket. |
 | `os_tls_peer_der(handle, out)` | Encoded byte length of the TLS peer's X.509 leaf. This TLS mode uses application-layer identity authentication. Callers must bind the DER leaf to a trusted application peer before accepting application messages. |
 
+On Windows, `os_open` modes 6 and 7 start at a trusted local drive root.
+They accept `C:/data/input`, `C:\data\input` or a path beginning with a
+single separator on the current drive. Use the same separator throughout.
+A drive root alone is valid for mode 7. Mixed separators, wildcards,
+trailing dots or spaces, UNC and device paths and named streams give
+`-EINVAL`. A reparse point in the walk, including a junction, gives
+`-ELOOP`. Windows returns `-ENOTSUP` for the POSIX metadata operations
+`os_file_stat` and `os_path_stat`.
+
 Native crypto provides X25519, ML-KEM-768 seed expansion and decapsulation,
 context-bound ML-DSA-65 verification, ChaCha20-Poly1305, Argon2id and BLS
 signatures. The compiler's typed host table in
@@ -733,9 +742,9 @@ program. The file's contents are an input of the running program, as its peer an
 clock are, and not part of a build or of a plan digest (ch. 05 §2.3). A program that
 trusts a private authority names it to `os_tls_client`.
 
-On Windows (not yet changed by D-211), an explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` selects only
-the supplied PEM locations. The special `SSL_CERT_FILE` value
-`org.openssl.winstore:` selects Windows ROOT through OpenSSL instead.
+On Windows, `os_tls_verified` uses Windows ROOT through OpenSSL's
+`org.openssl.winstore:` loader. It ignores `SSL_CERT_FILE` and `SSL_CERT_DIR`
+and fails closed if the store is unavailable (D-211).
 [0.2] `os_tls_client` never reads this store: it trusts exactly its `ca_pem`, which must
 be non-empty (§8.11, D-208).
 
@@ -1056,6 +1065,11 @@ No finite set of integer and range patterns covers every `BigInt` or
   components. It cannot be moved out of. Writing through an in-place binding requires the
   scrutinee place to be writable. Or-patterns bind nothing. Integer range patterns are
   inclusive.
+- An assignment names its component before it evaluates the right side (§6.2). A `Vec` can
+  lose that element while the right side runs, and an enum or `Option` can lose that
+  payload. An assignment whose right side may replace or remove the component on its left
+  is an error (`E0668`): `v[i] = { v = w; 1 };` and, for an in-place binding `x` of
+  `o[i]`, `x.n = { o[j] = None; 1 };`. Compute the value into a local first.
 - `let Pattern = e else { … };` requires the `else` block to never complete normally.
 - `e?` requires `e: Result<T, E1>` in a function returning `Result<U, E2>`, or
   `e: Option<T>` in a function returning `Option<U>`. On `Ok(x)` it yields `x`. On

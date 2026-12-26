@@ -283,3 +283,44 @@ fn the_attribute_leaves_only_the_c_export() {
         ["caller", "other", "secret"]
     );
 }
+
+/// Methods are exported under C identifiers, so they can have inline Rust and need the same rule.
+#[test]
+fn a_cleared_method_leaves_only_the_c_export() {
+    let source = "pub struct Key { word: u64 }
+        impl Key {
+            #[clear_registers] pub fn secret(x: u64) -> u64 { x ^ 5 }
+            pub fn caller(x: u64) -> u64 { let y = Key::secret(x); y +% 1 }
+            pub fn other(x: u64) -> u64 { x +% 1 }
+        }
+        fn main() {}";
+    let names = |text: &str| {
+        let options = makoto_front::Options {
+            package: "cleared".into(),
+            granted: None,
+        };
+        let p = makoto_front::check_linked_package_as(
+            makoto_front::LanguageProfile::V0_2,
+            &[("src/main.mkt", text.as_bytes())],
+            &options,
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .program;
+        let library = library(&p, Mode::Release);
+        for name in ["secret", "caller", "other"] {
+            let symbol = format!("_4main3Key_{name}(");
+            assert!(library.header.contains(&symbol), "{}", library.header);
+        }
+        library
+            .rust_inline
+            .into_keys()
+            .map(|k| k.rsplit('_').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(source), ["other"]);
+    assert_eq!(
+        names(&source.replace("#[clear_registers] ", "")),
+        ["caller", "other", "secret"]
+    );
+}

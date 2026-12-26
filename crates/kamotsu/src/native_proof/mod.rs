@@ -405,11 +405,21 @@ impl From<&str> for ReplayError {
 
 type Branches = Vec<Vec<Vec<i128>>>;
 
+/// The rules look a variable up by identity. A goal in which one identity stands for two
+/// variables at one place would give a fact about the outer one to the inner one.
+fn single_scope(goal: &ukehi::Goal) -> Result<(), String> {
+    if goal.repeats_identity() {
+        return Err("a bound variable repeats the identity of a variable in scope".into());
+    }
+    Ok(())
+}
+
 fn matrices(
     translation: Translation,
     definitions: &ukehi::DefinitionBodies,
     goal: &ukehi::Goal,
 ) -> Result<(Branches, Option<String>), String> {
+    single_scope(goal)?;
     match translation {
         Translation::Direct => lower::lower_with_notes(goal),
         Translation::BoundedWords => function_bounds::words(goal, definitions),
@@ -677,6 +687,7 @@ fn check(
     }
     let selected = obligation.for_model_proof(symbolic);
     let obligation = selected.as_ref();
+    single_scope(&obligation.goal)?;
     let prepared_goal;
     let goal = if contracts {
         prepared_goal = linear4::prepare_contract_cases(&obligation.goal, definitions)?;
@@ -768,6 +779,8 @@ fn check(
     } else {
         &obligation.goal
     };
+    // A preparation can copy a quantifier into another scope.
+    single_scope(goal)?;
     if !matches!(cert.translation, Translation::Pruned) && !cert.cuts.is_empty() {
         return Err("unexpected native prefix selections".into());
     }
@@ -1288,6 +1301,7 @@ fn component_goals(
     goal: &ukehi::Goal,
     definitions: &ukehi::DefinitionBodies,
 ) -> Result<Vec<ukehi::Goal>, String> {
+    single_scope(goal)?;
     let goals = match rule {
         Translation::DiscreteCases => discrete::goals(goal, definitions)?,
         Translation::DiscreteRanges => discrete_ranges::goals(goal, definitions)?,
