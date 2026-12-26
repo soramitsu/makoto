@@ -210,8 +210,12 @@ their results separately.
   updates and immediate reuse after success or error. The
   [call machine](real_goals.md#host-calls-in-the-call-machine) proves a
   bounded host rule and executes the decoded Gate draw and Crypto
-  signing wrapper under the declared reply contracts.
+  signing wrapper under the declared reply contracts. The
+  [mixed engine](host_box.md) tracks fresh and retired identities across
+  ordinary calls with both host and box operations.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
+  The [Echo audit](real_goals.md#echo-mutex-callback) follows lock
+  acquisition, callback execution, publication and unlock on released Core.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
   The entry postcondition retains its original input. A join can use the

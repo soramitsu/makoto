@@ -18180,6 +18180,26 @@ decoded postconditions for all admitted replies. Neither adds generic
 package rows. First open work includes generating host rules for arbitrary
 caller frames, effects across tasks and production provider correspondence.
 
+#### Windows calls, allocation and mutex execution
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/host_box.py" --work /tmp/s1-host-box --checked /tmp/s1-package \
+  --host /tmp/s1-host-machine/proof --compiler "$PWD/target/release/makotoc"
+python3 -B "$audit/echo_lock.py" --work /tmp/s1-echo-lock \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
+```
+
+The [mixed engine](../formal/lean/audit/S1/host_box.md) checked 150
+theorem declarations, eight nested call outcomes and nine refusal cases.
+The [Echo mutex audit](../formal/lean/audit/S1/real_goals.md#echo-mutex-callback)
+checked 204 theorem declarations, 288 callback runs, two task orders,
+four unlock replays and 21 refusals. It proves sequential replay of
+successful updates for any finite dispatch order on the same cell.
+First open work includes static progress across allocating calls, deriving
+the mutex mapping from the caller and generating invariant preservation
+for arbitrary callbacks.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

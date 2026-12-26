@@ -1,0 +1,89 @@
+"""Replay the mixed host, call and fallible box engine on a compiled fixture."""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+
+import data_call
+import data_package
+
+HERE = Path(__file__).resolve().parent
+MODULES = ("HostBoxEngine", "HostBoxRun", "HostBoxEntry", "HostBoxTrial")
+OBSERVER = "HostBoxCases.lean"
+EXPECTED = ["8 mixed runs and 9 rejection controls passed"]
+MANIFEST = """[package]
+name = "boxmixed"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[capabilities]
+alloc = true
+time = true
+"""
+
+
+def sample(work, compiler):
+    folder = work / "sample"
+    (folder / "src").mkdir(parents=True)
+    source = (HERE / "HostBox.mkt").read_bytes()
+    destination = folder / "src/main.mkt"
+    destination.write_bytes(source)
+    (folder / "Kamotsu.toml").write_text(MANIFEST, encoding="utf-8", newline="\n")
+    raw = subprocess.run([compiler, "emit-core", folder], cwd=work, check=True,
+                         stdout=subprocess.PIPE).stdout
+    if destination.read_bytes() != source:
+        raise ValueError("sample changed during compilation")
+    path = work / "mixed.json"
+    path.write_bytes(raw.removesuffix(b"\r\n").removesuffix(b"\n"))
+    return path
+
+
+def reuse(tree, checked, host):
+    """Match the imported proof sources before linking any trusted objects."""
+    machine = data_package.cert.machine
+    package = data_package.sources()
+    live = {}
+    todo = ["HostEngine"]
+    while todo:
+        name = todo.pop()
+        if name in live or name in package:
+            continue
+        source = (data_package.HERE / (name + ".lean")).read_text(encoding="utf-8")
+        live[name] = source
+        todo.extend(machine.scalar.imports(source))
+    prior = machine.closure(package | live, ["HostEngine", "DataBoxOracleOwners"])
+    machine.load_dependencies(tree, [checked], {k: prior[k] for k in prior if k not in live})
+    machine.load_dependencies(tree, [host], live)
+    print(f"Matched {len(prior)} trusted dependency sources.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checked", type=Path, required=True, help="trusted data_package.py proof directory")
+    parser.add_argument("--host", type=Path, required=True, help="trusted windows_host.py proof directory")
+    parser.add_argument("--compiler", type=Path, required=True, help="makotoc executable")
+    parser.add_argument("--work", type=Path, required=True, help="new disposable directory")
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir()
+    core = sample(work, args.compiler.resolve(strict=True))
+    machine = data_package.cert.machine
+    tree = work / "proof"
+    tree.mkdir()
+    reuse(tree, args.checked.resolve(), args.host.resolve())
+    modules = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
+    machine.replay(tree, modules, 1)
+    print(*machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
+    shutil.copyfile(HERE / OBSERVER, tree / OBSERVER)
+    observed = machine.execute(tree, ["--run", OBSERVER, str(core)])
+    if observed != EXPECTED:
+        raise ValueError(f"unexpected mixed observer result {observed!r}")
+    print(*observed, sep="\n")
+
+
+if __name__ == "__main__":
+    main()

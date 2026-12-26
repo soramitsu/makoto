@@ -500,3 +500,35 @@ ordinary functions with an ordinary call. It checks the table in Lean.
 It assumes successful decoding for its byte-level example. Fourteen altered
 labels, claims and rows were refused. The existing ordinary rule still
 refuses the separate example of a caller directly using a refined return.
+
+## Echo mutex callback
+
+```sh
+python3 -B formal/lean/audit/S1/echo_lock.py --work /tmp/s1-echo-lock \
+  --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
+```
+
+The [driver](echo_lock.py) compares Echo Core with the reviewed Ofuda
+and checks the ordered release inventory. [EchoLock](EchoLock.lean)
+locates site 47 and captures the two counters from slots 16 and 17.
+An external mapping associates the shared handle in slot 1 with a mutex.
+The payload is read when the task acquires the mutex. The callback
+enters function 13, which calls function 16 with an exclusive loan.
+
+[EchoLockTasks](EchoLockTasks.lean) relates callback failure and
+publication to scheduler transitions. [EchoLockReplay](EchoLockReplay.lean)
+replays the successful callback under the suspended stack. Its last
+step releases the lock and switches tasks with the caller at the next
+instruction. The budget accounts for the existing stack and ticks.
+[EchoLockTrace](EchoLockTrace.lean) proves that any finite sequence of
+these successful firings on one cell has the same final payload as
+ordinary callback executions in dispatch order. Other cells are unchanged.
+Validity of the final payload can be checked by evaluating the declared
+counter refinement on the sequential result. The preservation theorem
+takes preservation on all valid cell inputs as a premise.
+
+The run audited 204 theorem declarations, exercised 288 callback runs,
+both task orders and four unlocks, and rejected 13 malformed cases and
+eight insufficient budgets. The probe supplies a test frame. General
+shared handle resolution, service entry reachability and fairness remain
+open.
