@@ -17,15 +17,20 @@ def samples {obs : Obs} (a : Host.State) (tape : Machine.Tape obs) : Replies →
   | [] => True
   | r::rs => r = current a tape ∧ samples (change a r) (Machine.tail tape) rs
 
-def report {obs : Obs} (a : Host.State) (w : World) (tape : Machine.Tape obs) : Post obs :=
-  fun mem val => val = number 0 .U8 ∧ ∃ rs x last, samples a tape rs ∧
+def Mode.output {p : Schema.Program} {f : Func} (mode : Mode p f) (x : Int) : Raw.Full.Value :=
+  match mode with
+  | .direct => number x .U8
+  | .nested _ => number 0 .U8
+
+def report {obs : Obs} {p : Schema.Program} {f : Func} (mode : Mode p f) (a : Host.State) (w : World) (tape : Machine.Tape obs) : Post obs :=
+  fun mem val => ∃ rs x last, val = mode.output x ∧ samples a tape rs ∧
     GateLoop.run GateLive.inputs a rs = .returned x last [] ∧ 1 ≤ x ∧ x ≤ 255 ∧
     mem.world = GateLive.charge w rs.length ∧ ∀ i, mem.tape i = tape (i + rs.length)
 
 variable {p : Schema.Program} {f g h : Func} {sp gp mp : Spans} {x : Int}
   {obs : Obs} {w : World} {tape : Machine.Tape obs}
 
-variable {a : Host.State} {s : Store} {n ticks : Nat} {Q : Post obs}
+variable {mode : Mode p f} {a : Host.State} {s : Store} {n ticks : Nat} {Q : Post obs}
 
 theorem allowed (a : Host.State) (tape : Machine.Tape obs) :
     Host.Admitted obs (GateRandom.request 1 GateLive.inputs) a (current a tape) :=
@@ -41,10 +46,10 @@ theorem samples.valid {rs : Replies} (ok : samples a tape rs) :
 
 theorem retryReport {mem : Machine.Memory obs} {val : Raw.Full.Value}
     (again : GateLoop.accepts (change a (current a tape)) = false)
-    (later : report (change a (current a tape)) (Host.charge .random w)
-      (Machine.tail tape) mem val) : report a w tape mem val := by
-  obtain ⟨ret,rs,x,last,sampled,done,lo,hi,world,unused⟩ := later
-  refine ⟨ret,current a tape::rs,x,last,⟨rfl,sampled⟩,?_,lo,hi,?_,?_⟩
+    (later : report mode (change a (current a tape)) (Host.charge .random w)
+      (Machine.tail tape) mem val) : report mode a w tape mem val := by
+  obtain ⟨rs,x,last,ret,sampled,done,lo,hi,world,unused⟩ := later
+  refine ⟨current a tape::rs,x,last,ret,⟨rfl,sampled⟩,?_,lo,hi,?_,?_⟩
   · unfold change at again
     rw [GateLoop.run,if_neg (show ¬ _ from Bool.eq_false_iff.mp again)]
     exact done
@@ -72,14 +77,14 @@ theorem accepted (one : GateLoop.One a)
   obtain ⟨_,_,_,_,_,_,_,_,_,_,lo,hi⟩ := progress
   exact ⟨lo,hi,ran⟩
 
-theorem requestStep (d : Typed.Decl p f g sp gp) (m : Main p f h mp) (live : LoopStore s a)
+theorem requestStep (d : Typed.Decl p f g sp gp) (mode : Mode p f) (live : LoopStore s a)
     (ty : Typed.Typed p f s) (w : World) (tape : Machine.Tape obs) :
     let b := change a (current a tape)
     let t := HostLive.write s 1 (some 0) b
     LoopStore t b ∧ Typed.Typed p f t ∧ t.locals[1]? = some (number b.status .I64) ∧
-      (inside p h mp n Q (control (.block (rest sp) :: inLoop sp) (ticks+1))
+      (inside mode n Q (control (.block (rest sp) :: inLoop sp) (ticks+1))
           ⟨frame t,Host.charge .random w,Machine.tail tape⟩ →
-       inside p h mp (n+1) Q (control (atCall sp) ticks) ⟨frame s,w,tape⟩) := by
+       inside mode (n+1) Q (control (atCall sp) ticks) ⟨frame s,w,tape⟩) := by
   have place := live.ready d.toShape
   have check : Machine.check p (frame s) GateLive.kind = some (f,GateLive.site a.buf) := by
     simp [Machine.check,frame,d.main,place,Machine.writable,guard]
@@ -89,7 +94,7 @@ theorem requestStep (d : Typed.Decl p f g sp gp) (m : Main p f h mp) (live : Loo
     Typed.host (rs := []) (n := ticks) (w := w) d live ty (allowed a tape)
   refine ⟨preserved,typed,status,fun post =>
     inner (c := control (atCall sp) ticks) (z := control (.block (rest sp) :: inLoop sp) (ticks+1))
-      (v := none) (adv := {}) m eff (Typed.frameShape d typed) ?_ post⟩
+      (v := none) (adv := {}) mode eff (Typed.frameShape d typed) ?_ post⟩
   obtain ⟨g,found,noBody⟩ := d.host
   refine Typed.advance (op := .next) ?_ rfl (fun _ => rfl)
   simp [GateLive.kind,Raw.plan,Raw.invoke,found,noBody]

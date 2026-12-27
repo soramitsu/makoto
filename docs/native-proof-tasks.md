@@ -18324,6 +18324,17 @@ and 2/213 archived bodies. The latter have no questions. The ordinary
 generator and package verdicts are unchanged. General host generation,
 arbitrary caller frames and the production correspondence are still open.
 
+#### Standalone draw on every host stream
+
+Repeat the [entry replay](#gate-from-the-released-windows-entry)
+and [combined audit](#one-decoded-gate-program-for-the-host-and-scalar-proofs).
+They checked 224 and 35 theorem declarations. All 510 pairs of
+window executions agreed on the consumed effects and next reply.
+Five insufficient resource cases, six waiting prefixes and 18 exact
+budget checks passed. The same proof covers depth two for draw and
+three for main. The first open family is a general host condition
+generator independent of the released Gate layout.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

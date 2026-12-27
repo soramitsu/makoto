@@ -62,7 +62,8 @@ def main():
     replay(tree, args.parent, args.host, args.checked)
     result = cert.machine.execute(tree, ["--run", real.HERE / "GateEntryProbe.lean", path])
     real.require(result == [
-        "gate: 510 entry executions, 6 waiting prefixes, 18 budget boundaries, 4 resource refusals and 12 entry controls OK"],
+        "gate: 510 paired entry and draw executions, 6 waiting prefixes, 18 budget boundaries, "
+        "5 resource refusals and 12 entry controls OK"],
         f"unexpected Gate entry result {result!r}")
     print(*result, sep="\n")
 

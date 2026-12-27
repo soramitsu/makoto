@@ -22,8 +22,7 @@ private def replies (n : Nat) (v : Fin 256) : Machine.Tape obs := fun i a =>
     if i % 2 = 0 then Host.fallback obs a.call a.initial else respond 0 a
   else if i = n then respond v a else respond 93 a
 
-private def execute (p : Schema.Program) (b : Raw.Budget) (fuel n : Nat) (v : Fin 256) : Option (Machine.Result Raw.Window obs) := do
-  let some i := p.entry | none
+private def executeAt (p : Schema.Program) (i : Nat) (b : Raw.Budget) (fuel n : Nat) (v : Fin 256) : Option (Machine.Result Raw.Window obs) := do
   let some h := p.fns[i]? | none
   let some c := Raw.beginAt Raw.machine p i | none
   let some s := Calls.prepare p h [] | none
@@ -31,9 +30,20 @@ private def execute (p : Schema.Program) (b : Raw.Budget) (fuel n : Nat) (v : Fi
     ⟨Calls.boot h i s b,Effects.World.finite [some 9],replies n v⟩
   return drive Raw.machine (Machine.engine obs) p h b fuel c input
 
+private def execute (p : Schema.Program) (b : Raw.Budget) (fuel n : Nat) (v : Fin 256) :
+    Option (Machine.Result Raw.Window obs) := do
+  let i ← p.entry
+  executeAt p i b fuel n v
+
 private def trial (p : Schema.Program) (n : Nat) (v : Fin 256) : Bool := Id.run do
   let some (.success ans) := execute p ⟨160,3⟩ 220 n v | return false
+  let some (.success draw) := executeAt p 5 ⟨160,2⟩ 220 n v | return false
   let a := ans.memory.calls
+  let d := draw.memory.calls
+  let next := (draw.memory.tape 0 (GateLive.site [0])).val
+  unless draw.value == number v.val .U8 && d.live.fid == 5 && d.saved.isEmpty &&
+      d.live.store.inventory.isEmpty && draw.memory.world.history == ans.memory.world.history &&
+      next.status == 0 && next.written == [93] && draw.state.saved.isEmpty do return false
   let r := (ans.memory.tape 0 (GateLive.site [0])).val
   return ans.value == number 0 .U8 && ans.memory.world.history == List.replicate (n+1) Effect.rand &&
     r.status == 0 && r.written == [93] && a.live.fid == 6 && a.saved.isEmpty &&
@@ -67,6 +77,7 @@ def main (args : List String) : IO Unit := do
     for i in List.finRange 255 do
       unless trial p n ⟨i.val+1,by omega⟩ do
         failCheck s!"bad return for {i.val+1} after {n} retries"
+  let some (.rejected ..) := executeAt p 5 ⟨160,1⟩ 220 0 1 | failCheck "predicate depth skipped"
   for (b,fuel) in [(Raw.Budget.mk 160 2,220),(⟨0,3⟩,220),(⟨160,3⟩,1),(⟨160,3⟩,0)] do
     let some (.rejected ..) := execute p b fuel 0 1 | failCheck "accepted insufficient budget"
   for n in [0,1,2,16,64,256] do
@@ -80,4 +91,4 @@ def main (args : List String) : IO Unit := do
       failCheck "different result at exact budget"
     for (steps,limit) in [(cost-1,fuel),(cost,fuel-1)] do
       let some (.rejected .limit ..) := execute p ⟨steps,3⟩ limit n 255 | failCheck "missed boundary"
-  IO.println "gate: 510 entry executions, 6 waiting prefixes, 18 budget boundaries, 4 resource refusals and 12 entry controls OK"
+  IO.println "gate: 510 paired entry and draw executions, 6 waiting prefixes, 18 budget boundaries, 5 resource refusals and 12 entry controls OK"

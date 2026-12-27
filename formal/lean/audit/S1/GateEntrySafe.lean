@@ -19,7 +19,7 @@ variable {p : Schema.Program} {f g h : Func} {sp gp mp : Spans} {x : Int}
   {obs : Obs} {w : World} {tape : Machine.Tape obs}
 
 variable {Q R : Post obs} {c z : Cursor} {s t : Machine.Memory obs}
-  {adv : Raw.Advice} {n steps fuel : Nat} {b : Raw.Budget}
+  {adv : Raw.Advice} {n steps fuel depth : Nat} {b : Raw.Budget}
 
 theorem Safe.imp {r : Machine.Result Raw.Block obs} (ok : Safe Q r)
     (more : ∀ m v, Q m v → R m v) : Safe R r := by
@@ -63,19 +63,19 @@ theorem sameControl {x y k : Nat}
 private theorem pushed {r : Machine.Result Raw.Block obs} (d : Machine.Change obs) (ok : Safe Q r) :
     Safe Q (r.before d) := by cases r <;> exact ok
 
-def Check {obs : Obs} (p : Schema.Program) (h : Func) (n : Nat) (Q : Post obs) (c : Cursor)
+def Check {obs : Obs} (depth : Nat) (p : Schema.Program) (h : Func) (n : Nat) (Q : Post obs) (c : Cursor)
     (s : Machine.Memory obs) : Prop :=
-  ∀ steps fuel, fuel ≤ n → Safe Q (drive Raw.source (Machine.engine obs) p h ⟨steps,3⟩ fuel c s)
+  ∀ steps fuel, fuel ≤ n → Safe Q (drive Raw.source (Machine.engine obs) p h ⟨steps,depth⟩ fuel c s)
 
 theorem advance (eff : effectAt Raw.source (Machine.engine obs) p h s c.live.stack =
       .ok {data := t,advice := adv})
     (shape : Calls.shape p t.calls = true)
-    (depth : b.depth = 3)
+    (size : b.depth = depth)
     (ctrl : (Raw.step Raw.source p b adv c).status = .running ∧
       (Raw.step Raw.source p b adv c).state = z)
-    (ok : Check p h n Q z t) : Check p h (n+1) Q c s := by
+    (ok : Check depth p h n Q z t) : Check depth p h (n+1) Q c s := by
   obtain ⟨k,depth'⟩ := b
-  change depth' = 3 at depth
+  change depth' = depth at size
   subst depth'
   intro steps fuel limit
   cases fuel with
@@ -83,19 +83,19 @@ theorem advance (eff : effectAt Raw.source (Machine.engine obs) p h s c.live.sta
   | succ fuel =>
     have fine : (Machine.engine obs).shape p h t = true := shape
     rw [drive]
-    by_cases used : spent Raw.source ⟨steps,3⟩ c = true
+    by_cases used : spent Raw.source ⟨steps,depth⟩ c = true
     · simp only [used,ite_true]; rfl
     have room := Bool.eq_false_iff.mpr used
     have same := sameControl room (unspent (.inl ctrl.1)) p adv
     simp only [room,Bool.false_eq_true,ite_false,eff,fine,ite_true,same,ctrl.1,ctrl.2]
     exact pushed _ (ok steps fuel (by omega))
 
-theorem keep (ok : Check p h (n+1) Q c s) : Check p h n Q c s :=
+theorem keep (ok : Check depth p h (n+1) Q c s) : Check depth p h n Q c s :=
   fun steps fuel small => ok steps fuel (Nat.le_succ_of_le small)
 
 theorem fromRun {out : Drive.Output Raw.Block obs}
-    (ran : drive Raw.source (Machine.engine obs) p h ⟨steps,3⟩ n c s = .success out)
-    (post : Q out.memory out.value) (cap : Nat) : Check p h cap Q c s := by
+    (ran : drive Raw.source (Machine.engine obs) p h ⟨steps,depth⟩ n c s = .success out)
+    (post : Q out.memory out.value) (cap : Nat) : Check depth p h cap Q c s := by
   induction n generalizing c s out cap with
   | zero => contradiction
   | succ n ih =>
@@ -112,15 +112,15 @@ theorem fromRun {out : Drive.Output Raw.Block obs}
     | zero => rfl
     | succ l =>
       rw [drive]
-      by_cases used : spent Raw.source ⟨k,3⟩ c = true
+      by_cases used : spent Raw.source ⟨k,depth⟩ c = true
       · simp only [used,ite_true]; rfl
       have free := Bool.eq_false_iff.mpr used
       have same := sameControl free (Bool.eq_false_iff.mpr available) p d.advice
       simp only [free,Bool.false_eq_true,ite_false,eff,valid,ite_true,same]
       split at ran <;> try contradiction
       · rename_i ctrl result
-        cases next : drive Raw.source (Machine.engine obs) p h ⟨steps,3⟩ n
-            (Raw.step Raw.source p ⟨steps,3⟩ d.advice c).state d.data with
+        cases next : drive Raw.source (Machine.engine obs) p h ⟨steps,depth⟩ n
+            (Raw.step Raw.source p ⟨steps,depth⟩ d.advice c).state d.data with
         | rejected => rw [next] at ran; contradiction
         | success q =>
           rw [next] at ran

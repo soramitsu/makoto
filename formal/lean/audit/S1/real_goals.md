@@ -672,9 +672,16 @@ conditions. The history records one random effect for every consumed
 reply and the suffix is untouched. [GateEntryLimit](GateEntryLimit.lean)
 uses a stream of errors to disprove a uniform completion bound.
 
-The expanded replay audited 211 theorem declarations. The window machine ran
+The same proof now runs draw alone at depth two. Every successful
+standalone run returns the exact nonzero byte at the first successful
+nonzero write. Both executions permit exhaustion of the step or fuel
+budget. They use one induction over replies and distinguish the two
+return paths at the last activation.
+
+The expanded replay audited 224 theorem declarations. The window machine ran
 all 255 successful bytes twice, once immediately and once after two
-errors interleaved with two zero writes. Four runs with insufficient
+errors interleaved with two zero writes. It checked both the caller
+and draw on each input. Five runs with insufficient
 resources were rejected. Twelve controls changed the entry, declarations,
 branches, call destination or bytes. Six more waiting prefixes hit
 the resource limit. At six different retry counts, execution succeeded
@@ -693,8 +700,8 @@ python3 -B formal/lean/audit/S1/gate_bundle_tests.py
 
 [GateBundle](GateBundle.lean) binds the entry and draw results to
 the same canonical bytes as every other executable body and all
-examples. Draw has a return witness for each admitted returning
-prefix. The entry has the stronger result for every host stream.
+examples. Both draw and the entry have a return witness for each
+admitted returning prefix and a safety result for every host stream.
 For the two remaining bodies [DataScalarReplay](DataScalarReplay.lean)
 regenerates the ordinary questions. It proves closed scalar claims
 and Boolean equivalences when the exact comparison is present in
@@ -704,7 +711,7 @@ The example checker reads both signs from Core. It requires the
 positive outcome to satisfy the contract and the negative one to
 violate it.
 
-This replay audited 34 theorem declarations. The probe checked
+This replay audited 35 theorem declarations. The probe checked
 two false goals separately and rejected ten altered inputs. The
 corpus visitor compared every accepted row with the original ordered
 Ukehi identifiers and text. The scalar rule checked three of 74

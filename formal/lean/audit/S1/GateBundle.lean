@@ -35,6 +35,7 @@ structure Checked [Goal.Meaning] (p : Schema.Program) (f h : Func)
   mainDecl : h.requires = [] ∧ h.ensures = [] ∧ h.mayDiverge = true ∧ h.effects = [.Io,.Rand]
   drawReturns : Release.MayReturn p f draw
   mainReturns : Entry.Success p f h main
+  allDraw : Entry.EveryDraw p f draw
   allMain : Entry.Every p h main
   otherBodies : Others p
   examples : Goal.ExampleGoals.Scalar.Verified p
@@ -62,9 +63,13 @@ theorem sound [Goal.Meaning] {bs : List UInt8} (ok : verify bs = true) :
     subst p' q
     rw [fn] at idx
     cases idx
+    obtain ⟨f',g',sp,gp,decl,hosts⟩ := Release.shape drawOK
+    have found := decl.main
+    rw [fn] at found
+    cases found
     have drawDecl := all (f,5) (List.mk_mem_zipIdx_iff_getElem?.mpr fn)
     refine ⟨p,f,h,z,c,unique,entry,fn,mn,opened,start,init,frame,?_,⟨pre,post,div,fx⟩,completed,
-      returns,every,?_,Goal.ExampleGoals.Scalar.verified (List.all_eq_true.mpr examples),specs,lemmas⟩
+      returns,Entry.everyDraw decl hosts opened,every,?_,Goal.ExampleGoals.Scalar.verified (List.all_eq_true.mpr examples),specs,lemmas⟩
     · simpa [and_assoc] using drawDecl
     · intro i x code where' body a b
       have row := all (x,i) (List.mk_mem_zipIdx_iff_getElem?.mpr where')
