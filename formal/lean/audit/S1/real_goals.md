@@ -2403,3 +2403,30 @@ the questions produced by the independent generator. It also retains
 the earlier execution results for the typed calls, readers and sender,
 and the launch and worker entry results on projected visits. Executing
 the listener and workers together requires a further argument.
+
+## Echo counter execution and lock resumption
+
+[The joint certificate](EchoBoundaries.lean) keeps the Echo release
+questions, [counter entry proofs](EchoStatsRun.lean), worker lock
+step and listener counter sites on one decoded program.
+
+* The constructor at 15 returns the zero pair at depth one with three
+  steps and three fuel units. The update at 16 accepts every admissible
+  triple at depth one with 24 of each. It saturates the received count
+  and clamps the sent count to the new received count. The proof checks
+  the four final claims against the actual returned store.
+* [The worker step](HostEchoLockStep.lean) starts at site 47 with live
+  word arguments in a typed store, a positive mutex handle and a valid
+  counter pair. It derives the two loans, executes the callback at 13
+  and the update at 16, publishes the exact result and resumes with both
+  handles. The callback needs depth two, 26 steps and 26 fuel units.
+* [The listener](HostEchoShutdown.lean) executes initialization and
+  sites 45 through 49. Its accepted count saturates. For histories
+  aligned on fewer than 2^64 attempts from a zero completion cell, the
+  shutdown decision after a fired poll is true exactly when no task is
+  waiting to complete. The wrap test demonstrates why the bound matters.
+
+The proof at the lock requires its input store. The counter proof
+requires non-counter actions to preserve the accepted slot between
+updates. Reaching these states from the full server and establishing
+which tasks run remain separate obligations.

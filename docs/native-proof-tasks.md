@@ -19391,6 +19391,27 @@ number of covered generated questions to **419/419**. Echo's complete
 interleaved execution, the correspondence of production generation
 and verification with these models and arbitrary Core remain open.
 
+#### Windows Echo counters, lock and poll
+
+After the Windows Echo question audit run
+
+```sh
+python3 -B "$audit/echo_boundaries.py" --jobs 3 --work /tmp/s1-echo-boundaries \
+  --proof /tmp/s1-echo-program --questions /tmp/s1-task --static /tmp/s1-files-static \
+  --ports /tmp/s1-host-ports --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The joint check](../formal/lean/audit/S1/real_goals.md#echo-counter-execution-and-lock-resumption)
+audited 614 theorem declarations. It proves direct execution of slots 15
+and 16, the worker callback at 47 given a live typed store and valid
+mutex, and the listener decision given matching histories and a
+nonwrapping completion count. The probes ran one constructor and
+256 updates, checked 514 short budgets, rejected four edits and two
+invalid inputs, and exercised 16 lock cases with 11 refusals. The
+listener tests cover 66 counter windows, 132 decisions and one wrap
+boundary, rejecting five edits and two invalid runs. Full execution
+to those sites and general scheduling progress remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
