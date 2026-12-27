@@ -450,6 +450,8 @@ def maskOf : Stmt → Mask → Jumps → Option Mask × Jumps
   | ⟨k,_,_⟩,m,js => match k with
     | .Let dst rv => (some (m.then (Mask.then ((rvalueOperands rv).flatMap operandMask) [(dst,true)])),js)
     | .BoundsCheck dst o _ => (some (m.then ((operandMask o).then [(dst,true)])),js)
+    | .RangeCheck _ lo hi a b =>
+      (some (m.then (Mask.then (operandMask lo ++ operandMask hi) [(a,true),(b,true)])),js)
     | .Assign q o => (some (m.then ((operandMask o).then (if q.proj = [] then [(q.localId,true)] else []))),js)
     | .Drop q => (some (if q.proj = [] then m.then [(q.localId,false)] else m),js)
     | .Call dst _ args _ =>
@@ -490,6 +492,7 @@ def modifies : Stmt → List Nat
   | ⟨k,_,_⟩ => match k with
     | .Let dst rv => dst :: (rvalueOperands rv).flatMap operandMoves
     | .BoundsCheck dst o _ => dst :: operandMoves o
+    | .RangeCheck _ lo hi a b => a :: b :: (operandMoves lo ++ operandMoves hi)
     | .Assign q o => q.localId :: operandMoves o
     | .Drop q => [q.localId]
     | .Call dst _ args _ => dst.toList ++ (valued args).flatMap operandMoves ++ (muts 0 args).filterMap (fun x => x.2.map (·.localId))
@@ -893,10 +896,10 @@ def outcome (site n : Nat) (dst : Option Nat) (ty : Ty) : Option (List (Nat × T
     values of exclusive loans are new variables that satisfy the
     postcondition. Then the lent locals and the destination get new versions,
     in the order of their numbers. -/
-def replyTo (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (g : Func) (args : List Arg)
+def replyUsing (inputs : Option (List Term)) (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (g : Func) (args : List Arg)
     (ghosts : List Spec) : Option Out := do
   guard (ghosts.isEmpty && (f.mayDiverge || !g.mayDiverge) && apart args)
-  let ts ← passed p f σ g 0 g.params args
+  let ts ← inputs
   let given := ts.map some
   let asks ← demands p ⟨given,given,none,[]⟩ σ site g.requires
   let down ← falling p f entry site σ g given
@@ -914,6 +917,11 @@ def replyTo (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (g : 
   let eqs ← news.mapM fun (l,t) => (renamed f m ls l).map (·.eq t)
   return ⟨some ⟨σ.binders ++ rs ++ xs ++ ys,σ.facts ++ learned ++ eqs,installed f m ls cur⟩,[],asks ++ down,
     rs.length+xs.length+ls.length,vers⟩
+
+/-- The ordinary fragment uses only its own argument interpreter. -/
+def replyTo (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (g : Func) (args : List Arg)
+    (ghosts : List Spec) : Option Out :=
+  replyUsing p f entry (passed p f σ g 0 g.params args) site n vers σ dst g args ghosts
 
 /-- Ordinary calls still require a declaration with a body. -/
 def reply (site n : Nat) (vers : List Nat) (σ : Sym) (dst : Option Nat) (i : Nat) (args : List Arg)

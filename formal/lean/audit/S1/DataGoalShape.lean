@@ -122,7 +122,7 @@ theorem Term.sameOnly {P Q : Nat → Bool} {t : Term} (more : ∀ x, P x = true 
   | cons a b ia ib | bin _ a b ia ib | word _ _ _ a b ia ib | get _ a b ia ib | update _ _ a b ia ib =>
     simp only [Term.only,Bool.and_eq_true] at names ⊢
     exact ⟨ia names.1,ib names.2⟩
-  | ite a b c ia ib ic | set _ a b c ia ib ic | part a b c ia ib ic | pick _ _ _ a b c ia ib ic =>
+  | ite a b c ia ib ic | set _ a b c ia ib ic | part a b c ia ib ic | loan a b c ia ib ic | pick _ _ _ a b c ia ib ic =>
     simp only [Term.only,Bool.and_eq_true] at names ⊢
     exact ⟨⟨ia names.1.1,ib names.1.2⟩,ic names.2⟩
 

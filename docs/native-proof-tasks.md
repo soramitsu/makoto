@@ -18605,6 +18605,31 @@ and TLS. Subrange calls, refined and shared state, tasks, deterministic
 windows, whole-call soundness and production correspondence remain
 open. All five rules v2 packages still fail the ordinary static check.
 
+#### Windows checked byte ranges
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-ranges --suite windows-release \
+  --cores /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --host-questions --print-controls --declarations
+LEAN_PATH=/tmp/s1-ranges/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/HostQuestionProbe.lean" /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json /tmp/s1-releases/inputs/echo.json
+```
+
+[Checked ranges](../formal/lean/audit/S1/HostQuestionRange.lean) add 105
+matched questions across six bodies. The optional pass now matches
+**65/74 bodies and 790/847 Windows questions**, including all 119 TLS
+questions. It preserves all previously matched IDs. The ordinary pass
+remains at 54/74 and 648/847. Both modes match 213/213 bodies and 3,788
+questions on the seven acceptance fixtures, SHA-2 and pinned library
+Norito. Repeat the archive command above in a fresh directory.
+
+The audit checked 825 declarations and the two settings readers refused
+22 changes. Nine bodies remain open, with 44 questions for Echo's task,
+shared state and refinement operations and 13 for Crypto's deterministic
+observations. A proof of the complete state update for arbitrary
+borrows and the static rules v2 gate remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

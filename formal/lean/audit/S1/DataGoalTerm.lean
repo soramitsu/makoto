@@ -143,6 +143,8 @@ inductive Term where
   | app (i : Nat) (args : Term)
   /-- `Makoto.Seq.subrange`. -/
   | part (a lo hi : Term)
+  /-- Read a shared range using the signed difference in Makoto.V2.list_slice. -/
+  | loan (a lo hi : Term)
   /-- Replace a half-open range as in Makoto.V2.list_splice. -/
   | splice (a lo hi written : Term)
   /-- An arm of a `match` on `s` and the arms after it. The arm is for variant
@@ -262,6 +264,9 @@ noncomputable def Term.sem (t : Term) (ρ : Valuation) : Image × Prop :=
   | .payload ty k i a => (chosen (default p (payloadType p ty k i)) k i (a.sem ρ).1,False)
   | .app i xs => (Meaning.value i (xs.sem ρ).1.children,Meaning.truth i (xs.sem ρ).1.children)
   | .part a i j => (.node .list (slice (a.sem ρ).1.children (i.sem ρ).1.num (j.sem ρ).1.num),False)
+  | .loan a i j =>
+    (.node .list (((a.sem ρ).1.children.drop (i.sem ρ).1.num.toNat).take
+      ((j.sem ρ).1.num - (i.sem ρ).1.num).toNat),False)
   | .splice a i j b =>
     (.node .list ((a.sem ρ).1.children.take (i.sem ρ).1.num.toNat ++
       (b.sem ρ).1.children ++ (a.sem ρ).1.children.drop (j.sem ρ).1.num.toNat),False)
@@ -306,6 +311,9 @@ theorem Term.valApp {i : Nat} : (Term.app i a).val p ρ = Meaning.value i (a.val
 theorem Term.holdsApp {i : Nat} : (Term.app i a).holds p ρ = Meaning.truth i (a.val p ρ).children := rfl
 @[simp] theorem Term.valPart : (Term.part a b c).val p ρ =
     .node .list (slice (a.val p ρ).children (b.val p ρ).num (c.val p ρ).num) := rfl
+@[simp] theorem Term.valLoan : (Term.loan a b c).val p ρ =
+    .node .list (((a.val p ρ).children.drop (b.val p ρ).num.toNat).take
+      ((c.val p ρ).num - (b.val p ρ).num).toNat) := rfl
 @[simp] theorem Term.valSplice {w : Term} : (Term.splice a b c w).val p ρ =
     .node .list ((a.val p ρ).children.take (b.val p ρ).num.toNat ++ (w.val p ρ).children ++
       (a.val p ρ).children.drop (c.val p ρ).num.toNat) := rfl
@@ -344,7 +352,7 @@ def Term.low (n : Nat) : Term → Bool
   | .node _ _ a | .not a | .neg a | .bnot a | .test _ a | .pow a | .all _ _ a | .any _ _ a | .len a | .fill _ a
   | .field _ _ a | .isSome a | .tag _ a | .payload _ _ _ a | .app _ a => a.low n
   | .cons a b | .bin _ a b | .word _ _ _ a b | .get _ a b | .update _ _ a b => a.low n && b.low n
-  | .ite a b c | .set _ a b c | .part a b c | .pick _ _ _ a b c => a.low n && b.low n && c.low n
+  | .ite a b c | .set _ a b c | .part a b c | .loan a b c | .pick _ _ _ a b c => a.low n && b.low n && c.low n
   | .splice a b c d => a.low n && b.low n && c.low n && d.low n
 
 /-- The free variables. -/
@@ -354,7 +362,7 @@ def Term.free : Term → List Name
   | .node _ _ a | .not a | .neg a | .bnot a | .test _ a | .pow a | .all _ _ a | .any _ _ a | .len a | .fill _ a
   | .field _ _ a | .isSome a | .tag _ a | .payload _ _ _ a | .app _ a => a.free
   | .cons a b | .bin _ a b | .word _ _ _ a b | .get _ a b | .update _ _ a b => a.free ++ b.free
-  | .ite a b c | .set _ a b c | .part a b c | .pick _ _ _ a b c => a.free ++ b.free ++ c.free
+  | .ite a b c | .set _ a b c | .part a b c | .loan a b c | .pick _ _ _ a b c => a.free ++ b.free ++ c.free
   | .splice a b c d => a.free ++ b.free ++ c.free ++ d.free
 
 /-- The two valuations agree below `n` and on bound variables. -/
@@ -403,7 +411,7 @@ theorem Term.stable {t : Term} (old : t.low n = true) (h : Agree n ρ σ) : t.se
   | cons a b ia ib | bin _ a b ia ib | word _ _ _ a b ia ib | get _ a b ia ib | update _ _ a b ia ib =>
     simp only [Term.low,Bool.and_eq_true] at old
     simp only [Term.sem,ia old.1 h,ib old.2 h]
-  | ite a b c ia ib ic | set _ a b c ia ib ic | part a b c ia ib ic =>
+  | ite a b c ia ib ic | set _ a b c ia ib ic | part a b c ia ib ic | loan a b c ia ib ic =>
     simp only [Term.low,Bool.and_eq_true] at old
     simp only [Term.sem]
     rw [ia old.1.1 h,ib old.1.2 h,ic old.2 h]
@@ -431,7 +439,7 @@ def Term.only (P : Nat → Bool) : Term → Bool
   | .node _ _ a | .not a | .neg a | .bnot a | .test _ a | .pow a | .all _ _ a | .any _ _ a | .len a | .fill _ a
   | .field _ _ a | .isSome a | .tag _ a | .payload _ _ _ a | .app _ a => a.only P
   | .cons a b | .bin _ a b | .word _ _ _ a b | .get _ a b | .update _ _ a b => a.only P && b.only P
-  | .ite a b c | .set _ a b c | .part a b c | .pick _ _ _ a b c => a.only P && b.only P && c.only P
+  | .ite a b c | .set _ a b c | .part a b c | .loan a b c | .pick _ _ _ a b c => a.only P && b.only P && c.only P
   | .splice a b c d => a.only P && b.only P && c.only P && d.only P
 
 /-- The variable `x` does not occur. -/
@@ -462,7 +470,7 @@ theorem Term.steady {P : Nat → Bool} {t : Term} (names : t.only P = true) (fre
   | cons a b ia ib | bin _ a b ia ib | word _ _ _ a b ia ib | get _ a b ia ib | update _ _ a b ia ib =>
     simp only [Term.only,Bool.and_eq_true] at names
     simp only [Term.sem,ia names.1 free bound,ib names.2 free bound]
-  | ite a b c ia ib ic | set _ a b c ia ib ic | part a b c ia ib ic =>
+  | ite a b c ia ib ic | set _ a b c ia ib ic | part a b c ia ib ic | loan a b c ia ib ic =>
     simp only [Term.only,Bool.and_eq_true] at names
     simp only [Term.sem]
     rw [ia names.1.1 free bound,ib names.1.2 free bound,ic names.2 free bound]

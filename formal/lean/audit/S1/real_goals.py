@@ -133,7 +133,7 @@ def rust(work, paths, jobs, declarations, *, statements=False):
 def host_sources():
     """Additional semantics used by the direct host comparison."""
     import gate
-    names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestions",
+    names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange", "HostQuestions",
              "HostQuestionSound", "HostQuestionChecks")
     return {**gate.sources(["HostDispatch"]),
             **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in names}}
@@ -189,9 +189,12 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
                            cwd=tree, env=env, check=True)
     if host_questions:
         check = data_goal.machine.scalar.verified.theorem_audit(
-            ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestions",
+            ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange", "HostQuestions",
              "HostQuestionSound", "HostQuestionChecks"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
+             "Makoto.S1.Raw.Full.Goal.Term.valLoan",
+             "Makoto.S1.Raw.Full.HostQuestions.rangeBounds",
+             "Makoto.S1.Raw.Full.HostQuestions.loanValue",
              "Makoto.S1.Raw.Full.HostQuestions.windowSound",
              "Makoto.S1.Raw.Full.HostQuestions.expanded",
              "Makoto.S1.Raw.Full.HostQuestions.unchanged",

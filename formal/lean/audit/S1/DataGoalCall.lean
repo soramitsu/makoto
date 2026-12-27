@@ -920,7 +920,7 @@ theorem repliedTo {out : Out} {looks : Calls.Loans} {back : Calls.Targets} (h : 
       ∀ vs t v r u, Calls.lend p (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Static.Has p false g.ret v →
         Complete p g r → Spans p g vs r → Promises p g vs r v → Delivered back t r dst v u → typed p f u = true →
         ∃ ρ', Agree n ρ ρ' ∧ Holds p f ℓ ρ' τ u := by
-  simp only [replyTo,Option.bind_eq_bind,Option.bind_some,Option.bind_eq_some_iff,Static.guarded,Bool.and_eq_true,Bool.or_eq_true,
+  simp only [replyTo,replyUsing,Option.bind_eq_bind,Option.bind_some,Option.bind_eq_some_iff,Static.guarded,Bool.and_eq_true,Bool.or_eq_true,
     Bool.not_eq_true',Option.pure_def,Option.some.injEq,Prod.exists] at ok
   obtain ⟨_,⟨⟨plain,endless'⟩,_⟩,ts,known,asks,demand,down,descend,last,rs,ws,result,xs,hs,after',finals',more,facts,
     first,cur,made,_,⟨⟨once,low⟩,low'⟩,ys,vers',renews,eqs,equal,rfl⟩ := ok

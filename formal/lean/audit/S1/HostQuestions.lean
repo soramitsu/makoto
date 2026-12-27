@@ -1,6 +1,6 @@
 import DataGoalGen
 import HostSite
-import HostQuestionFacts
+import HostQuestionRange
 
 /-! Generate symbolic obligations through direct host calls. Ordinary
     leaf actions use the existing generator. A host request is admitted
@@ -51,7 +51,7 @@ theorem expanded {op : HostOp} {site first : Nat} {ts : List Term}
 def windowReply (op : HostOp) (site n : Nat) (vers : List Nat) (σ : Sym)
     (dst : Nat) (g : Func) (args : List Arg) : Option Out := do
   guard (apart args && g.requires.isEmpty && !g.mayDiverge && f.name.modName != "@builtin")
-  let ts ← Goal.passed p f σ g 0 g.params args
+  let ts ← inputs p f σ g 0 g.params args
   let given := ts.map some
   let targets := muts 0 args
   let (last,rs,ws) ← outcome p f site n (some dst) g.ret
@@ -80,7 +80,7 @@ def hostReply (site n : Nat) (vers : List Nat) (σ : Sym)
   match (HostDispatch.response op).2 with
   | .absent => do
     guard ((muts 0 args).isEmpty && g.ensures.length == 1)
-    replyTo p f entry site n vers σ (some dst) g args []
+    replyUsing p f entry (inputs p f σ g 0 g.params args) site n vers σ (some dst) g args []
   | _ => windowReply p f op site n vers σ dst g args
 
 def direct (site n : Nat) (vers : List Nat) (σ : Sym)
@@ -88,6 +88,9 @@ def direct (site n : Nat) (vers : List Nat) (σ : Sym)
   let g ← p.fns[i]?
   match g.intrinsic with
   | some (.Host _) => hostReply p f entry site n vers σ dst g args
+  | none => do
+    guard g.body.isSome
+    replyUsing p f entry (inputs p f σ g 0 g.params args) site n vers σ (some dst) g args []
   | _ => Goal.action p f entry site (.Call (some dst) (.Fn i) args []) n vers σ
 
 /-- The byte console calls have one read-only input and no result.
@@ -99,9 +102,9 @@ def prints (g : Func) (name : String) (σ : Sym) (args : List Arg) : Bool :=
   g.traitContract.isNone && g.decreases.isEmpty &&
   decide (g.ret = .Unit ∧ g.effects = [.Io] ∧ Effect.Io ∈ f.effects) &&
   (match g.params,g.locals,args with
-   | [⟨0,.Ref⟩],[decl],[.Shared ⟨_,[]⟩] =>
+   | [⟨0,.Ref⟩],[decl],[.Shared _] =>
      !decl.ghost && !decl.isMutable && decide (decl.ty = byteSlice) &&
-     (Goal.passed p f σ g 0 g.params args).isSome
+     (inputs p f σ g 0 g.params args).isSome
    | _,_,_ => false)
 
 def console (site n : Nat) (vers : List Nat) (σ : Sym)
@@ -148,6 +151,7 @@ def action (site : Nat) : StmtKind → Nat → List Nat → Sym → Option Out
     let b ← arms ty a (σ.moved [o]) as ts n vers
     let (next,k,vers) ← joined f (n+b.used) b.vers (σ.moved [o]) b.arms
     return ⟨next,b.exits,b.goals,b.used+k,vers⟩
+  | .RangeCheck q lo hi a b,n,vers,σ => checkRange p f site n vers σ q lo hi a b
   | .Call none (.Fn i) args [],n,vers,σ => console p f entry site n vers σ i args
   | .Call (some dst) (.Fn i) args [],n,vers,σ => direct p f entry site n vers σ dst i args
   | k,n,vers,σ => Goal.action p f entry site k n vers σ

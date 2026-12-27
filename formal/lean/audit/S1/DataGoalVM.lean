@@ -169,6 +169,7 @@ private def term (p : Program) (xs : List Var) : Nat → List Nat → Term → S
     | some g => s!"((fn {g.name.modName}.{g.name.name}) {" ".intercalate ((listed a).map on)})"
     | none => "?"
   | .part a i j => s!"(Makoto.Seq.subrange {on a} {on i} {on j})"
+  | .loan a i j => s!"(Makoto.V2.list_slice {on a} {on i} {on j})"
   | .splice a i j w => s!"(Makoto.V2.list_splice {on a} {on i} {on j} {on w})"
   | .pick ty _ _ s _ _ => match arms p (term p xs n) ys ty t with
     | some as => s!"(match {on s}{String.join as})"

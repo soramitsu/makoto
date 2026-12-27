@@ -30,8 +30,29 @@ private def positive (p : Schema.Program) (i n : Nat) : IO Func := do
   unless rows.length == n do failCase "incomplete questions"
   return f
 
+private def borrowed (p : Schema.Program) (i expected : Nat) : IO Unit := do
+  let f ← positive p i expected
+  let some body := f.body | failCase "missing settings reader"
+  let some (Schema.Stmt.mk (.RangeCheck q lo hi a b) site whereAt) := body[7]? | failCase "missing check"
+  let some (Schema.Stmt.mk (.Call dst callee [.Shared (Schema.Place.mk l [.Range x y])] []) useSite sp) := body[8]? |
+    failCase "missing range call"
+  unless a == x && b == y && q.localId == l do failCase "unexpected range slots"
+  let use := fun arg => body.set 8 ⟨.Call dst callee [arg] [],useSite,sp⟩
+  let check := fun k => body.set 7 ⟨k,site,whereAt⟩
+  let edit := fun (s : Schema.Stmt) => body.take 8 ++ s :: body.drop 8
+  let edits := [use (.Shared ⟨l,[.Range y x]⟩), use (.Shared ⟨l,[.Range x x]⟩),
+    use (.Shared ⟨l,[.Range x 6]⟩), use (.Mut ⟨l,[.Range x y]⟩),
+    check (.RangeCheck q lo hi a a), check (.RangeCheck q lo (.Copy 2) a b),
+    check (.RangeCheck ⟨2,[]⟩ lo hi a b), body.eraseIdx 7,
+    edit ⟨.Assign ⟨b,[]⟩ hi,99,sp⟩, edit ⟨.Assign ⟨a,[]⟩ lo,99,sp⟩,
+    edit ⟨.Assign q (.Copy l),99,sp⟩]
+  for (code,j) in edits.zipIdx do
+    if (HostQuestions.goals p {f with body := some code}).isSome then
+      failCase s!"accepted altered reader {i}, edit {j}"
+  IO.println s!"reader {i} matched {expected} questions and refused {edits.length} changed ranges"
+
 def main (args : List String) : IO Unit := do
-  let [gate,files] := args | failCase "expected gate.json and files.json"
+  let gate::files::extra := args | failCase "expected gate.json files.json [echo.json]"
   let p ← program gate
   let draw ← positive p 5 2
   let some g := p.fns[9]? | failCase "random"
@@ -52,3 +73,10 @@ def main (args : List String) : IO Unit := do
   if (HostQuestions.goals q {entry with effects := entry.effects.erase .Io}).isSome then
     failCase "missing console effect"
   IO.println "5 questions, 15 changed declarations and 2 missing caller effects refused"
+  match extra with
+  | [] => pure ()
+  | [echo] =>
+    let e ← program echo
+    borrowed e 8 3
+    borrowed e 9 4
+  | _ => failCase "expected at most one Echo input"
