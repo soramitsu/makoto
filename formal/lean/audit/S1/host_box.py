@@ -9,7 +9,9 @@ import data_package
 
 HERE = Path(__file__).resolve().parent
 MODULES = ("HostBoxEngine", "HostBoxRun", "HostBoxEntry", "HostBoxTrial",
-           "HostReserve", "HostReserveStep", "HostReserveEngine", "HostReserveRun")
+           "HostReserve", "HostReserveStep", "HostReserveEngine", "HostReserveRun",
+           "HostHeapChoice", "HostHeapLocal", "HostHeapStep", "HostHeapProof", "HostHeapEntry",
+           "HostHeapQuiet", "HostHeapCheck")
 FIXTURES = {
     "HostBox": ("boxmixed", "8 mixed runs and 9 rejection controls passed"),
     "HostReserve": ("mixedreserve", "40 nested and 10 exclusive vector runs, byte entry and 8 refusals passed"),
@@ -81,14 +83,23 @@ def main():
     modules = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
     machine.replay(tree, modules, 1)
     print(*machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
+    cores = {}
     for module, (name, expected) in FIXTURES.items():
         core = sample(work, compiler, module, name)
+        cores[module] = core
         observer = module + "Cases.lean"
         shutil.copyfile(HERE / observer, tree / observer)
         observed = machine.execute(tree, ["--run", observer, str(core)])
         if observed != [expected]:
             raise ValueError(f"unexpected {observer} result {observed!r}")
         print(*observed, sep="\n")
+    nested = sample(work, compiler, "HostHeap", "heapchecks")
+    observer = "HostHeapCases.lean"
+    shutil.copyfile(HERE / observer, tree / observer)
+    observed = machine.execute(tree, ["--run", observer, str(nested), str(cores["HostReserve"])])
+    if observed != ["5 nested and 5 vector checks, 27 false postconditions, 4 budget pairs and 10 refusals passed"]:
+        raise ValueError(f"unexpected {observer} result {observed!r}")
+    print(*observed, sep="\n")
 
 
 if __name__ == "__main__":

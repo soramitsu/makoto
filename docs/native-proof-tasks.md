@@ -18355,6 +18355,23 @@ meanings. Deriving those meanings generally, connecting the finite
 generator and adding allocation and task steps remain open. Ordinary
 Windows coverage stays at 54/74 bodies and 648/847 questions.
 
+#### Mixed allocation conditions for every decision stream
+
+```sh
+python3 -B formal/lean/audit/S1/host_box.py --work /tmp/s1-heap-conditions   --checked /tmp/s1-package --host /tmp/s1-host-machine/proof   --compiler "$PWD/target/release/makotoc"
+```
+
+The [expanded allocation replay](../formal/lean/audit/S1/host_box.md#conditions-for-all-allocation-paths)
+matched 97 dependency sources and audited 404 theorem declarations.
+The finite checker covered all allocation paths for five nested box
+inputs and five vector requests. It rejected 27 false postconditions
+and ten invalid or uncovered cases. Four resource budgets passed
+safety and failed bounded return. The existing 58 mixed and direct
+executions, byte entry and 17 refusal controls passed. The general
+rule handles host replies, while the executable checker refuses a
+reached host operation. Shared owners, tasks and general contract
+translation remain open. Ordinary Windows coverage is unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

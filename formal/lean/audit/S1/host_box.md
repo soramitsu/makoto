@@ -62,8 +62,8 @@ The [driver](host_box.py) reconstructs a disposable source package from
 This fixture generates zero native obligations. The driver compares
 adjacent source files with the current imported sources before reusing
 proof objects. On the measured run it matched 97 dependencies, rebuilt
-and replayed the four original modules and four vector modules, and
-audited 275 theorem declarations.
+and replayed the four original modules, four vector modules and seven
+verification condition modules, and audited 404 theorem declarations.
 
 The [executable tape](HostBoxTrial.lean) supplies either 41 or −1 for the
 time call and a distinct response for the next request. The callee tries
@@ -103,3 +103,35 @@ Requests of 0, 1, 2, 7 and the maximum unsigned 64-bit value exercise
 spare capacity, doubling, a larger exact request and size refusal. It
 checks the oracle cursor, fresh stock, retired storage, nested owners,
 clock tape, effects, restored stack and ticks.
+
+
+## Conditions for all allocation paths
+
+[The local rule](HostHeapLocal.lean) removes the two streams from the
+visible state. It proves that one allocation bit and one admitted host
+choice suffice for a step. A continuation can change an allocation
+decision if the current step did not consume it. [The induction](HostHeapProof.lean)
+retains earlier consumed decisions while constructing any continuation.
+For any starting cursor and stock the generated conditions hold exactly
+when the driver meets the postcondition on every pair of streams.
+Safety allows a resource limit. Bounded return requires a successful
+result. Both reject invalid data and control failures.
+
+[Function entry](HostHeapEntry.lean) uses the argument checker and a
+supply of names above every visible owner. A successful return must
+account for exactly the issued names. This includes the result,
+retired storage and every ordinary caller. [The finite checker](HostHeapCheck.lean)
+checks both outcomes of allocation sites and prunes the duplicate
+choice for ordinary steps. It refuses a reached host operation.
+The general theorem still quantifies over every allowed host response.
+
+The same replay compiles [nested allocation](HostHeap.mkt), which
+generates zero native questions. [The observer](HostHeapCases.lean)
+checks five signed inputs including both extrema and five vector
+requests. It excludes each required outcome in turn. Every one of
+the 27 weakened outcome lists fails. Four budget pairs distinguish
+safety from bounded return. Ten refusals cover allocation permission,
+argument type, zero depth, trailing bytes and an uncovered clock call
+under both policies. These checks supply explicit input values and
+result tests. General source contract generation and shared ownership
+still require separate proofs.
