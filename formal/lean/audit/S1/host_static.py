@@ -24,8 +24,19 @@ MODULES = (
     "HostStaticWP",
     "HostStaticLocal",
     "HostStaticSequence",
+    "HostStaticFlow",
+    "HostFlowAssign",
+    "HostFlowControl",
+    "HostFlowState",
+    "HostFlowEntry",
+    "HostFlowReturn",
+    "HostFlowBranch",
+    "HostFlowStatement",
+    "HostFlowAdvance",
+    "HostFlowDrive",
+    "HostFlowBytes",
 )
-ROOTS = ("HostRandomModel", "HostTicketTypesCases", "HostStaticWP", "HostStaticSequence")
+ROOTS = ("HostRandomModel", "HostTicketTypesCases", "HostStaticWP", "HostStaticSequence", "HostFlowBytes")
 TARGETS = (
     "HostLive.RandomReady.firstCall",
     "HostLive.RandomReady.firstTransition",
@@ -51,6 +62,24 @@ TARGETS = (
     "HostLive.StaticSite.sequenceSafe",
     "Raw.Full.HostQuestions.checkedWP",
     "Raw.Full.HostQuestions.prefixWP",
+    "HostLive.StaticFlow.functionParts",
+    "HostLive.StaticFlow.splitBlock",
+    "HostLive.StaticFlow.assignStep",
+    "HostLive.StaticFlow.returnStep",
+    "HostLive.StaticFlow.ifStep",
+    "HostLive.StaticFlow.switchStep",
+    "HostLive.StaticFlow.guardStep",
+    "HostLive.StaticFlow.statement",
+    "HostLive.StaticFlow.advance",
+    "HostLive.StaticFlow.entered",
+    "HostLive.StaticFlow.entry",
+    "HostLive.StaticFlow.remains",
+    "HostLive.StaticFlow.neverInvalid",
+    "HostLive.StaticFlow.rankBound",
+    "HostLive.StaticFlow.outcome",
+    "HostLive.StaticFlow.advances",
+    "HostLive.StaticFlow.protectedEntry",
+    "HostLive.StaticFlow.fromBytes",
 )
 RELEASES = ("gate", "files", "echo", "tls", "crypto")
 PROBES = {
@@ -59,6 +88,8 @@ PROBES = {
     "HostReadProbe": RELEASES,
     "HostRangeProbe": ("tls",),
     "HostStaticProbe": RELEASES,
+    "HostFlowInvoke": ("crypto",),
+    "HostFlowSend": ("echo",),
 }
 
 
@@ -94,6 +125,16 @@ def check(args):
         lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in names)])
         real.require(len(lines) == len(names), f"incomplete {name} run")
         print(*lines, sep="\n")
+    probe = real.HERE / "HostStaticFlowProbe.lean"
+    lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in RELEASES)])
+    bodies = sum(len(record[2]) for record in data.values())
+    real.require(
+        len(lines) == bodies + len(RELEASES) + 1
+        and sum(s.startswith("pass ") for s in lines) == 11
+        and sum(s.startswith("refuse ") for s in lines) == bodies - 11,
+        "changed function coverage",
+    )
+    print(*lines, sep="\n")
     for name, record in data.items():
         real.require(
             paths[name].read_bytes() == record[0] and record == data_subset.inventory(name, args),

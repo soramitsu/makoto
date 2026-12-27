@@ -18976,6 +18976,25 @@ allows named language faults. [The host prefix proof](../formal/lean/audit/S1/Ho
 assumes an incoming model and a continuation. General entry reachability,
 whole caller simulation and external response guarantees remain open.
 
+#### Whole-function safety for Windows host calls
+
+Repeat `python3 -B "$audit/host_static.py" --work /tmp/s1-host-flow --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+with the Windows release comparison. [The entry proof](../formal/lean/audit/S1/HostFlowBytes.lean)
+covers every admissible input and reply tape, excluding invalid and
+stuck states while retaining named faults and resource limits.
+
+The [single-frame check](../formal/lean/audit/S1/real_goals.md#static-safety-from-function-entry)
+accepted **11/32** service bodies, including Echo `main::send_all`
+and Crypto `main::sign_prefix`. The audit checked 1,105 declarations.
+Eleven changes to the checked bodies or interfaces failed. Two direct
+execution probes covered 33 returns, 132 limit checks, 99 invalid
+replies and three additional Echo declaration checks. A deliberately
+full counter raised the expected overflow. All replies were synthetic.
+
+The first refusals were 18 ordinary or console calls and three declarations.
+Safety beyond this fragment and the step from valid goals to contract
+satisfaction and termination remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

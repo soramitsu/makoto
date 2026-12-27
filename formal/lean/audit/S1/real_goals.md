@@ -1624,3 +1624,36 @@ use typed test stores. The four ranged TLS statements use their actual
 preceding casts and range checks. The combined probe repeats each call
 twice under the declared shared views. Marking any status or buffer
 as shared must fail both static and dynamic checks.
+
+## Static safety from function entry
+
+Repeat [the static host run](#static-preparation-of-windows-host-calls)
+in a fresh work directory. [The function checker](HostStaticFlow.lean)
+starts at the declared parameters. It checks ordinary instructions,
+assignments through exclusive parameters, host calls, branches, loops,
+loop exits and returns. Direct calls to other bodies remain outside
+this pass. Only the checked entry has to pass.
+
+[The driver proof](HostFlowBytes.lean) applies to every admissible
+argument list, positive depth, budget, input stream, observation
+function and admitted reply tape. All reached states satisfy the
+invariant. A successful run gives the ordinary control replay, final
+type and ownership checks and a valid history. A rejection identifies
+the reached site, the tick count and the cause. Above the initial
+control rank, the step budget is the only possible limit. This safety
+result still permits named language faults. It does not establish
+contract satisfaction, termination or availability of a host reply.
+
+The single-frame [coverage check](HostStaticFlowProbe.lean) accepts
+11 of the 32 rules v2 bodies. Only two of those functions contain
+host statements. Both tests start directly at the original function.
+Neither needs an edited program, a live network or a real signing key.
+
+* [Echo](HostFlowSend.lean) executes nine send loops with 17 replies,
+  including short writes, zero progress and errors. It checks the
+  final caller-owned progress record and every recorded send. A
+  maximal initial attempts count reaches overflow at site 7, tick 9.
+* [Crypto](HostFlowInvoke.lean) executes 24 calls with two synthetic
+  observations. It checks the exact request, output and untouched tail,
+  the next tape element, effects, return and limits. These observations
+  test conformance to the host interface only.
