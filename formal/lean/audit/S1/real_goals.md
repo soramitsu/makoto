@@ -504,6 +504,34 @@ and digit quantifier retained a model. The exact check rejected all
 ten. The result concerns the specification table. Connecting each
 executable body to its contract is a separate step.
 
+## Parser correctness from its obligations
+
+The same command checks [the result clause](EchoParse.lean) and
+[the parser theorem](EchoParseBytes.lean). It takes the body, fields
+and generated obligations from the represented program. At the
+reviewed slot 17, the parser has a shared byte slice parameter and
+an optional unsigned 16-bit result.
+
+To check the parser locally, [the projection](EchoParseRun.lean)
+keeps all function slots and clears both bodies and intrinsic labels
+on unrelated functions. Keeping an intrinsic could accidentally enable
+a builtin. The comparison requires the exact same generated obligations
+in both programs, in order, including all binder roles and hypotheses.
+The [type table proof](DataGoalExtend.lean) preserves their meaning
+under a fixed interpretation. [Successful executions](DataCallExtend.lean)
+transfer to the original program with the same oracle, budget and
+complete answer. This argument only transfers successes.
+
+Given validity of the original parser obligations, [the composed
+theorem](EchoParseOriginal.lean) proves a successful return on every
+byte list shorter than 2^64 with sufficient depth, steps and fuel. It
+establishes the original postcondition, the released port predicate
+and the result range. The probe checked 40 matching obligations and
+268 inputs in each program, including all single bytes and both sides
+of 65535. A change to the assumed slice limit kept all 40 rows and
+failed the comparison. This stage does not infer semantic validity
+from the count or from agreement of the printed statements.
+
 ## Ordered counter constructors
 
 [The constructor rule](StatsConstructor.lean) inspects a three-statement

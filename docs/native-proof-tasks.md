@@ -18846,6 +18846,24 @@ Windows replay retained all **419/419 direct proofs**. Concrete
 recognition uses the Lean evaluator. The specification equivalence
 alone leaves the parser body and general host execution open.
 
+#### Echo parser on the original program
+
+Rerun `echo_model.py` from the preceding milestone with a fresh
+`--work` directory. The [composed proof](../formal/lean/audit/S1/EchoParseBytes.lean)
+takes arbitrary accepted Core bytes, a following meaning and the
+validity of the original parser obligations. It proves termination
+with sufficient resources and the released result for every byte
+slice shorter than 2^64 on the original program. The [execution
+proof](../formal/lean/audit/S1/DataCallExtend.lean) transfers successful
+runs across any extension that restores hidden function slots.
+
+The audit checked 362 theorem declarations. The original and projected
+parsers agreed on all **40 obligations** and passed **268 inputs each**.
+Ten controls included a different slice limit that leaves the question
+count unchanged. The remaining step for this parser is to derive
+`Obligation.Valid` under the decoded interpretation for all 40 rows.
+Static acceptance of the whole Echo program remains open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -1,4 +1,4 @@
-"""Check Echo's specification interpretation against the reviewed release definitions."""
+"""Relate the decoded Echo parser and specification table to the reviewed release."""
 import argparse
 from pathlib import Path
 
@@ -6,25 +6,38 @@ import real_goals as real
 import released_claims as released
 
 
+MODULES = (
+    "DataGoalExtend", "DataCallExtend", "EchoDecimal", "EchoPort", "EchoModel", "EchoValues",
+    "EchoParse", "EchoParseRun", "EchoParseOriginal", "EchoParseBytes",
+)
+GOAL = "Makoto.S1.Raw.Full.Goal."
+PROBES = {
+    "EchoModelProbe": "Echo definitions matched. 10 changed equations still modeled and all refused.",
+    "EchoParseProbe": "Echo parser matched 40 goals, 10 controls and 268 inputs on both programs.",
+}
+
+
 def check(args):
     packet = argparse.Namespace(work=args.claims.resolve(), reviewed=args.reviewed.resolve())
     data = released.packet(packet, "echo")
     rows = released.bind("echo", data, released.package.sources()["Makoto.Prelude"])
     real.require(len(rows) == 233, "unexpected Echo statement count")
-    modules = {name: (real.HERE / (name + ".lean")).read_text(encoding="utf-8")
-               for name in ("EchoDecimal", "EchoPort", "EchoModel")}
-    targets = ["Makoto.S1.Raw.Full.Goal." + n for n in
-               ("EchoDecimal.value", "EchoPort.truth", "EchoModel.sound")]
+    modules = {name: (real.HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
+    targets = [GOAL + n for n in (
+        "Obligation.withTypes", "EchoDecimal.value", "EchoPort.truth", "EchoModel.sound",
+        "EchoParse.promises_iff", "EchoParse.total", "EchoParse.totalOriginal", "EchoParse.fromBytes",
+    )]
+    targets.append("Makoto.S1.Raw.Full.Calls.Extend.enter")
     tree = args.work.resolve()
-    released.replay(tree, args.checked, modules, targets, ["EchoModel"], data[2]["definitions"])
+    released.replay(tree, args.checked, modules, targets, ["EchoParseBytes"], data[2]["definitions"])
     path = tree / "echo.json"
     path.write_bytes(data[0])
-    result = released.machine.execute(tree, ["--run", real.HERE / "EchoModelProbe.lean", path])
-    real.require(result == ["Echo definitions matched. 10 changed equations still modeled and all refused."],
-                 f"unexpected model probe {result!r}")
-    real.require(data == released.packet(packet, "echo") and path.read_bytes() == data[0],
-                 "changed Echo release inputs")
-    print(*result, sep="\n")
+    for name, expected in PROBES.items():
+        result = released.machine.execute(tree, ["--run", real.HERE / (name + ".lean"), path])
+        real.require(result == [expected], f"unexpected {name} output {result!r}")
+        real.require(path.read_bytes() == data[0], "changed Echo Core")
+        print(*result, sep="\n")
+    real.require(data == released.packet(packet, "echo"), "changed Echo release inputs")
 
 
 if __name__ == "__main__":
