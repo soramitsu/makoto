@@ -18362,14 +18362,17 @@ python3 -B formal/lean/audit/S1/host_box.py --work /tmp/s1-heap-conditions   --c
 ```
 
 The [expanded allocation replay](../formal/lean/audit/S1/host_box.md#conditions-for-all-allocation-paths)
-matched 97 dependency sources and audited 404 theorem declarations.
+matched 97 dependency sources and audited 454 theorem declarations.
 The finite checker covered all allocation paths for five nested box
 inputs and five vector requests. It rejected 27 false postconditions
 and ten invalid or uncovered cases. Four resource budgets passed
 safety and failed bounded return. The existing 58 mixed and direct
 executions, byte entry and 17 refusal controls passed. The general
 rule handles host replies, while the executable checker refuses a
-reached host operation. Shared owners, tasks and general contract
+reached host operation. [The cutoff check](../formal/lean/audit/S1/host_box.md#one-fuel-check-per-control-budget)
+covered all ten inputs, 60 safety and 30 return replays, 37 invalid
+policies, two budget pairs and two refusals at a clock call.
+Shared owners, tasks and general contract
 translation remain open. Ordinary Windows coverage is unchanged.
 
 #### Transfer of Echo shared handles to the service worker
@@ -18433,13 +18436,15 @@ python3 -B formal/lean/audit/S1/host_finite.py --work /tmp/s1-host-finite \
 ```
 
 The [mixed package replay](../formal/lean/audit/S1/real_goals.md#finite-tables-in-the-mixed-interpreter)
-audited 107 theorem declarations. Octet and the separate Escape reader
+audited 115 theorem declarations. Octet and the separate Escape reader
 have kernel proofs for both interpreters. Transfer passed ten rows,
 20 receipts and eight example questions with ten negative controls.
 All 15 Windows inputs passed the declaration checks, with 66 altered
 tables refused. Gate and Crypto passed 20 runs with and without
 bodyless allocator declarations. Every admitted host run transports
-to the allocator evaluator under this weaker premise. General generation for bodies that require
+to the allocator evaluator under this weaker premise.
+[The decoded package rule](../formal/lean/audit/S1/real_goals.md#decoded-contracts-with-an-allocation-oracle)
+uses one fuel value per control budget. General generation for bodies that require
 host, task or allocation reasoning remains open. Ordinary coverage
 stays at 54/74 bodies and 648/847 questions.
 

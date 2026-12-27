@@ -11,7 +11,8 @@ HERE = Path(__file__).resolve().parent
 MODULES = ("HostBoxEngine", "HostBoxRun", "HostBoxEntry", "HostBoxTrial",
            "HostReserve", "HostReserveStep", "HostReserveEngine", "HostReserveRun",
            "HostHeapChoice", "HostHeapLocal", "HostHeapStep", "HostHeapProof", "HostHeapEntry",
-           "HostHeapQuiet", "HostHeapCheck")
+           "HostHeapQuiet", "HostHeapCheck", "HostHeapStock", "HostHeapBound",
+           "HostHeapCutoff", "HostHeapOnce")
 FIXTURES = {
     "HostBox": ("boxmixed", "8 mixed runs and 9 rejection controls passed"),
     "HostReserve": ("mixedreserve", "40 nested and 10 exclusive vector runs, byte entry and 8 refusals passed"),
@@ -97,7 +98,11 @@ def main():
     observer = "HostHeapCases.lean"
     shutil.copyfile(HERE / observer, tree / observer)
     observed = machine.execute(tree, ["--run", observer, str(nested), str(cores["HostReserve"])])
-    if observed != ["5 nested and 5 vector checks, 27 false postconditions, 4 budget pairs and 10 refusals passed"]:
+    if observed != [
+        "5 nested and 5 vector checks, 27 false postconditions, 4 budget pairs and 10 refusals passed",
+        "10 single checks, 60 safety and 30 return replays, 37 false policies, "
+        "2 budget pairs and 2 host refusals passed",
+    ]:
         raise ValueError(f"unexpected {observer} result {observed!r}")
     print(*observed, sep="\n")
 

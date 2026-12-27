@@ -135,3 +135,30 @@ argument type, zero depth, trailing bytes and an uncovered clock call
 under both policies. These checks supply explicit input values and
 result tests. General source contract generation and shared ownership
 still require separate proofs.
+
+
+## One fuel check per control budget
+
+For a fixed step and depth budget, the initial control rank plus
+one is `10 * steps + 4`. [The stock proof](HostHeapStock.lean)
+shows that appending fresh names to a nonempty supply commutes with
+one operation. [Comparing the two runs](HostHeapBound.lean) preserves
+the entire result, including all intermediate memories with the same
+suffix of unused names appended. The sole exception is that a shorter
+run may exhaust fuel before the control rank falls to zero.
+
+[The cutoff theorem](HostHeapCutoff.lean) is an equivalence for
+postconditions that can observe the allocation cursor and the
+program state but cannot inspect the unused names. The executable
+[one-run checker](HostHeapOnce.lean) always starts at the calculated
+bound. Acceptance with limits allowed implies safety at every fuel
+value. Requiring return also establishes successful return at every
+fuel value at or above the bound. Steps and depth still constrain
+execution. Reaching a host call still requires a separate proof.
+
+The expanded `host_box.py` run checked 454 theorem declarations.
+With 30 steps the cutoff is 304. For each of the ten inputs, the
+observer checked safety at 0, 1, 303, 304, 305 and 608 and return
+at the last three. All 27 omitted outcomes and ten policies observing
+unused names were refused. Two tight budgets passed only the safety
+test. Both modes refused a reached clock call.

@@ -897,7 +897,7 @@ the stronger absence check. The replay also ran 20 Gate and Crypto
 executions across both allocator choices and both the released tables
 and tables with the two extra declarations.
 
-The replay audited 107 theorem declarations. The executable Transfer
+The replay audited 115 theorem declarations. The executable Transfer
 check read ten rows, 20 receipts and eight example questions, with ten
 rejections. All 15 Windows inputs (74 bodies) passed both declaration
 checks. The observer identified 30 inserted allocator declarations,
@@ -945,3 +945,24 @@ checked 66 scheduler outcomes across 11 integer types, 12 counter
 calls, 16 shutdown decisions and four spawn attempts. It rejected
 12 invalid handles, 19 edits to declarations or instructions, six
 invalid polls or completions and a trailing Core byte.
+
+
+## Decoded contracts with an allocation oracle
+
+[The package theorem](HostHeapContracts.lean) checks every function
+body against the original admissibility predicate, requires clauses
+and promises, including final values of exclusive arguments. For each
+step and depth budget it asks for the generated conditions at the
+[control bound](host_box.md#one-fuel-check-per-control-budget).
+This is equivalent to safety at every fuel and, when divergence is
+forbidden, return above the declared budget thresholds and control
+bound. The result quantifies over host replies and allocation outcomes.
+It applies to each initial allocation cursor. The file theorem supplies
+the premise from a checked finite table with the declaration checks.
+Octet and the separate Escape reader instantiate it in the kernel.
+
+These are the mixed interpreter's own conditions. The theorem leaves
+the interpretation of specification functions explicit. It does not
+establish correspondence to arbitrary Rust Ukehi questions, discharge
+the input and budget quantifiers for every allocating body, or provide
+task semantics for this interpreter.

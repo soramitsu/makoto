@@ -10,7 +10,7 @@ import data_package
 import gate_entry
 import real_goals as real
 
-MODULES = "HostOrdinary HostFinite HostFiniteFiles HostHeapBridge HostHeapFinite HostFiniteInstances HostHeapDeclarations HostHeapLifting".split()
+MODULES = "HostOrdinary HostFinite HostFiniteFiles HostHeapBridge HostHeapFinite HostFiniteInstances HostHeapDeclarations HostHeapLifting HostHeapContracts".split()
 
 
 def replay(tree, conditions, checked, heap):
