@@ -2522,3 +2522,37 @@ the socket, round number and received count. The proof threads each send's
 remaining replies and world to the next send. The traces use separate
 callee executions and budgets. Connecting them to a single nested machine
 run with a continuous input oracle is still open.
+
+## Echo worker from entry through close
+
+[The check](EchoTurnSite.lean) identifies one worker body and its outer
+loop in the closure, receive, inner loop, callback and closing proofs.
+It checks the two range destinations against the function declarations.
+[The outer invariant](EchoTurnReady.lean) relates the actual array and
+round count to the network projection. Tickets must refer to index
+locals. [Local trace preservation](EchoInnerPaths.lean) keeps the
+receive and close destinations available across every inner visit.
+
+[Every positive receive](EchoTurnCycle.lean) executes the request and
+counter resets, then uses the exact sends and shifts of that batch.
+The store after the inner loop has the received and acknowledged counts
+of the same record that appears in the network history. Its [lock
+request](EchoWorkerCapture.lean) borrows those words. With the cursor
+at site 47, a valid acquired cell and sufficient callback budget, [the
+update](EchoWorkerPublishStep.lean) publishes the exact result and resumes
+on the same worker frame. No readiness assumption for the two arguments
+is required.
+
+[The outer induction](EchoTurnRoute.lean) connects consecutive stores
+and reply streams. It covers exhausting the round limit, filling the
+buffer, receiving a nonpositive status and stopping after an inner
+iteration. [The close path](EchoCloseLiveRun.lean) requires the live
+socket, parent and free destinations. It works even when an unused
+temporary is stale. [The worker theorem](EchoTurnRun.lean) starts at
+the zeroed buffer, produces those live inputs at every exit, consumes
+the next close reply and proves exact counter replay for its records.
+
+This is a composition of local machine traces and separate call,
+lock and control proofs. It assumes the scheduler supplies a valid
+cell at acquisition and the old atomic word at completion. Establishing
+one continuous nested execution in the scheduler remains open.

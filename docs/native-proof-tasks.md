@@ -19486,6 +19486,27 @@ the combined input. Open work includes connecting both loops through
 the lock and the close, continuous nested execution, scheduler
 correspondence and the general Core theorem.
 
+#### Windows Echo worker from entry through close
+
+```sh
+python3 -B "$audit/echo_turn.py" --jobs 3 --work /tmp/s1-echo-turn \
+  --inner /tmp/s1-echo-inner --boundaries /tmp/s1-echo-boundaries --network /tmp/s1-echo-network \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The worker audit](../formal/lean/audit/S1/real_goals.md#echo-worker-from-entry-through-close)
+checked 659 declarations. It covers all four exits and up to
+1,000,000 receive rounds by induction. The probes checked four frame
+handoffs, two receive breaks, five closes from the guard and receive
+paths, ten callbacks with two restarts and eight closes, and eight
+further returns with stale unused data. They rejected six edited
+handoffs, ten conflicts, 18 short budgets, changed branches and bytes,
+seven invalid live inputs and four changed range declarations.
+The next steps are relating callback and wake projections to the
+actual task history and proving nested execution across calls.
+The general Core and production correspondence gates remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
