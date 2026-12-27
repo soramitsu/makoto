@@ -1,0 +1,171 @@
+import HostFlowWrapper
+import HostSymbolicWP
+import DataGoalSound
+
+/-! Derive the decoded contract from the generator's own obligations for
+    a checked host call returning its status. The proof uses the common
+    term semantics, including old values and exclusive parameters. -/
+namespace Makoto.S1.HostLive.StaticFlow.Wrapper
+open Schema Raw Full Goal
+set_option autoImplicit false
+set_option maxHeartbeats 6000000
+set_option maxRecDepth 4096
+
+variable [Meaning] {p : Schema.Program} {f : Func} {s out : Store}
+  {args : List Full.Value} {obs : Machine.Obs} {w u : Effects.World}
+  {h : Head} {rows : List Obligation} {a : Site} {t : Host.State}
+  {entry : List (Option Term)} {σ τ : Sym} {n : Nat}
+  {vers : List Nat} {o : Goal.Out} {ρ : Valuation} {ℓ : Nat → Nat}
+
+omit [Meaning] in
+private theorem keptAfter (first : Calls.prepare p f args = some s)
+    (wrote : Written s a.dst a.slot a.old t out) : Goal.Kept f out := by
+  obtain ⟨locals,count,_,live,_,_⟩ := Calls.prepared first
+  intro l exclusiveAt
+  by_cases status : l = a.dst
+  · simp [Goal.slot,status,wrote.status,wrote.statusLive]
+  by_cases buffer : a.slot = some l
+  · simp [Goal.slot,wrote.buffer l buffer,wrote.bufferLive]
+  obtain ⟨param,idx,_⟩ := (Option.any_eq_true ..).mp exclusiveAt
+  have lt : l < args.length := by
+    rw [count]
+    exact List.getElem?_eq_some_iff.mp idx |>.choose
+  simp only [Goal.slot,wrote.other l status buffer,locals,List.getElem?_append_left lt,
+    List.getElem?_eq_getElem lt,Option.getD_some]
+  exact live _ (List.getElem_mem lt)
+
+private theorem finish {v : Full.Value}
+    (generated : HostQuestions.block p f entry none
+      [⟨.Return (some (.Copy h.dst)),h.last,h.atReturn⟩] n vers τ = some o)
+    (good : Sound p true o.goals)
+    (state : Holds p f ℓ ρ τ out) (past : Past p entry (Goal.inputs args) ρ)
+    (kept : Goal.Kept f out) (read : Full.readOperand out (.Copy h.dst) = some (v,out)) :
+    Promises p f args out v := by
+  rw [HostQuestions.block] at generated
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at generated
+  obtain ⟨x,step,next⟩ := generated
+  rw [HostQuestions.stmt] at step
+  split at step <;> try contradiction
+  simp only [HostQuestions.action,Goal.action,Option.bind_eq_bind,Option.bind_eq_some_iff,
+    Option.pure_def,Option.some.injEq] at step
+  obtain ⟨value,known,gs,made,rfl⟩ := step
+  have eq : o = ⟨none,[],gs,0,vers⟩ := (Option.some.inj next).symm
+  subst o
+  obtain ⟨seen,live⟩ := readSees state.sim known .refl read
+  exact promised made good state past (presents state.sim .refl kept past)
+    fun _ eq => by cases eq; exact seesImage seen live
+
+theorem walked
+    (made : HostQuestions.walk p f none = some rows) (body : f.body = some h.body)
+    (valid : ∀ g ∈ rows, g.Valid p)
+    (agree : a.op ∈ HostQuestions.Fixed.operations → HostQuestions.Fixed.Agrees p obs)
+    (good : Static.Admissible p f args) (pre : Goal.Requires p f args)
+    (initial : Calls.prepare p f args = some s)
+    (ready : HostLive.prepare p f s h.kind = some a)
+    (post : HostLive.Post obs a s w out u)
+    (wrote : Written s a.dst a.slot a.old t out) (sameDst : a.dst = h.dst) :
+    Goal.Promises p f args out (number t.status .I64) := by
+  simp only [HostQuestions.walk,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
+    Option.pure_def,Option.some.injEq] at made
+  obtain ⟨_,_,_,_,code,found,one,_,σ,beginning,⟨_,state⟩,supp,x,gen,_,_,_,closed,rfl⟩ := made
+  rw [body] at found
+  cases found
+  obtain ⟨locals,_,_,_,_,typed⟩ := Calls.prepared initial
+  obtain ⟨start,past⟩ := starts' beginning (suits good) pre.1 typed (congrArg Store.locals locals)
+  obtain ⟨facts,same⟩ := supposed (ρ := seed p args) supp start.facts fun c inside z shown => by
+    have right := renders c.prop (v := ⟨Goal.inputs args,Goal.inputs args,.unit,fun _ => .unit⟩)
+      ⟨fun l t => past l t,fun l t => past l t,fun t eq => by simp [Sym.env] at eq,
+        fun i t eq => by simp [Sym.env] at eq⟩ shown
+    simp only [Right,if_true] at right
+    exact right.mpr (pre.2 c inside)
+  have model : Holds p f (fun l => (Goal.inputs args l).children.length) (seed p args) state s :=
+    ⟨start.fine,facts,by rw [same]; exact start.sim,typed,by rw [same]; exact start.long⟩
+  have sound : Sound p true x.goals := by
+    intro g inside _
+    have member : g ∈ one ++ x.goals := List.mem_append_right _ inside
+    exact Obligation.good (List.all_eq_true.mp closed g member) (valid g member)
+  rw [Head.body,HostQuestions.block] at gen
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at gen
+  obtain ⟨first,accepted,next⟩ := gen
+  obtain ⟨r,ρ',τ,_,result⟩ := HostQuestions.symbolicPost accepted ready agree model post
+  rw [result.next] at next
+  simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at next
+  obtain ⟨last,generated,rfl⟩ := next
+  have later : Past p σ.cur (Goal.inputs args) ρ' := by
+    intro l v at'
+    obtain ⟨d,_,lt,rfl⟩ := starting beginning (l := l) (a := v) (by rw [at']; rfl)
+    rw [← past l _ at']
+    exact (Term.sameVal (by simp [Term.low,lt]) result.same).symm
+  have read : Full.readOperand out (.Copy h.dst) = some (number t.status .I64,out) := by
+    rw [← sameDst]
+    simp [Full.readOperand,Full.load,Full.locate,Full.resolve,Full.get,wrote.status,
+      wrote.statusLive,Full.numberFree,guard]
+  exact finish generated sound.right result.model later (keptAfter initial wrote) read
+
+/-- Select precisely the unprojected host rule of HostQuestions.goals.
+    Check both the shape of the body and the actual generator path. -/
+def questions (p : Schema.Program) (i : Nat) : Option (List Obligation) := do
+  guard (selection p [i])
+  let f ← p.fns[i]?
+  let body ← f.body
+  let _ ← recognize p body
+  guard (Goal.goals p f).isNone
+  let rows ← HostQuestions.walk p f none
+  return rows.mergeSort Obligation.before
+
+omit [Meaning] in
+theorem matchesGenerator {i : Nat} (ok : questions p i = some rows) :
+    ∃ f h unsorted, selection p [i] = true ∧ p.fns[i]? = some f ∧
+      f.body = some h.body ∧ recognize p h.body = some h ∧
+      HostQuestions.walk p f none = some unsorted ∧ rows = unsorted.mergeSort Obligation.before ∧
+      HostQuestions.goals p f = some rows := by
+  simp only [questions,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
+    Option.isNone_iff_eq_none,Option.pure_def,Option.some.injEq] at ok
+  obtain ⟨_,selected,f,idx,code,body,h,shape,_,refused,terms,gen,rfl⟩ := ok
+  obtain ⟨rfl,_,_⟩ := parts shape
+  exact ⟨f,h,terms,selected,idx,body,shape,gen,rfl,
+    by simp [HostQuestions.goals,refused,gen]⟩
+
+def AllGoals (p : Schema.Program) (rows : List Obligation) :=
+  ∀ g ∈ rows, g.Valid p
+
+def source (args : List Full.Value) : Machine.VC.Contract :=
+  fun p f c m _ v => c.ticks = 2 ∧ Goal.Promises p f args m.live.store v
+
+def Correct (p : Schema.Program) (i : Nat) (obs : Machine.Obs) :=
+  ∀ f, p.fns[i]? = some f → ∀ args, Static.Admissible p f args → Goal.Requires p f args →
+  ∀ input w (b : Raw.Budget), 0 < b.depth → ∀ (limit : Bool) (fuel : Nat),
+    (limit = false → 2 ≤ b.steps ∧ 24 ≤ fuel) →
+    Machine.VC.satisfies p i args input obs w b fuel limit (source args)
+
+theorem allGoalsCorrect {bs : List UInt8} {i : Nat} (read : decodeAll bs = some p)
+    (ok : questions p i = some rows) (agreement : HostQuestions.Fixed.Agrees p obs)
+    (proofs : AllGoals p rows) :
+    (∀ q, Represents bs q ↔ q = p) ∧ Correct p i obs := by
+  obtain ⟨f,h,terms,selected,idx,body,shape,gen,rfl,_⟩ := matchesGenerator ok
+  have valid : ∀ g ∈ terms, g.Valid p :=
+    fun g inside => proofs g ((List.mergeSort_perm _ _).mem_iff.mpr inside)
+  refine ⟨uniqueAt read,?_⟩
+  intro caller found args typed pre input w b depth limit fuel time
+  rw [idx] at found
+  cases found
+  have result := (satisfiesFromBytes (input := input) (obs := obs) (w := w)
+    read selected (List.mem_singleton_self _) idx body shape typed depth time).2
+  apply consequence idx result
+  rintro c m u v ⟨ticks,t,⟨s,a,initial,ready,dst,_,post,safe,_⟩,rfl⟩
+  exact ⟨ticks,walked gen body valid (fun _ => agreement) typed pre initial ready post safe.store dst⟩
+
+omit [Meaning] in
+theorem allObservations {bs : List UInt8} {i : Nat} (read : decodeAll bs = some p)
+    (ok : questions p i = some rows) (base : Meaning)
+    (proofs : ∀ obs, @AllGoals (HostQuestions.Fixed.extend p obs base) p rows) :
+    ∀ obs, @Correct (HostQuestions.Fixed.extend p obs base) p i obs :=
+  fun obs =>
+    letI := HostQuestions.Fixed.extend p obs base
+    (allGoalsCorrect read ok (HostQuestions.Fixed.extendAgrees p obs base) (proofs obs)).2
+
+#print axioms walked
+#print axioms matchesGenerator
+#print axioms allGoalsCorrect
+#print axioms allObservations
+end Makoto.S1.HostLive.StaticFlow.Wrapper

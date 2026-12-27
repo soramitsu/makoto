@@ -68,6 +68,8 @@ MODULES = (
     "HostFlowContracts",
     "HostFlowWrapper",
     "HostFlowPrefix",
+    "HostFlowGoals",
+    "HostWindowRows",
 )
 ROOTS = (
     "HostRandomModel",
@@ -75,6 +77,7 @@ ROOTS = (
     "HostStaticWP",
     "HostStaticSequence",
     "HostFlowPrefix",
+    "HostWindowRows",
 )
 TARGETS = (
     "HostLive.RandomReady.firstCall",
@@ -153,6 +156,13 @@ TARGETS = (
     "HostLive.StaticFlow.Prefix.admissible",
     "HostLive.StaticFlow.Prefix.decoded",
     "HostLive.StaticFlow.Prefix.fromBytes",
+    "HostLive.StaticFlow.Wrapper.walked",
+    "HostLive.StaticFlow.Wrapper.matchesGenerator",
+    "HostLive.StaticFlow.Wrapper.allGoalsCorrect",
+    "HostLive.StaticFlow.Wrapper.allObservations",
+    "HostLive.StaticFlow.WindowRows.valid",
+    "HostLive.StaticFlow.WindowRows.certified",
+    "HostLive.StaticFlow.WindowRows.checked",
 )
 RELEASES = ("gate", "files", "echo", "tls", "crypto")
 PROBES = {
@@ -163,6 +173,7 @@ PROBES = {
     "HostStaticProbe": RELEASES,
     "HostFlowInvoke": ("crypto",),
     "HostWrapperProbe": ("crypto",),
+    "HostWindowProbe": ("crypto",),
     "HostPrefixProbe": ("crypto",),
     "HostFlowSend": ("echo",),
     "HostLoanInvoke": ("echo", "tls"),

@@ -1822,3 +1822,30 @@ rights, unavailable temporaries, a missing permission and a socket
 outside the input range. Scalar work between visits, freshness across
 the entire pool and the choice of scheduler outcomes are separate
 from this iteration proof.
+
+## From host questions to a returned status
+
+Run the host static audit on the Windows question output in a fresh
+directory. [The implication](HostFlowGoals.lean) starts with the
+canonical bytes and a successful one-slot selection. The code must
+call a supported host operation and return a copy of the destination.
+The checker regenerates the same ordered list as HostQuestions.goals.
+For any meaning that interprets host symbols by the supplied observations,
+validity of that list implies execution satisfies the original contract.
+
+The proof takes typed admissible arguments satisfying the entry clauses,
+including the slice bounds. It relates the post-call symbolic store and
+the saved arguments to the actual exclusive outputs, old values and
+returned status. It covers every world and reply tape at positive depth.
+Safety allows budget exhaustion. Totality requires two steps and at
+least 24 units of driver fuel. Arbitrary base meanings extend to every
+observation, so a proof for all meanings needs no choice of host symbols.
+
+[The window checker](HostWindowRows.lean) separately proves eight rules
+for arbitrary layouts. It checks every required premise by membership,
+then matches the whole conclusion. On the reviewed Crypto program the
+rules establish four index checks and four return clauses at slot 7.
+[The probe](HostWindowProbe.lean) changes the bytes, layouts, premises,
+conclusions and decoded contract clauses. This proves the wrapper against
+the modeled operation. The operation's implementation and caller
+correctness remain separate proof obligations.

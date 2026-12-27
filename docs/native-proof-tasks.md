@@ -19084,6 +19084,20 @@ The parent calculation projects out the scalar work between visits.
 Deriving all visits and outcomes from the scheduled Core execution
 and proving full entry safety for all three bodies remain open.
 
+#### Windows single-call wrapper implication
+
+Run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-rows --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+after the Windows host comparison. The [host wrapper theorem](../formal/lean/audit/S1/real_goals.md#from-host-questions-to-a-returned-status)
+derives the original contract from all generated questions for a
+checked host call followed by a copied status return. The replay
+audited 2,016 theorem declarations. Crypto `sign_prefix` passed
+8/8 rows. The probe refused 21 premise omissions, eight false claims,
+eight layout changes, four false source clauses and noncanonical bytes.
+
+The proof handles all admitted replies and admissible arguments.
+Longer blocks, branches, loops, nested calls and concurrent scheduling
+still need the corresponding implication for general Core.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
