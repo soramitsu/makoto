@@ -2609,3 +2609,32 @@ if they leave the cell alone.
 Supplying a schedule that reaches each dispatch is still required.
 The result does not impose fairness, connect separate task models
 automatically or certify arbitrary task programs.
+
+## Allocation across ordinary calls
+
+[The edge check](HostHeapStaticCheck.lean) reads a direct call and its
+two-instruction child body. Given a typed frame, a synchronized stack,
+a fresh identity and sufficient budget, [the driver](HostHeapCallDrive.lean)
+runs the call, the box operation and the return. The caller resumes
+three ticks later with its original host stream and saved frames.
+The child consumes exactly one allocation answer. The checked response
+records the new owner on success or retirement of the moved payload on
+refusal. The returned frame satisfies the caller's static postcondition,
+including ticket types and the original slice lengths.
+
+[The whole entry](HostHeapCallWhole.lean) checks the case in which
+the caller next allocates another box and returns. It starts with
+decoded Core and admissible inputs. Depth two, five steps and five
+units of interpreter fuel suffice for every allocation stream. The
+conclusion includes a successful mixed run, two oracle answers,
+control simulation and exact accounting of issued identities. The
+compiled example passes the first result into the second allocation.
+
+[The vector step](HostHeapStaticVecDrive.lean) covers a whole mutable
+vector root with a suspended stack. It returns the exact capacity,
+storage identity, Boolean and allocation stream position. It assumes
+that the input vector has a storage identity exactly when its capacity
+is positive. Static value typing alone does not establish that fact.
+The proof preserves this relation where it held before the step.
+General propagation through arbitrary programs and a connection to
+production obligations remain open.

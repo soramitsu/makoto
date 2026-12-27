@@ -14,7 +14,7 @@ variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {args : List Fu
 
 /-- The statically checked interface alone suffices to initialize
     complete argument values, including parameters lent from outside. -/
-private theorem initialized (decl : Calls.declared p f = true)
+theorem initialized (decl : Calls.declared p f = true)
     (argsOk : Static.Admissible p f args) :
     Calls.prepare p f args =
       some ⟨args ++ List.replicate (f.locals.length - args.length) empty,[],[]⟩ := by
@@ -49,6 +49,33 @@ theorem begun (good : accepts p f allows = true) (index : p.fns[fid]? = some f)
   exact ⟨_,code,body,depth,index,first,by rw [← initial machine,first]; rfl,
     initialized (Bool.and_eq_true_iff.mp good).1 argsOk⟩
 
+theorem preparedFrame {p : Schema.Program} {f : Func} {fid : Nat} {args : List Full.Value} {s : Store}
+    (decl : Calls.declared p f = true) (index : p.fns[fid]? = some f)
+    (prep : Calls.prepare p f args = some s) (b : Raw.Budget) (stream : Calls.Oracle) :
+    Calls.Stands p f (Calls.boot f fid s b stream).live ∧
+    StaticSite.Frame p f (Calls.viewsOf f) (Static.begin f) (Calls.boot f fid s b stream) ∧
+    Calls.Sized p f (Calls.sizes args) s ∧
+    (Calls.engine.books (Calls.boot f fid s b stream)).Nodup := by
+  obtain ⟨enough,_,_⟩ := Calls.declaredParts decl
+  obtain ⟨books,distinct⟩ := Calls.bootFirst (fid := fid) (b := b) (input := stream) prep
+  have shape : Calls.shape p (Calls.boot f fid s b stream) = true := by
+    rw [show Calls.shape p (Calls.boot f fid s b stream) = Full.typed p f s from
+      Calls.bootShape (g := f) index]
+    exact (Calls.prepared prep).2.2.2.2.2
+  obtain ⟨rfl,count,_,live,_,typed⟩ := Calls.prepared prep
+  refine ⟨⟨index,rfl,Calls.mutsBack⟩,
+    ⟨index,rfl,shape,Calls.freshModels enough count ?_,TicketTypes.empty rfl⟩,
+    ?_,books.symm ▸ distinct⟩
+  · intro i v d here localDecl
+    simp only [Full.typed,Bool.and_eq_true,zipAll] at typed
+    have near := (List.getElem?_eq_some_iff.mp here).choose
+    have fits := typed.2 i v d (by rw [List.getElem?_append_left near]; exact here) localDecl
+    exact complete (fitsHas fits) (live v (List.mem_of_getElem? here))
+  · intro i d v _ _ atSlot
+    rcases Static.padded atSlot with here | ⟨_,rfl⟩
+    · exact .inr (by simp [Calls.sizes,here])
+    · exact .inl rfl
+
 /-- Conversely any successful entry validation supplies the necessary
     live, typed arguments and leaves the ticket list empty. -/
 theorem entered (good : accepts p f allows = true) (begins : Calls.Begins p fid args b f c s)
@@ -59,22 +86,8 @@ theorem entered (good : accepts p f allows = true) (begins : Calls.Begins p fid 
   simp only [beginAt,index,body,Option.bind_eq_bind,Option.bind_some,Option.pure_def,
     Option.some.injEq] at first
   subst c
-  have shape : Calls.shape p (Calls.boot f fid s b input) = true := by
-    rw [show Calls.shape p (Calls.boot f fid s b input) = typed p f s from
-      Calls.bootShape (g := f) index]
-    exact (Calls.prepared prep).2.2.2.2.2
-  obtain ⟨rfl,count,_,live,_,typed⟩ := Calls.prepared prep
-  refine ⟨f,good,synced,⟨index,rfl,Calls.mutsBack⟩,⟨Calls.sizes args,?_,rfl,rfl⟩,Static.begin f,
-    ⟨index,rfl,shape,Calls.freshModels enough count ?_,TicketTypes.empty rfl⟩,?_⟩
-  · intro i d v _ _ atSlot
-    rcases Static.padded atSlot with here | ⟨_,rfl⟩
-    · exact .inr (by simp [Calls.sizes,here])
-    · exact .inl rfl
-  · intro i v d here localDecl
-    simp only [Full.typed,Bool.and_eq_true,zipAll] at typed
-    have near := (List.getElem?_eq_some_iff.mp here).choose
-    have fits := typed.2 i v d (by rw [List.getElem?_append_left near]; exact here) localDecl
-    exact complete (fitsHas fits) (live v (List.mem_of_getElem? here))
+  obtain ⟨standing,live,long,_⟩ := preparedFrame (Bool.and_eq_true_iff.mp good).1 index prep b input
+  refine ⟨f,good,synced,standing,⟨Calls.sizes args,long,rfl,rfl⟩,Static.begin f,live,?_⟩
   · show Flows p f allows (machine.rest (machine.start code)) (Static.begin f) _
     rw [machine.init]
     exact ⟨_,checked,by simp,by simp⟩

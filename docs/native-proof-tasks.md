@@ -19545,6 +19545,27 @@ mutex ids, live words and record lengths. The remaining schedule
 premises include reaching the live dispatches and the transitions of
 other tasks. General Core and production correspondence remain open.
 
+#### Mixed allocation across suspended callers
+
+After the files run of `host_reserve.py` above, use the same source
+revision and the release compiler.
+
+```sh
+python3 -B "$audit/host_heap_stack.py" --jobs 3 --work /tmp/s1-heap-stack \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-reserve-files
+```
+
+[The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
+audited 192 declarations. The compiled `nest` and `wrap` case exercised
+all four answer pairs at five signed inputs. It matched 20 sequences of
+effects and 20 complete byte runs, rejected 12 static edits, 60
+short budgets, shallow entry and missing identity stock. The vector
+case checked 10 exclusive calls and returns, 10 stock limits and
+eight edited inputs. The box theorem covers a checked body pattern
+at all admissible inputs. The vector step needs a capacity and storage
+invariant. Arbitrary bodies, general task progress and correspondence
+with the production rules remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

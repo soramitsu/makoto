@@ -13,10 +13,10 @@ variable {root : Origin} {allows : Nat → Bool} {p : Schema.Program} {f : Func}
   {arg : Option Schema.Operand} {o : Static.Out} {t : Store} {v : Full.Value}
 
 private theorem bottom (start : root.fn = f)
-    (long : Calls.Sized p f (Calls.sizes root.args) t) (good : accepts p f allows = true) (standing : Calls.Stands p f m.live)
+    (long : Calls.Sized p f (Calls.sizes root.args) t) (good : Calls.declared p f = true) (standing : Calls.Stands p f m.live)
     (alone : m.saved = []) (models : Models p f st t) (free : Calls.leave p f st = true)
     (value : Has p false f.ret v) : Calls.finish p (Machine.put m t) v = true ∧ root.lengths p (Machine.put m t) := by
-  obtain ⟨enough,closed,_,_⟩ := functionParts good
+  obtain ⟨enough,closed,_⟩ := Calls.declaredParts good
   have ready := Calls.leaves enough models long free standing.back
   have ids : Calls.seen (m.live.views ++ m.live.back.map (·.1)) 0 t.locals = [] :=
     Calls.seenNone fun i x atSlot far => by
@@ -39,8 +39,8 @@ private theorem bottom (start : root.fn = f)
     cases decl'
     exact ⟨x,atSlot,len slice⟩
 
-theorem returnStep (start : root.fn = f) (long : Calls.Sized p f (Calls.sizes root.args) m.live.store)
-    (good : accepts p f allows = true)
+theorem declaredReturn (start : root.fn = f) (long : Calls.Sized p f (Calls.sizes root.args) m.live.store)
+    (good : Calls.declared p f = true)
     (live : StaticSite.Frame p f (Calls.viewsOf f) st m) (standing : Calls.Stands p f m.live)
     (alone : m.saved = []) (quiet : Calls.gentle f (.Return arg) = true)
     (ok : action p f allows (.Return arg) st = some o) (w : Effects.World) (rs : Machine.Tape obs) :
@@ -49,10 +49,21 @@ theorem returnStep (start : root.fn = f) (long : Calls.Sized p f (Calls.sizes ro
       Calls.shape p (Machine.put m out) = true ∧ Calls.finish p (Machine.put m out) v = true ∧
       root.lengths p (Machine.put m out) := by
   obtain ⟨out,v,u,run,value,model,types,fixed,free⟩ := returnValue live quiet ok
-  have frame := live.put (functionParts good).2.1 model types
+  have frame := live.put (Calls.declaredParts good).2.1 model types
   refine ⟨out,v,?_,frame.shape,bottom start (long.fixed fixed) good standing alone model free value⟩
   simp only [Machine.perform,Machine.marked,Bool.false_eq_true,ite_false,run,Calls.answer,Machine.put,alone]
   rfl
+
+theorem returnStep (start : root.fn = f) (long : Calls.Sized p f (Calls.sizes root.args) m.live.store)
+    (good : accepts p f allows = true)
+    (live : StaticSite.Frame p f (Calls.viewsOf f) st m) (standing : Calls.Stands p f m.live)
+    (alone : m.saved = []) (quiet : Calls.gentle f (.Return arg) = true)
+    (ok : action p f allows (.Return arg) st = some o) (w : Effects.World) (rs : Machine.Tape obs) :
+    ∃ out v, Machine.perform p ⟨m,w,rs⟩ (.Return arg) =
+      .ok {data := ⟨Machine.put m out,w,rs⟩,result := some v} ∧
+      Calls.shape p (Machine.put m out) = true ∧ Calls.finish p (Machine.put m out) v = true ∧
+      root.lengths p (Machine.put m out) :=
+  declaredReturn start long (Bool.and_eq_true_iff.mp good).1 live standing alone quiet ok w rs
 
 #print axioms returnStep
 end Makoto.S1.HostLive.StaticFlow
