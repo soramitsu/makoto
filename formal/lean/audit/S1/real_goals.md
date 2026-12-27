@@ -2681,6 +2681,17 @@ This separate table covers one frame. General shared projections,
 transfer between frames and concurrent ownership still need a proof
 in the combined machine.
 
+[The reference count proof](SharedHeapCounts.lean) relates active
+slots to cell multiplicities. [The frame rule](SharedHeapFrames.lean)
+handles suspension and return when ordinary and external inventories
+start disjoint. [The scheduling proof](SharedHeapSchedule.lean)
+counts both running and finished tasks. A completed worker can own
+a result until join transfers it. The proof follows a finite trace
+of scheduler steps paired with local changes in the ownership table.
+[The spawn rule](SharedHeapSpawn.lean) covers a captured alias and
+cleanup on refusal. The local correspondence is still a premise for
+arbitrary Core dispatchers.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

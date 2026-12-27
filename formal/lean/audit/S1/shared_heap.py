@@ -8,11 +8,17 @@ import host_reserve
 import real_goals as real
 
 machine = host_reserve.machine
-ROOTS = ["SharedHeapPrepared", "SharedHeapProjection"]
+ROOTS = ["SharedHeapPrepared", "SharedHeapProjection", "SharedHeapSpawn"]
 TARGETS = (
     "selected", "Good.grow", "allocated", "refusal", "short", "exposed", "cloned", "dropped",
     "moved", "Kept.trans", "keptAlloc", "effectKept", "chooseKept", "sequenceKept", "contract",
     "observedClone", "Example.walkKept", "Example.outcomes", "Example.certified", "Example.prepared",
+    "activeCount", "Balance.trans", "Balance.frame", "Balance.reorder", "allocateBalance",
+    "cloneBalance", "bindBalance", "moveBalance", "releaseBalance", "dropPending",
+    "Frames.pushed", "Frames.resumed", "Schedule.preserve", "Schedule.retiredLast",
+    "Schedule.interleaved", "Schedule.advance", "Schedule.spawned", "Schedule.declined",
+    "Schedule.capture", "Schedule.finished", "Schedule.joined", "Schedule.bundleFork",
+    "Schedule.forkOne", "Schedule.stackStep",
 )
 EXPECTED = "shared heap 5 10 paths reverse drops empty-stock refusal 15 controls trailing byte"
 
@@ -38,6 +44,11 @@ def check(args):
     real.require(output == [EXPECTED] and core.read_bytes() == raw,
                  f"unexpected Shared heap result {output!r}")
     print(*output, sep="\n")
+    tasks = machine.execute(tree, ["--run", real.HERE / "SharedHeapTaskProbe.lean"])
+    real.require(tasks == [
+        "shared tasks 24 release orders 96 double releases refused rollback finish join and 2 count controls"
+    ], f"unexpected reference-count results {tasks!r}")
+    print(*tasks, sep="\n")
 
 
 if __name__ == "__main__":

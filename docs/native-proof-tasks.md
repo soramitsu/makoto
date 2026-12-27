@@ -19594,12 +19594,14 @@ python3 -B "$audit/shared_heap.py" --jobs 3 --work /tmp/s1-shared-heap \
 ```
 
 [The shared ownership audit](../formal/lean/audit/S1/real_goals.md#shared-allocation-and-the-last-alias)
-checked 1,125 theorem declarations. [The example](../formal/lean/audit/S1/SharedHeap.mkt)
+checked 1,219 theorem declarations. [The example](../formal/lean/audit/S1/SharedHeap.mkt)
 ran both outcomes at five integers including both endpoints. The probe
 checked reverse drop order, an empty stock and refusal. It rejected
-15 edits and a trailing byte. The allocation and clone proof tracks
-shared slots separately in a single frame. General cross-frame and
-concurrent transfers remain open.
+15 edits and a trailing byte. The task probe exercised 24 release
+orders, rejected 96 double releases and two wrong counts, and checked
+rollback, worker completion and join. Proofs of calls and finite task
+traces require local transfer facts about a separate table. Deriving
+these facts for all Core dispatchers remains open.
 
 #### Comparing depth and steps in the mixed machine
 
