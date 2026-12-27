@@ -19127,6 +19127,19 @@ programs with 2, 3, 8 and 16 calls passed 12 returns, 48 limits and
 Ordinary intervening statements, branches, loops and calls into
 other bodies remain outside the theorem.
 
+#### Typed Windows Echo entries
+
+Run `python3 -B "$audit/echo_rows.py" --work /tmp/s1-echo-typed --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown`
+and `python3 -B "$audit/echo_rows_tests.py"`. [The single byte decision](../formal/lean/audit/S1/real_goals.md#typed-echo-entries)
+now yields typed results for all six selected bodies, including the
+exact frame and port answers and the shifted prefix. This strengthens
+the same 115 questions. The audits checked 834 and 2,661 declarations.
+Nine probes rejected 303 changes and invalid inputs, including 103
+new controls. The combined run consumed two complete lines and
+recognized an unfinished tail. The shift contract leaves bytes
+beyond the retained prefix unspecified. The other ten Echo bodies
+and the service execution theorem remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

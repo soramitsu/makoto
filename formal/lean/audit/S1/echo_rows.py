@@ -254,16 +254,41 @@ def check(args):
         scope = root + (item + "." if item else "")
         targets.extend([scope + "certified", scope + "complete"])
         roots.append("Echo" + (item or "Rows") + "Checked")
-    for name in ("EchoPortLiteral", "EchoPortAssertions", "EchoPair", "EchoSelection"):
+    for name in (
+        "EchoPortLiteral", "EchoPortAssertions", "EchoPair", "EchoSelection",
+        "EchoShiftInput", "EchoShiftTyped", "EchoFrameInput", "EchoFramePost",
+        "EchoFrameTyped", "EchoTestEntries", "EchoTyped",
+    ):
         generated[name] = (HERE / (name + ".lean")).read_text(encoding="utf-8")
     targets.extend(echo_model.GOAL + "EchoPortLiteral." + key for key in ("forced", "valid", "sound", "certified"))
     targets.extend(echo_model.GOAL + "EchoPair." + key for key in ("transfer", "afterFirst", "afterSecond", "valid"))
     targets.extend(echo_model.GOAL + "EchoSelection." + key for key in ("sound", "certified"))
-    roots.append("EchoSelection")
+    for module, keys in (
+        ("EchoShiftInput", ("ready", "preserved", "shifted", "withSlices", "total")),
+        ("EchoFrameInput", ("ready", "promises_iff", "exactResult", "total", "executes")),
+        ("EchoTestEntries", ("nullary", "rejects", "unitResult", "entry", "certified")),
+        ("EchoTyped", ("parses", "frames", "shifts", "certified")),
+    ):
+        targets.extend(f"{echo_model.GOAL}{module}.{key}" for key in keys)
+    roots.append("EchoTyped")
     released.machine.replay(tree, generated, 2)
     audit = released.machine.scalar.verified.theorem_audit(list(generated), targets, roots)
     print(*released.machine.execute(tree, ["--stdin"], audit), sep="\n")
     probes = {
+        "EchoTypedProbe": [
+            "Echo typed entries verified, 2 complete lines, 1 unfinished tail, 7 parser cases and 7 refusals."
+        ],
+        "EchoTestEntriesProbe": [
+            "Echo tests 11, 12 and 19 returned Unit in 6 runs and hit 9 budget limits.",
+            "Rejected 54 declaration edits, 1 package edit and 6 nonempty argument lists.",
+        ],
+        "EchoFrameTypedProbe": [
+            "Echo frame verified exact result and preserved input. Rejected 8 signature and 13 postcondition edits."
+        ],
+        "EchoShiftTypedProbe": [
+            ("Echo shift verified typed returned bytes, length and prefix. "
+             "Rejected 3 input and 11 output declaration edits.")
+        ],
         "EchoSelectionProbe": [
             "Echo checked 115 questions in 6 bodies, including 9 in the two-shift caller.",
             "Rejected 27 missing premises, 9 false claims, 2 altered shifts and 1 missing callee.",

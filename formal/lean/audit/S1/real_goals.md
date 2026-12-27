@@ -1912,3 +1912,36 @@ buffer, ticks, exhaustion points, stale result aliases, wrong
 instructions and a false clause. These test programs do not increase
 the number of released bodies covered. Branches, loops and ordinary
 calls need more than this straight-line rule.
+
+## Typed Echo entries
+
+Rerun the same Echo row audit after the full Windows claim check.
+[The combined theorem](EchoTyped.lean) takes a successful byte
+decision and supplies the preconditions, model and row proofs for
+the same six functions. The execution results hold for every input
+stream, with sufficient depth, steps and driver fuel. Input byte
+sequences have length below 2^64. The concrete byte decision runs in
+the evaluator.
+
+* [The parser](EchoPortLiteral.lean) returns the computed decimal
+  port for one to five digits representing 1 through 65535, and
+  no port otherwise.
+* [The frame reader](EchoFrameTyped.lean) preserves the input. It
+  returns the position just after the first LF within the limit. If
+  none occurs there, it returns the maximum unsigned word when the
+  limit has been reached and zero otherwise.
+* [The shift](EchoShiftTyped.lean) takes offsets k ≤ used ≤ length.
+  The returned buffer has the same length and contains the old
+  bytes from k through used − 1 as its prefix. No conclusion is
+  drawn about later bytes.
+* [The three example callers](EchoTestEntries.lean) return Unit with
+  no arguments and reject extra arguments at positive depth. The
+  check uses their indices, modules, test flags and signatures.
+
+[The combined probe](EchoTypedProbe.lean) executes framing and shifting
+on two complete lines followed by an unfinished tail. Seven port cases
+include the largest allowed port and its successor. It also removes
+each selected body in turn and supplies noncanonical bytes. The
+other probes check the declarations, contracts and execution limits
+of each entry. The server loop, sockets, workers and scheduler are
+outside this six-function result.
