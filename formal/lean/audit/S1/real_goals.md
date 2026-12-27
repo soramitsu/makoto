@@ -817,3 +817,41 @@ handle projection. The effects of calls outside the ordinary steps
 must stay within the checked write sets. Scheduling of the full
 service, final reference destruction and implementation correspondence
 remain open.
+
+
+## Echo value moves and frame preservation
+
+```sh
+python3 -B formal/lean/audit/S1/echo_frames.py --work /tmp/s1-echo-frames \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --shared /tmp/s1-echo-loop/proof --host /tmp/s1-host-machine/proof
+```
+
+[The value rules](SharedValues.lean) use the address-free interpreter.
+An ordinary copy of a shared mutex or atomic fails. An explicit clone
+requires a distinct empty destination and preserves the source.
+Moving a handle clears its source. Dropping it clears the slot.
+A scheduler operation with a valid domain and postcondition cannot
+consume or replace a shared value. Separately, [the host rule](HostWriteSet.lean)
+proves that every successful operation preserves each ordinary local
+outside the call's write set, as well as its loan tickets and retired
+owners. A writable buffer must come from an exclusive argument.
+
+[The entry result](EchoSharedEntry.lean) starts with the same two cell
+identities as the handle projection. The first denial leaves the frame
+unchanged. On second denial, the ordinary drop operation releases the
+first wrapper and restores the initial frame. After two successes
+[the clone and move sequence](EchoSharedValues.lean) gathers the four
+spawn arguments and restores the parent frame exactly. The closure
+forwards the same values, clearing both shared inputs. This requires the
+socket and unsigned word inputs and empty transfer slots. The proof
+also checks both final drops. The tests cover signed and unsigned
+endpoints, ordinary copies, missing and occupied slots, an aliased
+destination and reuse of a consumed frame.
+
+This replay checked 277 theorem declarations including the instruction
+and synchronization libraries. The observer ran 24 allocation paths
+and six complete transfers, rejecting 48 invalid transfers. The handle
+projection and the ordinary store still have separate representations.
+General representation agreement, atomic execution in the service loop
+and reclamation of the final reference remain open.

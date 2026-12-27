@@ -18405,6 +18405,23 @@ handles repeated launches and final drops under the write set
 premise for intervening effects. General task generation, execution
 of the service loop and last-reference reclamation remain open.
 
+#### Echo value frames and writes through host calls
+
+```sh
+python3 -B formal/lean/audit/S1/echo_frames.py --work /tmp/s1-echo-frames \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --shared /tmp/s1-echo-loop/proof --host /tmp/s1-host-machine/proof
+```
+
+The [frame replay](../formal/lean/audit/S1/real_goals.md#echo-value-moves-and-frame-preservation)
+audited 277 theorem declarations. The 24 allocation paths and six
+worker transfers passed. All 48 invalid transfers were refused. This
+covers both allocation denials, the worker's two moves, preservation
+of shared slots by admitted scheduler operations and the write set
+of every completed host step. General representation agreement, atomic
+loop execution and last-reference reclamation remain open. Ordinary
+Windows package counts are unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
