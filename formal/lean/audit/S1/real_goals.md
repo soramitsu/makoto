@@ -2296,3 +2296,38 @@ body table. The byte theorems establish `HostReserve.VC.Package.AllGoals`
 and `Correct` for every initial cursor, preserving the source promises.
 These two programs do not exercise arbitrary allocating user code or
 task interleavings.
+
+## Whole Windows TLS program
+
+[The release proof](HostTlsRelease.lean) checks the ordered questions
+of the five decoded functions and [all ten examples](HostTlsExamples.lean).
+[The body table](HostTlsCover.lean) requires the declared signatures and
+contracts, the TLS entry and no additional bodies. The [whole-program
+theorem](HostTlsWhole.lean) checks the source preconditions and promises
+under every interpretation and every admitted host observation. The
+following budgets suffice for returns. They include the longest allowed
+callee at each instruction, so they can exceed the cost of a real run.
+
+| Slot | Function | Body questions | Depth | Steps | Driver fuel |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 5 | `credential_size` | 13 | 1 | 9 | 94 |
+| 6 | `credential` | 1 | 2 | 65 | 654 |
+| 7 | `upgrade` | 17 | 3 | 648 | 6,484 |
+| 8 | `serve` | 31 | 3 | 1,692 | 16,924 |
+| 9 | `main` | 37 | 4 | 243,792 | 2,437,924 |
+
+The [size proof](HostTlsSize.lean) establishes equality of the two
+symbolic walks for its branches. [Credential entry](HostReaderEnter.lean)
+keeps the caller's destination while the host writes to it. The
+[reader](HostReaderStep.lean) carries the type and length of the output
+through two local assignments and the [nested call](HostNestedPair.lean).
+A nested reader needs 17 steps. The independent entry proof for slot 6
+uses the more conservative bound of 65.
+
+The main function [passes](HostTlsJoin.lean) either the mode alone
+or two values and a shared range. [The continuation](HostSharedRoot.lean)
+covers both calls. [The allocation proof](HostTlsReserve.lean) lifts all
+five functions to the finite allocator model for any initial cursor.
+The [entry trials](HostTlsMainInvoke.lean) use synthetic replies, including
+both full call chains and an invalid port. The proofs make no claim about
+the implementation of a TLS protocol or the behavior of a peer.

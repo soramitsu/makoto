@@ -19316,6 +19316,27 @@ checked 14 declarations each and rejected both allocator signatures
 with a body. Open families include TLS upgrade and service callers,
 Echo task interleavings, and the general proof for arbitrary programs.
 
+#### Whole Windows TLS program
+
+After the Windows comparison and `host_static.py` above, run
+
+```sh
+python3 -B "$audit/host_tls_calls.py" --jobs 3 --work /tmp/s1-tls-calls --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/host_tls_whole.py" --jobs 3 --work /tmp/s1-tls-whole --parent /tmp/s1-tls-calls --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/host_reserve.py" --program tls --proof /tmp/s1-tls-whole --finite /tmp/s1-reserve-files --work /tmp/s1-reserve-tls --jobs 3 --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+Omit `--finite` to rebuild the allocator modules. [The TLS proof](../formal/lean/audit/S1/real_goals.md#whole-windows-tls-program)
+covers **5/5 bodies and 119/119 questions** (99 from functions, 20
+from examples). The three checks audited 1,431, 262 and 14 declarations.
+The new entry, upgrade and serve probes checked 23 paths, 165 replies,
+54 console events, 46 short budgets and 36 depth limits. They rejected
+330 invalid replies. Question controls for those three functions
+rejected 85 false claims and 376 premise deletions. All five bodies
+satisfy their source contracts with the declared host behavior at every
+initial allocation cursor. Further work includes Gate's variable-depth
+retry path, Echo's worker interleavings and the general rules v2 proof.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

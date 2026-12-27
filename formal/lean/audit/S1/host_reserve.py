@@ -11,6 +11,7 @@ machine = data_package.cert.machine
 PROGRAMS = {
     "files": ("HostFilesRelease", "FilesRelease.verify"),
     "crypto": ("HostCryptoRun", "CryptoRun.verifyBytes"),
+    "tls": ("HostTlsWhole", "TlsWhole.verify"),
 }
 
 
@@ -95,7 +96,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="new proof directory")
     parser.add_argument("--program", choices=PROGRAMS, required=True)
-    parser.add_argument("--proof", type=Path, required=True, help="trusted host_files.py or host_vectors.py run")
+    parser.add_argument("--proof", type=Path, required=True, help="trusted proof directory for the selected program")
     parser.add_argument("--finite", type=Path, help="trusted allocator proof directory with matching sources")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--questions", type=Path, required=True, help="trusted real_goals.py Windows host run")
