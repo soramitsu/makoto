@@ -18556,6 +18556,24 @@ still be pending. The projection begins after shared allocation and
 abstracts socket work and wakeups. Whole-service refinement, progress
 and reclamation remain open. Ordinary body coverage is unchanged.
 
+#### Echo wait loop under cooperative park and unpark
+
+```sh
+python3 -B formal/lean/audit/S1/echo_wake.py --work /tmp/s1-echo-wake \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --pending /tmp/s1-echo-pending/proof
+```
+
+[The bounded wait-loop audit](../formal/lean/audit/S1/real_goals.md#echo-wait-loop-and-cooperative-wakeups)
+checked 233 declarations. The probe enumerated 78,724 schedules from
+six starting states and rejected trailing data. It counted 2,306 blocked
+and 5,420 awakened prefixes, with at most 20 actions per path. The
+theorem bounds every schedule from a reachable poll in the projection,
+including stored permits and delayed delivery. The next obligations
+include refining service work, actual scheduler correspondence and
+reclamation after notification. This audit leaves ordinary body and
+question coverage unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

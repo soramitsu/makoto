@@ -1117,3 +1117,46 @@ The isolated replay audited 163 declarations. Nineteen schedules
 covered both spawn outcomes and worker orders, with six stale negative
 samples. Five boundary checks passed. The probe rejected 21 altered
 instructions or declarations and a trailing byte.
+
+
+## Echo wait loop and cooperative wakeups
+
+```sh
+python3 -B formal/lean/audit/S1/echo_wake.py --work /tmp/s1-echo-wake \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --pending /tmp/s1-echo-pending/proof
+```
+
+[The wait loop](EchoWake.lean) refines the earlier unconstrained
+wakeups from the point where the parent reaches a poll. The entry
+permit may be set or clear. Posting, parking with the infinite deadline
+and resuming agree with the cooperative metadata operations. The
+[parent and worker actions](EchoWakeSteps.lean) project to task steps
+except for the suspension itself, which leaves the pool unchanged.
+A negative sample leaves at least one uncounted worker. If a worker
+counts before the branch, it still owes a notification. If it also
+signals, the parent holds a permit or a wakeup. An additional signal
+may coalesce with a permit or set a permit after wakeup.
+
+[The progress proof](EchoWakeProgress.lean) maintains this alternative
+until the parent returns. From a blocked state, one or two selected
+actions suffice to wake the parent. [The bound](EchoWakeBound.lean)
+covers every enabled schedule, including choices to run other workers.
+Give workers three remaining actions at service, two at notification,
+one at retirement and zero thereafter. If the sum is W, the wait loop
+including the final return takes at most 8W + 4 transitions from a
+poll with a clear permit, or 8W + 7 with a stored permit. Every move
+decreases the budget, including another notification after delivery.
+
+[The released theorem](EchoWakeExit.lean) uses the decoded Windows
+entry and any reachable poll in the completion projection. It requires
+no fairness condition. It counts projected actions, with service
+represented by its completion step. This leaves the socket work,
+reaching the first poll, full scheduler correspondence, memory
+reclamation and native thread liveness outside the result.
+
+The replay audited 233 declarations. With a limit of two, the probe
+enumerated 78,724 schedules from zero, one or two workers and both
+permit values. It checked 2,306 blocked and 5,420 awakened prefixes.
+The longest path took 20 actions including return. A trailing byte
+was refused.
