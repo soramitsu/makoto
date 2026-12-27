@@ -6,7 +6,7 @@ import HostUniformBytes
     steps and fuel. One deadline covers all admitted replies, including
     every byte string read by the parser. -/
 namespace Makoto.S1.HostLive.StaticFlow.PortRows
-open Schema Raw Full Goal Machine.VC
+open Schema Raw Full Goal Machine.VC IntegerEntry
 set_option autoImplicit false
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 8192
@@ -32,7 +32,7 @@ theorem terminates (verified : Bundle p) (signature : nullary p i ret = true)
     leaf.body leaf.checked leaf.generated leaf.valid
   refine ⟨Sequence.allowance N code,?_⟩
   intro input w b depth steps fuel time
-  obtain ⟨admitArgs,pre,_⟩ := entry signature proof.fn
+  obtain ⟨admitArgs,pre,_⟩ := IntegerEntry.entry signature proof.fn
   apply integerResult signature
   apply functionIff.mp
   apply condition proof.selected (by simp) proof.fn proof.body admitArgs (by omega)

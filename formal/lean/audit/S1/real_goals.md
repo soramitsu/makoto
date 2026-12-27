@@ -2117,3 +2117,29 @@ greater. Its conservative step bound is 16 × (2^64 + 1) + 4 natural
 number ticks. This exceeds a 64-bit counter. Operational tests still
 use ordinary budgets and check both exits and limits. The caller and
 other tasks remain separate.
+
+## Total execution of the Files entry
+
+[The Files audit](host_files.py) reads the Core checked against the
+release and matches all eight questions from `files` and the single
+comparison in `expected`. [The row proof](HostFilesRules.lean) uses
+the actual status, byte window and preserved values. A changed read
+offset or comparison literal leaves the row counts intact and fails
+[verification](HostFilesProbe.lean).
+
+[The shared call rule](HostTimedEdges.lean) reserves time for a callee
+at each call site. [Value transfer](HostValueJoin.lean) starts with
+the operand's actual read and saved store. [The callee check](HostValueTiming.lean)
+establishes a cost of two instructions for this helper. The caller's
+bound covers every admitted reply, including paths where the helper
+is skipped.
+
+[The byte theorem](HostFilesRun.lean) handles entry 6 with no arguments
+or preconditions. At positive depth only budget limits are permitted
+as rejections. Depth two, 96 steps and 964 driver fuel suffice on
+the reviewed program. The result is an in-range U8. The caller has
+no explicit postcondition that fixes the result to a particular code.
+[The execution probe](HostFilesInvoke.lean) checks the exact value for
+all 256 supplied bytes and six bypasses with simulated host replies.
+It checks the Core file operations without opening an operating system
+file. Entry 7 and its console effects remain separate.

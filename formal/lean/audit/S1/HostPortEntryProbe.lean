@@ -18,6 +18,6 @@ def main (paths : List String) : IO Unit := do
       {f with ret := .Int wrong}]
     for changed in changes do
       let q := {p with fns := p.fns.set i changed}
-      if PortRows.nullary q i ret then failCase s!"changed signature at {i}"
-    if PortRows.nullary p i wrong then failCase "wrong requested integer"
+      if IntegerEntry.nullary q i ret then failCase s!"changed signature at {i}"
+    if IntegerEntry.nullary p i wrong then failCase "wrong requested integer"
   IO.println "Echo entries 8 and 9 checked with 47 rows, 6 signature edits and 2 result mismatches rejected"

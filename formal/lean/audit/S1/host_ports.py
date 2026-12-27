@@ -72,19 +72,20 @@ def check(args):
     syntax = machine.execute(tree, ["--run", real.HERE / "EchoRowSyntax.lean", core, str(slot)])
     generated = echo_rows.modules(echo_rows.candidates(syntax, count), rows)
     generated.update(sources((
-        "HostPortRows", "HostBorrowFlow", "HostPortRun", "HostPortEntries", "HostPortTyped",
+        "HostPortRows", "HostBorrowFlow", "HostPortRun", "HostIntegerEntry", "HostPortEntries", "HostPortTyped",
         "HostTimeAllowance", "HostLeafBound", "HostTimedChild", "HostTimedDirect",
-        "HostUniformBytes", "HostByteBound", "HostTimedChecks", "HostPortTotal",
+        "HostUniformBytes", "HostByteBound", "HostTimedEdges", "HostTimedChecks", "HostPortTotal",
     )))
     machine.replay(tree, generated, args.jobs)
     targets = [prefix + "complete", prefix + "certified", "Makoto.S1.HostLive.StaticFlow.Sequence.borrowChecks"]
     targets.extend("Makoto.S1.HostLive.StaticFlow.PortRows." + n for n in (
-        "checked", "fixed", "executes", "certified", "entriesChecked", "entry", "returned", "integerResult", "typed",
+        "checked", "fixed", "executes", "certified", "entriesChecked", "typed",
     ))
     targets.extend("Makoto.S1.HostLive.StaticFlow.PortRows." + n for n in ("terminates", "complete"))
+    targets.extend("Makoto.S1.HostLive.StaticFlow.IntegerEntry." + n for n in ("entry", "returned", "integerResult"))
     targets.extend("Makoto.S1.HostLive.StaticFlow.Sequence." + n for n in (
         "reserve", "timedStep", "Bound.pos", "Bound.mono", "Leaf.bound", "TimedChild.time",
-        "timedChildStep", "timedDirectStep", "uniformSlices", "uniformBytes", "timedChecks",
+        "timedChildStep", "timedDirectStep", "uniformSlices", "uniformBytes", "withEdge", "timedChecks",
     ))
     audit = machine.scalar.verified.theorem_audit(list(generated), targets, ["HostPortTotal"])
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")

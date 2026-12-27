@@ -4,7 +4,7 @@ import HostPortRun
 /-! Explicit zero-argument entries, with no caller hypotheses. Retain
     the actual postconditions and the integer's declared range. -/
 namespace Makoto.S1.HostLive.StaticFlow.PortRows
-open Schema Raw Full Goal Machine.VC
+open Schema Raw Full Goal Machine.VC IntegerEntry
 set_option autoImplicit false
 
 variable {p : Schema.Program} {ret : IntTy} {i count : Nat}
@@ -21,7 +21,7 @@ theorem ready (signature : nullary p i ret = true) (proof : Safe p i count) :
   obtain ⟨f,_,_,reader,sat⟩ := proof
   intro base follows obs input w b depth fuel
   letI := HostQuestions.Fixed.extend p obs base
-  have start := entry signature reader.fn
+  have start := IntegerEntry.entry signature reader.fn
   exact integerResult signature (sat base follows obs [] start.1 start.2.1 input w b depth fuel)
 
 theorem typed {bs : List UInt8} (ok : entriesBytes bs = true) :

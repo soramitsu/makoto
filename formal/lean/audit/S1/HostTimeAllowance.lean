@@ -7,7 +7,7 @@ open Schema Raw Full Goal Machine.VC
 set_option autoImplicit false
 set_option maxHeartbeats 5000000
 
-variable {p : Schema.Program} {b : Raw.Budget} {i j n N H h : Nat}
+variable {p : Schema.Program} {b : Raw.Budget} {i n N H h : Nat} {allow : Policy}
   {c : Raw.Config Window} {f : Func} {args : List Full.Value}
   {input : Calls.Oracle} {m : Calls.State} {w : Effects.World}
 
@@ -52,23 +52,23 @@ theorem reserve {tail : Nat} (has : room N H n h) (rest : n + (tail + 1) ≤ h) 
     rw [Nat.add_sub_cancel_left]
     omega
 
-def timed [Meaning] (p : Schema.Program) (j : Nat) (f : Func) (i : Nat)
+def timed [Meaning] (p : Schema.Program) (allow : Policy) (f : Func) (i : Nat)
     (args : List Full.Value) (b : Raw.Budget) (input : Calls.Oracle) (N H : Nat) :
     Continue Window :=
-  fun c m w => ∃ h, phase p (borrow j) f i args b input 0 h c m w ∧ room N H c.ticks h
+  fun c m w => ∃ h, phase p allow f i args b input 0 h c m w ∧ room N H c.ticks h
 
 variable [Meaning]
 
-theorem hasTime (here : timed p j f i args b input N H c m w) : c.ticks < H := by
+theorem hasTime (here : timed p allow f i args b input N H c m w) : c.ticks < H := by
   obtain ⟨h,⟨x,t,s,stack,rfl,_,len,_,_,pending⟩,has⟩ := here
   have small : (pos i x t stack).ticks < h := smaller pending len
   exact Nat.lt_of_lt_of_le small (Nat.le_trans (Nat.le_add_right _ _) has)
 
 theorem timedStep {obs : Machine.Obs} {run : X (Machine.Change obs)} {I : Continue Window}
-    (lift : ∀ after s u, timed p j f i args b input N H after s u → I after s u)
+    (lift : ∀ after s u, timed p allow f i args b input N H after s u → I after s u)
     (has : room N H c.ticks h)
     (proof : localGoal p b (source args 0 h p f)
-      (phase p (borrow j) f i args b input 0 h) c run) :
+      (phase p allow f i args b input 0 h) c run) :
     localGoal p b (promises args p f) I c run := by
   cases run with
   | error => exact proof
@@ -81,11 +81,11 @@ theorem timedStep {obs : Machine.Obs} {run : X (Machine.Change obs)} {I : Contin
 def allowance (N : Nat) (code : Block) := ticks max code + ticks max code * N
 
 theorem restart {x : Window} {spine : Raw.Spine Window} {k : Nat} {s : Store}
-    (test : chain p (borrow j) (machine.rest x) = true)
-    (stack : checkedStack p (borrow j) spine)
+    (test : chain p allow (machine.rest x) = true)
+    (stack : checkedStack p allow spine)
     (left : Wrapper.Pending p f args (machine.rest x) s (Resumes p f args spine))
     (budget : room N H k (k + paths max (machine.rest x) (pendingTicks max spine))) :
-    timed p j f i args b input N H (pos i x k spine) (Calls.boot f i s b input) w :=
+    timed p allow f i args b input N H (pos i x k spine) (Calls.boot f i s b input) w :=
   ⟨_,⟨x,k,s,spine,rfl,rfl,⟨Nat.zero_le _,Nat.le_refl _⟩,test,stack,left⟩,budget⟩
 
 #print axioms reserve

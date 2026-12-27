@@ -19229,6 +19229,21 @@ edits and three certificate changes. This extends the separate host
 proofs. General loop exits, other callees, heap and task interleavings
 remain open.
 
+#### Total Windows Files entry and ordinary comparison
+
+After the Windows host comparison and sender audit run
+`python3 -B "$audit/host_files.py" --jobs 4 --work /tmp/s1-host-files --static /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [Files audit](../formal/lean/audit/S1/real_goals.md#total-execution-of-the-files-entry)
+replayed 211 declarations, eight caller rows and one previously
+covered callee row. Entry 6 returns a U8 at depth two with 96
+steps and 964 fuel. Controls refused nine false claims, 26 removed
+premises and two same-count changes. Simulated host tests checked
+262 returns, 524 short budgets, 256 depth limits and 2,090 invalid
+replies. The Echo reader command above repeated against the shared
+timing and return checks with 536 and 1,234 declarations. Files
+entry 7, further call shapes, allocation and task scheduling remain
+open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
