@@ -19037,6 +19037,23 @@ permits named faults and step limits. Proving the source contracts,
 termination where required and correspondence to the deployed
 scheduler remains open.
 
+#### From local host checks to contract satisfaction
+
+Run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-contracts --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+after the Windows host question replay. The [combined audit](../formal/lean/audit/S1/real_goals.md#from-local-contract-checks-to-execution)
+checked 1,943 declarations. The [selection rule](../formal/lean/audit/S1/HostFlowContracts.lean)
+reduces safety and required termination to local invariant, fault,
+result and time obligations. Covering every executable body gives
+the conditional package theorem.
+
+[Crypto slot 7](../formal/lean/audit/S1/HostFlowPrefix.lean) discharges
+these conditions with one frame and two ticks. The generic rule
+recovers all four decoded postconditions under every admissible host
+observation. The probe rejected 22 edits. The run also repeated 24
+wrapper executions and 18 contract examples. These are synthetic
+provider results. General loop and call invariants, task execution and
+the implication from the released goal list remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

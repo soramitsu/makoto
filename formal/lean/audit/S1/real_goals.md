@@ -1727,3 +1727,38 @@ and 2 entries respectively. The two deepest entries are TLS and Crypto
 main. A smaller scan can fail even if a particular input takes a
 shorter path. The scan rejects a recursive Gate variant accepted by
 the local checks.
+
+## From local contract checks to execution
+
+Repeat the [static host check](#static-preparation-of-windows-host-calls)
+after a fresh Windows question replay. [The local rule](HostFlowDuties.lean)
+uses the selection invariant and the actual next instruction. It asks
+for an invariant at entry and a proof for every admitted reply at each
+step. The invariant cannot depend on the tape. A named fault needs to
+be ruled out. A running transition must preserve the invariant and
+a returning transition must establish the postcondition.
+
+[The selection theorem](HostFlowContracts.lean) handles all positive
+depths for safety. For required termination, give a depth scan and
+a uniform tick bound `t` for each entry, argument list, input stream,
+observation and initial world. The bound must work for all reply tapes
+and all larger control budgets. The proof derives sufficient driver
+fuel `10*t + 4`. The package theorem additionally requires coverage
+of every executable body, including uncalled ones. Its specification
+still needs a connection to the released source clauses.
+
+[The wrapper rule](HostFlowWrapper.lean) discharges both policies for
+one checked host call followed by a copy of its status as the return
+value. It recovers the exact request, permitted reply, store update,
+signed result, effects and buffer frame. The two instructions need
+one frame and two ticks. The generic driver bound is 24 and need
+not be minimal.
+
+[The Crypto application](HostFlowPrefix.lean) reads the precondition
+and four postconditions of `sign_prefix` from the decoded function.
+The result holds for all four legal input slices, even for messages
+shorter than the required three bytes. It quantifies over all input
+streams, observation functions, worlds and admitted replies. It says
+nothing about how the provider computes a signature. The
+[probe](HostWrapperProbe.lean) rejects 13 changes to the wrapper or
+callee and nine to declarations or clauses.
