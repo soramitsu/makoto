@@ -720,3 +720,42 @@ It checked two of 213 archived bodies, both with empty question
 lists. The report distinguishes empty successes from refusals.
 These figures measure a separate restricted rule. Gate still needs
 a general host rule in the ordinary package generator.
+
+
+## Mixed host verification conditions
+
+```sh
+python3 -B formal/lean/audit/S1/host_conditions.py --work /tmp/s1-conditions \
+  --entry /tmp/s1-gate-entry/proof --host /tmp/s1-host-machine/proof \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[HostConditions](HostConditions.lean) reads the current instruction,
+live frames and store. Each reached host call must pass its signature,
+effect and operand checks. Every allowed response and successor world
+must meet the continuation. The rule for an ordinary step uses the
+call engine. Both rules check the new store shape, the control step
+and the return value on exit.
+
+[The equivalence proof](HostConditionProof.lean) relates the recursive
+conditions to execution on every admitted host stream. Safety permits
+a resource limit. The other policy requires a successful return by the
+given bound. Neither policy permits faults. [One invariant](HostInvariant.lean)
+suffices for safety at all fuel values for a fixed control budget.
+[Function entry](HostConditionFunction.lean) checks the index, arguments,
+initial control and positive depth. Every success includes the driver's
+ownership and control guarantees. [The package theorem](HostConditionPackage.lean)
+quantifies over all decoded bodies. It asks for safety at every positive
+depth and, for each function without permission to diverge, a return
+bound uniform over host streams for the given input, observation and
+initial world.
+
+[Two applications](HostConditionCases.lean) use the earlier execution
+proofs in the reverse direction. At depth three Gate meets the safety
+condition at every step and fuel budget. Success returns zero after
+at least one draw. No budget guarantees return on all streams.
+Crypto's prefix wrapper meets all four decoded postconditions in two
+steps for legal inputs satisfying its precondition. The archive probes
+check the premises of these theorems. The package theorem still takes
+legal inputs and contract meanings as parameters. Generating the
+ordinary finite Ukehi questions for general host code remains open.

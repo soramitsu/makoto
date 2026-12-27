@@ -18335,6 +18335,26 @@ budget checks passed. The same proof covers depth two for draw and
 three for main. The first open family is a general host condition
 generator independent of the released Gate layout.
 
+#### Verification conditions for mixed host and ordinary calls
+
+```sh
+python3 -B formal/lean/audit/S1/host_conditions.py --work /tmp/s1-conditions \
+  --entry /tmp/s1-gate-entry/proof --host /tmp/s1-host-machine/proof \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+The [mixed call replay](../formal/lean/audit/S1/real_goals.md#mixed-host-verification-conditions)
+audited 85 theorem declarations. Gate and Crypto exercise safety and
+bounded return respectively. Gate passed 510 paired executions, six
+waiting prefixes, 18 budget boundaries, five resource refusals and
+12 controls. Crypto passed 18 returns and rejected ten declaration
+and ten contract mutations. The proof also rules out a uniform Gate
+return bound and rejects malformed reached calls and zero entry depth.
+The package result ranges over decoded bodies with supplied contract
+meanings. Deriving those meanings generally, connecting the finite
+generator and adding allocation and task steps remain open. Ordinary
+Windows coverage stays at 54/74 bodies and 648/847 questions.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
