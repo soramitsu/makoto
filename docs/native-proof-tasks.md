@@ -19507,6 +19507,27 @@ The next steps are relating callback and wake projections to the
 actual task history and proving nested execution across calls.
 The general Core and production correspondence gates remain open.
 
+#### Windows Echo listener and worker handoff
+
+```sh
+python3 -B "$audit/echo_parent.py" --jobs 3 --work /tmp/s1-echo-parent \
+  --turn /tmp/s1-echo-turn --boundaries /tmp/s1-echo-boundaries --network /tmp/s1-echo-network \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The listener proof](../formal/lean/audit/S1/real_goals.md#echo-listener-and-worker-handoff)
+checked 406 declarations. The probe exercised five setups,
+a listener error, both allocation failures and three accepts including
+a retry. It rejected 32 changed instructions, three removed intrinsic
+bindings, a missing loopback constant, insufficient depth and changed
+bytes. Four grants and four denials covered receive errors, EOF,
+short reads and full reads. Twelve changes to cells and arguments
+were rejected, as were four duplicate handoffs and a zero accept
+result. The worker history is on the same decoded program as the
+accept and grant. Continuous execution across calls, scheduler and
+allocation correspondence and arbitrary Core remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

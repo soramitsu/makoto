@@ -2556,3 +2556,33 @@ This is a composition of local machine traces and separate call,
 lock and control proofs. It assumes the scheduler supplies a valid
 cell at acquisition and the old atomic word at completion. Establishing
 one continuous nested execution in the scheduler remains open.
+
+## Echo listener and worker handoff
+
+[The parent proof](EchoParentRun.lean) checks entry at slot 10,
+both configuration reads, the loopback listen call, error reporting,
+the counter constructor and both shared allocations. It uses the
+supplied allocation oracle. On success, the listener chooses the wake
+identifier from the configured limit and the scheduler's current task,
+seeds its count at zero and issues the first accept. The [round
+rule](EchoParentRound.lean) also covers later counts through the
+unsigned 64-bit ceiling.
+
+[An accept error](EchoParentBridge.lean) leaves the count unchanged.
+The host contract makes every successful socket strictly positive.
+The accept updates the count before the fork. The [spawn
+proof](EchoParentSpawn.lean) reads the socket and parent identifier
+from those very slots, checks the two cell handles, and accounts for
+both refusal and detachment. [A scheduler grant](EchoParentWorker.lean)
+gives the closure its arguments and enters the worker with the same
+two handles. The fork rule assumes the dispatch, pool and rights
+invariants and a firing step.
+
+[The joint theorem](EchoParentRoute.lean) fixes the same decoded
+program and worker for both sides. The handler on a granted child
+uses the accepted socket and parent identifier through the bounded
+receive history and close. Its host state and budgets are supplied
+when the child is scheduled. The independent reader and constructor
+executions and the model of shared allocation still need to be related
+to a single nested execution. The proof does not establish a global
+schedule or termination of an unbounded listener.
