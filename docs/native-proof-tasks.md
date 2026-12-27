@@ -19594,6 +19594,24 @@ checked reverse drop order, an empty stock and refusal. It rejected
 shared slots separately in a single frame. General cross-frame and
 concurrent transfers remain open.
 
+#### Comparing depth and steps in the mixed machine
+
+```sh
+python3 -B "$audit/host_heap_bounds.py" --jobs 3 --work /tmp/s1-heap-bounds \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-stack
+```
+
+[The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
+audited 275 declarations. One required return budget per input
+suffices for a terminating function. The comparison uses all positive
+equal step and depth pairs for a function allowed to diverge.
+[The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
+one native obligation. Lean checked ten returns under both answers,
+20 cutoffs, eight clause mutations and four body changes. This proves
+the checked integer postcondition after allocation. Deriving general
+source clauses, finding bounds for arbitrary Core and proving agreement
+with the production generator remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

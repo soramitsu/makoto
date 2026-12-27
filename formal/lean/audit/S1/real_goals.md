@@ -2712,3 +2712,33 @@ establishes the actual bit, elements, capacity, backing name,
 retired owners, cursor and unchanged world for either answer.
 The fixture has no explicit source postcondition. The stronger
 contract is proved separately.
+
+## Comparing depth and steps in the mixed machine
+
+[The budget proof](HostHeapDepthPackage.lean) gives a necessary and
+sufficient condition for the original mixed package judgment. It
+requires bodyless host, box allocation and vector reservation
+declarations. It places no syntactic ceiling on ordinary calls.
+For each admissible entry, source precondition and input stream,
+a terminating function needs one positive-depth budget that gives
+a required return for all initial worlds, observations, replies and
+allocation choices. The budget may depend on the input. For a
+function permitted to diverge, it suffices to check safety at each
+positive equal pair of step and depth bounds.
+
+[Depth transfer](HostHeapDepthProof.lean) keeps the active frame,
+suspended callers, console input, world, allocator cursor and stock
+in agreement. It changes only the remaining room. A deeper stack
+preserves a required return. A shallower stack preserves safety and
+can refuse a call. The proof uses synchronization between the raw
+control stack and live data frames. [The entry theorem](HostHeapDepthEntry.lean)
+combines this with the step comparison and fuel cutoff. The source
+postcondition cannot inspect stack room or unused stock.
+
+[The integer check](HostHeapKeepPackage.lean) also accepts source
+equalities between the result and a by-value integer parameter.
+The proof follows the actual returned copy after fallible allocation,
+moves and drops that leave this parameter alone. An accepted function
+can have multiple such clauses. The check retains the source
+preconditions. It does not infer an arbitrary relation between a
+returned allocation and its payload.
