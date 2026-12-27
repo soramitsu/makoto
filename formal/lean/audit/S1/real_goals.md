@@ -2052,3 +2052,38 @@ environment readers using simulated replies. It checks the requested
 names, initial output, borrowed parser input, optional result, read count
 and fallback values. Tests include successful parses, rejected strings,
 early defaults, one-short steps, fuel, depth and invalid host replies.
+
+## Total execution of the Echo readers
+
+[The reader audit](host_ports.py) checks the same Echo Core from the
+Windows statement and host audits. It rebuilds the released definitions
+and all 40 parser row proofs against the same data semantics as the
+host caller. [One byte check](HostPortRows.lean) establishes the two
+static caller selections, three plus four caller rows, and the shared
+parser's declaration and obligations. The parser uses the two original
+specification equations. [Extending the meaning](HostPortRun.lean) at
+the reserved host slots leaves both equations intact.
+
+[The caller proof](HostBorrowFlow.lean) suspends the remaining work while
+the ordinary parser has the borrowed range. It applies the parser's
+postcondition on return. The two [nullary entries](HostPortTyped.lean)
+need no incoming arguments or preconditions. On a successful run their
+values meet the declared integer ranges. At positive depth with an
+arbitrary budget the only permitted rejection is a limit.
+
+For total execution, [the leaf bound](HostLeafBound.lean) is independent
+of the caller clock and suspended frames. A [finite cover](HostByteBound.lean)
+of bounded byte slices gives [one bound](HostUniformBytes.lean) for all
+eligible parser inputs. [Caller timing](HostTimedChecks.lean) reserves
+that much for each statement still on the longest path. A call can
+return unused steps. [The final theorem](HostPortTotal.lean) proves the
+existence of a step budget S for each reader, interpretation and
+observation function. With depth at least two, at least S steps and at
+least 10 × S + 4 fuel, every admitted reply tape returns a U16 for
+`listen_port` or a U64 for `connection_limit`. The bound is existential.
+
+The original callers have no explicit postconditions. Which number a
+particular environment value selects is tested by [the execution
+probe](HostLoanProbe.lean). The theorem establishes termination,
+runtime correctness and the return type. Thread scheduling, general
+user calls and the other Echo bodies require separate proofs.

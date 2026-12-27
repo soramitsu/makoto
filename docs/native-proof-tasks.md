@@ -19201,6 +19201,21 @@ refusals. The measured step counts do not bound arbitrary runs. Applying
 these rules to the generated caller and parser questions, total time
 and wider call shapes are separate requirements.
 
+#### Total Windows Echo configuration readers
+
+After the full Windows statement audit and host static audit run
+`python3 -B "$audit/host_ports.py" --jobs 4 --work /tmp/s1-host-ports --static /tmp/s1-host-direct --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"`.
+The [reader proof](../formal/lean/audit/S1/real_goals.md#total-execution-of-the-echo-readers)
+replayed 536 and 1,233 declarations in two phases. The byte check
+covers 47/47 obligations on the same program. It reuses the 40 parser
+goals and adds seven caller goals. Both entries return at depth two
+given sufficient steps and fuel, for every admitted reply tape.
+The proof supplies an existential bound. Tests rejected three edits
+preserving row counts, two wrong call edges, invalid bytes, six
+signature edits and two result mismatches. These two callers use
+the host theorem separately from the 52/74 data subset. General
+host loops, other callees, allocation and interleaving remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
