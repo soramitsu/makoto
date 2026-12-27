@@ -2222,3 +2222,32 @@ exit codes 0 through 5, 116 host replies and 68 console events. Separate
 controls check the signatures, three generated entry assertions, two
 examples, call targets and arguments, and a trailing byte. This replay
 does not exercise the physical Windows file system.
+
+## Two exclusive calls in Windows Crypto sign
+
+After the Windows comparison and static replay, run
+`python3 -B "$audit/host_sign.py" --jobs 4 --work /tmp/s1-host-sign --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+
+[The program check](HostSignRun.lean) proves the source contract and
+the precise alternatives 0 or 3 for `sign`. This is a U8 result under
+every admitted host reply. Depth two, 57 steps and 574 driver fuel
+suffice. Smaller budgets at positive depth can stop at a limit.
+[The rows](HostSignRows.lean) are the original 13 questions in the
+caller and eight in `sign_prefix`. The caller uses the same helper at
+both sites, first with a 95-byte destination and then with 97 bytes.
+
+[The loan rule](HostMutableJoin.lean) treats the two shared locals,
+constant and exclusive output as actual arguments.
+[Entry](HostMutableEnter.lean) saves the caller after reading them.
+[The host action](HostLentAction.lean) establishes the wrapper's
+postconditions and [preserves borrowed lengths](HostLentLengths.lean).
+[Return](HostLoanReturn.lean) restores the referents and writes the
+status. [The caller](HostLentChecks.lean) continues in the updated
+host world. The short destination remains unchanged. The longer
+destination keeps its last byte outside the 96-byte prefix.
+
+[The probe](HostSignInvoke.lean) checks six synthetic executions
+including both console projections on success. The proof assumes
+the declared host relation. It covers caller behavior and buffer
+handling. The host implementation and the cryptographic operation
+itself are outside this theorem.

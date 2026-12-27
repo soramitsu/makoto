@@ -19278,6 +19278,20 @@ Echo reader commands above repeated on the new static proof with
 into host helpers, interleaved workers and the general source
 implication remain open.
 
+#### Total Windows Crypto sign with mutable calls
+
+After the comparison and static run above use
+`python3 -B "$audit/host_sign.py" --jobs 4 --work /tmp/s1-host-sign --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [sign audit](../formal/lean/audit/S1/real_goals.md#two-exclusive-calls-in-windows-crypto-sign)
+replayed 247 declarations, all 13 caller questions and the eight
+previously covered helper questions. The result is 0 or 3 at depth
+two with 57 steps and 574 fuel. Controls rejected 21 false claims,
+47 missing premises, four changed programs and a trailing byte.
+Six simulated runs checked 12 restored loans and two console events,
+12 short budgets, six depth limits, 24 invalid replies and 24 changed
+lengths. The surrounding `vectors` and `main` calls, broader loan
+patterns and worker interleavings remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
