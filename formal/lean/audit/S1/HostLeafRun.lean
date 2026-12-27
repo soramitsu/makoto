@@ -38,20 +38,20 @@ private theorem quietStep (quiet : Goal.Quiet c.live.stack)
 
 variable [Meaning]
 
-/-- One suspended parent and an ordinary callee with no exclusive loans.
+/-- A suspended parent and an ordinary callee with no exclusive loans.
     The parent continuation can depend on data and host world. -/
 def Child (p : Schema.Program) (I : Continue Window) (c : Raw.Config Window) (m : Calls.State)
     (w : Effects.World) : Prop :=
-  ∃ g vs up caller, p.fns[m.live.fid]? = some g ∧ (∀ q ∈ g.params, q.mode ≠ .RefMut) ∧
-    c.saved = [caller] ∧ m.saved = [up] ∧ m.live.back = [] ∧
+  ∃ g vs up caller frames saved, p.fns[m.live.fid]? = some g ∧ (∀ q ∈ g.params, q.mode ≠ .RefMut) ∧
+    c.saved = caller::frames ∧ m.saved = up::saved ∧ m.live.back = [] ∧
     Leaf p g (Goal.Promises p g vs) c m.live.store ∧
     ∀ v t u, Static.Has p false g.ret v → Goal.Promises p g vs t v →
       Goal.Delivered [] up.store t m.live.dst v u →
-      Calls.shape p ⟨{up with store := u},m.input,[],m.room+1⟩ = true →
-      ∀ n, I ⟨caller,[],n⟩ ⟨{up with store := u},m.input,[],m.room+1⟩ w
+      Calls.shape p ⟨{up with store := u},m.input,saved,m.room+1⟩ = true →
+      ∀ n, I ⟨caller,frames,n⟩ ⟨{up with store := u},m.input,saved,m.room+1⟩ w
 
-def extend (p : Schema.Program) (I : Continue Window) : Continue Window :=
-  fun c m w => I c m w ∨ Child p I c m w
+def continuing (p : Schema.Program) (I : Continue Window) (saved : List Calls.Act) : Continue Window :=
+  fun c m w => I c m w ∨ m.saved = saved ∧ Child p I c m w
 
 private theorem delivered {up : Calls.Act} {dst : Option Nat} {v : Full.Value} {u t : Store}
     (put : Calls.resume up dst [] v = some u) :
@@ -69,11 +69,11 @@ private theorem delivered {up : Calls.Act} {dst : Option Nat} {v : Full.Value} {
     obtain ⟨_,_,put⟩ := put
     exact ⟨u,(Goal.assignSlot put).2,rfl⟩
 
-theorem childStep (selected : selection p slots = true) (inv : Inv slots.contains root p b c m)
+theorem childProgress (selected : selection p slots = true) (inv : Inv slots.contains root p b c m)
     (child : Child p I c m w) (fresh : spent machine b c = false) (rs : Machine.Tape obs) :
-    localGoal p b Q (extend p I) c
+    localGoal p b Q (continuing p I m.saved) c
       (effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack) := by
-  obtain ⟨g,vs,up,caller,fn,plain,frames,saved,back,leaf,resume⟩ := child
+  obtain ⟨g,vs,up,caller,cs,ms,fn,plain,frames,saved,back,leaf,resume⟩ := child
   cases leaf with
   | move quiet safe stack next done =>
     have progress := advance (f := f) (closedCalls selected) inv fresh w rs
@@ -88,7 +88,7 @@ theorem childStep (selected : selection p slots = true) (inv : Inv slots.contain
         ⟨e,ran,rfl,none⟩ | ⟨x,k,stmt,y,arg,v,t,top,found,kind,ran,answer,_⟩
       · have typed := Goal.actTyped (S := (Calls.lifted m e).data) shape fn
         simp only [Machine.ordinary,Calls.lifted,localGoal,none]
-        exact .inr ⟨g,vs,up,caller,fn,plain,(stack e ran none typed b fresh).trans frames,
+        exact .inr ⟨rfl,g,vs,up,caller,cs,ms,fn,plain,(stack e ran none typed b fresh).trans frames,
           saved,back,next e ran none typed b fresh,resume⟩
       · have post := done _ v ran rfl (Goal.noKept plain)
         simp only [Calls.answer,saved,back,Calls.collect,bindOk,mustOk,reqOk,pureOk,
@@ -96,12 +96,29 @@ theorem childStep (selected : selection p slots = true) (inv : Inv slots.contain
         obtain ⟨g',fn',_,_,⟨rfl,rfl⟩,_,⟨_,fit⟩,u,put,rfl⟩ := answer
         rw [fn] at fn'
         cases fn'
-        have returned : (Raw.step machine p b {} c).state = ⟨caller,[],c.ticks+1⟩ := by
+        have returned : (Raw.step machine p b {} c).state = ⟨caller,cs,c.ticks+1⟩ := by
           obtain ⟨kind',site,sp⟩ := stmt
           cases kind
           rw [Static.fetched' top found (Goal.ticking fresh top found) rfl]
           simp only [Raw.plan,Bool.false_eq_true,if_false,Raw.act,frames]
         simp only [Machine.ordinary,localGoal,returned]
         exact .inl (resume v t _ (Static.fitsHas fit) post (delivered put) shape _)
+
+def extend (p : Schema.Program) (I : Continue Window) : Continue Window :=
+  fun c m w => I c m w ∨ Child p I c m w
+
+theorem childStep (selected : selection p slots = true) (inv : Inv slots.contains root p b c m)
+    (child : Child p I c m w) (fresh : spent machine b c = false) (rs : Machine.Tape obs) :
+    localGoal p b Q (extend p I) c
+      (effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack) := by
+  have step := childProgress (Q := Q) (f := f) selected inv child fresh rs
+  cases e : effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack with
+  | error => rw [e] at step; exact step
+  | ok d =>
+    rw [e] at step
+    simp only [localGoal] at step ⊢
+    cases answer : d.result <;> rw [answer] at step
+    · exact step.imp_right And.right
+    · exact step
 
 end Makoto.S1.HostLive.StaticFlow.Sequence

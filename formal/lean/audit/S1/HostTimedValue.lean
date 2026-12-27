@@ -69,7 +69,7 @@ theorem timedValueStep {N high : Nat} (selected : selection p slots = true) (idx
     rfl
   simp only [localGoal,ctrl]
   refine .inr ⟨n+1+N,N,g,room,Nat.le_refl _,fn,uniform data good pre,
-    g,[data],up,caller,fn,plain,rfl,rfl,rfl,
+    g,[data],up,caller,[],[],fn,plain,rfl,rfl,rfl,
     leafStart closed enough plain finite body checked generated valid good pre rfl,?_⟩
   intro v r u value post given shaped k early
   have restored : m.room-1+1 = m.room := by omega

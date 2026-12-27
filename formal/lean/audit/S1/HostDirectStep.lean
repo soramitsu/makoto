@@ -64,7 +64,7 @@ theorem directStep (selected : selection p slots = true) (idx : p.fns[i]? = some
     simp only [pos,Raw.act,List.length_nil,Nat.zero_add,low,if_false]
     rfl
   simp only [localGoal,ctrl]
-  refine .inr ⟨g,[data],m.live,caller,fn,plain,rfl,rfl,rfl,
+  refine .inr ⟨g,[data],m.live,caller,[],[],fn,plain,rfl,rfl,rfl,
     leafStart closed enough plain finite body checked generated valid good pre rfl,?_⟩
   intro v t u value post given shaped k
   have restored : m.room-1+1 = m.room := by omega

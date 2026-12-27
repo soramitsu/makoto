@@ -216,6 +216,16 @@ theorem single {c : Raw.Config Window} {m : Calls.State}
     · exact Or.inr ⟨x,n,s,spine,_,_,_,_,_,_,rfl,rfl,rest,extra,tail,stack,left⟩
   · obtain ⟨kind,tail⟩ := Bool.and_eq_true_iff.mp test
     left
+    apply Sequence.consoleStep idx rest kind left fresh rs
+    intro y t after next
+    rw [rest] at length
+    refine ⟨y,n+1,t,spine,rfl,rfl,?_⟩
+    rw [after]
+    refine ⟨?_,tail,stack,next⟩
+    simp only [Timing,paths] at length ⊢
+    omega
+  · obtain ⟨kind,tail⟩ := Bool.and_eq_true_iff.mp test
+    left
     apply ordinaryStep selected idx inv rest kind left fresh rs
     intro y t after next
     refine ⟨y,n+1,t,spine,rfl,rfl,?_⟩

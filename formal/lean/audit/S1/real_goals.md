@@ -2172,3 +2172,53 @@ premises, a false claim, the wrong buffer and two same-count edits.
 environment replies. They also reject altered declarations and trailing
 bytes. This result covers the reader and its helper. It leaves the
 upgrade handshake, server loop and TLS entry point open.
+
+## All three Windows Files bodies and both examples
+
+After the Windows host question comparison run
+
+```sh
+python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-files-static \
+  --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/host_files.py" --jobs 4 --work /tmp/s1-files-all \
+  --static /tmp/s1-files-static --questions /tmp/s1-task \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[One certificate](HostFilesRelease.lean) checks the canonical Core.
+[The function table](HostFilesCover.lean) requires exactly the three
+executable bodies below. The [source proof](HostFilesSource.lean)
+establishes the preconditions for all admissible inputs and recovers
+the decoded result clauses for every interpretation. [The package
+theorem](HostFilesWhole.lean) proves `Machine.VC.whole` with the actual
+interpreter and a uniform bound chosen before the input oracle, host
+observations, world and reply tape.
+
+| Slot | Function | Body questions | Depth | Steps | Driver fuel |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 5 | `expected` | 1 | 1 | 2 | 24 |
+| 6 | `files` | 8 | 2 | 96 | 964 |
+| 7 | `main` | 3 | 3 | 3,298 | 32,984 |
+
+The step and fuel bounds suffice for every admitted reply. They
+reserve a callee allowance at every possible statement. At any
+positive depth with smaller budgets the only permitted rejection is
+a limit. [The nested call proof](HostNestedChecks.lean) suspends the
+entry, issues host requests inside `files`, passes the actual byte to
+`expected`, and restores both callers. [Console steps](HostFlowConsole.lean)
+check projected output events. The machine does not store a transcript
+of stdout.
+
+[The comparison](HostFilesExpected.lean) returns true exactly for 37.
+[The two examples](HostFilesExamples.lean) supply the remaining four
+questions, in declaration order. The first permits true for 37 and
+the second forbids true for 7. Both are checked against actual calls.
+The two nullary functions have empty ensures lists. Their machine
+results are in-range U8 values. The specification does not determine
+individual exit codes or file-system effects.
+
+[The entry probe](HostFilesMainInvoke.lean) simulates 19 paths covering
+exit codes 0 through 5, 116 host replies and 68 console events. Separate
+controls check the signatures, three generated entry assertions, two
+examples, call targets and arguments, and a trailing byte. This replay
+does not exercise the physical Windows file system.

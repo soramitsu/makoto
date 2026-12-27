@@ -61,9 +61,9 @@ theorem timedChildStep (selected : selection p slots = true) (inv : Inv slots.co
     localGoal p b Q (timedExtend p I high) c
       (effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack) := by
   obtain ⟨limit,n,g,high',time,fn,bound,ordinary⟩ := child
-  have holds := childStep (Q := Q) (f := f) selected inv ordinary fresh rs
+  have holds := childProgress (Q := Q) (f := f) selected inv ordinary fresh rs
   have progress := advance (f := f) (closedCalls selected) inv fresh w rs
-  obtain ⟨h,_,_,_,idx,_,_,saved,_,leaf,_⟩ := ordinary
+  obtain ⟨h,_,_,_,_,_,idx,_,_,saved,_,leaf,_⟩ := ordinary
   rw [fn] at idx
   cases idx
   cases leaf with
@@ -90,7 +90,7 @@ theorem timedChildStep (selected : selection p slots = true) (inv : Inv slots.co
       case some => exact holds
       have elapsed := stepTicks p b d.advice c
       have positive := bound.pos
-      rcases holds with resume | further
+      rcases holds with resume | ⟨later,further⟩
       · exact .inl (resume (by omega))
       right
       rcases Goal.sameStep quiet fn eff with
@@ -102,10 +102,9 @@ theorem timedChildStep (selected : selection p slots = true) (inv : Inv slots.co
           rw [Bound] at bound
           exact ⟨limit,n,g,high',by omega,fn,
             bound e ran none typed c b rfl fresh (keep e ran none typed b fresh),further⟩
-      · obtain ⟨_,_,_,_,_,_,_,later,_⟩ := further
-        rcases (Calls.answerStack answer).2 with ⟨empty,_⟩ | ⟨_,_,_,_,tags⟩
+      · rcases (Calls.answerStack answer).2 with ⟨empty,_⟩ | ⟨_,_,_,_,tags⟩
         · rw [saved] at empty; contradiction
         · have := congrArg List.length tags
-          simp [Calls.tagsLength,saved,later] at this
+          simp [Calls.tagsLength,later] at this
 
 end Makoto.S1.HostLive.StaticFlow.Sequence

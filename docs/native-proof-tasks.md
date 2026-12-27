@@ -19260,6 +19260,24 @@ replies. The Files replay repeated all 211 declarations and controls
 with the shared audit driver. TLS slots 7 through 9, broader call
 shapes and concurrent execution remain open.
 
+#### Whole Windows Files program
+
+Run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+then `python3 -B "$audit/host_files.py" --jobs 4 --work /tmp/s1-files-all --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [package proof](../formal/lean/audit/S1/real_goals.md#all-three-windows-files-bodies-and-both-examples)
+checked **3/3 bodies and 16/16 questions** with 2,705 static and
+693 program declarations. All bodies satisfy their source contracts
+on the host machine for every admissible argument. The predicate
+returns true exactly for byte 37. Depth three, 3,298 steps and
+32,984 driver fuel suffice for entry 7. The new controls checked
+256 predicate returns, 512 short budgets, both example outcomes,
+24 table edits, 12 changed examples, 12 call changes, 19 entry
+paths, 116 replies and 68 console events. The unchanged TLS and
+Echo reader commands above repeated on the new static proof with
+568 and 536 plus 1,234 declarations respectively. Mutable calls
+into host helpers, interleaved workers and the general source
+implication remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

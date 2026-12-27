@@ -1,4 +1,4 @@
-import HostFlowLocal
+import HostFlowConsole
 
 /-! Count the executed statements along each path. Finishing a nested
     block costs no tick and resumes the parent. A return discards any
@@ -20,6 +20,7 @@ def chain (p : Schema.Program) (allow : Policy) : Block → Bool
   | ⟨.Switch _ cases,_,_⟩::rest => chainCases p allow cases && chain p allow rest
   | ⟨.Call (some d) (.Fn j) xs [],_,_⟩::rest =>
     (Machine.marked p (.Call (some d) (.Fn j) xs []) || allow j xs) && chain p allow rest
+  | ⟨.Call none (.Fn j) xs [],_,_⟩::rest => consoleSite p j xs && chain p allow rest
   | ⟨k,_,_⟩::rest => localOp k && chain p allow rest
 
 def chainCases (p : Schema.Program) (allow : Policy) : List SwitchArm → Bool
