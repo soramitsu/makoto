@@ -137,9 +137,11 @@ def host_sources():
              "StatsConstructorChecked", "StatsConstructorRun", "StatsConstructorVerdict",
              "StatsConstructorBridge", "StatsConstructorStack", "StatsConstructorPackage",
              "StatsConsumerBind", "StatsCounterSpec", "StatsCounterLoan", "StatsCounterAssertion",
-             "PairQuestions", "PairQuestionFacts", "ThreadQuestions", "ThreadQuestionFacts")
-    names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange",
-             "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
+             "PairQuestions", "PairQuestionFacts", "ThreadQuestions", "ThreadQuestionFacts",
+             "ThreadConstructorFacts", "ThreadConstructorCases")
+    names = ("HostOperands", "HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange",
+             "HostQuestionStatus", "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
+             "HostQuestionRangeState", "HostQuestionRangeStep", "HostQuestionRangeLoan", "HostQuestionRangeUse",
              "HostQuestionSound", "HostQuestionChecks")
     return {**gate.sources(["HostDispatch"]),
             **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in (*names, *pairs)}}
@@ -178,7 +180,8 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
         printer += "def realGoalRows := shown\n"
         printer += "def realPairRows (_ : Program) (_ : Func) : Option (List String) := none\n"
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
-    generator = ("import HostQuestionChecks\ndef realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
+    generator = ("import HostQuestionChecks\nimport HostQuestionRangeUse\nimport ThreadConstructorCases\n"
+                 "def realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
                  if host_questions else
                  "import DataGoalGen\ndef realQuestions := Makoto.S1.Raw.Full.Goal.goals\n")
     modules = {"RealGoalsPrinter": printer, "RealGoalsGenerator": generator, "RealGoals": driver}
@@ -223,9 +226,10 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
     if host_questions:
         check = data_goal.machine.scalar.verified.theorem_audit(
             ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange",
-             "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
+             "HostQuestionStatus", "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
+             "HostQuestionRangeState", "HostQuestionRangeStep", "HostQuestionRangeLoan", "HostQuestionRangeUse",
              "HostQuestionSound", "HostQuestionChecks", "PairQuestions", "PairQuestionFacts",
-             "ThreadQuestions", "ThreadQuestionFacts"],
+             "ThreadQuestions", "ThreadQuestionFacts", "ThreadConstructorFacts", "ThreadConstructorCases"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
              "Makoto.S1.Raw.Full.Goal.Term.valLoan",
              "Makoto.S1.Raw.Full.HostQuestions.rangeBounds",
@@ -235,6 +239,21 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.HostQuestions.unchanged",
              "Makoto.S1.Raw.Full.HostQuestions.retains",
              "Makoto.S1.Raw.Full.HostQuestions.generated",
+             "Makoto.S1.Raw.Full.HostQuestions.Status.exactRange",
+             "Makoto.S1.Raw.Full.HostQuestions.Status.sound",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarSound",
+             "Makoto.S1.Raw.Full.HostQuestions.indexState",
+             "Makoto.S1.Raw.Full.HostQuestions.rangeStep",
+             "Makoto.S1.Raw.Full.HostQuestions.loanAfter",
+             "Makoto.S1.Raw.Full.HostQuestions.rangeUse",
+             "Makoto.S1.Raw.Full.ThreadQuestions.createdFrame",
+             "Makoto.S1.Raw.Full.ThreadQuestions.createdFacts_iff",
+             "Makoto.S1.Raw.Full.ThreadQuestions.created_iff",
+             "Makoto.S1.Raw.Full.ThreadQuestions.createdCall",
+             "Makoto.S1.Raw.Full.ThreadQuestions.Cases.accepted",
+             "Makoto.S1.Raw.Full.ThreadQuestions.Cases.reversed",
+             "Makoto.S1.Raw.Full.ThreadQuestions.Cases.wrongPost",
+             "Makoto.S1.Raw.Full.ThreadQuestions.Cases.malformed",
              "Makoto.S1.Raw.Full.HostQuestions.Fixed.outside",
              "Makoto.S1.Raw.Full.HostQuestions.Fixed.named",
              "Makoto.S1.Raw.Full.HostQuestions.Fixed.expanded",
@@ -248,7 +267,8 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.ThreadQuestions.lockShape",
              "Makoto.S1.Raw.Full.ThreadQuestions.lockValid",
              "Makoto.S1.Raw.Full.ThreadQuestions.lockFrame",
-             "Makoto.S1.Raw.Full.ThreadQuestions.spawnFrame"], ["HostQuestionChecks", "ThreadQuestionFacts"])
+             "Makoto.S1.Raw.Full.ThreadQuestions.spawnFrame"],
+            ["HostQuestionChecks", "ThreadConstructorCases", "HostQuestionRangeUse"])
         print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")
     extra = ["--declarations"] if declarations else []
     subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)

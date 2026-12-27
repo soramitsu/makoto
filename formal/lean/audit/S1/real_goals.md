@@ -1232,11 +1232,14 @@ case. The [splice term](DataGoalTerm.lean) takes a prefix of the
 original bytes, appends the written bytes and restores the suffix.
 [The semantic proof](HostQuestionFacts.lean) checks the quantified byte
 ranges, length, splice and invalid-window implications.
-[The generator proof](HostQuestionSound.lean) derives these four
-facts for the returned expansion given the host facts and the
-correspondence of arguments, buffers and result. The first clause,
-the status range, is carried over from the contract. Proving all
-contract clauses and the complete caller simulation remains open.
+[The status rule](HostQuestionStatus.lean) checks the rendered first
+clause against the operation's response shape. For supported shapes
+it proves the exact signed error or success condition, including the
+bounds from a count operand or final buffer length. [The generator
+proof](HostQuestionSound.lean) now derives all five window facts
+from the host contract and matching arguments, buffers and result.
+It also checks the single clause of a call without a write window.
+This leaves the full caller simulation open.
 
 | Windows rules v2 package | Bodies matched | Questions matched | Additional questions |
 | --- | ---: | ---: | ---: |
@@ -1263,8 +1266,16 @@ range only with the lower bound's unsigned range fact, the ordered pair
 and the end bound on that version of the buffer. The slice term uses the
 signed difference in `Makoto.V2.list_slice`. The proof connects valid
 incoming questions to both comparisons and the stored facts to the bytes
-and exact length. Establishing the full state transition, including
-moves and borrow permission, remains open.
+and exact length.
+
+[The transition](HostQuestionRangeStep.lean) starts from a related,
+typed state and valid obligations. For a whole local and nonmoving
+operands it excludes named faults and installs both endpoint versions
+on success. [The loan proof](HostQuestionRangeUse.lean) requires a
+live byte array and a declared slice parameter. It derives the exact
+slice, length, checked view and argument read from the resulting
+state. It does not prove reachability of the input state or handle
+moving endpoints.
 
 [Fixed-size writes](HostQuestionFixed.lean) check the status range,
 write window and success implication. The private Core projection
@@ -1312,9 +1323,35 @@ LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 -DwarningAsError=tr
   --run "$audit/ThreadQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
 ```
 
-The theorem audit checked 909 declarations. [The controls](HostQuestionChecks.lean)
-cover four endpoint forms and 15 refusals. The released input probe
-rejected 15 changed declarations and two missing caller effects.
+[Constructor calls](ThreadConstructorFacts.lean) execute the decoded
+counter constructor and install its actual result under both fresh
+names. Given a typed valuation and valid prior facts below the fresh
+index, the new facts hold exactly when the returned value satisfies
+the refinement and every interpreted result clause. The shape check
+alone does not establish this. [The controls](ThreadConstructorCases.lean)
+include a reversed pair, a wrong postcondition and six malformed calls.
+
+```sh
+export LEAN_PATH=/tmp/s1-window-questions/lean
+inputs=/tmp/s1-releases/inputs
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
+  --status "$inputs/gate.json" "$inputs/files.json" "$inputs/echo.json" \
+  "$inputs/crypto.json" "$inputs/tls.json"
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostQuestionRangeProbe.lean" \
+  "$inputs/tls.json" "$inputs/echo.json" "$inputs/crypto.json"
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/ThreadConstructorProbe.lean" \
+  "$inputs/echo.json"
+```
+
+The status probe checks 36 declarations, 22 without a write window,
+and rejects 66 changes. The range probe uses synthetic typed stores
+at all 18 actual sites. It checks 52 loans and 364 refusals. Both
+isolated Echo calls produced four facts each. The four altered
+constructor verdicts failed.
+
+The theorem audit checked 1,232 declarations. [The controls](HostQuestionChecks.lean)
+cover four endpoint forms and 18 refusals. The released input probe
+rejected 17 changed declarations and two missing caller effects.
 Both settings readers refused eleven edits each, including stale
 versions, missing checks, swapped endpoints and a mutable loan.
 All three fixed-size operations refused ten changed clauses and

@@ -81,13 +81,48 @@ private def fixed (p : Schema.Program) (i count j k : Nat) : IO Unit := do
       failCase "accepted altered projection"
   IO.println s!"provider {j} refused {alterations.length} changed clauses and {edits.length} changed projections"
 
+private def statuses (paths : List String) : IO Unit := do
+  let mut total := 0
+  let mut scalar := 0
+  let names := ["gate","files","echo","crypto","tls"]
+  unless paths.length == names.length do failCase "expected Gate, Files, Echo, Crypto and TLS"
+  for path in paths, name in names do
+    let p ← program path
+    unless p.package == name do failCase "unexpected status input"
+    for g in p.fns do
+      let some (.Host op) := g.intrinsic | continue
+      let some first := g.ensures.head? | failCase "no status"
+      let ts := g.locals.zipIdx.map fun (d,i) => Goal.Term.var (.free i d.ty)
+      let after := g.params.map fun x => if x.mode == .RefMut then
+        some (Goal.Term.var (.free (ts.length+1) HostQuestions.byteSlice)) else ts[x.localId]?
+      let out := Goal.Term.var (.free (ts.length+1) HostQuestions.byteSlice)
+      let code := Goal.Term.var (.free ts.length g.ret)
+      let some t := Goal.render p ⟨after,ts.map some,some code,[]⟩ true first.prop |
+        failCase "cannot render status"
+      unless HostQuestions.Status.expected op ts out code == some t do
+        failCase s!"wrong status for {g.name.name}"
+      if (HostDispatch.response op).2 == .absent then
+        unless HostQuestions.scalarClause p op g ts code == some t do
+          failCase s!"missing scalar clause for {g.name.name}"
+        let edited := {first with prop := {first.prop with kind := .Bool false}}
+        for clauses in [[],[edited],[first,first]] do
+          if (HostQuestions.scalarClause p op {g with ensures := clauses} ts code).isSome then
+            failCase "altered scalar clause"
+        scalar := scalar + 1
+      total := total + 1
+  unless total == 36 && scalar == 22 do failCase "changed host declaration inventory"
+  IO.println s!"{total} status clauses, {scalar} without a write window, {3*scalar} changes refused"
+
 def main (args : List String) : IO Unit := do
+  if let "--status" :: paths := args then
+    return ← statuses paths
   let gate::files::extra := args | failCase "expected gate.json files.json [echo.json [crypto.json]]"
   let p ← program gate
   let draw ← positive p 5 2
   let some g := p.fns[9]? | failCase "random"
   let [status,frame] := g.ensures | failCase "missing frame"
-  changed p draw 9 [{g with effects := []},{g with intrinsic := none},{g with params := []},
+  let changedStatus := fun b => {g with ensures := [{status with prop := {status.prop with kind := .Bool b}},frame]}
+  changed p draw 9 [changedStatus true,changedStatus false,{g with effects := []},{g with intrinsic := none},{g with params := []},
     {g with requires := [status]},{g with ret := .Int .U64},{g with ensures := [status]},
     {g with ensures := [frame,status]},{g with ensures := [status,status]}]
   if (HostQuestions.goals p {draw with effects := []}).isSome then failCase "missing random effect"
@@ -102,7 +137,7 @@ def main (args : List String) : IO Unit := do
     {printer with ret := .Int .I64},{printer with test := true}]
   if (HostQuestions.goals q {entry with effects := entry.effects.erase .Io}).isSome then
     failCase "missing console effect"
-  IO.println "5 questions, 15 changed declarations and 2 missing caller effects refused"
+  IO.println "5 questions, 17 changed declarations and 2 missing caller effects refused"
   match extra with
   | [] => pure ()
   | echo::rest =>

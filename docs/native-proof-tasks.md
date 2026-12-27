@@ -18768,6 +18768,40 @@ archive bodies. The depth audit checked 145 declarations and refused
 15 edits. Existence of a successful prefix for a real OS source and
 the general S1 host theorem remain open.
 
+#### Windows host status, checked range transitions and constructor calls
+
+Repeat both commands in **Complete question comparison for the Windows
+archives** in fresh directories, then use the new Windows proof directory.
+
+```sh
+audit=formal/lean/audit/S1
+export LEAN_PATH=/tmp/s1-task/lean
+inputs=/tmp/s1-task/inputs
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
+  --status "$inputs/gate.json" "$inputs/files.json" "$inputs/echo.json" \
+  "$inputs/crypto.json" "$inputs/tls.json"
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostQuestionRangeProbe.lean" \
+  "$inputs/tls.json" "$inputs/echo.json" "$inputs/crypto.json"
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/ThreadConstructorProbe.lean" \
+  "$inputs/echo.json"
+```
+
+The [signed status proof](../formal/lean/audit/S1/HostQuestionStatus.lean)
+matches all 36 declarations and rejects 66 changes to the 22 calls
+without write windows. The [range proof](../formal/lean/audit/S1/HostQuestionRangeUse.lean)
+connects two valid bounds questions to the actual shared bytes after
+a successful check. Synthetic stores exercised all 18 sites, 52 loans
+and 364 refusals. The [constructor proof](../formal/lean/audit/S1/ThreadConstructorFacts.lean)
+connects the four facts at each isolated Echo call to the actual
+result and the checked verdict. Four edited verdicts failed.
+
+The audit checked 1,232 theorem declarations. Every ordered match is
+unchanged across **847/847 Windows and 3,788/3,788 archive questions**.
+The range proof assumes a related incoming state, nonmoving endpoints,
+a live byte array and a declared slice slot. General reachability,
+caller simulation and static acceptance of the five rules v2 packages
+remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

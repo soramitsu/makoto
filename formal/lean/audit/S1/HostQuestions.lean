@@ -3,6 +3,7 @@ import HostSite
 import ThreadQuestions
 import HostQuestionRange
 import HostQuestionFixed
+import HostQuestionStatus
 
 /-! Generate symbolic obligations through direct host calls. Ordinary
     leaf actions use the existing generator. A host request is admitted
@@ -22,6 +23,7 @@ def expand (op : HostOp) (site first : Nat) (ts : List Term) (after : List (Opti
   let old ← ts[i]?
   let some current ← after[i]? | none
   let (lo,hi) ← endpoints ts current (HostDispatch.response op).2
+  guard (Status.expected op ts current result = some range)
   guard (frame = originalFrame old current result lo hi)
   let w : Var := ⟨first,byteSlice,.window site⟩
   return ([w],range :: windowTerms old current result lo hi (.var w.name))
@@ -33,6 +35,7 @@ theorem expanded {op : HostOp} {site first : Nat} {ts : List Term}
     ∃ i l range old current lo hi,
       targets = [(i,some ⟨l,[]⟩)] ∧ ts[i]? = some old ∧ after[i]? = some (some current) ∧
       endpoints ts current (HostDispatch.response op).2 = some (lo,hi) ∧
+      Status.expected op ts current result = some range ∧
       clauses = [range,originalFrame old current result lo hi] ∧
       binders = [⟨first,byteSlice,.window site⟩] ∧
       hypotheses = range :: windowTerms old current result lo hi (.var (.free first byteSlice)) := by
@@ -45,10 +48,10 @@ theorem expanded {op : HostOp} {site first : Nat} {ts : List Term}
   obtain ⟨old,read,x,next,rest⟩ := accepted
   split at rest <;> try contradiction
   simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,Static.guarded] at rest
-  obtain ⟨⟨lo,hi⟩,ends,_,same,eq⟩ := rest
+  obtain ⟨⟨lo,hi⟩,ends,_,checked,_,same,eq⟩ := rest
   cases eq
   subst frame
-  exact ⟨i,l,range,old,_,lo,hi,rfl,read,next,ends,rfl,rfl,rfl⟩
+  exact ⟨i,l,range,old,_,lo,hi,rfl,read,next,ends,checked,rfl,rfl,rfl⟩
 
 def windowReply (op : HostOp) (site n : Nat) (vers : List Nat) (σ : Sym)
     (dst : Nat) (g : Func) (args : List Arg) : Option Out := do
@@ -75,6 +78,16 @@ def windowReply (op : HostOp) (site n : Nat) (vers : List Nat) (σ : Sym)
   return ⟨some ⟨σ.binders ++ rs ++ xs ++ fresh ++ ys,σ.facts ++ learned ++ eqs,
     installed f m ls cur⟩,[],[],rs.length+xs.length+fresh.length+ls.length,vers⟩
 
+/-- A read-only host call has no final referent. Check the only
+    postcondition at the exact instantiation used by replyUsing. -/
+def scalarClause (op : HostOp) (g : Func) (ts : List Term) (result : Term) : Option Term := do
+  guard ((HostDispatch.response op).2 = .absent)
+  let [c] := g.ensures | none
+  let given := ts.map some
+  let range ← render p ⟨given,given,some result,[]⟩ true c.prop
+  guard (Status.expected op ts (.int 0) result = some range)
+  return range
+
 def hostReply (site n : Nat) (vers : List Nat) (σ : Sym)
     (dst : Nat) (g : Func) (args : List Arg) : Option Out := do
   let op ← HostDispatch.metadata g
@@ -83,8 +96,10 @@ def hostReply (site n : Nat) (vers : List Nat) (σ : Sym)
   guard (HostLive.resultSlot f dst)
   match (HostDispatch.response op).2 with
   | .absent => do
-    guard ((muts 0 args).isEmpty && g.ensures.length == 1)
-    replyUsing p f entry (inputs p f σ g 0 g.params args) site n vers σ (some dst) g args []
+    guard (muts 0 args).isEmpty
+    let ts ← inputs p f σ g 0 g.params args
+    let _ ← scalarClause p op g ts (.var (.free n g.ret))
+    replyUsing p f entry (some ts) site n vers σ (some dst) g args []
   | _ => windowReply p f op site n vers σ dst g args
 
 def direct (site n : Nat) (vers : List Nat) (σ : Sym)

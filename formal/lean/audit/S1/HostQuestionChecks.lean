@@ -19,21 +19,23 @@ private def window (a b : Term) := originalFrame prior finalValue code a b
 private def target (i : Nat) : Calls.Targets := [(i,some ⟨9,[]⟩)]
 private def request (op : HostOp) (args : List Term) (base : List (Option Term))
     (place : Calls.Targets) (frame : Term) :=
-  expand op 71 3 args base code place [.prop true,frame]
+  do
+    let range ← Status.expected op args finalValue code
+    expand op 71 3 args base code place [range,frame]
 
-private def expected (a b : Term) : List Var × List Term :=
-  ([⟨3,byteSlice,.window 71⟩],.prop true ::
+private def expected (range a b : Term) : List Var × List Term :=
+  ([⟨3,byteSlice,.window 71⟩],range ::
     windowTerms prior finalValue code a b (.var (.free 3 byteSlice)))
 
 theorem supported :
     request .Random [prior,last] [some finalValue] (target 0) (window (.int 0) last) =
-        some (expected (.int 0) last) ∧
+        some (expected (Fixed.status code 0) (.int 0) last) ∧
     request .EnvGet [first,prior] [some first,some finalValue] (target 1)
-        (window (.int 0) (.len finalValue)) = some (expected (.int 0) (.len finalValue)) ∧
+        (window (.int 0) (.len finalValue)) = some (expected (.bin .or (Status.failure code) ((Term.int 0).le code)) (.int 0) (.len finalValue)) ∧
     request .ReadAt [code,prior,first,last,.int 0] [some code,some finalValue] (target 1)
-        (window first total) = some (expected first total) ∧
+        (window first total) = some (expected (.bin .or (Status.failure code) (((Term.int 0).le code).and (code.le last))) first total) ∧
     request .FileStat [code,prior] [some code,some finalValue] (target 1)
-        (window (.int 0) (.int 64)) = some (expected (.int 0) (.int 64)) := by
+        (window (.int 0) (.int 64)) = some (expected (Fixed.status code 64) (.int 0) (.int 64)) := by
   decide
 
 private def rejected : List (Option (List Var × List Term)) :=
@@ -52,10 +54,13 @@ private def rejected : List (Option (List Var × List Term)) :=
    request .Random args post (target 0 ++ target 0) good,
    request .Wipe args post (target 0) good,
    request .BlsSign args post (target 0) good,
+   expand .Random 71 3 args post code (target 0) [.prop true,good],
+   expand .Random 71 3 args post code (target 0) [Fixed.status code 1,good],
+   expand .Random 71 3 args post code (target 0) [Fixed.status first 0,good],
    expand .Random 71 3 args post code (target 0) [.prop true],
    expand .Random 71 3 args post code (target 0) [.prop true,good,good]]
 
-theorem controls : rejected.length = 15 ∧ rejected.all Option.isNone = true := by decide
+theorem controls : rejected.length = 18 ∧ rejected.all Option.isNone = true := by decide
 
 /-- Compare all six fixed-output tuple layouts. Keep the length
     argument alongside the used bytes. -/

@@ -48,9 +48,9 @@ theorem generated {op : HostOp} {site first : Nat}
     (slot : targets = [(i,some ⟨l,[]⟩)]) (input : ts[i]? = some old)
     (output : after[i]? = some (some current))
     (before : old.val p ρ = bytes xs) (now : current.val p ρ = bytes ys)
-    (status : (result.val p ρ).num = z) (read : ρ (.free first byteSlice) = bytes fresh) :
-    ∀ t ∈ hypotheses.drop 1, t.holds p ρ := by
-  obtain ⟨j,k,range,a,b,left,right,loc,oldAt,newAt,bounds,_,_,rfl⟩ := expanded accepted
+    (status : result.val p ρ = .int z) (read : ρ (.free first byteSlice) = bytes fresh) :
+    ∀ t ∈ hypotheses, t.holds p ρ := by
+  obtain ⟨j,k,range,a,b,left,right,loc,oldAt,newAt,bounds,checked,_,_,rfl⟩ := expanded accepted
   rw [slot] at loc
   cases loc
   rw [input] at oldAt
@@ -62,7 +62,41 @@ theorem generated {op : HostOp} {site first : Nat}
     rfl
   rw [← shape] at bounds
   have eq := limits facts args now bounds
-  exact windowSound facts (congrArg Prod.fst eq) (congrArg Prod.snd eq) before now status read
+  intro t ht
+  rcases List.mem_cons.mp ht with rfl | mem
+  · apply Status.sound checked which facts status (fun _ => now)
+    intro counted
+    have off : (Host.shape c.op).window = .offset := by
+      rw [shape]
+      rw [shape] at bounds
+      rw [which,HostDispatch.shapeRecord] at counted
+      cases op <;> first | rfl | contradiction
+    unfold arguments at args
+    rw [off] at args
+    exact args.2
+  · exact windowSound facts (congrArg Prod.fst eq) (congrArg Prod.snd eq) before now
+      (by simp [status]) read t mem
+
+theorem scalarSound {op : HostOp} {g : Func} {range : Term}
+    (accepted : scalarClause p op g ts result = some range)
+    (which : c.op = HostDispatch.record op)
+    (facts : HostBuffers.Facts obs c xs ys fresh z)
+    (status : result.val p ρ = .int z)
+    (count : (Host.shape c.op).status = .count →
+      ∀ v : Term, ts[3]? = some v → (v.val p ρ).num = c.n) :
+    range.holds p ρ := by
+  unfold scalarClause at accepted
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at accepted
+  obtain ⟨_,shape,rest⟩ := accepted
+  split at rest <;> try contradiction
+  simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,Static.guarded] at rest
+  obtain ⟨_,_,_,checked,rfl⟩ := rest
+  apply Status.sound checked which facts status _ count
+  rw [which,HostDispatch.shapeRecord]
+  intro use
+  cases op <;> contradiction
+
+#print axioms scalarSound
 
 #print axioms generated
 end Makoto.S1.Raw.Full.HostQuestions
