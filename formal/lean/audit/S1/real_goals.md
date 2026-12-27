@@ -2495,3 +2495,30 @@ cells and for allocation at a distinct id. Each recorded update must
 match the capture and dispatch of the actual lock action. Matching all
 source runs to those ordered records remains open, as does reaching the
 receiver, lock and close without the respective store premises.
+
+## Echo worker entry and frame loop
+
+[Startup](EchoStartHandoff.lean) recovers the actual scalar arguments and
+both handles from the closure, installs the initial buffer and reaches the
+first receive. [Subsequent visits](EchoStartRun.lean) test the round limit
+and remaining space before starting another receive.
+
+[The inner loop](EchoInnerCheck.lean) starts at site 23 with live inputs,
+a nonnegative byte count and room for the next call. It checks sites
+24 through 46 on the same worker as the receive and close proofs.
+[Each iteration](EchoInnerLoop.lean) tests the guard, passes the live
+prefix to the frame scanner and either leaves the loop or starts a send.
+A [return invariant](HostReturnSlots.lean) preserves the caller's loan
+information and proves that returned mutable arguments have their declared
+types. [The sender proof](EchoWorkerRestore.lean) uses it to put the
+actual progress record back in slot 26. Its count agrees with the return
+value. The short path increments the total and sets the stop flag. After
+a full write, [shift](EchoWritebackCall.lean) returns the suffix and the
+loop recurs on a strictly shorter prefix.
+
+The final store carries the returned array, its live length, the exact
+number of bytes sent plus the initial count and the stop flag. It retains
+the socket, round number and received count. The proof threads each send's
+remaining replies and world to the next send. The traces use separate
+callee executions and budgets. Connecting them to a single nested machine
+run with a continuous input oracle is still open.

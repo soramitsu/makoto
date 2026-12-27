@@ -19466,6 +19466,26 @@ updates of the same mutex. It assumes the lock requests correspond
 to the merged record streams. Full worker execution, scheduler
 correspondence and arbitrary Core remain open.
 
+#### Windows Echo worker entry and frame loop
+
+```sh
+python3 -B "$audit/echo_inner.py" --jobs 3 --work /tmp/s1-echo-inner \
+  --schedule /tmp/s1-echo-interleave --boundaries /tmp/s1-echo-boundaries --network /tmp/s1-echo-network \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[Entry and recursive writeback](../formal/lean/audit/S1/real_goals.md#echo-worker-entry-and-frame-loop)
+checked 811 declarations. Startup exercised the first receive,
+nine later receives and seven exits. The frame probe checked seven
+guards, six frame calls and three sender calls with selected returns.
+Writeback exercised two short sends and two complete shifts. Controls
+included 11 startup edits, ten frame edits, two changed signatures,
+missing tickets, exhausted depth, read-only slots and seven changes to
+the combined input. Open work includes connecting both loops through
+the lock and the close, continuous nested execution, scheduler
+correspondence and the general Core theorem.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
