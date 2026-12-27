@@ -529,7 +529,7 @@ takes preservation on all valid cell inputs as a premise. The
 [callback execution proof](#echo-callback-execution-and-unlock) below
 supplies that premise for the released routine.
 
-The run audited 204 theorem declarations, exercised 288 callback runs,
+The run audited 212 theorem declarations, exercised 288 callback runs,
 both task orders and four unlocks, and rejected 13 malformed cases and
 eight insufficient budgets. The probe supplies a test frame. General
 shared handle resolution, service entry reachability and fairness remain
@@ -614,3 +614,26 @@ resumption from the same execution evidence. The local scheduler rule
 still requires the driver's cell interpretation and resume behavior.
 The caller must be at the checked site with a valid handle mapping and
 captures. Reachability from service startup and fairness remain open.
+
+## Returning from a host call tree
+
+```sh
+python3 -B formal/lean/audit/S1/host_parent.py --checked /tmp/s1-package \
+  --host /tmp/s1-host-machine/proof --work /tmp/s1-parent
+```
+
+[CallNesting](CallNesting.lean) shifts the step and depth budgets by
+the suspended control context. It also supplies the control lemma for
+Echo's unlock. [CallParent](CallParent.lean) and [CallParentStep](CallParentStep.lean)
+preserve the activation stack through ordinary calls, loans, console
+operations and heap operations. Only the bottom activation receives
+the new destination.
+
+[HostParentRun](HostParentRun.lean) joins a successful subcall to a
+successful continuation on either cursor. It checks delivery to the
+suspended caller and carries the host state and remaining replies
+through that return. The resulting choices are the original sequences
+in order. The caller must supply a valid frame, successful delivery
+and a proof of the continuation. The theorem does not guarantee a
+response or a uniform time bound. The replay audited 134 theorem
+declarations in six modules.

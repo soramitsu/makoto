@@ -11,7 +11,7 @@ import real_goals as real
 
 def check(tree, checked):
     sources = gate.sources(["Stacks"])
-    modules = ["StatsRefinement", "EchoLock", "EchoLockTasks", "EchoLockCore",
+    modules = ["CallNesting", "StatsRefinement", "EchoLock", "EchoLockTasks", "EchoLockCore",
                "EchoLockContext", "EchoLockReplay", "EchoLockTrace"]
     sources.update({n: (real.HERE / (n + ".lean")).read_text(encoding="utf-8") for n in modules})
     prior = cert.machine.closure(data_package.sources(), ["DataCallRun", "DataBytes", "DataStaticType"])
@@ -25,7 +25,7 @@ def check(tree, checked):
                "acquire", "Context.replay", "synchronized", "invariant", "serial",
                "checkedCell", "preserved")
     audit = cert.machine.scalar.verified.theorem_audit(
-        modules, ["Makoto.S1.EchoLock." + t for t in targets], ["EchoLockReplay", "EchoLockTrace"])
+        modules, ["Makoto.S1.Raw.Nesting.step"] + ["Makoto.S1.EchoLock." + t for t in targets], ["EchoLockReplay", "EchoLockTrace"])
     print(*cert.machine.execute(tree, ["--stdin"], audit), sep="\n")
 
 

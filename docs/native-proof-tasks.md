@@ -18262,6 +18262,20 @@ counter. The proof derives the scheduler's unique publication outcome
 and unlock. The first open tasks include establishing the handle mapping
 and capture conditions from service entry and covering arbitrary closures.
 
+#### Host calls under a suspended caller
+
+```sh
+python3 -B formal/lean/audit/S1/host_parent.py --checked /tmp/s1-package \
+  --host /tmp/s1-host-machine/proof --work /tmp/s1-parent
+```
+
+The [composition audit](../formal/lean/audit/S1/real_goals.md#returning-from-a-host-call-tree)
+checked 134 theorem declarations. Echo's updated lock and callback
+audits checked 212 and 451 declarations respectively. All 288 lock
+runs, four unlock replays and 256 additional counter executions passed.
+The first remaining application is to derive Gate's caller, delivery
+and continuation from the decoded entry point.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

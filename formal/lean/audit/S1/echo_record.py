@@ -23,7 +23,7 @@ def replay(tree, lock, consumer):
     sources = data_package.sources()
     sources.update(gate.sources(["Stacks"]))
     sources.update(read_modules("""
-        EchoLock EchoLockTasks EchoLockCore EchoLockContext EchoLockReplay EchoLockTrace StatsRefinement StatsRefinementTerms
+        EchoLock EchoLockTasks EchoLockCore CallNesting EchoLockContext EchoLockReplay EchoLockTrace StatsRefinement StatsRefinementTerms
         StatsConstructor StatsConstructorLogic StatsConstructorChecked StatsConstructorRun
         StatsConstructorVerdict StatsConstructorBridge StatsConstructorStack StatsConstructorPackage
         StatsConsumerBind""".split()))
