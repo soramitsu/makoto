@@ -18883,6 +18883,29 @@ The execution proof assumes a related state and a prepared call.
 It leaves the 21 buffer sites, static preparation and the induction
 over general caller bodies open.
 
+#### All forty Echo parser obligations under the decoded interpretation
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/echo_rows.py" --work /tmp/s1-echo-rows \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
+python3 -B "$audit/echo_rows_tests.py"
+```
+
+[Semantic replay](../formal/lean/audit/S1/EchoRowBridge.lean) discharges
+**40/40 parser obligations** from their reviewed statements. The
+generated theorem takes a successful byte and table check and proves
+both validity and the original parser contract for all byte inputs
+shorter than 2^64 with sufficient resources. The two audits checked
+531 and 958 declarations. The probe refused seven table edits and
+a changed executable length guard that kept all 40 rows but returned
+the wrong answer on the single digit `1`.
+
+The kernel checks the implication for every accepted program. The
+concrete decision on the Windows bytes uses the Lean evaluator.
+The other 193 Echo statements still need full semantic composition.
+General program correctness and validator correspondence remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

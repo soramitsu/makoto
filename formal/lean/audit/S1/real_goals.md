@@ -532,6 +532,43 @@ of 65535. A change to the assumed slice limit kept all 40 rows and
 failed the comparison. This stage does not infer semantic validity
 from the count or from agreement of the printed statements.
 
+## Discharging the parser obligations
+
+```sh
+python3 -B "$audit/echo_rows.py" --work /tmp/s1-echo-rows \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
+python3 -B "$audit/echo_rows_tests.py"
+```
+
+The [driver](echo_rows.py) takes the 40 original parser propositions
+from the checked 233-statement packet and builds their direct proofs.
+[Candidate syntax](EchoRowSyntax.lean) comes from the parser in slot
+17. Lean checks each implication on the actual carriers, including
+the byte domain required by the two specification functions. Binder
+IDs come from the generated obligations and can skip numbers. The
+[carrier lemmas](EchoRowFacts.lean) handle quantified integers, Option
+payloads and byte lookups. One proof can serve repeated hypotheses.
+
+The generated `EchoRowsChecked.certified` theorem has just one premise,
+`verify allRows bs i = true`. The [check](EchoRowBridge.lean)
+compares every binder ID and type, hypothesis and conclusion in order
+with the obligations computed for the original function. These are
+all the fields read by `Obligation.Valid`. The separate projection
+check compares full rows, including sites and binder roles.
+
+For accepted bytes there is a unique represented program and at
+least one interpretation following the definitions. Every such
+interpretation makes all parser obligations valid. For every input
+byte slice shorter than 2^64 and every input stream the parser
+terminates given sufficient depth, steps and fuel. Its typed result
+satisfies the original postcondition and the released port predicate.
+Lean checks this implication and the proof table in the kernel.
+The [probe](EchoRowProbe.lean) uses the evaluator for the concrete
+Windows decision. It rejects seven table edits. A changed length
+guard keeps 40 obligations but rejects the valid port `1`. The
+original table fails on the altered Core. This result covers the
+parser and leaves the other Echo bodies and scheduling open.
+
 ## Ordered counter constructors
 
 [The constructor rule](StatsConstructor.lean) inspects a three-statement
