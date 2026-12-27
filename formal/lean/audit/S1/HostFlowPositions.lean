@@ -7,10 +7,10 @@ set_option autoImplicit false
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 4096
 
-def pos (i : Nat) (x : Window) (n : Nat) : Raw.Config Window :=
-  ⟨⟨i,[.block x],false,false⟩,[],n⟩
+def pos (i : Nat) (x : Window) (n : Nat) (spine : Raw.Spine Window) : Raw.Config Window :=
+  ⟨⟨i,.block x :: spine,false,false⟩,[],n⟩
 
-variable {p : Schema.Program} {f : Func} {args : List Full.Value}
+variable {p : Schema.Program} {f : Func} {args : List Full.Value} {spine : Raw.Spine Window}
   {i n len : Nat} {x y : Window} {s : Store} {b : Raw.Budget}
   {w : Effects.World} {obs : Machine.Obs} {input : Calls.Oracle}
   {k : StmtKind} {site : Nat} {sp : Schema.Span} {slots : List Nat}
@@ -24,14 +24,14 @@ theorem unroll (rest : machine.rest x = ⟨k,site,sp⟩::code) :
   exact ⟨y,by rw [ok,show a = _ from (Prod.mk.inj r).1],(Prod.mk.inj r).2⟩
 
 theorem time (found : machine.fetch x = some (⟨k,site,sp⟩,y))
-    (fresh : spent machine b (pos i x n) = false) : n < b.steps := by
+    (fresh : spent machine b (pos i x n spine) = false) : n < b.steps := by
   simp [spent,pos,found] at fresh
   omega
 
 theorem checked (selected : selection p slots = true)
-    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n) (Calls.boot f i s b input))
+    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n spine) (Calls.boot f i s b input))
     (found : machine.fetch x = some (⟨k,site,sp⟩,y)) (tag : Machine.marked p k = true)
-    (fresh : spent machine b (pos i x n) = false) (w : Effects.World) (rs : Machine.Tape obs) :
+    (fresh : spent machine b (pos i x n spine) = false) (w : Effects.World) (rs : Machine.Tape obs) :
     ∃ g a, Machine.check p (Calls.boot f i s b input) k = some (g,a) := by
   have progress := advance (f := f) (closedCalls selected) inv fresh w rs
   cases pass : Machine.check p (Calls.boot f i s b input) k with

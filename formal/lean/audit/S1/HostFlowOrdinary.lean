@@ -1,4 +1,5 @@
 import HostFlowPositions
+import HostQuestionRangeStep
 
 /-! Non-branching local operations in the host machine and its symbolic walk. -/
 namespace Makoto.S1.HostLive.StaticFlow.Sequence
@@ -13,8 +14,12 @@ def plain : StmtKind → Bool
   | .Let .. | .Assign .. | .Drop .. | .BoundsCheck .. | .VariantCheck .. | .Ghost .. => true
   | _ => false
 
+def localOp : StmtKind → Bool
+  | .RangeCheck ⟨_,[]⟩ lo hi _ _ => stays lo && stays hi
+  | k => plain k
+
 /-- The only additional rejection at this point is the caller's view check. -/
-theorem ordinary (idx : p.fns[i]? = some f) (kind : plain k = true)
+theorem ordinary (idx : p.fns[i]? = some f) (kind : localOp k = true)
     (s : Store) (b : Raw.Budget) (input : Calls.Oracle) (w : Effects.World) (rs : Machine.Tape obs) :
     Machine.perform p ⟨Calls.boot f i s b input,w,rs⟩ k = .error .invalid ∨
     Machine.perform p ⟨Calls.boot f i s b input,w,rs⟩ k =
@@ -48,5 +53,31 @@ theorem plainGoal {entry : List (Option Term)} {original : Option Func}
     refine ⟨low,?_⟩
     cases k <;> first | contradiction | simpa only [HostQuestions.action,Goal.action] using ok
   · contradiction
+
+theorem localFacts [Meaning] {entry : List (Option Term)} {site m : Nat} {sp : Schema.Span}
+    {vers : List Nat} {σ : Sym} {a : Goal.Out} {s : Store} {ℓ : Nat → Nat} {ρ : Valuation}
+    (kind : localOp k = true)
+    (step : HostQuestions.stmt p f entry none ⟨k,site,sp⟩ m vers σ = some a)
+    (first : Goal.Sound p true a.goals) (model : Goal.Holds p f ℓ ρ σ s) :
+    (∀ e, Calls.inside f s k = .error e → ¬Static.Named e) ∧
+    ∀ d, Calls.inside f s k = .ok d → typed p f d.data = true → d.result = none ∧ a.exits = [] ∧
+      plan p d.advice ⟨k,site,sp⟩ = atom d.advice ∧
+      ∃ τ ρ', a.next = some τ ∧ Agree m ρ ρ' ∧ Holds p f ℓ ρ' τ d.data := by
+  by_cases simple : plain k = true
+  · obtain ⟨low,made⟩ := plainGoal simple step
+    exact Goal.simples made first low model
+  cases k <;> try contradiction
+  rename_i q lo hi l h
+  obtain ⟨r,proj⟩ := q
+  cases proj <;> try contradiction
+  obtain ⟨left,right⟩ := Bool.and_eq_true_iff.mp kind
+  rw [HostQuestions.stmt] at step
+  split at step <;> try contradiction
+  rename_i low
+  rw [HostQuestions.action] at step
+  obtain ⟨safe,go⟩ := HostQuestions.rangeStep step left right first low model
+  refine ⟨safe,fun d ran _ => ?_⟩
+  obtain ⟨ret,exits,_,plan',τ,ρ',next,agree,holds,_⟩ := go d ran
+  exact ⟨ret,exits,plan' sp,τ,ρ',next,agree,holds⟩
 
 end Makoto.S1.HostLive.StaticFlow.Sequence

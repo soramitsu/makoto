@@ -27,6 +27,7 @@ def proves (claim : Term) : Term → Bool
   | .bin .eq t (.node _ .list xs) =>
     match claim with
     | .bin .lt (.int i) (.len a) => (count xs).any fun (n : Nat) => decide (a = t ∧ i < (n : Int))
+    | .bin .le (.int i) (.len a) => (count xs).any fun (n : Nat) => decide (a = t ∧ i ≤ (n : Int))
     | _ => false
   | .bin .eq t (.node _ .some _) => decide (claim = (Term.isSome t).eq .yes)
   | .bin .eq t (.node _ .none _) => decide (claim = (Term.isSome t).eq .no)
@@ -42,6 +43,11 @@ theorem fromLiteral {claim h : Term} (given : h.holds p ρ) (yes : proves claim 
       rw [Term.holdsEq,Term.valNode] at given
       simpa only [Term.holdsLt,Term.valInt,Image.numInt,Term.valLen,given,
         Image.childrenNode,counted (p := p) (ρ := ρ) size] using lt
+    · simp only [Option.any_eq_true,decide_eq_true_eq] at yes
+      obtain ⟨n,size,rfl,le⟩ := yes
+      rw [Term.holdsEq,Term.valNode] at given
+      simpa only [Term.holdsLe,Term.valInt,Image.numInt,Term.valLen,given,
+        Image.childrenNode,counted (p := p) (ρ := ρ) size] using le
     · contradiction
   · rw [of_decide_eq_true yes]
     rw [Term.holdsEq,Term.valNode] at given
@@ -53,14 +59,26 @@ theorem fromLiteral {claim h : Term} (given : h.holds p ρ) (yes : proves claim 
     rfl
   · contradiction
 
+def constant : Term → Bool
+  | .prop true => true
+  | .bin .le (.int i) (.int j) => decide (i ≤ j)
+  | _ => false
+
+theorem constantValid {t : Term} (ok : constant t = true) : t.holds p ρ := by
+  unfold constant at ok
+  split at ok
+  · rfl
+  · simpa using ok
+  · contradiction
+
 def accepts (x : WindowRows.Layout) (g : Obligation) : Bool :=
-  decide (g.claim = .prop true) || g.hyps.any (proves g.claim) || WindowRows.accepts x g
+  constant g.claim || g.hyps.any (proves g.claim) || WindowRows.accepts x g
 
 theorem valid {x : WindowRows.Layout} (ok : accepts x g = true) : g.Valid p := by
-  simp only [accepts,Bool.or_eq_true,List.any_eq_true,decide_eq_true_eq] at ok
+  simp only [accepts,Bool.or_eq_true,List.any_eq_true] at ok
   rcases ok with (truth | ⟨h,mem,proof⟩) | window
   · intro ρ _ _
-    rw [truth,Term.holdsProp]
+    exact constantValid truth
   · exact fun _ _ hyps => fromLiteral (hyps h mem) proof
   · exact WindowRows.valid window
 

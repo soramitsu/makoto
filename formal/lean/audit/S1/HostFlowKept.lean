@@ -9,20 +9,20 @@ open Schema Raw Full Goal
 set_option autoImplicit false
 set_option maxHeartbeats 3000000
 
-variable [Meaning] {p : Schema.Program} {f : Func} {args : List Full.Value}
+variable [Meaning] {p : Schema.Program} {f : Func} {args : List Full.Value} {spine : Raw.Spine Window}
   {i n d site : Nat} {x y : Window} {s : Store} {b : Raw.Budget}
   {input : Calls.Oracle} {sp : Schema.Span} {slots : List Nat} {v : Full.Value}
 
 theorem keptOnReturn {t : Store} {o : Option Schema.Operand} (selected : selection p slots = true)
     (idx : p.fns[i]? = some f)
-    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n) (Calls.boot f i s b input))
+    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n spine) (Calls.boot f i s b input))
     (found : machine.fetch x = some (⟨.Return o,site,sp⟩,y))
     (run : Calls.perform p (Calls.boot f i s b input) (.Return o) =
       .ok {data := Calls.boot f i t b input,result := some v})
-    (fresh : spent machine b (pos i x n) = false) : Goal.Kept f t := by
+    (fresh : spent machine b (pos i x n spine) = false) : Goal.Kept f t := by
   obtain ⟨rs⟩ := Machine.possible (fun _ _ => [])
   have progress := advance (f := f) (closedCalls selected) inv fresh (Effects.World.finite []) rs
-  simp only [show (pos i x n).live.stack = [.block x] from rfl,effectAt,found] at progress
+  simp only [show (pos i x n spine).live.stack = .block x :: spine from rfl,effectAt,found] at progress
   change Checked _ _ _ (Machine.ordinary _ (Calls.perform _ _ _)) _ at progress
   rw [run] at progress
   simp only [Machine.ordinary,Checked,Ends] at progress

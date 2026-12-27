@@ -19156,6 +19156,17 @@ The ordered inventories were unchanged. The mixed replay checked
 seven rejections. Branches, loops and user calls still need the
 corresponding composition.
 
+#### Windows host branches with two returning arms
+
+Run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-arms --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [branch and range proof](../formal/lean/audit/S1/real_goals.md#conditional-returns-and-byte-ranges)
+bounds execution by the shortest and longest returning paths. The
+audit checked 2,171 declarations. A four-question test program
+took four or seven ticks across 18 returns and 18 budget limits.
+The checker refused two missing layouts and two invalid ranges.
+The test program adds no release coverage. Joining paths that
+continue, loops, other bodies and concurrent tasks remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

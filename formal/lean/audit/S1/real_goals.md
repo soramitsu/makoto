@@ -1973,3 +1973,26 @@ index, wrong option tag and false assertion with the same row count,
 plus a move and a drop of a copyable value, a parameter write and
 a mutable index destination. These variations do not establish any
 additional released body.
+
+## Conditional returns and byte ranges
+
+Repeat the Windows host static audit. [Conditional entry](HostArmAction.lean)
+reads the actual Boolean operand. [Branch selection](HostArmSuffix.lean)
+carries the observed fact into the chosen arm. Both arms must return
+for the terminal rule. [The timing proof](HostFlowTiming.lean) bounds
+the final tick count by the shortest and longest paths. A single
+straight-line path still has an exact count.
+
+A [local range](HostFlowOrdinary.lean) can use nonmoving endpoints
+and a whole byte local. On success it introduces both endpoint
+versions. The checker compares literal endpoints with each other
+and with the number of actual array elements. Different status
+assignments can use different window layouts. Every accepted row
+must have a proof from one of them.
+
+[The branch probe](HostArmProbe.lean) uses a test derivative of the
+Crypto wrapper. A negative status returns immediately. Otherwise the
+function builds an array, checks its range and calls the host again.
+Each layout alone leaves a branch unproved. Swapping the endpoints or
+extending the range beyond the array is refused even though generation
+still succeeds and the question count stays at four.
