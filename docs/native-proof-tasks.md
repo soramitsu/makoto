@@ -18953,6 +18953,29 @@ and nine selection controls failed. The independent Echo check retained
 selected Echo rows, all four Crypto bodies and the general simulation
 of the five complete rules v2 packages remain open.
 
+#### Static preparation and continuation of every Windows host site
+
+```sh
+python3 -B "$audit/host_static.py" --work /tmp/s1-host-static \
+  --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+Use the Windows host question comparison from the same sources.
+[The checker](../formal/lean/audit/S1/real_goals.md#static-preparation-of-windows-host-calls)
+audited 929 declarations. **57/57** two-call blocks passed on synthetic
+stores. Both checks protected all 78 destinations. The 32 scalar calls
+without a range rejected 195 edits. The 21 buffer sites rejected 126
+static, 42 ticket and 151 runtime changes. The four other scalar sites
+used nine ranges with lengths 0, 17 and 4,096, twelve error replies
+and twelve subsequent preparations. All 356 controls passed, including
+the expected cast and bounds faults. Gate's first random call also
+passed the initialization check and 47 controls.
+
+[The mixed prefix proof](../formal/lean/audit/S1/HostStaticSequence.lean)
+allows named language faults. [The host prefix proof](../formal/lean/audit/S1/HostStaticWP.lean)
+assumes an incoming model and a continuation. General entry reachability,
+whole caller simulation and external response guarantees remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

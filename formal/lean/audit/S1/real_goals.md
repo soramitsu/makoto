@@ -1587,3 +1587,40 @@ Crypto selection contributes no coverage.
 
 The separate [Echo parser check](EchoRowBridge.lean) discharges the 40
 obligations of slot 17. It does not discharge the other five Echo bodies.
+
+## Static preparation of Windows host calls
+
+Use a trusted Windows `real_goals.py` comparison with `--host-questions`
+and `--declarations` from the same sources. The [driver](host_static.py)
+checks the five reviewed archives, reruns the transcript comparisons,
+and checks each imported source before reusing its compiled dependency.
+
+```sh
+python3 -B "$audit/host_static.py" --work /tmp/s1-host-static \
+  --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[The frame](HostStaticSite.lean) tracks the active declaration, read-only
+views, machine shape, static model and types of outstanding index tickets.
+Initial stores have no tickets. [Ordinary statements](HostTicketTypes.lean)
+maintain the index type. A typed store on its own can contain an extra
+stale ticket. [The destination proof](HostTicketClear.lean) excludes such
+tickets at signed status and byte output slots. [A reply](HostStaticWrite.lean)
+updates the initialization and ownership facts and preserves all index
+checks, including when bytes change.
+
+[The static rule](HostStaticSequence.lean) handles arbitrary sequences
+of accepted local instructions and host calls as a prefix of the actual
+driver. It permits named language faults such as overflow during a cast.
+[The symbolic rule](HostStaticWP.lean) gives a continuation equivalence
+at a single host call and a sufficient continuation for any host-only
+prefix. It needs a related symbolic state, a generated block and a
+meaning agreeing with the selected observations. Both proofs allow
+saved callers and an arbitrary suffix.
+
+The [Gate setup](HostRandomModel.lean) derives its first store from the
+parameterless initialization and a repeated byte. All other site probes
+use typed test stores. The four ranged TLS statements use their actual
+preceding casts and range checks. The combined probe repeats each call
+twice under the declared shared views. Marking any status or buffer
+as shared must fail both static and dynamic checks.
