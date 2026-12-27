@@ -28,7 +28,7 @@ private def failingRound (p : Schema.Program) (f : Func) (head body : Block) (co
     (entry : Static.St) : Option Static.St := Id.run do
   let mut pre := entry
   for _ in [:Static.patience f] do
-    let some r := Static.round p f (StaticFlow.block p f head) cond (StaticFlow.block p f body) pre
+    let some r := Static.round p f (StaticFlow.block p f (fun _ => false) head) cond (StaticFlow.block p f (fun _ => false) body) pre
       | return some pre
     pre := r.back.foldl Static.merge pre
   return none
@@ -37,7 +37,7 @@ private def refusal (p : Schema.Program) (f : Func) : Nat → Block → Static.S
   | 0,_,_ => "diagnostic limit"
   | _,[],_ => "fallthrough"
   | n+1,x::xs,st => Id.run do
-    if let some a := StaticFlow.stmt p f x st then
+    if let some a := StaticFlow.stmt p f (fun _ => false) x st then
       let some u := a.next | return s!"site {x.site} terminal with suffix"
       return refusal p f n xs u
     let why := s!"site {x.site} {describe p x.kind}"
@@ -45,7 +45,7 @@ private def refusal (p : Schema.Program) (f : Func) : Nat → Block → Static.S
     match x.kind with
     | .If c yes no =>
       let some (.Bool,u) := Static.operand p f st c | return why
-      if (StaticFlow.block p f yes u).isNone then return refusal p f n yes u
+      if (StaticFlow.block p f (fun _ => false) yes u).isNone then return refusal p f n yes u
       return refusal p f n no u
     | .Switch o arms =>
       let some (t,u) := Static.operand p f st o | return why
@@ -53,11 +53,11 @@ private def refusal (p : Schema.Program) (f : Func) : Nat → Block → Static.S
       let moved := match o with | .Move _ => true | _ => false
       for arm in arms do
         let some v := Static.arrive p f moved t u arm.pattern | return why
-        if (StaticFlow.block p f arm.body v).isNone then return refusal p f n arm.body v
+        if (StaticFlow.block p f (fun _ => false) arm.body v).isNone then return refusal p f n arm.body v
       return why
     | .While head cond _ _ body _ =>
       let some pre := failingRound p f head body cond st | return why ++ " (budget)"
-      let some h := StaticFlow.block p f head pre | return refusal p f n head pre
+      let some h := StaticFlow.block p f (fun _ => false) head pre | return refusal p f n head pre
       unless h.exits.all (fun e => e.2.1 != 0) do return why
       let some a := h.next | return why
       let some (.Bool,u) := Static.operand p f a cond | return why
@@ -117,7 +117,7 @@ private def inspect (path name : String) (count sites : Nat)
       | _,_ => pure ()
     else
       let why := if !(Calls.declared p f) then "declaration" else
-        match StaticFlow.block p f code (Static.begin f) with
+        match StaticFlow.block p f (fun _ => false) code (Static.begin f) with
         | none => refusal p f (body.length+1) code (Static.begin f)
         | some _ => "unfinished body"
       IO.println s!"refuse {label} {why}"

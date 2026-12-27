@@ -7,14 +7,16 @@ open Schema Raw Full Static
 set_option autoImplicit false
 set_option maxHeartbeats 6000000
 
-variable {p : Schema.Program} {f : Func} {m : Calls.State} {c : Raw.Config Window}
+variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {m : Calls.State} {c : Raw.Config Window}
   {b : Raw.Budget} {obs : Machine.Obs}
 
-theorem advance (good : function p f = true)
-    (inv : Inv p f c m) (room : spent machine b c = false)
+theorem advance (selected : ClosedCalls p allows)
+    (inv : Inv allows p b c m) (room : spent machine b c = false)
     (w : Effects.World) (rs : Machine.Tape obs) :
-    Static.Safe (effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack)
-      (Ends p f b c) := by
+    Checked allows c m (effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack)
+      (Ends allows p b c) := by
+  obtain ⟨g,inv⟩ := inv
+  have good := inv.good
   obtain ⟨st,live,ok⟩ := inv.checked
   match top : c.live.stack with
   | [] => rw [top] at ok; exact ok.elim
@@ -39,12 +41,12 @@ theorem advance (good : function p f = true)
       rw [found] at view
       have code : machine.rest x = s :: machine.rest next := by
         cases h : machine.rest x <;> simp_all [uncons]
-      have flow : Flows p f (s :: machine.rest next) st (dest p f k) := by rw [← code]; exact ok
+      have flow : Flows p g allows (s :: machine.rest next) st (dest p g allows k) := by rw [← code]; exact ok
       obtain ⟨o,pass,fine⟩ := splitBlock flow
       have left : c.ticks < b.steps := by
         simp only [spent,top,found,Option.isSome_some,Bool.true_and,decide_eq_false_iff_not] at room
         omega
-      exact statement good inv live top found left pass fine w rs
+      exact statement selected inv live top found left pass fine w rs
   | .loop l q first::k =>
     rw [top] at ok
     cases q with
@@ -58,7 +60,7 @@ theorem advance (good : function p f = true)
         (n := c.ticks+1) (waited := c.live.waited) ?_ live ⟨e,sub,?_⟩
       · simp only [Raw.step,top,Raw.dispatch,phaseStep,left,if_false,moving,Config.set]
         trivial
-      · show Flows p f (machine.rest (machine.start l.head)) e _
+      · show Flows p g allows (machine.rest (machine.start l.head)) e _
         rw [machine.init]
         exact looped again
     | head =>
@@ -71,7 +73,7 @@ theorem advance (good : function p f = true)
           (n := c.ticks) (waited := c.live.waited) ?_ post (.self ?_)
         · simp only [Raw.step,top,Raw.dispatch,phaseStep,pass,choose,Bool.false_eq_true,if_false,if_true,moving,Config.set]
           trivial
-        · show Flows p f (machine.rest (machine.start l.body)) u _
+        · show Flows p g allows (machine.rest (machine.start l.body)) u _
           rw [machine.init]
           exact body
       | false =>

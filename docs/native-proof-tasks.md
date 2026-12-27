@@ -18995,6 +18995,26 @@ The first refusals were 18 ordinary or console calls and three declarations.
 Safety beyond this fragment and the step from valid goals to contract
 satisfaction and termination remain open.
 
+#### Safety across Windows service calls
+
+Repeat `python3 -B "$audit/host_static.py" --work /tmp/s1-stack --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+after the Windows release comparison above. The [selection theorem](../formal/lean/audit/S1/HostFlowBytes.lean)
+applies to every selected entry and allows recursive calls. The checker
+requires a checked body at each ordinary call. The return proof covers
+shared inputs, including ranges and byte constants.
+
+The [combined run](../formal/lean/audit/S1/real_goals.md#safety-across-calls)
+audited 1,231 declarations. **19/32 bodies** passed, covering **10/57 host
+sites**. The five selections rejected 40 changes to direct dependencies,
+12 caller changes, all 13 single-body additions and ten empty or invalid
+selections. Gate and Files ran on 19 synthetic requests with 19 invalid
+reply controls. Gate's original main additionally completed three
+streams, including zero draws and errors, with 12 limit checks.
+
+The next refusals include exclusive parameters at nested calls, byte
+output and Echo's shared, task and synchronization types. This result
+covers safety. It leaves termination and contract satisfaction open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

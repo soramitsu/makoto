@@ -1657,3 +1657,35 @@ Neither needs an edited program, a live network or a real signing key.
   observations. It checks the exact request, output and untouched tail,
   the next tape element, effects, return and limits. These observations
   test conformance to the host interface only.
+
+## Safety across calls
+
+The [selection check](HostFlowSelection.lean) takes a list of function
+indices from one decoded program. [The entry theorem](HostFlowBytes.lean)
+applies to every member. Each ordinary call must point to a checked
+member. The list may contain cycles. Search for the list is outside
+the proof.
+
+[Call entry](HostStackCall.lean) checks value arguments, constants and
+shared views. It checks that the caller can accept every allowed result
+at its destination. [Return](HostStackReturn.lean) resumes that caller
+with its tickets and the retirement records from the child.
+[Control transfer](HostStackTransfer.lean) keeps the raw and data stacks
+in step. A depth rejection is possible only at a fetched direct call to
+a member of the selection, with no space for the next frame. In the
+single-frame case there is no such target.
+
+Run [the static host audit](#static-preparation-of-windows-host-calls)
+in a new directory. The [closed selections](HostStackProbe.lean)
+cover 19 of 32 service bodies, 10 of 57 host sites, 27 ordinary calls
+and two console sites. The probe checks the exact caller and callee at
+each site and tries every excluded body individually.
+
+* [Gate and Files](HostStackInvoke.lean) run seven depth-two cases.
+  At depth one the five paths that need another frame stop at the call.
+  The other two return before the call. These runs check the original
+  suspended and resumed stores and the precise limits.
+* [Gate main](HostConsoleGate.lean) uses three synthetic Random streams.
+  Each run returns zero. The two reached console operations project
+  `nonzero` followed by LF. The model does not assert physical delivery,
+  sink capacity or absence of I/O failures.

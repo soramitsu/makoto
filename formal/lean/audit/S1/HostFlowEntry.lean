@@ -1,7 +1,7 @@
 import HostFlowState
 import DataStaticRun
 
-/-! Start an isolated host-calling activation from admissible inputs.
+/-! Start a checked activation stack from admissible inputs.
     Arguments supply the referents of any external loans. The returned
     ownership list omits the caller's shared views. -/
 namespace Makoto.S1.HostLive.StaticFlow
@@ -9,7 +9,7 @@ open Schema Raw Full Static
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
-variable {p : Schema.Program} {f : Func} {args : List Full.Value}
+variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {args : List Full.Value}
   {fid : Nat} {b : Raw.Budget} {c : Raw.Config Window} {s : Store}
 
 /-- The statically checked interface alone suffices to initialize
@@ -39,7 +39,7 @@ private theorem initialized (decl : Calls.declared p f = true)
   simp only [← argsOk.count,few,and_self,guard,if_true]
   simp [typed',Store.inventory,Store.ids,Full.noOwners,argsOk.distinct]
 
-theorem begun (good : function p f = true) (index : p.fns[fid]? = some f)
+theorem begun (good : accepts p f allows = true) (index : p.fns[fid]? = some f)
     (argsOk : Static.Admissible p f args) (depth : 0 < b.depth) :
     ∃ s code, f.body = some code ∧
       Calls.Begins p fid args b f ⟨Raw.start machine fid code,[],0⟩ s := by
@@ -51,9 +51,10 @@ theorem begun (good : function p f = true) (index : p.fns[fid]? = some f)
 
 /-- Conversely any successful entry validation supplies the necessary
     live, typed arguments and leaves the ticket list empty. -/
-theorem entered (good : function p f = true) (begins : Calls.Begins p fid args b f c s)
-    (input : Calls.Oracle) : Inv p f c (Calls.boot f fid s b input) := by
-  obtain ⟨_,index,first,_,prep⟩ := begins
+theorem entered (good : accepts p f allows = true) (begins : Calls.Begins p fid args b f c s)
+    (input : Calls.Oracle) : Inv allows p b c (Calls.boot f fid s b input) := by
+  obtain ⟨depth,index,first,_,prep⟩ := begins
+  have synced : Calls.Synced b c (Calls.boot f fid s b input) := Calls.bootSynced depth first
   obtain ⟨enough,_,_,code,body,checked⟩ := functionParts good
   simp only [beginAt,index,body,Option.bind_eq_bind,Option.bind_some,Option.pure_def,
     Option.some.injEq] at first
@@ -63,21 +64,21 @@ theorem entered (good : function p f = true) (begins : Calls.Begins p fid args b
       Calls.bootShape (g := f) index]
     exact (Calls.prepared prep).2.2.2.2.2
   obtain ⟨rfl,count,_,live,_,typed⟩ := Calls.prepared prep
-  refine ⟨rfl,rfl,⟨index,rfl,Calls.mutsBack⟩,Static.begin f,
+  refine ⟨f,good,synced,⟨index,rfl,Calls.mutsBack⟩,by exact True.intro,Static.begin f,
     ⟨index,rfl,shape,Calls.freshModels enough count ?_,TicketTypes.empty rfl⟩,?_⟩
   · intro i v d here localDecl
     simp only [Full.typed,Bool.and_eq_true,zipAll] at typed
     have near := (List.getElem?_eq_some_iff.mp here).choose
     have fits := typed.2 i v d (by rw [List.getElem?_append_left near]; exact here) localDecl
     exact complete (fitsHas fits) (live v (List.mem_of_getElem? here))
-  · show Flows p f (machine.rest (machine.start code)) (Static.begin f) _
+  · show Flows p f allows (machine.rest (machine.start code)) (Static.begin f) _
     rw [machine.init]
     exact ⟨_,checked,by simp,by simp⟩
 
-theorem entry (good : function p f = true) (index : p.fns[fid]? = some f)
+theorem entry (good : accepts p f allows = true) (index : p.fns[fid]? = some f)
     (argsOk : Static.Admissible p f args) (depth : 0 < b.depth) (input : Calls.Oracle) :
     ∃ s code, f.body = some code ∧ Calls.prepare p f args = some s ∧
-      Inv p f ⟨Raw.start machine fid code,[],0⟩ (Calls.boot f fid s b input) ∧
+      Inv allows p b ⟨Raw.start machine fid code,[],0⟩ (Calls.boot f fid s b input) ∧
       (Calls.engine.books (Calls.boot f fid s b input)).Nodup := by
   obtain ⟨store,code,body,begins⟩ := begun good index argsOk depth
   have prep := begins.2.2.2.2

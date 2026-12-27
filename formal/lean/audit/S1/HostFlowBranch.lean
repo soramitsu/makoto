@@ -10,7 +10,7 @@ open Schema Raw Full
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
-variable {p : Schema.Program} {f : Func} {st u : Static.St} {m : Calls.State}
+variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {st u : Static.St} {m : Calls.State}
   {o : Static.Out} {obs : Machine.Obs} {cond : Schema.Operand}
 
 private theorem protectedViews {k : StmtKind}
@@ -36,13 +36,13 @@ theorem guardStep (closed : Static.Closed p f)
 theorem ifStep {yes no : Block} (closed : Static.Closed p f)
     (live : StaticSite.Frame p f (Calls.viewsOf f) st m)
     (quiet : Calls.gentle f (.If cond yes no) = true)
-    (ok : action p f (.If cond yes no) st = some o)
+    (ok : action p f allows (.If cond yes no) st = some o)
     (w : Effects.World) (rs : Machine.Tape obs) (site : Nat) (sp : Span) :
     ∃ out adv body, Machine.perform p ⟨m,w,rs⟩ (.If cond yes no) =
       .ok {data := ⟨Machine.put m out,w,rs⟩,advice := adv} ∧
       Raw.plan p adv ⟨.If cond yes no,site,sp⟩ = .enter body ∧
       ∃ a result, StaticSite.Frame p f (Calls.viewsOf f) a (Machine.put m out) ∧
-        block p f body a = some result ∧
+        block p f allows body a = some result ∧
         (∀ e, result.next = some e → ∃ e', Static.Sub p f e e' ∧ o.next = some e') ∧
         (∀ x ∈ result.exits, x ∈ o.exits) := by
   simp only [action,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,
@@ -70,10 +70,10 @@ theorem ifStep {yes no : Block} (closed : Static.Closed p f)
 /-- The checker computed a result for every listed arm, at exactly
     the state obtained by accepting its pattern. -/
 private theorem armAt {as : List SwitchArm} {moved : Bool} {t : Schema.Ty}
-    {all : List Static.Out} (ok : arms p f as moved t st = some all)
+    {all : List Static.Out} (ok : arms p f allows as moved t st = some all)
     (i : Nat) (y : SwitchArm) (atArm : as[i]? = some y) :
     ∃ a z, Static.arrive p f moved t st y.pattern = some a ∧
-      block p f y.body a = some z ∧ z ∈ all := by
+      block p f allows y.body a = some z ∧ z ∈ all := by
   induction as generalizing all i with
   | nil => simp at atArm
   | cons x xs ih =>
@@ -94,13 +94,13 @@ private theorem armAt {as : List SwitchArm} {moved : Bool} {t : Schema.Ty}
 theorem switchStep {scrutinee : Schema.Operand} {as : List SwitchArm} (closed : Static.Closed p f)
     (live : StaticSite.Frame p f (Calls.viewsOf f) st m)
     (quiet : Calls.gentle f (.Switch scrutinee as) = true)
-    (ok : action p f (.Switch scrutinee as) st = some o)
+    (ok : action p f allows (.Switch scrutinee as) st = some o)
     (w : Effects.World) (rs : Machine.Tape obs) (site : Nat) (sp : Span) :
     ∃ out adv body, Machine.perform p ⟨m,w,rs⟩ (.Switch scrutinee as) =
       .ok {data := ⟨Machine.put m out,w,rs⟩,advice := adv} ∧
       Raw.plan p adv ⟨.Switch scrutinee as,site,sp⟩ = .enter body ∧
       ∃ a result, StaticSite.Frame p f (Calls.viewsOf f) a (Machine.put m out) ∧
-        block p f body a = some result ∧
+        block p f allows body a = some result ∧
         (∀ e, result.next = some e → ∃ e', Static.Sub p f e e' ∧ o.next = some e') ∧
         (∀ x ∈ result.exits, x ∈ o.exits) := by
   simp only [action,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,

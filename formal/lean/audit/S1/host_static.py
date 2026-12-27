@@ -1,4 +1,4 @@
-"""Replay static progress for Windows host sites and mixed instruction prefixes."""
+"""Replay static progress for Windows host sites, function bodies and calls."""
 
 import argparse
 from pathlib import Path
@@ -24,16 +24,24 @@ MODULES = (
     "HostStaticWP",
     "HostStaticLocal",
     "HostStaticSequence",
+    "HostStackBorrow",
+    "HostConsoleRule",
     "HostStaticFlow",
     "HostFlowAssign",
     "HostFlowControl",
     "HostFlowState",
-    "HostFlowEntry",
+    "HostReturnValue",
     "HostFlowReturn",
+    "HostStackReturn",
+    "HostStackCall",
+    "HostStackTransfer",
+    "HostStackConsole",
     "HostFlowBranch",
+    "HostFlowSelection",
+    "HostFlowEntry",
+    "HostFlowDrive",
     "HostFlowStatement",
     "HostFlowAdvance",
-    "HostFlowDrive",
     "HostFlowBytes",
 )
 ROOTS = ("HostRandomModel", "HostTicketTypesCases", "HostStaticWP", "HostStaticSequence", "HostFlowBytes")
@@ -69,6 +77,21 @@ TARGETS = (
     "HostLive.StaticFlow.ifStep",
     "HostLive.StaticFlow.switchStep",
     "HostLive.StaticFlow.guardStep",
+    "HostLive.StaticFlow.isolated",
+    "HostLive.StaticFlow.borrowLend",
+    "HostLive.StaticFlow.ofValues",
+    "HostLive.StaticFlow.returnValue",
+    "HostLive.StaticFlow.stackReturn",
+    "HostLive.StaticFlow.consoleReady",
+    "HostLive.StaticFlow.consoleEvent",
+    "HostLive.StaticFlow.consoleStep",
+    "HostLive.StaticFlow.callStep",
+    "HostLive.StaticFlow.push",
+    "HostLive.StaticFlow.pop",
+    "HostLive.StaticFlow.member",
+    "HostLive.StaticFlow.closedCalls",
+    "HostLive.StaticFlow.selectedEntry",
+    "HostLive.StaticFlow.fromSelection",
     "HostLive.StaticFlow.statement",
     "HostLive.StaticFlow.advance",
     "HostLive.StaticFlow.entered",
@@ -135,6 +158,24 @@ def check(args):
         "changed function coverage",
     )
     print(*lines, sep="\n")
+    probe = real.HERE / "HostStackProbe.lean"
+    lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in RELEASES)])
+    real.require(
+        len(lines) == bodies + len(RELEASES) + 8
+        and sum(s.startswith("pass ") for s in lines) == 19
+        and sum(s.startswith("refuse ") for s in lines) == bodies - 19
+        and sum(s.startswith("direct ") for s in lines) == 8,
+        "changed call coverage",
+    )
+    print(*lines, sep="\n")
+    for name, packages, count in (
+        ("HostStackInvoke", ("gate", "files"), 1),
+        ("HostConsoleGate", ("gate",), 3),
+    ):
+        probe = real.HERE / (name + ".lean")
+        lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in packages)])
+        real.require(len(lines) == count, f"incomplete {name} run")
+        print(*lines, sep="\n")
     for name, record in data.items():
         real.require(
             paths[name].read_bytes() == record[0] and record == data_subset.inventory(name, args),

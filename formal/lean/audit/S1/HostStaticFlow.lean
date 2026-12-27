@@ -1,15 +1,17 @@
+import HostStackBorrow
+import HostConsoleRule
 import HostStaticSequence
 import DataCallStep
 
 /-! Structural pass over a single host-calling function. Its ordinary
     control flow uses the static checker’s join, loop and arm rules.
-    Only local and direct host instructions have atomic successors. -/
+    A direct call must name an allowed function without exclusive parameters. -/
 namespace Makoto.S1.HostLive.StaticFlow
 open Schema Raw Full Static
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
-variable (p : Schema.Program) (f : Func)
+variable (p : Schema.Program) (f : Func) (allows : Nat → Bool)
 
 mutual
 def stmt : Stmt → St → Option Out
@@ -43,6 +45,15 @@ def action : StmtKind → St → Option Out
     guard (t = f.ret ∧ f.ret ≠ .Unit ∧ Calls.leave p f u)
     return ⟨none,[]⟩
   | k@(.Assign ..),st => (Calls.atomic Calls.values p f st k).map (⟨some ·,[]⟩)
+  | k@(.Call dst (.Fn i) args ghosts),st =>
+    if Machine.marked p k then (StaticSite.instruction p f (Calls.viewsOf f) st k).map (⟨some ·,[]⟩)
+    else if console p f st dst i args ghosts then some ⟨some st,[]⟩
+    else do
+      guard (allows i)
+      let g ← p.fns[i]?
+      guard (g.body.isSome && g.intrinsic.isNone)
+      let u ← Calls.callee borrow p f st dst i args ghosts
+      return ⟨some u,[]⟩
   | k,st => (StaticSite.instruction p f (Calls.viewsOf f) st k).map (⟨some ·,[]⟩)
 def block : Block → St → Option Out
   | [],st => some ⟨some st,[]⟩
@@ -65,16 +76,21 @@ def arm : SwitchArm → Bool → Schema.Ty → St → Option Out
     block body u
 end
 
-def function : Bool :=
+def accepts : Bool :=
   Calls.declared p f && match f.body with
-    | some code => match block p f code (Static.begin f) with
+    | some code => match block p f allows code (Static.begin f) with
       | some ⟨none,[]⟩ => true
       | _ => false
     | none => false
 
-theorem functionParts {p : Schema.Program} {f : Func} (ok : function p f = true) :
+def function : Bool := accepts p f (fun _ => false)
+
+def ClosedCalls (p : Schema.Program) (allows : Nat → Bool) : Prop :=
+  ∀ i, allows i = true → ∀ g, p.fns[i]? = some g → accepts p g allows = true
+
+theorem functionParts {allows : Nat → Bool} {p : Schema.Program} {f : Func} (ok : accepts p f allows = true) :
     f.params.length ≤ f.locals.length ∧ Closed p f ∧ Calls.signature f = true ∧
-    ∃ code, f.body = some code ∧ block p f code (Static.begin f) = some ⟨none,[]⟩ := by
+    ∃ code, f.body = some code ∧ block p f allows code (Static.begin f) = some ⟨none,[]⟩ := by
   obtain ⟨decl,last⟩ := Bool.and_eq_true_iff.mp ok
   obtain ⟨enough,ty,frame⟩ := Calls.declaredParts decl
   split at last <;> try contradiction

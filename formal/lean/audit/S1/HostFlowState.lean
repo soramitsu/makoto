@@ -1,41 +1,70 @@
 import HostFlowControl
 
-/-! Safety invariant for an isolated activation running with the
-    ordinary call stack representation and a tape of host replies. -/
+/-! A suspended caller names the static continuation required on return.
+    The current function may itself be an entry with external loans.
+    Each nested call in this fragment has no exclusive parameters. -/
 namespace Makoto.S1.HostLive.StaticFlow
 open Schema Raw Full Static
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
-structure Inv (p : Schema.Program) (f : Func) (c : Raw.Config Window) (m : Calls.State) : Prop where
-  alone : c.saved = []
-  bottom : m.saved = []
-  standing : Calls.Stands p f m.live
-  checked : ∃ st, StaticSite.Frame p f (Calls.viewsOf f) st m ∧ (dest p f c.live.stack).next st
+def Stacked (allows : Nat → Bool) (p : Schema.Program) :
+    Func → Calls.Targets → Option Nat → List (Raw.Frame Window) → List Calls.Act → Prop
+  | _,_,_,[],[] => True
+  | f,back,dst,c::cs,a::as' =>
+    back = [] ∧ ∃ g st, accepts p g allows = true ∧ Calls.Stands p g a ∧
+      (dest p g allows c.stack).next st ∧
+      (∀ v, Has p false f.ret v → ∃ t, Calls.resume a dst [] v = some t ∧
+        Models p g st t ∧ TicketTypes g t) ∧
+      Stacked allows p g a.back a.dst cs as'
+  | _,_,_,_,_ => False
 
-def Ends (p : Schema.Program) (f : Func) (b : Raw.Budget) (c : Raw.Config Window)
+structure Active (allows : Nat → Bool) (p : Schema.Program) (f : Func) (b : Raw.Budget)
+    (c : Raw.Config Window) (m : Calls.State) : Prop where
+  good : accepts p f allows = true
+  synced : Calls.Synced b c m
+  standing : Calls.Stands p f m.live
+  below : Stacked allows p f m.live.back m.live.dst c.saved m.saved
+  checked : ∃ st, StaticSite.Frame p f (Calls.viewsOf f) st m ∧ (dest p f allows c.live.stack).next st
+
+def Inv (allows : Nat → Bool) (p : Schema.Program) (b : Raw.Budget)
+    (c : Raw.Config Window) (m : Calls.State) : Prop := ∃ f, Active allows p f b c m
+
+def Ends (allows : Nat → Bool) (p : Schema.Program) (b : Raw.Budget) (c : Raw.Config Window)
     {obs : Machine.Obs} (d : Machine.Change obs) : Prop :=
   Calls.shape p d.data.calls = true ∧
     (((Raw.step machine p b d.advice c).status = .running ∧ d.result = none ∧
-      Inv p f (Raw.step machine p b d.advice c).state d.data.calls) ∨
+      Inv allows p b (Raw.step machine p b d.advice c).state d.data.calls) ∨
      ((Raw.step machine p b d.advice c).status = .returned ∧
       ∃ v, d.result = some v ∧ Calls.finish p d.data.calls v = true))
 
-variable {p : Schema.Program} {f : Func} {m : Calls.State} {c : Raw.Config Window}
+/-- A depth stop must be a fetched direct call to an allowed slot. -/
+def AtCall (allows : Nat → Bool) (c : Raw.Config Window) : Prop :=
+  ∃ x k dst i args ghosts site span next, c.live.stack = .block x :: k ∧ allows i = true ∧
+    machine.fetch x = some (⟨.Call dst (.Fn i) args ghosts,site,span⟩,next)
+
+theorem isolated (c : Raw.Config Window) : ¬ AtCall (fun _ => false) c := by simp [AtCall]
+
+def Checked {α : Type} (allows : Nat → Bool) (c : Raw.Config Window) (m : Calls.State) (x : X α) (P : α → Prop) : Prop :=
+  match x with
+  | .ok d => P d
+  | .error why => Static.Named why ∨ (why = .limit ∧ m.room = 0 ∧ AtCall allows c)
+
+variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {m : Calls.State} {c : Raw.Config Window}
   {u : St} {b : Raw.Budget} {obs : Machine.Obs}
 
-theorem continues (inv : Inv p f c m) {out : Store} {w : Effects.World} {rs : Machine.Tape obs}
+theorem continues (inv : Active allows p f b c m) {out : Store} {w : Effects.World} {rs : Machine.Tape obs}
     {adv : Raw.Advice} {k : Raw.Spine Window} {n : Nat} {waited : Bool}
     (eq : (Raw.step machine p b adv c).status = .running ∧
       (Raw.step machine p b adv c).state =
         {c with live := {c.live with stack := k, waited := waited}, ticks := n})
     (live : StaticSite.Frame p f (Calls.viewsOf f) u (Machine.put m out))
-    (ok : Meets p f u (dest p f k).next) :
-    Ends p f b c (obs := obs) {data := ⟨Machine.put m out,w,rs⟩,advice := adv} := by
+    (ok : Meets p f u (dest p f allows k).next) :
+    Ends allows p b c (obs := obs) {data := ⟨Machine.put m out,w,rs⟩,advice := adv} := by
   obtain ⟨st,sub,next⟩ := ok
   refine ⟨live.shape,.inl ⟨eq.1,rfl,?_⟩⟩
   rw [eq.2]
-  exact ⟨inv.alone,inv.bottom,⟨inv.standing.fn,inv.standing.views,inv.standing.back⟩,
+  exact ⟨f,inv.good,inv.synced,⟨inv.standing.fn,inv.standing.views,inv.standing.back⟩,inv.below,
     st,⟨live.active,live.shared,live.shape,sub _ live.model,live.tickets⟩,next⟩
 
 #print axioms continues
