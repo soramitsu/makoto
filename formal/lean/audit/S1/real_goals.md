@@ -663,8 +663,20 @@ and newline but projects away output history. This is a statement about
 the Core machine with an abstract host. It does not prove native console
 output or eventual success of the random source.
 
-The replay audited 181 theorem declarations. The window machine ran
+[GateEntryEvery](GateEntryEvery.lean) also covers every admissible
+reply stream, including choices that depend on previous writes. At
+depth three, for all step and fuel limits, execution either reaches
+the resource limit or returns zero at the first successful nonzero
+reply. The returned state satisfies the window driver's correctness
+conditions. The history records one random effect for every consumed
+reply and the suffix is untouched. [GateEntryLimit](GateEntryLimit.lean)
+uses a stream of errors to disprove a uniform completion bound.
+
+The expanded replay audited 211 theorem declarations. The window machine ran
 all 255 successful bytes twice, once immediately and once after two
 errors interleaved with two zero writes. Four runs with insufficient
 resources were rejected. Twelve controls changed the entry, declarations,
-branches, call destination or bytes.
+branches, call destination or bytes. Six more waiting prefixes hit
+the resource limit. At six different retry counts, execution succeeded
+with exactly the observed tick and fuel budgets, then hit the limit
+when either budget was reduced by one.

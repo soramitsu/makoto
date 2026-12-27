@@ -69,4 +69,15 @@ def main (args : List String) : IO Unit := do
         failCheck s!"bad return for {i.val+1} after {n} retries"
   for (b,fuel) in [(Raw.Budget.mk 160 2,220),(⟨0,3⟩,220),(⟨160,3⟩,1),(⟨160,3⟩,0)] do
     let some (.rejected ..) := execute p b fuel 0 1 | failCheck "accepted insufficient budget"
-  IO.println "gate: 510 entry executions, 4 resource refusals and 12 entry controls OK"
+  for n in [0,1,2,16,64,256] do
+    let some (.rejected .limit ..) := execute p ⟨10000,3⟩ n n 1 | failCheck "retry count skipped"
+  for n in [0,1,2,4,8,16] do
+    let some (.success out) := execute p ⟨1000,3⟩ 1000 n 255 | failCheck "missing complete run"
+    let cost := out.state.ticks
+    let fuel := out.choices.length
+    let some (.success exactRun) := execute p ⟨cost,3⟩ fuel n 255 | failCheck "exact budget refused"
+    unless exactRun.value == number 0 .U8 && exactRun.memory.world.history == List.replicate (n+1) Effect.rand do
+      failCheck "different result at exact budget"
+    for (steps,limit) in [(cost-1,fuel),(cost,fuel-1)] do
+      let some (.rejected .limit ..) := execute p ⟨steps,3⟩ limit n 255 | failCheck "missed boundary"
+  IO.println "gate: 510 entry executions, 6 waiting prefixes, 18 budget boundaries, 4 resource refusals and 12 entry controls OK"

@@ -18294,6 +18294,18 @@ the same decoded entry and draw. First open work includes unbounded
 retry behavior at entry and generating host caller proofs for arbitrary
 bodies. Ordinary package counts remain 54/74 bodies and 648/847 questions.
 
+#### Gate entry for every host stream
+
+Repeat the [Gate entry command](#gate-from-the-released-windows-entry).
+The extended replay checked 211 theorem declarations. Six waiting
+prefixes and 18 boundary cases passed in addition to the 510 entry
+executions, four resource refusals and twelve changed inputs. At depth
+three for any allowed stream and any step and fuel bounds, the only
+possible refusal is the resource limit. Each success returns zero at
+the first accepted byte and preserves the unused stream. Repeated
+host errors preclude a uniform bound. Verification of all declarations
+in one package and general host rule generation remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

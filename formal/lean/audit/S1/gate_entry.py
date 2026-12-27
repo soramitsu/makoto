@@ -9,7 +9,7 @@ import data_package
 import host_parent
 import real_goals as real
 
-MODULES = """GateEntryShape GateEntryState GateEntryOps GateEntrySteps GateEntryRun GateEntryTop GateEntryResult""".split()
+MODULES = """GateEntryShape GateEntryState GateEntryOps GateEntrySteps GateEntryRun GateEntryTop GateEntrySafe GateEntryInner GateEntryReply GateEntryLoop GateEntryEvery GateEntryLimit GateEntryResult""".split()
 
 
 def replay(tree, parent, host, checked):
@@ -55,7 +55,7 @@ def main():
     replay(tree, args.parent, args.host, args.checked)
     result = cert.machine.execute(tree, ["--run", real.HERE / "GateEntryProbe.lean", path])
     real.require(result == [
-        "gate: 510 entry executions, 4 resource refusals and 12 entry controls OK"],
+        "gate: 510 entry executions, 6 waiting prefixes, 18 budget boundaries, 4 resource refusals and 12 entry controls OK"],
         f"unexpected Gate entry result {result!r}")
     print(*result, sep="\n")
 

@@ -1,4 +1,4 @@
-import GateEntryTop
+import GateEntryLimit
 
 /-! Bind the entry execution to the same canonical program bytes as
     the checked random loop, including its predicate and builtins. -/
@@ -43,12 +43,16 @@ theorem sound {bs : List UInt8} (ok : verify bs = true) :
     ∃ p f h c, (∀ q, Raw.Represents bs q ↔ q = p) ∧ p.entry = some 6 ∧
       p.fns[5]? = some f ∧ p.fns[6]? = some h ∧ Raw.beginAt Raw.machine p 6 = some c ∧
       Calls.prepare p h [] = some blank ∧ h.ret = .Int .U8 ∧ h.effects = [.Io,.Rand] ∧
-      h.mayDiverge = true ∧ h.requires = [] ∧ h.ensures = [] ∧ Success p f h c := by
+      h.mayDiverge = true ∧ h.requires = [] ∧ h.ensures = [] ∧ Every p h c ∧ Success p f h c ∧
+      ∀ obs w steps fuel Q, ¬ Machine.WP Raw.machine p h obs ⟨steps,3⟩ fuel c
+        (Calls.boot h 6 blank ⟨steps,3⟩) w Q := by
   obtain ⟨p,f,g,h,sp,gp,mp,unique,d,hosts,m⟩ := identify ok
   have init := (opening m 0).1
   rw [← Raw.initial Raw.machine] at init
   obtain ⟨c,start,erase⟩ := Option.map_eq_some_iff.mp init
-  refine ⟨p,f,h,c,unique,m.entry,d.main,m.main,start,m.start,m.ret,m.effects,m.diverge,m.pre,m.post,?_⟩
+  refine ⟨p,f,h,c,unique,m.entry,d.main,m.main,start,m.start,m.ret,m.effects,m.diverge,m.pre,m.post,
+    every d m hosts start,?_,
+    noWindow (every d m hosts start)⟩
   intro obs rs x a rest admitted done w tail
   obtain ⟨lo,hi,_,t,ticks,tape,ds,bound,_,_,_,loop,_,feeds,all⟩ :=
     Drive.returning d hosts admitted done w tail
