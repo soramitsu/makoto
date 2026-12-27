@@ -20,7 +20,7 @@ TARGETS = (
 )
 
 
-CHOICES = ["TaskSelectionProbe", "EchoParentChoice", "EchoWorkerChoice", "EchoPoolRun"]
+CHOICES = ["TaskSelectionProbe", "EchoParentChoice", "EchoWorkerChoice", "EchoPoolTerminal"]
 
 
 def check(args):
@@ -48,7 +48,7 @@ def check(args):
         "selected_iff", "step_iff", "progress", "follow", "run", "reachable_iff", "advance",
     )]
     targets += ["Makoto.S1.HostLive.StaticFlow." + name for name in (
-        "EchoParent.Fork.choose", "Worker.Joint.fromFork", "Worker.Capture.Script.execute", "Worker.Capture.Script.realize",
+        "EchoParent.Fork.choose", "Worker.Joint.fromFork", "Worker.Joint.lastWorker", "Worker.Capture.Script.execute", "Worker.Capture.Script.realize",
     )]
     audit = machine.scalar.verified.theorem_audit(list(pending), targets, [ROOT, *CHOICES])
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
@@ -58,6 +58,9 @@ def check(args):
     ], f"unexpected record results {results!r}")
     print(*results, sep="\n")
     for probe, argv, expected in (
+        ("EchoPoolTerminalProbe", [core],
+         ("Echo terminal pool, 3 worker returns and detaches, 6 socket closes, 3 parent exits, "
+         "early polls, changed atomics, repeated detach and 5 parent edits rejected")),
         ("TaskSelectionProbe", [],
          ("Scheduler choices, both forks, join and erase, atomic wrap and extraction, "
          "host and lock answers, invalid handles and terminal actions checked")),

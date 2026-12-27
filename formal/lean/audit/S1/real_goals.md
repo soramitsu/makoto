@@ -2798,3 +2798,19 @@ This is an existence result after any finite prefix. A stream that
 always selects blocked or absent tasks can still make no progress.
 The driver forks independent calls. It does not implement the full
 shared service runtime.
+
+### Last worker and listener shutdown
+
+[The shutdown proof](EchoPoolTerminal.lean) extends the joint trace
+in the case of one pending completion. The worker closes the stream,
+updates the counter and returns before the parent detaches it. The
+parent reaches its target count, closes the listener and returns
+`U8 0`. [The scheduler projection](EchoPoolTail.lean) treats the
+notifications as acknowledged host actions. [The source checks](EchoPoolListener.lean)
+tie the parent branch and the last close to the decoded entry.
+
+This is one reachable exit. The proof needs a granted fork with
+parent id 1, a live worker and sufficient budgets, a well-typed
+counter whose next value is nonzero, a matching poll state and
+an available result slot. It does not show that every scheduling
+order or every network history leads to shutdown.
