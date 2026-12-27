@@ -1006,3 +1006,51 @@ six altered programs and trailing input. This route requires bodyless
 host declarations and excludes heap operations and console byte readers.
 It does not supply the general v2 generator, task execution or a
 correspondence theorem for production Ukehi.
+
+
+## Scheduled calls of decoded Core
+
+After the [depth replay](#gate-at-arbitrary-depth) and
+[atomic replay](#echo-atomic-operations-and-shutdown), run
+
+```sh
+python3 -B "$audit/host_tasks.py" --work /tmp/s1-host-tasks \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --depth /tmp/s1-gate-depth/proof --atomic /tmp/s1-echo-atomic/proof
+```
+
+[The scheduler adapter](HostTaskMachine.lean) suspends a caller across
+a decoded function invocation. Each selection of the active frame
+advances one interpreter step. The scheduler's reply supplies a possible
+allocation decision and an admissible host response. The driver must
+represent every such pair. The step uses the same control, store and
+host operations as the mixed verification conditions. A budget limit
+is a separate outcome that the caller must handle. An invalid operation
+cannot resume the caller.
+
+[The two call rules](HostTaskCall.lean) use the decoded package theorem.
+A caller can supply a continuation for limits or use the return
+thresholds of a terminating body. The continuation may rely on that
+function's promises and must respect suspended worker and cell rights.
+[The scheduler theorem](HostTaskSound.lean) proves the frame invariant,
+valid handles, absence of faults, an available step in every reachable
+running pool and the root result predicate on exit. It requires the
+driver's ordinary scheduler actions to meet the original safety, rights
+and reply conditions. It assumes no fairness.
+
+[The Windows instance](HostTaskBytes.lean) checks the canonical Gate
+bytes. An external driver spawns a draw worker and calls main in the
+parent. A successful spawn requires a join. Refusal continues in the
+parent alone. The two calls use independent inputs, budgets and worlds.
+Even with empty ensures lists, successful answers retain the first
+accepted random byte, the zero main return, the count of random events
+and the unchanged allocation cursor. Repeated failures can exhaust
+the budget. This composition does not translate arbitrary Core spawn,
+join or shared-cell instructions, prove a global host or heap layout
+across tasks, or identify the Rust scheduler with the model.
+
+The replay audited 137 declarations. [Every executed step](HostTaskRun.lean)
+is a scheduler transition. A disabled choice leaves the pool unchanged.
+The probe exercised 36 combinations of schedule, spawn decision and
+budgets. It refused six actions involving absent or completed workers,
+early, repeated or mistagged joins and a reaped worker.

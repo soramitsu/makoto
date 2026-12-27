@@ -18483,6 +18483,23 @@ including return thresholds for both scalar bodies. Arbitrary v2
 generation, task execution and production correspondence remain open.
 Ordinary coverage stays at 54/74 bodies and 648/847 questions.
 
+#### Decoded calls under task scheduling
+
+```sh
+python3 -B formal/lean/audit/S1/host_tasks.py --work /tmp/s1-host-tasks \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --depth /tmp/s1-gate-depth/proof --atomic /tmp/s1-echo-atomic/proof
+```
+
+The [scheduled call replay](../formal/lean/audit/S1/real_goals.md#scheduled-calls-of-decoded-core)
+audited 137 declarations. It passed 36 schedules and refused six
+unavailable transitions. The external Gate driver preserves worker
+rights across the parent call and handles both spawn decisions.
+Every reachable running pool can step. Both successful results retain
+their value and random-event guarantees. General translation of task
+instructions, common host and heap state and production correspondence
+remain open. Ordinary Windows coverage is unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
