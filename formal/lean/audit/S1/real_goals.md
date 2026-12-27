@@ -525,7 +525,9 @@ these successful firings on one cell has the same final payload as
 ordinary callback executions in dispatch order. Other cells are unchanged.
 Validity of the final payload can be checked by evaluating the declared
 counter refinement on the sequential result. The preservation theorem
-takes preservation on all valid cell inputs as a premise.
+takes preservation on all valid cell inputs as a premise. The
+[callback execution proof](#echo-callback-execution-and-unlock) below
+supplies that premise for the released routine.
 
 The run audited 204 theorem declarations, exercised 288 callback runs,
 both task orders and four unlocks, and rejected 13 malformed cases and
@@ -584,3 +586,31 @@ rejected ten changed bodies or contracts, nine altered tables and four
 execution or byte controls. This result covers the selected call graph.
 It does not prove correctness of the other service entries, scheduler
 reachability, or the full rules v2 generator.
+
+## Echo callback execution and unlock
+
+The same `echo_record.py` command also checks the closure at index 13,
+the helper at index 16 and the lock at site 47. The expanded run
+audited 451 theorem declarations. It used 256 additional executions
+at depth two with 26 steps and 26 units of driver fuel, including
+unordered inputs. It also rejected a changed wrapper, empty bytes
+and a changed site number.
+
+[EchoRecordDrive](EchoRecordDrive.lean) transports local effects into
+the source interpreter with a suspended caller. [The call proof](EchoRecordCall.lean)
+executes the exclusive loan, the helper's nested branches, both writes,
+restoration of the borrowed value and both returns. Every combination
+of four unsigned 64-bit input words is covered. The bounds are sufficient,
+with a separate charge for the enclosing lock and caller.
+
+[EchoRecordSafe](EchoRecordSafe.lean) transfers the result to the window
+interpreter. The final cell satisfies the decoded refinement after every
+finite trace of successful firings on one mutex. The induction derives
+preservation for each captured request.
+[EchoRecordSchedule](EchoRecordSchedule.lean) also proves that the only
+firing outcome for a valid cell under those bounds is publication of
+the checked value. It derives the unlock transition and the caller's
+resumption from the same execution evidence. The local scheduler rule
+still requires the driver's cell interpretation and resume behavior.
+The caller must be at the checked site with a valid handle mapping and
+captures. Reachability from service startup and fairness remain open.

@@ -18246,6 +18246,22 @@ vector calls, ten direct exclusive loans, one byte entry and eight
 refusals. Other layouts, projected vector loans, general static progress
 and allocation of shared objects remain open.
 
+#### Echo callback preservation and scheduler outcome
+
+```sh
+python3 -B formal/lean/audit/S1/echo_record.py --work /tmp/s1-echo-scheduler \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --lock /tmp/s1-echo-lock/proof --consumer /tmp/s1-consumer/proof
+```
+
+The [extended replay](../formal/lean/audit/S1/real_goals.md#echo-callback-execution-and-unlock)
+audited 451 theorem declarations. All 256 additional callback executions
+and three wrapper and site controls passed. At depth two with at least
+26 steps and 26 units of fuel the callback always preserves a valid
+counter. The proof derives the scheduler's unique publication outcome
+and unlock. The first open tasks include establishing the handle mapping
+and capture conditions from service entry and covering arbitrary closures.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

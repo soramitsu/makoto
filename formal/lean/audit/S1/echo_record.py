@@ -11,7 +11,8 @@ import real_goals as real
 
 MODULES = """EchoRecordBase EchoRecordShape EchoRecordData EchoRecordOps EchoRecordCounter
 EchoRecordRun EchoRecordLogic EchoRecordRule EchoRecordTable StatsCounterSpec StatsCounterLoan
-StatsCounterAssertion StatsCounterGenerate StatsCounterRule""".split()
+StatsCounterAssertion StatsCounterGenerate StatsCounterRule
+EchoRecordDrive EchoRecordFrame EchoRecordReturn EchoRecordCall EchoRecordSafe EchoRecordSchedule""".split()
 
 
 def read_modules(names):
@@ -22,12 +23,12 @@ def replay(tree, lock, consumer):
     sources = data_package.sources()
     sources.update(gate.sources(["Stacks"]))
     sources.update(read_modules("""
-        EchoLock EchoLockTasks EchoLockCore EchoLockTrace StatsRefinement StatsRefinementTerms
+        EchoLock EchoLockTasks EchoLockCore EchoLockContext EchoLockReplay EchoLockTrace StatsRefinement StatsRefinementTerms
         StatsConstructor StatsConstructorLogic StatsConstructorChecked StatsConstructorRun
         StatsConstructorVerdict StatsConstructorBridge StatsConstructorStack StatsConstructorPackage
         StatsConsumerBind""".split()))
     modules = read_modules(MODULES)
-    used = cert.machine.closure(sources | modules, ["EchoRecordTable"])
+    used = cert.machine.closure(sources | modules, ["EchoRecordTable", "EchoRecordSchedule"])
     real.require(modules.keys() <= used.keys(), "detached counter module")
     prior = {n: v for n, v in used.items() if n not in modules}
     cert.machine.load_dependencies(tree, [lock.resolve(), consumer.resolve()], prior)
@@ -54,7 +55,9 @@ def main():
     tree.mkdir()
     replay(tree, args.lock, args.consumer)
     result = cert.machine.execute(tree, ["--run", real.HERE / "EchoRecordProbe.lean", path])
-    real.require(result == ["echo: 3 closed bodies, 4 exclusive updates, 10 body, 9 table and 4 execution or byte refusals OK"],
+    real.require(result == [
+        "echo: 256 bounded callback executions, 3 wrapper and site refusals OK",
+        "echo: 3 closed bodies, 4 exclusive updates, 10 body, 9 table and 4 execution or byte refusals OK"],
                  f"unexpected counter observer result {result!r}")
     print(*result, sep="\n")
 
