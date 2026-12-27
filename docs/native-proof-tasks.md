@@ -19619,6 +19619,21 @@ the checked integer postcondition after allocation. Deriving general
 source clauses, finding bounds for arbitrary Core and proving agreement
 with the production generator remain open.
 
+#### Completing a scheduled pair of source calls
+
+```sh
+python3 -B "$audit/host_task_source.py" --jobs 4 --work /tmp/s1-task-source \
+  --proof /tmp/s1-heap-bounds --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED"
+```
+
+[The scheduler completion audit](../formal/lean/audit/S1/real_goals.md#completing-a-scheduled-pair-of-source-calls)
+checked 612 declarations. The allocation example passed 120 runs
+across two spawn outcomes, independent grants, three orders and
+five fuel pairs. The reviewed Gate replay passed 50 exact limits and
+36 schedules and rejected six blocked or invalid transitions.
+The continuation proof covers this independent pair driver. Shared
+worlds, arbitrary task programs and production correspondence remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

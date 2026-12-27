@@ -2763,3 +2763,27 @@ The pool starts with valid permissions and a live parent at the fork.
 The trace uses the worker's proved stream to represent its network
 activity. It stops before detach and shutdown. This does not establish
 fairness or every concurrent execution of the service.
+
+## Completing a scheduled pair of source calls
+
+[The call rule](HostTaskSource.lean) applies to two entries of the
+same checked program. Each gets its own input, world and allocation
+stock. A completed call delivers its original postcondition, a
+nondecreasing allocation cursor and distinct owners. A refused spawn
+omits the worker. A grant suspends the parent at join if necessary.
+An input with a smaller budget can report a limit.
+
+[The completion theorem](HostTaskCompletion.lean) converts each
+permitted transition of this driver into a scheduling decision.
+After any list of supplied decisions there exists an executable
+continuation that exits. The prefix's completed transitions plus
+the length of the continuation are bounded by the sum of the two
+fuel allowances plus ten. Disabled decisions count zero. The proof
+gives the source postconditions without a limit outcome for two
+terminating functions with sufficient resources. It also covers the
+released Gate driver with its own result predicates.
+
+This is an existence result after any finite prefix. A stream that
+always selects blocked or absent tasks can still make no progress.
+The driver forks independent calls. It does not implement the full
+shared service runtime.
