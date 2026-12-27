@@ -18372,6 +18372,24 @@ rule handles host replies, while the executable checker refuses a
 reached host operation. Shared owners, tasks and general contract
 translation remain open. Ordinary Windows coverage is unchanged.
 
+#### Transfer of Echo shared handles to the service worker
+
+```sh
+python3 -B formal/lean/audit/S1/echo_shared.py --work /tmp/s1-echo-shared \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --lock /tmp/s1-echo-lock/proof --checked /tmp/s1-package
+```
+
+The [shared handle replay](../formal/lean/audit/S1/real_goals.md#echo-shared-handles-and-worker-launch)
+audited 198 theorem declarations on the reviewed Echo archive. It
+matched four shared primitive records, checked 12 allocation paths
+and three repeated launches, and rejected 30 controls. The theorems
+cover every allocation stream in the two extracted sequences, both
+scheduler spawn outcomes and lookup of the worker mutex at the lock
+site. The proof takes initial cell identities and retained loop slots
+as inputs. Whole-loop progress, general shared lifetime and arbitrary
+task generation are open. Ordinary package counts remain unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -759,3 +759,43 @@ steps for legal inputs satisfying its precondition. The archive probes
 check the premises of these theorems. The package theorem still takes
 legal inputs and contract meanings as parameters. Generating the
 ordinary finite Ukehi questions for general host code remains open.
+
+
+## Echo shared handles and worker launch
+
+```sh
+python3 -B formal/lean/audit/S1/echo_shared.py --work /tmp/s1-echo-shared \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --lock /tmp/s1-echo-lock/proof --checked /tmp/s1-package
+```
+
+[The extractor](EchoSharedCore.lean) checks the canonical declaration
+bytes for both shared allocations and both clone operations. It
+reads the setup and spawn sequences in main, including the failed
+allocation arms, the success bindings, the copied and moved operands,
+the closure and the forwarding call to serve_connection. It also
+checks the lock site against the existing service rule.
+
+[The interpreter](EchoSharedRun.lean) tracks just the shared slots.
+The cell identities at the mutex and atomic constructors are inputs.
+Allocation uses the heap oracle. Failure of the first allocation
+consumes one decision. Failure of the second consumes two and drops
+the first reference. Both paths return status 2 with no live shared
+slot. On success the parent holds the mutex in slot 12 and the atomic
+in slot 17. The launch sequence consumes no allocation decision. It
+leaves both parent handles available and passes copies in slots 1
+and 2 of the worker.
+
+[The scheduler rule](SharedCells.lean) allows a child to receive
+exactly a subset of the parent's shared cell rights. Neither party
+can consume the cell. A successful spawn adds the new worker right
+to the parent. A failed spawn creates no worker. [The lock proof](EchoSharedTask.lean)
+uses the worker slot and the current contents of the matching cell,
+given a positive mutex identity and two legal counter inputs.
+
+The replay audited 198 theorem declarations, including the scheduler
+rights library. It checked 12 allocation paths, three repeated launches
+and 30 controls. This is a projection of two instruction sequences.
+The connecting loop must preserve the parent references. General
+scheduling, destruction of the last reference and implementation
+correspondence remain open.
