@@ -33,7 +33,23 @@ def account(rows, compared, proofs, *, complete=False):
              "direct": r["id"] in direct} for r in rows]
 
 
+def comparison_mode(report, name, compared):
+    """Retain the supplying comparison's mode only for the same observed rows."""
+    if report is None or "host_questions" not in report:
+        return None
+    mode = report["host_questions"]
+    real.require(type(mode) is bool and report.get("declarations") is True,
+                 "invalid comparison mode")
+    supplied = report["packages"][name]
+    for field in ("core", "matched_ids", "declaration_ids", "refused", "accepted"):
+        real.require(supplied[field] == compared[field], f"{name}: stale comparison {field}")
+    return mode
+
+
 def audit(args):
+    source = args.inputs.resolve().parent / "report.json"
+    report = real.read(source) if source.is_file() else None
+    mode = None
     inventory = {}
     compiler = None
     total = gaps = direct = 0
@@ -54,6 +70,7 @@ def audit(args):
         compiler = build
         original = real.read(args.inputs / (name + ".json.lean-observation"))
         comparison = real.compare(name, raw, observed, original, declarations=True)
+        mode = comparison_mode(report, name, comparison)
         if name in ("gate", "files"):
             legacy = argparse.Namespace(**vars(run))
             legacy.work = folder / "proof"
@@ -79,9 +96,10 @@ def audit(args):
         inventory[name] = dict(core=doc["core"], base=doc["base"], questions=rows,
                                refused=comparison["refused"], accepted=comparison["accepted"])
         print(f"{name} covered {missing} generator omissions in {len(ids)} direct proofs.", flush=True)
-    output = dict(compiler=compiler, packages=inventory)
+    output = dict(compiler=compiler, host_questions=mode, packages=inventory)
     (args.work / "coverage.json").write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
-    print(f"General comparison {total-gaps}/{total}. Direct proofs {direct}/{total}, "
+    label = {True: "Host", False: "Ordinary", None: "Supplied"}[mode]
+    print(f"{label} comparison {total-gaps}/{total}. Direct proofs {direct}/{total}, "
           f"covering {gaps} generator omissions.")
 
 

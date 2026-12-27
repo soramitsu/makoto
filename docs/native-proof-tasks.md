@@ -18725,8 +18725,10 @@ Gate has 8, Files 16, Echo 233, Crypto 43 and TLS 119. The added proofs
 cover 165 statements, including 40 Echo examples, the decimal recurrence,
 the overlapping shift and the line scanner. Each ordered ID and goal hash
 agrees with the earlier 254-proof inventory. The modules passed
-`leanchecker` and the theorem dependency audit. The controls rejected
-469 edits across the five packages.
+`leanchecker` and the theorem dependency audit. The controls passed
+469 rejection checks across the five packages, including repeated
+context changes. The report records the supplied comparison mode
+when it is available and checks it against the observed rows.
 
 The comparison and the proof inventories are checked independently.
 A missing direct proof fails even when the comparison matched the row.

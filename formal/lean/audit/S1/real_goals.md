@@ -440,10 +440,18 @@ The general column shows the ordinary comparison. Using the
 [host extension](#generating-questions-for-host-calls) instead gives
 419 matches and zero direct-only questions on the same inputs. The
 direct column proves the original propositions in the published
-context. Each question must have a direct proof in either run. The audit records both flags for each ID and goal digest in
+context. Each question must have a direct proof in either run.
+
+The audit records both flags for each ID and goal digest in
 `coverage.json`, along with every refused body, including those with no
-questions. Duplicate, missing and additional IDs fail the check.
-The runs refused 19 Gate, 25 Files, 251 Echo, 49 Crypto and 125 TLS changes.
+questions. The `general` flag describes the supplied comparison. The
+top-level `host_questions` flag identifies its mode after checking the
+Core, matched IDs, refused bodies and static verdict against the report.
+Missing or older reports without a mode give `null`. Duplicate, missing
+and additional IDs fail the check.
+
+The runs passed 19 Gate, 25 Files, 251 Echo, 49 Crypto and 125 TLS
+rejection checks. Separate proof modules repeat some context checks.
 
 [The value proofs](windows_values.py) cover six Gate statements and
 159 Echo statements, including 40 Echo package examples. For each

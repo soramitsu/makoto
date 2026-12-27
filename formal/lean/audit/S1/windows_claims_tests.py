@@ -22,6 +22,21 @@ class Accounting(unittest.TestCase):
         self.assertTrue(all(row["direct"] for row in rows))
         self.assertEqual([row["general"] for row in rows], [True, True, False])
 
+    def test_mode_is_separate_from_proof_coverage(self):
+        row = dict(self.compared, core="core", refused={}, accepted=False)
+        report = dict(packages={"echo": row}, declarations=True)
+        self.assertIsNone(claims.comparison_mode(None, "echo", row))
+        self.assertIsNone(claims.comparison_mode(report, "echo", row))
+        for mode in (False, True):
+            observed = dict(report, host_questions=mode)
+            self.assertIs(claims.comparison_mode(observed, "echo", row), mode)
+            for changed in (dict(row, core="other"), dict(row, matched_ids=["read"]),
+                            dict(row, declaration_ids=[]), dict(row, accepted=True)):
+                with self.assertRaisesRegex(ValueError, "stale comparison"):
+                    claims.comparison_mode(observed, "echo", changed)
+        with self.assertRaisesRegex(ValueError, "invalid comparison mode"):
+            claims.comparison_mode(dict(report, host_questions=1), "echo", row)
+
     def test_missing_or_replaced(self):
         for ids in ([], ["example"], ["write"], ["read", "write"]):
             with self.subTest(ids=ids), self.assertRaises(ValueError):
