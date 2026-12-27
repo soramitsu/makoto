@@ -24,19 +24,20 @@ theorem head {stmt : Stmt} (pos : machine.rest x = stmt :: code) :
     simp only [Option.map_some,Option.some.injEq,Prod.mk.injEq] at eq
     exact ⟨next,by rw [eq.1],eq.2⟩
 
-theorem run
+theorem measured
     (decl : Calls.declared p f = true) (standing : Calls.Stands p f s.host.calls.live)
     (live : StaticSite.Frame p f (Calls.viewsOf f) st s.host.calls)
     (long : Calls.Sized p f (Calls.sizes args) s.host.calls.live.store)
     (sync : Calls.Synced b c s.host.calls) (alone : c.saved = [])
     (top : c.live.stack = [.block x]) (pos : machine.rest x = code)
     (ok : scan p f st code = some cost) (time : c.ticks+cost ≤ b.steps)
-    (depth : 2 ≤ b.depth) (enough : cost ≤ fuel) (stock : fuel ≤ s.stock.length)
+    (depth : cost ≠ code.length → 2 ≤ b.depth) (enough : cost ≤ fuel) (stock : fuel ≤ s.stock.length)
     (oracle : Oracle) :
     ∃ out, drive machine (HostReserve.engine obs oracle) p f b fuel c s = .success out ∧
       out.state.ticks = c.ticks + cost ∧ out.history.length = cost ∧
       out.memory.next + 1 = s.next + code.length ∧
       out.memory.host.world = s.host.world ∧ out.memory.host.tape = s.host.tape ∧
+      Static.Has p false f.ret out.value ∧
       StaticFlow.Origin.lengths ⟨f,args⟩ p out.memory.host.calls := by
   induction code generalizing x c s st cost fuel with
   | nil => simp [scan] at ok
@@ -65,16 +66,24 @@ theorem run
         change HostBox.ordinary _ (Machine.perform p ⟨_,s.host.world,s.host.tape⟩ (.Return arg)) = _
         rw [ret]
         rfl
+      have resultType : Static.Has p false f.ret v := by
+        simp only [Calls.finish,Machine.put,standing.fn,Bool.and_eq_true] at final
+        exact Static.fitsHas final.2.1
       cases fuel with
       | zero => omega
       | succ n =>
-        exact ⟨_,lastStep top found time alone returns shape final f n,rfl,rfl,rfl,rfl,rfl,lengths⟩
+        exact ⟨_,lastStep top found time alone returns shape final f n,rfl,rfl,rfl,rfl,rfl,resultType,lengths⟩
     · simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Prod.exists,Option.pure_def,
         Option.some.injEq] at ok
       obtain ⟨u,k,edgeOk,n,following,rfl⟩ := ok
       have positive : 0 < k := by
         rcases edgeCases edgeOk with ⟨_,rfl⟩ | ⟨_,_,_,_,_,_,rfl⟩ <;> decide
-      have room : c.saved.length+1 < b.depth := by rw [alone]; exact depth
+      have bound := costs following
+      rw [List.length_cons] at depth
+      have room : k = 3 → c.saved.length+1 < b.depth := by
+        rw [alone]
+        intro h
+        exact depth (by omega)
       obtain ⟨t,out,draw,costBound,fixed,frame,resume⟩ := continueAt live
         (Calls.declaredParts decl).2.1 standing sync (by omega) top found edgeOk (by omega) room
           oracle (fuel-k)
@@ -84,16 +93,35 @@ theorem run
       have aligned : Calls.Synced b d m.host.calls := ⟨sync.1,sync.2.1,sync.2.2.1,sync.2.2.2⟩
       have later : d.ticks+n ≤ b.steps := by change c.ticks+k+n ≤ b.steps; omega
       have supply : fuel-k ≤ m.stock.length := by change fuel-k ≤ t.stock.length; omega
-      obtain ⟨answer,result,ticks,hist,used,world,tape,lengths⟩ :=
-        ih active frame (long.fixed fixed) aligned alone rfl after following later (by omega) supply
+      obtain ⟨answer,result,ticks,hist,used,world,tape,resultType,lengths⟩ :=
+        ih active frame (long.fixed fixed) aligned alone rfl after following later
+          (fun _ => depth (by omega)) (by omega) supply
       obtain ⟨part,choices,len,run⟩ := resume answer result
       rw [Nat.add_sub_of_le (show k ≤ fuel by omega)] at run
-      refine ⟨_,run,?_,?_,?_,world,tape,lengths⟩
+      refine ⟨_,run,?_,?_,?_,world,tape,resultType,lengths⟩
       · change answer.state.ticks = c.ticks+(k+n)
         exact ticks.trans (Nat.add_assoc _ _ _)
       · simp only [List.length_append,len,hist]
       · change answer.memory.next+1 = s.next+(rest.length+1)
         change answer.memory.next+1 = t.next+rest.length at used
         omega
+
+theorem run
+    (decl : Calls.declared p f = true) (standing : Calls.Stands p f s.host.calls.live)
+    (live : StaticSite.Frame p f (Calls.viewsOf f) st s.host.calls)
+    (long : Calls.Sized p f (Calls.sizes args) s.host.calls.live.store)
+    (sync : Calls.Synced b c s.host.calls) (alone : c.saved = [])
+    (top : c.live.stack = [.block x]) (pos : machine.rest x = code)
+    (ok : scan p f st code = some cost) (time : c.ticks+cost ≤ b.steps)
+    (depth : 2 ≤ b.depth) (enough : cost ≤ fuel) (stock : fuel ≤ s.stock.length)
+    (oracle : Oracle) :
+    ∃ out, drive machine (HostReserve.engine obs oracle) p f b fuel c s = .success out ∧
+      out.state.ticks = c.ticks + cost ∧ out.history.length = cost ∧
+      out.memory.next + 1 = s.next + code.length ∧
+      out.memory.host.world = s.host.world ∧ out.memory.host.tape = s.host.tape ∧
+      StaticFlow.Origin.lengths ⟨f,args⟩ p out.memory.host.calls := by
+  obtain ⟨out,ok,ticks,hist,draw,world,tape,_,long⟩ :=
+    measured decl standing live long sync alone top pos ok time (fun _ => depth) enough stock oracle
+  exact ⟨out,ok,ticks,hist,draw,world,tape,long⟩
 
 end Makoto.S1.HostReserve.StaticBox.Series

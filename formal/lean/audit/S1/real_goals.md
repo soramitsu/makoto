@@ -2680,3 +2680,35 @@ store to the argument checker.
 This separate table covers one frame. General shared projections,
 transfer between frames and concurrent ownership still need a proof
 in the combined machine.
+
+## Package checks for boxes and vectors
+
+[The step comparison](HostHeapStepBudget.lean) applies to every
+full engine. At fixed depth a shorter allowance either stops at a
+limit or gives the identical outcome, including its histories.
+[One sufficient step budget](HostHeapLarger.lean) that guarantees
+return therefore gives safety below it and a required return at and
+above it. The fuel cutoff handles the different lengths of initial
+stock. A safety check that permits exhaustion cannot by itself
+establish a sufficient bound.
+
+[The box package check](HostHeapSeriesPackage.lean) covers all
+executable functions. Direct allocations need depth one. A helper
+call requires depth two. [At depth one](HostHeapShallow.lean) the
+first such call stops at a limit after executing the direct prefix.
+[The vector extension](HostHeapVecPackage.lean) allows functions to
+use the box check or track a fresh local vector, including moves,
+repeated fallible reservations and whole-local drops. The proof
+starts at ordinary argument admissibility and derives the storage
+invariant from creation. It tracks at most one such vector at a time.
+The two automatic byte checks require empty source contracts on
+executable bodies. The separate table theorems allow source clauses
+with a proof for all typed results and admissible final slice lengths.
+
+[External vector arguments](HostHeapVecArguments.lean) require
+additional checks on names and capacity, including nested values.
+[The two-instruction reserve proof](HostHeapVecConditions.lean)
+establishes the actual bit, elements, capacity, backing name,
+retired owners, cursor and unchanged world for either answer.
+The fixture has no explicit source postcondition. The stronger
+contract is proved separately.

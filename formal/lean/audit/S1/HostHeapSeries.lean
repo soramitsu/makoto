@@ -52,6 +52,28 @@ theorem edgeCases (ok : edge p f st op = some (u,cost)) :
   cases selected
   exact .inr ⟨_,_,_,rfl,quiet,done,rfl⟩
 
+theorem costs {code : Block} (ok : scan p f st code = some cost) : code.length ≤ cost := by
+  induction code generalizing st cost with
+  | nil => exact Nat.zero_le _
+  | cons stmt rest ih =>
+    rw [scan] at ok
+    split at ok
+    · rename_i empty
+      simp only [List.isEmpty_iff] at empty
+      rw [empty]
+      unfold finish at ok
+      split at ok <;> try contradiction
+      simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+        Option.some.injEq] at ok
+      obtain ⟨_,_,_,_,rfl⟩ := ok
+      exact Nat.le_refl _
+    · simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Prod.exists,Option.pure_def,
+        Option.some.injEq] at ok
+      obtain ⟨_,k,step,n,next,rfl⟩ := ok
+      have bound := ih next
+      rw [List.length_cons]
+      rcases edgeCases step with ⟨_,rfl⟩ | ⟨_,_,_,_,_,_,rfl⟩ <;> omega
+
 abbrev AnswerAt (obs : Obs) := Answer Window (Memory obs) Full.Value
 
 theorem continueAt
@@ -61,7 +83,7 @@ theorem continueAt
     (top : c.live.stack = [.block x])
     (found : machine.fetch x = some (⟨op,site,loc⟩,next))
     (ok : edge p f st op = some (u,cost))
-    (time : c.ticks+cost ≤ b.steps) (depth : c.saved.length+1 < b.depth)
+    (time : c.ticks+cost ≤ b.steps) (depth : cost = 3 → c.saved.length+1 < b.depth)
     (oracle : Oracle) (n : Nat) :
     ∃ t out, t.next = s.next+1 ∧ s.stock.length ≤ t.stock.length+1 ∧
       Calls.Fixed p f s.host.calls.live.store out ∧
@@ -73,7 +95,7 @@ theorem continueAt
           .success {result with history := hist ++ result.history,choices := choices ++ result.choices} := by
   rcases edgeCases ok with ⟨helper,rfl⟩ | ⟨l,i,o,rfl,quiet,alloc,rfl⟩
   · obtain ⟨child,up,t,out,_,_,run,answer,fixed,frame⟩ :=
-      driveCall live closed standing synced stock top found helper time depth oracle f n
+      driveCall live closed standing synced stock top found helper time (depth rfl) oracle f n
     refine ⟨t,out,answer.1,BoxOracle.enough answer,fixed,frame,?_⟩
     intro result rest
     refine ⟨[entered s child up,commit (entered s child up) t,returned s t out],[{},{},{}],rfl,?_⟩

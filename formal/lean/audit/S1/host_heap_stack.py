@@ -8,22 +8,43 @@ import host_reserve
 import real_goals as real
 
 machine = host_reserve.machine
-ROOTS = ["HostHeapCallWhole", "HostHeapVecFresh", "HostFlowBytes", "HostHeapSeriesWhole"]
+ROOTS = ["HostHeapCallWhole", "HostHeapVecFresh", "HostFlowBytes",
+         "HostHeapSeriesPackage", "HostHeapVecConditions", "HostHeapVecPackage", "HostHeapLarger"]
 TARGETS = {
     "HostLive.StaticFlow": ("initialized", "preparedFrame", "entered", "declaredReturn", "returnStep", "fromSelection"),
     "HostReserve.StaticBox": (
         "progress", "roundTrip", "tailChecked", "checked", "nextOp", "driveCall",
         "lastStep", "finishTail", "total", "certified",
     ),
-    "HostReserve.StaticBox.Series": ("continueAt", "run", "total", "certified"),
+    "HostReserve.StaticBox.Series": (
+        "costs", "continueAt", "run", "measured", "shallow", "total", "certified", "generate",
+        "goals", "certifiedTable", "fromBytes",
+    ),
+    "Raw.Full.StepBudget": ("available", "same", "compare"),
+    "HostReserve.VC.Bound": ("restrict", "below", "cover", "increase", "above", "sufficient"),
     "HostReserve.Stack": ("proceed", "nested"),
-    "HostReserve.StaticVec": ("progress", "storageKept", "driveReserve", "buildStep", "moveStep", "driveFresh"),
+    "HostReserve.StaticVec.Line": (
+        "edgeCases", "dropStep", "continueAt", "run", "generated", "cover", "goals", "table", "fromBytes",
+    ),
+    "HostReserve.StaticVec": (
+        "progress", "storageKept", "driveReserve", "buildStep", "moveStep", "driveFresh",
+        "projection", "vectorAt", "reserveEvery", "external",
+        "generate", "returns", "verified", "precise", "original", "fromBytes",
+    ),
 }
 PROBES = (
     ("HostHeap", "heapchecks", "HostHeapStaticProbe",
      "heap static 6->5 caller+callee 5 inputs 20 paths 12 mutations depth+stock 20 byte runs 60 limits"),
     ("HostHeapChain", "callchain", "HostHeapSeriesProbe",
      "Series, 80 paths, 160 complete runs, 240 short budgets and 9 edits refused"),
+    ("HostHeapChain", "callchain", "HostHeapSeriesPackageProbe",
+     "Chain package, 4 bodies, 288 budget checks, 12 edits and 2 byte changes rejected"),
+    ("HostReserve", "mixedreserve", "HostHeapVecExternalProbe",
+     "External vectors, 10 reserve returns, 2 nested projections, 7 invalid inputs rejected"),
+    ("HostHeapVecPackage", "vchain", "HostHeapVecPackageProbe",
+     "Vector package, 4 bodies, 8 returns, 16 resource cutoffs, 5 rejected mutations"),
+    ("HostReserve", "mixedreserve", "HostHeapVecConditionsProbe",
+     "Vector contract, 32 budget combinations, 2 incorrect posts and 4 entry controls rejected"),
     ("HostReserve", "mixedreserve", "HostHeapStaticVecProbe",
      "Static reserve, 10 exclusive calls and returns, 10 stock limits, 8 edits rejected"),
     ("HostReserve", "mixedreserve", "HostHeapVecFreshProbe",
@@ -40,7 +61,7 @@ def check(args):
     prior = machine.closure(sources, [
         "HostReturnValue", "HostStackReturn", "HostStackCall", "HostFlowBranch", "HostStackConsole",
         "HostFlowAssign", "HostStackFixed", "HostFlowSelection", "HostFlowDrive", "DataBytes",
-        "HostFlowState", "DataStaticRun", "HostReserveRun", "HostRandomReady",
+        "HostHeapContracts", "HostFlowState", "DataStaticRun", "HostReserveRun", "HostRandomReady",
     ])
     machine.load_dependencies(tree, [args.proof.resolve()], prior)
     pending = {key: text for key, text in sources.items() if key not in prior}

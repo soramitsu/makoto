@@ -19556,7 +19556,7 @@ python3 -B "$audit/host_heap_stack.py" --jobs 3 --work /tmp/s1-heap-stack \
 ```
 
 [The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
-audited 273 declarations. The compiled `nest` and `wrap` case exercised
+audited 447 declarations. The compiled `nest` and `wrap` case exercised
 all four answer pairs at five signed inputs. It matched 20 sequences of
 effects and 20 complete byte runs, rejected 12 static edits, 60
 short budgets, shallow entry and missing identity stock. The vector
@@ -19570,9 +19570,14 @@ retirements, unused stock and allocation cursor in 160 byte runs across
 80 input and answer combinations. It rejected 240 short budgets and
 nine edits. The proof generalizes to straight-line blocks of any length
 with direct box operations and calls to checked two-statement helpers.
-External vectors still need a capacity and storage invariant. Arbitrary
-bodies, general task progress and correspondence with the production
-rules remain open.
+[The package checks](../formal/lean/audit/S1/real_goals.md#package-checks-for-boxes-and-vectors)
+covered four chain bodies across 288 budget cases. They rejected 12
+body edits and two byte changes. Four vector package bodies gave
+eight returns and 16 cutoffs, with five mutations rejected. External
+vectors gave ten returns and two nested projections. The probe
+rejected seven invalid inputs, checked 32 budget combinations and
+rejected two wrong posts and four entry controls. Arbitrary bodies,
+multiple live vector roots and production correspondence remain open.
 
 #### Shared allocation and the last alias
 
