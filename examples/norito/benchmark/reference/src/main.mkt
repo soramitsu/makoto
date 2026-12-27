@@ -1,0 +1,372 @@
+// Recompute the reference identity from a live Git checkout and library.
+// The host supplies file names with their original Git byte spellings.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::fs::read;
+use std::path::join;
+use std::sha256::hex;
+
+fn argument(i: usize) -> Option<Vec<u8>>
+    uses env, alloc
+{
+    let mut arg = [0u8; 8192];
+    let n = os_arg(i, &mut arg);
+    if n <= 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &arg[0..n as usize]);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}
+
+fn load(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, io, alloc
+{
+    match read(&path, 1073741824) {
+        Ok(data) => Some(data),
+        Err(_) => {
+            eprint_bytes(b"cannot read Rust reference input ");
+            eprint_bytes(&path);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+fn digit(c: u8) -> u8 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    16
+}
+
+fn digest_field(s: &[u8]) -> bool {
+    if s.len() != 64 {
+        return false;
+    }
+    for i in 0usize..s.len() {
+        if digit(s[i]) >= 16 {
+            return false;
+        }
+    }
+    true
+}
+
+fn before(data: &[u8], left: usize, right: usize) -> bool {
+    let mut a = left;
+    let mut b = right;
+    while a < data.len() && b < data.len()
+        decreases data.len() - a
+    {
+        if data[a] != data[b] {
+            return data[a] < data[b];
+        }
+        if data[a] == 0 {
+            break;
+        }
+        a += 1;
+        b += 1;
+    }
+    false
+}
+
+// Git lists tracked and untracked paths separately. Merge them in raw
+// byte order before hashing, retaining whitespace and embedded newlines.
+fn ordered(paths: &[u8]) -> Option<Vec<usize>>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    let mut pos = 0usize;
+    while pos < paths.len()
+        decreases paths.len() - pos
+    {
+        let end = find(&paths, b"\x00", pos);
+        if end <= pos || end >= paths.len() {
+            return None;
+        }
+        let mut i = order.len();
+        let ok = vec_try_reserve(&mut order, 1);
+        if !ok {
+            return None;
+        }
+        vec_push(&mut order, pos);
+        while i > 0
+            decreases i
+        {
+            if i >= order.len() {
+                return None;
+            }
+            let earlier = order[i - 1];
+            if !before(&paths, pos, earlier) {
+                break;
+            }
+            order[i] = earlier;
+            i -= 1;
+        }
+        if i >= order.len() {
+            return None;
+        }
+        order[i] = pos;
+        pos = end + 1;
+    }
+    Some(order)
+}
+
+fn sources(root: &[u8], paths: &[u8]) -> Option<[u8; 64]>
+    uses alloc, fs, io
+{
+    let order = ordered(&paths)?;
+    let mut identity: Vec<u8> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() {
+            return None;
+        }
+        let start = order[i];
+        let end = find(&paths, b"\x00", start);
+        if start >= end || end >= paths.len() {
+            return None;
+        }
+        let file = match join(&root, &paths[start..end]) {
+            Ok(f) => f,
+            Err(_) => {
+                return None;
+            },
+        };
+        let bytes = load(&file)?;
+        let hash = hex(&bytes);
+        let mut raw = [0u8; 32];
+        for j in 0usize..32 {
+            let a = digit(hash[2 * j]);
+            let b = digit(hash[2 * j + 1]);
+            if a > 15 || b > 15 {
+                return None;
+            }
+            raw[j] = a * 16 + b;
+        }
+        let name = append(&mut identity, &paths[start..end + 1]);
+        let content = append(&mut identity, &raw);
+        if !name || !content {
+            return None;
+        }
+    }
+    Some(hex(&identity))
+}
+
+struct Log {
+    revision: usize,
+    source: usize,
+    archive: usize,
+    compiler: usize,
+    last: usize,
+}
+
+fn starts(line: &[u8], tag: &[u8]) -> bool {
+    tag.len() <= line.len() && equal(&line[0..tag.len()], &tag)
+}
+
+fn rustc(version: &[u8]) -> bool {
+    let space = find(&version, b" ", 0);
+    if space == 0
+        || space >= version.len()
+        || version.len() - space < 4
+        || version[space + 1] != 40
+        || version[version.len() - 1] != 41 {
+        return false;
+    }
+    for i in 0usize..space {
+        if version[i] <= 32 {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse(log: &[u8]) -> Option<Log> {
+    let mut revision = 0usize;
+    let mut source = 0usize;
+    let mut archive = 0usize;
+    let mut compiler = 0usize;
+    let mut last = 0usize;
+    let marker = b"; crates/norito source SHA-256 ";
+    let lib = b"Rust Norito rlib SHA-256 ";
+    let mut pos = 0usize;
+    while pos < log.len()
+        decreases log.len() - pos
+    {
+        let next = find(&log, b"\n", pos);
+        if next < pos || next > log.len() {
+            return None;
+        }
+        let n = if next > pos && log[next - 1] == 13 { next - 1 } else { next };
+        if n < pos || n > log.len() {
+            return None;
+        }
+        if starts(&log[pos..n], b"Iroha ") {
+            if revision != 0 || n - pos < 6 {
+                return None;
+            }
+            revision = pos + 6;
+            let sep = find(&log, &marker, revision);
+            if sep >= log.len() || sep < revision || sep - revision < 40 || sep - revision > 64 {
+                return None;
+            }
+            for j in revision..sep {
+                if digit(log[j]) >= 16 {
+                    return None;
+                }
+            }
+            source = sep + marker.len();
+            if source > n || !digest_field(&log[source..n]) {
+                return None;
+            }
+        } else if starts(&log[pos..n], &lib) {
+            if archive != 0 || lib.len() > n - pos {
+                return None;
+            }
+            archive = pos + lib.len();
+            if !digest_field(&log[archive..n]) {
+                return None;
+            }
+        } else if starts(&log[pos..n], b"rustc ") {
+            if compiler != 0 || n - pos < 6 {
+                return None;
+            }
+            compiler = pos + 6;
+            last = n;
+            if !rustc(&log[compiler..last]) {
+                return None;
+            }
+        }
+        if next == log.len() {
+            break;
+        }
+        pos = next + 1;
+    }
+    if revision == 0 || source == 0 || archive == 0 || compiler == 0 {
+        return None;
+    }
+    Some(Log {
+        revision: revision,
+        source: source,
+        archive: archive,
+        compiler: compiler,
+        last: last,
+    })
+}
+
+fn quote(data: &[u8])
+    uses io
+{
+    for i in 0usize..data.len() {
+        if data[i] == 34 || data[i] == 92 {
+            print_str("\\");
+        }
+        if data[i] == 9 {
+            print_str("\\t");
+        } else {
+            print_bytes(&data[i..i + 1]);
+        }
+    }
+}
+
+fn check(log: &[u8], revision: &[u8], source: &[u8], file: &[u8]) -> Option<()>
+    uses io, fs, alloc
+{
+    let info = match parse(&log) {
+        Some(row) => row,
+        None => {
+            eprint_bytes(
+                b"expected one Rust compiler, revision, source digest and rlib digest in the original build log\n",
+            );
+            return None;
+        },
+    };
+    if find(&log, b"Rust crate sources changed during the build", 0) < log.len() {
+        eprint_bytes(b"Rust source tree changed during the benchmark build\n");
+        return None;
+    }
+    let r = info.revision;
+    let s = info.source;
+    let a = info.archive;
+    let begin = info.compiler;
+    let end = info.last;
+    let sep = find(&log, b";", r);
+    if sep < r
+        || sep > log.len()
+        || s > log.len()
+        || log.len() - s < 64
+        || a > log.len()
+        || log.len() - a < 64
+        || begin > end
+        || end > log.len() {
+        return None;
+    }
+    if !equal(&log[r..sep], &revision) || !equal(&log[s..s + 64], &source) {
+        eprint_bytes(
+            b"benchmark Rust revision or crates/norito sources differ from the supplied checkout\n",
+        );
+        return None;
+    }
+    let rlib = load(&file)?;
+    if !starts(&rlib, b"!<arch>\n") {
+        eprint_bytes(b"expected a compiled Rust library archive\n");
+        return None;
+    }
+    let hash = hex(&rlib);
+    if !equal(&log[a..a + 64], &hash) {
+        eprint_bytes(b"benchmark Rust rlib differs from the supplied archive\n");
+        return None;
+    }
+    print_str("{\"iroha_revision\":\"");
+    print_bytes(&revision);
+    print_str("\",\"crates_norito_sha256\":\"");
+    print_bytes(&source);
+    print_str("\",\"rlib_sha256\":\"");
+    print_bytes(&hash);
+    print_str("\",\"rustc\":\"");
+    quote(&log[begin..end]);
+    print_str("\"}");
+    println();
+    Some(())
+}
+
+fn run() -> Option<()>
+    uses io, env, fs, alloc
+{
+    let root = argument(1)?;
+    let names = argument(2)?;
+    let paths = load(&names)?;
+    let sha = sources(&root, &paths)?;
+    let mut extra = [0u8; 1];
+    let mode = os_arg(3, &mut extra);
+    if mode == -2 {
+        print_bytes(&sha);
+        println();
+        return Some(());
+    }
+    let path = argument(3)?;
+    let log = load(&path)?;
+    let revision = argument(4)?;
+    let archive = argument(5)?;
+    let trailing = os_arg(6, &mut extra);
+    if trailing != -2 {
+        return None;
+    }
+    check(&log, &revision, &sha, &archive)
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    match run() {
+        Some(_) => 0,
+        None => 1,
+    }
+}

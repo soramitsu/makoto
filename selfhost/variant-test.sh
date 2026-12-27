@@ -112,6 +112,25 @@ do
     check "$bad" 1 "$prefix$fields$bad}" ''
 done
 
+# Real unprepared sparse envelope from makoto_seed.evidence/47e27e0e...a17a.
+# This checks the canonical standalone wire shape only.
+base=sha256:a6242f36b3e8a8e68ce08a9f9cdda45afc24d74603c09bf532ec8163272ef094
+goal=sha256:4e62f107864571685e144288c0c8e7773c6acfe445b54c4fbbe06799504c4574
+id='scan::infer#s65.postcondition.1'
+prefix=$(printf '{"base":"%s","goal":"%s","id":"%s",' "$base" "$goal" "$id")
+fields='"profile":"makoto-linear/4","translation":"sparse","weights":'
+check sparse-leaf 2 "$prefix${fields}[[1]]}" '[[1]]'
+check sparse-branches 2 "$prefix${fields}[[1,0],[0,2]]}" '[[1,0],[0,2]]'
+for weights in '[]' '[[]]' '[[0]]' '[[01]]' '[[1],[]]' '[[1],[0]]' '[[1],[ 1]]' '[[9223372036854775808]]'; do
+    check sparse-invalid 2 "$prefix$fields$weights}" ''
+done
+for extra in '"prepared":true,' '"prepared":false,' '"steps":[],' '"components":[],'; do
+    check sparse-extra 2 "$prefix$extra${fields}[[1]]}" ''
+done
+check sparse-rebound 2 "$prefix${fields}[[1]]}" '' "$base" "$goal" "${id}x"
+check sparse-direct 3 "$prefix${fields}[[1]]}" ''
+check sparse-contextual 0 "$prefix${fields}[[1]]}" ''
+
 # Actual frames envelope from the const-enabled compiler release.
 base=sha256:3899ab2720ce9f96f5b3818ed2e82d4e15758cd07abd3c23a7344e10138f0eb0
 goal=sha256:269158b08a21c3ee207eda41c9a79f96f2926c16e4183cf5c3089adf5f7536ec
@@ -133,7 +152,7 @@ do
     check "$rule" 2 "${prefix}\"$rule\",\"weights\":[[1],[0,1,0]]}" '[[1],[0,1,0]]'
     check "$rule-empty" 2 "${prefix}\"$rule\",\"weights\":[]}" ''
 done
-for bad in direct contextual pruned tree unknown components cases control
+for bad in direct contextual pruned tree unknown components cases case_components control
 do
     check "$bad" 2 "${prefix}\"$bad\",\"weights\":[[1]]}" ''
 done
@@ -163,6 +182,13 @@ check long-trailing 2 "$case_prefix$long} " ''
 check long-wrong-open 2 "$case_prefix(${long#?}}" ''
 check cases-missing 2 "${case_prefix}[[1],[1],[1]]}" ''
 check cases-tail 2 "$case_prefix${parts%?},[1,0]]}" ''
+# symbols::result_type emits one direct matrix and a bounds leaf.
+split="$head"'"components":["direct","bounds"],'"$binding$profile"'"case_components","weights":'
+check split 2 "$split"'[[1,0],[0,1],[1]]}' '[[1,0],[0,1],[1]]'
+check split-missing 2 "$split"'[[1]]}' ''
+check split-order 2 "$split"'[[1],[1,0]]}' ''
+check split-zero 2 "$split"'[[0,0],[1]]}' ''
+check split-trailing 2 "$split"'[[1],[1]]} ' ''
 components='["bounds","arithmetic_classes"]'
 multi="${head}\"components\":$components,$binding${profile}\"components\",\"weights\":"
 sparse=$(printf %s "$multi" | sed 's/"bounds"/"sparse"/')
@@ -269,6 +295,16 @@ do
     changed=$(printf '%s' "$split" | sed "s/67/$bad/")
     check premise-index 2 "$tree_head${changed}[[1],[1],[1]]}" ''
 done
+# The native tree selector permits a thin leaf. Only its ordinary
+# matrix shape is checked. Every other sibling remains mandatory.
+thin_tree='"steps":["intro",{"premise":981},{"by":"abstract"},{"by":"thin"},{"by":"bounds"}],"translation":"tree","weights":'
+check thin-tree 2 "$tree_head${thin_tree}[[1,2],[2,1,0],[1]]}" '[[1,2],[2,1,0],[1]]'
+check thin-short 2 "$tree_head${thin_tree}[[1,2],[1]]}" ''
+check thin-wide 2 "$tree_head${thin_tree}[[1,2],[$wide],[1]]}" ''
+check thin-zero 2 "$tree_head${thin_tree}[[1,2],[0,0],[1]]}" ''
+check thin-last 2 "$tree_head${thin_tree}[[1,2],[2,1,0],[1,1]]}" ''
+check thin-bad 2 "$tree_head$(printf '%s' "$thin_tree" | sed 's/"thin"/"Thin"/')[[1,2],[1],[1]]}" ''
+check thin-outside-tree 2 "${tree_head}\"translation\":\"thin\",\"weights\":[[1]]}" ''
 # Nested binary premise trees carry leaves in preorder. Rebind both
 # selector indices and branch arrays to exercise the wire reader.
 nested='"steps":[{"premise":1},{"by":"bounds"},{"premise":65535},{"by":"frames"},{"by":"congruence"}],"translation":"tree","weights":'

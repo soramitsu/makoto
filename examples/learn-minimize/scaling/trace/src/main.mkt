@@ -1,0 +1,2260 @@
+// The recorder sends a little-endian header with the solver, evaluation count,
+// COCO charges, duration and optimum. Each raw binary64 value is followed by
+// elapsed nanoseconds. The final matrix has one row of Q48 inputs per call.
+// Only the objective and proposal fields participate in untimed comparisons.
+mod display;
+mod probes;
+use display::integer;
+use display::decimal;
+use display::rounded;
+use display::rounded_ratio;
+use probes::low;
+use probes::high;
+use probes::peak;
+use probes::stats;
+use probes::signal;
+use probes::value;
+use probes::under;
+use probes::span;
+use probes::choose;
+use probes::ORIGIN;
+use probes::HALF;
+use probes::NEAR;
+use probes::LAST;
+use probes::BLEND;
+
+use std::binary64::add;
+use std::binary64::sub;
+use std::binary64::div;
+use std::binary64::mul;
+use std::binary64::from_u64;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::float_parse::parse;
+use std::float_parse::ratio;
+use std::fs::read;
+use std::csv::field;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+const GRID: u64 = 281474976710655;
+const SIGN: u64 = 0x8000000000000000;
+const INF: u64 = 0x7ff0000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+
+fn file(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    match read(&path, 536870912) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn optional(x: u64)
+    uses io
+{
+    if x != 0 {
+        print_uint(x);
+    }
+}
+
+fn cell(x: u64)
+    uses io
+{
+    print_uint(x);
+    print_str(",");
+}
+
+fn finite(bits: u64) -> bool {
+    (bits & 0x7fffffffffffffff) < INF
+}
+
+fn less(a: u64, b: u64) -> bool {
+    if (a | b) & 0x7fffffffffffffff == 0 {
+        return false;
+    }
+    if a >= SIGN { a > b } else { b < SIGN && a < b }
+}
+
+fn signed(data: &[u8]) -> Option<i128> {
+    if data.len() == 0 {
+        return None;
+    }
+    if data[0] == 45 {
+        let n = parse_u64(&data[1..data.len()])?;
+        return Some(-(n as i128));
+    }
+    Some(parse_u64(&data)? as i128)
+}
+
+fn selected(data: &[u8]) -> Option<u64>
+    uses io
+{
+    let header = b"instance,midpoint,initial,spread,probe,peak,joint,early_min,early_max,recent_min,recent_max";
+    let mut p = header.len();
+    if p >= data.len() || !equal(&data[0..p], &header) {
+        return None;
+    }
+    if data[p] == 13 {
+        p += 1;
+    }
+    if p >= data.len() || data[p] != 10 {
+        return None;
+    }
+    p += 1;
+    let mut ids = [0u64; 10000];
+    let mut n = 0usize;
+    for i in 10001usize..20001 {
+        let mut s = [0i128; 10];
+        for j in 0usize..11 {
+            let f = field(&data, p)?;
+            if f.last != (j == 10) || f.start > f.end || f.end > data.len() {
+                return None;
+            }
+            let x = signed(&data[f.start..f.end])?;
+            if j == 0 {
+                if x != i as i128 {
+                    return None;
+                }
+            } else {
+                s[j - 1] = x;
+            }
+            p = f.next;
+        }
+        if signal(&s) {
+            if n >= 10000 {
+                return None;
+            }
+            ids[n] = i as u64;
+            n += 1;
+        }
+    }
+    if p != data.len() || n > 10000 {
+        return None;
+    }
+    for i in 0usize..n {
+        if i != 0 {
+            print_str(" ");
+        }
+        print_uint(ids[i]);
+    }
+    println();
+    Some(n as u64)
+}
+
+fn corner(data: &[u8], start: u64, count: u64) -> Option<u64>
+    uses io
+{
+    if start < 10001
+        || start > 20000
+        || count == 0
+        || count > 10000
+        || start + count > 20001
+        || data.len() != count as usize * 1024 {
+        return None;
+    }
+    let mut y = [0i64; 4096];
+    for i in 0usize..count as usize {
+        if i >= 10000 {
+            return None;
+        }
+        for j in 0usize..128 {
+            y[j] = integer(load64(&data, i * 1024 + j * 8), 48)?;
+        }
+        let s = stats(&y);
+        print_uint(start + i as u64);
+        for j in 0usize..10 {
+            print_str(",");
+            if s[j] < -9223372036854775807 || s[j] > 9223372036854775807 {
+                return None;
+            }
+            print_int(s[j] as i64);
+        }
+        print_str("\r\n");
+    }
+    Some(count)
+}
+// Each archived run is indexed by the problem and solver, not its position
+// in a worker's output. Non-timing fields are checked against fresh observations.
+struct Row {
+    d: usize,
+    f: u64,
+    id: u64,
+    seed: u64,
+    cap: usize,
+    calls: usize,
+    initial: u64,
+    opt: u64,
+    best: u64,
+    gaps: [u64; 5],
+    hits: [u64; 3],
+    better: u64,
+    side: usize,
+    repeat: u64,
+    next: usize,
+}
+
+fn record(data: &[u8], start: usize) -> Option<Row> {
+    let mut p = start;
+    let mut x = [0u64; 26];
+    let mut ok = false;
+    for k in 0usize..26 {
+        let cell = field(&data, p)?;
+        if cell.start > cell.end || cell.end > data.len() {
+            return None;
+        }
+        let a = cell.start;
+        let b = cell.end;
+        if k == 4 {
+            if !equal(&data[a..b], b"Makoto") {
+                return None;
+            }
+        } else if k == 22 {
+            if equal(&data[a..b], b"previous") {
+                x[k] = 1;
+            } else if equal(&data[a..b], b"current") {
+                x[k] = 2;
+            } else {
+                return None;
+            }
+        } else if (k >= 7 && k <= 9) || (k >= 11 && k <= 15) {
+            x[k] = parse(&data[a..b])?;
+        } else if k <= 6 || k == 16 || k == 18 || k == 20 || k >= 23 {
+            if a != b {
+                x[k] = parse_u64(&data[a..b])?;
+            }
+        }
+        p = cell.next;
+        if cell.last {
+            ok = k == 21 || k == 23 || k == 25;
+            break;
+        }
+    }
+    if !ok
+        || p <= start
+        || p > data.len()
+        || x[0] == 0
+        || x[0] > 640
+        || x[1] == 0
+        || x[1] > 24
+        || x[2] == 0
+        || x[2] > 100000
+        || x[5] < 1024
+        || x[5] > 4096
+        || x[6] != x[5]
+        || x[3] != x[0] * 100000 + x[1] * 100 + x[2] {
+        return None;
+    }
+    Some(Row {
+        d: x[0] as usize,
+        f: x[1],
+        id: x[2],
+        seed: x[3],
+        cap: x[5] as usize,
+        calls: x[6] as usize,
+        initial: x[7],
+        opt: x[8],
+        best: x[9],
+        gaps: [x[11], x[12], x[13], x[14], x[15]],
+        hits: [x[16], x[18], x[20]],
+        better: x[24],
+        side: x[22] as usize,
+        repeat: x[23],
+        next: p,
+    })
+}
+
+fn next_line(data: &[u8], pos: usize) -> usize {
+    let stop = find(&data, b"\n", pos);
+    if stop >= data.len() { data.len() } else { stop + 1 }
+}
+
+fn task(d: usize, f: u64, id: u64, seed: u64, cap: usize)
+    uses io
+{
+    print_uint(d as u64);
+    print_str(" ");
+    print_uint(f);
+    print_str(" ");
+    print_uint(id);
+    print_str(" ");
+    print_uint(seed);
+    print_str(" ");
+    print_uint(cap as u64);
+    print_str(" 0\n");
+}
+
+// Both factors are bounded before converting to the packed Q48 byte offset.
+fn offset(i: usize, d: usize) -> usize
+    ensures result <= 20971520
+{
+    if i > 4096 || d > 640 {
+        return 0;
+    }
+    let bytes = i *% d *% 8;
+    if bytes > 20971520 { 0usize } else { bytes }
+}
+
+fn header(raw: &[u8], cap: usize, d: usize) -> bool {
+    if d > 640 || cap > 4096 || raw.len() != 40 + cap * 16 + offset(cap, d) {
+        return false;
+    }
+    load64(&raw, 0) == 0
+        && load64(&raw, 8) == cap as u64
+        && load64(&raw, 16) == cap as u64
+        && finite(load64(&raw, 32))
+}
+
+fn raw_value(data: &[u8], i: usize) -> u64 {
+    if i >= 4096 {
+        return INF;
+    }
+    load64(&data, 40 + i * 16)
+}
+
+fn coordinate(data: &[u8], d: usize, cap: usize, i: usize, j: usize) -> u64 {
+    if cap > 4096 || d > 640 || j >= d || i >= cap {
+        return u64::MAX;
+    }
+    load64(&data, 40 + cap * 16 + offset(i, d) + j * 8)
+}
+
+fn different(a: &[u8], b: &[u8], d: usize, cap: usize, i: usize, j: usize) -> bool {
+    if d > 640 || cap > 4096 || i >= cap || j >= cap {
+        return true;
+    }
+    let l = 40 + cap * 16 + offset(i, d);
+    let r = 40 + cap * 16 + offset(j, d);
+    if l + d * 8 > a.len() || r + d * 8 > b.len() {
+        return true;
+    }
+    !equal(&a[l..l + d * 8], &b[r..r + d * 8])
+}
+
+// Match NumPy minimum.accumulate and the benchmark's binary64 division.
+fn progress(
+    data: &[u8],
+    stride: usize,
+    cap: usize,
+    opt: u64,
+    gaps: &mut [u64; 4096],
+    hits: &mut [u64; 3],
+) -> Option<u64> {
+    if cap == 0 || cap > 4096 || (stride != 8 && stride != 16) || data.len() < stride * cap {
+        return None;
+    }
+    let mut best = load64(&data, 0);
+    if !finite(best) || !finite(opt) || !less(opt, best) {
+        return None;
+    }
+    let denom = sub(best, opt)?;
+    let targets = [0x3fe0000000000000u64, 0x3fb999999999999a, 0x3f847ae147ae147b];
+    let mut gap = ONE;
+    for i in 0usize..cap {
+        if i >= 4096 || stride > 16 {
+            return None;
+        }
+        let v = load64(&data, i * stride);
+        if !finite(v) {
+            return None;
+        }
+        if !less(best, v) {
+            best = v;
+            gap = div(sub(best, opt)?, denom)?;
+        }
+        gaps[i] = gap;
+        for j in 0usize..3 {
+            if hits[j] == 0 && !less(targets[j], gap) {
+                hits[j] = (i + 1) as u64;
+            }
+        }
+    }
+    Some(best)
+}
+
+fn verify(row: &Row, data: &[u8], stride: usize, gaps: &mut [u64; 4096]) -> bool {
+    let mut hits = [0u64; 3];
+    let ans = progress(&data, stride, row.cap, row.opt, &mut gaps, &mut hits);
+    let best = match ans {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    if load64(&data, 0) != row.initial || best != row.best || row.cap != row.calls {
+        return false;
+    }
+    let checkpoints = [63usize, 127, 255, 511, 1023];
+    for k in 0usize..5 {
+        let i = checkpoints[k];
+        if i >= 4096 || gaps[i] != row.gaps[k] {
+            return false;
+        }
+    }
+    for k in 0usize..3 {
+        if hits[k] != row.hits[k] {
+            return false;
+        }
+    }
+    true
+}
+
+fn replay(row: &Row, raw: &[u8], gaps: &mut [u64; 4096]) -> bool {
+    if !header(&raw, row.cap, row.d) || load64(&raw, 32) != row.opt || raw.len() < 40 {
+        return false;
+    }
+    verify(&row, &raw[40..raw.len()], 16, &mut gaps)
+}
+
+// A changed first pass is repeated with the full cap. Both the raw values
+// and all 269 input vectors must survive the replay byte for byte.
+fn prefix(short: &[u8], long: &[u8]) -> bool {
+    if !header(&short, 269, 640) || !header(&long, 2048, 640) {
+        return false;
+    }
+    for i in 0usize..269 {
+        if raw_value(&short, i) != raw_value(&long, i) {
+            return false;
+        }
+    }
+    let start = 40usize + 16 * 269;
+    let next = 40usize + 16 * 2048;
+    let size = 269usize * 640 * 8;
+    if short.len() != start + size || long.len() < next + size {
+        return false;
+    }
+    equal(&short[start..start + size], &long[next..next + size])
+}
+
+fn score_screen(gaps: &[u64; 4096], hits: &[u64; 3], cap: usize) -> bool
+    uses io
+{
+    if cap == 0 || cap > 4096 {
+        return false;
+    }
+    for j in 0usize..3 {
+        print_str(",");
+        optional(hits[j]);
+    }
+    print_str(",");
+    decimal(gaps[cap - 1])
+}
+
+fn screen(id: u64, cap: usize) -> Option<u64>
+    uses io, fs, alloc
+{
+    if cap != 269 && cap != 2048 {
+        return None;
+    }
+    let a = file(b"previous")?;
+    let b = file(b"current")?;
+    if !header(&a, cap, 640) || !header(&b, cap, 640) || a.len() < 40 || b.len() < 40 {
+        return None;
+    }
+    let opt = load64(&a, 32);
+    if opt != load64(&b, 32) || raw_value(&a, 0) != raw_value(&b, 0) {
+        return None;
+    }
+    let mut before = [0u64; 4096];
+    let mut new = [0u64; 4096];
+    let mut u = [0u64; 3];
+    let mut v = [0u64; 3];
+    let p = progress(&a[40..a.len()], 16, cap, opt, &mut before, &mut u);
+    let prior = p?;
+    let v0 = progress(&b[40..b.len()], 16, cap, opt, &mut new, &mut v);
+    let final_value = v0?;
+    let mut first = 0usize;
+    let mut better = 0u64;
+    let mut worse = 0u64;
+    let mut prev = raw_value(&a, 0);
+    let mut curr = raw_value(&b, 0);
+    for i in 0usize..cap {
+        if i >= 2048 {
+            return None;
+        }
+        if first == 0 && different(&a, &b, 640, cap, i, i) {
+            first = i + 1;
+        }
+        let x = raw_value(&a, i);
+        let y = raw_value(&b, i);
+        if less(x, prev) {
+            prev = x;
+        }
+        if less(y, curr) {
+            curr = y;
+        }
+        if less(curr, prev) {
+            better = better +% 1;
+        }
+        if less(prev, curr) {
+            worse = worse +% 1;
+        }
+    }
+    if prev != prior || curr != final_value {
+        return None;
+    }
+    if first != 0 && first != 268 && first != 269 {
+        return None;
+    }
+    if cap == 269 && first != 0 {
+        return Some(0);
+    }
+    if cap == 2048 {
+        let a0 = file(b"previous.short")?;
+        let b0 = file(b"current.short")?;
+        if first == 0 || !prefix(&a0, &a) || !prefix(&b0, &b) {
+            return None;
+        }
+    }
+    cell(id);
+    cell(cap as u64);
+    optional(first as u64);
+    print_str(",");
+    cell(better);
+    print_uint(worse);
+    let ok = score_screen(&before, &u, cap);
+    let ok2 = score_screen(&new, &v, cap);
+    if !ok || !ok2 {
+        return None;
+    }
+    println();
+    Some(first as u64)
+}
+
+fn screen_plan(first: u64, count: u64, cap: u64) -> Option<u64>
+    uses io
+{
+    if first > 20000 || count > 10000 || cap > 2048 {
+        return None;
+    }
+    for i in 0usize..count as usize {
+        if i >= 10000 {
+            return None;
+        }
+        let id = first + i as u64;
+        task(640, 16, id, 64001600 + id, cap as usize);
+    }
+    Some(count)
+}
+
+// Feed only the old path its measured inputs. The Rust bridge stops before
+// assigning any measured cost to a different point on the new path.
+fn word(n: u64)
+    uses io
+{
+    let mut bytes = [0u8; 8];
+    for i in 0usize..8 {
+        bytes[i] = (n >> (i as u32 * 8)) as% u8;
+    }
+    print_bytes(&bytes);
+}
+
+fn cached(d: usize, id: u64, cap: usize) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    let mut path: Vec<u8> = vec_new();
+    let a = append(&mut path, b"cache/");
+    let b = append_decimal(&mut path, d as u64);
+    let c = append(&mut path, b"_");
+    let e = append_decimal(&mut path, id);
+    let g = append(&mut path, b".npy");
+    if !(a && b && c && e && g) || cap > 4096 {
+        return None;
+    }
+    let raw = file(&path)?;
+    if raw.len() < 10 || !equal(&raw[0..6], b"\x93NUMPY") || raw[7] != 0 {
+        return None;
+    }
+    let mut start = 10usize;
+    let mut len = (raw[8] as usize) + (raw[9] as usize) * 256;
+    if raw[6] == 2 || raw[6] == 3 {
+        if raw.len() < 12 {
+            return None;
+        }
+        start = 12;
+        len += (raw[10] as usize) * 65536 + (raw[11] as usize) * 16777216;
+    } else if raw[6] != 1 {
+        return None;
+    }
+    if len > 65536 || start > 12 || start + len + cap * 8 != raw.len() {
+        return None;
+    }
+    let end = start + len;
+    if end < start || end > raw.len() {
+        return None;
+    }
+    let mut shape: Vec<u8> = vec_new();
+    let ok1 = append(&mut shape, b"'shape': (");
+    let ok2 = append_decimal(&mut shape, cap as u64);
+    let ok3 = append(&mut shape, b",)");
+    if !ok1
+        || !ok2
+        || !ok3
+        || find(&raw[start..end], b"'descr': '<f8'", 0) >= len
+        || find(&raw[start..end], &shape, 0) >= len {
+        return None;
+    }
+    Some(raw)
+}
+
+fn emit_trace(row: &Row, data: &[u8]) -> bool
+    uses io
+{
+    let mut gaps = [0u64; 4096];
+    let valid = verify(&row, &data, 8, &mut gaps);
+    if !valid {
+        return false;
+    }
+    word(row.d as u64);
+    print_bytes(&data);
+    true
+}
+
+fn path_jobs(rows: &[u8], values: &[u8], changes: &[u8], mode: u64) -> Option<u64>
+    uses io, fs, alloc
+{
+    let mut p = next_line(&rows, 0);
+    let mut q = 0usize;
+    let mut r = 0usize;
+    let mut n = 0u64;
+    if mode == 8 {
+        print_str("d,instance,budget,trace_sha256,first_change\n");
+    }
+    while p < rows.len()
+        decreases rows.len() - p
+    {
+        let row = record(&rows, p)?;
+        if row.next <= p
+            || row.next > rows.len()
+            || (row.d != 320 && row.d != 640)
+            || row.f != 16
+            || row.cap != row.d * 16 / 5
+            || row.cap > 2048 {
+            return None;
+        }
+        let len = row.cap * 8;
+        if mode == 5 {
+            task(row.d, row.f, row.id, row.seed, row.cap);
+        } else if mode == 7 {
+            let bytes = cached(row.d, row.id, row.cap)?;
+            if len > bytes.len() {
+                return None;
+            }
+            let ok = emit_trace(&row, &bytes[bytes.len() - len..bytes.len()]);
+            if !ok {
+                return None;
+            }
+        } else {
+            if mode == 8 {
+                if q > values.len() || values.len() - q < 8 || load64(&values, q) != row.d as u64 {
+                    return None;
+                }
+                q += 8;
+            }
+            if q > values.len() || values.len() - q < len {
+                return None;
+            }
+            if mode == 6 {
+                let ok = emit_trace(&row, &values[q..q + len]);
+                if !ok {
+                    return None;
+                }
+            } else if mode == 8 {
+                let stop = find(&changes, b"\n", r);
+                if stop <= r || stop >= changes.len() {
+                    return None;
+                }
+                let change = parse_u64(&changes[r..stop])?;
+                if change > row.cap as u64 {
+                    return None;
+                }
+                r = stop + 1;
+                let digest = hex(&values[q..q + len]);
+                cell(row.d as u64);
+                cell(row.id);
+                cell(row.cap as u64);
+                print_bytes(&digest);
+                print_str(",");
+                print_uint(change);
+                println();
+            } else {
+                return None;
+            }
+            q += len;
+        }
+        n = n +% 1;
+        p = row.next;
+    }
+    if n == 0 {
+        return None;
+    }
+    if mode == 8 {
+        if r != changes.len()
+            || q > values.len()
+            || values.len() - q != 8
+            || load64(&values, q) != 0 {
+            return None;
+        }
+    } else {
+        if q != values.len() {
+            return None;
+        }
+        if mode == 6 || mode == 7 {
+            word(0);
+        }
+    }
+    Some(n)
+}
+
+fn distance(d: usize, scale: u64, decay: usize) -> Option<u64> {
+    if d == 0 || d > 640 || scale > 100 || decay > 65536 {
+        return None;
+    }
+    let width = ratio(scale as u128, 1000);
+    let divisor = add(ONE, ratio(decay as u128, d as u128))?;
+    let step = integer(mul(from_u64(GRID), div(width, divisor)?)?, 0)?;
+    if step < 1 || step > 281474976710655 {
+        return None;
+    }
+    Some(step as u64)
+}
+
+fn balanced(
+    raw: &[u8],
+    d: usize,
+    cap: usize,
+    start: usize,
+    origin: usize,
+    winner: usize,
+    kind: usize,
+    step: u64,
+    split: bool,
+    strict: bool,
+) -> bool {
+    if d == 0
+        || d > 640
+        || cap > 4096
+        || start == 0
+        || start >= cap
+        || start + 16 > cap
+        || step > GRID
+        || step == 0 {
+        return false;
+    }
+    for j in 0usize..d {
+        let x = coordinate(&raw, d, cap, origin, j);
+        let y = coordinate(&raw, d, cap, winner, j);
+        let z = coordinate(&raw, d, cap, start - 1, j);
+        if x > GRID || y > GRID || z > GRID {
+            return false;
+        }
+        let mut c = y;
+        if kind == ORIGIN {
+            c = x;
+        }
+        if kind == HALF {
+            c = (x + y) / 2;
+        }
+        if kind == NEAR {
+            c = ((x + y) / 2 + y) / 2;
+        }
+        if kind == LAST {
+            c = z;
+        }
+        if kind == BLEND {
+            c = (y + z) / 2;
+        }
+        if c > GRID {
+            return false;
+        }
+        if strict && (c < step || c + step > GRID) {
+            return false;
+        }
+        let lo = if c < step { 0u64 } else { c - step };
+        let hi = if c + step > GRID { GRID } else { c + step };
+        let mut plus = 0usize;
+        for k in 0usize..16 {
+            let skip = if split && k >= 13 { 1usize } else { 0usize };
+            let v = coordinate(&raw, d, cap, start + k + skip, j);
+            if v == hi {
+                plus = plus +% 1;
+            } else if v != lo {
+                return false;
+            }
+        }
+        if plus != 8 {
+            return false;
+        }
+    }
+    true
+}
+
+fn best_index(raw: &[u8], n: usize) -> usize {
+    let mut best = 0usize;
+    if n == 0 || n > 4096 {
+        return 4096;
+    }
+    for i in 1usize..n {
+        if less(raw_value(&raw, i), raw_value(&raw, best)) {
+            best = i;
+        }
+    }
+    best
+}
+
+fn scores(raw: &[u8], cap: usize, out: &mut [i64; 4096]) -> bool {
+    if cap > 4096 {
+        return false;
+    }
+    for i in 0usize..cap {
+        let x = match integer(raw_value(&raw, i), 48) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        out[i] = x;
+    }
+    true
+}
+
+fn inspect(study: &[u8], raw: &[u8], d: usize, id: u64, cap: usize, changed: usize) -> Option<u64>
+    uses io
+{
+    if changed < 64 || changed >= cap || cap > 4096 || (d != 320 && d != 640) {
+        return None;
+    }
+    let mut n = changed;
+    if equal(&study, b"range14") {
+        if n == 528 {
+            n = 256;
+        }
+        if n == 400 {
+            n = 384;
+        }
+    }
+    if n < 64 || n >= cap {
+        return None;
+    }
+    let wide = equal(&study, b"wide");
+    let mut winner = best_index(&raw, n);
+    if wide && id != 440 && id != 472 && id != 476 {
+        winner = best_index(&raw, 384);
+    }
+    let same = !different(&raw, &raw, d, cap, n - 1, winner);
+    let mut y = [0i64; 4096];
+    let ok = scores(&raw, n, &mut y);
+    if !ok {
+        return None;
+    }
+    let probe = choose(&study, d, id, n, &y, winner, same)?;
+    if probe.steps > 4096 {
+        return None;
+    }
+    let step = distance(d, probe.scale, 68 * probe.steps)?;
+    let split = n == 114 && (equal(&study, b"trough7") || equal(&study, b"bend8"));
+    if !balanced(&raw, d, cap, n, 0, winner, probe.center, step, split, wide) {
+        // The continuation study tests the nearer midpoint if the first
+        // 384-call delayed start is not centered halfway to the winner.
+        if n != 384
+            || !equal(&study, b"continuation")
+            || !balanced(&raw, d, cap, n, 0, winner, NEAR, step, false, false) {
+            return None;
+        }
+    }
+    Some(step)
+}
+
+fn expected_change(paths: &[u8], d: usize, id: u64) -> Option<u64> {
+    let mut p = next_line(&paths, 0);
+    while p < paths.len()
+        decreases paths.len() - p
+    {
+        let a = field(&paths, p)?;
+        let b = field(&paths, a.next)?;
+        let c = field(&paths, b.next)?;
+        let hash = field(&paths, c.next)?;
+        let change = field(&paths, hash.next)?;
+        if a.last
+            || b.last
+            || c.last
+            || hash.last
+            || !change.last
+            || change.next <= p
+            || change.next > paths.len() {
+            return None;
+        }
+        let dim = parse_u64(&paths[a.start..a.end])?;
+        let instance = parse_u64(&paths[b.start..b.end])?;
+        if dim == d as u64 && instance == id {
+            return parse_u64(&paths[change.start..change.end]);
+        }
+        p = change.next;
+    }
+    None
+}
+
+fn same_case(a: &Row, b: &Row) -> bool {
+    a.d == b.d
+        && a.f == b.f
+        && a.id == b.id
+        && a.seed == b.seed
+        && a.cap == b.cap
+        && a.opt == b.opt
+        && a.initial == b.initial
+}
+
+fn pairs(rows: &[u8]) -> Option<u64>
+    uses io
+{
+    let mut p = next_line(&rows, 0);
+    let mut count = 0u64;
+    while p < rows.len()
+        decreases rows.len() - p
+    {
+        let a = record(&rows, p)?;
+        let b = record(&rows, a.next)?;
+        if !same_case(&a, &b)
+            || a.side != 1
+            || b.side != 2
+            || a.f != 16
+            || b.next <= p
+            || b.next > rows.len() {
+            return None;
+        }
+        print_uint(p as u64);
+        print_str(" ");
+        task(a.d, a.f, a.id, a.seed, a.cap);
+        p = b.next;
+        count = count +% 1;
+    }
+    if count == 0 { None } else { Some(count) }
+}
+
+struct Comparison {
+    first: usize,
+    last: usize,
+    gain: usize,
+    better: u64,
+    worse: u64,
+}
+
+fn compare(
+    a: &[u8],
+    b: &[u8],
+    d: usize,
+    cap: usize,
+    x: &[u64; 4096],
+    y: &[u64; 4096],
+    raw: bool,
+) -> Comparison {
+    let mut first = cap;
+    let mut last = 0usize;
+    let mut gain = cap;
+    let mut better = 0u64;
+    let mut worse = 0u64;
+    let mut prior = INF;
+    let mut current = INF;
+    for i in 0usize..cap {
+        if i >= 4096 {
+            break;
+        }
+        if different(&a, &b, d, cap, i, i) {
+            if first == cap {
+                first = i;
+            }
+            last = i;
+        }
+        if raw {
+            let u = raw_value(&a, i);
+            let v = raw_value(&b, i);
+            if less(u, prior) {
+                prior = u;
+            }
+            if less(v, current) {
+                current = v;
+            }
+        } else {
+            prior = x[i];
+            current = y[i];
+        }
+        if less(current, prior) {
+            if gain == cap {
+                gain = i;
+            }
+            better = better +% 1;
+        }
+        if less(prior, current) {
+            worse = worse +% 1;
+        }
+    }
+    Comparison { first: first, last: last, gain: gain, better: better, worse: worse }
+}
+
+fn changes(study: &[u8], rows: &[u8], pos: usize) -> Option<u64>
+    uses io, fs, alloc
+{
+    let a = record(&rows, pos)?;
+    let b = record(&rows, a.next)?;
+    if !same_case(&a, &b) || a.side != 1 || b.side != 2 {
+        return None;
+    }
+    let x = file(b"before")?;
+    let y = file(b"after")?;
+    let mut u = [0u64; 4096];
+    let mut v = [0u64; 4096];
+    let ok = replay(&a, &x, &mut u);
+    let ok2 = replay(&b, &y, &mut v);
+    if !ok || !ok2 {
+        return None;
+    }
+    let wide = equal(&study, b"wide");
+    let c = compare(&x, &y, a.d, a.cap, &u, &v, !wide);
+    if c.first >= a.cap || c.gain >= a.cap || c.worse != 0 || c.better != b.better {
+        return None;
+    }
+    if equal(&study, b"reconsider")
+        || equal(&study, b"range14")
+        || equal(&study, b"horizon5")
+        || equal(&study, b"trough7")
+        || equal(&study, b"bend8")
+        || equal(&study, b"ridge6") {
+        let paths = file(b"paths")?;
+        if expected_change(&paths, a.d, a.id)? != c.first as u64 +% 1 {
+            return None;
+        }
+    }
+    let checked = inspect(&study, &y, a.d, a.id, a.cap, c.first)?;
+    if wide {
+        print_uint(a.id);
+        print_str(" first changed proposal ");
+    } else {
+        print_uint(a.d as u64);
+        print_str(" ");
+        print_uint(a.id);
+        print_str(" first change ");
+    }
+    print_uint(c.first as u64 +% 1);
+    print_str(" first improvement ");
+    print_uint(c.gain as u64 +% 1);
+    print_str(" better ");
+    print_uint(c.better);
+    println();
+    Some(checked)
+}
+
+fn pending(rows: &[u8], plan: bool) -> Option<u64>
+    uses io, fs, alloc
+{
+    let mut p = next_line(&rows, 0);
+    while p < rows.len()
+        decreases rows.len() - p
+    {
+        let a = record(&rows, p)?;
+        if a.d != 640
+            || a.f != 16
+            || a.id != 2347
+            || a.cap != 4096
+            || a.next <= p
+            || a.next > rows.len() {
+            return None;
+        }
+        if a.side == 1 {
+            if plan {
+                task(a.d, a.f, a.id, a.seed, a.cap);
+                return Some(a.id);
+            }
+            let raw = file(b"before")?;
+            let mut gaps = [0u64; 4096];
+            let mut y = [0i64; 4096];
+            let ok = replay(&a, &raw, &mut gaps);
+            let q = scores(&raw, 4096, &mut y);
+            if !ok || !q {
+                return None;
+            }
+            let height = peak(&y);
+            if height <= 0 || height > 18446744073709551615 {
+                return None;
+            }
+            print_str("2347 range / peak through 64 and 256 ");
+            let ends = [64usize, 256];
+            for j in 0usize..2 {
+                let width = span(&y, 13, ends[j]);
+                if width < 0 || width > 18446744073709551615 {
+                    return None;
+                }
+                let shown = rounded(ratio(width as u128, height as u128), 3, false);
+                if !shown {
+                    return None;
+                }
+                print_str(" ");
+            }
+            print_str("records on 14–256 [");
+            let mut last = 0usize;
+            let mut best = low(&y, 0, 13);
+            for i in 13usize..4096 {
+                let v = value(&y, i);
+                if v < best {
+                    if i < 256 {
+                        if last != 0 {
+                            print_str(", ");
+                        }
+                        print_uint((i + 1) as u64);
+                    }
+                    best = v;
+                    last = i + 1;
+                }
+            }
+            if last == 0 {
+                return None;
+            }
+            print_str("] last record ");
+            print_uint(last as u64);
+            println();
+            return Some(a.id);
+        }
+        p = a.next;
+    }
+    None
+}
+
+// Standalone diagnoses use the archived baseline, not a sample of currently
+// difficult cases. Sort selected jobs by seed (d, function, instance).
+fn locate(left: &[u8], start: usize, right: &[u8], wanted: usize) -> Option<usize> {
+    let stop = find(&left, b",Makoto,", start);
+    if stop <= start || stop > left.len() || left.len() - stop < 8 {
+        return None;
+    }
+    let mut pos = next_line(&right, 0);
+    while pos < right.len()
+        decreases right.len() - pos
+    {
+        let p = find(&right, &left[start..stop + 8], pos);
+        if p < pos || p >= right.len() {
+            return None;
+        }
+        if p == 0 || right[p - 1] == 10 {
+            let row = record(&right, p)?;
+            if row.side == wanted && row.repeat <= 1 {
+                return Some(p);
+            }
+        }
+        pos = p + 1;
+    }
+    None
+}
+
+fn enqueue(jobs: &mut Vec<[usize; 4]>, entry: [usize; 4]) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut jobs, 1);
+    if !room {
+        return false;
+    }
+    let mut p = jobs.len();
+    vec_push(&mut jobs, entry);
+    while p > 0
+        decreases p
+    {
+        if p >= jobs.len() {
+            return false;
+        }
+        let before = jobs[p - 1];
+        if before[0] == entry[0] {
+            return false;
+        }
+        if before[0] < entry[0] {
+            break;
+        }
+        jobs[p] = before;
+        p -= 1;
+    }
+    if p >= jobs.len() {
+        return false;
+    }
+    jobs[p] = entry;
+    true
+}
+
+fn eligible(mode: u64, row: &Row) -> bool {
+    if mode <= 23 {
+        return row.hits[0] != 0;
+    }
+    if row.f != 16 {
+        return false;
+    }
+    if mode == 24 {
+        return (row.d == 320 || row.d == 640) && row.id >= 11 && row.id <= 15;
+    }
+    if mode == 25 {
+        return row.hits[0] == 0 || row.hits[0] > 1024;
+    }
+    if row.d != 640 {
+        return false;
+    }
+    if mode == 26 {
+        return row.id == 230 || row.id == 302;
+    }
+    if mode == 27 {
+        return row.id == 385;
+    }
+    mode == 28 && (row.id == 400 || row.id == 416)
+}
+
+fn diagnostic_jobs(mode: u64, a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<[usize; 4]>>
+    uses alloc
+{
+    let mut jobs: Vec<[usize; 4]> = vec_new();
+    let mut p = next_line(&a, 0);
+    let mut n = 0usize;
+    while p < a.len()
+        decreases a.len() - p
+    {
+        let stop = next_line(&a, p);
+        if stop <= p || stop > a.len() {
+            return None;
+        }
+        let start = p;
+        p = stop;
+        if find(&a[start..stop], b",Makoto,", 0) == stop - start {
+            continue;
+        }
+        let row = record(&a, start)?;
+        if row.side == 2 || row.repeat > 1 || !eligible(mode, &row) {
+            continue;
+        }
+        let side = if mode >= 25 { 2usize } else { 0usize };
+        let q = locate(&a, start, &b, side)?;
+        let other = record(&b, q)?;
+        if !same_case(&row, &other) {
+            return None;
+        }
+        if mode <= 23 && other.hits[0] != 0 {
+            continue;
+        }
+        n = n +% 1;
+        let mut r = 0usize;
+        if mode == 22 {
+            r = locate(&a, start, &c, 0)?;
+            let third = record(&c, r)?;
+            if !same_case(&row, &third) {
+                return None;
+            }
+            if third.hits[0] != 0 {
+                continue;
+            }
+        }
+        let ok = enqueue(&mut jobs, [row.seed as usize, start, q, r]);
+        if !ok {
+            return None;
+        }
+    }
+    if jobs.len() == 0
+        || (mode == 24 && jobs.len() != 10)
+        || (mode == 26 && jobs.len() != 2)
+        || (mode == 27 && jobs.len() != 1)
+        || (mode == 28 && jobs.len() != 2) {
+        return None;
+    }
+    Some(jobs)
+}
+
+fn segment(raw: &[u8], at: usize, row: &Row) -> usize {
+    if at > raw.len() || row.cap > 4096 || row.d > 640 {
+        return 0;
+    }
+    let len = 40 + row.cap * 16 + offset(row.cap, row.d);
+    if len > raw.len() - at {
+        return 0;
+    }
+    at + len
+}
+
+fn rounded_gap(gap: u64, places: usize, fixed: bool) -> Option<u64>
+    uses io
+{
+    let x = mul(from_u64(100), sub(ONE, gap)?)?;
+    let ok = rounded(x, places, fixed);
+    if !ok {
+        return None;
+    }
+    Some(x)
+}
+
+fn print_key(row: &Row)
+    uses io
+{
+    print_uint(row.d as u64);
+    print_str(" ");
+    print_uint(row.f);
+    print_str(" ");
+    print_uint(row.id);
+    print_str(" ");
+}
+
+fn hit(row: &Row)
+    uses io
+{
+    if row.hits[0] == 0 {
+        print_str("-");
+    } else {
+        print_uint(row.hits[0]);
+    }
+}
+
+fn insert(values: &mut Vec<u64>, x: u64) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut values, 1);
+    if !room {
+        return false;
+    }
+    let mut p = values.len();
+    vec_push(&mut values, x);
+    while p > 0
+        decreases p
+    {
+        if p >= values.len() {
+            return false;
+        }
+        let prev = values[p - 1];
+        if prev <= x {
+            break;
+        }
+        values[p] = prev;
+        p -= 1;
+    }
+    if p >= values.len() {
+        return false;
+    }
+    values[p] = x;
+    true
+}
+
+fn collect(gaps: &[u64; 4096], start: usize, gains: &mut Vec<u64>) -> bool
+    uses alloc
+{
+    if start == 0 || start > 1024 {
+        return false;
+    }
+    for j in start..1024 {
+        if less(gaps[j], gaps[j - 1]) {
+            let gain = match sub(gaps[j - 1], gaps[j]) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            let ok = insert(&mut gains, gain);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn improvements(gains: &[u64]) -> Option<u64>
+    uses io
+{
+    let n = gains.len();
+    if n == 0 || n > 1000000 {
+        return None;
+    }
+    let k = n / 2;
+    if k >= n {
+        return None;
+    }
+    let mut median = gains[k];
+    if n % 2 == 0 {
+        if k == 0 {
+            return None;
+        }
+        median = div(add(gains[k - 1], gains[k])?, from_u64(2))?;
+    }
+    print_uint(n as u64);
+    print_str(" improvements, median ");
+    let shown = rounded(mul(from_u64(100), median)?, 4, true);
+    if !shown {
+        return None;
+    }
+    print_str(" percentage points of the initial gap\n");
+    Some(median)
+}
+
+fn original(a: &[u8], b: &[u8], jobs: &[[usize; 4]], left: &[u8], right: &[u8]) -> Option<u64>
+    uses io, alloc
+{
+    let mut l = 0usize;
+    let mut r = 0usize;
+    let mut u = [0u64; 4096];
+    let mut v = [0u64; 4096];
+    let mut before: Vec<u64> = vec_new();
+    let mut after: Vec<u64> = vec_new();
+    let mut wins = [0u64; 3];
+    let mut losses = [0u64; 3];
+    let calls = [64usize, 256, 512];
+    for k in 0usize..jobs.len() {
+        let job = jobs[k];
+        let oldrow = record(&a, job[1])?;
+        let row = record(&b, job[2])?;
+        let lp = segment(&left, l, &oldrow);
+        let rp = segment(&right, r, &row);
+        if lp <= l || lp > left.len() || rp <= r || rp > right.len() || row.cap != 1024 {
+            return None;
+        }
+        let valid = replay(&oldrow, &left[l..lp], &mut u);
+        let valid2 = replay(&row, &right[r..rp], &mut v);
+        if !valid || !valid2 {
+            return None;
+        }
+        let ok = collect(&u, 3, &mut before);
+        let ok2 = collect(&v, 3, &mut after);
+        if !ok || !ok2 {
+            return None;
+        }
+        for j in 0usize..3 {
+            let at = calls[j];
+            if at < 1 || at > 4096 {
+                return None;
+            }
+            if less(u[at - 1], v[at - 1]) {
+                wins[j] = wins[j] +% 1;
+            }
+            if less(v[at - 1], u[at - 1]) {
+                losses[j] = losses[j] +% 1;
+            }
+        }
+        l = lp;
+        r = rp;
+    }
+    if l != left.len() || r != right.len() {
+        return None;
+    }
+    print_str("baseline made ");
+    let x = improvements(&before)?;
+    print_str("blocks made ");
+    let y = improvements(&after)?;
+    for j in 0usize..3 {
+        print_str("After ");
+        print_uint(calls[j] as u64);
+        print_str(" calls, baseline ahead ");
+        print_uint(wins[j]);
+        print_str(", blocks ahead ");
+        print_uint(losses[j]);
+        print_str(", tied ");
+        print_uint((jobs.len() as u64) -% wins[j] -% losses[j]);
+        println();
+    }
+    Some(jobs.len() as u64)
+}
+
+fn single_wide(raw: &[u8], d: usize, cap: usize, i: usize, prior: usize) -> bool {
+    if d > 640 {
+        return false;
+    }
+    let mut found = false;
+    for j in 0usize..d {
+        let a = coordinate(&raw, d, cap, i, j);
+        let b = coordinate(&raw, d, cap, prior, j);
+        if a != b {
+            let delta = if a > b { a - b } else { b - a };
+            if found || (delta != GRID / 3 && delta != GRID / 6) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn wide_moves(row: &Row, raw: &[u8], y: &[i64; 4096]) -> usize {
+    let d = row.d;
+    if d > 640 || row.cap > 4096 {
+        return 0;
+    }
+    let limit = 3 + 2 * d + 2 * ((d + 7) / 8 + (d + 3) / 4);
+    let mut best = i64::MAX;
+    let mut won = [false; 4096];
+    let mut count = 0usize;
+    for i in 0usize..row.cap {
+        if i >= limit || i >= 4096 {
+            break;
+        }
+        for j in 0usize..i {
+            if won[j] && single_wide(&raw, d, row.cap, i, j) {
+                count = count +% 1;
+                break;
+            }
+        }
+        if y[i] < best {
+            won[i] = true;
+            best = y[i];
+        }
+    }
+    count
+}
+
+fn adaptive(row: &Row, raw: &[u8], gaps: &[u64; 4096], walsh: bool) -> Option<u64>
+    uses io
+{
+    let mut y = [0i64; 4096];
+    let valid = scores(&raw, row.cap, &mut y);
+    if !valid || row.cap != 1024 {
+        return None;
+    }
+    let p = peak(&y);
+    let mut corner = high(&y, 1, 3) -% low(&y, 0, 3);
+    print_key(&row);
+    if walsh {
+        let initial = low(&y, 0, 3);
+        if value(&y, 0) == initial {
+            print_str("center ");
+        } else if value(&y, 1) == initial {
+            print_str("lower ");
+        } else {
+            print_str("upper ");
+        }
+        if corner == 0 {
+            corner = 1;
+        }
+        let r = rounded_ratio((row.d as i128) *% p, corner, 2, true)?;
+        let last = best_index(&raw, 1024) +% 1;
+        if last > 1024 {
+            return None;
+        }
+        print_str(" ");
+        print_uint(last as u64);
+        print_str(" ");
+        print_uint((1024 - last) as u64);
+    } else {
+        let r = rounded_ratio((row.d as i128) *% p, corner, 3, true)?;
+        let wide = wide_moves(&row, &raw, &y);
+        print_str(" ");
+        print_uint(wide as u64);
+        print_str(" ");
+        let c = rounded_gap(gaps[511], 2, true)?;
+        print_str("%");
+    }
+    print_str(" ");
+    let end = rounded_gap(gaps[1023], 2, true)?;
+    print_str("%\n");
+    Some(end)
+}
+
+fn remaining(rows: &[u8], jobs: &[[usize; 4]], raw: &[u8], walsh: bool) -> Option<u64>
+    uses io, alloc
+{
+    print_uint(jobs.len() as u64);
+    if walsh {
+        print_str(
+            " misses introduced by the Walsh search\nd f instance start peak_times_d/corner last_improvement idle_calls closed_at_cap\n",
+        );
+    } else {
+        print_str(
+            " remaining misses after adaptive probing\nd f instance peak_times_d/corner wide_moves closed_at_512 closed_at_1024\n",
+        );
+    }
+    let mut gains: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    let mut gaps = [0u64; 4096];
+    let mut half = 0u64;
+    let mut full = 0u64;
+    for k in 0usize..jobs.len() {
+        let job = jobs[k];
+        let pos = if walsh { job[2] } else { job[3] };
+        let row = record(&rows, pos)?;
+        let next = segment(&raw, p, &row);
+        if next <= p || next > raw.len() {
+            return None;
+        }
+        let ok = replay(&row, &raw[p..next], &mut gaps);
+        if !ok {
+            return None;
+        }
+        let done = adaptive(&row, &raw[p..next], &gaps, walsh)?;
+        let added = collect(&gaps, 512, &mut gains);
+        if !added {
+            return None;
+        }
+        half = add(half, gaps[511])?;
+        full = add(full, gaps[1023])?;
+        p = next;
+    }
+    if p != raw.len() {
+        return None;
+    }
+    if !walsh {
+        print_str("Calls 513–1024 made ");
+        let median = improvements(&gains)?;
+        let count = from_u64(jobs.len() as u64);
+        print_str("Mean closure ");
+        let a = rounded_gap(div(half, count)?, 2, true)?;
+        print_str("% at 512, ");
+        let b = rounded_gap(div(full, count)?, 2, true)?;
+        print_str("% at 1024\n");
+    }
+    Some(jobs.len() as u64)
+}
+
+// Number of moved axes is relative to the best *prior* input.
+fn axes(raw: &[u8], row: &Row, gaps: &[u64; 4096], y: &[i64; 4096], totals: &mut [u64; 6]) -> bool
+    uses io
+{
+    if row.cap != 1024 || row.d > 640 {
+        return false;
+    }
+    let mut best = 0usize;
+    let mut single = 0u64;
+    let mut dense = 0u64;
+    let mut first = 0usize;
+    for i in 1usize..1024 {
+        if best >= 1024 {
+            return false;
+        }
+        if i >= 64 {
+            let mut changed = 0usize;
+            for j in 0usize..row.d {
+                if coordinate(&raw, row.d, 1024, i, j) != coordinate(&raw, row.d, 1024, best, j) {
+                    changed = changed +% 1;
+                }
+            }
+            if changed == 1 {
+                single = single +% 1;
+            }
+            if changed >= row.d / 2 {
+                if first == 0 {
+                    first = i + 1;
+                }
+                dense = dense +% 1;
+            }
+        }
+        if y[i] < y[best] {
+            best = i;
+        }
+    }
+    hit(&row);
+    print_str(" ");
+    print_uint(single);
+    print_str(" ");
+    print_uint(dense);
+    print_str(" ");
+    if first == 0 {
+        print_str("-");
+    } else {
+        print_uint(first as u64);
+    }
+    let mut data = [from_u64(single), from_u64(dense), 0, 0, 0, 0];
+    let indices = [63usize, 255, 511, 1023];
+    for i in 0usize..4 {
+        let k = indices[i];
+        if k >= 4096 {
+            return false;
+        }
+        print_str(" ");
+        let closed = rounded_gap(gaps[k], 2, false);
+        data[i + 2] = match closed {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+    }
+    for i in 0usize..6 {
+        totals[i] = match add(totals[i], data[i]) {
+            Some(x) => x,
+            None => {
+                return false;
+            },
+        };
+    }
+    println();
+    true
+}
+
+fn recovery(raw: &[u8], row: &Row, gaps: &[u64; 4096], y: &[i64; 4096]) -> Option<u64>
+    uses io
+{
+    let cap = row.cap;
+    if cap < 1024 || cap > 4096 || row.d > 640 {
+        return None;
+    }
+    let mut height = peak(&y);
+    if height == 0 {
+        height = 1;
+    }
+    let mut best = low(&y, 0, 13);
+    let mut wins = 0u64;
+    for n in 13usize..256 {
+        let x = value(&y, n);
+        if x < best {
+            wins = wins +% 1;
+            best = x;
+        }
+    }
+    let step = distance(row.d, 45, 0)?;
+    let winner = best_index(&raw, 256);
+    let mut call = 0usize;
+    for n in 0usize..cap {
+        let mut found = true;
+        for j in 0usize..row.d {
+            let mut center = coordinate(&raw, row.d, cap, 0, j);
+            if row.d <= 384 {
+                center = (center +% coordinate(&raw, row.d, cap, winner, j)) / 2;
+            }
+            let x = coordinate(&raw, row.d, cap, n, j);
+            if x != center +% step && center != x +% step {
+                found = false;
+                break;
+            }
+        }
+        if found {
+            call = n +% 1;
+            break;
+        }
+    }
+    let a = rounded_ratio(span(&y, 13, 64), height, 3, false)?;
+    print_str(" ");
+    print_uint(wins);
+    print_str(" ");
+    let b = rounded_ratio(span(&y, 13, 256), height, 3, false)?;
+    print_str(" ");
+    if call == 0 {
+        print_str("-");
+    } else {
+        print_uint(call as u64);
+    }
+    print_str(" ");
+    let half = rounded_gap(gaps[511], 2, false)?;
+    print_str(" ");
+    let full = rounded_gap(gaps[1023], 2, false)?;
+    print_str(" ");
+    let last = rounded_gap(gaps[cap - 1], 2, false)?;
+    print_str(" ");
+    hit(&row);
+    println();
+    Some(last)
+}
+
+fn version(side: usize)
+    uses io
+{
+    if side == 0 {
+        print_str("previous ");
+    } else {
+        print_str("current ");
+    }
+}
+
+fn projection(
+    mode: u64,
+    archive: &[u8],
+    jobs: &[[usize; 4]],
+    side: usize,
+    raw: &[u8],
+    left: &[u8],
+) -> Option<u64>
+    uses io
+{
+    if side > 1 {
+        return None;
+    }
+    let mut p = 0usize;
+    let mut gaps = [0u64; 4096];
+    let mut y = [0i64; 4096];
+    let mut totals = [0u64; 6];
+    for k in 0usize..jobs.len() {
+        let job = jobs[k];
+        let row = record(&archive, job[1 + side])?;
+        let next = segment(&raw, p, &row);
+        if next <= p || next > raw.len() || next > left.len() {
+            return None;
+        }
+        let valid = replay(&row, &raw[p..next], &mut gaps);
+        let q = scores(&raw[p..next], row.cap, &mut y);
+        if !valid || !q {
+            return None;
+        }
+        version(side);
+        print_uint(row.d as u64);
+        print_str(" ");
+        print_uint(row.id);
+        print_str(" ");
+        if mode == 24 {
+            let ok = axes(&raw[p..next], &row, &gaps, &y, &mut totals);
+            if !ok {
+                return None;
+            }
+            if k % 5 == 4 {
+                version(side);
+                print_uint(row.d as u64);
+                print_str(" means");
+                for j in 0usize..6 {
+                    print_str(" ");
+                    let shown = rounded(div(totals[j], from_u64(5))?, 2, false);
+                    if !shown {
+                        return None;
+                    }
+                    totals[j] = 0;
+                }
+                println();
+            }
+        } else {
+            if side == 1 {
+                for i in 0usize..256 {
+                    if different(&left[p..next], &raw[p..next], row.d, row.cap, i, i) {
+                        return None;
+                    }
+                }
+            }
+            let ok = recovery(&raw[p..next], &row, &gaps, &y)?;
+        }
+        p = next;
+    }
+    if p != raw.len() || p != left.len() {
+        return None;
+    }
+    Some(p as u64)
+}
+
+fn offset_row(raw: &[u8], row: &Row, i: usize, step: u64) -> bool {
+    if row.d > 640 {
+        return false;
+    }
+    let mid = 140737488355328u64;
+    for j in 0usize..row.d {
+        let x = coordinate(&raw, row.d, row.cap, i, j);
+        if x != mid +% step && x != mid -% step {
+            return false;
+        }
+    }
+    true
+}
+
+fn exchange(
+    row: &Row,
+    x: &[u8],
+    y: &[u8],
+    a: &[u64; 4096],
+    b: &[u64; 4096],
+    c: &Comparison,
+) -> Option<u64>
+    uses io
+{
+    if row.cap != 1024
+        || row.d != 640
+        || c.first < 16
+        || c.last >= 1024
+        || c.first > c.last
+        || c.last < 68
+        || c.worse != 0 {
+        return None;
+    }
+    let step = distance(640, 35, 0)?;
+    let mut start = 64usize;
+    if !offset_row(&x, &row, 64, step) {
+        if !offset_row(&x, &row, 384, step) {
+            return None;
+        }
+        start = 384;
+    }
+    for i in c.first..c.last {
+        if different(&x, &y, 640, 1024, i + 1, i) {
+            return None;
+        }
+    }
+    for j in 0usize..640 {
+        let m = coordinate(&x, 640, 1024, c.last, j);
+        let n = coordinate(&x, 640, 1024, c.last - 68, j);
+        if (m +% n) / 2 != coordinate(&y, 640, 1024, c.last, j) {
+            return None;
+        }
+    }
+    let mut costs = [0i64; 4096];
+    let ok = scores(&x, 1024, &mut costs);
+    if !ok {
+        return None;
+    }
+    let mid = costs[0] as i128;
+    print_str("640 ");
+    print_uint(row.id);
+    print_str(" ");
+    print_uint(c.first as u64 +% 1);
+    print_str(" ");
+    print_uint(c.last as u64 +% 1);
+    print_str(" ");
+    print_uint(under(&costs, start, start +% 16, mid) as u64);
+    print_str(" ");
+    print_uint(under(&costs, c.first - 16, c.first, mid) as u64);
+    print_str(" ");
+    let u = rounded_gap(a[1023], 4, false)?;
+    print_str(" ");
+    let v = rounded_gap(b[1023], 4, false)?;
+    print_str(" ");
+    print_uint(c.better);
+    println();
+    Some(v)
+}
+
+fn batch_report(
+    row: &Row,
+    raw: &[u8],
+    gaps: &[u64; 4096],
+    side: usize,
+    regroup: bool,
+) -> Option<u64>
+    uses io
+{
+    if row.cap != 2048 || row.d != 640 || side > 1 {
+        return None;
+    }
+    let mut center = if side == 0 { 434usize } else { 417usize };
+    let mut at = 435usize;
+    let mut delta = 51usize;
+    if regroup {
+        center = 267;
+        at = 268;
+        delta = 204;
+    }
+    let decay = if side == 0 { 2usize } else { 4usize };
+    let step = distance(640, 35, decay *% delta)?;
+    if !balanced(&raw, 640, 2048, at, center, center, ORIGIN, step, false, false) {
+        return None;
+    }
+    version(side);
+    if regroup {
+        print_uint(row.id);
+        print_str(" n50 ");
+        optional(row.hits[0]);
+        print_str(" percent closed at 256, 512, 1024, 2048 ");
+        let u = rounded_gap(gaps[255], 4, false)?;
+    } else {
+        let mut gain = 0usize;
+        for i in 384usize..2048 {
+            if less(gaps[i], gaps[383]) {
+                gain = i + 1;
+                break;
+            }
+        }
+        if gain == 0 {
+            return None;
+        }
+        print_str("anchor ");
+        print_uint(center as u64 +% 1);
+        print_str(" first gain after switch ");
+        print_uint(gain as u64);
+        print_str(" n50 ");
+        optional(row.hits[0]);
+        print_str(" percent closed at 512, 1024, 2048");
+    }
+    print_str(" ");
+    let a = rounded_gap(gaps[511], 4, false)?;
+    print_str(" ");
+    let b = rounded_gap(gaps[1023], 4, false)?;
+    print_str(" ");
+    let c = rounded_gap(gaps[2047], 4, false)?;
+    println();
+    Some(c)
+}
+
+fn closure(row: &Row, x: u64) -> Option<u64>
+    uses io
+{
+    let part = mul(from_u64(100), sub(row.initial, x)?)?;
+    let pct = div(part, sub(row.initial, row.opt)?)?;
+    print_str(" ");
+    let ok = rounded(pct, 4, false);
+    if !ok {
+        return None;
+    }
+    Some(pct)
+}
+
+fn reversal(row: &Row, y: &[u8], c: &Comparison) -> Option<u64>
+    uses io
+{
+    if c.first != 435 {
+        return None;
+    }
+    print_str("last incumbent before switch ");
+    print_uint(best_index(&y, 384) as u64 +% 1);
+    print_str(" probes beating midpoint");
+    let mut centers = [401usize, 418, 435];
+    for j in 0usize..2 {
+        let mut count = 0u64;
+        for k in 0usize..16 {
+            if less(raw_value(&y, 384 + j * 17 + k), row.initial) {
+                count = count +% 1;
+            }
+        }
+        print_str(" ");
+        print_uint(count);
+    }
+    print_str("\npercent closed by centers 401, 418, 435");
+    for j in 0usize..3 {
+        let shown = closure(&row, raw_value(&y, centers[j] -% 1))?;
+    }
+    print_str("\nfirst change 436 better ");
+    print_uint(c.better);
+    print_str(" worse ");
+    print_uint(c.worse);
+    println();
+    Some(c.better)
+}
+
+fn best_value(raw: &[u8], start: usize, stop: usize) -> u64 {
+    if start > stop || stop > 4096 {
+        return INF;
+    }
+    let mut best = INF;
+    for i in start..stop {
+        let v = raw_value(&raw, i);
+        if less(v, best) {
+            best = v;
+        }
+    }
+    best
+}
+
+fn regroup(row: &Row, y: &[u8], c: &Comparison) -> Option<u64>
+    uses io
+{
+    if c.first != 268 || c.gain >= 2048 {
+        return None;
+    }
+    let mut scores_q = [0i64; 4096];
+    let ok = scores(&y, 2048, &mut scores_q);
+    if !ok {
+        return None;
+    }
+    let sweep = low(&scores_q, 0, 64);
+    let first = low(&scores_q, 64, 80);
+    let mid = value(&scores_q, 0);
+    let second = if sweep < first && first < mid { 96usize } else { 97usize };
+    let third = second + 17;
+    let b = low(&scores_q, second - 16, second);
+    let t = low(&scores_q, third - 16, third);
+    let u = value(&scores_q, second);
+    let v = value(&scores_q, third);
+    let lower = if u < t { u } else { t };
+    if !(first > b
+        && b > t
+        && u < sweep
+        && v > u
+        && v > low(&scores_q, 0, second)
+        && v > t
+        && 2 *% v > mid +% lower) {
+        return None;
+    }
+    print_str("first changed proposal 269 first improved incumbent ");
+    print_uint(c.gain as u64 +% 1);
+    print_str(" better ");
+    print_uint(c.better);
+    print_str("\nbest before switch, best in each probe batch, centers ");
+    print_uint((second + 1) as u64);
+    print_str(" ");
+    print_uint((third + 1) as u64);
+    print_str(" percent closed");
+    let v1 = closure(&row, best_value(&y, 0, 64))?;
+    let v2 = closure(&row, best_value(&y, 64, 80))?;
+    let v3 = closure(&row, best_value(&y, second - 16, second))?;
+    let v4 = closure(&row, best_value(&y, third - 16, third))?;
+    let v5 = closure(&row, raw_value(&y, second))?;
+    let v6 = closure(&row, raw_value(&y, third))?;
+    println();
+    Some(c.better)
+}
+
+fn switch_review(
+    mode: u64,
+    a: &[u8],
+    b: &[u8],
+    jobs: &[[usize; 4]],
+    left: &[u8],
+    right: &[u8],
+) -> Option<u64>
+    uses io
+{
+    if mode == 26 {
+        print_str(
+            "D i skipped inserted first_hits_below_midpoint second_hits_below_midpoint previous_closed current_closed better_prefixes\n",
+        );
+    }
+    let mut u = [0u64; 4096];
+    let mut v = [0u64; 4096];
+    for side in 0usize..2 {
+        let mut p = 0usize;
+        for k in 0usize..jobs.len() {
+            let job = jobs[k];
+            let before = record(&a, job[1])?;
+            let after = record(&b, job[2])?;
+            let next = segment(&left, p, &before);
+            if next <= p || next > left.len() || next > right.len() {
+                return None;
+            }
+            if side == 0 {
+                let valid = replay(&before, &left[p..next], &mut u);
+                if !valid {
+                    return None;
+                }
+                if mode > 26 {
+                    let ok = batch_report(&before, &left[p..next], &u, 0, mode == 28)?;
+                }
+            } else {
+                let one = replay(&before, &left[p..next], &mut u);
+                let two = replay(&after, &right[p..next], &mut v);
+                if !one || !two {
+                    return None;
+                }
+                let c = compare(
+                    &left[p..next],
+                    &right[p..next],
+                    before.d,
+                    before.cap,
+                    &u,
+                    &v,
+                    false,
+                );
+                if mode == 26 {
+                    let ok = exchange(&after, &left[p..next], &right[p..next], &u, &v, &c)?;
+                } else {
+                    if c.worse != 0 || c.better != after.better {
+                        return None;
+                    }
+                    let shown = batch_report(&after, &right[p..next], &v, 1, mode == 28)?;
+                    if mode == 27 {
+                        let ok = reversal(&after, &right[p..next], &c)?;
+                    } else {
+                        let ok = regroup(&after, &right[p..next], &c)?;
+                    }
+                }
+            }
+            p = next;
+        }
+        if p != left.len() || p != right.len() {
+            return None;
+        }
+    }
+    Some(jobs.len() as u64)
+}
+
+fn diagnose(mode: u64, plan: bool) -> Option<u64>
+    uses io, fs, alloc
+{
+    if mode < 21 || mode > 28 {
+        return None;
+    }
+    let a = file(b"A")?;
+    let b = file(b"B")?;
+    let c = file(b"C")?;
+    let jobs = diagnostic_jobs(mode, &a, &b, &c)?;
+    if plan {
+        for k in 0usize..jobs.len() {
+            if k >= jobs.len() {
+                return None;
+            }
+            let job = jobs[k];
+            let row = record(&a, job[1])?;
+            task(row.d, row.f, row.id, row.seed, row.cap);
+        }
+        return Some(jobs.len() as u64);
+    }
+    let left = file(b"left")?;
+    let right = file(b"right")?;
+    if mode == 21 {
+        print_uint(jobs.len() as u64);
+        print_str(" original block losses\n");
+        return original(&a, &b, &jobs, &left, &right);
+    }
+    if mode == 22 {
+        return remaining(&c, &jobs, &right, false);
+    }
+    if mode == 23 {
+        return remaining(&b, &jobs, &right, true);
+    }
+    if mode == 24 || mode == 25 {
+        if mode == 24 {
+            print_str(
+                "version d instance n50 single_axis_after_64 dense_after_64 first_dense pct_at_64 pct_at_256 pct_at_512 pct_at_cap\n",
+            );
+        } else {
+            print_str(
+                "version d instance range64/peak wins256 range256/peak first_recovery closed_at_512 closed_at_1024 closed_at_cap n50\n",
+            );
+        }
+        let x = projection(mode, &a, &jobs, 0, &left, &left)?;
+        return projection(mode, &b, &jobs, 1, &right, &left);
+    }
+    switch_review(mode, &a, &b, &jobs, &left, &right)
+}
+
+// The host supplies files in a private directory. Modes 1–4 handle screens,
+// 5–8 stream earlier measurements to the Rust path comparator, and 9–13
+// check selected live study pairs. Modes 14 and 15 plan and score the
+// historical diagnostic runs in the same problem order.
+fn run() -> Option<u64>
+    uses alloc, io, fs, env
+{
+    let mode = argument(1, 100)?;
+    if mode == 1 {
+        let raw = file(b"data")?;
+        return selected(&raw);
+    }
+    if mode == 2 {
+        let raw = file(b"data")?;
+        return corner(&raw, argument(2, 20000)?, argument(3, 10000)?);
+    }
+    if mode == 3 {
+        return screen(argument(2, 20000)?, argument(3, 2048)? as usize);
+    }
+    if mode == 4 {
+        return screen_plan(argument(2, 20000)?, argument(3, 10000)?, argument(4, 2048)?);
+    }
+    if mode >= 5 && mode <= 8 {
+        let rows = file(b"rows")?;
+        if mode == 8 {
+            let values = file(b"stream")?;
+            let changes = file(b"changes")?;
+            return path_jobs(&rows, &values, &changes, mode);
+        }
+        if mode == 6 {
+            let values = file(b"values")?;
+            return path_jobs(&rows, &values, b"", mode);
+        }
+        return path_jobs(&rows, b"", b"", mode);
+    }
+    if mode == 9 {
+        let rows = file(b"rows")?;
+        return pairs(&rows);
+    }
+    if mode == 10 {
+        let rows = file(b"rows")?;
+        let mut name = [0u8; 32];
+        let n = os_arg(2, &mut name);
+        if n <= 0 || n > 32 {
+            return None;
+        }
+        return changes(&name[0..n as usize], &rows, argument(3, 536870912)? as usize);
+    }
+    if mode == 12 || mode == 13 {
+        let rows = file(b"pending")?;
+        return pending(&rows, mode == 12);
+    }
+    if mode == 14 || mode == 15 {
+        return diagnose(argument(2, 28)?, mode == 14);
+    }
+    None
+}
+fn main() -> u8
+    uses alloc, io, fs, env
+{
+    match run() {
+        Some(_) => 0,
+        None => 1,
+    }
+}

@@ -1,0 +1,975 @@
+// Build independent probes from the production translator and compare
+// its observations with those of the Lean models.
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::json_string::decode;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+// Select by Cargo target name and extension, never by a glob over the
+// dependency directory, which may contain libraries from another build.
+fn artifact(row: &[u8], lib: &[u8]) -> Option<[usize; 2]> {
+    if !is_value(&row, field(&row, 0, b"reason"), b"\"compiler-artifact\"") {
+        return None;
+    }
+    let target = field(&row, 0, b"target");
+    let name = field(&row, target, b"name");
+    let stop = end(&row, name);
+    if name >= stop
+        || stop > row.len()
+        || stop - name < 2
+        || !equal(&row[name + 1..stop - 1], &lib) {
+        return None;
+    }
+    let files = field(&row, 0, b"filenames");
+    if files >= row.len() || row[files] != 91 {
+        return None;
+    }
+    let mut p = files + 1;
+    while p < row.len()
+        decreases row.len() - p
+    {
+        if row[p] != 34 {
+            return None;
+        }
+        let n = end(&row, p);
+        if n <= p || n >= row.len() {
+            return None;
+        }
+        if n - p >= 7 && equal(&row[n - 6..n], b".rlib\"") {
+            return Some([p, n]);
+        }
+        if row[n] != 44 {
+            return None;
+        }
+        p = n + 1;
+    }
+    None
+}
+
+fn library(log: &[u8], lib: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    let mut p = 0usize;
+    let mut path: Vec<u8> = vec_new();
+    while p < log.len()
+        decreases log.len() - p
+    {
+        let stop = find(&log, b"\n", p);
+        if stop <= p || stop >= log.len() {
+            return None;
+        }
+        let row = compact(&log[p..stop])?;
+        match artifact(&row, &lib) {
+            Some(r) => {
+                if r[0] >= r[1] || r[1] > row.len() {
+                    return None;
+                }
+                path = decode(&row[r[0]..r[1]])?;
+            },
+            None => {},
+        }
+        p = stop + 1;
+    }
+    if path.len() == 0
+        || find(&path, b"\x00", 0) < path.len()
+        || find(&path, b"\n", 0) < path.len() {
+        return None;
+    }
+    print_bytes(&path);
+    Some(true)
+}
+
+fn unique(s: &[u8], needle: &[u8]) -> Option<usize> {
+    let a = find(&s, &needle, 0);
+    if a >= s.len() || find(&s, &needle, a + 1) != s.len() {
+        return None;
+    }
+    Some(a)
+}
+
+fn changed(s: &[u8], before: &[u8], after: &[u8]) -> Option<bool>
+    uses io
+{
+    let p = unique(&s, &before)?;
+    if p >= s.len() || before.len() > s.len() - p {
+        return None;
+    }
+    print_bytes(&s[0..p]);
+    print_bytes(&after);
+    print_bytes(&s[p + before.len()..s.len()]);
+    Some(true)
+}
+
+// A module nested inside the generated observer cannot contain inner
+// doc comments in the middle of its source.
+fn prefix(s: &[u8]) -> bool
+    uses io
+{
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let j = find(&s, b"//!", p);
+        if j < p || j > s.len() {
+            return false;
+        }
+        print_bytes(&s[p..j]);
+        if j == s.len() {
+            return true;
+        }
+        if s.len() - j < 3 {
+            return false;
+        }
+        print_str("//");
+        p = j + 3;
+    }
+    true
+}
+
+fn declarations(lower: &[u8], observer: &[u8], variants: usize) -> Option<bool>
+    uses io
+{
+    let limit = unique(&lower, b"fn directions(")?;
+    let start = unique(&lower, b"fn translate(goal:")?;
+    let a = find(&lower, b"    if goal.binders.len() > MAX_BINDERS", start);
+    let b = find(&lower, b"    // The conclusion must translate", a);
+    if a >= b || b >= lower.len() || limit > lower.len() || variants > 7 {
+        return None;
+    }
+    print_str("#![allow(unused_imports, dead_code)]\n");
+    for i in 0usize..variants {
+        print_str("mod m");
+        print_uint(i as u64);
+        print_str(" {\n");
+        if !prefix(&lower[0..limit]) {
+            return None;
+        }
+        print_str("\nfn extracted(goal: &Goal) -> Result<Lowering<'_>> {\n");
+        let ok = declaration_body(&lower[a..b], i);
+        ok?;
+        print_str("\nOk(ctx)\n}\n");
+        print_bytes(&observer);
+        print_str("\n}\n");
+    }
+    print_str("fn main(){\n");
+    for i in 0usize..variants {
+        print_str("m");
+        print_uint(i as u64);
+        print_str("::cases();\n");
+    }
+    print_str("}\n");
+    Some(true)
+}
+
+fn line_count(s: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] == 10 && n < usize::MAX {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn tables(rows: &[u8], expected: &[u8], variants: usize) -> bool
+    uses io
+{
+    if variants == 0
+        || variants > 7
+        || line_count(&expected) != 13
+        || expected.len() == 0
+        || expected[expected.len() - 1] != 10 {
+        return false;
+    }
+    let mut p = 0usize;
+    for i in 0usize..variants {
+        let a = p;
+        for j in 0usize..13 {
+            let b = find(&rows, b"\n", p);
+            if b <= p || b >= rows.len() {
+                return false;
+            }
+            p = b + 1;
+        }
+        if a > p || p > rows.len() || equal(&rows[a..p], &expected) != (i == 0) {
+            return false;
+        }
+    }
+    if p != rows.len() {
+        return false;
+    }
+    print_str("Matched 13 declaration tables and limits, distinguished ");
+    print_uint((variants - 1) as u64);
+    print_str(" mutations.\n");
+    true
+}
+fn declaration_body(s: &[u8], i: usize) -> Option<bool>
+    uses io
+{
+    match i {
+        0 => {
+            print_bytes(&s);
+            Some(true)
+        },
+        1 => changed(&s, b"goal.binders.len() > MAX_BINDERS", b"goal.binders.len() >= MAX_BINDERS"),
+        2 => changed(&s, b"goal.hyps.len() > MAX_HYPS", b"goal.hyps.len() >= MAX_HYPS"),
+        3 => changed(
+            &s,
+            b"goal.binders.len().min(MAX_VARS) + 1",
+            b"goal.binders.len().min(MAX_VARS) + 2",
+        ),
+        4 => changed(
+            &s,
+            b"ctx.bound.insert(binder.bv.id, (i, sort)).is_some()",
+            b"ctx.bound.insert(binder.bv.id, (i, sort)).is_some() && false",
+        ),
+        5 => changed(
+            &s,
+            b"goal.binders.iter().enumerate()",
+            b"goal.binders.iter().rev().enumerate()",
+        ),
+        6 => changed(&s, b"Carrier::Prop => Sort::Prop", b"Carrier::Prop => Sort::Bool"),
+        _ => None,
+    }
+}
+fn logical_body(s: &[u8], i: usize) -> Option<bool>
+    uses io
+{
+    match i {
+        0 => {
+            print_bytes(&s);
+            Some(true)
+        },
+        1 => changed(
+            &s,
+            b"let a = self.term(left, child)?;\n                let b = self.term(right, child)?;",
+            b"let b = self.term(right, child)?;\n                let a = self.term(left, child)?;",
+        ),
+        2 => changed(
+            &s,
+            b"Formula::Or(self.insert(Formula::Not(a)), b)",
+            b"Formula::Or(self.insert(Formula::Not(b)), a)",
+        ),
+        3 => changed(
+            &s,
+            b"let eq = self.insert(Formula::Iff(a, b));\n                Ok(Value::Prop(if op == Op::Ne {",
+            b"let eq = self.insert(Formula::Iff(a, b));\n                Ok(Value::Prop(if op == Op::Eq {",
+        ),
+        4 => changed(
+            &s,
+            b"Ok(Value::Bool(self.term(&args[0], child)?.prop()?))",
+            b"let id = self.term(&args[0], child)?.prop()?; Ok(Value::Bool(self.insert(Formula::Not(id))))",
+        ),
+        _ => None,
+    }
+}
+
+// Each line in terms.txt carries an expected sort and one prefix term.
+// The same walk supplies both Rust inputs and independent Lean expressions.
+fn emit(lean: bool, rust: &[u8], model: &[u8])
+    uses io
+{
+    if lean {
+        print_bytes(&model);
+    } else {
+        print_bytes(&rust);
+    }
+}
+
+fn token(t: &[u8], lean: bool) -> Option<usize>
+    uses io
+{
+    if t.len() == 1 && t[0] >= 48 && t[0] <= 51 {
+        emit(lean, b"ids[", b"(.var ");
+        print_bytes(&t);
+        emit(lean, b"].var()", b")");
+    } else if equal(&t, b"true") {
+        emit(lean, b"Term::True", b"(.prop true)");
+    } else if equal(&t, b"false") {
+        emit(lean, b"Term::False", b"(.prop false)");
+    } else if equal(&t, b"btrue") {
+        emit(lean, b"Term::BTrue", b"(.bool true)");
+    } else if equal(&t, b"bfalse") {
+        emit(lean, b"Term::BFalse", b"(.bool false)");
+    } else if equal(&t, b"wrongArity") {
+        emit(
+            lean,
+            b"app(Term::Const(\"decide\"), vec![Term::True, Term::False])",
+            b"(.app (.const \"decide\") [.prop true, .prop false])",
+        );
+    } else if equal(&t, b"unbound") {
+        emit(lean, b"Bv::new(\"unbound\").var()", b"(.var 4)");
+    } else if equal(&t, b"not") {
+        emit(lean, b"Term::Not(Box::new(", b"(.unary .notP ");
+        return Some(1);
+    } else if equal(&t, b"bnot") {
+        emit(lean, b"Term::BNot(Box::new(", b"(.unary .notB ");
+        return Some(1);
+    } else if equal(&t, b"decide") {
+        emit(lean, b"app1(\"decide\", ", b"(.app (.const \"decide\") [");
+        return Some(2);
+    } else if equal(&t, b"toBool") {
+        emit(lean, b"app1(\"Makoto.toBool\", ", b"(.app (.const \"Makoto.toBool\") [");
+        return Some(2);
+    } else {
+        emit(lean, b"infix(Op::", b"(.infixOp .");
+        if equal(&t, b"and") {
+            emit(lean, b"And, ", b"and ");
+        } else if equal(&t, b"or") {
+            emit(lean, b"Or, ", b"or ");
+        } else if equal(&t, b"iff") {
+            emit(lean, b"Iff, ", b"iff ");
+        } else if equal(&t, b"imp") {
+            emit(lean, b"Imp, ", b"imp ");
+        } else if equal(&t, b"ne") {
+            emit(lean, b"Ne, ", b"ne ");
+        } else if equal(&t, b"eq") {
+            emit(lean, b"Eq, ", b"eq ");
+        } else {
+            return None;
+        }
+        return Some(3);
+    }
+    Some(0)
+}
+
+fn term(data: &[u8], lean: bool, depth: usize) -> Option<usize>
+    uses io
+    decreases depth
+{
+    if depth == 0 || data.len() == 0 {
+        return None;
+    }
+    let stop = find(&data, b" ", 0);
+    if stop == 0 || stop > data.len() {
+        return None;
+    }
+    let kind = token(&data[0..stop], lean)?;
+    if kind == 0 {
+        return Some(stop);
+    }
+    if stop >= data.len() {
+        return None;
+    }
+    let first = term(&data[stop + 1..data.len()], lean, depth - 1)?;
+    if first > data.len() - stop - 1 {
+        return None;
+    }
+    let pos = stop + 1 + first;
+    if kind == 1 {
+        emit(lean, b"))", b")");
+        return Some(pos);
+    }
+    if kind == 2 {
+        emit(lean, b")", b"])");
+        return Some(pos);
+    }
+    if pos >= data.len() || data[pos] != 32 {
+        return None;
+    }
+    emit(lean, b", ", b" ");
+    let second = term(&data[pos + 1..data.len()], lean, depth - 1)?;
+    if second > data.len() - pos - 1 {
+        return None;
+    }
+    print_str(")");
+    Some(pos + 1 + second)
+}
+
+fn rust(lower: &[u8], template: &[u8], terms: &[u8], variant: usize) -> Option<bool>
+    uses io
+{
+    let limit = unique(&lower, b"fn directions(")?;
+    let place = unique(&template, b"CASES")?;
+    if limit >= lower.len() || place >= template.len() || template.len() - place < 5 {
+        return None;
+    }
+    print_str("#![allow(dead_code,unused_imports)]\nmod visitor {\n");
+    if variant == 0 {
+        if !prefix(&lower[0..limit]) {
+            return None;
+        }
+    } else {
+        // Only the documentation before the first import contains inner
+        // comments. The mutation site must be unique in the visitor.
+        let split = find(&lower, b"use ", 0);
+        if split >= limit || !prefix(&lower[0..split]) {
+            return None;
+        }
+        logical_body(&lower[split..limit], variant)?;
+    }
+    print_bytes(&template[0..place]);
+    print_str("[");
+    let mut p = 0usize;
+    for i in 0usize..48 {
+        let stop = find(&terms, b"\n", p);
+        let space = find(&terms, b" ", p);
+        if space >= stop || stop >= terms.len() {
+            return None;
+        }
+        if i > 0 {
+            print_str(",\n");
+        }
+        let used = term(&terms[space + 1..stop], false, 32)?;
+        if used != stop - space - 1 {
+            return None;
+        }
+        p = stop + 1;
+    }
+    if p != terms.len() {
+        return None;
+    }
+    print_str("]");
+    print_bytes(&template[place + 5..template.len()]);
+    print_str("\n}\nfn main() { visitor::observations(); }\n");
+    Some(true)
+}
+
+fn example_row(line: &[u8], row: &[u8], reject: bool) -> Option<bool>
+    uses io
+{
+    let space = find(&line, b" ", 0);
+    let start = if reject { 7usize } else { 0usize };
+    if space <= start || space >= line.len() || (reject && !equal(&line[0..start], b"reject:")) {
+        return None;
+    }
+    if !equal(&line[start..space], b"bool") && !equal(&line[start..space], b"prop") {
+        return None;
+    }
+    print_str("example : observe .");
+    print_bytes(&line[start..space]);
+    print_str(" ");
+    let used = term(&line[space + 1..line.len()], true, 32)?;
+    if used != line.len() - space - 1 {
+        return None;
+    }
+    if reject {
+        if !equal(&row, b"reject") {
+            return None;
+        }
+        print_str(" = none := by decide\n");
+    } else {
+        let a = find(&row, b" ", 0);
+        if a >= row.len() || !equal(&line[start..space], &row[0..a]) {
+            return None;
+        }
+        let b = find(&row, b" ", a + 1);
+        if b <= a
+            || b >= row.len()
+            || row.len() - b < 3
+            || row[b + 1] != 91
+            || row[row.len() - 1] != 93 {
+            return None;
+        }
+        let id = parse_u64(&row[a + 1..b])?;
+        print_str(" = some (");
+        print_uint(id);
+        print_str(", ");
+        print_bytes(&row[b + 1..row.len()]);
+        print_str(") := by decide\n");
+    }
+    Some(true)
+}
+
+fn cases(terms: &[u8], rows: &[u8]) -> Option<bool>
+    uses io
+{
+    let mut p = 0usize;
+    let mut r = 0usize;
+    for i in 0usize..48 {
+        let a = find(&terms, b"\n", p);
+        let b = find(&rows, b"\n", r);
+        if p >= a || a >= terms.len() || r >= b || b >= rows.len() {
+            return None;
+        }
+        example_row(&terms[p..a], &rows[r..b], i >= 42)?;
+        p = a + 1;
+        r = b + 1;
+    }
+    if p != terms.len() || r != rows.len() {
+        return None;
+    }
+    Some(true)
+}
+
+fn differences(baseline: &[u8], variant: &[u8]) -> bool
+    uses io
+{
+    let mut changes = 0u64;
+    let mut p = 0usize;
+    let mut r = 0usize;
+    for i in 0usize..48 {
+        let a = find(&baseline, b"\n", p);
+        let b = find(&variant, b"\n", r);
+        if p >= a || a >= baseline.len() || r >= b || b >= variant.len() {
+            return false;
+        }
+        if !equal(&baseline[p..a], &variant[r..b]) && changes < 48 {
+            changes += 1;
+        }
+        p = a + 1;
+        r = b + 1;
+    }
+    if p != baseline.len() || r != variant.len() || changes == 0 {
+        return false;
+    }
+    print_uint(changes);
+    true
+}
+
+// Replace a reviewed expression only within the named recursive declaration.
+// The same spellings elsewhere in the regenerated program must not change.
+fn declaration_edit(
+    source: &[u8],
+    marker: &[u8],
+    delimiter: &[u8],
+    before: &[u8],
+    after: &[u8],
+) -> Option<bool>
+    uses io, alloc
+{
+    let lo = unique(&source, &marker)?;
+    let hi = find(&source, &delimiter, lo);
+    if lo >= hi || hi >= source.len() {
+        return None;
+    }
+    let body = replace_unique(&source[lo..hi], &before, &after)?;
+    print_bytes(&source[0..lo]);
+    print_bytes(&body);
+    print_bytes(&source[hi..source.len()]);
+    Some(true)
+}
+
+fn bit_name(n: u64, step: u64)
+    uses io
+{
+    print_str("bit");
+    print_uint(n);
+    print_str("_");
+    print_uint(step);
+}
+
+fn crc_bits(n: u64, initial: u64) -> u64
+    uses io
+{
+    let mut value = initial;
+    for k in 0u64..9 {
+        if k != 0 {
+            let polynomial = if value & 32768 != 0 { 4129u64 } else { 0u64 };
+            value = ((value % 32768) * 2) ^ polynomial;
+        }
+        print_str("private theorem ");
+        bit_name(n, k);
+        print_str(" : m_literal.sf_bits ");
+        print_uint(initial);
+        print_str(" ");
+        print_uint(k);
+        print_str("=");
+        print_uint(value);
+        print_str(" := by\n  rw [m_literal.sf_bits.eq_1,dif_pos (by decide),");
+        if k == 0 {
+            print_str("dif_pos (by decide)]\n\n");
+        } else {
+            print_str("dif_neg (by decide)]\n  dsimp only\n  rw [show (");
+            print_uint(k);
+            print_str(":Int)-1=");
+            print_uint(k - 1);
+            print_str(" by decide,");
+            bit_name(n, k - 1);
+            print_str("] <;> decide\n\n");
+        }
+    }
+    value
+}
+
+fn digits(data: &[u8])
+    uses io
+{
+    print_str("[");
+    for i in 0usize..data.len() {
+        if i > 0 {
+            print_str(", ");
+        }
+        print_uint(data[i] as u64);
+    }
+    print_str("]");
+}
+
+// Specialize the actual recursive definitions one bit at a time. Every
+// computed value is the right-hand side of a separate kernel-checked claim.
+fn crc_steps()
+    uses io
+{
+    let data = b"123456789";
+    let mut crc = 65535u64;
+    for i in 0usize..9 {
+        let n = i as u64 + 1;
+        let initial = crc ^ ((data[i] as u64) << 8);
+        crc = crc_bits(n, initial);
+        print_str("private theorem crc");
+        print_uint(n);
+        print_str(" : m_literal.sf_crc ");
+        digits(&data[0..i + 1]);
+        print_str(" = ");
+        print_uint(crc);
+        print_str(" := by\n  rw [m_literal.sf_crc.eq_1,dif_pos ((element_domain ");
+        digits(&data[0..i + 1]);
+        print_str(
+            " 0 255).mp (by decide)),dif_neg (by decide)]\n  dsimp only\n  rw [show subrange (",
+        );
+        digits(&data[0..i + 1]);
+        print_str(" : List Int) 0 (len (");
+        digits(&data[0..i + 1]);
+        print_str(" : List Int)-1)=");
+        digits(&data[0..i]);
+        print_str(" by decide,crc");
+        if i == 0 {
+            print_str("Empty");
+        } else {
+            print_uint(i as u64);
+        }
+        print_str("]\n  change m_literal.sf_bits ");
+        print_uint(initial);
+        print_str(" 8=");
+        print_uint(crc);
+        print_str("\n  exact ");
+        bit_name(n, 8);
+        print_str("\n\n");
+    }
+}
+
+fn ground_proof(i: usize)
+    uses io
+{
+    match i {
+        0 | 1 | 2 => print_str("decide"),
+        3 => print_str("exact crc9.symm"),
+        4 => print_str("rw [crcEmpty]; decide"),
+        5 => print_str("simp [littleOne,m_payload.sf_word_width,Makoto.Seq.len]"),
+        6 => print_str("simp [littleZero,m_payload.sf_word_width,Makoto.Seq.len]"),
+        7 => print_str(
+            "simp +decide [m_simdutf8.sf_accepts,m_simdutf8.sf_valid_pair,Makoto.Seq.get,utfPair]",
+        ),
+        _ => print_str("simp +decide [m_simdutf8.sf_valid_pair,Makoto.Seq.get]"),
+    }
+}
+
+fn ground(header: &[u8], claims: &[u8], footer: &[u8]) -> Option<bool>
+    uses io
+{
+    let marker = b"  ground_check";
+    let mut starts = [0usize; 9];
+    let mut p = 0usize;
+    for i in 0usize..9 {
+        let j = find(&claims, &marker, p);
+        if j >= claims.len() || marker.len() > claims.len() - j {
+            return None;
+        }
+        starts[i] = j;
+        p = j + marker.len();
+    }
+    if find(&claims, &marker, p) != claims.len() {
+        return None;
+    }
+    print_bytes(&header);
+    print_str("\n");
+    crc_steps();
+    p = 0;
+    for i in 0usize..9 {
+        let j = starts[i];
+        if p > j || j >= claims.len() || marker.len() > claims.len() - j {
+            return None;
+        }
+        print_bytes(&claims[p..j]);
+        print_str("  ");
+        ground_proof(i);
+        p = j + marker.len();
+    }
+    if p > claims.len() {
+        return None;
+    }
+    print_bytes(&claims[p..claims.len()]);
+    print_bytes(&footer);
+    Some(true)
+}
+
+// Compile private classifier arms from the same source as the public crate.
+fn extract(source: &[u8], first: &[u8], stop: &[u8]) -> Option<bool>
+    uses io
+{
+    let lo = unique(&source, &first)?;
+    let hi = unique(&source, &stop)?;
+    if lo >= hi || hi >= source.len() {
+        return None;
+    }
+    print_bytes(&source[lo..hi]);
+    Some(true)
+}
+
+fn radix_edit(data: &[u8], i: u64) -> Option<bool>
+    uses io, alloc
+{
+    match i {
+        0 => declaration_edit(
+            &data,
+            b"def m_payload.sf_var_bytes ",
+            b"\n\n",
+            b"((128 : Int) + (x0_value %",
+            b"((127 : Int) + (x0_value %",
+        ),
+        1 => declaration_edit(
+            &data,
+            b"def m_payload.sf_groups ",
+            b"\n\n",
+            b"((1 : Int) + (MakotoPkg.m_payload.sf_groups",
+            b"((2 : Int) + (MakotoPkg.m_payload.sf_groups",
+        ),
+        2 => declaration_edit(
+            &data,
+            b"def m_payload.sf_digits ",
+            b"\n\n",
+            b"(x0_value / x0_radix)",
+            b"x0_value",
+        ),
+        3 => declaration_edit(
+            &data,
+            b"def m_payload.sf_le_value ",
+            b"\n\n",
+            b"((Makoto.Seq.get x0_data x0_at) +",
+            b"((Makoto.Seq.get x0_data (x0_at + (1 : Int))) +",
+        ),
+        4 => declaration_edit(
+            &data,
+            b"def m_payload.sf_prefix ",
+            b"\n\n",
+            b"(x0_at + (8 : Int))",
+            b"(x0_at + (7 : Int))",
+        ),
+        _ => None,
+    }
+}
+
+fn starts_with(text: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= text.len() && equal(&text[0..prefix.len()], &prefix)
+}
+
+fn lean_error(line: &[u8]) -> Option<u64> {
+    let head = b"Checked.lean:";
+    if !starts_with(&line, &head) {
+        return None;
+    }
+    let p = find(&line, b":", head.len());
+    if p <= head.len() || p >= line.len() {
+        return None;
+    }
+    let col = find(&line, b":", p + 1);
+    if col <= p + 1 || col >= line.len() || !starts_with(&line[col..line.len()], b": error:") {
+        return None;
+    }
+    let column = parse_u64(&line[p + 1..col])?;
+    parse_u64(&line[head.len()..p])
+}
+
+// Require an error location within the expected theorem. A failure in a
+// changed declaration or a different theorem cannot satisfy this control.
+fn located(source: &[u8], log: &[u8], head: &[u8]) -> Option<bool> {
+    let start = unique(&source, &head)?;
+    if start >= source.len()
+        || (start > 0 && source[start - 1] != 10)
+        || source.len() >= usize::MAX - 2 {
+        return None;
+    }
+    let first = line_count(&source[0..start]);
+    let mut stop = source.len();
+    let mut p = start;
+    while p < source.len()
+        decreases source.len() - p
+    {
+        let e = find(&source, b"\n", p);
+        if e < p {
+            return None;
+        }
+        if p > start
+            && (starts_with(&source[p..e], b"def ")
+                || starts_with(&source[p..e], b"theorem ")
+                || starts_with(&source[p..e], b"open Lean in")) {
+            stop = p;
+            break;
+        }
+        if e >= source.len() {
+            break;
+        }
+        p = e + 1;
+    }
+    if stop > source.len() {
+        return None;
+    }
+    let last = line_count(&source[0..stop]);
+    p = 0;
+    while p < log.len()
+        decreases log.len() - p
+    {
+        let e = find(&log, b"\n", p);
+        if e < p {
+            return None;
+        }
+        match lean_error(&log[p..e]) {
+            Some(n) => {
+                if n > first as u64
+                    && (n <= last as u64
+                        || (stop == source.len() && last < usize::MAX && n == (last + 1) as u64)) {
+                    return Some(true);
+                }
+            },
+            None => {},
+        }
+        if e >= log.len() {
+            break;
+        }
+        p = e + 1;
+    }
+    Some(false)
+}
+
+fn radix_error(source: &[u8], log: &[u8], i: u64) -> Option<bool> {
+    match i {
+        0 => located(&source, &log, b"theorem encoding_equation "),
+        1 => located(&source, &log, b"theorem width_equation "),
+        2 => located(&source, &log, b"theorem digits_equation "),
+        3 => located(&source, &log, b"theorem fixed_equation "),
+        4 => located(&source, &log, b"theorem prefix_unique "),
+        _ => None,
+    }
+}
+
+fn run(mode: &[u8]) -> Option<bool>
+    uses env, alloc, fs, io
+{
+    let data = input(2)?;
+    if equal(&mode, b"classifier") {
+        return extract(&data, b"#[derive(Clone, Copy", b"fn add(g:");
+    }
+    if equal(&mode, b"interval") {
+        extract(&data, b"fn read(t:", b"fn reads<'")?;
+        return extract(&data, b"pub(super) fn cell_interval<'", b"// A list of integers reads");
+    }
+    if equal(&mode, b"radix-edit") {
+        return radix_edit(&data, argument(3, 4)?);
+    }
+    if equal(&mode, b"radix-error") {
+        let log = input(3)?;
+        return radix_error(&data, &log, argument(4, 4)?);
+    }
+    if equal(&mode, b"checksum") {
+        return declaration_edit(
+            &data,
+            b"def m_frame.sf_checksum (",
+            b"\ntermination_by ",
+            b"(Makoto.Seq.get x0_data (x0_end - (1 : Int)))",
+            b"(Makoto.Seq.get x0_data x0_end)",
+        );
+    }
+    if equal(&mode, b"continued") {
+        return declaration_edit(
+            &data,
+            b"def m_frame.sf_continued (",
+            b"\ntermination_by ",
+            b"(MakotoPkg.m_frame.sf_continued x0_previous x0_data",
+            b"(MakotoPkg.m_frame.sf_continued (0 : Int) x0_data",
+        );
+    }
+    if equal(&mode, b"digest") {
+        let digest = hex(&data);
+        print_bytes(&digest);
+        return Some(true);
+    }
+    if equal(&mode, b"ground") {
+        let terms = input(3)?;
+        let footer = input(4)?;
+        return ground(&data, &terms, &footer);
+    }
+    if equal(&mode, b"wrong-crc") {
+        return changed(&data, b"theorem case3 : (10673 : Int)", b"theorem case3 : (10672 : Int)");
+    }
+    if equal(&mode, b"crc-line") {
+        let pos = unique(&data, b"theorem case3 : (10673 : Int)")?;
+        if pos >= data.len() {
+            return None;
+        }
+        let n = line_count(&data[0..pos]);
+        if n > usize::MAX - 2 {
+            return None;
+        }
+        print_uint(n as u64 + 2);
+        return Some(true);
+    }
+    if equal(&mode, b"library") {
+        let mut name = [0u8; 256];
+        let n = os_arg(3, &mut name);
+        if n <= 0 {
+            return None;
+        }
+        return library(&data, &name[0..n as usize]);
+    }
+    let other = input(3)?;
+    if equal(&mode, b"cases") {
+        return cases(&data, &other);
+    }
+    if equal(&mode, b"diff") {
+        return Some(differences(&data, &other));
+    }
+    if equal(&mode, b"rust") {
+        let terms = input(4)?;
+        return rust(&data, &other, &terms, argument(5, 4)? as usize);
+    }
+    let n = argument(4, 7)? as usize;
+    if n != 1 && n != 7 {
+        return None;
+    }
+    if equal(&mode, b"declarations") {
+        return declarations(&data, &other, n);
+    }
+    if equal(&mode, b"tables") {
+        return Some(tables(&data, &other, n));
+    }
+    None
+}
+
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mut cmd = [0u8; 24];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 {
+        return 2;
+    }
+    match run(&cmd[0..n as usize]) {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"missing artifact, changed source, or inconsistent probe observations\n");
+            1
+        },
+    }
+}

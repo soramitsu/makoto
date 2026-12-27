@@ -1,0 +1,140 @@
+// Format binary64 values the same way for screens and untimed reviews.
+use std::binary64::mul;
+use std::binary64::from_u64;
+use std::float_parse::ratio;
+const SIGN: u64 = 0x8000000000000000;
+const INF: u64 = 0x7ff0000000000000;
+
+// Exact round-to-nearest, ties-to-even, after a power-of-two scaling.
+// The Weierstrass objectives fit comfortably in signed Q48.
+pub fn integer(bits: u64, scale: u64) -> Option<i64> {
+    if (bits & 0x7fffffffffffffff) >= INF || scale > 48 {
+        return None;
+    }
+    let e = ((bits >> 52) & 2047) + scale;
+    if e < 1022 {
+        return Some(0);
+    }
+    if e >= 1086 {
+        return None;
+    }
+    let m = (bits & 0xfffffffffffff) | 0x10000000000000;
+    let mut n = 0u64;
+    if e >= 1075 {
+        n = m <<% ((e - 1075) as u32);
+    } else {
+        let k = (1075 - e) as u32;
+        n = m >> k;
+        let r = m -% (n <<% k);
+        let h = 1u64 <<% (k - 1);
+        if r > h || (r == h && n % 2 == 1) {
+            n = n +% 1;
+        }
+    }
+    if n >= SIGN {
+        return None;
+    }
+    if bits >= SIGN { Some(-(n as i64)) } else { Some(n as i64) }
+}
+
+pub fn decimal(bits: u64) -> bool {
+    if (bits & 0x7fffffffffffffff) >= INF {
+        return false;
+    }
+    let mut text = [0u8; 24];
+    let n = json_float::shortest(bits, &mut text, 0);
+    if n == 0 || n > 24 {
+        return false;
+    }
+    // Python's scientific notation starts at exponent -5, with at least
+    // two exponent digits. The library uses fixed form through -5.
+    let start = if bits >= SIGN { 1usize } else { 0usize };
+    if n >= start + 7
+        && text[start] == 48
+        && text[start + 1] == 46
+        && text[start + 2] == 48
+        && text[start + 3] == 48
+        && text[start + 4] == 48
+        && text[start + 5] == 48 {
+        if start == 1 {
+            print_str("-");
+        }
+        print_bytes(&text[start + 6..start + 7]);
+        if n > start + 7 {
+            print_str(".");
+            print_bytes(&text[start + 7..n]);
+        }
+        print_str("e-05");
+    } else if n >= 4 && text[n - 3] == 101 && text[n - 2] == 45 {
+        print_bytes(&text[0..n - 1]);
+        print_str("0");
+        print_bytes(&text[n - 1..n]);
+    } else {
+        print_bytes(&text[0..n]);
+    }
+    true
+}
+
+pub fn rounded(bits: u64, places: usize, fixed: bool) -> bool {
+    if places > 6 {
+        return false;
+    }
+    let mut scale = 1u64;
+    for i in 0usize..places {
+        scale = scale *% 10;
+    }
+    if scale == 0 {
+        return false;
+    }
+    let product = match mul(bits, from_u64(scale)) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let signed = match integer(product, 0) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    if signed == i64::MIN {
+        return false;
+    }
+    if bits >= SIGN {
+        print_str("-");
+    }
+    let n = if signed < 0 { (-signed) as u64 } else { signed as u64 };
+    print_uint(n / scale);
+    let mut rem = n % scale;
+    if places != 0 {
+        print_str(".");
+    }
+    for j in 0usize..places {
+        scale = scale / 10;
+        if scale == 0 {
+            return false;
+        }
+        print_uint(rem / scale);
+        rem = rem % scale;
+        if rem == 0 && !fixed {
+            break;
+        }
+    }
+    true
+}
+
+pub fn rounded_ratio(a: i128, b: i128, places: usize, fixed: bool) -> Option<u64> {
+    if a < 0
+        || b <= 0
+        || a >= 10000000000000000000000000000000000000
+        || b >= 10000000000000000000000000000000000000 {
+        return None;
+    }
+    let r = ratio(a as u128, b as u128);
+    let ok = rounded(r, places, fixed);
+    if !ok {
+        return None;
+    }
+    Some(r)
+}

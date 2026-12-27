@@ -1,0 +1,445 @@
+use std::bytes::find;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+
+// Multiplication by -7 inverts multiplication by 73 modulo 256. Enumerate
+// the 16 possible multiples of 17 to obtain the terminal bytes independently.
+pub fn terminal(x: u8) -> bool {
+    if x == 0 {
+        return true;
+    }
+    let mut i = 1u8;
+    while i < 16
+        decreases 16u8 - i
+    {
+        if (i *% 17u8) *% 249u8 == x {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Consume an exact fragment inside model.function. Offset zero is outside
+// this nested object, so it can carry a mismatch through the whole check.
+fn take(json: &[u8], pos: usize, wanted: &[u8]) -> usize {
+    if pos == 0 || pos > json.len() || wanted.len() > json.len() - pos {
+        return 0;
+    }
+    if find(&json[pos..pos + wanted.len()], &wanted, 0) != 0 {
+        return 0;
+    }
+    pos + wanted.len()
+}
+
+fn decimal(json: &[u8], pos: usize, x: u8) -> usize {
+    let digits = [48u8 + x / 100, 48u8 + (x / 10) % 10, 48u8 + x % 10];
+    if x < 10 {
+        return take(&json, pos, &digits[2..3]);
+    }
+    if x < 100 {
+        return take(&json, pos, &digits[1..3]);
+    }
+    take(&json, pos, &digits)
+}
+
+fn guard_table(json: &[u8], pos: usize) -> bool {
+    let mut i = take(
+        &json,
+        pos,
+        b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":\"steps\",\"tree\":{\"default\":false,\"stops\":[",
+    );
+    let mut x = 0usize;
+    while x < 256
+        decreases 256usize - x
+    {
+        let byte = x as u8;
+        if terminal(byte) {
+            if x != 0 {
+                i = take(&json, i, b",");
+            }
+            i = take(&json, i, b"{\"context\":[");
+            i = decimal(&json, i, byte);
+            i = take(&json, i, b"],\"index\":0,\"row\":[");
+            i = decimal(&json, i, byte);
+            i = take(&json, i, b"]}");
+        }
+        x += 1;
+    }
+    i = take(&json, i, b"]}}");
+    i != 0 && i == end(&json, pos)
+}
+
+fn has(json: &[u8], object: usize, key: &[u8], wanted: &[u8]) -> bool {
+    is_value(&json, field(&json, object, &key), &wanted)
+}
+
+// The learned tree first checks channel zero for zero. Otherwise the
+// full-width position must reach the pooled context plus 257.
+fn learned_guard(json: &[u8], pos: usize) -> bool {
+    let start = take(
+        &json,
+        pos,
+        b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":\"steps\",\"tree\":{",
+    );
+    let second = take(
+        &json,
+        start,
+        b"\"no\":{\"no\":false,\"test\":{\"base\":{\"context\":0},\"offset\":257,\"op\":\">=\"},\"yes\":true},",
+    );
+    let stop = take(
+        &json,
+        second,
+        b"\"test\":{\"left\":{\"channel\":0},\"op\":\"==\",\"right\":{\"constant\":0}},\"yes\":true}}",
+    );
+    stop != 0 && stop == end(&json, pos)
+}
+
+fn periodic_guard(json: &[u8], pos: usize) -> bool {
+    let start = take(
+        &json,
+        pos,
+        b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":\"steps\",\"symbolic\":true,\"tree\":{",
+    );
+    let second = take(
+        &json,
+        start,
+        b"\"no\":{\"no\":false,\"test\":{\"context\":[2],\"offset\":257,\"op\":\"deadline\",\"row\":[0]},\"yes\":true},",
+    );
+    let stop = take(
+        &json,
+        second,
+        b"\"test\":{\"feature\":{\"channel\":0},\"modulus\":7,\"op\":\"modulo\",\"remainder\":3},\"yes\":true}}",
+    );
+    stop != 0 && stop == end(&json, pos)
+}
+
+fn decoder(json: &[u8], model: usize, table: bool, periodic: bool, custom: bool) -> bool {
+    let d = field(&json, model, b"decoder");
+    if !has(&json, model, b"output_channels", b"1")
+        || !has(&json, model, b"pooling", b"\"clipped-sum\"")
+        || !has(&json, d, b"initial", b"[{\"bias\":0,\"weights\":[1]}]")
+        || !has(&json, d, b"transition", b"[{\"bias\":0,\"weights\":[0,1,0]}]") {
+        return false;
+    }
+    if !has(&json, model, b"variable_length", b"true")
+        || !has(&json, model, b"output_scope", b"\"sequence\"")
+        || !has(&json, d, b"kind", b"\"autoregressive\"")
+        || !has(&json, d, b"limit", b"null")
+        || !has(&json, d, b"index", b"\"low-byte\"") {
+        return false;
+    }
+    let length = field(&json, d, b"length");
+    if length != json.len() && !is_value(&json, length, b"null") {
+        return false;
+    }
+    if field(&json, model, b"stop") != json.len() || field(&json, model, b"count") != json.len() {
+        return false;
+    }
+    let rule = field(&json, model, b"function");
+    if custom {
+        return rule == json.len()
+            && has(&json, model, b"output_length", b"\"predicate\"")
+            && has(
+                &json,
+                model,
+                b"predicate",
+                b"{\"before_emit\":true,\"function\":\"flow::halt\",\"index\":\"usize\",\"limit\":\"steps\"}",
+            );
+    }
+    if field(&json, model, b"predicate") != json.len() {
+        return false;
+    }
+    if periodic {
+        return has(&json, model, b"output_length", b"\"generalize\"")
+            && periodic_guard(&json, rule);
+    }
+    if !has(&json, model, b"output_length", b"\"function\"") {
+        return false;
+    }
+    if table {
+        return guard_table(&json, rule);
+    }
+    learned_guard(&json, rule)
+}
+
+// Pin the provided inputs as well as the counts. Every single-byte table
+// input has two steps; 16 stop immediately. The custom fixture uses the
+// closed form min(steps, 257 + context) for nonzero context.
+fn training(json: &[u8], check: usize, table: bool, periodic: bool) -> bool {
+    if !has(&json, check, b"max_error", b"0") {
+        return false;
+    }
+    if periodic {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:01e2a2e17b5528cc9a923c309756724c58366791f5322598951ab78038098c76\"",
+        )
+            && has(&json, check, b"exact", b"24")
+            && has(&json, check, b"exact_lengths", b"24")
+            && has(&json, check, b"exact_coordinates", b"5275")
+            && has(&json, check, b"empty_outputs", b"8");
+    }
+    if table {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:5a5ff1783ffe9a7dcf8542ce3436ec29d56bf28bb9984e9db862346a8b36de47\"",
+        )
+            && has(&json, check, b"exact", b"256")
+            && has(&json, check, b"exact_lengths", b"256")
+            && has(&json, check, b"exact_coordinates", b"480")
+            && has(&json, check, b"empty_outputs", b"16");
+    }
+    has(
+        &json,
+        check,
+        b"inputs_digest",
+        b"\"sha256:ed1007bf60d966d6d65e3731a657e0ab464b24517c632dd03dbd4453efeb0b21\"",
+    )
+        && has(&json, check, b"exact", b"16")
+        && has(&json, check, b"exact_lengths", b"16")
+        && has(&json, check, b"exact_coordinates", b"2404")
+        && has(&json, check, b"empty_outputs", b"3")
+}
+
+// With at most one edge, each possible sender value occurs once in a
+// one-node graph and 4*n times in two-node graphs for n possible values.
+// Edgeless graphs have context zero, which emits up to 257 bytes in
+// periodic mode and nothing otherwise. Each graph has four budgets.
+fn finite(json: &[u8], eq: usize, table: bool, periodic: bool) -> bool {
+    if !has(&json, eq, b"method", b"\"exhaustive-interpreter-v1\"") {
+        return false;
+    }
+    if periodic {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"graph\",\"max_edges\":1,\"max_nodes\":2,\"steps\":[0,2,259,768],\"values\":[1,3,39,251]}",
+        )
+            && has(&json, eq, b"inputs", b"352")
+            && has(&json, eq, b"coordinates", b"46632")
+            && has(&json, eq, b"output_rows", b"46632");
+    }
+    if table {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"graph\",\"max_edges\":1,\"max_nodes\":2,\"steps\":[0,1,3,257],\"values\":[0,7,10,255]}",
+        )
+            && has(&json, eq, b"inputs", b"352")
+            && has(&json, eq, b"coordinates", b"8874")
+            && has(&json, eq, b"output_rows", b"8874");
+    }
+    has(
+        &json,
+        eq,
+        b"domain",
+        b"{\"kind\":\"graph\",\"max_edges\":1,\"max_nodes\":2,\"steps\":[0,3,259,520],\"values\":[0,2,255]}",
+    )
+        && has(&json, eq, b"inputs", b"204")
+        && has(&json, eq, b"coordinates", b"16835")
+        && has(&json, eq, b"output_rows", b"16835")
+}
+
+// Under injected allocation failures the single bulk reservation would
+// change a reachable result. Only the ordinary implementation may pass.
+fn allocations(json: &[u8], eq: usize) -> bool {
+    if !has(&json, eq, b"method", b"\"exhaustive-allocations-v1\"")
+        || !has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"allocation\":\"all\",\"kind\":\"graph\",\"max_edges\":1,\"max_nodes\":1,\"steps\":[0,2,5,260],\"values\":[0,1,7]}",
+        )
+        || !has(&json, eq, b"inputs", b"24")
+        || !has(&json, eq, b"paths", b"56")
+        || !has(&json, eq, b"output_rows", b"532")
+        || !has(&json, eq, b"coordinates", b"532")
+        || !has(&json, eq, b"allocation_errors", b"0")
+        || !has(&json, eq, b"multiple_failure_paths", b"0") {
+        return false;
+    }
+    let attempts = field(&json, 0, b"attempts");
+    let mut n = 0usize;
+    let mut accepted = false;
+    while n < json.len()
+        decreases json.len() - n
+    {
+        let trial = item(&json, attempts, n);
+        if trial == json.len() {
+            break;
+        }
+        if has(&json, trial, b"accepted", b"true") {
+            if !has(&json, trial, b"optimization", b"null") {
+                return false;
+            }
+            accepted = true;
+        }
+        n += 1;
+    }
+    accepted
+}
+
+fn positive(json: &[u8], pos: usize) -> bool {
+    if pos >= json.len() || json[pos] < 49 || json[pos] > 57 {
+        return false;
+    }
+    let stop = end(&json, pos);
+    if stop <= pos || stop > json.len() {
+        return false;
+    }
+    let mut i = pos + 1;
+    while i < stop
+        decreases stop - i
+    {
+        if json[i] < 48 || json[i] > 57 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn identity(json: &[u8], eq: usize) -> bool {
+    if !has(&json, eq, b"method", b"\"core-identity-v1\"")
+        || !has(&json, eq, b"domain", b"\"all\"")
+        || !positive(&json, field(&json, eq, b"canonical_bytes")) {
+        return false;
+    }
+    let start = field(&json, eq, b"teacher_digest");
+    let stop = end(&json, start);
+    if start >= json.len() || stop <= start || stop > json.len() || stop - start != 66 {
+        return false;
+    }
+    if json[start] != 34 || json[stop - 1] != 34 {
+        return false;
+    }
+    let mut i = start + 1;
+    while i < stop - 1
+        decreases stop - 1 - i
+    {
+        let c = json[i];
+        if !(48 <= c && c <= 57) && !(97 <= c && c <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    has(&json, eq, b"candidate_digest", &json[start..stop])
+}
+
+pub fn validate(
+    json: &[u8],
+    table: bool,
+    periodic: bool,
+    custom: bool,
+    all: bool,
+    failures: bool,
+) -> bool {
+    if json.len() == 0 || (table && (periodic || custom || all)) || (periodic && custom) {
+        return false;
+    }
+    if failures && (table || periodic || custom || all) {
+        return false;
+    }
+    let stop = end(&json, 0);
+    if stop != json.len() {
+        if stop >= json.len() || stop + 1 != json.len() || json[stop] != 10 {
+            return false;
+        }
+    }
+    let eq = field(&json, 0, b"equivalence");
+    let evidence = field(&json, 0, b"proof");
+    if !has(&json, eq, b"status", b"\"proved\"")
+        || !has(&json, evidence, b"assumptions", b"0")
+        || !decoder(&json, field(&json, 0, b"model"), table, periodic, custom)
+        || !training(&json, field(&json, 0, b"validation"), table, periodic) {
+        return false;
+    }
+    if all {
+        return identity(&json, eq);
+    }
+    if failures {
+        return allocations(&json, eq);
+    }
+    finite(&json, eq, table, periodic)
+}
+
+// The 24 pinned periodic training rows yield these 21 distinct totals.
+// All are positive even bytes, disjoint from zero and the four odd totals
+// in the finite proof domain. The sender pairs (0, b) cover every byte.
+const TRAINED: [u8; 21] = [
+    2,
+    4,
+    6,
+    8,
+    10,
+    12,
+    14,
+    16,
+    20,
+    24,
+    28,
+    38,
+    40,
+    52,
+    66,
+    80,
+    102,
+    130,
+    178,
+    222,
+    252,
+];
+
+pub fn trained(value: u8) -> bool {
+    if value == 0 || value % 2 != 0 {
+        return false;
+    }
+    for i in 0usize..21 {
+        if TRAINED[i] == value {
+            return true;
+        }
+    }
+    false
+}
+
+fn periodic_report()
+    uses io
+{
+    print_bytes(b"\"training_contexts\":[");
+    for i in 0usize..21 {
+        if i > 0 {
+            print_bytes(b",");
+        }
+        print_bytes(b"[");
+        print_uint(TRAINED[i] as u64);
+        print_bytes(b"]");
+    }
+    print_bytes(b"],\"proof_fixture_contexts\":[[0],[1],[3],[39],[251]],");
+    print_bytes(
+        b"\"native_contexts\":{\"total\":256,\"unseen_in_training\":235,\"outside_both_fixtures\":230},",
+    );
+    print_bytes(
+        b"\"finite_domain\":{\"inputs\":352,\"unseen\":352,\"output_rows\":46632,\"coordinates\":46632}",
+    );
+}
+
+pub fn domain(table: bool, periodic: bool, failures: bool) {
+    if table {
+        print_bytes(b"\"finite_domain\":{\"inputs\":352,\"unseen\":352,\"output_rows\":8874}");
+    } else if periodic {
+        periodic_report();
+    } else if failures {
+        print_bytes(b"\"finite_domain\":{\"inputs\":24,\"unseen\":23,\"output_rows\":532}");
+    } else {
+        print_bytes(b"\"finite_domain\":{\"inputs\":204,\"unseen\":204,\"output_rows\":16835}");
+    }
+}

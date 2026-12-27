@@ -1,0 +1,469 @@
+// A1 §1 and §8.7. The template checked against the appendix and the
+// wrappers submitted to Lean share the same renderer.
+use std::fs::read;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::utf8::valid;
+use std::json_text::compact;
+use std::json::end;
+use std::json::is_value;
+
+fn arg(index: usize) -> Option<Vec<u8>>
+    uses env, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    let mut data: Vec<u8> = vec_new();
+    let ok = append(&mut data, &path[0..n as usize]);
+    if !ok { return None; }
+    Some(data)
+}
+
+fn file(index: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let path = arg(index)?;
+    match read(&path, 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn at(data: &[u8], pos: usize, word: &[u8]) -> bool {
+    pos <= data.len() && word.len() <= data.len() - pos && equal(&data[pos..pos + word.len()], &word)
+}
+
+fn frame(goals: bool, head: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let ok = if head {
+        if goals {
+            append(&mut out, b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n")
+        } else {
+            append(&mut out, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n")
+        }
+    } else if goals {
+        append(&mut out, b"end MakotoPkg.Goals\n")
+    } else {
+        append(&mut out, b"end\nend MakotoPkg\n")
+    };
+    if !ok { return None; }
+    Some(out)
+}
+
+fn render(n: &[u8], script: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let head = append(&mut out, b"import Makoto.Proof.Auto\nimport MakotoPkg.Defs\nimport MakotoPkg.Goals\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G");
+    let first = append(&mut out, &n);
+    let unfold = append(&mut out, b" := by\n  unfold MakotoPkg.Goals.G");
+    let second = append(&mut out, &n);
+    if !head || !first || !unfold || !second { return None; }
+    let mut stop = 0usize;
+    let mut content = false;
+    for i in 0usize..script.len() {
+        let c = script[i];
+        if c == 10 {
+            content = false;
+        } else if c != 32 && c != 9 && c != 13 {
+            content = true;
+        }
+        if content && c != 13 {
+            stop = i + 1;
+        }
+    }
+    let mut pos = 0usize;
+    while pos < stop
+        decreases stop - pos
+    {
+        let e = find(&script, b"\n", pos);
+        if e < pos || e > script.len() || stop > script.len() { return None; }
+        let next = if e < stop { e } else { stop };
+        let end = if next > pos && script[next - 1] == 13 { next - 1 } else { next };
+        let nl = append(&mut out, b"\n");
+        if !nl { return None; }
+        if end > pos && end <= script.len() {
+            let indent = append(&mut out, b"  ");
+            let line = append(&mut out, &script[pos..end]);
+            if !indent || !line { return None; }
+        }
+        if next >= stop { break; }
+        pos = next + 1;
+    }
+    if stop == 0 {
+        let blank = append(&mut out, b"\n");
+        if !blank { return None; }
+    }
+    let final_lf = append(&mut out, b"\n");
+    if !final_lf { return None; }
+    Some(out)
+}
+
+fn block(book: &[u8], key: &[u8], data: &[u8], whole: bool) -> bool {
+    let mut found = false;
+    let mut pos = 0usize;
+    while pos < book.len()
+        decreases book.len() - pos
+    {
+        let lead = find(&book, b"```lean\n", pos);
+        if lead == book.len() { break; }
+        if lead < pos || lead > book.len() || book.len() - lead < 8 { return false; }
+        let start = lead + 8;
+        let end = find(&book, b"```", start);
+        if end < start || end >= book.len() { return false; }
+        if at(&book, start, &key) {
+            if found { return false; }
+            found = true;
+            if whole {
+                if !equal(&book[start..end], &data) { return false; }
+            } else {
+                let index = find(&data, &book[start..end], 0);
+                if index == 0 || index >= data.len() || data[index - 1] != 10 || end - start >= data.len() - index
+                    || data[index + (end - start)] != 10 {
+                    return false;
+                }
+            }
+        }
+        pos = end + 1;
+    }
+    found
+}
+
+fn quoted(book: &[u8], start: usize, end: usize, text: &[u8]) -> bool {
+    if start >= end || end > book.len() { return false; }
+    let mut pos = start;
+    for i in 0usize..text.len() {
+        if pos >= end { return false; }
+        if text[i] == 10 {
+            if end - pos < 2 || !at(&book, pos, b"\\n") { return false; }
+            pos += 2;
+        } else {
+            if book[pos] != text[i] { return false; }
+            pos += 1;
+        }
+    }
+    pos < end && book[pos] == 96
+}
+
+fn quoted_frame(book: &[u8], key: &[u8], goals: bool) -> Option<bool>
+    uses alloc
+{
+    let head = frame(goals, true)?;
+    let tail = frame(goals, false)?;
+    let pos = find(&book, &key, 0);
+    if pos >= book.len() || key.len() >= book.len() - pos { return None; }
+    let start = pos + key.len();
+    let end = find(&book, b"\n- ", start);
+    let a = find(&book, b"`", start);
+    let marker = b"the footer `";
+    let b = find(&book, &marker, a);
+    if a >= end || b >= end || end > book.len() || marker.len() >= end - b { return None; }
+    Some(quoted(&book, a + 1, end, &head) && quoted(&book, b + marker.len(), end, &tail))
+}
+
+fn appendix(book: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let defs = quoted_frame(&book, b"- `Defs`: the prologue", false)?;
+    let goals = quoted_frame(&book, b"- `Goals`: the prologue", true)?;
+    if !defs || !goals { return Some(false); }
+    let options = b"fixed frontend options — `autoImplicit := false`, `linter.unusedVariables := false` and\n`maxRecDepth := 4096` — set by the driver";
+    if !at(&book, find(&book, b"fixed frontend options", 0), &options) {
+        return Some(false);
+    }
+    let expected = render(b"<n>", b"<script, each line indented by two spaces>")?;
+    Some(block(&book, b"import Makoto.Proof.Auto", &expected, true))
+}
+
+fn digit(c: u8) -> bool {
+    48 <= c && c <= 57
+}
+
+fn word(c: u8) -> bool {
+    digit(c) || c == 95 || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+// Bare numerical literals can elaborate by defaulting to the wrong type.
+// Ukehi generates ASCII identifiers and parenthesizes signed literals.
+fn carriers(data: &[u8]) -> bool {
+    let mut start = 0usize;
+    for i in 0usize..data.len()
+        invariant start <= i
+    {
+        if !digit(data[i]) {
+            start = i + 1;
+        } else if i + 1 == data.len() || !word(data[i + 1]) {
+            if start > 0 && word(data[start - 1]) { continue; }
+            let prefix = (start > 0 && data[start - 1] == 40)
+                || (start >= 2 && data[start - 1] == 45 && data[start - 2] == 40);
+            if !prefix || (!at(&data, i + 1, b" : Int)") && !at(&data, i + 1, b" : Nat)")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn binders(data: &[u8]) -> bool {
+    let prefix = b"  ∀ ";
+    let first = prefix.len();
+    if first >= data.len() || !at(&data, 0, &prefix) { return false; }
+    let mut name = first;
+    let mut colon = false;
+    let mut start = first;
+    for i in first..data.len()
+        invariant name <= i && start <= i
+    {
+        if i == start {
+            if data[i] != 40 { return false; }
+            name = i + 1;
+            colon = false;
+        } else if !colon {
+            if word(data[i]) { continue; }
+            if i == name || !at(&data, i, b" : ") { return false; }
+            colon = true;
+            name = i;
+        } else if data[i] == 44 {
+            return i + 1 == data.len() && i - name >= 5 && i > 0 && data[i - 1] == 41;
+        } else if i > 0 && i - name >= 5 && data[i - 1] == 41 && at(&data, i, b" (") {
+            start = i + 1;
+        }
+    }
+    false
+}
+
+fn hypothesis(data: &[u8], index: usize) -> bool {
+    let suffix = b") →";
+    if !at(&data, 0, b"(h") || data.len() < suffix.len() || !at(&data, data.len() - suffix.len(), &suffix) {
+        return false;
+    }
+    let end = find(&data, b" : ", 2);
+    if end <= 2 || end >= data.len() || data[2] == 48 { return false; }
+    match parse_u64(&data[2..end]) {
+        Some(n) => n == index as u64,
+        None => false,
+    }
+}
+
+fn goal_body(data: &[u8]) -> bool {
+    if !carriers(&data) { return false; }
+    let quantified = at(&data, 0, b"  ∀ (");
+    let mut start = 0usize;
+    let mut fact = 1usize;
+    for i in 0usize..data.len()
+        invariant start <= i && fact <= start + 1 && start < 67108865
+    {
+        if data[i] == 10 {
+            if quantified && start == 0 {
+                if !binders(&data[start..i]) { return false; }
+            } else {
+                let indent = if quantified { 4usize } else { 2usize };
+                if !at(&data, start, b"  ") || (quantified && !at(&data, start, b"    "))
+                    || i - start <= indent || !hypothesis(&data[start + indent..i], fact) {
+                    return false;
+                }
+                fact += 1;
+            }
+            if i >= 67108864 { return false; }
+            start = i + 1;
+        }
+    }
+    let indent = if quantified { 4usize } else { 2usize };
+    start <= data.len() && data.len() - start > indent && data[start + indent] != 32
+        && at(&data, start, b"  ") && (!quantified || (start > 0 && at(&data, start, b"    ")))
+}
+
+fn layout(data: &[u8]) -> bool {
+    if !valid(&data) { return false; }
+    for i in 0usize..data.len() {
+        if (i == 0 || data[i - 1] == 10) && at(&data, i, b"def G") {
+            if data.len() - i <= 5 || !digit(data[i + 5]) || data[i + 5] == 48 { return false; }
+            let mut end = i + 5;
+            while end < data.len() && digit(data[end])
+                decreases data.len() - end
+            {
+                end += 1;
+            }
+            let header = b" : Prop :=";
+            if end >= data.len() || !at(&data, end, &header) { continue; }
+            if data.len() - end <= header.len() || data[end + header.len()] != 10 { return false; }
+            let start = end + header.len() + 1;
+            let stop = find(&data, b"\n\n", start);
+            if start >= stop || stop > data.len() || !goal_body(&data[start..stop]) { return false; }
+        }
+    }
+    true
+}
+
+fn separator(data: &[u8], i: usize) -> bool {
+    i >= 2 && i <= data.len() && data[i - 1] == 10 && data[i - 2] == 10 && (i == 2 || data[i - 3] != 10)
+}
+
+fn canonical(data: &[u8], goals: bool) -> Option<bool>
+    uses alloc
+{
+    let head = frame(goals, true)?;
+    let tail = frame(goals, false)?;
+    if !at(&data, 0, &head) || tail.len() >= data.len() || !at(&data, data.len() - tail.len(), &tail)
+        || find(&data, b"/-", 0) != data.len() || find(&data, b"--", 0) != data.len()
+        || find(&data, b"set_option", 0) != data.len() || find(&data, b"\r", 0) != data.len() {
+        return Some(false);
+    }
+    let end = data.len() - tail.len();
+    let begin = head.len();
+    if begin >= end || !separator(&data, end) { return Some(false); }
+    let mut found = false;
+    for i in begin..end {
+        if (i == 0 || data[i - 1] == 10) && (at(&data, i, b"structure ") || at(&data, i, b"inductive ") || at(&data, i, b"def ")) {
+            if (!found && i != begin + 1) || !separator(&data, i) { return Some(false); }
+            found = true;
+        }
+    }
+    Some(found || end == begin + 1)
+}
+
+fn normative(book: &[u8], data: &[u8], goals: bool) -> bool {
+    if goals {
+        block(&book, b"def G2 ", &data, false) && block(&book, b"def G3 ", &data, false)
+    } else {
+        block(&book, b"structure m_geo", &data, false) && block(&book, b"def m_search", &data, false)
+            && block(&book, b"def m_ledger", &data, false)
+    }
+}
+
+// Recovery after elaboration cannot stand in for checking the raw Int
+// fallback. Build the full 256-arm expression at the normal recursion depth.
+fn exhaustive() -> Option<bool>
+    uses alloc, io
+{
+    let head = frame(false, true)?;
+    let tail = frame(false, false)?;
+    print_bytes(&head);
+    print_str("\ndef m_match.sf_byte (x0_x : Int) : Int :=\n  ");
+    for n in 0usize..256usize {
+        if n != 0 { print_str("("); }
+        print_str("if x0_x = (");
+        print_uint(n as u64);
+        print_str(" : Int) then (");
+        print_uint((n + 1) as u64);
+        print_str(" : Int) else ");
+    }
+    print_str("(0 : Int)");
+    for i in 0usize..255usize { print_str(")"); }
+    print_str("\n\n");
+    print_bytes(&tail);
+    Some(true)
+}
+
+// Lake writes unescaped top-level field names. Check the unique packages
+// field in the root object, independently of nested dependency metadata.
+fn empty_packages(json: &[u8]) -> bool {
+    if json.len() < 2 || json[0] != 123 { return false; }
+    let mut pos = 1usize;
+    let mut found = false;
+    while pos < json.len()
+        decreases json.len() - pos
+    {
+        let colon = end(&json, pos);
+        if colon <= pos || colon >= json.len() || json[colon] != 58
+            || find(&json, b"\\", pos) < colon { return false; }
+        if is_value(&json, pos, b"\"packages\"") {
+            if found || !is_value(&json, colon + 1, b"[]") { return false; }
+            found = true;
+        }
+        let next = end(&json, colon + 1);
+        if next <= pos || next >= json.len() { return false; }
+        if json[next] == 125 { return found && next + 1 == json.len(); }
+        if json[next] != 44 { return false; }
+        pos = next + 1;
+    }
+    false
+}
+
+fn toolchain(text: &[u8]) -> bool {
+    let pin = b"leanprover/lean4:v4.30.0";
+    let mut found = false;
+    let mut stop = 0usize;
+    for i in 0usize..text.len() {
+        if i < stop || text[i] == 32 || (9 <= text[i] && text[i] <= 13) { continue; }
+        if found || pin.len() > text.len() - i || !at(&text, i, &pin) { return false; }
+        found = true;
+        stop = i + pin.len();
+    }
+    found
+}
+
+fn preflight() -> Option<bool>
+    uses io, env, fs, alloc
+{
+    let version = file(2)?;
+    if !at(&version, 0, b"Lean (version 4.30.0,") {
+        eprint_bytes(b"unexpected kernel version: ");
+        eprint_bytes(&version);
+        return Some(false);
+    }
+    let manifest = file(3)?;
+    let json = compact(&manifest)?;
+    if !valid(&manifest) || !empty_packages(&json) {
+        eprint_bytes(b"expected an empty Lean package list\n");
+        return Some(false);
+    }
+    let pin = file(4)?;
+    if !toolchain(&pin) {
+        eprint_bytes(b"expected the pinned Lean 4.30.0 toolchain\n");
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn run() -> Option<bool>
+    uses env, alloc, fs, io
+{
+    let mode = argument(1, 7)?;
+    if mode == 7 { return preflight(); }
+    if mode == 0 {
+        let book = file(2)?;
+        return appendix(&book);
+    }
+    if mode == 1 {
+        let goals = argument(2, 1)? == 1;
+        let head = frame(goals, true)?;
+        let tail = frame(goals, false)?;
+        print_bytes(&head);
+        println();
+        print_bytes(&tail);
+        return Some(true);
+    }
+    if mode == 2 {
+        let n = arg(2)?;
+        let script = file(3)?;
+        let out = render(&n, &script)?;
+        print_bytes(&out);
+        return Some(true);
+    }
+    if mode == 5 { return exhaustive(); }
+    let data = file(2)?;
+    if mode == 4 { return Some(layout(&data)); }
+    let goals = argument(3, 1)? == 1;
+    let ok = canonical(&data, goals)?;
+    if !ok || mode == 6 { return Some(ok); }
+    let book = file(4)?;
+    Some(layout(&data) && normative(&book, &data, goals))
+}
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    match run() {
+        Some(ok) => if ok { 0 } else { 1 },
+        None => 1,
+    }
+}

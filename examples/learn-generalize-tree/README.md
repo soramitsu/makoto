@@ -13,7 +13,7 @@ zero-based position reaches `3*x + 2*y + 263`. The longest result has
 
 ## Fit and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -68,19 +68,20 @@ This interpreter proof only covers these cases with successful allocation.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-all.json"
 ```
 
-The [driver](benchmark.py) verifies the rule and replays the proof. It
+The [driver](benchmark.sh) verifies the rule and replays the proof. It
 checks every one of the 65,536 possible leaves at a budget of 1,600,
 plus 768 cases just before, at and after the stopping position. Of these
 leaf contexts, 65,517 are absent from training and **65,504 are absent
-from both training and the finite proof domain**. The oracle adds in
-arbitrary precision, clips once per channel and builds the expected
-vector by repetition.
+from both training and the finite proof domain**. The
+[Makoto oracle](../learn-fold/bench/src/main.mkt) scans the input bytes,
+saturates each channel at 255 and repeats the pair up to the expected
+stopping position.
 
 Ten timing workloads cover 184 trees whose totals never occur in
 training. Both implementations also run on a 64 KiB worker stack
@@ -109,7 +110,7 @@ left child alone and after combining both readings.
 ### Measure the traversal separately
 
 ```sh
-python3 -B "$pkg/benchmark.py" --isolate-fold --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --isolate-fold --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/fold.json"
 ```
 

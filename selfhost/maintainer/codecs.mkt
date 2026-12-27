@@ -1,0 +1,97 @@
+// Independent answers for libraries/conformance/codecs/src/main.mkt.
+// This program has no dependencies on the three libraries under test.
+fn emit(value: u64) uses io {
+    print_uint(value);
+    print_str(" ");
+}
+
+fn hex_line(digits: &[u8]) uses io {
+    let mut byte: usize = 0;
+    while byte < 256
+        decreases 256 - byte
+    {
+        emit(digits[byte / 16] as u64);
+        emit(digits[byte % 16] as u64);
+        byte += 1;
+    }
+    println();
+}
+
+// Carry the residual bits from the previous byte. The divisor after
+// taking one sextet is 4, 16 or 64. At 64 a second sextet is ready.
+fn sextets(alphabet: &[u8], pad: bool) uses io {
+    let mut pending: usize = 0;
+    let mut scale: usize = 1;
+    let mut byte: usize = 0;
+    while byte < 256
+        decreases 256 - byte
+    {
+        let total = pending * 256 + byte;
+        scale = scale * 4;
+        emit(alphabet[total / scale] as u64);
+        pending = total % scale;
+        if scale == 64 {
+            emit(alphabet[pending] as u64);
+            pending = 0;
+            scale = 1;
+        }
+        byte += 1;
+    }
+    // Exactly 256 bytes leave two bits at the end.
+    assert scale == 4;
+    emit(alphabet[pending * 16] as u64);
+    if pad {
+        emit(61);
+        emit(61);
+    }
+    println();
+}
+
+// Test the membership rules by ASCII ranges. After an initial 'A', a
+// canonical last sextet for one byte has its four unused low bits clear.
+fn accepted(byte: usize) -> u64 {
+    let lower = byte >= 97 && byte <= 122;
+    let upper = byte >= 65 && byte <= 90;
+    let digit = byte >= 48 && byte <= 57;
+    let mut bits: u64 = 0;
+    if digit || (lower && byte <= 102) || (upper && byte <= 70) { bits += 1; }
+    if digit || lower || upper || byte == 43 || byte == 47 { bits += 2; }
+    if digit || lower || upper || byte == 45 || byte == 95 { bits += 4; }
+    if byte == 65 || byte == 81 || byte == 103 || byte == 119 { bits += 24; }
+    bits
+}
+
+// For bytes 0..255, the new first sum adds the triangular number.
+// The second adds 256 copies of the initial low half and the sum
+// of all prefix sums, equal to n(n-1)(n+1)/6 for n = 256.
+fn checksum(seed: u64) -> u64 {
+    let n: u64 = 256;
+    let low = seed % 65536;
+    let a = (low + n * (n - 1) / 2) % 65521;
+    let b = (seed / 65536 + n * low + n * (n - 1) * (n + 1) / 6) % 65521;
+    b * 65536 + a
+}
+
+fn main() uses io {
+    let lower = b"0123456789abcdef";
+    let upper = b"0123456789ABCDEF";
+    let standard = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let url = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    hex_line(&lower);
+    hex_line(&upper);
+    sextets(&standard, true);
+    sextets(&url, false);
+    let mut byte: usize = 0;
+    while byte < 256
+        decreases 256 - byte
+    {
+        emit(accepted(byte));
+        byte += 1;
+    }
+    println();
+    let sum = checksum(1);
+    emit(sum);
+    emit(checksum(sum));
+    print_uint(checksum(4294967295));
+    println();
+}

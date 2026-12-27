@@ -87,16 +87,22 @@ consume stack space proportional to its depth.
 
 ## Benchmark unseen shapes
 
+The tree benchmarks use the current Makoto toolchain, Clang, a POSIX
+shell and `jq`. Run the launcher from a checkout with those tools on
+your path or pass the compiler paths explicitly.
+
 ```sh
-python3 -B examples/learn-fold/benchmark.py \
+sh examples/learn-fold/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/fold-timings.json"
 ```
 
-The [benchmark](benchmark.py) refits the preview in a temporary package.
-It compiles the verified release C with a [private driver](bench.c) in the
-same translation unit. This keeps ownership of every fixture in the driver
-and uses shared borrows for the two Makoto functions.
+The [benchmark](benchmark.sh) refits the preview in a temporary package.
+The tree examples share a [Makoto validator](bench/src/validation.mkt)
+that checks the training data digest, model shape and proof assumptions.
+The launcher compiles the verified release C with a [private driver](bench.c)
+in the same translation unit. The driver owns the tree arena and passes
+shared borrows to the two Makoto functions.
 
 Before timing, a worker with a 64 KiB stack checks both functions on a
 262,144-level tree with a single nonzero reading at its deepest node.
@@ -107,7 +113,8 @@ and 11 levels. Chains alternating left and right have 64 and 2,048 levels.
 The final workload uses four chains with 262,144 levels each. The last
 node always contributes. Some trees have only that node set, so missing
 the deepest node changes the result. Half the totals exceed 255.
-Python computes the expected bytes directly from the flat input buffers.
+The [Makoto oracle](bench/src/main.mkt) computes the expected bytes
+directly from the flat input buffers.
 Every warm-up and measured batch must match them on both implementations.
 
 The default run records 40 pairs with balanced execution order. The timer

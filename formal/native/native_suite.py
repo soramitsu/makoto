@@ -3,6 +3,7 @@
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -12,17 +13,89 @@ from macho import Image, require
 from norito import HERE, ROOT, PACKAGE, command, digest, sha, summarize, write_json
 
 
+def checker_sources(package):
+    """Fingerprint the local checker, never generated locks or build outputs."""
+    yield package / "Kamotsu.toml"
+    yield from (package / "src").rglob("*.mkt")
+
+
 def proof_sources():
     """Identify the checked-in lift, proof templates and local Lean models."""
     lean = HERE.parent / "lean"
     files = [p for p in HERE.iterdir() if p.suffix in {".py", ".lean", ".inc", ".cpp"}]
+    files.append(HERE / "benchmark_result.sh")
+    for package in ("core_tables", "diagnostics", "image", "inventory", "length_loops",
+                    "padding_goals", "portable_goals", "tail_goals", "timings", "unit_proofs"):
+        files.extend(checker_sources(HERE / package))
+    files.append(HERE / "diagnostics/windows.json")
+    files.extend((HERE / "diagnostics/templates").glob("*.lean.in"))
     files.extend(p for p in (HERE / "saniwa").iterdir() if p.suffix in {".py", ".inc"})
+    files.extend(checker_sources(HERE / "saniwa/counterexamples"))
+    files.extend((HERE / "saniwa/counterexamples").glob("*.json"))
+    files.append(HERE / "saniwa/entries.json")
+    files.append(HERE / "saniwa/length_loop.sh")
+    files.append(HERE / "saniwa/tail_goals.sh")
     files.extend(p for p in (HERE / "faults").iterdir() if p.suffix in {".py", ".lean"})
     files.append(ROOT / "crates/saniwa/examples/norito_native.rs")
     files.extend((lean / "audit/Norito").glob("*.lean"))
     files.extend((lean / "Makoto").rglob("*.lean"))
-    files.extend([lean / "audit/check_norito_crc16.py", lean / "lean-toolchain"])
+    checksum = lean / "audit/Norito/checksum"
+    files.extend(checker_sources(checksum))
+    files.extend([checksum / "run.sh", HERE / "crc64_contract.sh",
+                  lean / "audit/check_norito_crc16.sh", lean / "lean-toolchain"])
     return {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in sorted(files)}
+
+
+def unit_proof(mode, observations, code, out):
+    """Replay a generated Unit module, including the checked-in entry semantics."""
+    from core_binding import encoded, run_checker
+
+    header, body = run_checker("unit_proofs", [mode], [encoded(observations), code]).split(b"\n", 1)
+    out.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, LEAN_PATH=str(out.resolve()))
+    name = "LibraryEntry" if mode == "adapter" else "ClosedUnit"
+    source = out.resolve() / (name + ".lean")
+    source.write_bytes(body)
+    files = [HERE / "EntryAdapter.lean", source] if mode == "adapter" else [source]
+    for file in files:
+        command(["lean", "-DwarningAsError=true", "-R", file.parent, "-o",
+                 out.resolve() / (file.stem + ".olean"), file], cwd=HERE.parent / "lean", env=env)
+    command(["leanchecker", name], cwd=HERE.parent / "lean", env=env)
+    return json.loads(header)
+
+
+def entry_adapter(image, core, out):
+    name = "_norito_generated_main"
+    pc, code = image.symbol(name)
+    facts = {"entry": core["entry"], "function": core["fns"][core["entry"]],
+             "address": pc, "export": image.export_address(name)}
+    return unit_proof("adapter", facts, code, out)
+
+
+def closed_units(image, core, out):
+    # This rule consumes the source certificate and empty capability closure.
+    fields = ("name", "params", "ret", "effects", "requires")
+    rows = [[i, pc, *image._ranges[pc], {key: core["fns"][i][key] for key in fields}]
+            for i, (pc, _) in image.core_entries(core).items()]
+    return unit_proof("leaves", rows, image.data, out)
+
+
+def add_frame_proofs(image, core, work, results):
+    from core_binding import encoded, run_checker
+    from frame_closed import run as closed_fixtures
+    from literal_cache import run as cached_formatter
+    from literal_io import run as literal_ops
+
+    available = {row["name"]: True for group in results.values() for row in group}
+    plan = json.loads(run_checker("unit_proofs", ["frame"], [encoded(available)]))
+    drivers = {"frame-closed": closed_fixtures, "literal-io": literal_ops, "literal-cache": cached_formatter}
+    for name in plan:
+        rows = drivers[name](image, core, work / name)
+        if name == "literal-cache":
+            formatter = next(r for r in results["literal-io"] if r["name"] == "literal::format")
+            formatter.update(cache_helper_total=True, cache_helper=rows)
+        else:
+            results[name] = rows
 
 
 def run(args, work, out, imagefile, image, core, source):
@@ -31,17 +104,14 @@ def run(args, work, out, imagefile, image, core, source):
 
 
 def check_all(args, work, out, imagefile, image, core, source, pool):
-    from benchmark_result import check as check_timing
     from core_closed import run as closed_core
     from sha_update import run as sha_update
     from sha_final import run as sha_final
     from sha_digest import run as sha_digest
     from sha_test_entries import run as sha_tests
-    from closed_unit import run as units
     from sha_padding import run as padding
     from sha_initial import run as initial
     from sha_compress import run as compress
-    from crc64_contract import check as wire_crc
     from crc16 import run as crc16
     from crc64_machine import check as crc64
     from crc64_edges import wrapper as crc64_wrapper
@@ -92,7 +162,7 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
         scalar = json.loads((work / "core-proofs/core-results.json").read_bytes())
         check("utf8_core.py", corefile, "--output", work / "utf8-block")
         command(
-            [sys.executable, ROOT / "formal/lean/audit/check_norito_crc16.py", "--package", PACKAGE],
+            ["sh", ROOT / "formal/lean/audit/check_norito_crc16.sh", "--package", PACKAGE],
             cwd=ROOT,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -114,7 +184,7 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
     a2_future = pool.submit(
         native_evidence, imagefile, args.artifact, args.ofuda, work / "saniwa-native", args.replay_native_a2
     )
-    unit_results = units(image, core, work / "closed-unit")
+    unit_results = closed_units(image, core, work / "closed-unit")
     pad_results = padding(image, core, work / "sha-padding")
     objects = text_object(image, core, work / "text-objects")
     writers = prefix_write(image, core, work / "length-write", Image(saved) if saved else None)
@@ -218,7 +288,9 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
     )
     results["frame-read"] = frame_read(image, core, work / "frame-read")
     results["closed-core"] = closed_core(image, core, work / "closed-core", available())
-    blocks["source_correspondence"] = wire_crc(PACKAGE)
+    blocks["source_correspondence"] = json.loads(command(
+        [HERE / "crc64_contract.sh", "--package", PACKAGE], stdout=subprocess.PIPE
+    ).stdout)
     require(
         blocks["source_correspondence"]["ofuda_definitions"] == certificate["definitions"],
         "CRC64 source definitions differ from the replayed certificate",
@@ -236,17 +308,18 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
         )
         bench["complete_frame"] = timed_future.result()
         if args.benchmark_log:
-            bench["timings"] = check_timing(saved, args.benchmark_log)
+            run = subprocess.run([HERE / "benchmark_result.sh", saved, args.benchmark_log],
+                                 capture_output=True, text=True)
+            require(run.returncode == 0, run.stderr.strip() or "invalid benchmark timing arguments")
+            bench["timings"] = json.loads(run.stdout)
     # The private-cache and test entries consume the production call proofs.
-    from frame_extra import add as add_frame_proofs
     from package_closed import add as add_fixture_proofs
 
     add_frame_proofs(image, core, work, results)
     add_fixture_proofs(image, core, work, results)
     report = summarize(core, image, results, source, flow, blocks, bench)
-    from adapter import run as adapter
 
-    report["entry_adapter"] = adapter(image, core, work / "entry-adapter")
+    report["entry_adapter"] = entry_adapter(image, core, work / "entry-adapter")
     formatter = next(row for row in results["literal-io"] if row["name"] == "literal::format")
     require(formatter["cache_helper_total"], "private formatter cache contract is incomplete")
     helper_proofs = {

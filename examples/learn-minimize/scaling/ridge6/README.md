@@ -215,7 +215,7 @@ reference, the previous solver and this update, respectively.
 Each library ran 7,200 searches at 640D and 256 calls, cycling
 through all six execution orders. The paired ratio of 1.0464
 showed a 4.64% slowdown. To check sensitivity, we rebuilt the three
-libraries once and [loaded those binaries](../ridge6_layout.py)
+libraries once and [loaded those binaries](../ridge6_layout.sh)
 in every order in fresh processes. All six execution orders
 were still timed in every process.
 
@@ -267,7 +267,7 @@ From `examples/learn-minimize/scaling`, check the compressed measurements
 without COCO or a Rust build.
 
 ```sh
-python3 -S ridge6.py
+./study.sh ridge6
 ```
 
 To re-evaluate the six changed paths, restore the previous solver
@@ -280,15 +280,15 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 old="$work/previous"
 mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
 patch -d "$old" -F0 -p1 < regions/previous.patch
 patch -d "$old" -F0 -p1 < ridge6/previous.patch
-python ridge6.py --replay "$old"
-python overhead.py --previous "$old" --check-inputs
+./study.sh ridge6 --replay "$old"
+./overhead.sh --previous "$old" --check-inputs
 ```
 
 To regenerate all 74 CSVs, run [`bash ridge6/reproduce.sh`](reproduce.sh)

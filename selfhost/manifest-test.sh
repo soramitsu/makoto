@@ -125,6 +125,11 @@ $base
 [dependencies]
 locale = { path = "../../../niue-payments/niue-makoto/locale" }
 TOML
+accept 'app other=../..' <<TOML
+$base
+[dependencies]
+other={path='../..'}
+TOML
 accept 'app parent=..' <<TOML
 $base
 [dependencies]
@@ -223,7 +228,7 @@ for bad in '[]' '["main"]' '["MAIN"]' '["foo","Foo"]' '["a","a"]' '["a-b"]' '[".
 [library]
 modules=$bad"
 done
-for bad in '' '/' '/lib' 'C:/lib' '\\lib' 'a//' 'a/../b' '../.././lib' '../../' '../..//lib' '../../lib/..' '../../.hidden' '../..' '../' 'a/' './dir' '.hidden' 'a b'; do
+for bad in '' '/' '/lib' 'C:/lib' '\\lib' 'a//' 'a/../b' '../.././lib' '../../' '../..//lib' '../../lib/..' '../../.hidden' '../.../..' '../' 'a/' './dir' '.hidden' 'a b'; do
     reject "$base
 [dependencies]
 other={path='$bad'}"

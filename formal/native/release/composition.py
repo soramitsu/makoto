@@ -128,7 +128,7 @@ def rules():
         "ControlBounds", "checksum_domains", "checksum_domains_fixtures", "fixture_domains",
         "forward_domains", "frame_domains", "guards", "literal_domains", "memory_domains",
         "stack_probes", "text_fixture_domains", "text_imports", "composition", "composition_source",
-        "core_equivalence", "composition_guards",
+        "composition_guards",
     }
     files = [p for p in HERE.iterdir() if p.name.partition(".")[0] in stems and
              p.suffix in {".py", ".inc", ".lean"}]

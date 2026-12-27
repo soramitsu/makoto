@@ -108,16 +108,16 @@ cargo test --locked --release -p kamotsu --test learn
 
 ## Measure native throughput
 
-With Python 3 and Clang on a supported macOS or Linux host, use the same
+With jq and Clang on a supported macOS or Linux host, use the same
 `tools` and `out` variables as above.
 
 ```sh
-python3 -B examples/learn/benchmark.py \
+examples/learn/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/timings.json"
 ```
 
-[The benchmark](benchmark.py) repeats both learning commands in temporary
+[The benchmark](benchmark.sh) repeats both learning commands in temporary
 directories, checks the manifest and contracts for changes and runs the
 native tests. In separate copies it requires the checker to reject a preview
 divisor of 260 and a lookup that always reports absence. It compiles both

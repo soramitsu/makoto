@@ -1,0 +1,109 @@
+fn open_entries(data: &[u8], at: usize, end: usize, layout: Layout, map: bool) -> Option<Entries>
+    ensures opened(data, at, end, layout, map, result)
+{
+    match payload::read_count(&data, at, end, layout) {
+        Some(count) => {
+            let min_prefix = payload::length_size(layout, 0);
+            let min_entry = if map { 2 * min_prefix } else { min_prefix };
+            if count.value > ((end - count.next) / min_entry) as u64
+                || (count.value == 0 && count.next != end) {
+                return None;
+            }
+            Some(Entries { layout: layout, pos: count.next, end: end, left: count.value, map: map })
+        }
+        None => None,
+    }
+}
+
+pub fn open_sequence(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Entries> {
+    open_entries(&data, at, end, layout, false)
+}
+
+pub fn open_map(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Entries> {
+    open_entries(&data, at, end, layout, true)
+}
+
+fn can_advance(it: Entries, end: usize) -> bool
+    ensures result == final_position(it, end as int)
+{
+    if it.left == 1 { end == it.end } else { end < it.end }
+}
+
+/// Advance to the next element only after checking its enclosing length.
+pub fn next_element(data: &[u8], it: &mut Entries) -> Option<Span> {
+    if it.map || it.left == 0 {
+        return None;
+    }
+    match payload::read_field(&data, it.pos, it.end, it.layout) {
+        Some(field) => {
+            if !can_advance(it, field.end) {
+                return None;
+            }
+            it.pos = field.end;
+            it.left -= 1;
+            Some(field)
+        }
+        None => None,
+    }
+}
+
+/// A map entry has two individually bounded children. The typed map codec checks
+/// strictly increasing decoded keys according to the schema's comparison order.
+pub fn next_entry(data: &[u8], it: &mut Entries) -> Option<Entry> {
+    if !it.map || it.left == 0 {
+        return None;
+    }
+    let key = match payload::read_field(&data, it.pos, it.end, it.layout) {
+        Some(field) => field,
+        None => {
+            return None;
+        }
+    };
+    match payload::read_field(&data, key.end, it.end, it.layout) {
+        Some(value) => {
+            if !can_advance(it, value.end) {
+                return None;
+            }
+            it.pos = value.end;
+            it.left -= 1;
+            Some(Entry { key: key, value: value })
+        }
+        None => None,
+    }
+}
+
+#[test]
+fn empty_and_multi_element_sequences() {
+    let bytes = b"\x02\x00\x01x";
+    let mut it = match open_sequence(&bytes, 0, 4, Layout::Dense) {
+        Some(value) => value,
+        None => unreachable,
+    };
+    let a = next_element(&bytes, &mut it);
+    let b = next_element(&bytes, &mut it);
+    let done = next_element(&bytes, &mut it);
+    assert a == Some(Span { start: 2, end: 2 }) && b == Some(Span { start: 3, end: 4 });
+    assert done == None && it.left == 0;
+    let empty = b"\x00s";
+    let exact = open_sequence(&empty, 0, 1, Layout::Dense);
+    let trailing = open_sequence(&empty, 0, 2, Layout::Dense);
+    assert exact != None && trailing == None;
+}
+
+#[test]
+fn map_entry_boundaries() {
+    let bytes = b"\x01\x01a\x01b!";
+    let mut good = match open_map(&bytes, 0, 5, Layout::Dense) {
+        Some(it) => it,
+        None => unreachable,
+    };
+    let entry = next_entry(&bytes, &mut good);
+    assert entry
+        == Some(Entry { key: Span { start: 2, end: 3 }, value: Span { start: 4, end: 5 } });
+    let mut bad = match open_map(&bytes, 0, 6, Layout::Dense) {
+        Some(it) => it,
+        None => unreachable,
+    };
+    let rejected = next_entry(&bytes, &mut bad);
+    assert rejected == None && bad.pos == 1 && bad.left == 1;
+}

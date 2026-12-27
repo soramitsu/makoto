@@ -31,6 +31,63 @@ The [expression ranking benchmark](../../docs/learn-ranking.md) compares
 `--induce --ranking learned` with size ordering and other wide-record
 learners. It also checks both generated versions of `contrast::preview`
 against the absolute difference contract.
+The [adaptive search benchmark](../../docs/learn-adaptive.md) checks
+guarded arithmetic, `xor_half` and rare exceptions on every byte pair.
+Pass `--previous PATH` to `adaptive.py` to compare an earlier adaptive
+compiler. Pass `--wide` to compare eight isolated exceptions in
+32-bit and 64-bit teachers with source guidance, blind sampling at two
+budgets, a synthetic list of candidate IDs and an unrelated list.
+The candidate list contains the eight relevant scalar IDs at each
+width among 56 distractors. The driver supplies no pairings or labels.
+Each published function is compiled and tested on 5,124 full-width pairs.
+Pass `--opaque` to test black-box probes on ten teachers with shifts,
+isolated pairs, thresholds and interior intervals. Both suites include
+`adaptive+feedback`. This mode gets runtime comparison orderings with
+each label and receives no input IDs or teacher source. Its teacher
+interface is stronger than the label-only `adaptive+opaque` baseline.
+The [wide-input comparison](../../docs/learn-adaptive.md#black-box-probes-for-opaque-teachers)
+includes 96 Rust panels and separates discovery from successful fitting.
+
+Use `adaptive.py --multiple` to compare 32 more teachers with three or
+four isolated exceptions each. This suite supplies no input values.
+With `--previous PATH`, the previous compiler must support `feedback`,
+`guided` and `opaque`. The [results and reproduction commands](../../docs/learn-adaptive.md#multiple-isolated-exceptions)
+include the matching Rust experiment.
+
+Run `adaptive.py --multiple --bit` to add `adaptive+bit` and a separate
+summary for the 24 teachers missed by label-only search. This mode requests
+one extra boolean on selected probes. It tells the learner whether an odd
+number of executed integer equality tests had the left operand below the
+right, counting up to 32 tests. No input values are supplied. Add
+`--controls` to include discovery, memory, representation and bit trees.
+`--wide` and `--opaque` also accept `--bit`. The [comparison](../../docs/learn-adaptive.md#one-bit-of-comparison-feedback)
+includes three alternative signals tested with the Rust driver.
+
+Use `adaptive.py --parity-case --controls` for the 32-bit teacher whose
+four exceptional pairs were hidden by cancellation. Add
+`--previous /path/to/434bd3ac/kamotsu` to compare the previous parity
+search. The [cancellation benchmark](../../docs/learn-adaptive.md#when-parity-changes-cancel)
+also covers 512 teachers using the Rust driver's `--fresh` option.
+
+Run `adaptive.py --cancellations --controls` for the 14 misses on
+the next two sets. Add `--previous /path/to/ec014a29/kamotsu` to
+reproduce the earlier failures. The [full comparison](../../docs/learn-adaptive.md#resolving-the-remaining-cancellations)
+also runs the Rust driver's `--paired` and `--held` suites on all
+64 and 1,024 teachers, respectively. No input values are supplied.
+
+Use `adaptive.py --close-pairs --controls` for the two later 64-bit
+misses and `adaptive.py --two --controls` to measure the cost of
+searching for an extra pair on 64 teachers with just two exceptions.
+Add `--previous /path/to/40e3dc12/kamotsu` to either run. The
+[comparison](../../docs/learn-adaptive.md#choosing-how-far-to-look-for-another-pair)
+includes the full Rust suites under `--stress` and `--stress-held`.
+
+Use `adaptive.py --tight --controls` for the two 32-bit misses on the
+next stress test. Compare `--two` with `--random-two` to measure cost on
+64 teachers with separated guards and 256 with independently placed
+guards. All three accept `--previous /path/to/84bde429/kamotsu`.
+The [benchmark](../../docs/learn-adaptive.md#staggered-probes-for-hidden-pairs)
+also covers the Rust driver's `--tight-stress` and `--tight-held` suites.
 
 ## Fit the same calibration two ways
 
@@ -131,15 +188,15 @@ case for this fitter because every branch tests one coordinate.
 
 ## Run the exhaustive native benchmark
 
-With Python 3 and Clang on macOS or Linux, reuse the shell variables above.
+With jq and Clang on macOS or Linux, reuse the shell variables above.
 
 ```sh
-python3 -B examples/learn-general/benchmark.py \
+examples/learn-general/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/photometry.json"
 ```
 
-The [script](benchmark.py) fits all four previews with automatic selection
+The [script](benchmark.sh) fits all four previews with automatic selection
 in temporary packages. It checks that forcing an exact affine fit to contrast
 fails without publishing anything. It runs the package's native tests and
 compiles the emitted release C with [batch loops](bench.c) using Clang at
@@ -147,11 +204,11 @@ compiles the emitted release C with [batch loops](bench.c) using Clang at
 
 The benchmark shuffles all 65,536 channel pairs, then repeats that order 16
 times per batch. Each single-channel input occurs equally often. Independent
-Python formulas check every possible input and bound the preview error before
+Makoto formulas check every possible input and bound the preview error before
 timing. After each batch the harness compares all outputs with the expected
 reference or the validated preview values.
 
-The [paired timing helper](../learn/benchmark.py) discards four warmup pairs
+The [paired timing adapter](../learn/bench/batches.c) discards four warmup pairs
 and measures 40 pairs in balanced random order. Use `--trials 4` for a smoke
 test. The report includes each command's elapsed time, its fit report,
 the host, compiler, error statistics and raw native timings. Speedup is the

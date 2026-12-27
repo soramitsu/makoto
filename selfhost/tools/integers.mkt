@@ -1,0 +1,614 @@
+use statement::statement_tree;
+use reduce::reduce_constants;
+use logic::contradiction_from_claim;
+// Bounded, one-sided elimination over the typed integer statement tree.
+// Rows encode sum(coeff_j * x_j) + constant <= 0. Nothing supplied by a
+// caller is accepted as a row or a proof. Each row is built from the
+// statement itself, or from positive multiples of two prior inequalities.
+// Signed coefficient encoding is 2*abs(x) plus the sign bit. Zero is
+// canonical. Values above 2^63-1 signal overflow and cannot enter a row.
+use reduce::gate_value;
+
+fn negate_coefficient(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    if x % 2 == 0 { return x + 1; }
+    return x - 1;
+}
+
+fn scale(x: u64, k: u64) -> u64 {
+    if x > 9223372036854775807u64 || k > 4611686018427387903u64 { return 18446744073709551615; }
+    if k == 0 { return 0; }
+    if x / 2 > 4611686018427387903u64 / k { return 18446744073709551615; }
+    return (x / 2) * k * 2 + (x % 2);
+}
+
+fn total(x: u64, y: u64) -> u64 {
+    if x > 9223372036854775807u64 || y > 9223372036854775807u64 { return 18446744073709551615; }
+    if x % 2 == y % 2 { return x + y - x % 2; }
+    if x / 2 == y / 2 { return 0; }
+    if x / 2 > y / 2 { return (x / 2 - y / 2) * 2 + x % 2; }
+    return (y / 2 - x / 2) * 2 + y % 2;
+}
+
+fn divisor(a: u64, b: u64) -> u64 {
+    let mut x: u64 = a;
+    let mut y: u64 = b;
+    while y != 0
+        decreases y
+    {
+        let rem: u64 = x % y;
+        x = y;
+        y = rem;
+    }
+    return x;
+}
+
+// Divide all variable coefficients by their positive gcd. Round the
+// resulting constant upward, since the variable sum is integral.
+// Status 0 drops an unusable or tautological constraint, 1 keeps the
+// new inequality, and 2 records a checked positive constant <= zero.
+fn normalize(m: &mut [u64; 65535], p: usize, width: usize) -> usize {
+    if p >= 65535 || width == 0 || width > 65535 - p || m[p] > 9223372036854775807u64 { return 0; }
+    let mut k: usize = 1;
+    let mut g: u64 = 0;
+    while k < width
+        decreases width - k
+    {
+        if m[p + k] > 9223372036854775807u64 { return 0; }
+        g = divisor(g, m[p + k] / 2);
+        k += 1;
+    }
+    if g == 0 {
+        if m[p] > 0 && m[p] % 2 == 0 { return 2; }
+        return 0;
+    }
+    if g == 1 { return 1; }
+    k = 0;
+    while k < width
+        decreases width - k
+    {
+        let value: u64 = m[p + k];
+        let mut n: u64 = value / 2 / g;
+        if k == 0 && value % 2 == 0 && (value / 2) % g != 0 { n += 1; }
+        if n == 0 { m[p + k] = 0; }
+        else { m[p + k] = 2 * n + value % 2; }
+        k += 1;
+    }
+    return 1;
+}
+
+fn coefficient(m: &mut [u64; 65535], p: usize, amount: u64) -> bool {
+    if p >= 65535 { return false; }
+    let v: u64 = total(m[p], amount);
+    if v > 9223372036854775807u64 { return false; }
+    m[p] = v;
+    return true;
+}
+
+fn rep(aliases: &[u64], start: usize) -> usize {
+    let mut idx: usize = start;
+    while idx > 0 && aliases[idx] != 0 && aliases[idx] < idx as u64
+        decreases idx
+    { idx = aliases[idx] as usize; }
+    return idx;
+}
+
+// Overapproximate lengths and reads by free integers, reusing a column
+// only for congruent operands. Each nonconstant quotient or remainder
+// gets its own quotient variable, constrained when building the matrix.
+fn variables(a: &[u64], truth: &[u64], columns: &mut [u64; 10926]) -> usize {
+    if a[0] > 12288 { return 0; }
+    let mut aliases: [u64; 10926] = [0; 10926];
+    let mut cursor: usize = 6;
+    while cursor < a[0] as usize
+        decreases a[0] as usize - cursor
+    {
+        if a[cursor] == 16 && truth[cursor / 6] == 2 {
+            if a[cursor + 1] > 65529 || a[cursor + 2] > 65529 { return 0; }
+            let x: usize = rep(&aliases, a[cursor + 1] as usize / 6);
+            let y: usize = rep(&aliases, a[cursor + 2] as usize / 6);
+            if x < y { aliases[y] = x as u64; }
+            if y < x { aliases[x] = y as u64; }
+        }
+        cursor += 6;
+    }
+    // Congruent arithmetic index expressions denote the same position.
+    // A single forward pass is enough to recognize common repeated reads.
+    cursor = 6;
+    while cursor < a[0] as usize
+        decreases a[0] as usize - cursor
+    {
+        let op: u64 = a[cursor];
+        if op == 1 || op == 10 || op == 11 || op == 29 {
+            let mut j: usize = 6;
+            while j < cursor
+                decreases cursor - j
+            {
+                let mut same: bool = false;
+                if a[j] == op {
+                    if op == 1 { same = a[j + 1] == a[cursor + 1] && a[j + 2] == a[cursor + 2]; }
+                    else {
+                        same = rep(&aliases, a[j + 1] as usize / 6) == rep(&aliases, a[cursor + 1] as usize / 6)
+                            && rep(&aliases, a[j + 2] as usize / 6) == rep(&aliases, a[cursor + 2] as usize / 6);
+                    }
+                }
+                if same {
+                    let x: usize = rep(&aliases, cursor / 6);
+                    let y: usize = rep(&aliases, j / 6);
+                    if x < y { aliases[y] = x as u64; }
+                    if y < x { aliases[x] = y as u64; }
+                    j = cursor;
+                } else { j += 6; }
+            }
+        }
+        cursor += 6;
+    }
+    let mut width: usize = 1;
+    let mut i: usize = 6;
+    while i < a[0] as usize
+        decreases a[0] as usize - i
+    {
+        let op: u64 = a[i];
+        if a[i + 4] == 1 && (op == 5 || op == 8 || op == 9 || op == 44 || op == 45) {
+            let mut j: usize = 6;
+            if op != 8 && op != 9 { j = i; }
+            while j < i && (a[j] != op || rep(&aliases, a[j + 1] as usize / 6) != rep(&aliases, a[i + 1] as usize / 6)
+                || rep(&aliases, a[j + 2] as usize / 6) != rep(&aliases, a[i + 2] as usize / 6))
+                decreases i - j
+            { j += 6; }
+            if j < i { columns[i / 6] = columns[j / 6]; }
+            else {
+                if width > 255 { return 0; }
+                columns[i / 6] = width as u64;
+                width += 1;
+            }
+        }
+        i += 6;
+    }
+    return width;
+}
+
+fn term(a: &[u64], col: &[u64], truth: &[u64], i: usize, factor: u64, m: &mut [u64; 65535],
+    p: usize, fuel: usize) -> bool {
+    if fuel == 0 || i < 6 || i > 65529 || a[i + 4] != 1 || factor > 9223372036854775807u64 { return false; }
+    let op: u64 = a[i];
+    let x: usize = a[i + 1] as usize;
+    let y: usize = a[i + 2] as usize;
+    if op == 1 {
+        let mut k: u64 = factor;
+        if y == 1 { k = negate_coefficient(k); }
+        return coefficient(&mut m, p, scale(k, a[i + 1]));
+    }
+    if op == 10 || op == 11 {
+        let mut k: u64 = factor;
+        if op == 11 { k = negate_coefficient(k); }
+        return term(&a, &col, &truth, x, factor, &mut m, p, fuel - 1)
+            && term(&a, &col, &truth, y, k, &mut m, p, fuel - 1);
+    }
+    if op == 12 && x <= 65529 {
+        if truth[x / 6] == 2 { return term(&a, &col, &truth, y, factor, &mut m, p, fuel - 1); }
+        if truth[x / 6] == 1 { return term(&a, &col, &truth, a[i + 3] as usize, factor, &mut m, p, fuel - 1); }
+        return false;
+    }
+    if op == 29 && x <= 65529 && y <= 65529 {
+        if a[x] == 1 && a[x + 2] == 0 {
+            return term(&a, &col, &truth, y, scale(factor, a[x + 1]), &mut m, p, fuel - 1);
+        }
+        if a[y] == 1 && a[y + 2] == 0 {
+            return term(&a, &col, &truth, x, scale(factor, a[y + 1]), &mut m, p, fuel - 1);
+        }
+        return false;
+    }
+    let id: usize = col[i / 6] as usize;
+    if id == 0 { return false; }
+    if op == 44 {
+        if y > 65529 || a[y] != 1 || a[y + 1] == 0 || a[y + 2] != 0 { return false; }
+        return term(&a, &col, &truth, x, factor, &mut m, p, fuel - 1)
+            && coefficient(&mut m, p + id, scale(negate_coefficient(factor), a[y + 1]));
+    }
+    return coefficient(&mut m, p + id, factor);
+}
+
+fn clear_row(m: &mut [u64; 65535], p: usize, width: usize) {
+    let mut k: usize = 0;
+    while k < width
+        decreases width - k
+    { m[p + k] = 0; k += 1; }
+}
+
+// Compare two integer expressions, or constrain an integer quotient q
+// by d*q <= numerator <= d*q+(d-1), for a literal positive d. Strict
+// inequalities cost one integer step. Failed rows are never retained.
+fn gather(a: &[u64], truth: &[u64], cases: &[u64], col: &[u64], width: usize, m: &mut [u64; 65535],
+    live: &mut [u64; 512]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 6;
+    while i < a[0] as usize
+        decreases a[0] as usize - i
+    {
+        let op: u64 = a[i];
+        let bit: u64 = truth[i / 6];
+        let x: usize = a[i + 1] as usize;
+        let y: usize = a[i + 2] as usize;
+        let strict: bool = cases[i / 6] != 0;
+        let cmp: bool = x <= 65529 && y <= 65529 && bit > 0 && op >= 16 && op <= 19
+            && a[x + 4] == 1 && a[y + 4] == 1 && (strict || op >= 18 || (bit == 2) == (op == 16));
+        let div: bool = (op == 44 || op == 45) && y <= 65529 && a[y] == 1 && a[y + 2] == 0
+            && a[y + 1] > 0 && a[y + 1] <= 4611686018427387903u64 && col[i / 6] != 0;
+        if cmp || div {
+            let mut j: usize = 0;
+            let mut lines: usize = 2;
+            if cmp && (strict || op >= 18) { lines = 1; }
+            while j < lines
+                decreases lines - j
+            {
+                let p: usize = n * width;
+                if n >= 512 || p + width > 65535 { return 0; }
+                clear_row(&mut m, p, width);
+                let mut k: u64 = 2;
+                if j == 1 || cases[i / 6] == 4 || (cmp && op >= 18 && bit == 1) { k = 3; }
+                let mut ok: bool = false;
+                if div {
+                    if j == 0 { m[p] = negate_coefficient(scale(2, a[y + 1] - 1)); }
+                    ok = term(&a, &col, &truth, x, k, &mut m, p, 64)
+                        && coefficient(&mut m, p + col[i / 6] as usize, scale(negate_coefficient(k), a[y + 1]));
+                } else {
+                    if strict || (op >= 18 && ((op == 18) == (bit == 2))) { m[p] = 2; }
+                    ok = term(&a, &col, &truth, x, k, &mut m, p, 64)
+                        && term(&a, &col, &truth, y, negate_coefficient(k), &mut m, p, 64);
+                }
+                if ok {
+                    let step: usize = normalize(&mut m, p, width);
+                    if step == 2 { return 1; }
+                    if step == 1 { live[n] = 1; n += 1; }
+                }
+                j += 1;
+            }
+        }
+        i += 6;
+    }
+    return n + 2;
+}
+
+fn choose_column(m: &[u64], live: &[u64], n: usize, width: usize) -> usize {
+    let mut best: usize = 0;
+    let mut score: usize = 1000000;
+    let mut k: usize = 1;
+    while k < width
+        decreases width - k
+    {
+        let mut up: usize = 0;
+        let mut down: usize = 0;
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let term: u64 = m[i * width + k];
+            if live[i] != 0 && term != 0 {
+                if term % 2 == 0 { up += 1; } else { down += 1; }
+            }
+            i += 1;
+        }
+        if up + down > 0 && up * down < score {
+            if up * down == 0 { return k; }
+            score = up * down;
+            best = k;
+        }
+        k += 1;
+    }
+    return best;
+}
+
+fn elimination(a: &[u64], truth: &[u64], cases: &[u64], order: usize, work: &mut [u64; 1]) -> bool {
+    let size: u64 = a[0] / 6;
+    let effort: u64 = size * size / 4 + 1;
+    if work[0] < effort { return false; }
+    work[0] = work[0] - effort;
+    let mut col: [u64; 10926] = [0; 10926];
+    let width: usize = variables(&a, &truth, &mut col);
+    if width == 0 || width > 256 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut live: [u64; 512] = [0; 512];
+    let ready: usize = gather(&a, &truth, &cases, &col, width, &mut m, &mut live);
+    if ready < 2 { return ready == 1; }
+    let mut n: usize = ready - 2;
+    let mut steps: usize = width;
+    while steps > 0
+        decreases steps
+    {
+        let cost: u64 = (width * n + 1) as u64;
+        if work[0] < cost { return false; }
+        work[0] = work[0] - cost;
+        let mut k: usize = choose_column(&m, &live, n, width);
+        if order > 0 && steps > 1 {
+            let mut j: usize = width - 1;
+            let mut best: u64 = 18446744073709551615;
+            while j > 0
+                decreases j
+            {
+                let mut r: usize = 0;
+                let mut max: u64 = 0;
+                let mut count: u64 = 0;
+                let mut min: u64 = 18446744073709551615;
+                while r < n
+                    decreases n - r
+                {
+                    let abs: u64 = m[r * width + j] / 2;
+                    if live[r] == 1 && abs != 0 {
+                        count += 1;
+                        if abs > max { max = abs; }
+                        if abs < min { min = abs; }
+                    }
+                    r += 1;
+                }
+                let mut score: u64 = max;
+                if order == 2 { score = count; }
+                if order == 3 { score = min; }
+                if order == 4 { score = 0; }
+                if count != 0 && score < best { k = j; best = score; }
+                j = j - 1;
+            }
+        }
+        if k == 0 { return false; }
+        let mut slot: usize = 0;
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let x: u64 = m[i * width + k];
+            if live[i] == 1 && x > 0 && x % 2 == 0 {
+                let mut j: usize = 0;
+                while j < n
+                    decreases n - j
+                {
+                    let y: u64 = m[j * width + k];
+                    if live[j] == 1 && y % 2 == 1 {
+                        while slot < 512 && live[slot] != 0
+                            decreases 512 - slot
+                        { slot += 1; }
+                        if slot >= 512 || (slot + 1) * width > 65535 || work[0] < width as u64 { return false; }
+                        work[0] = work[0] - width as u64;
+                        let g: u64 = divisor(x / 2, y / 2);
+                        if g == 0 || y < 3 { return false; }
+                        let u: u64 = y / 2 / g;
+                        let v: u64 = x / 2 / g;
+                        let mut c: usize = 0;
+                        while c < width
+                            decreases width - c
+                        {
+                            let lhs: u64 = scale(m[i * width + c], u);
+                            let rhs: u64 = scale(m[j * width + c], v);
+                            m[slot * width + c] = total(lhs, rhs);
+                            c += 1;
+                        }
+                        let step: usize = normalize(&mut m, slot * width, width);
+                        if step == 2 { return true; }
+                        if step == 1 { live[slot] = 2; slot += 1; }
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if slot > n { n = slot; }
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            if live[i] == 1 && m[i * width + k] != 0 { live[i] = 0; }
+            if live[i] == 2 { live[i] = 1; }
+            i += 1;
+        }
+        steps = steps - 1;
+    }
+    return false;
+}
+
+fn eliminate(a: &[u64], truth: &[u64], cases: &[u64], work: &mut [u64; 1]) -> bool {
+    if elimination(&a, &truth, &cases, 0, &mut work) { return true; }
+    if a[0] >= 768 { return false; }
+    let mut order: usize = 1;
+    while order <= 4
+        decreases 5 - order
+    {
+        if elimination(&a, &truth, &cases, order, &mut work) { return true; }
+        order += 1;
+    }
+    return false;
+}
+
+// Boolean unit propagation uses 0 for unknown, 1 for false and 2 for true.
+// The first word records whether propagation changed anything.
+fn impose(bits: &mut [u64; 10926], i: usize, v: u64) -> bool {
+    if bits[i] != 0 { return bits[i] == v; }
+    bits[i] = v;
+    bits[0] = 1;
+    return true;
+}
+
+fn force_gate(bits: &mut [u64; 10926], i: usize, u: usize, v: usize, op: u64) -> bool {
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    let mut x: u64 = 1;
+    while x <= 2
+        decreases 3 - x
+    {
+        let mut y: u64 = 1;
+        while y <= 2
+            decreases 3 - y
+        {
+            let mut z: u64 = 1;
+            if gate_value(op, x == 2, y == 2) != (op == 17) { z = 2; }
+            if (bits[u] == 0 || bits[u] == x) && (bits[v] == 0 || bits[v] == y)
+                && (bits[i] == 0 || bits[i] == z) {
+                a = a | x;
+                b = b | y;
+                c = c | z;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    return a > 0 && (a == 3 || impose(&mut bits, u, a)) && (b == 3 || impose(&mut bits, v, b))
+        && (c == 3 || impose(&mut bits, i, c));
+}
+
+// For a disequality of integers it suffices to consider the two strict
+// orders. Record the choice as 3 (<) or 4 (>), and leave the truth of
+// the original comparison unchanged.
+fn saturate(a: &[u64], bits: &mut [u64; 10926], cases: &[u64]) -> usize {
+    let mut choice: usize = 0;
+    let mut i: usize = a[0] as usize;
+    while i > 6
+        decreases i
+    {
+        i = i - 6;
+        let op: u64 = a[i];
+        let id: usize = i / 6;
+        let x: usize = a[i + 1] as usize;
+        let y: usize = a[i + 2] as usize;
+        let u: usize = x / 6;
+        let v: usize = y / 6;
+        if op >= 12 && op <= 25 && x <= 65529 && y <= 65529 {
+            if op >= 22 || ((op == 16 || op == 17) && a[x + 4] == 2) {
+                if !force_gate(&mut bits, id, u, v, op) { return 1; }
+                if bits[id] != 0 && bits[u] == 0 && bits[v] == 0 && choice == 0 { choice = u; }
+            } else if op >= 13 && op <= 15 {
+                if bits[id] != 0 {
+                    let mut b: u64 = bits[id];
+                    if op != 13 { b = 3 - b; }
+                    if !impose(&mut bits, u, b) { return 1; }
+                }
+                if bits[u] != 0 {
+                    let mut b: u64 = bits[u];
+                    if op != 13 { b = 3 - b; }
+                    if !impose(&mut bits, id, b) { return 1; }
+                }
+            } else if op == 12 && bits[u] == 0 && choice == 0 { choice = u; }
+            else if (op == 16 || op == 17) && bits[id] != 0 && a[x + 4] == 1
+                && (bits[id] == 1) == (op == 16) && cases[id] == 0 && choice == 0 { choice = 10926 + id; }
+        }
+    }
+    return choice + 2;
+}
+
+fn search_case(a: &[u64], initial: &[u64], cases: &mut [u64; 10926], at: usize, bit: u64,
+    depth: usize, work: &mut [u64; 1]) -> bool {
+    let mut bits: [u64; 10926] = [0; 10926];
+    let mut i: usize = 1;
+    while i < a[0] as usize / 6
+        decreases a[0] as usize / 6 - i
+    { bits[i] = initial[i]; i += 1; }
+    if at != 0 && !impose(&mut bits, at, bit) { return true; }
+    let mut rounds: usize = 64;
+    while rounds > 0
+        decreases rounds
+    {
+        if work[0] < a[0] { return false; }
+        work[0] = work[0] - a[0];
+        bits[0] = 0;
+        let status: usize = saturate(&a, &mut bits, &cases);
+        if status == 1 { return true; }
+        if bits[0] == 0 {
+            if eliminate(&a, &bits, &cases, &mut work) { return true; }
+            if status <= 2 || depth == 0 { return false; }
+            let next: usize = status - 2;
+            if next >= 10926 {
+                let k: usize = next - 10926;
+                cases[k] = 3;
+                if !search_case(&a, &bits, &mut cases, 0, 0, depth - 1, &mut work) { cases[k] = 0; return false; }
+                cases[k] = 4;
+                let ok: bool = search_case(&a, &bits, &mut cases, 0, 0, depth - 1, &mut work);
+                cases[k] = 0;
+                return ok;
+            }
+            return search_case(&a, &bits, &mut cases, next, 1, depth - 1, &mut work)
+                && search_case(&a, &bits, &mut cases, next, 2, depth - 1, &mut work);
+        }
+        rounds = rounds - 1;
+    }
+    return false;
+}
+
+fn integer_closure(a: &[u64]) -> bool {
+    if a.len() != 65535 || a[0] > 65535 || a[0] % 6 != 0 || a[3] >= a[0] || a[3] == 0 { return false; }
+    let mut bits: [u64; 10926] = [0; 10926];
+    let mut cases: [u64; 10926] = [0; 10926];
+    let mut i: usize = 6;
+    while i < a[0] as usize
+        decreases a[0] as usize - i
+    {
+        let k: usize = i / 6;
+        if a[i + 5] == 1 && !impose(&mut bits, k, 2) { return true; }
+        if a[i] >= 2 && a[i] <= 4 && !impose(&mut bits, k, a[i + 1] + 1) { return true; }
+        i += 6;
+    }
+    let mut work: [u64; 1] = [0; 1];
+    work[0] = 64000000;
+    return search_case(&a, &bits, &mut cases, a[3] as usize / 6, 1, 16, &mut work);
+}
+
+// The syntax tree is topologically ordered. Evaluate extra ground
+// arithmetic nodes only with unsigned literal inputs and a nonzero divisor.
+// The multiplication branch refuses a product outside the local word size.
+pub fn numeric_closure(s: &[u8]) -> bool {
+    let mut a: [u64; 65535] = [0; 65535];
+    let goal: usize = statement_tree(&s, &mut a);
+    if goal == 0 || goal > 65529 || a[0] > 65535 { return false; }
+    let mut pass: usize = 0;
+    while pass < 10
+        decreases 10 - pass
+    {
+        reduce_constants(&s, &mut a);
+        if a[goal] == 2 { return a[goal + 1] == 1; }
+        let mut i: usize = 6;
+        let mut changed: bool = false;
+        while i <= 65529 && i < a[0] as usize
+            decreases 65535 - i
+        {
+            let op: u64 = a[i];
+            if op == 29 || op == 44 || op == 45 {
+                let x: usize = a[i + 1] as usize;
+                let y: usize = a[i + 2] as usize;
+                if x >= i || y >= i { return false; }
+                if a[x] == 1 && a[y] == 1 && a[x + 2] == 0 && a[y + 2] == 0 {
+                    let lhs: u64 = a[x + 1];
+                    let rhs: u64 = a[y + 1];
+                    let mut value: u64 = 0;
+                    if op == 29 {
+                        if rhs != 0 && lhs > 18446744073709551615u64 / rhs { return false; }
+                        value = lhs * rhs;
+                    } else if rhs == 0 { return false; }
+                    else if op == 44 { value = lhs % rhs; }
+                    else { value = lhs / rhs; }
+                    a[i] = 1;
+                    a[i + 1] = value;
+                    a[i + 2] = 0;
+                    a[i + 3] = 0;
+                    changed = true;
+                }
+            }
+            i += 6;
+        }
+        if !changed {
+            if contradiction_from_claim(&s, &a) || integer_closure(&a) { return true; }
+            let mut root: usize = goal;
+            while root > 0 && root <= 65529 && a[root] == 22
+                decreases root
+            {
+                let left: usize = a[root + 1] as usize;
+                let right: usize = a[root + 2] as usize;
+                if left == 0 || right == 0 || left >= root || right >= root { return false; }
+                a[3] = right as u64;
+                if !contradiction_from_claim(&s, &a) && !integer_closure(&a) { return false; }
+                root = left;
+            }
+            if root == 0 || root == goal { return false; }
+            a[3] = root as u64;
+            return contradiction_from_claim(&s, &a) || integer_closure(&a);
+        }
+        pass += 1;
+    }
+    return false;
+}

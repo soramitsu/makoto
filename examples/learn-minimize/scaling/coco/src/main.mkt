@@ -1,0 +1,399 @@
+// Convert a checked benchmark or paired plan into one command stream per
+// worker. Prefix 0 broadcasts a suite or warmup. Real cases stay together,
+// with stable ordinals even when workers finish in a different order.
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::fs::read;
+
+fn plan() -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(2, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+// Input comes from either the space-separated six-solver planner or the
+// CSV paired planner. Both produce only unsigned decimal fields.
+fn parse(line: &[u8], width: usize) -> Option<[u64; 11]> {
+    if line.len() == 0 || line.len() > 1024 {
+        return None;
+    }
+    let mut row = [0u64; 11];
+    let mut start = 0usize;
+    let mut n = 0usize;
+    for i in 0usize..line.len() + 1
+        invariant start <= i
+    {
+        if i == line.len() || (i < line.len() && (line[i] == 44 || line[i] == 32)) {
+            if i == start {
+                if i != line.len() {
+                    return None;
+                }
+            } else {
+                if n >= 11 {
+                    return None;
+                }
+                row[n] = parse_u64(&line[start..i])?;
+                n += 1;
+            }
+            start = i + 1;
+        }
+    }
+    if n != width || row[0] == 0 || row[0] > 640 || row[1] == 0 || row[1] > 24
+        || row[2] == 0 || row[2] > 4294967295 {
+        return None;
+    }
+    Some(row)
+}
+
+// Plans normally enumerate descending selectors. Keep that order while
+// deduplicating so long consecutive instance sets are cheap to insert.
+fn insert(values: &mut Vec<u64>, x: u64) -> bool
+    uses alloc
+{
+    let mut lo = 0usize;
+    let mut hi = values.len();
+    while lo < hi
+        invariant lo <= hi && hi <= values.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if mid >= hi || mid < lo {
+            return false;
+        }
+        if values[mid] == x {
+            return true;
+        }
+        if values[mid] < x {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let room = vec_try_reserve(&mut values, 1);
+    if !room {
+        return false;
+    }
+    let mut i = values.len();
+    vec_push(&mut values, x);
+    while i > lo
+        decreases i - lo
+    {
+        if i >= values.len() {
+            return false;
+        }
+        values[i] = values[i - 1];
+        i -= 1;
+    }
+    if lo >= values.len() {
+        return false;
+    }
+    values[lo] = x;
+    true
+}
+
+fn reverse(values: &mut [u64]) {
+    let n = values.len();
+    for i in 0usize..n / 2 {
+        if i < n {
+            slice_swap(&mut values, i, n - 1 - i);
+        }
+    }
+}
+
+fn list(values: &[u64])
+    uses io
+{
+    for i in 0usize..values.len() {
+        if i > 0 {
+            print_str(",");
+        }
+        print_uint(values[i]);
+    }
+}
+
+fn compact(ids: &[u64]) -> bool {
+    let mut bytes = 0usize;
+    for i in 0usize..ids.len()
+        invariant bytes <= 160
+    {
+        let mut x = ids[i];
+        bytes += if i == 0 { 1usize } else { 2usize };
+        while x >= 10
+            invariant bytes <= 162
+            decreases x
+        {
+            bytes += 1;
+            if bytes > 160 {
+                return false;
+            }
+            x = x / 10;
+        }
+        if bytes > 160 {
+            return false;
+        }
+    }
+    true
+}
+
+// COCO rejects 1000 instances in one selection and can abort on long
+// comma lists. Split the latter in half, preserving compact ranges.
+fn group(ds: &[u64], fs: &[u64], ids: &[u64], first: usize, count: usize, small: bool) -> bool
+    uses io
+    decreases count
+{
+    if count == 0 || first >= ids.len() || count > ids.len() - first {
+        return false;
+    }
+    let stop = first + count;
+    let a = ids[first];
+    let b = ids[stop - 1];
+    let range = count > 1 && b >= a && b - a == (count - 1) as u64;
+    if !range && !compact(&ids[first..stop]) {
+        let split = count / 2;
+        if split == 0 || split >= count {
+            return false;
+        }
+        let left = group(&ds, &fs, &ids, first, split, small);
+        let right = group(&ds, &fs, &ids, first + split, count - split, small);
+        return left && right;
+    }
+    print_str("0 suite ");
+    print_uint(a);
+    if small {
+        print_str(" bbob ");
+    } else {
+        print_str(" bbob-largescale ");
+    }
+    if range {
+        print_uint(a);
+        print_str("-");
+        print_uint(b);
+    } else {
+        list(&ids[first..stop]);
+    }
+    print_str(" dimensions: ");
+    list(&ds);
+    print_str(" function_indices: ");
+    list(&fs);
+    println();
+    true
+}
+
+fn domains(input: &[u8], mode: u64) -> bool
+    uses alloc, io
+{
+    let mut ds: Vec<u64> = vec_new();
+    let mut fs: Vec<u64> = vec_new();
+    let mut ids: Vec<u64> = vec_new();
+    let width = if mode == 3 { 3usize } else { 9usize };
+    let mut start = 0usize;
+    for end in 0usize..input.len()
+        invariant start <= end
+    {
+        if input[end] == 10 {
+            let row = match parse(&input[start..end], width) {
+                Some(data) => data,
+                None => { return false; },
+            };
+            let d = insert(&mut ds, row[0]);
+            let f = insert(&mut fs, row[1]);
+            let id = insert(&mut ids, row[2]);
+            if !d || !f || !id {
+                return false;
+            }
+            start = end + 1;
+        }
+    }
+    if start != input.len() || ds.len() == 0 || ids.len() == 0 {
+        return false;
+    }
+    let small = ds[0] < 20;
+    if mode == 1 && !small && ids[0] <= 15 {
+        return true;
+    }
+    print_str("0 clear\n");
+    reverse(&mut ds);
+    reverse(&mut fs);
+    reverse(&mut ids);
+    let mut i = 0usize;
+    while i < ids.len()
+        decreases ids.len() - i
+    {
+        let n = if ids.len() - i > 500 { 500usize } else { ids.len() - i };
+        if n == 0 || n > ids.len() - i {
+            return false;
+        }
+        let ok = group(&ds, &fs, &ids, i, n, small);
+        if !ok {
+            return false;
+        }
+        i += n;
+    }
+    true
+}
+
+fn field(x: u64)
+    uses io
+{
+    print_uint(x);
+    print_str(" ");
+}
+
+fn begin(worker: u64, serial: u64)
+    uses io
+{
+    field(worker);
+    print_str("open ");
+    print_uint(serial);
+    println();
+}
+
+fn run(worker: u64, row: &[u64; 11], key: u64, budget: u64, solver: u64, library: u64, index: u64)
+    uses io
+{
+    field(worker);
+    field(row[0]);
+    field(row[1]);
+    field(row[2]);
+    field(key);
+    field(budget);
+    field(solver);
+    field(library);
+    print_uint(index);
+    println();
+}
+
+fn finish(worker: u64, serial: u64, row: &[u64; 11], paired: bool)
+    uses io
+{
+    field(worker);
+    print_str("close ");
+    field(serial);
+    // Forward the original scorer arguments. The scorer independently
+    // reconstructs the deterministic seed, budget and trial order.
+    let count = if paired { 6usize } else { 11usize };
+    if paired {
+        print_str("5 ");
+    } else {
+        print_str("1 ");
+    }
+    for i in 0usize..count {
+        if i < 11 {
+            field(row[i]);
+        }
+    }
+    println();
+}
+
+fn warmup()
+    uses io
+{
+    // One checked warmup for each Rust library in every worker.
+    for i in 0u64..2u64 {
+        begin(0, i);
+        print_str("0 20 1 15 2000115 1024 0 ");
+        field(i);
+        print_str("0\n0 close ");
+        field(i);
+        print_str("2 1024\n");
+    }
+}
+
+fn schedule(row: &[u64; 11], worker: u64, serial: u64, paired: bool) -> bool
+    uses io
+{
+    begin(worker, serial);
+    if paired {
+        if row[3] == 0 || row[3] > 4294967295 || row[7] == 0 || row[8] > 1 {
+            return false;
+        }
+        for repeat in 0usize..row[3] as usize {
+            let first = row[8] ^ ((repeat as u64) % 2);
+            run(worker, &row, row[6], row[7], 0, first, first);
+            run(worker, &row, row[6], row[7], 0, first ^ 1, first ^ 1);
+        }
+    } else {
+        for i in 5usize..11usize {
+            if row[i] > 5 {
+                return false;
+            }
+            run(worker, &row, row[3], row[4], row[i], 0, row[i]);
+        }
+    }
+    finish(worker, serial, &row, paired);
+    true
+}
+
+fn dispatch(input: &[u8], workers: u64, offset: u64, paired: bool) -> bool
+    uses io
+{
+    if workers == 0 || workers > 4294967295 || offset > 4294967295 {
+        return false;
+    }
+    let width = if paired { 9usize } else { 11usize };
+    let mut start = 0usize;
+    let mut ordinal = offset;
+    for end in 0usize..input.len()
+        invariant start <= end
+    {
+        if input[end] == 10 {
+            let row = match parse(&input[start..end], width) {
+                Some(data) => data,
+                None => { return false; },
+            };
+            if ordinal > 4294967295 {
+                return false;
+            }
+            let warm = !paired && start == 0;
+            let worker = if warm { 0u64 } else { 1 + ordinal % workers };
+            let serial = if warm { 0u64 } else { ordinal + 2 };
+            let ok = schedule(&row, worker, serial, paired);
+            if !ok {
+                return false;
+            }
+            if !warm {
+                ordinal += 1;
+            }
+            start = end + 1;
+        }
+    }
+    start == input.len() && ordinal > offset
+}
+
+// Mode 0 consumes the six-solver plan (including its warmup). Mode 1
+// compares versions. Mode 2 shares a worker pool across study batches.
+// Mode 3 displays only the suite split for a list of d,f,instance triples.
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mode = match argument(1, 3) { Some(n) => n, None => { return 2; }, };
+    let data = match plan() { Some(bytes) => bytes, None => { return 2; }, };
+    if mode == 3 {
+        let ok = domains(&data, mode);
+        return if ok { 0u8 } else { 1u8 };
+    }
+    let workers = match argument(3, 4294967295) { Some(n) => n, None => { return 2; }, };
+    let offset = match argument(4, 4294967295) { Some(n) => n, None => { return 2; }, };
+    if offset == 0 {
+        print_str("0 suite 1 bbob-largescale 1-15\n");
+        if mode != 0 {
+            warmup();
+        }
+    }
+    if mode != 0 {
+        let ok = domains(&data, mode);
+        if !ok {
+            return 1;
+        }
+    }
+    let ok = dispatch(&data, workers, offset, mode != 0);
+    if ok { 0u8 } else { 1u8 }
+}

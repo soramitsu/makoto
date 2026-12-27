@@ -13,7 +13,7 @@ from flow import PIN
 from macho import Image, require
 from norito import digest, sha, write_json
 from release.string_results import archived
-from saniwa.span_transfer_bridge import module
+from saniwa.verify import portable_goals
 from span_calls import bind
 
 # Trust anchors for the qualified concrete callee and source on this immutable candidate.
@@ -52,7 +52,7 @@ def inputs(receipt, public_file):
             report['public_receipt_sha256'] == sha(public_file.read_bytes()) and report['signed'] == public['signed'],
             'different concrete image, signed Core, Ofuda or byte model')
     pinned_closure(report['compiled_modules'])
-    source = module(image, core)
+    source = portable_goals("bridge", image, core)
     require(sha(source.encode()) == report['compiled_modules']['SpanTransfer']['source_sha256'] and
             (tree/'bridge/SpanTransfer.lean').read_text() == source, 'different regenerated bridge')
     kernel_lib = PIN/'.lake/build/lib/lean'

@@ -1,5 +1,4 @@
 """Opt in with MAKOTOC_METAL on a Mac. Exercise the fixed-width pass on a real map."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -31,12 +30,9 @@ class LaunchGPU(unittest.TestCase):
     def exercise(self, train, **options):
         a = launch.a
         package = a.HERE.parents[1] / "examples/metal-map"
-        spec = importlib.util.spec_from_file_location("pixels", package/"data.py")
-        pixels = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pixels)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            pixels.generate(out)
+            a.generate_pixels(os.environ["MAKOTOC_METAL"], out)
             kernel = a.emit(os.environ["MAKOTOC_METAL"], package, "pixels::opaque", factor=1)
             runner = a.runner(out)
             device = a.probe(runner)

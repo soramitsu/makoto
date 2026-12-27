@@ -1,0 +1,620 @@
+// The native scheduler and verifier share one traversal. Each case
+// starts with a warmup pair. The COCO bridge transports raw observations.
+mod returns;
+use std::binary_io::read_le;
+use std::bytes::equal;
+use std::binary64::add;
+use std::binary64::sub;
+use std::binary64::div;
+use std::csv::field;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::float_parse::parse;
+use std::fs::read;
+
+const SIGN: u64 = 0x8000000000000000;
+const OFFSET: u64 = 288230376151711744;
+const HALF: u64 = 0x3fe0000000000000;
+
+// Fixed-budget misses in each study, in dimension and instance order.
+// The replay data supplies observations, never the choice of instances.
+fn instance(name: &[u8], d: u64, index: usize) -> u64 {
+    if equal(&name, b"plateau") {
+        if d == 320 && index < 1 {
+            let ids = [1297u64];
+            return ids[index];
+        }
+        if d == 640 && index < 3 {
+            let ids = [1202u64, 1203, 1209];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"turns") {
+        if d == 640 && index < 5 {
+            let ids = [1312u64, 1370, 1372, 1379, 1398];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"recall") {
+        if d == 640 && index < 8 {
+            let ids = [1425u64, 1505, 1631, 1633, 1669, 1682, 1695, 1696];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"rebound") {
+        if d == 640 && index < 4 {
+            let ids = [1707u64, 1708, 1781, 1792];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"rescue") {
+        if d == 320 && index < 2 {
+            let ids = [1822u64, 1845];
+            return ids[index];
+        }
+        if d == 640 && index < 4 {
+            let ids = [1830u64, 1849, 1850, 1858];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"sweep") {
+        if d == 320 && index < 3 {
+            let ids = [1916u64, 2000, 2068];
+            return ids[index];
+        }
+        if d == 640 && index < 11 {
+            let ids = [1901u64, 1907, 1930, 1942, 1943, 1969, 2080, 2096, 2111, 2126, 2187];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"twins") {
+        if d == 640 && index < 2 {
+            let ids = [2271u64, 2277];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"ninth") {
+        if d == 640 && index < 1 {
+            let ids = [2347u64];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"fourlate") {
+        if d == 640 && index < 4 {
+            let ids = [2409u64, 2454, 2457, 2459];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"crossing") {
+        if d == 640 && index < 4 {
+            let ids = [2506u64, 2527, 2550, 2554];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"range14") {
+        if d == 640 && index < 14 {
+            let ids = [
+                2723u64,
+                2761,
+                20088,
+                20144,
+                20147,
+                20167,
+                20177,
+                20187,
+                20220,
+                20239,
+                20248,
+                20256,
+                20266,
+                20287,
+            ];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"horizon5") {
+        if d == 640 && index < 5 {
+            let ids = [2806u64, 2807, 2869, 20328, 20363];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"trough7") {
+        if d == 640 && index < 7 {
+            let ids = [2919u64, 2956, 2986, 20414, 20433, 20445, 20487];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"bend8") {
+        if d == 320 && index < 1 {
+            let ids = [20670u64];
+            return ids[index];
+        }
+        if d == 640 && index < 7 {
+            let ids = [3117u64, 3134, 3182, 20509, 20527, 20571, 20648];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"ridge6") {
+        if d == 640 && index < 6 {
+            let ids = [3202u64, 3237, 3297, 20763, 20776, 20799];
+            return ids[index];
+        }
+        return 0;
+    }
+    if equal(&name, b"reconsider") {
+        if d == 320 && index < 2 {
+            let ids = [20107u64, 20187];
+            return ids[index];
+        }
+        if d == 640 && index < 4 {
+            let ids = [2622u64, 2631, 20112, 20132];
+            return ids[index];
+        }
+        return 0;
+    }
+    0
+}
+
+struct Reference {
+    initial: u64,
+    optimum: u64,
+    first: u64,
+}
+
+fn decimal(data: &[u8], cells: &[usize; 48], k: usize) -> Option<u64> {
+    if k >= 24 {
+        return None;
+    }
+    let a = cells[2 * k];
+    let b = cells[2 * k + 1];
+    if a > b || b > data.len() {
+        return None;
+    }
+    if k == 7 || k == 8 {
+        return parse(&data[a..b]);
+    }
+    if k == 16 && a == b {
+        return Some(0u64);
+    }
+    parse_u64(&data[a..b])
+}
+
+fn record(data: &[u8], start: usize, cells: &mut [usize; 48]) -> Option<usize> {
+    let mut pos = start;
+    for i in 0usize..24 {
+        let c = field(&data, pos)?;
+        if c.last && i < 23 {
+            return None;
+        }
+        cells[2 * i] = c.start;
+        cells[2 * i + 1] = c.end;
+        pos = c.next;
+        if c.last {
+            return Some(pos);
+        }
+    }
+    // Replay writers may append prefix counters.
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let c = field(&data, pos)?;
+        if c.next <= pos {
+            return None;
+        }
+        pos = c.next;
+        if c.last {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn reference(data: &[u8], d: u64, id: u64, version: &[u8]) -> Option<Reference> {
+    let mut cells = [0usize; 48];
+    let mut pos = record(&data, 0, &mut cells)?;
+    let header = b"d,f,instance,seed,solver,budget,calls,f0,fopt,best,duration_us,gap64,gap128,gap256,gap512,gap1024,n50,us50,n90,us90,n99,us99,version,repeat";
+    if cells[47] > data.len() || !equal(&data[0..cells[47]], &header) {
+        return None;
+    }
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] == 10 || data[pos] == 13 {
+            pos += 1;
+            continue;
+        }
+        let next = record(&data, pos, &mut cells)?;
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+        let a = cells[44];
+        let b = cells[45];
+        if a > b || b > data.len() {
+            return None;
+        }
+        if !equal(&data[a..b], &version) {
+            continue;
+        }
+        let seen = decimal(&data, &cells, 2)?;
+        let repeat = decimal(&data, &cells, 23)?;
+        if seen != id || repeat != 1 {
+            continue;
+        }
+        let dimension = decimal(&data, &cells, 0)?;
+        let f = decimal(&data, &cells, 1)?;
+        let first = decimal(&data, &cells, 16)?;
+        if dimension != d || f != 16 || first > 1024 {
+            return None;
+        }
+        let initial = decimal(&data, &cells, 7)?;
+        let optimum = decimal(&data, &cells, 8)?;
+        let distance = sub(initial, optimum)?;
+        if distance == 0 || distance >= SIGN {
+            return None;
+        }
+        return Some(Reference { initial: initial, optimum: optimum, first: first });
+    }
+    None
+}
+
+// floor((initial + optimum) / 2 * 2^48) plus the cost offset.
+// Decode the significand after binary64 addition. The combined exponent
+// is e - 1023 - 52 + 47. For negative values round toward minus infinity.
+fn ceiling(initial: u64, optimum: u64) -> Option<u64> {
+    let sum = add(initial, optimum)?;
+    let e = ((sum >> 52) & 2047) as% u32;
+    let m = (sum & 0xfffffffffffff) | (if e == 0 { 0u64 } else { 0x10000000000000u64 });
+    if e > 1039 {
+        return None;
+    }
+    let mut magnitude = 0u64;
+    let mut fraction = false;
+    if e >= 1028 {
+        magnitude = m <<% (e - 1028);
+    } else if e <= 975 {
+        fraction = m != 0;
+    } else {
+        let shift = 1028u32 - e;
+        magnitude = m >> shift;
+        fraction = (magnitude <<% shift) != m;
+    }
+    if sum >= SIGN {
+        if magnitude > OFFSET {
+            return None;
+        }
+        let adjusted = OFFSET - magnitude;
+        if !fraction {
+            return Some(adjusted);
+        }
+        if adjusted == 0 {
+            return None;
+        }
+        return Some(adjusted - 1);
+    }
+    if magnitude > u64::MAX - OFFSET {
+        return None;
+    }
+    Some(OFFSET + magnitude)
+}
+
+fn expected(reference: &Reference, budget: u64) -> i64 {
+    if budget > 1024 {
+        return 0;
+    }
+    if reference.first > 0 && reference.first <= budget {
+        return reference.first as i64;
+    }
+    0i64 - (budget as i64)
+}
+
+// Each packet starts with stop_at's signed return value, followed by
+// Trial.packet: side, observed count, charged count, duration, optimum
+// and (objective, timestamp) pairs. Every field is little-endian.
+fn measure(reference: &Reference, side: u64, budget: u64) -> Option<u64>
+    uses io
+{
+    let returned = read_le(8)?;
+    let solver = read_le(8)?;
+    let count = read_le(8)?;
+    let charged = read_le(8)?;
+    let elapsed = read_le(8)?;
+    let optimum = read_le(8)?;
+    if solver != side
+        || count == 0
+        || count > budget
+        || budget > 1024
+        || count != charged
+        || optimum != reference.optimum {
+        return None;
+    }
+    let required = expected(&reference, budget);
+    if returned != (required as% u64)
+        || (required > 0 && count != reference.first)
+        || (required < 0 && count != budget) {
+        return None;
+    }
+    let baseline = sub(reference.initial, optimum)?;
+    let mut last = 0u64;
+    let mut hit = 0u64;
+    for i in 0usize..count as usize {
+        let objective = read_le(8)?;
+        let instant = read_le(8)?;
+        if instant < last || instant > elapsed || (i == 0 && objective != reference.initial) {
+            return None;
+        }
+        last = instant;
+        let difference = sub(objective, optimum)?;
+        let gap = div(difference, baseline)?;
+        if hit == 0 && (gap >= SIGN || gap <= HALF) {
+            hit = (i as u64) + 1;
+        }
+    }
+    if (required > 0 && hit != count) || (required < 0 && hit != 0) {
+        return None;
+    }
+    Some(elapsed / 1000)
+}
+
+fn request(d: u64, id: u64, budget: u64, cap: u64, side: u64)
+    uses io
+{
+    print_uint(d);
+    print_str(" 16 ");
+    print_uint(id);
+    print_str(" ");
+    print_uint(budget);
+    print_str(" ");
+    print_uint(cap);
+    print_str(" ");
+    print_uint(side);
+    println();
+}
+
+fn pair(
+    d: u64,
+    id: u64,
+    budget: u64,
+    cap: u64,
+    n: usize,
+    older_first: bool,
+    older: &Reference,
+    newer: &Reference,
+) -> Option<u64>
+    uses io
+{
+    let mut times = [0u64; 2];
+    if older_first {
+        times[0] = measure(&older, 0, budget)?;
+        times[1] = measure(&newer, 1, budget)?;
+    } else {
+        times[1] = measure(&newer, 1, budget)?;
+        times[0] = measure(&older, 0, budget)?;
+    }
+    if n > 0 {
+        print_uint(d);
+        print_str(",");
+        print_uint(id);
+        print_str(",");
+        print_uint(n as u64);
+        if older_first {
+            print_str(",previous,");
+        } else {
+            print_str(",current,");
+        }
+        print_uint(cap);
+        print_str(",");
+        print_int(expected(&older, budget));
+        print_str(",");
+        print_int(expected(&newer, budget));
+        print_str(",");
+        print_uint(times[0]);
+        print_str(",");
+        print_uint(times[1]);
+        println();
+    }
+    Some(1u64)
+}
+
+fn load(index: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn heading()
+    uses io
+{
+    print_str("Actual return D / instance / median ms previous and current / ratio / faster pairs");
+    println();
+}
+
+// Imported analyses already have the reference rows in memory. Their
+// adapter passes d, instance, f0, fopt, n50, sorted by the first two fields.
+fn compare(refs: &[u8], data: &[u8], budget: u64, pairs: u64) -> Option<u64>
+    uses io, alloc
+{
+    heading();
+    let mut pos = 0usize;
+    let mut count = 0u64;
+    let mut rows = 0u64;
+    let mut last_d = 0u64;
+    let mut last_i = 0u64;
+    while pos < refs.len()
+        decreases refs.len() - pos
+    {
+        let mut fields = [0u64; 5];
+        let mut cursor = pos;
+        for i in 0usize..5 {
+            let cell = field(&refs, cursor)?;
+            if cell.start > cell.end || cell.end > refs.len() || cell.last != (i == 4) {
+                return None;
+            }
+            fields[i] = if i == 2 || i == 3 {
+                parse(&refs[cell.start..cell.end])?
+            } else {
+                parse_u64(&refs[cell.start..cell.end])?
+            };
+            cursor = cell.next;
+        }
+        if cursor <= pos {
+            return None;
+        }
+        pos = cursor;
+        let d = fields[0];
+        let id = fields[1];
+        let first = fields[4];
+        if d < last_d || (d == last_d && id <= last_i) || first == 0 || first > 1024 {
+            return None;
+        }
+        last_d = d;
+        last_i = id;
+        let cap = ceiling(fields[2], fields[3])?;
+        let target = Reference { initial: fields[2], optimum: fields[3], first: first };
+        rows = returns::report(&data, d, id, pairs, budget, cap, expected(&target, budget))?;
+        count = count +% 1;
+    }
+    if count == 0 || rows % count != 0 || rows / count != pairs {
+        return None;
+    }
+    Some(count)
+}
+
+fn run() -> Option<u64>
+    uses env, io, fs, alloc
+{
+    let mode = argument(1, 3)?;
+    if mode == 3 {
+        let refs = load(2)?;
+        let data = load(3)?;
+        let cap = argument(4, 1024)?;
+        let repeats = argument(5, u64::MAX)?;
+        if cap == 0 {
+            return None;
+        }
+        return compare(&refs, &data, cap, repeats);
+    }
+    let mut name = [0u8; 64];
+    let length = os_arg(2, &mut name);
+    if length <= 0 {
+        return None;
+    }
+    let selected = argument(3, u64::MAX)?;
+    let budget = argument(4, 1024)?;
+    let pairs = argument(5, u64::MAX)?;
+    if budget == 0 || budget > 1024 || pairs < 2 || pairs % 2 != 0 || pairs >= u64::MAX {
+        return None;
+    }
+    if mode == 1 {
+        print_str(
+            "d,instance,repeat,first,ceiling,previous_calls,current_calls,previous_us,current_us",
+        );
+        println();
+    }
+    let mut archive: Vec<u8> = vec_new();
+    let mut rows = 0u64;
+    if mode == 2 {
+        archive = load(8)?;
+        heading();
+    }
+    let mut count = 0u64;
+    let mut previous = false;
+    for j in 0usize..2 {
+        let d = if j == 0 { 320u64 } else { 640u64 };
+        let data = load(6 + j)?;
+        for index in 0usize..14 {
+            let id = instance(&name[0..length as usize], d, index);
+            if id == 0 {
+                break;
+            }
+            if selected != 0 && id != selected {
+                continue;
+            }
+            let older = reference(&data, d, id, b"previous")?;
+            let newer = reference(&data, d, id, b"current")?;
+            if older.initial != newer.initial || older.optimum != newer.optimum {
+                return None;
+            }
+            let cap = ceiling(older.initial, older.optimum)?;
+            if mode == 2 {
+                rows = returns::report(
+                    &archive,
+                    d,
+                    id,
+                    pairs,
+                    budget,
+                    cap,
+                    expected(&newer, budget),
+                )?;
+                count = count +% 1;
+                continue;
+            }
+            for n in 0usize..(pairs as usize) + 1 {
+                let older_first = previous != (n % 2 == 1);
+                if mode == 0 {
+                    let first = if older_first { 0u64 } else { 1u64 };
+                    request(d, id, budget, cap, first);
+                    request(d, id, budget, cap, 1 - first);
+                } else {
+                    let done = pair(d, id, budget, cap, n, older_first, &older, &newer)?;
+                    if done == 0 {
+                        return None;
+                    }
+                }
+            }
+            previous = !previous;
+            count = count +% 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if mode == 2 && (rows % count != 0 || rows / count != pairs) {
+        return None;
+    }
+    if mode == 1 {
+        let more = read_byte();
+        match more {
+            Some(_) => {
+                return None;
+            },
+            None => {},
+        }
+    }
+    Some(count)
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    let status = run();
+    match status {
+        Some(_) => 0u8,
+        None => {
+            eprint_bytes(b"invalid target study, replay data or measured first hit\n");
+            1u8
+        },
+    }
+}

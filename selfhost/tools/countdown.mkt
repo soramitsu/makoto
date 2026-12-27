@@ -1,0 +1,373 @@
+use statement::statement_tree;
+use reduce::reduce_constants;
+use lower::tree_graph;
+use branches::derive;
+
+// makoto-focused-countdown/1. Reconstruct the selected scalar context,
+// substitute a positive step equation into the claim, then replay the
+// lowered counterexample graph. No part of selection examines a witness.
+//
+// d holds consecutive records [end, root, defining variable, references...]
+// with each distinct outer variable counted once per whole hypothesis.
+// Refuse terms near the production traversal limits instead of guessing
+// which occurrences might have been skipped.
+fn dependencies(a: &[u64], d: &mut [u64; 65535]) -> usize {
+    if a.len() != 65535 || a[0] > 65535 || a[2] > 6150 { return 0; }
+    let mut seen: [u64; 1025] = [0; 1025];
+    let mut i = a[2] as usize;
+    let end = a[0] as usize;
+    let mut h: usize = 0;
+    let mut pos: usize = 3;
+    let mut total: usize = 0;
+    let mut size: usize = 0;
+    let mut n: usize = 0;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 || pos > 65531 { return 0; }
+        let op = a[i];
+        if op == 0 || op == 5 || (op > 25 && op != 28 && op != 29 && op != 39) { return 0; }
+        if op == 6 || op == 28 {
+            if a[i + 3] > 510 { return 0; }
+            size += 1 + a[i + 3] as usize;
+        } else if op >= 7 {
+            size += 2;
+            if op == 7 || op == 39 { size += 32; }
+            let mut j: usize = 1;
+            while j <= 3
+                decreases 4 - j
+            {
+                let p = a[i + j] as usize;
+                if p >= i { return 0; }
+                if p != 0 && p < a[2] as usize {
+                    size += 1;
+                    let v = p / 6;
+                    if v == 0 || v >= seen.len() || pos >= d.len() { return 0; }
+                    if seen[v] <= n as u64 { d[pos] = v as u64; pos += 1; }
+                    seen[v] = (n + 1) as u64;
+                }
+                j += 1;
+            }
+        } else { size += 1; }
+        if size > 512 { return 0; }
+        if a[i + 5] == 1 {
+            if op == 2 || h > 65531 || pos > 65531 || n >= 1024 { return 0; }
+            // A direct copy of the conjunctive claim receives special
+            // priority. This fragment admits no such premise.
+            if op == 22 {
+                let r = a[i + 2] as usize;
+                if r >= i || a[r] == 18 { return 0; }
+            }
+            d[h] = pos as u64;
+            d[h + 1] = i as u64;
+            if op == 16 && a[i + 1] < a[2] { d[h + 2] = a[i + 1] / 6; }
+            h = pos;
+            pos += 3;
+            n += 1;
+            total += size;
+            if total > 130000 { return 0; }
+            size = 0;
+        }
+        i += 6;
+    }
+    if n <= 128 { return 0; }
+    return h;
+}
+
+// Select batches of eight ordered by definition, most overlap, fewest
+// distinct dependencies and latest declaration. Recompute relevance
+// between batches, including a short batch followed by newly eligible facts.
+fn choose(a: &mut [u64; 65535], basis: usize, next_var: usize) -> bool {
+    let mut d: [u64; 65535] = [0; 65535];
+    let end = dependencies(&a, &mut d);
+    if end == 0 || basis / 6 > 1024 || next_var / 6 > 1024 { return false; }
+    let mut active: [u64; 1025] = [0; 1025];
+    active[basis / 6] = 1;
+    active[next_var / 6] = 1;
+    let mut left: usize = 40;
+    while left > 0
+        decreases left
+    {
+        let mut best: [u64; 8] = [0; 8];
+        let mut h: usize = 0;
+        while h < end
+            decreases end - h
+        {
+            if h > 65531 { return false; }
+            let after = d[h] as usize;
+            let root = d[h + 1] as usize;
+            let def = d[h + 2] as usize;
+            if after < h + 3 || after > end || root > 65529 || def >= active.len() { return false; }
+            if a[root + 5] == 1 {
+                let mut pos = h + 3;
+                let mut overlap: u64 = 0;
+                while pos < after
+                    decreases after - pos
+                {
+                    if pos >= d.len() || d[pos] > 1024 { return false; }
+                    overlap += active[d[pos] as usize];
+                    pos += 1;
+                }
+                if overlap > 0 {
+                    let mut key = ((active[def] * 1025 + overlap) * 65536
+                        + (65535 - (after - h) as u64)) * 65536 + h as u64;
+                    let mut rank: usize = 0;
+                    while rank < 8 && rank < left
+                        decreases 8 - rank
+                    {
+                        if key > best[rank] {
+                            let swap = best[rank];
+                            best[rank] = key;
+                            key = swap;
+                        }
+                        rank += 1;
+                    }
+                }
+            }
+            h = after;
+        }
+        if best[0] == 0 { return true; }
+        let mut rank: usize = 0;
+        while rank < 8 && left > 0 && best[rank] != 0
+            decreases 8 - rank
+        {
+            let p = (best[rank] % 65536) as usize;
+            if p > 65531 || d[p + 1] > 65529 || d[p] > 65535 { return false; }
+            a[d[p + 1] as usize + 5] = 2;
+            let mut pos = p + 3;
+            while pos < d[p] as usize
+                decreases d[p] as usize - pos
+            {
+                if pos >= d.len() || d[pos] > 1024 { return false; }
+                active[d[pos] as usize] = 1;
+                pos += 1;
+            }
+            left -= 1;
+            rank += 1;
+        }
+    }
+    return true;
+}
+
+// Distinguish complete positive premises (2,3) from their subterms (4).
+// A definition below a disjunction, negation or implication cannot be
+// used as a substitution. Retain original ordering for all marked nodes.
+fn mark(a: &mut [u64; 65535], claim: usize) -> bool {
+    if claim > 65529 || a[2] < 6 { return false; }
+    a[claim + 5] = 4;
+    let mut i = claim + 6;
+    while i > a[2] as usize
+        decreases i
+    {
+        i -= 6;
+        let kind = a[i + 5];
+        if kind > 1 && a[i] >= 7 {
+            if a[i] == 12 || a[i] == 39 || a[i] > 25 { return false; }
+            let mut child: u64 = 4;
+            if kind < 4 && a[i] == 22 {
+                child = 3;
+                a[i + 5] = 0;
+            }
+            let mut j: usize = 1;
+            while j <= 2
+                decreases 3 - j
+            {
+                let p = a[i + j] as usize;
+                if p >= i { return false; }
+                if p != 0 {
+                    if p < 6 || (p >= a[2] as usize && a[p + 5] != 0) { return false; }
+                    a[p + 5] = child;
+                }
+                j += 1;
+            }
+        }
+    }
+    return true;
+}
+
+// Only substitute a whole, earlier equation y = x - 1 (or aliases
+// defined by later whole equalities) in the final decreasing comparison.
+// Also require an explicit nonnegative lower bound on the original x.
+fn equation(a: &[u64], x: usize, y: usize, step: usize) -> usize {
+    if a.len() != 65535 || step > 65529 || y >= a[2] as usize || y / 6 > 1024 { return 0; }
+    let mut defs: [u64; 1025] = [0; 1025];
+    let mut bounded = false;
+    let mut i = a[2] as usize;
+    while i < step
+        decreases step - i
+    {
+        if a[i + 5] == 2 || a[i + 5] == 3 {
+            let l = a[i + 1] as usize;
+            let r = a[i + 2] as usize;
+            if l >= i || r >= i { return 0; }
+            if a[i] == 19 && a[l] == 1 && a[l + 1] == 0 && r == x { bounded = true; }
+            if a[i] == 16 && a[l] == 5 && a[l + 4] == 1 {
+                if l == x || l / 6 > 1024 { return 0; }
+                if a[r] == 11 && a[r + 1] == x as u64 {
+                    let one = a[r + 2] as usize;
+                    if one >= r { return 0; }
+                    if a[one] == 1 && a[one + 1] == 1 { defs[l / 6] = r as u64; }
+                } else if a[r] == 5 && r / 6 <= 1024 { defs[l / 6] = defs[r / 6]; }
+            }
+        }
+        i += 6;
+    }
+    if !bounded { return 0; }
+    return defs[y / 6] as usize;
+}
+
+fn term(b: &mut [u64; 65535], op: u64, x: u64, y: u64, sort: u64) -> usize {
+    let p = b[0] as usize;
+    if p > 65529 { return 0; }
+    b[p] = op;
+    b[p + 1] = x;
+    b[p + 2] = y;
+    b[p + 4] = sort;
+    b[0] += 6;
+    return p;
+}
+
+// Every admitted read of a list variable and a distinct outer integer
+// variable receives a fresh Int. The original lookup valuation satisfies
+// index < len or read = 0, including all negative indices. Omitting the
+// converse and equal-index congruences only weakens the assumptions.
+fn observe(b: &mut [u64; 65535], observations: &mut [u64; 33], list: u64, index: u64) -> usize {
+    if list == 0 || index == 0 || list >= 390 || index >= 65530 || observations[0] > 16 { return 0; }
+    let mut k: usize = 0;
+    while k < observations[0] as usize
+        decreases observations[0] as usize - k
+    {
+        if k >= 16 { return 0; }
+        if observations[1 + k * 2] == list && observations[2 + k * 2] == index { return 390 + k * 6; }
+        k += 1;
+    }
+    if k >= 16 { return 0; }
+    observations[1 + k * 2] = list;
+    observations[2 + k * 2] = index;
+    observations[0] += 1;
+    let p = 390 + k * 6;
+    b[p] = 5;
+    b[p + 4] = 1;
+    let size = term(&mut b, 8, list, 0, 1);
+    let zero = term(&mut b, 1, 0, 0, 1);
+    let valid = term(&mut b, 18, index, size as u64, 4);
+    let empty = term(&mut b, 16, p as u64, zero as u64, 4);
+    let fact = term(&mut b, 23, valid as u64, empty as u64, 4);
+    if size == 0 || zero == 0 || valid == 0 || empty == 0 || fact == 0 { return 0; }
+    b[fact + 5] = 1;
+    return p;
+}
+
+fn compact(a: &[u64], b: &mut [u64; 65535], x: usize, claim: usize) -> usize {
+    if a.len() != 65535 || a[2] > 6150 || a[0] > 65535 || claim > 65529 || x >= claim { return 0; }
+    let mut map: [u64; 10926] = [0; 10926];
+    let mut observations: [u64; 33] = [0; 33];
+    let mut universal: u64 = 0;
+    let mut n: usize = 0;
+    let mut i: usize = 6;
+    b[0] = 486;
+    b[2] = 486;
+    while i <= claim
+        decreases claim + 6 - i
+    {
+        let kind = a[i + 5];
+        if kind > 1 {
+            let op = a[i];
+            let sort = a[i + 4];
+            let mut p: usize = 0;
+            if i < a[2] as usize {
+                if op != 5 || sort > 3 || n >= 64 { return 0; }
+                n += 1;
+                p = n * 6;
+                b[p] = 5;
+                b[p + 4] = sort;
+            } else if op <= 4 {
+                if op == 1 && a[i + 2] != 0 { return 0; }
+                p = term(&mut b, op, a[i + 1], 0, sort);
+            } else {
+                let l = a[i + 1] as usize;
+                let r = a[i + 2] as usize;
+                if l >= i || r >= i { return 0; }
+                let left = map[l / 6];
+                let right = map[r / 6];
+                if left == 0 || (r > 0 && right == 0) { return 0; }
+                if op == 9 {
+                    if a[l] != 5 || a[r] != 5 || sort != 1 { return 0; }
+                    p = observe(&mut b, &mut observations, left, right);
+                } else if op == 7 {
+                    if kind == 4 || universal != 0 || a[l] != 5 { return 0; }
+                    universal = left;
+                    p = term(&mut b, 2, 1, 0, 4);
+                } else {
+                    if op < 8 || op == 12 || op > 25 || ((op == 16 || op == 17) && a[l + 4] == 3) { return 0; }
+                    p = term(&mut b, op, left, right, sort);
+                }
+            }
+            if p == 0 || p > 65529 { return 0; }
+            map[i / 6] = p as u64;
+            if kind < 4 { b[p + 5] = 1; }
+        }
+        i += 6;
+    }
+    // The rewritten countdown mentions the integer terms 0, x and 1.
+    // Observe all three elements if the context includes a positive
+    // byte-domain universal. Only the lookup default axiom is needed.
+    if universal != 0 {
+        let zero = term(&mut b, 1, 0, 0, 1);
+        let one = term(&mut b, 1, 1, 0, 1);
+        let first = observe(&mut b, &mut observations, universal, zero as u64);
+        let second = observe(&mut b, &mut observations, universal, map[x / 6]);
+        let third = observe(&mut b, &mut observations, universal, one as u64);
+        if first == 0 || second == 0 || third == 0 { return 0; }
+    }
+    return map[claim / 6] as usize;
+}
+
+fn focus_graph(s: &[u8], graph: &mut Vec<u8>) -> bool uses alloc {
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim == 0 || claim > 65529 || a[claim] != 22 { return false; }
+    let low = a[claim + 1] as usize;
+    let step = a[claim + 2] as usize;
+    if low >= claim || step >= claim || a[low] != 19 || a[step] != 18 { return false; }
+    let x = a[low + 2] as usize;
+    let y = a[step + 1] as usize;
+    let zero = a[low + 1] as usize;
+    if x >= low || y >= step || zero >= low || x == y || a[x] != 5 || a[y] != 5
+        || a[zero] != 1 || a[zero + 1] != 0 || a[step + 2] != x as u64 { return false; }
+    let selected = choose(&mut a, x, y);
+    if !selected { return false; }
+    reduce_constants(&s, &mut a);
+    let marked = mark(&mut a, claim);
+    if !marked { return false; }
+    let rhs = equation(&a, x, y, step);
+    if rhs == 0 { return false; }
+    a[step + 1] = rhs as u64;
+    let mut b: [u64; 65535] = [0; 65535];
+    let root = compact(&a, &mut b, x, claim);
+    if root == 0 { return false; }
+    return tree_graph(&b, root, &mut graph);
+}
+
+// Only a single, fully padded contradiction row is in this fragment.
+// Check every signed cell. The caller must replay the actual weights
+// with replay_constant, rejecting any other shape or failed arithmetic.
+pub fn countdown_columns(s: &[u8]) -> usize uses alloc {
+    let mut graph: Vec<u8> = vec_new();
+    if !focus_graph(&s, &mut graph) { return 0; }
+    let mut nodes: [u64; 3074] = [0; 3074];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut rows: [u64; 16512] = [0; 16512];
+    let count = derive(&graph, &mut nodes, &mut data, &mut rows);
+    if count != 1 || rows[0] != 1 || rows[1] != 0 || nodes[0] < 3 || nodes[0] > 65
+        || data[0] != 1 || data[1] != 1 { return 0; }
+    let width = nodes[0] as usize;
+    let mut i: usize = 2;
+    while i < 3 * width
+        decreases 3 * width - i
+    {
+        if data[i] != 0 { return 0; }
+        i += 1;
+    }
+    return width;
+}

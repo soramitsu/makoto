@@ -1146,7 +1146,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   The [length proof](../formal/lean/audit/NativeProof/VectorSlice.lean)
   establishes sufficiency and gives a counterexample for removing each
   test. Capacity alone cannot establish the upper bound. A
-  [source check](../formal/lean/audit/NativeProof/vector_slice.py) compares
+  [source check](../formal/lean/audit/NativeProof/runner/src/sources.mkt) compares
   the matcher and lifts its arithmetic condition into Lean. The Rust
   implementation, ordinary goal construction and arithmetic translation
   remain trusted.

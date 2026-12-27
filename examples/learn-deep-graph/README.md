@@ -86,19 +86,23 @@ above for the accuracy benchmark.
 
 ## Check and benchmark unseen graphs
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B examples/learn-deep-graph/benchmark.py \
+examples/learn-deep-graph/benchmark.sh \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/walks.json"
 ```
 
-The [driver](benchmark.py) requires a seven-hop fit to fail the zero-error
+The [driver](benchmark.sh) requires a seven-hop fit to fail the zero-error
 budget, trains both eight-hop networks and recomputes each selected timing
 from the raw native pairs. It checks the seven contract examples, including
 four unseen preview answers, before comparing both compiled functions with
 an independent walk count. This calculation starts at the root, counts
-walks backwards with arbitrary-precision integers, then multiplies the
-counts by the starting readings. The report stores the width-two fit
+walks backwards and multiplies the counts by the starting readings.
+All terms are nonnegative, so clipping the counts at 255 preserves
+the final byte. The report stores the width-two fit
 and timing pairs under `two_channels`. For width one, selection also
 times `saturating-scatter`, which computes each intermediate byte state
 as the messages arrive and skips a separate update loop.

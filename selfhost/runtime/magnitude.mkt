@@ -1,0 +1,161 @@
+// Magnitudes use little-endian base 2^32. Ignore high zeros on input.
+// All outputs are separate, zero-initialized buffers provided by the caller.
+fn zmag_width(a: &[u32]) -> usize {
+    let mut n = a.len();
+    while n > 0 && a[n - 1] == 0
+        decreases n
+    {
+        n -= 1;
+    }
+    n
+}
+
+// Return 0 for smaller, 1 for equal, 2 for larger.
+fn zmag_order(a: &[u32], b: &[u32]) -> u8 {
+    let mut n = zmag_width(&a);
+    let m = zmag_width(&b);
+    if n < m { return 0; }
+    if n > m { return 2; }
+    while n > 0
+        decreases n
+    {
+        n -= 1;
+        if a[n] < b[n] { return 0; }
+        if a[n] > b[n] { return 2; }
+    }
+    1
+}
+
+fn zmag_add(dst: &mut [u32], a: &[u32], b: &[u32]) {
+    assert dst.len() > a.len() && dst.len() > b.len();
+    let mut carry: u64 = 0;
+    for i in 0..dst.len() {
+        if i < a.len() { carry += a[i] as u64; }
+        if i < b.len() { carry += b[i] as u64; }
+        dst[i] = carry as% u32;
+        carry = carry >> 32;
+    }
+    assert carry == 0;
+}
+
+fn zmag_reduce(dst: &mut [u32], b: &[u32]) {
+    assert dst.len() >= b.len();
+    let mut borrow: u64 = 0;
+    for i in 0..dst.len() {
+        let n = 4294967296u64 + (dst[i] as u64);
+        if i < b.len() { borrow += b[i] as u64; }
+        let low = n - borrow;
+        dst[i] = low as% u32;
+        borrow = 1u64 - (low >> 32);
+    }
+    assert borrow == 0;
+}
+
+fn zmag_mul(dst: &mut [u32], a: &[u32], b: &[u32]) {
+    assert dst.len() >= a.len() + b.len();
+    for i in 0..a.len() {
+        let mut carry: u64 = 0;
+        for j in 0..b.len() {
+            let k = i + j;
+            let product = (a[i] as u64) * (b[j] as u64);
+            let n = product + carry + (dst[k] as u64);
+            dst[k] = n as% u32;
+            carry = n >> 32;
+        }
+        dst[i + b.len()] = carry as u32;
+    }
+}
+
+fn zmag_push(dst: &mut [u32], radix: u32, digit: u32) {
+    let mut carry = digit as u64;
+    for i in 0..dst.len() {
+        let n = (dst[i] as u64) * (radix as u64) + carry;
+        dst[i] = n as% u32;
+        carry = n >> 32;
+    }
+    assert carry == 0;
+}
+
+fn zmag_div(q: &mut [u32], r: &mut [u32], a: &[u32], b: &[u32]) {
+    assert zmag_width(&b) > 0 && q.len() >= a.len() && r.len() > b.len();
+    let mut i = a.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let mut k: u32 = 32;
+        while k > 0
+            decreases k
+        {
+            k -= 1;
+            zmag_push(&mut r, 2, (a[i] >> k) & 1);
+            if zmag_order(&r, &b) != 0 {
+                zmag_reduce(&mut r, &b);
+                q[i] = q[i] | (1u32 << k);
+            }
+        }
+    }
+}
+// Generate one extra limb so the high word is the result's sign
+// extension. A negative operand is the complement of (magnitude - 1).
+fn zmag_bits(dst: &mut [u32], a: &[u32], na: bool, b: &[u32], nb: bool, op: u8) -> bool {
+    assert dst.len() > a.len() && dst.len() > b.len();
+    let mut ca: u64 = 0;
+    let mut cb: u64 = 0;
+    if na { ca = 1; }
+    if nb { cb = 1; }
+    for i in 0..dst.len() {
+        let mut x = 4294967296u64 - ca;
+        let mut y = 4294967296u64 - cb;
+        if i < a.len() { x += a[i] as u64; }
+        if i < b.len() { y += b[i] as u64; }
+        ca = 1u64 - (x >> 32);
+        cb = 1u64 - (y >> 32);
+        let mut u = x as% u32;
+        let mut v = y as% u32;
+        if na { u = !u; }
+        if nb { v = !v; }
+        if op == 0 { dst[i] = u & v; }
+        else if op == 1 { dst[i] = u | v; }
+        else { dst[i] = u ^ v; }
+    }
+    if dst[dst.len() - 1] == 0 { return false; }
+    let mut carry: u64 = 1;
+    for i in 0..dst.len() {
+        carry += (!dst[i]) as u64;
+        dst[i] = carry as% u32;
+        carry = carry >> 32;
+    }
+    true
+}
+
+// Shift the absolute value directly. For a negative right shift,
+// round the magnitude up whenever a nonzero bit falls below bit zero.
+fn zmag_shift(dst: &mut [u32], a: &[u32], negative: bool, k: u32, left: bool) {
+    let words = (k / 32) as usize;
+    let bits = k % 32;
+    if left {
+        let mut carry: u64 = 0;
+        for i in 0..a.len() {
+            carry += (a[i] as u64) << bits;
+            dst[words + i] = carry as% u32;
+            carry = carry >> 32;
+        }
+        dst[words + a.len()] = carry as u32;
+        return;
+    }
+    let mut discarded = false;
+    for i in 0..a.len() {
+        if i < words {
+            if a[i] != 0 { discarded = true; }
+        } else {
+            let mut window = a[i] as u64;
+            if i + 1 < a.len() { window += (a[i + 1] as u64) << 32; }
+            dst[i - words] = (window >> bits) as% u32;
+            if i == words && (a[i] & ((1u32 << bits) - 1)) != 0 { discarded = true; }
+        }
+    }
+    if negative && discarded { zmag_push(&mut dst, 1, 1); }
+}
+
+fn main() {}

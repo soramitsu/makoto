@@ -10,7 +10,9 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-from norito_radix import compile_adapter, FORMAL, HERE, REPO
+HERE = Path(__file__).resolve().parent
+FORMAL = HERE.parents[1]
+REPO = FORMAL.parents[1]
 
 HEADER = """import MakotoPkg.Defs
 import audit.NativeProof.PointwiseCopy
@@ -197,7 +199,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pointwise-decls-") as scratch:
         root=opts.keep.resolve() if opts.keep else Path(scratch)
         if opts.keep: root.mkdir(parents=True)
-        observer=opts.observer.resolve(strict=True) if opts.observer else compile_adapter(root,HERE/"pointwise_publication.rs","observer")
+        if opts.observer:
+            observer = opts.observer.resolve(strict=True)
+        else:
+            subprocess.run(["sh", HERE / "compile_observer.sh", root, HERE / "pointwise_publication.rs", "observer"], check=True)
+            observer = root / "observer"
         tools={n:subprocess.check_output(["lake","env","which",n],cwd=FORMAL,text=True).strip() for n in ("lean","leanchecker")}
         for case in opts.case or ("scalar","pair","guarded"):
             folder=root/case

@@ -1,6 +1,6 @@
 """Prove termination of every cycle in the linked PMULL CRC64 helper and its public slice entry."""
 import argparse
-from graphlib import TopologicalSorter
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -9,6 +9,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 import crc64_machine
 import crc64_edges
+from core_binding import encoded, run_checker
+from release.acyclic_progress import compile_module
 from crc16 import inputs, zext
 from flow import words
 from macho import Image, require
@@ -16,54 +18,35 @@ from norito import sha, write_json
 from release.checksum_domains import lean
 
 
-def rank(code):
-    loops={}
-    interior=set()
-    for end,w in enumerate(code):
-        target=crc64_machine.branch_target(end,w)
-        if target is None or target>=end or w&0xff000010!=0x54000000:
-            continue
-        if any(crc64_machine.branch_target(i,code[i]) is not None for i in range(target,end)):
-            continue
-        cc=w&15
-        cmp=code[end-1]
-        if cc==8:
-            reg=cmp>>5&31
-            stride=1+(cmp>>10&4095)
-            kind=f".chunk {stride}"
-            update=end-2
-            limit=31
-        elif cc==1 and cmp&0xffc00000==0xf1000000:
-            reg=cmp&31
-            kind=".one"
-            update=end-1
-            limit=31
-        else:
-            require(cc==1 and cmp&0xffe0fc1f==0xeb00001f,"unrecognized counted machine loop")
-            reg,limit=(cmp>>16)&31,(cmp>>5)&31
-            update,= [j for j in range(target,end-1) if code[j]&0xffc00000 in (0x91000000,0xd1000000) and code[j]&31==reg]
-            kind=".upThree" if code[update]>>30==2 else ".downThree"
-        loops[target]=(end,update,reg,limit,kind)
-        interior.update(range(target+1,end+1))
-    # Any missed cycle leaves a cycle in the residual graph. Its topological
-    # sort below and the kernel's per-PC decreasing-credit check both reject it.
-    require(loops, "missing CRC64 loops")
-    graph={}
-    for i,w in enumerate(code):
-        if i in interior:
-            continue
-        if i in loops:
-            graph[i]=(loops[i][0]+1,)
-        elif w==0xd65f03c0:
-            graph[i]=()
-        else:
-            dest=crc64_machine.branch_target(i,w)
-            graph[i]=(i+1,) if dest is None else ((dest,) if w>>26==5 else (i+1,dest))
-    require(all(t in graph for ts in graph.values() for t in ts),"unmodeled entry into a counted loop")
-    credit={}
-    for pc in TopologicalSorter(graph).static_order():
-        credit[pc]=1+max((credit[t] for t in graph[pc]),default=0)
-    return loops,credit
+def ranks(raw):
+    facts = json.loads(run_checker("release/crc_rank", ["scan"], [raw]))
+    return {start: tuple(row) for start, *row in facts["loops"]}
+
+
+def prove(out, raw, pc, changed, left, right, wrapper, legacy):
+    """Replay the generated whole-helper proof or each block plus the composed result."""
+    mode = "legacy" if legacy else "chunks"
+    layout = "Legacy" if legacy else "RankBase"
+    template = ((HERE / "crc64_progress.lean.inc").read_bytes()
+                + (HERE / "crc_rank" / (layout + ".lean.inc")).read_bytes())
+    cert = json.loads(run_checker("release/crc_rank", [mode], [
+        raw, encoded([pc, changed, left, right]), template, "\n".join(wrapper).encode()
+    ]))
+    if legacy:
+        lean(out, "Crc64Progress", cert["base"])
+        return cert["base"], None
+    compile_module(out, "RankBase", cert["base"], [out])
+
+    def chunk(item):
+        start, count, source = item
+        name = "RankBlock" + str(start)
+        compile_module(out, name, source, [out])
+        return dict(first=start, words=count, source_sha256=sha((out / (name + ".lean")).read_bytes()))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        evidence = list(pool.map(chunk, cert["blocks"]))
+    compile_module(out, "Crc64Progress", cert["source"], [out])
+    return cert["source"], dict(base_sha256=sha(cert["base"].encode()), blocks=evidence)
 
 
 def counterexample(image,address,code,loops,update=False):
@@ -117,7 +100,7 @@ def run(imagefile,corefile,out,previous=None):
     machine=crc64_machine.check(imagefile,symbol,False)
     addr,raw=image.symbol(symbol)
     code=words(raw)
-    loops,credit=rank(code)
+    loops=ranks(raw)
     pc,changed,steps,size,(left,right)=counterexample(image,addr,code,loops,timed)
     wrapper=[]
     if timed:
@@ -132,35 +115,9 @@ def run(imagefile,corefile,out,previous=None):
     out=out.resolve()
     lean(out,"Flow",(HERE.parent/"Flow.lean").read_text())
     lean(out,"CrcSpan",(HERE/"CrcSpan.lean").read_text())
-    rows=[]
-    for i in range(len(code)):
-        loop="none"
-        if i in loops:
-            end,update_pc,reg,limit,kind=loops[i]
-            loop=f"some ⟨{end},{update_pc},{reg},{limit},{kind}⟩"
-        rows.append(f"⟨{credit.get(i,0)},{loop}⟩")
-    template = (HERE/"crc64_progress.lean.inc").read_text()
     archived = json.loads(previous.read_bytes()) if previous is not None else None
-    chunk_evidence = None
-    if archived is None or "rank_chunks" in archived:
-        from release.crc64_rank_chunks import prove
-        source, chunk_evidence = prove(out, template, code, rows, pc, changed, left, right, wrapper)
-    else:
-        # Historical replays regenerate their original module and obligation digest.
-        source=template+"\n"+"\n".join([
-            f"private def raw : Array Nat := #{code}",f"private def rows : Array Row := #[{','.join(rows)}]",
-            "private theorem checked : (List.range rows.size).all (localCheck raw rows) = true := by decide +kernel",
-            "theorem helperReturns : Returns raw rows 0 := by",
-            "  exact checkedReturns _ _ _ (by decide +kernel) (admitted checked)",
-            *wrapper,
-            f"private def altered := raw.set! {pc} {changed}",
-            "theorem wrongBackedgeRejected : (List.range rows.size).all (localCheck altered rows) = false := by decide +kernel",
-            f"theorem selfEdge : Norito.Native.ReleaseCrc.branchTarget {4*pc} altered[{pc}]! 5 19 = some {4*pc} ∧ "
-            f"altered[{pc}]! &&& 0xff00001f = 0x54000001 := by decide +kernel",
-            f"theorem spins (k : Nat) : followNE altered {left} {right} {4*pc} k = some {4*pc} :=",
-            f"  staysAt altered {left} {right} {4*pc} {changed} (by decide) (by decide +kernel) (by decide) selfEdge.1 k",
-            "end Norito.Release.Crc64Progress\n"])
-        lean(out,"Crc64Progress",source)
+    source, chunk_evidence = prove(out, raw, pc, changed, left, right, wrapper,
+                                   archived is not None and "rank_chunks" not in archived)
     result=dict(image_sha256=sha(image.data),obligation_sha256=sha(source.encode()),
                 helper=symbol,address=addr,words=len(code),
                 loop_sites=[dict(start=addr+4*i,backedge=addr+4*end,kind=kind) for i,(end,_,_,_,kind) in loops.items()],

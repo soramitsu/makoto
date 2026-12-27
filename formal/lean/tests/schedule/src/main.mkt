@@ -1,0 +1,460 @@
+// The expected inventory, the Ukehi goal table and package-format model
+// scripts are three independent inputs. Match both ids and script digests.
+use std::fs::read;
+use std::fs::write_new;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+
+struct Entry {
+    start: usize,
+    end: usize,
+    number: u64,
+    kind: usize,
+    first: usize,
+    stop: usize,
+}
+
+fn arg(index: usize) -> Option<Vec<u8>>
+    uses env, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    let mut data: Vec<u8> = vec_new();
+    let ok = append(&mut data, &path[0..n as usize]);
+    if !ok { return None; }
+    Some(data)
+}
+
+fn file(index: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let path = arg(index)?;
+    match read(&path, 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (9 <= c && c <= 13)
+}
+
+fn fields(data: &[u8], start: usize, end: usize) -> [usize; 9] {
+    let mut bounds = [0usize; 9];
+    if start > end || end > data.len() {
+        return bounds;
+    }
+    let mut pos = start;
+    for k in 0usize..4usize {
+        while pos < end && space(data[pos])
+            decreases end - pos
+        {
+            pos += 1;
+        }
+        if pos >= end {
+            break;
+        }
+        bounds[k * 2] = pos;
+        while pos < end && !space(data[pos])
+            decreases end - pos
+        {
+            pos += 1;
+        }
+        bounds[k * 2 + 1] = pos;
+        bounds[8] = k + 1;
+    }
+    bounds
+}
+
+fn is(data: &[u8], a: usize, b: usize, word: &[u8]) -> bool {
+    a <= b && b <= data.len() && equal(&data[a..b], &word)
+}
+
+fn goal_number(data: &[u8], a: usize, b: usize) -> Option<u64> {
+    if a >= b || b > data.len() || data[a] != 71 || a + 1 >= b || data[a + 1] == 48 {
+        return None;
+    }
+    parse_u64(&data[a + 1..b])
+}
+
+fn digest(data: &[u8], a: usize, b: usize) -> bool {
+    if a > b || b > data.len() || b - a != 71 || !is(&data, a, a + 7, b"sha256:") {
+        return false;
+    }
+    for j in a + 7..b {
+        let c = data[j];
+        if (c < 48 || c > 57) && (c < 97 || c > 102) {
+            return false;
+        }
+    }
+    true
+}
+
+// In expectations, the first range identifies the program and the second
+// identifies its obligation. In goals.txt they identify the digest and id.
+fn entry(data: &[u8], w: &[usize; 9], goals: bool) -> Option<Entry> {
+    if goals {
+        let n = goal_number(&data, w[0], w[1])?;
+        if w[8] != 4 || !digest(&data, w[6], w[7]) {
+            return None;
+        }
+        return Some(Entry { start: w[6], end: w[7], number: n, kind: 0, first: w[2], stop: w[3] });
+    }
+    if w[8] == 3 && is(&data, w[2], w[3], b"Defs") && is(&data, w[4], w[5], b"rejected") {
+        return Some(Entry { start: w[0], end: w[1], number: 0, kind: 0, first: 0, stop: 0 });
+    }
+    let n = goal_number(&data, w[2], w[3])?;
+    let kind = if is(&data, w[4], w[5], b"auto") { 1usize }
+        else if is(&data, w[4], w[5], b"script") { 2usize }
+        else if is(&data, w[4], w[5], b"open") { 3usize } else { 0usize };
+    if w[8] != 4 || kind == 0 {
+        return None;
+    }
+    Some(Entry { start: w[0], end: w[1], number: n, kind: kind, first: w[6], stop: w[7] })
+}
+
+fn unique(data: &[u8], rows: &[Entry], row: &Entry, goals: bool) -> bool {
+    if row.start > row.end || row.end > data.len() {
+        return false;
+    }
+    for j in 0usize..rows.len() {
+        if rows[j].number == row.number && (goals || is(&data, rows[j].start, rows[j].end, &data[row.start..row.end])) {
+            return false;
+        }
+    }
+    true
+}
+
+fn entries(data: &[u8], goals: bool) -> Option<Vec<Entry>>
+    uses alloc
+{
+    let mut out: Vec<Entry> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let end = find(&data, b"\n", pos);
+        if end < pos {
+            return None;
+        }
+        let w = fields(&data, pos, end);
+        if w[8] != 0 && w[0] < data.len() && data[w[0]] != 35 {
+            // Ukehi also records non-goal ledger information.
+            if !goals || data[w[0]] == 71 {
+                let row = entry(&data, &w, goals)?;
+                if !unique(&data, &out, &row, goals) {
+                    return None;
+                }
+                let ok = vec_try_reserve(&mut out, 1);
+                if !ok {
+                    return None;
+                }
+                vec_push(&mut out, row);
+            }
+        }
+        if end == data.len() { break; }
+        pos = end + 1;
+    }
+    Some(out)
+}
+
+fn inventory(expected: &[u8], rows: &[Entry], names: &[u8]) -> bool
+    uses io
+{
+    for i in 0usize..rows.len() {
+        let a = rows[i].start;
+        let b = rows[i].end;
+        if a >= b || b > expected.len() {
+            return false;
+        }
+        let mut found = false;
+        let mut pos = 0usize;
+        for k in 0usize..names.len()
+            invariant pos <= k
+        {
+            if names[k] == 10 {
+                if equal(&names[pos..k], &expected[a..b]) {
+                    found = true;
+                }
+                pos = k + 1;
+            }
+        }
+        if !found {
+            eprint_bytes(b"expectations for a missing golden program: ");
+            eprint_bytes(&expected[a..b]);
+            eprint_bytes(b"\n");
+            return false;
+        }
+    }
+    let mut pos = 0usize;
+    for i in 0usize..names.len()
+        invariant pos <= i
+    {
+        if names[i] == 10 {
+            let mut known = false;
+            let mut rejected = false;
+            for j in 0usize..rows.len() {
+                if is(&expected, rows[j].start, rows[j].end, &names[pos..i]) {
+                    known = true;
+                    if rows[j].number == 0 {
+                        rejected = true;
+                    }
+                }
+            }
+            if !known {
+                eprint_bytes(b"golden program without expectations: ");
+                eprint_bytes(&names[pos..i]);
+                eprint_bytes(b"\n");
+                return false;
+            }
+            print_bytes(&names[pos..i]);
+            if rejected { print_str(" 1\n"); } else { print_str(" 0\n"); }
+            pos = i + 1;
+        }
+    }
+    pos == names.len()
+}
+
+fn refutation(text: &[u8], pos: usize, end: usize) -> Option<u64> {
+    let w = fields(&text, pos, end);
+    if w[8] < 4 || pos >= end || end > text.len() || end - pos < 20
+        || !is(&text, pos, pos + 16, b"theorem refute_G") {
+        return None;
+    }
+    let n = goal_number(&text, pos + 15, w[3])?;
+    let marker = b" : ¬ MakotoPkg.Goals.G";
+    let a = w[3];
+    if a > end || end - a < marker.len() || !is(&text, a, a + marker.len(), &marker) {
+        return None;
+    }
+    let next = a + marker.len();
+    let sep = find(&text, b" :=", next);
+    if sep >= end || next >= sep || sep > text.len() {
+        return None;
+    }
+    let m = parse_u64(&text[next..sep])?;
+    if m != n || text[next] == 48 {
+        return None;
+    }
+    Some(n)
+}
+
+fn mark_refutation(seen: &mut Vec<u64>, n: u64) -> bool
+    uses alloc
+{
+    for j in 0usize..seen.len() {
+        if seen[j] == n { return false; }
+    }
+    let ok = vec_try_reserve(&mut seen, 1);
+    if !ok { return false; }
+    vec_push(&mut seen, n);
+    true
+}
+
+fn verify_refutations(expected: &[u8], rows: &[Entry], name: &[u8], text: &[u8], present: bool) -> bool
+    uses alloc
+{
+    let mut required = 0usize;
+    for j in 0usize..rows.len()
+        invariant required <= j
+    {
+        if rows[j].kind == 3 && is(&expected, rows[j].start, rows[j].end, &name) {
+            required += 1;
+        }
+    }
+    if !present {
+        return required == 0;
+    }
+    if required == 0 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut seen: Vec<u64> = vec_new();
+    for i in 0usize..text.len()
+        invariant pos <= i
+    {
+        if text[i] == 10 {
+            match refutation(&text, pos, i) {
+                Some(n) => {
+                    let mut valid = false;
+                    for j in 0usize..rows.len() {
+                        if rows[j].number == n && rows[j].kind == 3 && is(&expected, rows[j].start, rows[j].end, &name) {
+                            valid = true;
+                        }
+                    }
+                    if !valid { return false; }
+                    let fresh = mark_refutation(&mut seen, n);
+                    if !fresh { return false; }
+                },
+                None => {},
+            }
+            pos = i + 1;
+        }
+    }
+    seen.len() == required
+}
+
+fn schedule(expected: &[u8], rows: &[Entry], name: &[u8], data: &[u8], goals: &[Entry]) -> bool
+    uses io
+{
+    let mut count = 0usize;
+    for i in 0usize..rows.len()
+        invariant count <= i
+    {
+        if rows[i].number == 0 || !is(&expected, rows[i].start, rows[i].end, &name) {
+            continue;
+        }
+        let mut matched = false;
+        for j in 0usize..goals.len() {
+            if goals[j].number == rows[i].number {
+                let a = goals[j].first;
+                let b = goals[j].stop;
+                if a >= b || b > data.len() || !is(&expected, rows[i].first, rows[i].stop, &data[a..b]) {
+                    return false;
+                }
+                matched = true;
+                print_uint(rows[i].number);
+                if rows[i].kind == 1 {
+                    print_str(" auto ");
+                } else if rows[i].kind == 2 {
+                    print_str(" script ");
+                } else {
+                    print_str(" open ");
+                }
+                print_bytes(&data[a..b]);
+                println();
+            }
+        }
+        if !matched {
+            return false;
+        }
+        count += 1;
+    }
+    count == goals.len()
+}
+
+fn script_number(data: &[u8], start: usize, end: usize, goals: &[u8], rows: &[Entry]) -> Option<u64> {
+    let w = fields(&data, start, end);
+    if start > end || end > data.len() || end - start < 10 || w[8] != 4 || w[4] != start + 9
+        || !is(&data, start, start + 9, b"-- @goal ") || w[5] >= end || w[6] != w[5] + 1
+        || data[w[5]] != 32 || w[7] != end || !digest(&data, w[6], end) {
+        return None;
+    }
+    for i in 0usize..rows.len() {
+        if w[4] < w[5] && w[6] < end && is(&goals, rows[i].first, rows[i].stop, &data[w[4]..w[5]])
+            && is(&goals, rows[i].start, rows[i].end, &data[w[6]..end]) {
+            return Some(rows[i].number);
+        }
+    }
+    None
+}
+
+// Exclusive creation rejects a second script, including one in another file.
+fn save(data: &[u8], start: usize, end: usize, n: u64) -> bool
+    uses alloc, fs
+{
+    if start > end || end > data.len() { return false; }
+    let mut path: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut path, n);
+    let suffix = append(&mut path, b".proof");
+    if !ok || !suffix { return false; }
+    match write_new(&path, &data[start..end]) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn scripts(data: &[u8], goals: &[u8], rows: &[Entry]) -> Option<bool>
+    uses alloc, fs
+{
+    let mut pos = 0usize;
+    let mut current = 0u64;
+    let mut body = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let next = find(&data, b"\n", pos);
+        if next < pos || next > data.len() { return None; }
+        let end = if next > pos && data[next - 1] == 13 { next - 1 } else { next };
+        if next - pos >= 8 && is(&data, pos, pos + 8, b"-- @goal") {
+            if current != 0 && !save(&data, body, pos, current) { return None; }
+            current = script_number(&data, pos, end, &goals, &rows)?;
+            body = if next < data.len() { next + 1 } else { next };
+        } else if current == 0 && fields(&data, pos, end)[8] != 0
+            && (next - pos < 2 || !is(&data, pos, pos + 2, b"--")) {
+            return None;
+        }
+        if next == data.len() { break; }
+        pos = next + 1;
+    }
+    Some(current == 0 || save(&data, body, data.len(), current))
+}
+
+// A stored proof is audited even when automatic search closes the goal.
+// A refuted goal admits neither automatic evidence nor a stored proof.
+fn verdict(expected: &[u8], automatic: &[u8], script: &[u8]) -> bool {
+    let proved = equal(&script, b"closed");
+    let absent = equal(&script, b"missing");
+    if equal(&expected, b"auto") {
+        return equal(&automatic, b"closed") && (proved || absent);
+    }
+    if !equal(&automatic, b"open") { return false; }
+    (equal(&expected, b"script") && proved) || (equal(&expected, b"open") && absent)
+}
+
+fn run() -> Option<bool>
+    uses env, alloc, fs, io
+{
+    let mode = argument(1, 3)?;
+    if mode == 3 {
+        let expected = arg(2)?;
+        let automatic = arg(3)?;
+        let script = arg(4)?;
+        return Some(verdict(&expected, &automatic, &script));
+    }
+    let data = file(2)?;
+    let rows = entries(&data, mode == 2)?;
+    if mode == 0 {
+        let names = file(3)?;
+        return Some(inventory(&data, &rows, &names));
+    }
+    if mode == 2 {
+        let src = file(3)?;
+        return scripts(&src, &data, &rows);
+    }
+    let name = arg(3)?;
+    let goals = file(4)?;
+    let table = entries(&goals, true)?;
+    let check = argument(5, 2)?;
+    if check != 2 {
+        let mut text: Vec<u8> = vec_new();
+        if check == 1 {
+            text = file(6)?;
+            let ok = append(&mut text, b"\n");
+            if !ok { return None; }
+        }
+        if !verify_refutations(&data, &rows, &name, &text, check == 1) {
+            eprint_bytes(b"refutations must match the open goals for ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return Some(false);
+        }
+    }
+    Some(schedule(&data, &rows, &name, &goals, &table))
+}
+
+fn main() -> u8
+    uses env, alloc, fs, io
+{
+    match run() {
+        Some(ok) => if ok { 0 } else { 1 },
+        None => 1,
+    }
+}

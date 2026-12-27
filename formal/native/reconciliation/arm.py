@@ -8,11 +8,13 @@ Lean checks these candidate expressions by interpreting the actual words.
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+import json
 import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macho import Image, require
+from core_binding import run_checker
 
 SYMBOL = "_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"
 HEAD = 61
@@ -349,3 +351,15 @@ def module(raw):
     entry, iteration, counts = lift(raw)
     template = Path(__file__).with_name("Linked.lean.in").read_text(encoding="utf-8")
     return template.replace("@ENTRY@", entry).replace("@ITERATION@", iteration), counts
+
+
+def candidate(tree):
+    encoded = run_checker("batch_controls", ["tree"], [tree.encode()])
+    return encoded.removesuffix(b"\n").decode()
+
+
+def batch_module(mode, raw, filename, *trees):
+    template = Path(__file__).with_name(filename).read_bytes()
+    inputs = [raw, template, *(tree.encode() for tree in trees)]
+    row, source = run_checker("batch_controls", [mode], inputs).split(b"\n", 1)
+    return source.decode(), json.loads(row)

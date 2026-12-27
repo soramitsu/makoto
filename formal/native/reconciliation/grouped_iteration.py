@@ -6,11 +6,10 @@ from pathlib import Path
 import struct
 
 if __package__:
-    from . import arm, carry_arm, execution, pay_arm, room_iteration
+    from . import arm, carry_arm, pay_arm, room_iteration
 else:
     import arm
     import carry_arm
-    import execution
     import pay_arm
     import room_iteration
 
@@ -86,7 +85,7 @@ def generate(raw):
     template = Path(__file__).with_name("GroupedIteration.lean.in").read_text()
     for tag, expr in [("FAST", fast), ("SLOW", slow)]:
         template = template.replace("@" + tag + "@", expr)
-        template = template.replace("@" + tag + "_RESULT@", execution.candidate(expr))
+        template = template.replace("@" + tag + "_RESULT@", arm.candidate(expr))
     checks, report["controls"] = controls(raw)
     return template.replace("@CONTROLS@", checks), report
 

@@ -254,3 +254,466 @@ fn check_reading(pkg: &Path, out: &Path, architecture: &str, family: &str) {
     assert!(!preview.contains("exact("), "{preview}");
     success(kamotsu(out, &["test"]));
 }
+
+#[test]
+fn counterexamples_catch_a_rare_pair_before_the_independent_panels() {
+    check_rare_pair("learn-adaptive-pair", "u8");
+}
+
+#[test]
+fn wide_counterexamples_report_only_the_checked_grid() {
+    check_rare_pair("learn-wide-pair", "u64");
+}
+
+fn check_rare_pair(name: &str, word: &str) {
+    let tmp = Dir::new(name);
+    let pkg = fixture(&tmp);
+    fs::write(
+        pkg.join("src/tone.mkt"),
+        "pub fn exact(x: u8, y: u8) -> u8 { if x == 137 && y == 91 { x +% y } else { x ^ y } }\n\n\
+         pub fn preview(x: u8, y: u8) -> u8 { exact(x, y) }\n"
+            .replace("u8", word),
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/tone.spec.mkt"),
+        r#"pub fn exact(x: u8, y: u8) -> u8
+    ensures x == 0 && y == 0 ==> result == 0;
+
+pub fn preview(x: u8, y: u8) -> u8
+    ensures x == 0 && y == 0 ==> result == 0;
+
+example exact(0, 0) admits 0;
+example exact(0, 0) forbids 1;
+example preview(0, 0) admits 0;
+example preview(0, 0) forbids 1;
+"#
+        .replace("u8", word),
+    )
+    .unwrap();
+    let out = tmp.path().join("fixed");
+    let args = [
+        "--item",
+        "tone::exact",
+        "--as",
+        "tone::preview",
+        "--max-error",
+        "0",
+        "--samples",
+        "128",
+        "--induce",
+        "--ranking",
+        "adaptive",
+        "--counterexamples",
+        "auto",
+    ];
+    success(learn(&pkg, &args, &out));
+    let info = report(&out, "tone::exact", "tone::preview");
+    let m = &info["model"];
+    assert_eq!(m["ranking"], "adaptive");
+    let checks = &m["counterexamples"];
+    if word == "u8" {
+        assert_eq!(checks["exhaustive"], true);
+        assert_eq!(checks["checked"], 65536);
+        assert_eq!(m["additional_queries"], 65408);
+    } else {
+        assert_eq!(checks["exhaustive"], false);
+        let side = checks["grid_side"].as_u64().unwrap();
+        assert!(side > 138);
+        let calls = m["additional_queries"].as_u64().unwrap();
+        assert!(calls <= 65536);
+        assert_eq!(checks["checked"], 128 + calls);
+        assert!(128 + calls >= side * side);
+    }
+    assert_eq!(checks["found"], 1);
+    assert_eq!(checks["corrections"], 1);
+    let search = &m["search"];
+    assert_eq!(
+        search["work"],
+        search["size_work"].as_u64().unwrap() + search["learned_work"].as_u64().unwrap()
+    );
+    assert_eq!(info["validation"]["random_holdout"]["inputs"], 4096);
+    same_file(&pkg, &out, "src/tone.spec.mkt");
+    // Exercise the ordinary interpreter at the missed input independently.
+    edit(
+        &out.join("src/tone.spec.mkt"),
+        "example preview(0, 0) admits 0;",
+        "example preview(0, 0) admits 0;\nexample preview(137, 91) admits 228;",
+    );
+    success(kamotsu(&out, &["test"]));
+}
+
+fn hidden_xor_pair(tmp: &Dir) -> (PathBuf, u64, u64) {
+    let pkg = fixture(tmp);
+    let (x, y) = (0xfede_ba98_7654_3210u64, 0x8743_6211_abcd_4301u64);
+    fs::write(
+        pkg.join("src/tone.mkt"),
+        format!(
+            "pub fn exact(x: u64, y: u64) -> u64 {{
+            if y == {y}u64 && x == {x}u64 {{ (x ^ y) ^ 1u64 }} else {{ x ^ y }}
+        }}
+        pub fn preview(x: u64, y: u64) -> u64 {{ exact(x, y) }}\n"
+        ),
+    )
+    .unwrap();
+    let mut spec = String::new();
+    for name in ["exact", "preview"] {
+        spec.push_str(&format!(
+            "pub fn {name}(x: u64, y: u64) -> u64
+            ensures x == 0 && y == 0 ==> result == 0;
+        example {name}(0, 0) admits 0;
+        example {name}(0, 0) forbids 1;\n"
+        ));
+    }
+    fs::write(pkg.join("src/tone.spec.mkt"), &spec).unwrap();
+    (pkg, x, y)
+}
+
+fn check_hidden_xor_pair(pkg: &Path, out: &Path, x: u64, y: u64) {
+    same_file(pkg, out, "src/tone.spec.mkt");
+    // These checks enter the example suite only after fitting.
+    let path = out.join("src/tone.spec.mkt");
+    let mut spec = fs::read_to_string(&path).unwrap();
+    for (a, b, expected) in [
+        (x, y, x ^ y ^ 1),
+        (x - 1, y, (x - 1) ^ y),
+        (x, y + 1, x ^ (y + 1)),
+        (y, x, x ^ y),
+    ] {
+        spec.push_str(&format!("example preview({a}, {b}) admits {expected};\n"));
+    }
+    fs::write(path, spec).unwrap();
+    success(kamotsu(out, &["test"]));
+}
+
+#[test]
+fn guided_probes_find_a_full_width_exception_outside_the_validation_panels() {
+    let tmp = Dir::new("learn-guided-u64");
+    let (pkg, x, y) = hidden_xor_pair(&tmp);
+    let out = tmp.path().join("fit");
+    success(learn(
+        &pkg,
+        &[
+            "--item",
+            "tone::exact",
+            "--as",
+            "tone::preview",
+            "--max-error",
+            "0",
+            "--samples",
+            "128",
+            "--induce",
+            "--ranking",
+            "adaptive",
+            "--counterexamples",
+            "guided",
+        ],
+        &out,
+    ));
+    let info = report(&out, "tone::exact", "tone::preview");
+    let checks = &info["model"]["counterexamples"];
+    assert_eq!(checks["mode"], "guided");
+    assert_eq!(checks["exhaustive"], false);
+    assert_eq!(checks["guidance_values"], 2);
+    assert_eq!(checks["guided_found"], 1);
+    assert_eq!(checks["corrections"], 1);
+    assert!(checks["guided_queries"].as_u64().unwrap() >= 9);
+    assert!(checks.get("grid_side").is_none());
+    check_hidden_xor_pair(&pkg, &out, x, y);
+}
+
+#[test]
+fn comparison_feedback_recovers_a_full_width_pair_without_values() {
+    let tmp = Dir::new("learn-feedback-u64");
+    let (pkg, x, y) = hidden_xor_pair(&tmp);
+    let out = tmp.path().join("fit");
+    let args = [
+        SAMPLED,
+        &[
+            "--induce",
+            "--ranking",
+            "adaptive",
+            "--counterexamples",
+            "feedback",
+            "--probe-limit",
+            "131072",
+        ],
+    ]
+    .concat();
+    success(learn(&pkg, &args, &out));
+    let info = report(&out, "tone::exact", "tone::preview");
+    let model = &info["model"];
+    let checks = &model["counterexamples"];
+    assert_eq!(checks["mode"], "feedback");
+    assert_eq!(checks["query_limit"], 131072);
+    assert_eq!(checks["exhaustive"], false);
+    assert_eq!(checks["feedback_found"], 1);
+    assert_eq!(checks["found"], 1);
+    assert_eq!(checks["corrections"], 1);
+    let probes = checks["feedback_queries"].as_u64().unwrap();
+    let calls = model["additional_queries"].as_u64().unwrap();
+    assert!(0 < probes && probes <= calls && calls <= 131072);
+    for key in [
+        "probe_values",
+        "probe_values_digest",
+        "value_queries",
+        "guidance_values",
+        "guided_queries",
+    ] {
+        assert!(checks.get(key).is_none(), "{checks}");
+    }
+    check_hidden_xor_pair(&pkg, &out, x, y);
+}
+
+#[test]
+fn comparison_feedback_recovers_three_disjoint_full_width_pairs() {
+    check_three_disjoint_pairs("feedback");
+}
+
+#[test]
+fn one_bit_feedback_recovers_three_disjoint_full_width_pairs() {
+    check_three_disjoint_pairs("bit");
+}
+
+fn check_three_disjoint_pairs(mode: &str) {
+    let tmp = Dir::new(&format!("learn-{mode}-three-pairs"));
+    let (pkg, x, y) = hidden_xor_pair(&tmp);
+    let (a, b) = (0x64ff_278e_848b_9327u64, 0xc1f4_0518_8b45_ed1du64);
+    let (c, d) = (0xb39f_165a_0c79_2360u64, 0x3d09_aa95_654b_177fu64);
+    edit(
+        &pkg.join("src/tone.mkt"),
+        "else { x ^ y }",
+        &format!(
+            "else if {a}u64 == x && y == {b}u64 {{ (x ^ y) ^ 2u64 }}
+             else if y == {d}u64 && {c}u64 == x {{ (x ^ y) ^ 4u64 }}
+             else {{ x ^ y }}"
+        ),
+    );
+    let out = tmp.path().join("fit");
+    let args = [
+        SAMPLED,
+        &[
+            "--induce",
+            "--ranking",
+            "adaptive",
+            "--counterexamples",
+            mode,
+        ],
+    ]
+    .concat();
+    success(learn(&pkg, &args, &out));
+    let info = report(&out, "tone::exact", "tone::preview");
+    assert_eq!(info["proof"]["assumptions"], 0);
+    let model = &info["model"];
+    let checks = &model["counterexamples"];
+    assert_eq!(checks["mode"], mode);
+    assert_eq!(checks["exhaustive"], false);
+    assert_eq!(checks["feedback_found"], 3);
+    assert_eq!(checks["found"], 3);
+    assert_eq!(checks["corrections"], 3);
+    for key in [
+        "probe_values",
+        "probe_values_digest",
+        "value_queries",
+        "guidance_values",
+        "guided_queries",
+    ] {
+        assert!(checks.get(key).is_none(), "{checks}");
+    }
+    let calls = model["additional_queries"].as_u64().unwrap();
+    let probes = checks["feedback_queries"].as_u64().unwrap();
+    assert!(3 <= probes && probes <= calls && calls <= 65536);
+    if mode == "bit" {
+        let bits = checks["feedback_bits"].as_u64().unwrap();
+        assert!(probes <= bits && bits <= calls, "{checks}");
+    } else {
+        assert!(checks.get("feedback_bits").is_none());
+    }
+    same_file(&pkg, &out, "src/tone.spec.mkt");
+
+    // Add the target pairs and cross-pair negatives only after publication.
+    let path = out.join("src/tone.spec.mkt");
+    let mut spec = fs::read_to_string(&path).unwrap();
+    for (u, v, mask) in [(x, y, 1), (a, b, 2), (c, d, 4)] {
+        for w in [y, b, d, v + 1] {
+            let expected = if w == v { u ^ w ^ mask } else { u ^ w };
+            spec.push_str(&format!("example preview({u}, {w}) admits {expected};\n"));
+        }
+    }
+    fs::write(path, spec).unwrap();
+    success(kamotsu(&out, &["test"]));
+}
+
+#[test]
+fn one_bit_feedback_rejects_input_values_before_publication() {
+    let tmp = Dir::new("learn-bit-values");
+    let (pkg, x, y) = hidden_xor_pair(&tmp);
+    let path = tmp.path().join("values.json");
+    fs::write(&path, serde_json::to_vec(&[x, y]).unwrap()).unwrap();
+    let out = tmp.path().join("fit");
+    let args = [
+        SAMPLED,
+        &[
+            "--induce",
+            "--counterexamples",
+            "bit",
+            "--probe-values",
+            path.to_str().unwrap(),
+        ],
+    ]
+    .concat();
+    let rejected = learn(&pkg, &args, &out);
+    assert_ne!(rejected.code, 0);
+    let message = format!("{}\n{}", rejected.summary(), rejected.stderr);
+    assert!(
+        message.contains("--probe-values") && message.contains("opaque"),
+        "{message}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn opaque_probe_values_recover_a_full_width_xor_exception() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = Dir::new("learn-opaque-values");
+    let (pkg, x, y) = hidden_xor_pair(&tmp);
+    let path = tmp.path().join("values.json");
+    let out = tmp.path().join("fit");
+    let args = [
+        SAMPLED,
+        &[
+            "--induce",
+            "--ranking",
+            "adaptive",
+            "--counterexamples",
+            "opaque",
+            "--probe-values",
+            path.to_str().unwrap(),
+        ],
+    ]
+    .concat();
+    fs::write(&path, serde_json::to_vec(&[x, y, x]).unwrap()).unwrap();
+    let rejected = learn(&pkg, &args, &out);
+    assert_ne!(rejected.code, 0);
+    let message = format!("{}\n{}", rejected.summary(), rejected.stderr);
+    assert!(
+        message.contains("--probe-values") && message.contains("distinct"),
+        "{message}"
+    );
+    assert!(!out.exists());
+
+    // The values are shuffled among distractors and have no field names or labels.
+    let values = [u64::MAX, y, 31, 0x2345_6789_abcd_ef01, x, 97];
+    fs::write(&path, serde_json::to_vec_pretty(&values).unwrap()).unwrap();
+    success(learn(&pkg, &args, &out));
+    let info = report(&out, "tone::exact", "tone::preview");
+    let model = &info["model"];
+    let checks = &model["counterexamples"];
+    assert_eq!(checks["mode"], "opaque");
+    assert_eq!(checks["exhaustive"], false);
+    assert_eq!(checks["probe_values"], values.len());
+    let bytes: Vec<_> = values.into_iter().flat_map(u64::to_le_bytes).collect();
+    assert_eq!(
+        checks["probe_values_digest"],
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    );
+    assert_eq!(checks["value_found"], 1);
+    assert_eq!(checks["found"], 1);
+    assert_eq!(checks["corrections"], 1);
+    let probes = checks["value_queries"].as_u64().unwrap();
+    let calls = model["additional_queries"].as_u64().unwrap();
+    assert!(0 < probes && probes <= calls && calls <= 65536);
+    for key in [
+        "guidance_values",
+        "guided_queries",
+        "guided_found",
+        "feedback_queries",
+        "feedback_found",
+    ] {
+        assert!(checks.get(key).is_none(), "{checks}");
+    }
+    check_hidden_xor_pair(&pkg, &out, x, y);
+}
+
+#[test]
+fn opaque_probes_learn_both_edges_of_a_hidden_u64_interval() {
+    let tmp = Dir::new("learn-opaque-u64");
+    let pkg = fixture(&tmp);
+    // No training row lands in this interior 1/1024 of the word domain.
+    let lo = 0x6666_6666_6666_6666u64;
+    let hi = lo + (1 << 54) - 1;
+    fs::write(
+        pkg.join("src/tone.mkt"),
+        format!(
+            "pub fn exact(x: u64, y: u64) -> u64 {{
+            if x >= {lo}u64 && x <= {hi}u64 {{ 1u64 }} else {{ 0u64 }}
+        }}
+        pub fn preview(x: u64, y: u64) -> u64 {{ exact(x, y) }}\n"
+        ),
+    )
+    .unwrap();
+    let mut spec = String::new();
+    for name in ["exact", "preview"] {
+        spec.push_str(&format!(
+            "pub fn {name}(x: u64, y: u64) -> u64
+            ensures x == 0 && y == 0 ==> result == 0;
+        example {name}(0, 0) admits 0;
+        example {name}(0, 0) forbids 1;\n"
+        ));
+    }
+    fs::write(pkg.join("src/tone.spec.mkt"), &spec).unwrap();
+    let out = tmp.path().join("fit");
+    let args = [
+        SAMPLED,
+        &[
+            "--induce",
+            "--ranking",
+            "adaptive",
+            "--counterexamples",
+            "opaque",
+        ],
+    ]
+    .concat();
+    success(learn(&pkg, &args, &out));
+    let info = report(&out, "tone::exact", "tone::preview");
+    assert_eq!(info["proof"]["assumptions"], 0);
+    let model = &info["model"];
+    assert_eq!(model["ranking"], "adaptive");
+    let checks = &model["counterexamples"];
+    assert_eq!(checks["mode"], "opaque");
+    assert_eq!(checks["exhaustive"], false);
+    assert_eq!(checks["range_guards"], 1);
+    assert!(checks.get("guided_queries").is_none());
+    assert!(checks.get("guidance_values").is_none());
+    assert!(checks["opaque_found"].as_u64().unwrap() > 0);
+    let probes = checks["opaque_queries"].as_u64().unwrap();
+    let calls = model["additional_queries"].as_u64().unwrap();
+    assert!(0 < probes && probes <= calls && calls <= 65536);
+    same_file(&pkg, &out, "src/tone.spec.mkt");
+
+    // Check the emitted program at both transitions only after fitting.
+    for (x, expected) in [(lo - 1, 0), (lo, 1), (hi, 1), (hi + 1, 0)] {
+        spec.push_str(&format!("example preview({x}, 37) admits {expected};\n"));
+    }
+    fs::write(out.join("src/tone.spec.mkt"), spec).unwrap();
+    success(kamotsu(&out, &["test"]));
+}
+
+#[test]
+fn exhaustive_cannot_silently_downgrade_on_a_wide_record() {
+    let tmp = Dir::new("learn-exhaustive-wide");
+    let pkg = reading_fixture(&tmp);
+    let out = tmp.path().join("fit");
+    let args = [SAMPLED, &["--induce", "--counterexamples", "exhaustive"]].concat();
+    let run = learn(&pkg, &args, &out);
+    assert_ne!(run.code, 0);
+    assert!(
+        run.messages_of("K0603")
+            .iter()
+            .any(|m| m.contains("16 input bits")),
+        "{}",
+        run.summary()
+    );
+    assert!(!out.exists());
+}

@@ -25,21 +25,22 @@ axes="$work/axes/crates/makoto-learn/src"
 mkdir -p "$axes" "$work/axes/examples/learn-minimize/scaling"
 cp -R "$src/" "$axes/"
 patch -d "$axes" -F0 -p1 < ridge6/axes.patch
-cp *.py *.rs "$work/axes/examples/learn-minimize/scaling/"
-cp *.py *.rs "$runner/"
+cp *.rs "$work/axes/examples/learn-minimize/scaling/"
+./stage-results.sh "$work/axes/examples/learn-minimize/scaling/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R crossing reconsider range14 horizon5 trough7 bend8 "$runner/"
-cp plateau/target.rs "$runner/plateau/"
 cd "$runner"
-python reconsider_paths.py --study ridge6 --previous "$old" --out "$work/paths.csv"
-python reconsider_trials.py --study ridge6 --previous "$old" --out "$work" --workers 7
-python target_time.py --study ridge6 --pairs 24 --previous "$old" --out "$work/target.csv"
+./reconsider_paths.sh --study ridge6 --previous "$old" --out "$work/paths.csv"
+./reconsider_trials.sh --study ridge6 --previous "$old" --out "$work" --workers 7
+sh target_time.sh --study ridge6 --pairs 24 --previous "$old" --out "$work/target.csv"
 for budget in 640 768 896
 do
-    python target_time.py --study ridge6 --pairs 12 --previous "$old" --budget "$budget" --out "$work/target$budget.csv"
+    sh target_time.sh --study ridge6 --pairs 12 --previous "$old" --budget "$budget" --out "$work/target$budget.csv"
 done
-python overhead.py --previous "$old" --check-inputs
-python bend8_isolate.py --prior "$prior" --previous "$old" --out "$work/isolated.csv"
-python ridge6_layout.py --prior "$prior" --previous "$old" --out "$work"
+./overhead.sh --previous "$old" --check-inputs
+./bend8_isolate.sh --prior "$prior" --previous "$old" --out "$work/isolated.csv"
+./ridge6_layout.sh --prior "$prior" --previous "$old" --out "$work"
 for layout in normal swap
 do
     flag=""
@@ -49,7 +50,7 @@ do
         extra=""
         count=2
         source=$old
-        program=overhead.py
+        program=./overhead.sh
         case "$kind" in
             overhead) count=3 ;;
             prior-overhead) source=$prior; count=3 ;;
@@ -58,14 +59,14 @@ do
             pressure) extra="--evict-dimensions" ;;
             overflow) extra="--overflow-dimensions" ;;
             single) extra="--single-unit" ;;
-            axes-overhead) count=3; program="$work/axes/examples/learn-minimize/scaling/overhead.py" ;;
+            axes-overhead) count=3; program="$work/axes/examples/learn-minimize/scaling/overhead.sh" ;;
             policy-overhead) source="$work/policy" ;;
         esac
         for i in $(seq 1 "$count")
         do
-            python "$program" --previous "$source" --short-batches $flag $extra \
+            "$program" --previous "$source" --short-batches $flag $extra \
                 --out "$work/$kind-$layout-$i.csv"
         done
     done
 done
-python ridge6.py "$work" --replay "$old"
+./study.sh ridge6 "$work" --replay "$old"

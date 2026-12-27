@@ -4,7 +4,7 @@ from flow import PIN, words
 from macho import require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
-from release.core_equivalence import encoded
+from core_binding import encoded
 
 FAMILIES = {"body", "reload", "normal", "flow", "linked", "typed"}
 

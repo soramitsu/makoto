@@ -52,13 +52,16 @@ can copy a single active prefix into the result.
 
 ## Benchmark
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/variable-graph.json"
 cargo test --locked --release -p kamotsu --test learn owned_outputs
 ```
 
-The [driver](benchmark.py) checks the length and contents against an
+The [driver](benchmark.sh) checks the length and contents against an
 independent calculation, including graphs with no edges, mixed sizes,
 parallel edges, self-loops and 4,096 vertices. It records 16 native
 timing pairs per workload. Each call constructs an owned result which

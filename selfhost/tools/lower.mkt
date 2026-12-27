@@ -10,7 +10,7 @@ use files::put_decimal;
 // w[16..528] maps original binder order to one-based dense columns.
 // w[528..592] records list length facts in first-use order, followed
 // by w[592..720] for retained whole premises in source order.
-// w[720..2256] holds triples (tag, left, right) for formulas 1..512.
+// w[720..3792] holds triples (tag, left, right) for formulas 1..1024.
 // Each row starts with its constant and stores 65 pairs. The low bit
 // of the first word is the sign, the other bits hold the high magnitude.
 // The second word is the low magnitude. Zero has a unique encoding.
@@ -20,7 +20,7 @@ use files::put_decimal;
 
 fn raw_formula(w: &mut [u64; 65535], tag: u64, x: u64, y: u64) -> usize {
     let n: usize = w[0] as usize;
-    if n > 512 { return 0; }
+    if n > 1024 { return 0; }
     let mut i: usize = 0;
     while i < n
         decreases n - i
@@ -29,7 +29,7 @@ fn raw_formula(w: &mut [u64; 65535], tag: u64, x: u64, y: u64) -> usize {
         if w[k] == tag && w[k + 1] == x && w[k + 2] == y { return i + 1; }
         i += 1;
     }
-    if n == 512 { return 0; }
+    if n == 1024 { return 0; }
     let k: usize = 720 + 3 * n;
     w[k] = tag;
     w[k + 1] = x;
@@ -39,7 +39,7 @@ fn raw_formula(w: &mut [u64; 65535], tag: u64, x: u64, y: u64) -> usize {
 }
 
 fn lower_negation(w: &mut [u64; 65535], id: usize) -> usize {
-    if id == 0 || id > 512 || id > w[0] as usize { return 0; }
+    if id == 0 || id > 1024 || id > w[0] as usize { return 0; }
     let p: usize = 717 + 3 * id;
     if w[p] == 0 {
         if w[p + 1] == 0 { return raw_formula(&mut w, 0, 1, 0); }
@@ -50,7 +50,7 @@ fn lower_negation(w: &mut [u64; 65535], id: usize) -> usize {
 }
 
 fn lower_gate(w: &mut [u64; 65535], tag: u64, x: usize, y: usize) -> usize {
-    if x == 0 || y == 0 || x > 512 || y > 512 || x > w[0] as usize || y > w[0] as usize { return 0; }
+    if x == 0 || y == 0 || x > 1024 || y > 1024 || x > w[0] as usize || y > w[0] as usize { return 0; }
     if tag < 3 || tag > 5 { return 0; }
     if x == y {
         if tag == 5 { return raw_formula(&mut w, 0, 1, 0); }
@@ -89,7 +89,7 @@ fn lower_gcd(a: u64, b: u64) -> u64 {
 // Normalize c + g*k >= 0 to floor(c/g) + k >= 0. Both signs of an
 // equality need the original row, so normalize a fresh copy each time.
 fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
-    if source < 48000 || source > 65300 || w[2] >= 336 || w[1] > 64 || w[0] > 512 { return 0; }
+    if source < 48000 || source > 65300 || w[2] >= 336 || w[1] > 64 || w[0] > 1024 { return 0; }
     let width: usize = 2 * (1 + w[1] as usize);
     let mut j: usize = 2;
     let mut g: u64 = 0;
@@ -214,15 +214,15 @@ fn scalar_form(w: &[u64], p: usize) -> bool {
     return true;
 }
 
-// 513 means an unsupported expression, which may be discarded only if
+// 1025 means an unsupported expression, which may be discarded only if
 // it belongs to a whole premise. A resource failure always returns zero.
-// 514 identifies a numeric form, including the length of a sequence.
+// 1026 identifies a numeric form, including the length of a sequence.
 fn multiply_form(w: &mut [u64; 65535], x: usize, y: usize) -> usize {
     if x > 65300 || y > 65300 { return 0; }
     let mut row: usize = x;
     let mut factor: usize = y;
     if scalar_form(&w, x) { row = y; factor = x; }
-    else if !scalar_form(&w, y) { return 513; }
+    else if !scalar_form(&w, y) { return 1025; }
     if w[factor] > 1 { return 0; }
     let n: u64 = w[factor + 1];
     let neg: bool = w[factor] == 1;
@@ -239,7 +239,7 @@ fn multiply_form(w: &mut [u64; 65535], x: usize, y: usize) -> usize {
         if n != 0 && a != 0 && negative { w[x + j] = 1; }
         j += 2;
     }
-    return 514;
+    return 1026;
 }
 
 fn lower_variable(a: &[u64], w: &mut [u64; 65535], node: usize, p: usize) -> usize {
@@ -249,7 +249,7 @@ fn lower_variable(a: &[u64], w: &mut [u64; 65535], node: usize, p: usize) -> usi
     else if node >= a[2] as usize { return 0; }
     if slot < 6 || slot > 3072 { return 0; }
     let sort: u64 = a[node + 4];
-    if sort != 1 && sort != 2 && sort != 3 { return 513; }
+    if sort != 1 && sort != 2 && sort != 3 { return 1025; }
     let index: usize = 15 + slot / 6;
     let fresh: bool = w[index] == 0;
     if fresh {
@@ -269,7 +269,7 @@ fn lower_variable(a: &[u64], w: &mut [u64; 65535], node: usize, p: usize) -> usi
         w[528 + next] = atom as u64;
         w[3] = (next + 1) as u64;
     }
-    return 514;
+    return 1026;
 }
 
 fn lower_compare(w: &mut [u64; 65535], op: u64, p: usize, q: usize) -> usize {
@@ -299,7 +299,7 @@ fn lower_term(a: &[u64], w: &mut [u64; 65535], i: usize, p: usize, premise: bool
         clear_form(&mut w, p);
         if op == 1 { w[p + 1] = a[i + 1]; }
         else { w[p + 1] = a[i + 3]; }
-        return 514;
+        return 1026;
     }
     // The parser constructs a list of variables from a singleton
     // followed by pushes. A singleton sequence has length one,
@@ -307,39 +307,39 @@ fn lower_term(a: &[u64], w: &mut [u64; 65535], i: usize, p: usize, premise: bool
     if op == 41 && x >= 6 && x < i && y >= 6 && y < i && a[x] == 1 && a[x + 1] == 1 && a[y] == 5 {
         clear_form(&mut w, p);
         w[p + 1] = 1;
-        return 514;
+        return 1026;
     }
     if op == 2 || op == 3 || op == 4 { return raw_formula(&mut w, 0, a[i + 1], 0); }
     if op != 8 && op != 10 && op != 11 && (op < 13 || op > 25) && op != 29
-        && op != 37 && op != 42 && op != 44 && op != 45 && op != 48 { return 513; }
+        && op != 37 && op != 42 && op != 44 && op != 45 && op != 48 { return 1025; }
     if x >= i || x < 6 { return 0; }
     let left: usize = lower_term(&a, &mut w, x, p, false, depth - 1);
-    if left == 0 || left == 513 { return left; }
+    if left == 0 || left == 1025 { return left; }
     if op == 8 || op == 42 || op == 13 { return left; }
     if op == 14 || op == 15 { return lower_negation(&mut w, left); }
     if op == 37 {
-        if left != 514 || w[p] != 0 || w[p + 1] == 18446744073709551615u64 { return 0; }
+        if left != 1026 || w[p] != 0 || w[p + 1] == 18446744073709551615u64 { return 0; }
         w[p + 1] = w[p + 1] + 1;
-        return 514;
+        return 1026;
     }
     if y >= i || y < 6 { return 0; }
     let q: usize = p + 130;
     let right: usize = lower_term(&a, &mut w, y, q, false, depth - 1);
-    if right == 0 || right == 513 { return right; }
-    if op == 44 || op == 45 { return 513; }
-    if left == 514 && right == 514 {
+    if right == 0 || right == 1025 { return right; }
+    if op == 44 || op == 45 { return 1025; }
+    if left == 1026 && right == 1026 {
         if op == 10 || op == 11 || op == 48 {
             let sum: bool = add_form(&mut w, p, q, op == 11);
             if !sum { return 0; }
-            return 514;
+            return 1026;
         }
         if op == 29 { return multiply_form(&mut w, p, q); }
         // Sequence equality implies equal lengths only for a whole,
         // positive premise. Never substitute it inside another formula.
-        if a[x + 4] == 3 && (!premise || op != 16) { return 513; }
+        if a[x + 4] == 3 && (!premise || op != 16) { return 1025; }
         return lower_compare(&mut w, op, p, q);
     }
-    if left > 512 || right > 512 { return 0; }
+    if left > 1024 || right > 1024 { return 0; }
     if op == 22 { return lower_gate(&mut w, 3, left, right); }
     if op == 23 { return lower_gate(&mut w, 4, left, right); }
     if op == 24 {
@@ -380,7 +380,7 @@ fn graph_row(w: &[u64], p: usize, order: &[u64], dst: &mut Vec<u8>) -> bool uses
 }
 
 fn graph_root(dst: &mut Vec<u8>, id: u64, truth: bool) -> bool uses alloc {
-    if id == 0 || id > 512 { return false; }
+    if id == 0 || id > 1024 { return false; }
     let ok: bool = put_decimal(&mut dst, id - 1);
     if !ok { return false; }
     if truth { return append_bytes(&mut dst, b",1\n"); }
@@ -388,7 +388,7 @@ fn graph_root(dst: &mut Vec<u8>, id: u64, truth: bool) -> bool uses alloc {
 }
 
 fn graph_write(w: &[u64], conclusion: usize, dst: &mut Vec<u8>) -> bool uses alloc {
-    if w.len() != 65535 || w[0] > 512 || w[1] > 64 || w[3] > 64 || w[4] > 128 { return false; }
+    if w.len() != 65535 || w[0] > 1024 || w[1] > 64 || w[3] > 64 || w[4] > 128 { return false; }
     let columns: bool = put_decimal(&mut dst, w[1] + 1);
     if !columns { return false; }
     let count: bool = graph_comma(&mut dst, w[0]);
@@ -413,7 +413,7 @@ fn graph_write(w: &[u64], conclusion: usize, dst: &mut Vec<u8>) -> bool uses all
     if n != w[1] as usize { return false; }
     let mut i: usize = 0;
     while i < w[0] as usize
-        decreases 512 - i
+        decreases 1024 - i
     {
         let p: usize = 720 + 3 * i;
         let tag: u64 = w[p];
@@ -523,10 +523,15 @@ pub fn statement_graph(s: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool uses
         let ok: bool = prepare_slice(&mut a, claim);
         if !ok { return false; }
     }
+    return tree_graph(&a, claim, &mut dst);
+}
+
+pub fn tree_graph(a: &[u64], claim: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if a.len() != 65535 || claim == 0 || a[0] > 65535 || dst.len() != 0 { return false; }
     let mut w: [u64; 65535] = [0; 65535];
     w[5] = 4096;
     let conclusion: usize = lower_term(&a, &mut w, claim, 48000, false, 128);
-    if conclusion == 0 || conclusion > 512 { return false; }
+    if conclusion == 0 || conclusion > 1024 { return false; }
     let mut i: usize = a[2] as usize;
     let mut n: usize = 0;
     while i < a[0] as usize
@@ -537,10 +542,10 @@ pub fn statement_graph(s: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool uses
             if n >= 128 { return false; }
             n += 1;
             let hyp: usize = lower_term(&a, &mut w, i, 48000, true, 128);
-            if hyp == 0 || hyp > 513 { return false; }
+            if hyp == 0 || hyp > 1025 { return false; }
             // Omitting an unsupported whole premise only strengthens
             // the goal. No unsupported subterm is treated as true.
-            if hyp != 513 {
+            if hyp != 1025 {
                 let k: usize = w[4] as usize;
                 if k >= 128 { return false; }
                 w[592 + k] = hyp as u64;

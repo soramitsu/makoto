@@ -3,7 +3,7 @@ import audit.ParallelChunkWords
 import audit.ParallelMap
 import Lean
 
-/-! Correspondence for the C dispatch plan lifted by `parallel_dispatch.py`.
+/-! Correspondence for the C dispatch plan lifted by `parallel_dispatch.sh`.
 The plan starts with a positive grain. Dispatch's synchronous return, each
 callback's execution exactly once, and the C memory model remain premises. -/
 namespace Makoto.NativeLoops.DispatchAudit

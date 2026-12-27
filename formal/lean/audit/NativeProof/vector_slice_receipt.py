@@ -12,7 +12,6 @@ import tempfile
 from evidence_decoder import MODULE, require
 import mixed_receipt as mixed
 import receipt_identity as identity
-import vector_slice
 
 S1 = Path(__file__).resolve().parent.parent / "S1"
 sys.path.insert(0, str(S1))
@@ -97,11 +96,7 @@ run_cmd checkNativeProofAxioms `original_claim
 
 
 def qualify(work, tool, package, runner, lean_path):
-    vector_slice.constructors()
-    source = MODULE.with_name("linear4").joinpath("vector_slice.rs").read_text()
-    selected = vector_slice.lift(source.split("#[cfg(test)]")[0])
-    if (vector_slice.HERE / "VectorSlice.lean").read_text().count(selected) != 1:
-        raise ValueError("stale vector slice selection")
+    subprocess.run(["bash", Path(__file__).with_name("lowering.sh"), "vector_slice"], check=True)
     rust = MODULE.read_text()
     require(rust[rust.index("Translation::Bounds => {"):rust.index("Translation::Relational => {")],
             '''Translation::Bounds => {

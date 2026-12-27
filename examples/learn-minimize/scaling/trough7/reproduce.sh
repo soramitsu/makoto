@@ -22,24 +22,24 @@ patch -d "$prior" -F0 -p1 < horizon5/previous.patch
 # Keep the new search decisions and restore the previous step conversions.
 cp -R "$src" "$work/policy"
 patch -d "$work/policy" -F0 -p1 < trough7/policy.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R crossing reconsider range14 horizon5 "$runner/"
-cp plateau/target.rs "$runner/plateau/"
 # Repeat the rejected decision rules on the first sample of new instances.
 cp -R "$work/current" "$work/pilot"
 patch -d "$work/pilot/crates/makoto-learn/src" -F0 -p1 < trough7/pilot.patch
-python "$work/pilot/examples/learn-minimize/scaling/paired.py" --previous "$old" \
+"$work/pilot/examples/learn-minimize/scaling/paired.sh" --previous "$old" \
     --workers 4 --scaled --functions 16 --dimensions 320 640 --instances $(seq 3001 3100) \
     --out "$work/pilot.csv"
 cd "$runner"
-python reconsider_paths.py --study trough7 --previous "$old" --out "$work/paths.csv"
-python reconsider_trials.py --study trough7 --previous "$old" --out "$work" --workers 7 \
+./reconsider_paths.sh --study trough7 --previous "$old" --out "$work/paths.csv"
+./reconsider_trials.sh --study trough7 --previous "$old" --out "$work" --workers 7 \
     replay640 scaled640 extension640 extension320 fresh independent holdout separate \
     extra640 extra320 other family fixed scaled live64 sphere64 short live256
-python reconsider_trials.py --study trough7 --previous "$old" --out "$work" --workers 1 \
+./reconsider_trials.sh --study trough7 --previous "$old" --out "$work" --workers 1 \
     serial64 serial128 serial256
-python target_time.py --study trough7 --pairs 24 --previous "$old" --out "$work/target.csv"
-python overhead.py --previous "$old" --check-inputs
+sh target_time.sh --study trough7 --pairs 24 --previous "$old" --out "$work/target.csv"
+./overhead.sh --previous "$old" --check-inputs
 for layout in normal swap
 do
     flag=""
@@ -62,9 +62,9 @@ do
         esac
         for i in $(seq 1 "$count")
         do
-            python overhead.py --previous "$source" --short-batches $flag $extra \
+            ./overhead.sh --previous "$source" --short-batches $flag $extra \
                 --out "$work/$kind-$layout-$i.csv"
         done
     done
 done
-python trough7.py "$work" --replay "$old"
+./study.sh trough7 "$work" --replay "$old"

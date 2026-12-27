@@ -304,20 +304,20 @@ tied on all 122,880 best values with 70 fixed and 77 scaled hits.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../sweep.py)
-uses the Python standard library. Live replay needs Rust and the
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. Live replay needs Rust and the
 [pinned dependencies](../requirements.txt). It checks the first changed
 batch and every best value on all 19 improved trajectories, including
 the four extensions through 4,096 calls. Measurements used Python
 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra.
 
 ```sh
-python3 -S sweep.py
+./study.sh sweep
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -338,9 +338,10 @@ patch -d "$src" -p1 < ninth/previous.patch
 patch -d "$src" -p1 < twins/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < sweep/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R sweep rescue "$runner/"
-python "$runner/sweep.py" --replay "$old"
+"$runner/study.sh" sweep --replay "$old"
 ```
 
 The [reverse patch](previous.patch) restores the [previous version](../rescue/README.md).
@@ -348,7 +349,7 @@ Run `bash sweep/reproduce.sh` in the same environment to regenerate
 the 36 trial files and replay them. The [script](reproduce.sh) stages
 the sources and runs each experiment sequentially. The archived runs
 shared a busy host, most ran concurrently and several used multiple
-workers. Expect absolute timings to vary. The [paired runner](../paired.py)
+workers. Expect absolute timings to vary. The [paired runner](../paired.sh)
 splits long instance selections into COCO suites of at most 500 and
 looks up each problem by its original identifier.
 

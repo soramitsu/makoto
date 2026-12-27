@@ -6,7 +6,11 @@ use manifest::manifest_dep;
 use manifest::manifest_path;
 use manifest::manifest_02;
 use manifest::manifest_cap;
+use manifest::manifest_recipe;
 use digest::digest_matches;
+use digest::digest_append;
+use standard::carried_id;
+use standard::carried_file;
 use files::bytes_equal;
 use files::append_bytes;
 use files::read_file;
@@ -42,7 +46,20 @@ fn resolver_attribute(s: &[u8], p: usize) -> bool {
     let open: usize = next(&s, p);
     let attr: usize = next(&s, open);
     let close: usize = next(&s, attr);
-    if !at(&s, open, b"[") || !at(&s, close, b"]") { return false; }
+    if !at(&s, open, b"[") { return false; }
+    if at(&s, attr, b"derive") && at(&s, close, b"(") {
+        let copy: usize = next(&s, close);
+        let comma: usize = next(&s, copy);
+        let eq: usize = next(&s, comma);
+        let right: usize = next(&s, eq);
+        let bracket: usize = next(&s, right);
+        if !at(&s, copy, b"Copy") || !at(&s, comma, b",") || !at(&s, eq, b"Eq")
+            || !at(&s, right, b")") || !at(&s, bracket, b"]") { return false; }
+        let mut tag: usize = next(&s, bracket);
+        if at(&s, tag, b"pub") { tag = next(&s, tag); }
+        return at(&s, tag, b"enum") && record_name(&s, tag) < s.len();
+    }
+    if !at(&s, close, b"]") { return false; }
     let mut item: usize = next(&s, close);
     if at(&s, attr, b"test") { return at(&s, item, b"fn"); }
     if at(&s, item, b"pub") { item = next(&s, item); }
@@ -50,6 +67,159 @@ fn resolver_attribute(s: &[u8], p: usize) -> bool {
     if !ident(&s, name) { return false; }
     if at(&s, attr, b"linear") { return at(&s, item, b"struct") && at(&s, next(&s, name), b"{"); }
     return at(&s, attr, b"err_only_on_alloc_failure") && at(&s, item, b"fn") && at(&s, next(&s, name), b"(");
+}
+
+// Rewrite resolved standard paths only at token boundaries. Never look up
+// a standard source using the working directory of the application.
+fn standard_path(s: &[u8], p: usize) -> bool {
+    return at(&s, p, b"std") && at(&s, next(&s, p), b"::");
+}
+
+fn standard_reserved(s: &[u8], p: usize) -> bool {
+    if p >= s.len() || s[p] != 95 || s.len() - p < 6 { return false; }
+    return bytes_equal(&s[p..p + 6], b"__std_");
+}
+
+// 0 = unseen, 1 = requested, 2 = emitted. A companion may itself
+// introduce new dependencies. Every module is emitted at most once.
+fn standard_rewrite(s: &[u8], seen: &mut [u64; 32], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut pos: usize = skip(&s, 0);
+    let mut first: usize = 0;
+    let mut after_use = false;
+    while pos < s.len()
+        invariant first <= pos
+        invariant first <= s.len()
+        decreases s.len() - pos
+    {
+        let mut step: usize = next(&s, pos);
+        // task::spawn is a language form. Preserve the import for the
+        // front end and the lock, without supplying draft library code.
+        // An unsupported executable must still fail compilation.
+        let task_import = after_use && standard_path(&s, pos)
+            && at(&s, next(&s, step), b"task")
+            && at(&s, next(&s, next(&s, step)), b";");
+        after_use = at(&s, pos, b"use");
+        if !task_import && standard_path(&s, pos) {
+            let a: usize = next(&s, step);
+            let b: usize = end(&s, a);
+            if a >= b || b > s.len() || !ident(&s, a) || !at(&s, next(&s, a), b"::") { return false; }
+            let id: usize = carried_id(&s[a..b]);
+            if id == 0 || id > 32 { return false; }
+            if seen[id - 1] == 0 { seen[id - 1] = 1; }
+            let written = resolver_join(&mut dst, &s[first..pos], b"__std_", &s[a..b]);
+            if !written { return false; }
+            first = b;
+            step = next(&s, a);
+        }
+        if step <= pos || step < first { return false; }
+        pos = step;
+    }
+    if first > s.len() { return false; }
+    return append_bytes(&mut dst, &s[first..s.len()]);
+}
+
+fn standard_pending(seen: &[u64; 32]) -> usize {
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if seen[i] == 1 { return i + 1; }
+        i += 1;
+    }
+    0
+}
+
+fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut [u64; 32],
+    log: &mut Vec<u8>, out: &mut Vec<u8>) -> bool uses alloc
+{
+    let mut data: Vec<u8> = vec_new();
+    let loaded = carried_file(id, part, &mut data);
+    if !loaded { return false; }
+    let saved = resolver_record(&mut log, &data);
+    if !saved { return false; }
+    if data.len() == 0 { return part == 3; }
+    let header = resolver_join(&mut out, &marker, &name, b"\n");
+    if !header { return false; }
+    return standard_rewrite(&data, &mut seen, &mut out);
+}
+
+fn standard_module(id: usize, seen: &mut [u64; 32], log: &mut Vec<u8>, stream: &mut Vec<u8>,
+    bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses alloc
+{
+    let mut name: Vec<u8> = vec_new();
+    let prefix = append_bytes(&mut name, b"__std_");
+    if !prefix { return false; }
+    let loaded = carried_file(id, 0, &mut name);
+    if !loaded { return false; }
+    let saved = resolver_record(&mut log, &name);
+    if !saved { return false; }
+    let declared = resolver_join(&mut stream, b"mod ", &name, b";\n");
+    if !declared { return false; }
+    let body = standard_part(id, 1, &name, b"\n#file ", &mut seen, &mut log, &mut bodies);
+    if !body { return false; }
+    let contract = standard_part(id, 2, &name, b"\n#spec ", &mut seen, &mut log, &mut specs);
+    if !contract { return false; }
+    return standard_part(id, 3, &name, b"\n#proof ", &mut seen, &mut log, &mut specs);
+}
+
+// The standard string type is a fallback name when its module is
+// already linked. A declaration or explicit import wins. The root has
+// already been separated from its leading module declarations here.
+fn implicit_string(root: &[u8]) -> bool {
+    let mut p = skip(&root, 0);
+    let mut used = false;
+    let mut importing = false;
+    let mut defining = false;
+    while p < root.len()
+        decreases root.len() - p
+    {
+        let step = next(&root, p);
+        if step <= p { return false; }
+        if at(&root, p, b"String") {
+            if importing || defining { return false; }
+            used = true;
+        }
+        if at(&root, p, b"use") { importing = true; }
+        if at(&root, p, b";") { importing = false; }
+        defining = at(&root, p, b"struct") || at(&root, p, b"enum") || at(&root, p, b"type")
+            || at(&root, p, b"fn") || at(&root, p, b"const") || at(&root, p, b"lemma");
+        p = step;
+    }
+    return used;
+}
+
+fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool uses alloc {
+    let mut seen: [u64; 32] = [0; 32];
+    let mut code: Vec<u8> = vec_new();
+    let mut interfaces: Vec<u8> = vec_new();
+    let entry = standard_rewrite(&root, &mut seen, &mut code);
+    if !entry { return false; }
+    let files = standard_rewrite(&bodies, &mut seen, &mut code);
+    if !files { return false; }
+    let clauses = standard_rewrite(&specs, &mut seen, &mut interfaces);
+    if !clauses { return false; }
+    let mut id: usize = standard_pending(&seen);
+    if id > 0 {
+        let domain = resolver_record(&mut log, b"makoto.seed.std.v1");
+        if !domain { return false; }
+    }
+    let mut remaining: usize = 32;
+    while id > 0
+        decreases remaining
+    {
+        if remaining == 0 || id > 32 { return false; }
+        seen[id - 1] = 2;
+        let linked = standard_module(id, &mut seen, &mut log, &mut stream, &mut code, &mut interfaces);
+        if !linked { return false; }
+        remaining -= 1;
+        id = standard_pending(&seen);
+    }
+    let text = carried_id(b"string");
+    if text > 0 && text <= 32 && seen[text - 1] == 2 && implicit_string(&root) {
+        let imported = append_bytes(&mut stream, b"use __std_string::String;\n");
+        if !imported { return false; }
+    }
+    return resolver_join(&mut stream, &code, &interfaces, b"");
 }
 
 fn resolver_allowed(s: &[u8], mask: usize) -> bool {
@@ -60,6 +230,7 @@ fn resolver_allowed(s: &[u8], mask: usize) -> bool {
     while p < s.len()
         decreases s.len() - p
     {
+        if standard_reserved(&s, p) || (mask & 256) == 0 && standard_path(&s, p) { return false; }
         // Framing belongs exclusively to this resolver.
         if at(&s, p, b"#") && !resolver_attribute(&s, p) { return false; }
         if effect {
@@ -190,6 +361,7 @@ fn resolver_edge(parent: &[u8], m: &[u8], i: usize, name: &mut Vec<u8>, route: &
 // route start, manifest start, manifest end, name start (all in pool),
 // language generation, capability mask, longest path, remaining edges.
 // Remaining = 129 means finished. All active nodes are on the DFS stack.
+// After discovery, 130 marks a package emitted at an explicit root mod.
 fn resolver_find(pool: &[u8], nodes: &[u64; 8192], count: usize, name: &[u8]) -> usize {
     if count > 1024 { return 8192; }
     let mut i: usize = 0;
@@ -311,7 +483,22 @@ fn resolver_discover(dir: &[u8], pool: &mut Vec<u8>, nodes: &mut [u64; 8192],
             if nodes[slot + 4] < nodes[child + 4] { return 0; }
         }
     }
-    if count != done { return 0; }
+    if count != done || count > 1024 { return 0; }
+    // An explicitly declared dependency can precede another consumer in
+    // source order. Propagate every edge before reading any source body.
+    while done > 0
+        invariant done <= count
+        decreases done
+    {
+        done -= 1;
+        let slot: usize = order[done] as usize;
+        if slot > 8184 { return 0; }
+        let start: usize = nodes[slot + 1] as usize;
+        let stop: usize = nodes[slot + 2] as usize;
+        if start > stop || stop > pool.len() { return 0; }
+        let inherited: bool = resolver_inherit(&pool, &pool[start..stop], &mut nodes, count, slot);
+        if !inherited { return 0; }
+    }
     return count;
 }
 
@@ -360,6 +547,7 @@ fn resolver_record(log: &mut Vec<u8>, s: &[u8]) -> bool uses alloc {
 
 // Module names are global in a framed stream, including across packages.
 fn resolver_claim(names: &mut Vec<u8>, name: &[u8]) -> bool uses alloc {
+    if standard_reserved(&name, 0) || resolver_alias(&name, b"std") { return false; }
     if !ident(&name, 0) || end(&name, 0) != name.len() || resolver_alias(&name, b"main") { return false; }
     let mut p: usize = 0;
     let mut start: usize = 0;
@@ -448,17 +636,190 @@ fn resolver_module(dir: &[u8], name: &[u8], mask: usize, names: &mut Vec<u8>,
     return resolver_record(&mut log, &lemmas);
 }
 
+// The catalog tree and generator input formats both use raw SHA256
+// digests as part of an outer identity.
+fn resolver_nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return 255;
+}
+
+pub fn append_file_hash(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let before: usize = out.len();
+    if before > 16777216 - 32 { return false; }
+    let mut hex: Vec<u8> = vec_new();
+    let ok: bool = digest_append(&data, &mut hex);
+    if !ok || hex.len() != 64 { return false; }
+    let mut hash: [u8; 32] = [0; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if i * 2 + 1 >= hex.len() { return false; }
+        let hi: u8 = resolver_nibble(hex[i * 2]);
+        let lo: u8 = resolver_nibble(hex[i * 2 + 1]);
+        if hi > 15 || lo > 15 { return false; }
+        hash[i] = hi * 16 + lo;
+        i += 1;
+    }
+    let added: bool = append_bytes(&mut out, &hash);
+    return added && out.len() == before + 32;
+}
+
+// Check a recipe against the very same module records that feed the
+// compiler. Never reopen its sources, run its tool or infer that the
+// checked-in outputs were actually generated by that tool.
+fn resolver_zero(s: &[u8], p: usize) -> usize {
+    let mut i: usize = p;
+    while i < s.len() && s[i] != 0
+        decreases s.len() - i
+    {
+        i += 1;
+    }
+    return i;
+}
+
+// A library record is name, body, optional interface (empty if absent),
+// then possibly "#proof" and a proof companion. Each field ends in NUL.
+fn resolver_member(s: &[u8], path: &[u8]) -> usize {
+    if path.len() <= 4 || !bytes_equal(&path[0..4], b"src/") { return s.len(); }
+    let mut dot: usize = 4;
+    while dot < path.len() && path[dot] != 46
+        decreases path.len() - dot
+    {
+        dot += 1;
+    }
+    if dot <= 4 || dot >= path.len() { return s.len(); }
+    let mut p: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let stop: usize = resolver_zero(&s, p);
+        if stop <= p || stop >= s.len() { return s.len(); }
+        let found: bool = bytes_equal(&s[p..stop], &path[4..dot]);
+        let body: usize = stop + 1;
+        let end_body: usize = resolver_zero(&s, body);
+        if end_body < body || end_body >= s.len() { return s.len(); }
+        if found && bytes_equal(&path[dot..path.len()], b".mkt") { return body; }
+        let iface: usize = end_body + 1;
+        let end_spec: usize = resolver_zero(&s, iface);
+        if end_spec < iface || end_spec >= s.len() { return s.len(); }
+        if found && bytes_equal(&path[dot..path.len()], b".spec.mkt") { return iface; }
+        let tag: usize = end_spec + 1;
+        p = tag;
+        if tag < s.len() && s[tag] == 35 {
+            let tag_end: usize = resolver_zero(&s, tag);
+            if tag_end <= tag || tag_end >= s.len() || !bytes_equal(&s[tag..tag_end], b"#proof") { return s.len(); }
+            let lemma_pos: usize = tag_end + 1;
+            if found && bytes_equal(&path[dot..path.len()], b".proof.mkt") { return lemma_pos; }
+            let end_proof: usize = resolver_zero(&s, lemma_pos);
+            if end_proof < lemma_pos || end_proof >= s.len() { return s.len(); }
+            p = end_proof + 1;
+        }
+    }
+    return s.len();
+}
+
+fn resolver_recipe_sources(m: &[u8], s: &[u8]) -> bool uses alloc {
+    let mut records: Vec<u8> = vec_new();
+    let domain: bool = resolver_record(&mut records, b"kamotsu.generator.inputs.v1");
+    if !domain { return false; }
+    let mut inputs: [u64; 128] = [0; 128];
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let start: usize = manifest_recipe(&m, b"inputs", i);
+        if start == m.len() {
+            if i == 0 { return false; }
+            i = 128;
+        } else {
+            let stop: usize = manifest_end(&m, start);
+            if start >= stop || stop > m.len() { return false; }
+            let a: usize = resolver_member(&s, &m[start..stop]);
+            let b: usize = resolver_zero(&s, a);
+            if a >= b || b >= s.len() { return false; }
+            inputs[i] = a as u64;
+            let named: bool = resolver_record(&mut records, &m[start..stop]);
+            if !named { return false; }
+            let hashed: bool = append_file_hash(&s[a..b], &mut records);
+            if !hashed { return false; }
+            i += 1;
+        }
+    }
+    let hash: usize = manifest_recipe(&m, b"inputs_sha256", 0);
+    let last: usize = manifest_end(&m, hash);
+    if hash >= last || last > m.len() || !digest_matches(&records, &m[hash..last]) { return false; }
+    let mut j: usize = 0;
+    while j < 128
+        decreases 128 - j
+    {
+        let pos: usize = manifest_recipe(&m, b"outputs", j);
+        if pos == m.len() { return j > 0; }
+        let end_pos: usize = manifest_end(&m, pos);
+        if pos >= end_pos || end_pos > m.len() { return false; }
+        let source: usize = resolver_member(&s, &m[pos..end_pos]);
+        if source >= s.len() || s[source] == 0 { return false; }
+        // Disjointness by record identity rules out overlaps even when
+        // several files happen to contain identical bytes.
+        let mut k: usize = 0;
+        while k < 128
+            decreases 128 - k
+        {
+            if inputs[k] == source as u64 { return false; }
+            k += 1;
+        }
+        j += 1;
+    }
+    return true;
+}
+
+fn resolver_recipe_dir(dir: &[u8], sub: &[u8]) -> bool uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let joined: bool = resolver_directory(&mut path, &dir, &sub);
+    if !joined { return false; }
+    let h: i64 = os_open(&path, path.len(), 2);
+    if h <= 0 { return false; }
+    let closed: i64 = os_close(h);
+    return closed == 0;
+}
+
+fn resolver_recipe(dir: &[u8], m: &[u8], sources: &[u8]) -> bool uses fs, alloc {
+    let tool: usize = manifest_recipe(&m, b"tool", 0);
+    if tool == m.len() { return true; }
+    let stop: usize = manifest_end(&m, tool);
+    if tool >= stop || stop > m.len() { return false; }
+    if stop - tool > 6 && bytes_equal(&m[tool..tool + 6], b"tools/") {
+        if !resolver_recipe_dir(&dir, b"tools") { return false; }
+    }
+    if !resolver_recipe_dir(&dir, b"src") { return false; }
+    let mut path: Vec<u8> = vec_new();
+    let joined: bool = resolver_directory(&mut path, &dir, &m[tool..stop]);
+    if !joined { return false; }
+    let mut bytes: Vec<u8> = vec_new();
+    let loaded: bool = read_file(&path, &mut bytes);
+    if !loaded || bytes.len() < 8 || !bytes_equal(&bytes[0..8], b"\x00asm\x01\x00\x00\x00") { return false; }
+    let pin: usize = manifest_recipe(&m, b"tool_sha256", 0);
+    let last: usize = manifest_end(&m, pin);
+    if pin >= last || last > m.len() || !digest_matches(&bytes, &m[pin..last]) { return false; }
+    return resolver_recipe_sources(&m, &sources);
+}
+
 fn resolver_library(dir: &[u8], m: &[u8], mask: usize, names: &mut Vec<u8>, log: &mut Vec<u8>,
     imports: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses fs, alloc
 {
     let saved: bool = resolver_record(&mut log, &m);
     if !saved { return false; }
+    let first: usize = log.len();
     let mut i: usize = 0;
     while i < 128
         decreases 128 - i
     {
         let a: usize = manifest_module(&m, i);
-        if a == m.len() { return i != 0; }
+        if a == m.len() {
+            if i == 0 || first > log.len() { return false; }
+            return resolver_recipe(&dir, &m, &log[first..log.len()]);
+        }
         let b: usize = manifest_end(&m, a);
         if a >= b || b > m.len() { return false; }
         let declared: bool = resolver_join(&mut imports, b"mod ", &m[a..b], b";\n");
@@ -467,13 +828,49 @@ fn resolver_library(dir: &[u8], m: &[u8], mask: usize, names: &mut Vec<u8>, log:
         if !loaded { return false; }
         i += 1;
     }
-    return true;
+    if first > log.len() { return false; }
+    return resolver_recipe(&dir, &m, &log[first..log.len()]);
+}
+
+// Work in manifest-relative offsets. Only the caller slices the pool.
+fn resolver_single_module(manifest: &[u8], name: &[u8]) -> bool {
+    let item: usize = manifest_module(&manifest, 0);
+    let last: usize = manifest_end(&manifest, item);
+    if item >= last || last > manifest.len() { return false; }
+    if manifest_module(&manifest, 1) != manifest.len() { return false; }
+    return bytes_equal(&manifest[item..last], &name);
+}
+
+// A matching package must be a direct import and export exactly one
+// module with the declared spelling. Other names remain local modules.
+fn resolver_explicit(m: &[u8], name: &[u8], pool: &[u8], nodes: &[u64; 8192], count: usize) -> usize {
+    if count > 1024 { return 8192; }
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let dep: usize = manifest_dep(&m, i);
+        let stop: usize = manifest_end(&m, dep);
+        if dep >= stop || stop > m.len() { return 8192; }
+        if bytes_equal(&m[dep..stop], &name) {
+            let slot: usize = resolver_find(&pool, &nodes, count, &name);
+            if slot == 0 || slot > 8184 || slot >= count * 8 { return 8192; }
+            let b: usize = nodes[slot + 1] as usize;
+            let c: usize = nodes[slot + 2] as usize;
+            if b > c || c > pool.len() { return 8192; }
+            if resolver_single_module(&pool[b..c], &name) { return slot; }
+            return 8192;
+        }
+        i += 1;
+    }
+    return 8192;
 }
 
 // Preserve the binary root's exact bytes, inserting generated imports
 // immediately after its local declarations. Return the insertion offset.
 fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec<u8>,
-    log: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> usize uses fs, alloc
+    log: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>, pool: &[u8],
+    nodes: &mut [u64; 8192], count: usize) -> usize uses fs, alloc
 {
     if !resolver_allowed(&root, mask) { return root.len(); }
     let saved: bool = resolver_record(&mut log, &m);
@@ -488,8 +885,32 @@ fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec
         let semi: usize = next(&root, a);
         let b: usize = end(&root, a);
         if a >= b || b > root.len() || !at(&root, semi, b";") { return root.len(); }
-        let loaded: bool = resolver_module(&dir, &root[a..b], mask, &mut names, &mut log, &mut bodies, &mut specs);
-        if !loaded { return root.len(); }
+        let slot: usize = resolver_explicit(&m, &root[a..b], &pool, &nodes, count);
+        if slot > 8184 {
+            let loaded: bool = resolver_module(&dir, &root[a..b], mask, &mut names, &mut log, &mut bodies, &mut specs);
+            if !loaded { return root.len(); }
+        } else {
+            // No local implementation, companion or unreadable path may
+            // shadow a dependency. Read only the discovered package route.
+            if nodes[slot + 7] != 129 || !ident(&root, a) { return root.len(); }
+            let mut unused: Vec<u8> = vec_new();
+            let body: u8 = resolver_file(&dir, &root[a..b], b".mkt", &mut unused);
+            let interface_status: u8 = resolver_file(&dir, &root[a..b], b".spec.mkt", &mut unused);
+            let proof_file: u8 = resolver_file(&dir, &root[a..b], b".proof.mkt", &mut unused);
+            if body != 0 || interface_status != 0 || proof_file != 0 { return root.len(); }
+            let start: usize = nodes[slot] as usize;
+            let first: usize = nodes[slot + 1] as usize;
+            let last: usize = nodes[slot + 2] as usize;
+            if start > first || first > last || last > pool.len() { return root.len(); }
+            let mut location: Vec<u8> = vec_new();
+            let joined: bool = resolver_directory(&mut location, &dir, &pool[start..first]);
+            if !joined { return root.len(); }
+            let mut child_mask: usize = nodes[slot + 5] as usize;
+            if nodes[slot + 4] != 0 { child_mask |= 256; }
+            let listed: bool = resolver_library(&location, &pool[first..last], child_mask, &mut names, &mut log, &mut unused, &mut bodies, &mut specs);
+            if !listed { return root.len(); }
+            nodes[slot + 7] = 130;
+        }
         let step: usize = next(&root, semi);
         if step <= pos { return root.len(); }
         pos = step;
@@ -535,16 +956,15 @@ pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
         let b: usize = nodes[slot + 1] as usize;
         let c: usize = nodes[slot + 2] as usize;
         if a > b || b > c || c > pool.len() { return false; }
-        let inherited: bool = resolver_inherit(&pool, &pool[b..c], &mut nodes, count, slot);
-        if !inherited { return false; }
-        let mask: usize = nodes[slot + 5] as usize;
+        let mut mask: usize = nodes[slot + 5] as usize;
+        if nodes[slot + 4] != 0 { mask |= 256; }
         if slot == 0 && manifest_module(&pool[b..c], 0) == c - b {
             if main_status != 1 { return false; }
-            pos = resolver_root(&dir, &pool[b..c], &root, mask, &mut names, &mut log, &mut bodies, &mut specs);
+            pos = resolver_root(&dir, &pool[b..c], &root, mask, &mut names, &mut log, &mut bodies, &mut specs, &pool, &mut nodes, count);
             if pos >= root.len() { return false; }
             let inserted: bool = append_bytes(&mut stream, &root[0..pos]);
             if !inserted { return false; }
-        } else {
+        } else if nodes[slot + 7] != 130 {
             // A standalone library has no main. Supply an empty entry point
             // so the same compiled stream also supports -DMAKOTO_TEST.
             if slot == 0 {
@@ -560,7 +980,7 @@ pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
         }
     }
     if pos > root.len() { return false; }
-    let finished: bool = resolver_join(&mut stream, &root[pos..root.len()], &bodies, &specs);
+    let finished: bool = standard_link(&root[pos..root.len()], &bodies, &specs, &mut log, &mut stream);
     return finished;
 }
 

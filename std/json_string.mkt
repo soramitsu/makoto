@@ -1,0 +1,198 @@
+use std::bytes::append;
+use std::utf8::valid;
+
+fn hex4(s: &[u8], p: usize) -> Option<u32> {
+    if p > s.len() || s.len() - p < 4 {
+        return None;
+    }
+    let mut n = 0u32;
+    for i in p..p + 4 {
+        let c = s[i];
+        let v = if 48 <= c && c <= 57 {
+            c - 48
+        } else if 65 <= c && c <= 70 {
+            c - 55
+        } else if 97 <= c && c <= 102 {
+            c - 87
+        } else {
+            return None;
+        };
+        if n > 4095 {
+            return None;
+        }
+        n = n * 16 + v as u32;
+    }
+    Some(n)
+}
+
+fn scalar(out: &mut Vec<u8>, cp: u32) -> bool
+    uses alloc
+{
+    if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return false;
+    }
+    if cp < 128 {
+        let row = [cp as u8];
+        return append(&mut out, &row);
+    }
+    let last = (128 + cp % 64) as u8;
+    if cp < 2048 {
+        let row = [(192 + cp / 64) as u8, last];
+        return append(&mut out, &row);
+    }
+    let b = (128 + (cp / 64) % 64) as u8;
+    if cp < 65536 {
+        let row = [(224 + cp / 4096) as u8, b, last];
+        return append(&mut out, &row);
+    }
+    let row = [(240 + cp / 262144) as u8, (128 + (cp / 4096) % 64) as u8, b, last];
+    append(&mut out, &row)
+}
+
+fn escape(s: &[u8], p: usize, out: &mut Vec<u8>) -> Option<usize>
+    uses alloc
+{
+    if p >= s.len() {
+        return None;
+    }
+    let c = s[p];
+    if c != 117 {
+        let v = match c {
+            34 => 34u8,
+            47 => 47,
+            92 => 92,
+            98 => 8,
+            102 => 12,
+            110 => 10,
+            114 => 13,
+            116 => 9,
+            _ => {
+                return None;
+            },
+        };
+        let row = [v];
+        let ok = append(&mut out, &row);
+        if !ok {
+            return None;
+        }
+        return Some(p + 1);
+    }
+    if s.len() - p < 5 {
+        return None;
+    }
+    let high = hex4(&s, p + 1)?;
+    if high >= 55296 && high <= 56319 {
+        if s.len() - p < 11 || s[p + 5] != 92 || s[p + 6] != 117 {
+            return None;
+        }
+        let low = hex4(&s, p + 7)?;
+        if low < 56320 || low > 57343 {
+            return None;
+        }
+        let done = scalar(&mut out, 65536 + (high - 55296) * 1024 + (low - 56320));
+        if !done {
+            return None;
+        }
+        return Some(p + 11);
+    }
+    let ok = scalar(&mut out, high);
+    if !ok {
+        return None;
+    }
+    Some(p + 5)
+}
+
+pub fn decode(s: &[u8]) -> Option<Vec<u8>> {
+    if s.len() < 2 || s[0] != 34 || s[s.len() - 1] != 34 || !valid(&s) {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 1usize;
+    let limit = s.len() - 1;
+    while p < limit
+        decreases limit - p
+    {
+        let c = s[p];
+        if c < 32 || c == 34 {
+            return None;
+        }
+        if c == 92 {
+            let next = escape(&s[0..limit], p + 1, &mut out);
+            let stop = next?;
+            if stop <= p || stop > limit {
+                return None;
+            }
+            p = stop;
+        } else {
+            let row = [c];
+            let ok = append(&mut out, &row);
+            if !ok {
+                return None;
+            }
+            p += 1;
+        }
+    }
+    if out.len() > s.len() - 2 {
+        return None;
+    }
+    Some(out)
+}
+
+fn digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n % 16 }
+}
+
+fn quoted_byte(out: &mut Vec<u8>, c: u8) -> bool
+    uses alloc
+{
+    let code = match c {
+        8 => 98u8,
+        9 => 116,
+        10 => 110,
+        12 => 102,
+        13 => 114,
+        34 => 34,
+        92 => 92,
+        _ => {
+            let hex = [92u8, 117, 48, 48, digit(c / 16), digit(c % 16)];
+            return append(&mut out, &hex);
+        },
+    };
+    let pair = [92u8, code];
+    append(&mut out, &pair)
+}
+
+pub fn encode(text: &[u8]) -> Option<Vec<u8>> {
+    if !valid(&text) {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let first = append(&mut out, b"\"");
+    if !first {
+        return None;
+    }
+    let mut start = 0usize;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c < 32 || c == 34 || c == 92 {
+            if start > i {
+                return None;
+            }
+            let copied = append(&mut out, &text[start..i]);
+            let escaped = quoted_byte(&mut out, c);
+            if !copied || !escaped {
+                return None;
+            }
+            start = i + 1;
+        }
+    }
+    if start > text.len() {
+        return None;
+    }
+    let tail = append(&mut out, &text[start..text.len()]);
+    let last = append(&mut out, b"\"");
+    if !tail || !last || out.len() < 2 || out.len() - 2 < text.len() {
+        return None;
+    }
+    Some(out)
+}

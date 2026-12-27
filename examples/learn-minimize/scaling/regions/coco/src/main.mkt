@@ -1,0 +1,684 @@
+// Compare the two Makoto policies over five instances of each of the
+// 24 BBOB functions per dimension. The last four groups also have six
+// reference solvers from the independent fixed-budget archive.
+use std::bytes::equal;
+use std::binary64::mul;
+use std::binary64::div;
+use std::float_parse::parse;
+use std::float_parse::ratio;
+use std::decimal::parse_u64;
+use std::csv::field;
+use std::fs::read;
+
+const DIMS: [u64; 11] = [3, 5, 10, 20, 40, 80, 160, 20, 40, 80, 160];
+const CHECKS: [u64; 3] = [64, 256, 1024];
+const CASES: usize = 120;
+const SIZE: usize = 10560;
+const SIGN: u64 = 0x8000000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+const FLOOR: u64 = 0x3e112e0be826d695;
+
+struct Trial {
+    // Offsets for comparing the original f0, best and three hit spellings.
+    bounds: [usize; 10],
+    hits: [u64; 3],
+    gaps: [u64; 3],
+}
+
+fn column(value: &[u8]) -> usize {
+    if equal(&value, b"d") {
+        return 0;
+    }
+    if equal(&value, b"f") {
+        return 1;
+    }
+    if equal(&value, b"instance") {
+        return 2;
+    }
+    if equal(&value, b"solver") {
+        return 3;
+    }
+    if equal(&value, b"f0") {
+        return 4;
+    }
+    if equal(&value, b"best") {
+        return 5;
+    }
+    if equal(&value, b"n50") {
+        return 6;
+    }
+    if equal(&value, b"n90") {
+        return 7;
+    }
+    if equal(&value, b"n99") {
+        return 8;
+    }
+    if equal(&value, b"gap64") {
+        return 9;
+    }
+    if equal(&value, b"gap256") {
+        return 10;
+    }
+    if equal(&value, b"gap1024") {
+        return 11;
+    }
+    if equal(&value, b"version") {
+        return 12;
+    }
+    13
+}
+
+fn solver(value: &[u8], archive: bool) -> Option<usize> {
+    if !archive {
+        if equal(&value, b"previous") {
+            return Some(0usize);
+        }
+        if equal(&value, b"current") {
+            return Some(1usize);
+        }
+        return None;
+    }
+    if equal(&value, b"AMM") {
+        return Some(2usize);
+    }
+    if equal(&value, b"L-SRTDE") {
+        return Some(3usize);
+    }
+    if equal(&value, b"Random") {
+        return Some(4usize);
+    }
+    if equal(&value, b"Subplex") {
+        return Some(5usize);
+    }
+    if equal(&value, b"diag-CMA") {
+        return Some(6usize);
+    }
+    if equal(&value, b"Makoto") {
+        return Some(7usize);
+    }
+    None
+}
+
+struct Header {
+    columns: [usize; 64],
+    count: usize,
+    next: usize,
+}
+
+fn header(data: &[u8], archive: bool) -> Option<Header> {
+    let mut columns = [13usize; 64];
+    let mut seen = [false; 13];
+    let mut pos = 0usize;
+    for i in 0usize..64 {
+        let cell = field(&data, pos)?;
+        if cell.start > cell.end || cell.end > data.len() {
+            return None;
+        }
+        let k = column(&data[cell.start..cell.end]);
+        if k < 13 {
+            if seen[k] {
+                return None;
+            }
+            seen[k] = true;
+        }
+        columns[i] = k;
+        pos = cell.next;
+        if cell.last {
+            for j in 0usize..13 {
+                if !seen[j] && (!archive || j < 9) {
+                    return None;
+                }
+            }
+            return Some(Header { columns: columns, count: i + 1, next: pos });
+        }
+    }
+    None
+}
+
+fn record(data: &[u8], start: usize, header: &Header, cells: &mut [usize; 26]) -> Option<usize> {
+    if header.count == 0 || header.count > 64 {
+        return None;
+    }
+    let mut pos = start;
+    for i in 0usize..header.count {
+        let cell = field(&data, pos)?;
+        if cell.last != (i + 1 == header.count) {
+            return None;
+        }
+        let k = header.columns[i];
+        if k < 13 {
+            cells[2 * k] = cell.start;
+            cells[2 * k + 1] = cell.end;
+        }
+        pos = cell.next;
+    }
+    Some(pos)
+}
+
+fn integer(data: &[u8], cells: &[usize; 26], k: usize) -> Option<u64> {
+    if k >= 13 {
+        return None;
+    }
+    let a = cells[2 * k];
+    let b = cells[2 * k + 1];
+    if a > b || b > data.len() {
+        return None;
+    }
+    if k >= 6 && k <= 8 && a == b {
+        return Some(0u64);
+    }
+    parse_u64(&data[a..b])
+}
+
+// Some checkpoint gaps have more than 36 decimal places. Express the
+// denominator as 5^places times an exact power of two. This keeps both
+// integers within float_parse::ratio's bounds, with a single rounding.
+fn small(data: &[u8]) -> Option<u64> {
+    if data.len() < 4 || data.len() > 128 {
+        return None;
+    }
+    let mut n = 0u128;
+    let mut dot = false;
+    let mut digits = 0usize;
+    let mut i = 0usize;
+    let mut places = 0usize;
+    let limit = 10000000000000000000000000000000000000u128;
+    while i < data.len()
+        invariant places <= i && digits <= i && n < limit
+        decreases data.len() - i
+    {
+        let c = data[i];
+        if c == 69 || c == 101 {
+            break;
+        }
+        if c == 46 && !dot {
+            dot = true;
+        } else {
+            if c < 48 || c > 57 {
+                return None;
+            }
+            n = 10 * n + (c - 48) as u128;
+            if n >= limit {
+                return None;
+            }
+            if dot {
+                places += 1;
+            }
+            digits += 1;
+        }
+        i += 1;
+    }
+    if digits == 0 || i >= data.len() || i + 1 >= data.len() || data[i + 1] != 45 {
+        return None;
+    }
+    let e = parse_u64(&data[i + 2..data.len()])?;
+    if places > 52 || e > 52 {
+        return None;
+    }
+    let p = (places as u64) + e;
+    if p > 52 {
+        return None;
+    }
+    let mut denominator = 1u128;
+    for j in 0usize..p as usize
+        invariant denominator > 0 && denominator < limit
+    {
+        denominator *= 5;
+        if denominator >= limit {
+            return None;
+        }
+    }
+    let value = ratio(n, denominator);
+    mul(value, (1023u64 - p) <<% 52)
+}
+
+fn gap(data: &[u8], cells: &[usize; 26], k: usize) -> Option<u64> {
+    if k >= 13 {
+        return None;
+    }
+    let a = cells[2 * k];
+    let b = cells[2 * k + 1];
+    if a > b || b > data.len() {
+        return None;
+    }
+    let value = match parse(&data[a..b]) {
+        Some(x) => x,
+        None => small(&data[a..b])?,
+    };
+    if value > ONE && value < SIGN {
+        return None;
+    }
+    Some(value)
+}
+
+fn key(d: u64, f: u64, id: u64, archive: bool) -> Option<usize> {
+    if f == 0 || f > 24 {
+        return None;
+    }
+    for block in 0usize..11 {
+        if DIMS[block] == d && (!archive || block >= 7) {
+            let start = if block < 7 { 111u64 } else { 11u64 };
+            if id >= start && id - start < 5 {
+                return Some(block * CASES + ((f - 1) as usize) * 5 + (id - start) as usize);
+            }
+        }
+    }
+    None
+}
+
+fn trial(data: &[u8], cells: &[usize; 26], archive: bool) -> Option<Trial> {
+    if !archive {
+        let a = cells[6];
+        let b = cells[7];
+        if a > b || b > data.len() || !equal(&data[a..b], b"Makoto") {
+            return None;
+        }
+    }
+    let mut bounds = [0usize; 10];
+    let mut hits = [0u64; 3];
+    let mut gaps = [0u64; 3];
+    for i in 0usize..10 {
+        bounds[i] = cells[8 + i];
+    }
+    if bounds[0] == bounds[1] || bounds[2] == bounds[3] {
+        return None;
+    }
+    for i in 0usize..3 {
+        let n = integer(&data, &cells, 6 + i)?;
+        if n > 1024 || (n == 0 && bounds[4 + 2 * i] != bounds[5 + 2 * i]) {
+            return None;
+        }
+        hits[i] = n;
+        if !archive {
+            gaps[i] = gap(&data, &cells, 9 + i)?;
+        }
+    }
+    Some(Trial { bounds: bounds, hits: hits, gaps: gaps })
+}
+
+fn matches(a: &[u8], original: &Trial, b: &[u8], copy: &Trial, full: bool) -> bool {
+    for i in 0usize..5 {
+        if i == 0 || full {
+            let left = original.bounds[2 * i];
+            let right = original.bounds[2 * i + 1];
+            let start = copy.bounds[2 * i];
+            let end = copy.bounds[2 * i + 1];
+            if left > right
+                || right > a.len()
+                || start > end
+                || end > b.len()
+                || !equal(&a[left..right], &b[start..end]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn add_solver(order: &mut [usize; 5], id: usize) {
+    if id >= 2 && id < 7 {
+        for i in 0usize..5 {
+            if order[i] == id {
+                return;
+            }
+            if order[i] == 0 {
+                order[i] = id;
+                return;
+            }
+        }
+    }
+}
+
+fn collect(
+    data: &[u8],
+    source: &[u8],
+    archive: bool,
+    rows: &mut Vec<Trial>,
+    order: &mut [usize; 5],
+) -> Option<usize> {
+    let columns = header(&data, archive)?;
+    let mut pos = columns.next;
+    let mut cells = [0usize; 26];
+    let mut count = 0usize;
+    while pos < data.len()
+        invariant count <= pos
+        decreases data.len() - pos
+    {
+        if data[pos] == 10 || data[pos] == 13 {
+            pos += 1;
+            continue;
+        }
+        let next = record(&data, pos, &columns, &mut cells)?;
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+        let d = integer(&data, &cells, 0)?;
+        let f = integer(&data, &cells, 1)?;
+        let id = integer(&data, &cells, 2)?;
+        let case_id = match key(d, f, id, archive) {
+            Some(k) => k,
+            None => {
+                if archive {
+                    continue;
+                }
+                return None;
+            },
+        };
+        let a = if archive { cells[6] } else { cells[24] };
+        let b = if archive { cells[7] } else { cells[25] };
+        if a > b || b > data.len() {
+            return None;
+        }
+        let s = solver(&data[a..b], archive)?;
+        if case_id >= 1320 || s >= 8 {
+            return None;
+        }
+        let index = case_id * 8 + s;
+        if index >= rows.len() || rows[index].bounds[0] != 0 {
+            return None;
+        }
+        let item = trial(&data, &cells, archive)?;
+        if archive {
+            if case_id * 8 >= rows.len()
+                || !matches(&source, &rows[case_id * 8], &data, &item, s == 7) {
+                return None;
+            }
+            add_solver(&mut order, s);
+        } else {
+            // Either version may arrive first. Pair on the initial cost
+            // when the other version has already been recorded.
+            let other = case_id * 8 + (if s == 0 { 1usize } else { 0usize });
+            if other >= rows.len() {
+                return None;
+            }
+            if rows[other].bounds[0] != 0 && !matches(&data, &rows[other], &data, &item, false) {
+                return None;
+            }
+        }
+        rows[index] = item;
+        count += 1;
+    }
+    Some(count)
+}
+
+// Keep the product's exponent separate so 120 factors do not overflow
+// or underflow. The significand is a positive binary64 in [1, 2).
+struct Product {
+    significand: u64,
+    power: i64,
+}
+
+fn times(product: &Product, factor: u64) -> Option<Product> {
+    if factor < FLOOR
+        || factor > 0x41d0000000000000
+        || product.power < -200000
+        || product.power > 200000 {
+        return None;
+    }
+    let next = mul(product.significand, factor)?;
+    let exponent = ((next >> 52) & 2047) as i64;
+    if exponent == 0 || exponent >= 2047 {
+        return None;
+    }
+    let power = product.power + exponent - 1023;
+    Some(Product { significand: ONE | (next & 0xfffffffffffff), power: power })
+}
+
+// The geometric mean is the 120th root of the product. Compare the
+// product against powers of half-cent boundaries to round just once.
+fn hundredths(value: &Product) -> Option<u64> {
+    let mut lo = 0u64;
+    let mut hi = 100000000000u64;
+    while lo < hi
+        invariant lo <= hi && hi <= 100000000000
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if mid < lo || mid >= hi {
+            return None;
+        }
+        let threshold = ratio((2 * mid + 1) as u128, 200);
+        let mut bound = Product { significand: ONE, power: 0 };
+        for j in 0usize..CASES {
+            bound = times(&bound, threshold)?;
+        }
+        let above = value.power > bound.power
+            || (value.power == bound.power && value.significand > bound.significand);
+        let tie = value.power == bound.power && value.significand == bound.significand;
+        if above || (tie && mid % 2 == 1) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+fn clipped(bits: u64) -> u64 {
+    if bits >= SIGN || bits < FLOOR { FLOOR } else { bits }
+}
+
+fn ordered(bits: u64) -> i128 {
+    if bits >= SIGN { -((bits - SIGN) as i128) } else { bits as i128 }
+}
+
+fn compare(rows: &[Trial], block: usize, t: usize) -> Option<u64>
+    uses io
+{
+    if block >= 11 || t >= 3 {
+        return None;
+    }
+    let mut improved = 0u64;
+    let mut worse = 0u64;
+    let mut product = Product { significand: ONE, power: 0 };
+    for j in 0usize..CASES
+        invariant improved <= j as u64 && worse <= j as u64
+    {
+        let base = (block * CASES + j) * 8;
+        if base + 1 >= rows.len() {
+            return None;
+        }
+        let a = rows[base].gaps[t];
+        let current = rows[base + 1].gaps;
+        let b = current[t];
+        if ordered(b) < ordered(a) {
+            improved += 1;
+        }
+        if ordered(b) > ordered(a) {
+            worse += 1;
+        }
+        let factor = div(clipped(b), clipped(a))?;
+        product = times(&product, factor)?;
+    }
+    let mean = hundredths(&product)?;
+    print_str(" | ");
+    print_uint(CHECKS[t]);
+    print_str(" calls: ");
+    print_uint(improved);
+    print_str(" better, ");
+    print_uint(worse);
+    print_str(" worse, gap ratio ");
+    print_uint(mean / 100);
+    print_str(".");
+    print_uint(mean / 10 % 10);
+    print_uint(mean % 10);
+    Some(mean)
+}
+
+fn label(solver: usize)
+    uses io
+{
+    if solver == 0 {
+        print_str(" previous");
+    } else if solver == 1 {
+        print_str("  current");
+    } else if solver == 2 {
+        print_str("      AMM");
+    } else if solver == 3 {
+        print_str("  L-SRTDE");
+    } else if solver == 4 {
+        print_str("   Random");
+    } else if solver == 5 {
+        print_str("  Subplex");
+    } else {
+        print_str(" diag-CMA");
+    }
+}
+
+fn totals(rows: &[Trial], start: usize, end: usize, solver: usize) -> bool
+    uses io
+{
+    if start > end || end > 11 || solver >= 7 {
+        return false;
+    }
+    label(solver);
+    print_str("  ");
+    for t in 0usize..3 {
+        if t > 0 {
+            print_str("   ");
+        }
+        for j in 0usize..3 {
+            if j > 0 {
+                print_str(" / ");
+            }
+            let mut count = 0u64;
+            for i in start * CASES..end * CASES {
+                if i >= 1320 {
+                    return false;
+                }
+                let index = i * 8 + solver;
+                if index >= rows.len() {
+                    return false;
+                }
+                let n = rows[index].hits[t];
+                if n > 0 && n <= CHECKS[j] {
+                    count = count +% 1;
+                }
+            }
+            if count < 100 {
+                print_str(" ");
+            }
+            if count < 10 {
+                print_str(" ");
+            }
+            print_uint(count);
+        }
+    }
+    println();
+    true
+}
+
+fn report(rows: &[Trial], order: &[usize; 5], start: usize, end: usize) -> Option<usize>
+    uses io
+{
+    if start >= end || end > 11 {
+        return None;
+    }
+    println();
+    print_str("COCO, ");
+    if start == 7 {
+        print_str("archived instances 11-15");
+    } else {
+        print_str("fresh instances 111-115");
+    }
+    print_str(": hits by 64 / 256 / 1024 calls at 50%, 90% and 99%");
+    println();
+    for i in 0usize..7 {
+        if start != 7 && i >= 2 {
+            break;
+        }
+        let solver = if i < 2 { i } else { order[i - 2] };
+        let ok = totals(&rows, start, end, solver);
+        if !ok {
+            return None;
+        }
+    }
+    for block in start..end {
+        let d = DIMS[block];
+        print_str("     ");
+        if d < 100 {
+            print_str(" ");
+        }
+        if d < 10 {
+            print_str(" ");
+        }
+        print_uint(d);
+        print_str("D");
+        for t in 0usize..3 {
+            let mean = compare(&rows, block, t)?;
+            if mean > 100000000000 {
+                return None;
+            }
+        }
+        println();
+    }
+    Some(end)
+}
+
+fn load(index: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let size = os_arg(index, &mut path);
+    if size <= 0 {
+        return None;
+    }
+    match read(&path[0..size as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn run() -> Option<usize>
+    uses io, env, fs, alloc
+{
+    let source = load(1)?;
+    let archive = load(2)?;
+    let mut rows: Vec<Trial> = vec_new();
+    let mut order = [0usize; 5];
+    let room = vec_try_reserve(&mut rows, SIZE);
+    if !room {
+        return None;
+    }
+    for i in 0usize..SIZE
+        invariant capacity(rows) >= SIZE
+    {
+        if rows.len() >= SIZE {
+            return None;
+        }
+        vec_push(&mut rows, Trial { bounds: [0; 10], hits: [0; 3], gaps: [0; 3] });
+    }
+    // Uniqueness plus the exact matrix sizes imply that every required
+    // case has both versions and all six archived policies where needed.
+    let trials = collect(&source, &source, false, &mut rows, &mut order)?;
+    if trials != 2640 {
+        return None;
+    }
+    let baseline = collect(&archive, &source, true, &mut rows, &mut order)?;
+    if baseline != 2880 {
+        return None;
+    }
+    let small = report(&rows, &order, 0, 3)?;
+    let large = report(&rows, &order, small, 7)?;
+    report(&rows, &order, large, 11)
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut extra = [0u8; 1];
+    let more = os_arg(3, &mut extra);
+    if more != -2 {
+        eprint_bytes(b"usage: region_coco PLAIN_COCO_CSV PLAIN_TRIALS_CSV\n");
+        return 2;
+    }
+    let done = run();
+    match done {
+        Some(_) => 0u8,
+        None => {
+            eprint_bytes(b"invalid or incomplete region COCO trials or unmatched archive\n");
+            1u8
+        },
+    }
+}

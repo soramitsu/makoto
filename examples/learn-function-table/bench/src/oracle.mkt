@@ -1,0 +1,139 @@
+use validation::terminal;
+
+// Enumerate the periodic stops independently of the learned modulo test.
+fn periodic_stop(value: u8) -> bool {
+    let mut n = 3usize;
+    while n < 256
+        decreases 256usize - n
+    {
+        if n == value as usize {
+            return true;
+        }
+        n += 7;
+    }
+    false
+}
+
+// Independent closed forms for the repeated output. The table depends on
+// the initial byte. All other variants use a full-width stopping index.
+pub fn length(table: bool, periodic: bool, value: u8, limit: usize) -> usize {
+    if table {
+        if terminal(value) {
+            return 0;
+        }
+        return limit;
+    }
+    if periodic {
+        if periodic_stop(value) {
+            return 0;
+        }
+        let deadline = 257usize + (value as usize) * 2;
+        return if deadline < limit { deadline } else { limit };
+    }
+    if value == 0 {
+        return 0;
+    }
+    let stop = (value as usize) + 257;
+    if stop < limit { stop } else { limit }
+}
+
+fn repeated(data: &[u8], value: u8, count: usize) -> bool {
+    if data.len() != count {
+        return false;
+    }
+    for i in 0usize..data.len() {
+        if data[i] != value {
+            return false;
+        }
+    }
+    true
+}
+
+fn compare(x: &[u8], src: &[u32], dst: &[u32], steps: usize, value: u8, count: usize) -> bool
+    uses alloc
+{
+    let teacher = flow::incoming(&x, &src, &dst, steps);
+    let fitted = flow::amounts(&x, &src, &dst, steps);
+    repeated(&teacher, value, count) && repeated(&fitted, value, count)
+}
+
+// Try every pair of sender bytes. Alternate between both messages going to
+// the same vertex and one going to each vertex. Clip only after summing.
+fn pairs(table: bool, periodic: bool, senders: usize) -> bool
+    uses alloc
+    requires senders == 256
+{
+    let steps = if table { 5usize } else if periodic { 768usize } else { 520usize };
+    let src = [0u32, 1];
+    for a in 0usize..senders {
+        for b in 0usize..senders {
+            let x = [a as u8, b as u8];
+            let dst = [0u32, (b % 2) as u32];
+            let total = a + b;
+            let value = if total > 255 { 255u8 } else { total as u8 };
+            let expected = length(table, periodic, value, steps);
+            let checked = compare(&x, &src, &dst, steps, value, expected);
+            if !checked {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn boundaries(table: bool, periodic: bool) -> bool
+    uses alloc
+{
+    let edge = [0u32];
+    let limits = [0usize, 1, 2, 3, 255, 256, 257];
+    let immediate = [0usize, 1, 257];
+    for n in 0usize..256 {
+        let value = n as u8;
+        let x = [value];
+        // Check every byte at seven budgets for the table, or just before,
+        // at and just after the threshold for a duration.
+        let count = if table { 7usize } else { 3usize };
+        for k in 0usize..count {
+            let steps = if table {
+                limits[k]
+            } else if periodic {
+                if periodic_stop(value) { immediate[k] } else { 2 * n + 256 + k }
+            } else {
+                n + 256 + k
+            };
+            let expected = length(table, periodic, value, steps);
+            let checked = compare(&x, &edge, &edge, steps, value, expected);
+            if !checked {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn fallback() -> bool
+    uses alloc
+{
+    let x = [5u8; 4097];
+    let zero = [0u32; 4097];
+    let one = [1u32];
+    let clip = [255u8];
+    let dst = [0u32, 1];
+    // Empty graph, invalid source and destination, unequal edge arrays,
+    // both size limits and a bad endpoint after a saturated contribution.
+    compare(&x[0..0], &zero[0..0], &zero[0..0], 7, 0, 0)
+        && compare(&x[0..1], &one, &zero[0..1], 7, 0, 0)
+        && compare(&x[0..1], &zero[0..1], &one, 7, 0, 0)
+        && compare(&x[0..1], &zero[0..1], &zero[0..0], 7, 0, 0)
+        && compare(&x[0..1], &zero[0..0], &zero[0..1], 7, 0, 0)
+        && compare(&x, &zero[0..0], &zero[0..0], 7, 0, 0)
+        && compare(&x[0..1], &zero, &zero, 7, 0, 0)
+        && compare(&clip, &zero[0..2], &dst, 7, 0, 0)
+}
+
+pub fn check(table: bool, periodic: bool, senders: usize) -> bool {
+    if senders != 256 || (periodic && table) {
+        return false;
+    }
+    pairs(table, periodic, senders) && boundaries(table, periodic) && fallback()
+}

@@ -13,7 +13,7 @@
 | Find a loop invariant | [Discover a loop invariant](#discover-a-loop-invariant) |
 | Prove that two functions agree | [Compare existing functions](#compare-existing-functions), [prove equivalence](#prove-equivalence-to-a-teacher) |
 | Understand the report | [What is measured and what is proved](#what-is-measured-and-what-is-proved), [selection report](#read-the-selection-report) |
-| Compare learning algorithms | [Expression ranking](learn-ranking.md), [boosted trees](learn-boosted.md), [sequence folds and error-bounded trees](learn-ordered-trees.md), [research survey](learn-algorithms.md) |
+| Compare learning algorithms | [Adaptive search and counterexamples](learn-adaptive.md), [expression ranking](learn-ranking.md), [boosted trees](learn-boosted.md), [sequence folds and error-bounded trees](learn-ordered-trees.md), [research survey](learn-algorithms.md) |
 
 To find an input with a sufficiently low measured output, use
 [`kamotsu learn --minimize`](../examples/learn-minimize/README.md).
@@ -413,54 +413,69 @@ or allocation retries.
 ## Run the native benchmarks
 
 With the same shell variables as above, run the suites one at a time.
-Each driver checks the functions before timing them. Reports include
-the fit or comparison and raw timing pairs.
+The [shared Makoto tools](../tools/bench/src/main.mkt) check model selection
+and summarize the paired samples. The workloads and reference answers run
+in Makoto. The launchers use a POSIX shell, jq, Clang and the tools built
+from this checkout. Suites with vectorized or specialized calling conventions
+link C batch loops to the generated library. The graph stopping suites
+[link the fitted package directly](../examples/learn-function-table/bench/src/main.mkt).
+The timing reports include raw pairs for independent checks. The
+[classifier checks](../examples/learn-geometry/bench/run.sh) exercise the
+public C interface and directly linked functions on every byte pair.
+See the [driver guide](../tools/bench/README.md) for the fixture checks and
+the dependencies of the separate scaling and release suites.
 
 ```sh
 for suite in learn learn-general learn-graph learn-features learn-deep-graph learn-deep-features learn-hidden learn-outputs learn-variable-graph learn-fold learn-hidden-fold learn-tree-outputs learn-sequence-switch learn-length-graph learn-length-tree learn-sequence-graph learn-sequence-tree learn-stream-graph learn-stream-tree learn-stream-count learn-stop-graph learn-stop-tree learn-predicate-graph learn-predicate-tree learn-custom-stop learn-fusion learn-function-graph learn-function-tree learn-function-table learn-nested-fusion learn-allocations learn-generalize-graph learn-generalize-tree learn-dependent-fusion; do
-    python3 -B "examples/$suite/benchmark.py" \
+    "examples/$suite/benchmark.sh" \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite.json" || break
 done
 for suite in learn-length-graph learn-length-tree learn-sequence-graph learn-sequence-tree learn-stream-graph learn-stream-tree learn-stop-graph learn-stop-tree learn-custom-stop learn-function-graph learn-function-tree learn-generalize-graph learn-generalize-tree; do
-    python3 -B "examples/$suite/benchmark.py" --all-inputs \
+    "examples/$suite/benchmark.sh" --all-inputs \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite-all.json" || break
 done
 for suite in learn-predicate-graph learn-predicate-tree learn-fusion; do
-    python3 -B "examples/$suite/benchmark.py" --all-success \
+    "examples/$suite/benchmark.sh" --all-success \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite-success.json" || break
 done
-python3 -B examples/learn-fusion/benchmark.py --finite \
+examples/learn-fusion/benchmark.sh --finite \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/learn-fusion-finite.json"
-python3 -B examples/learn-predicate-tree/benchmark.py --stop-predicate \
+examples/learn-predicate-tree/benchmark.sh --stop-predicate \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/tree-function.json"
-python3 -B examples/learn-predicate-tree/benchmark.py --stop-predicate --all-success \
+examples/learn-predicate-tree/benchmark.sh --stop-predicate --all-success \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/tree-function-success.json"
 for suite in learn-function-graph learn-function-tree learn-nested-fusion learn-dependent-fusion; do
-    python3 -B "examples/$suite/benchmark.py" --failures \
+    "examples/$suite/benchmark.sh" --failures \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite-failures.json" || break
 done
-python3 -B examples/learn-nested-fusion/benchmark.py --perfect --failures \
+for mode in perfect reserve-only; do
+    examples/learn-nested-fusion/benchmark.sh "--$mode" \
+        --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+        --report "$out/learn-nested-fusion-$mode.json" || break
+done
+examples/learn-nested-fusion/benchmark.sh --perfect --failures \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/perfect-failures.json"
-python3 -B examples/learn-generalize-tree/benchmark.py --isolate-fold \
+examples/learn-generalize-tree/benchmark.sh --isolate-fold \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/isolated-fold.json"
-python3 -B examples/learn-dependent-fusion/benchmark.py --flat \
+examples/learn-dependent-fusion/benchmark.sh --flat \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/flat.json"
-python3 -B examples/learn-dependent-fusion/benchmark.py --flat --failures \
+examples/learn-dependent-fusion/benchmark.sh --flat --failures \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/flat-failures.json"
-for suite in learn-shapes learn-relay; do
-    python3 -B "examples/$suite/benchmark.py" \
-        --kamotsu "$tools/kamotsu" --report "$out/$suite.json" || break
+for suite in learn-shapes learn-relay learn-geometry learn-conic learn-radial; do
+    "examples/$suite/benchmark.sh" \
+        --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+        --report "$out/$suite.json" || break
 done
 ```
 
@@ -629,7 +644,7 @@ the generated code against the declared contract.
 
 Use `--induce --samples N --max-error 0` with the unsigned wide record
 layout below. This mode excludes architecture and optimization flags, the
-other discovery modes, native timing, probes and structured options. It
+other discovery modes, native timing, radial probes and structured options. It
 uses the checked teacher to label N complete records and up to 65,536
 additional queries, which may include repeats and the all-zero record.
 Every call must succeed.
@@ -638,6 +653,8 @@ The [learner](../crates/makoto-learn/src/induction.rs) first isolates
 fields with an observed effect by changing groups of fields in complete
 records. Its inputs are anonymous numbers, widths, whole answers and a
 teacher callback. Field paths are resolved when emitting the result.
+Only `--counterexamples guided` lets the probe generator inspect the
+checked teacher to choose further queries.
 It treats each scalar as a single value, with no digit expansion, learned
 coefficients or separate predictors for individual output positions.
 
@@ -652,15 +669,17 @@ answers. On a mismatch, add that witness and rebuild the classes. This
 allows previously indistinguishable expressions to separate.
 
 Add `--ranking learned` to prioritize operators used in previously solved
-tasks. Use `--ranking size` for the original order. Both options require
-`--induce`. For example, to learn absolute difference from channel readings,
+tasks. Use `--ranking size` for the original order, or `--ranking adaptive`
+to compare the two orders during fitting. All require `--induce`.
+For example, to learn absolute difference from channel readings,
 run the following from the repository root.
 
 ```sh
 out="$(mktemp -d)"
 kamotsu --package examples/learn-general learn \
   --item contrast::distance --as contrast::preview \
-  --induce --ranking learned --samples 128 --max-error 0 --out "$out/fit"
+  --induce --ranking adaptive --counterexamples auto \
+  --samples 128 --max-error 0 --out "$out/fit"
 ```
 
 The [cost model](../crates/makoto-learn/src/induction/costs.rs) learns
@@ -671,19 +690,265 @@ Checked operations and comparisons remain available. In the
 [benchmark](learn-ranking.md), guarded expressions such as the example
 above generally required less work with size ordering.
 
-Both orders have 16,777,216 units of search work across all rounds.
+All three policies have 16,777,216 units of search work across all rounds.
 Learned ranking reserves one quarter for a retry. If the first search
 runs out of work or class storage, it discards the current classes and
 continues in size order from the same witnesses with all remaining work.
 The observations and teacher answers are reused.
 
+The [adaptive scheduler](../crates/makoto-learn/src/induction/schedule.rs)
+tries learned ranking for up to 65,536 work units or one eighth of the
+remaining budget, whichever is smaller. If needed, it tries size order
+with the same allowance. Each order keeps its own separating witnesses.
+If neither trial finishes, the order whose best candidate matched more
+of the first 256 observations gets the remaining work. Ties favor less
+work to reach that score, then more completed refinements, then less work
+to finish those refinements, then size order. A restarted round consumes
+work again. Both trials share the same answers.
+
+When both trials stall, adaptive search also looks up matching operands
+for a final wrapping sum, wrapping difference or XOR. For instance, if
+the result must be `t` and a term produces `x`, the other operand of a
+wrapping sum must produce `t -% x` on every current witness. The lookup
+uses the result type and all those values. Each lookup costs one work
+unit per witness. A match goes through ordinary instruction evaluation
+and checking against all observations. Fixed rankings keep their original
+traversals.
+
+### Ask the teacher for counterexamples
+
+The default is `--counterexamples off`. Turn it on independently of the
+ranking to look for exceptions after a candidate fits the supplied
+observations and interventions.
+
+| Mode | Additional inputs tested |
+| --- | --- |
+| `auto` | Exhaustive up to 16 flattened input bits. On wider records try boundaries, related fields and a grid of small values |
+| `opaque` | Exhaustive up to 16 bits. On wider records add shifts, samples across the word range, structured pairs and follow-up probes before the small-value grid |
+| `bit` | As for `opaque`, with an extra search for changes in one boolean returned on selected probes |
+| `feedback` | As for `opaque`, with bisection using runtime integer comparison orderings before broad exploration |
+| `guided` | As for `auto`, with an extra pass over comparison values from the checked teacher before the small-value grid |
+| `exhaustive` | All inputs up to 16 bits. Wider layouts are rejected |
+| `boundary` | Up to 4,096 generated records including extrema, pairs of word boundaries, powers of two, shift counts and neighbors of training rows |
+
+The [checker](../crates/makoto-learn/src/induction/counterexamples.rs)
+reuses answers for duplicate rows, including training rows. Absent
+optional payloads use zero padding. Interventions and probes together
+can make at most 65,536 new teacher calls by default. The `opaque`, `bit`
+and `feedback` modes can raise this limit explicitly. All modes cache at most 16,777,216
+additional scalar coordinates. The boundary generator can produce fewer distinct
+rows than its limit. Use `boundary` to keep costs low on large domains.
+
+On wider records `auto` follows the boundary pass with up to 1,024
+records relating one field to another. It tries copies, neighbors,
+complements, wrapping negation, a low-bit flip and shifts by powers of
+two. When a shift exposes a mismatch, adaptive search can reuse that
+distance as a u32 literal after both trials stall.
+
+If those probes all agree, `auto` spends the remaining query allowance
+on a complete grid starting at zero. Each word ranges from zero to
+`grid_side - 1` and each boolean takes both values. The largest side that
+fits the remaining budget is used, capped at 256 if a byte is present.
+The learner skips the grid if even two values per field would exceed
+the budget. This can cost close to 65,536 calls on an ordinary pair of
+words. A single exceptional pair outside the grid can still escape.
+
+Use `--induce --ranking adaptive --counterexamples opaque` when you can
+query a teacher but cannot inspect its implementation. The Rust API
+accepts `Counterexamples::Opaque` with `induction::learn_checked` and a
+callback. Neither path uses teacher code to choose inputs. Prefer
+`auto` if rare exceptions are concentrated at pairs of small integers.
+
+After the same boundary and relationship checks, the
+[black-box generator](../crates/makoto-learn/src/induction/explore.rs)
+tries other shift counts in both directions, takes one sample in each
+of 4,096 equal bins per wide field, then pairs values near the word
+maximum and powers of two. When a pair sweep finds a discrepancy,
+it continues within that family to find other exceptions. It stops
+after five hits or when that sweep ends. Shift and stratified probes
+still stop for follow-up at the first hit. Exploration is capped at
+46,000 proposals. For two words wider than a byte, exploration initially
+reserves two fifths of the remaining calls for small inputs. A pair hit
+releases that reserve for the current sweep, still within the cap, since
+the small-value grid only runs if all probes agree. High powers come
+first, so an isolated low-power pair can remain outside the initial sweep.
+
+Two independent options for `--induce --counterexamples opaque` address
+different kinds of missed inputs.
+
+* `--probe-limit 131072` raises the total allowance for interventions
+  and probes. The accepted range is 65,536 through 131,072. A larger
+  allowance can cover the full byte-pair grid on two wide fields after
+  broad probes. Check `grid_side` for the actual extent. Expression
+  search still uses the same work limit.
+* `--probe-values ids.json` supplies an unlabelled list of possible
+  field values. For example, a deployment might have a list of valid
+  account IDs but no record of which pair triggered an exception.
+  Use a JSON array such as `[7000123, 9500017, 4000000001]` with 1–64
+  distinct unsigned 64-bit integers in at most 4 KiB. The numbers are
+  independent values, with no field assignments, input rows or outputs.
+  Keep validation and test data out of this list.
+
+When the initial boundary and relationship checks find at most four
+disagreements, the learner crosses compatible values in file order
+on layouts with at most six fields. It adds zero when an axis has room and tries both values for a
+boolean. It tests up to 4,096 combinations before broad exploration.
+Each answer comes from the teacher or the shared cache. A two-word
+layout can test all 64 × 64 combinations. For more fields the product
+can be truncated. Neighborhood checks also count toward the call limit.
+An irrelevant list can reduce small-value coverage at a fixed limit.
+
+Use `induction::learn_opaque` in Rust to set the optional values and
+limit together. Pass `&[]` for the values to use only teacher responses.
+A hidden exception at a single arbitrary pair has no observable effect
+until that pair is queried. The list helps only if its contents supply
+useful information.
+
+Use `--induce --ranking adaptive --counterexamples bit` when the teacher
+can return one extra boolean on request. For the first 32 executed
+integer `==` and `!=` tests, count how often the left operand was less
+than the right. Return true for an odd count, false for an even count
+or no tests. The CLI computes this [parity bit](../crates/makoto-learn/src/induction/bit.rs)
+inside the teacher callback. The learner receives no operands, comparison
+positions or trace length. It rejects `--probe-values`. Repeated queries
+can still reveal hidden constants.
+
+The learner varies one field at a time and bisects intervals where the bit
+changes. It tries both sides of a transition when probing the next field
+so it can reach a second test behind a short-circuit guard. Two changes
+can cancel between samples. If the initial 128-way sweeps show no
+changes, the learner adds midpoints on each word of at least 16 bits.
+It reuses earlier answers and doubles the resolution up to 2,048 ways
+while all fields look flat and the budget permits.
+
+If that field still shows exactly two changes at 2,048 ways on the
+initial record, the learner looks for another pair. It samples between
+matching bits. One opposite bit is enough to start two more bisections.
+When the first sweep showed changes, the learner tries one point in
+each such interval, alternating between three quarters and one quarter
+of the way across. This keeps the search short when the teacher has
+only two exceptions.
+
+When the first sweep looked flat, a pair has already cancelled between
+samples. The learner tries up to 15 points per interval on one active
+field. It subdivides into eighths, bisects the two outer eighths and
+also probes at sevenths. The latter can expose changes missed by
+repeated halving.
+
+The search reserves up to 4,096 attempts for ordinary sweeps, bisection
+and follow-up. It allows up to 2,048 extra attempts on the short path.
+After cancellation the last flat retries and the finer search share
+up to 30,720 extra attempts. All draw from the same teacher call limit.
+The search supports up to six non-boolean fields and can still miss
+closely spaced changes. Only
+disagreements in the ordinary labels can trigger corrections.
+See the [query cost and cancellation results](learn-adaptive.md#staggered-probes-for-hidden-pairs).
+
+In Rust, `induction::learn_with_bit` calls the teacher with the input row
+and a boolean request flag. Return `Ok((label, Some(bit)))` when asked
+and `Ok((label, None))` otherwise. The learner rejects a missing or
+unsolicited bit. Use `induction::comparison_bit` to reduce a sequence
+of orderings on the teacher side. Training, interventions, ordinary probes
+and neighbor checks need only labels. A cached row is never queried again
+to obtain a bit.
+
+Use `--induce --ranking adaptive --counterexamples feedback` if the
+teacher can report comparison orderings. This is a stronger interface
+than a label-only callback. The [interpreter](../crates/makoto-interp/src/lib.rs)
+returns the result plus the left-to-right ordering (less, equal or
+greater) at the first 32 executed `==` or `!=` tests on machine integers
+up to 64 bits. The learner receives no operands, field names, comparison
+locations, teacher source or candidate values. Repeated queries can
+reveal guard constants, so enable this only when that disclosure is
+acceptable. The CLI rejects `--probe-values` in this mode.
+
+The [search](../crates/makoto-learn/src/induction/feedback.rs) sweeps
+one word at a time. When corresponding comparisons at opposite ends
+of a field have different orderings, it bisects the field to seek
+equality. Holding a match fixed can expose the next comparison behind
+a short-circuit guard. It keeps up to 32 starting records and tries up
+to 4,096 probes, including repeats, on layouts of up to six words
+without boolean fields. A match on one field can expose several
+different guards on another. If an earlier equality changes at a
+midpoint, the learner tries adjacent inputs before discarding either
+half of the search interval.
+
+Comparison search continues past a boundary hit or a newly discovered
+exception while there are at most four distinct disagreements. A fifth
+ends the pass. If all predictions agree, ordinary opaque exploration
+continues with the remaining allowance. See the [multiple-exception
+benchmark](learn-adaptive.md#multiple-isolated-exceptions).
+
+In Rust, `induction::learn_with_feedback` accepts a callback returning
+`Result<(u64, Vec<std::cmp::Ordering>), String>`. The same input is
+queried at most once. Cached training rows have labels alone. Trace
+positions follow execution order and can refer to different comparisons
+when control flow changes. Missing observations, nonmonotone operands
+or comparisons outside the recorded prefix can hide a guard. The
+[benchmark](learn-adaptive.md#runtime-comparison-feedback) compares
+the two interfaces on identical cases.
+
+On a disagreement the learner can try a
+[conditional expression](../crates/makoto-learn/src/induction/opaque.rs)
+for up to six fields without boolean axes. It varies the other inputs
+and bisects both sides of a hit to locate a constant answer on a single
+field's interval. It checks both edges, the middle and the immediately
+adjacent values in up to eight contexts. A shift hit prompts more
+queries with fresh source values. A conditional copy or constant guarded
+by a shift comparison needs at least three distinct source values.
+These proposals must agree with every cached observation. They can
+change predictions on unseen inputs. Neither the probes nor the
+bisection establish that a range is free of holes.
+
+Use `--induce --ranking adaptive --counterexamples guided` for a Makoto
+teacher with branches that compare inputs against large constants.
+For instance, if the teacher compares one field to 4,000,000,001 and a
+second field to 800,000,003, the learner tries those values on compatible
+axes, including both orders. The teacher supplies the actual result of
+each query. The expression search has no access to its implementation.
+
+When the boundary and relationship passes find at most four distinct
+disagreements, the [comparison collector](../crates/makoto-learn/src/induction/comparisons.rs)
+reads at most 32 distinct unsigned values from executable comparisons
+and integer match patterns. It can follow immutable local constants,
+simple constant arithmetic and casts. It stays within the selected
+function and skips contracts and examples. Its limits are 4,096
+statements and switch arms combined and 64 levels of nesting.
+
+On layouts with at most six fields, guidance tries up to 4,096 combinations
+of those values and zero, respecting the shared query cap. If it sees no
+disagreement, the small-value grid uses the remaining budget. Indirect
+conditions, comparisons in callees and opaque teachers can still hide
+exceptions. The Rust entry point
+`induction::learn_checked_with_core` requires the checked program and
+teacher ID for `Counterexamples::Guided`.
+
+If no correction fits, the learner reopens all fields and fits the combined
+observations using the remaining work. For up to four exceptional rows
+it can instead emit equality guards for complete records and recheck
+every known prediction. This applies after complete coverage of an
+8–16 bit layout. On a wider layout every immediate neighbor, including
+diagonals, must agree and the layout must have no boolean axes. The
+small-value grid checks this for interior points. Guided, opaque and
+feedback probes can check the in-range neighbors of up to four distinct
+disagreements, including earlier boundary hits. New mismatches during
+these checks prevent a partial repair. If the checks run out of queries,
+the learner must refit or fail. A full-record equality guard changes only the
+observed record.
+See the [counterexample benchmark](learn-adaptive.md) for examples and
+teacher costs.
+
 The search uses the executable unary and binary operators declared in
 Makoto Core where their types allow, integer casts between observed word
-types and the required u32 shift count type, conditionals, field reads and the literals zero and one. A constant
-function can use its observed result directly. The interpreter supplies
+types and the required u32 shift count type, conditionals, field reads
+and the literals zero and one. A constant function can use its observed
+result directly. A guarded correction can use the exceptional input
+coordinates and result as literals. The interpreter supplies
 the word operations. For example, a checked sum and a wrapping sum agree
 until an overflow reveals the distinction. An untaken branch can contain
 a fault without affecting the result.
+
+### Reading an induction report
 
 The `program` in `learn.json` lists instructions in evaluation order.
 Each `args` entry indexes an earlier instruction. The last instruction
@@ -692,10 +957,37 @@ examined, distinct classes and selected instruction count per completed
 round. Under `model`, `ranking` names the requested order and
 `cost_table_digest` identifies the learned table by SHA-256 or is null for
 size ordering. The `search` counters include unsuccessful attempts.
-`rounds` counts all attempts, `fallbacks` counts switches to size order,
+`rounds` counts all attempts, `fallbacks` counts retries on exhaustion,
 and `peak_classes` is the most representatives retained in any one attempt.
+Adaptive reports split work into `size_work` and `learned_work` and record
+the final order in `selected`. The refinement array describes only the
+winning search in the last fit. Adaptive trials that lost are included
+only in the aggregate counters. With probes enabled, `counterexamples`
+reports distinct records checked, new probe queries, mismatches found,
+exhaustive coverage, individual corrections and refits. A completed
+small-value grid adds `grid_side` while `exhaustive` stays false on the
+larger domain. Exhaustive coverage describes the fitted expression on
+the entire input domain. Guided reports also give the number of distinct
+comparison values in `guidance_values`. The `guided_queries` and
+`guided_found` counters are the shares of `queries` and `found` attributable
+to the comparison pass and its neighborhood checks. The `opaque`, `bit`
+and `feedback` reports give `opaque_queries` and `opaque_found` for new calls
+during exploration and follow-up, excluding the shared initial passes and the small-value grid.
+`range_guards` and `shift_guards` count accepted conditional expressions
+separately from the full-record `corrections`. A raised allowance adds
+`query_limit`. With a vocabulary, `probe_values` gives its length and
+`probe_values_digest` hashes the ordered little-endian u64 values with
+SHA-256. The `value_queries` and `value_found` counters cover only new
+calls during the product and neighborhood checks. Those calls are
+included in the totals and excluded from `opaque_queries`.
+In `bit` and `feedback` modes, `feedback_queries` and `feedback_found` count
+new calls and disagreements during comparison search only. In `bit` mode,
+`feedback_bits` counts the extra booleans received and equals
+`feedback_queries`. In `feedback` mode, all new calls can return orderings,
+including those made before the comparison pass.
 `observations` includes `training_rows` and `additional_queries`.
-The random and boundary panels are used only after fitting. The emitted
+The random and boundary validation streams run only after fitting.
+Their inputs may overlap the probes, particularly after enumeration. The emitted
 function still has to pass proof replay against its sealed contract.
 
 The prior here is a short, typed, loop-free expression in this language.
@@ -1193,7 +1485,7 @@ result on the full contract domain, including deeper nodes or longer inputs.
 For some graph scores the generator can combine degree and neighbor sums
 in one accumulator. In native mode the guarded version competes with these
 variants. See `attempts[].optimization` and the
-[comparison driver](../examples/learn-shapes/benchmark.py).
+[comparison driver](../examples/learn-shapes/benchmark.sh).
 
 ### Learn an order-sensitive fold
 

@@ -2666,7 +2666,10 @@ millisecond values through `i64::MAX` and `random_hex` uses lowercase byte pairs
 An exhausted world or Core conformance error returns status 3 and stops comparison.
 With `kamotsu test --native --world FILE`, each checked native case starts
 with the same data and fresh cursors as its interpreter run. Wall clock
-milliseconds and seconds share one sequence. An invalid random-byte request
+milliseconds and seconds share one sequence. Both `os_steady_ms()` and
+`os_steady_ns()` consume one entry from `steady_ms`. The latter multiplies
+the entry by 1,000,000 and returns −34 if the result exceeds `i64::MAX`.
+An invalid random-byte request
 leaves the cursor unchanged. A native over-read fails the comparison.
 The native scheduler still controls task order. For a supplied world,
 the scheduler clock starts at zero and advances to the latest steady

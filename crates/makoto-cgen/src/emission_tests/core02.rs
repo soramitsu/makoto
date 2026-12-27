@@ -294,7 +294,7 @@ fn world_waits_advance_only_on_expiry() {
     crate::TestWorld {
         env: &Default::default(),
         args: &[],
-        steady_ms: &[1000, 5],
+        steady_ms: &[1000, 5, 1_500, i64::MAX as u64],
         unix_ms: &[],
         random: &[],
     }
@@ -318,6 +318,7 @@ int main(void) {
     status = -mk_world_etimedout;
     if (!mk_test_rt_park(1200) || observed != 5080) return 8;
     if (!mk_test_rt_park(1200) || observed != 0) return 9;
+    if (mk_test_os_steady_ns() != 1500000000 || mk_test_os_steady_ns() != -34) return 10;
     return 0;
 }
 "#);

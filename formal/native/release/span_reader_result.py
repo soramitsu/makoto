@@ -17,7 +17,7 @@ from norito import sha, write_json
 from release import string_results
 from release.acyclic_progress import compile_module
 from release.container_collections import ReleaseState
-from release.string_signed import clauses
+from release.composition_source import signed_clauses
 from span_calls import bind
 from utf8 import Routine, VerificationError
 
@@ -96,7 +96,7 @@ def signed_controls(core,render):
         require(arms[1]['pattern']=='None' and set(arms[1]['body']['kind'])=={'Not'},
                 'different signed reader rejection')
         arms[1]['body']=arms[1]['body']['kind']['Not']
-    source=render(mutated,span_readers=True).replace('SpanReadSigned','SpanReadMutant')
+    source=render(mutated, 'spans').replace('SpanReadSigned','SpanReadMutant')
     source=source.replace('import Utf8Pack','import SpanRead')
     return source+'''
 namespace Norito.Release.SpanReadControls
@@ -133,10 +133,10 @@ def run(public_file,span_file,stage):
     entries,rows,controls=observe_entries(image,core)
     paths=[stage,nested,nested/'fixed',writer,utf,utf/'full-word',PIN/'.lake/build/lib/lean',utf/'block',utf/'block/words']
     modules={}
-    modules['SpanReadSigned']=compile_module(stage,'SpanReadSigned',clauses(core,span_readers=True),paths)
+    modules['SpanReadSigned']=compile_module(stage,'SpanReadSigned',signed_clauses(core, 'spans'),paths)
     text=(HERE/'span_reader_result.lean.inc').read_text().replace('OBSERVED_ROWS',str(rows))
     modules['SpanRead']=compile_module(stage,'SpanRead',text,paths)
-    modules['SpanReadControls']=compile_module(stage,'SpanReadControls',signed_controls(core,clauses),paths)
+    modules['SpanReadControls']=compile_module(stage,'SpanReadControls',signed_controls(core,signed_clauses),paths)
     compiled=objects(stage,paths)
     return dict(compiled_modules=compiled, signed=dependency['signed'],image_sha256=sha(image.data),prefix_receipt_sha256=sha((nested/'string-results.json').read_bytes()),
                 theorem='Norito.Release.SpanRead.verified',entries=entries,proof_directory=stage.name,

@@ -27,7 +27,7 @@ do
 done
 gzip -dc ranges/trials.csv.gz | cmp - "$work/ranges-previous.csv"
 gzip -dc regions/ranges.csv.gz | cmp - "$work/ranges-current.csv"
-python3 -S landscapes.py --previous "$work/landscapes-previous.csv" \
+./landscapes.sh --previous "$work/landscapes-previous.csv" \
     --current "$work/landscapes-current.csv" --prefixes "$work/prefixes.csv" \
     --summary "$work/summary.csv" --losses "$work/losses.csv"
 for file in landscapes-previous landscapes
@@ -38,16 +38,16 @@ do
 done
 gzip -dc regions/prefixes.csv.gz | cmp - "$work/prefixes.csv"
 
-python paired.py --previous "$work/previous" --out "$work/small.csv" \
+./paired.sh --previous "$work/previous" --out "$work/small.csv" \
     --dimensions 3 5 10 --instances 111 112 113 114 115
 for instances in "111 112 113 114 115" "11 12 13 14 15"
 do
     # shellcheck disable=SC2086
-    python paired.py --previous "$work/previous" --out "$work/large-${instances%% *}.csv" \
+    ./paired.sh --previous "$work/previous" --out "$work/large-${instances%% *}.csv" \
         --dimensions 20 40 80 160 --instances $instances
 done
 awk 'NR == 1 || FNR > 1' "$work/small.csv" "$work/large-111.csv" "$work/large-11.csv" > "$work/coco.csv"
-python overhead.py --previous "$work/previous" --check-inputs --movable 288
+./overhead.sh --previous "$work/previous" --check-inputs --movable 288
 
 # Alternate which version goes first in each round.
 printf 'round,version,set,family,space,axes,instance,calls,ns\n' > "$work/searches.csv"
@@ -70,5 +70,5 @@ do
 done
 rustc --edition=2021 -O "$work/timing/timing.rs" -o "$work/timing/timing"
 "$work/timing/timing" 21 > "$work/overhead.csv"
-python3 -S regions.py --ranges "$work/ranges-current.csv" --coco "$work/coco.csv" \
+./regions.sh --ranges "$work/ranges-current.csv" --coco "$work/coco.csv" \
     --searches "$work/searches.csv" --overhead "$work/overhead.csv"

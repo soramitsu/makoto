@@ -1,0 +1,544 @@
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+
+fn has(json: &[u8], object: usize, key: &[u8], expected: &[u8]) -> bool {
+    is_value(&json, field(&json, object, &key), &expected)
+}
+
+// The reference counts below are tied to these exact training fixtures.
+// Keep held-out and training results separate even for all-input proofs.
+fn training(json: &[u8], model: usize, check: usize, kind: u8) -> bool {
+    if kind == FOLD {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:b6f92e1d329e30cee39b4ebfa236cf3f7610fb60eae86948de7e63ce6c01b556\"",
+        )
+            && has(&json, check, b"exact", b"32")
+            && has(&json, model, b"training_nodes", b"108");
+    }
+    if kind <= BOTH {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:682803b1709be8d10237e0adf79e71a6ad6cbe9bff7e5ec6cd4712ed05b038a0\"",
+        )
+            && has(&json, check, b"exact", b"40")
+            && has(&json, model, b"training_nodes", b"146");
+    }
+    if kind == LENGTH {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:b9ab24acdcff603dee2d6ad70e715765acdc7bf4d9bc1c2132d442f15ce8fa88\"",
+        )
+            && has(&json, check, b"exact", b"16")
+            && has(&json, check, b"exact_lengths", b"16")
+            && has(&json, check, b"exact_coordinates", b"96")
+            && has(&json, check, b"empty_outputs", b"3")
+            && has(&json, model, b"training_nodes", b"38");
+    }
+    if kind == SEQUENCE {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:b7f169fbb3abaaf84c0ca46c06ffb347e3f92acdc12a9287f47d492b43a0cf9f\"",
+        )
+            && has(&json, check, b"exact", b"16")
+            && has(&json, check, b"exact_lengths", b"16")
+            && has(&json, check, b"exact_coordinates", b"1518")
+            && has(&json, check, b"empty_outputs", b"1")
+            && has(&json, model, b"training_nodes", b"38");
+    }
+    if kind == STREAM {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:40679d8f594ae0f7789549f001cb929400ebff8cbc3f1859c7dca1a9e087c04d\"",
+        )
+            && has(&json, check, b"exact", b"16")
+            && has(&json, check, b"exact_lengths", b"16")
+            && has(&json, check, b"exact_coordinates", b"3718")
+            && has(&json, check, b"empty_outputs", b"1")
+            && has(&json, model, b"training_nodes", b"38");
+    }
+    if kind == STOP {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:5bcb297c6c29d293b3329aa732776ab859746cdd32b8092f99163bc1603eaac6\"",
+        )
+            && has(&json, check, b"exact", b"20")
+            && has(&json, check, b"exact_lengths", b"20")
+            && has(&json, check, b"exact_coordinates", b"358")
+            && has(&json, check, b"empty_outputs", b"6")
+            && has(&json, model, b"training_nodes", b"30");
+    }
+    if kind == PREDICATE {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:2df919e8db5e45ccd5967fc2d074315ccae5591c3904aea1815c3de7815e2306\"",
+        )
+            && has(&json, check, b"exact", b"26")
+            && has(&json, check, b"exact_lengths", b"26")
+            && has(&json, check, b"exact_coordinates", b"116")
+            && has(&json, check, b"empty_outputs", b"10")
+            && has(&json, model, b"training_nodes", b"36");
+    }
+    if kind == FUNCTION {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:44289e59e8e90a43cb3fafb4d284873ddca034dba93015b0853384d633dcd0f3\"",
+        )
+            && has(&json, check, b"exact", b"22")
+            && has(&json, check, b"exact_lengths", b"22")
+            && has(&json, check, b"exact_coordinates", b"10248")
+            && has(&json, check, b"empty_outputs", b"4")
+            && has(&json, model, b"training_nodes", b"29");
+    }
+    if kind == GENERALIZE {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:a0b93723582c04026c9f74801e1703dc3d465e61eb3940fb8057eff41a63037b\"",
+        )
+            && has(&json, check, b"exact", b"20")
+            && has(&json, check, b"exact_lengths", b"20")
+            && has(&json, check, b"exact_coordinates", b"20214")
+            && has(&json, check, b"empty_outputs", b"1")
+            && has(&json, model, b"training_nodes", b"27");
+    }
+    if kind == TICKS {
+        return has(
+            &json,
+            check,
+            b"inputs_digest",
+            b"\"sha256:d0b551d9dd95c7044e3781eebcf537f392d6d7bf942f946b8bded917d91df139\"",
+        )
+            && has(&json, check, b"exact", b"6")
+            && has(&json, check, b"exact_lengths", b"6")
+            && has(&json, check, b"exact_coordinates", b"2168")
+            && has(&json, check, b"empty_outputs", b"0")
+            && has(&json, model, b"training_nodes", b"11");
+    }
+    false
+}
+
+// Reject changes in hidden transitions, initial rows and the full stop
+// rule even when the observed examples happen to return equal outputs.
+fn decoder(json: &[u8], model: usize, kind: u8) -> bool {
+    if kind < SEQUENCE {
+        return true;
+    }
+    if !has(&json, model, b"variable_length", b"true")
+        || !has(&json, model, b"output_scope", b"\"sequence\"")
+        || !has(&json, model, b"pooling", b"\"root\"") {
+        return false;
+    }
+    if kind != STREAM && kind != TICKS && field(&json, model, b"count") != json.len() {
+        return false;
+    }
+    if kind != STOP && field(&json, model, b"stop") != json.len() {
+        return false;
+    }
+    if kind != PREDICATE && field(&json, model, b"predicate") != json.len() {
+        return false;
+    }
+    let d = field(&json, model, b"decoder");
+    if !has(&json, d, b"kind", b"\"autoregressive\"")
+        || !has(&json, d, b"transition_inputs", b"[\"context\",\"previous_row\",\"index\"]") {
+        return false;
+    }
+    if kind == SEQUENCE {
+        if !has(&json, d, b"length", b"{\"bias\":0,\"weights\":[1,0]}")
+            || !has(&json, d, b"limit", b"255") {
+            return false;
+        }
+    } else if !has(&json, d, b"index", b"\"low-byte\"")
+        || !has(&json, d, b"limit", b"null")
+        || field(&json, d, b"length") != json.len() {
+        return false;
+    }
+    if kind == TICKS {
+        return has(&json, d, b"initial", b"[{\"bias\":0,\"weights\":[0]}]")
+            && has(&json, d, b"transition", b"[{\"bias\":0,\"weights\":[0,0,1]}]");
+    }
+    if !has(
+        &json,
+        d,
+        b"initial",
+        b"[{\"bias\":0,\"weights\":[1,0]},{\"bias\":0,\"weights\":[0,1]}]",
+    ) {
+        return false;
+    }
+    if kind == STREAM {
+        return has(
+            &json,
+            d,
+            b"transition",
+            b"[{\"bias\":0,\"weights\":[0,0,0,1,0]},{\"bias\":0,\"weights\":[0,0,1,0,0]}]",
+        );
+    }
+    if kind <= PREDICATE {
+        return has(
+            &json,
+            d,
+            b"transition",
+            b"[{\"bias\":-1,\"weights\":[0,0,1,0,0]},{\"bias\":1,\"weights\":[0,0,0,1,0]}]",
+        );
+    }
+    has(
+        &json,
+        d,
+        b"transition",
+        b"[{\"bias\":0,\"weights\":[0,0,1,0,0]},{\"bias\":0,\"weights\":[0,0,0,1,0]}]",
+    )
+}
+
+// The yes branch stops immediately at every node. Following all no
+// branches must eventually allow another row.
+fn branch(json: &[u8], node: usize, test: &[u8]) -> bool {
+    has(&json, node, b"yes", b"true") && has(&json, node, b"test", &test)
+}
+
+fn guard(json: &[u8], model: usize, kind: u8, supplied: bool) -> bool {
+    let rule = if kind == PREDICATE {
+        field(&json, model, b"predicate")
+    } else {
+        field(&json, model, b"function")
+    };
+    if !has(&json, rule, b"before_emit", b"true") || !has(&json, rule, b"limit", b"\"steps\"") {
+        return false;
+    }
+    if (kind != PREDICATE || supplied) && !has(&json, rule, b"index", b"\"usize\"") {
+        return false;
+    }
+    if supplied {
+        return kind == PREDICATE
+            && has(&json, model, b"output_length", b"\"predicate\"")
+            && has(&json, rule, b"function", b"\"tree::finished\"")
+            && field(&json, rule, b"tree") == json.len();
+    }
+    let first = field(&json, rule, b"tree");
+    let second = field(&json, first, b"no");
+    if kind == PREDICATE {
+        return has(&json, model, b"output_length", b"\"predicate\"")
+            && branch(
+                &json,
+                first,
+                b"{\"left\":{\"constant\":9},\"op\":\"<=\",\"right\":{\"channel\":1}}",
+            )
+            && branch(
+                &json,
+                second,
+                b"{\"left\":{\"channel\":0},\"op\":\"<=\",\"right\":{\"constant\":2}}",
+            )
+            && has(&json, second, b"no", b"false");
+    }
+    if kind == FUNCTION {
+        let third = field(&json, second, b"no");
+        return has(&json, model, b"output_length", b"\"function\"")
+            && branch(
+                &json,
+                first,
+                b"{\"left\":{\"channel\":0},\"op\":\"==\",\"right\":{\"constant\":0}}",
+            )
+            && branch(&json, second, b"{\"base\":{\"context\":0},\"offset\":257,\"op\":\">=\"}")
+            && branch(&json, third, b"{\"base\":{\"context\":1},\"offset\":300,\"op\":\">=\"}")
+            && has(&json, third, b"no", b"false");
+    }
+    has(&json, model, b"output_length", b"\"generalize\"")
+        && has(&json, rule, b"symbolic", b"true")
+        && branch(
+            &json,
+            first,
+            b"{\"context\":[3,2],\"offset\":263,\"op\":\"deadline\",\"row\":[0,0]}",
+        )
+        && has(&json, first, b"no", b"false")
+}
+
+fn shape(json: &[u8], model: usize, check: usize, kind: u8, supplied: bool) -> bool {
+    if kind == FOLD {
+        return has(&json, model, b"subtree_max_error", b"0")
+            && has(&json, model, b"family", b"\"fold\"");
+    }
+    if kind == HIDDEN {
+        return has(&json, model, b"subtree_max_error", b"0");
+    }
+    if kind == ROOT {
+        return has(&json, model, b"subtree_max_error", b"0")
+            && has(&json, model, b"output_channels", b"2")
+            && has(&json, model, b"output_scope", b"\"root\"")
+            && has(&json, check, b"coordinates", b"80")
+            && has(&json, check, b"exact_coordinates", b"80");
+    }
+    if kind == EACH {
+        return has(&json, model, b"subtree_max_error", b"0")
+            && has(&json, model, b"output_channels", b"1")
+            && has(&json, model, b"output_scope", b"\"nodes\"")
+            && has(&json, check, b"coordinates", b"146")
+            && has(&json, check, b"exact_coordinates", b"146");
+    }
+    if kind == BOTH {
+        return has(&json, model, b"subtree_max_error", b"0")
+            && has(&json, model, b"output_channels", b"2")
+            && has(&json, model, b"output_scope", b"\"nodes\"")
+            && has(&json, check, b"coordinates", b"292")
+            && has(&json, check, b"exact_coordinates", b"292");
+    }
+    if kind == LENGTH {
+        return has(&json, model, b"output_channels", b"2")
+            && has(&json, model, b"output_scope", b"\"nodes\"")
+            && has(&json, model, b"output_length", b"\"learned\"")
+            && has(
+                &json,
+                model,
+                b"emission",
+                b"{\"above\":2,\"below\":0,\"feature\":0,\"threshold\":5}",
+            );
+    }
+    if kind == SEQUENCE {
+        return has(&json, model, b"output_channels", b"2")
+            && has(&json, model, b"output_length", b"\"sequence\"");
+    }
+    if kind == STREAM {
+        return has(&json, model, b"output_channels", b"2")
+            && has(&json, model, b"output_length", b"\"stream\"")
+            && has(&json, model, b"count", b"{\"bias\":0,\"scale\":1,\"source\":\"steps\"}");
+    }
+    if kind == STOP {
+        return has(&json, model, b"output_channels", b"2")
+            && has(&json, model, b"output_length", b"\"stop\"")
+            && has(
+                &json,
+                model,
+                b"stop",
+                b"{\"before_emit\":true,\"channel\":0,\"limit\":\"steps\",\"op\":\"<=\",\"rhs\":{\"channel\":1}}",
+            );
+    }
+    if kind >= PREDICATE && kind <= GENERALIZE {
+        return has(&json, model, b"output_channels", b"2") && guard(&json, model, kind, supplied);
+    }
+    if kind == TICKS {
+        return has(&json, model, b"output_channels", b"1")
+            && has(&json, model, b"output_length", b"\"stream\"")
+            && has(
+                &json,
+                model,
+                b"count",
+                b"{\"bias\":1,\"feature\":0,\"scale\":2,\"source\":\"feature-sum\"}",
+            );
+    }
+    false
+}
+
+fn finite(json: &[u8], eq: usize, kind: u8, failures: bool) -> bool {
+    if failures {
+        return kind == FUNCTION
+            && has(&json, eq, b"method", b"\"exhaustive-allocations-v1\"")
+            && has(
+                &json,
+                eq,
+                b"domain",
+                b"{\"allocation\":\"all\",\"kind\":\"tree\",\"max_nodes\":1,\"steps\":[0,2,5,260],\"values\":[0,1,7]}",
+            )
+            && has(&json, eq, b"inputs", b"36")
+            && has(&json, eq, b"output_rows", b"1596")
+            && has(&json, eq, b"coordinates", b"3192")
+            && has(&json, eq, b"paths", b"132")
+            && has(&json, eq, b"allocation_errors", b"0")
+            && has(&json, eq, b"multiple_failure_paths", b"0");
+    }
+    if !has(&json, eq, b"method", b"\"exhaustive-interpreter-v1\"") {
+        return false;
+    }
+    if kind == LENGTH {
+        return has(&json, eq, b"domain", b"{\"kind\":\"tree\",\"max_nodes\":3,\"values\":[0,5]}")
+            && has(&json, eq, b"inputs", b"356")
+            && has(&json, eq, b"output_rows", b"1028")
+            && has(&json, eq, b"coordinates", b"2056");
+    }
+    if kind == SEQUENCE {
+        return has(&json, eq, b"domain", b"{\"kind\":\"tree\",\"max_nodes\":3,\"values\":[0,5]}")
+            && has(&json, eq, b"inputs", b"356")
+            && has(&json, eq, b"output_rows", b"2570")
+            && has(&json, eq, b"coordinates", b"5140");
+    }
+    if kind == STREAM {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"tree\",\"max_nodes\":2,\"steps\":[0,1,257],\"values\":[0,130]}",
+        )
+            && has(&json, eq, b"inputs", b"108")
+            && has(&json, eq, b"output_rows", b"9288")
+            && has(&json, eq, b"coordinates", b"18576");
+    }
+    if kind == STOP {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"tree\",\"max_nodes\":2,\"steps\":[0,1,257],\"values\":[0,3,4,130]}",
+        )
+            && has(&json, eq, b"inputs", b"1584")
+            && has(&json, eq, b"output_rows", b"10517")
+            && has(&json, eq, b"coordinates", b"21034");
+    }
+    if kind == PREDICATE {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"tree\",\"max_nodes\":2,\"steps\":[0,2,17],\"values\":[2,3,8,9]}",
+        )
+            && has(&json, eq, b"inputs", b"1584")
+            && has(&json, eq, b"output_rows", b"777")
+            && has(&json, eq, b"coordinates", b"1554");
+    }
+    if kind == FUNCTION {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"tree\",\"max_nodes\":2,\"steps\":[0,2,299,520],\"values\":[0,144]}",
+        )
+            && has(&json, eq, b"inputs", b"144")
+            && has(&json, eq, b"output_rows", b"17939")
+            && has(&json, eq, b"coordinates", b"35878");
+    }
+    if kind == GENERALIZE {
+        return has(
+            &json,
+            eq,
+            b"domain",
+            b"{\"kind\":\"tree\",\"max_nodes\":2,\"steps\":[0,2,400,1600],\"values\":[5,119]}",
+        )
+            && has(&json, eq, b"inputs", b"144")
+            && has(&json, eq, b"output_rows", b"44734")
+            && has(&json, eq, b"coordinates", b"89468");
+    }
+    if kind == TICKS {
+        return has(&json, eq, b"domain", b"{\"kind\":\"tree\",\"max_nodes\":3,\"values\":[0,130]}")
+            && has(&json, eq, b"inputs", b"14")
+            && has(&json, eq, b"output_rows", b"4434")
+            && has(&json, eq, b"coordinates", b"4434");
+    }
+    false
+}
+
+fn digest(json: &[u8], start: usize) -> bool {
+    let stop = end(&json, start);
+    if start >= json.len() || stop <= start || stop > json.len() || stop - start != 66 {
+        return false;
+    }
+    if json[start] != 34 || json[stop - 1] != 34 {
+        return false;
+    }
+    let mut i = start + 1;
+    while i < stop - 1
+        decreases stop - 1 - i
+    {
+        let c = json[i];
+        if !(48 <= c && c <= 57) && !(97 <= c && c <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn universal(json: &[u8], eq: usize, kind: u8) -> bool {
+    let start = field(&json, eq, b"teacher_digest");
+    let stop = end(&json, start);
+    let other = field(&json, eq, b"candidate_digest");
+    if !digest(&json, start) || !digest(&json, other) || start > stop || stop > json.len() {
+        return false;
+    }
+    let same = has(&json, eq, b"candidate_digest", &json[start..stop]);
+    if kind == PREDICATE {
+        return !same
+            && has(&json, eq, b"domain", b"\"all-success\"")
+            && has(&json, eq, b"method", b"\"core-reserve-v1\"")
+            && has(&json, eq, b"allocation", b"\"successful\"")
+            && has(&json, eq, b"observations", b"\"return-values\"")
+            && has(&json, eq, b"teacher_reservations", b"2")
+            && has(&json, eq, b"candidate_reservations", b"1");
+    }
+    if !has(&json, eq, b"domain", b"\"all\"") {
+        return false;
+    }
+    if kind == SEQUENCE {
+        return !same && has(&json, eq, b"method", b"\"core-scalar-v1\"");
+    }
+    if kind == STREAM {
+        return !same && has(&json, eq, b"method", b"\"core-control-v1\"");
+    }
+    if kind == STOP {
+        return !same
+            && has(&json, eq, b"method", b"\"core-loop-v1\"")
+            && has(&json, eq, b"teacher_peels", b"1")
+            && has(&json, eq, b"teacher_unrolls", b"0")
+            && has(&json, eq, b"candidate_peels", b"0")
+            && has(&json, eq, b"candidate_unrolls", b"0");
+    }
+    let pos = field(&json, eq, b"canonical_bytes");
+    same
+        && has(&json, eq, b"method", b"\"core-identity-v1\"")
+        && pos < json.len()
+        && json[pos] >= 49
+        && json[pos] <= 57
+}
+
+pub fn validate(json: &[u8], kind: u8, mode: u8, supplied: bool) -> bool {
+    if json.len() == 0 || kind < FOLD || kind > TICKS || mode > 3 {
+        return false;
+    }
+    if !has(&json, field(&json, 0, b"proof"), b"assumptions", b"0") {
+        return false;
+    }
+    let eq = field(&json, 0, b"equivalence");
+    if mode == 3 {
+        return kind == GENERALIZE
+            && has(&json, 0, b"selection", b"\"comparison\"")
+            && has(&json, eq, b"status", b"\"proved\"")
+            && finite(&json, eq, kind, false);
+    }
+    let model = field(&json, 0, b"model");
+    let check = field(&json, 0, b"validation");
+    let start = field(&json, check, b"exact");
+    let stop = end(&json, start);
+    if start >= stop || stop > json.len() || !has(&json, check, b"inputs", &json[start..stop]) {
+        return false;
+    }
+    if !has(&json, check, b"max_error", b"0")
+        || !has(&json, check, b"total_error", b"0")
+        || !training(&json, model, check, kind)
+        || !decoder(&json, model, kind)
+        || !shape(&json, model, check, kind, supplied) {
+        return false;
+    }
+    if kind < LENGTH {
+        return mode == 0;
+    }
+    if !has(&json, eq, b"status", b"\"proved\"") {
+        return false;
+    }
+    if mode == 1 {
+        return universal(&json, eq, kind);
+    }
+    finite(&json, eq, kind, mode == 2)
+}

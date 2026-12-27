@@ -13,8 +13,8 @@ from flow import PIN
 from macho import Image, require
 from norito import digest,sha,write_json
 from release.acyclic_progress import compile_module
-from release.composition_source import bind_source
-from release.encoder_start_projection import projection,signed_start
+from release.composition_source import bind_source, signed_clauses
+from release.encoder_start_projection import projection
 from release.header_writer import sat_module
 from release.module_identity import check_archive, objects, stale_archive_control
 from release.string_results import archived
@@ -136,7 +136,7 @@ def run(public_file,text_file,benchmark_file,stage,benchmark_core=None):
     compile('StartOffset',offset_source())
     bits=(HERE/'encoder_start_bits.lean.inc').read_text().replace('PROJECT',projection(image,core,fid,(pc,code)))
     equations=sat_module(stage/'bits','StartBits',bits,paths)
-    compile('EncoderStart',(HERE/'encoder_start.lean.inc').read_text().replace('SIGNED_START',signed_start(core,fid)))
+    compile('EncoderStart',(HERE/'encoder_start.lean.inc').read_text().replace('SIGNED_START',signed_clauses(core, 'start', fid)))
     examples,mutations=controls(image,core,fid,(pc,code))
     compile('StartControls',examples)
     changed=dict(core,fns=list(core['fns']))
@@ -145,7 +145,7 @@ def run(public_file,text_file,benchmark_file,stage,benchmark_core=None):
     require(bound=={'Int':'40'},'different minimum frame offset')
     bound['Int']='41'
     compile('StartSourceControl','import EncoderStart\nnamespace Norito.Release.StartSourceControl\n'
-        'open MakotoPkg.m_payload MakotoPkg.m_encoder\n'+signed_start(changed,fid)+'''
+        'open MakotoPkg.m_payload MakotoPkg.m_encoder\n'+signed_clauses(changed, 'start', fid)+'''
 theorem changedMinimum : ¬signed .v_Compact 8 (EncoderStart.initialized .v_Compact 1 8) := by
   intro claim
   have range := claim.2.2.2.1

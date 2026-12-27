@@ -1,3 +1,4 @@
+use declarations::lemma_arguments;
 use declarations::model_specs;
 use declarations::shape_kind;
 use declarations::shape_name;
@@ -18,6 +19,7 @@ use declarations::der_field;
 use declarations::der_declaration;
 use declarations::der_accesses;
 use declarations::der_parameters;
+use declarations::signed_constant;
 use declarations::der_domain;
 use declarations::der_variable;
 use declarations::der_kind;
@@ -73,25 +75,27 @@ fn body_stop(s: &[u8], start: usize) -> usize {
     return i;
 }
 
-fn body_emit(key: &[u8], st: &mut [u64; 1283], vars: &[u8], facts: &[u8],
+fn body_emit(key: &[u8], st: &mut [u64; 3331], vars: &[u8], facts: &[u8],
     kind: &[u8], index: usize, formula: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut id: Vec<u8> = vec_new();
     if !append_bytes(&mut id, &key) || !append_bytes(&mut id, b"#s")
         || !put_decimal(&mut id, st[0]) || !append_bytes(&mut id, &kind) { return false; }
+    let mut statement: Vec<u8> = vec_new();
     let first: usize = body_stop(&facts, 0);
-    if first >= facts.len() || !der_prefix(&mut dst, &id, index, &vars, &facts[0..first]) { return false; }
+    if first >= facts.len() || !der_prefix(&mut statement, &id, index, &vars, &facts[0..first]) { return false; }
     let mut n: usize = st[2] as usize;
     let mut p: usize = first + 1;
     while p < facts.len()
         decreases facts.len() - p
     {
         let q: usize = body_stop(&facts, p);
-        if q >= facts.len() || !der_hypothesis(&mut dst, n, &facts[p..q]) { return false; }
+        if q >= facts.len() || !der_hypothesis(&mut statement, n, &facts[p..q]) { return false; }
         n += 1;
         p = q + 1;
     }
     st[3] = st[3] + 1;
-    return append_bytes(&mut dst, &formula) && out_byte(&mut dst, 0);
+    return append_bytes(&mut statement, &formula) && out_byte(&mut statement, 0)
+        && body_append_statements(&mut dst, &statement);
 }
 
 fn body_temp(i: u64, version: u64, value: &mut Vec<u8>) -> bool uses alloc {
@@ -107,17 +111,19 @@ fn body_local(s: &[u8], name: usize, version: u64, shadow: u64, value: &mut Vec<
 }
 
 fn body_find(s: &[u8], name: usize, st: &[u64]) -> usize {
-    let mut j: usize = 8;
-    while j < st[4] as usize
-        decreases st[4] as usize - j
+    // Every block restores the active prefix at exit. Search it
+    // backwards so a nested binding hides its outer namesake.
+    let mut j: usize = st[4] as usize;
+    while j >= 11
+        decreases j
     {
+        j -= 3;
         if same_token(&s, st[j] as usize, name) { return j; }
-        j += 3;
     }
     return 0;
 }
 
-fn body_push(st: &mut [u64; 1283], name: usize, ty: u64) -> bool {
+fn body_push(st: &mut [u64; 3331], name: usize, ty: u64) -> bool {
     let i: usize = st[4] as usize;
     if i + 3 > 128 { return false; }
     st[i] = name as u64;
@@ -133,7 +139,7 @@ fn body_equal(facts: &mut Vec<u8>, left: &[u8], right: &[u8]) -> bool uses alloc
         && append_bytes(&mut facts, &right) && out_byte(&mut facts, 0);
 }
 
-fn body_bind(st: &mut [u64; 1283], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty: u64,
+fn body_bind(st: &mut [u64; 3331], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty: u64,
     target: &[u8], rhs: &[u8], value: &mut Vec<u8>) -> bool uses alloc {
     if target.len() == 0 {
         if !body_temp(st[1], 0, &mut value) { return false; }
@@ -169,7 +175,7 @@ fn body_phi(facts: &mut Vec<u8>, condition: &[u8], dst: &[u8], src: &[u8]) -> bo
         && body_guard(&mut facts, &condition, &eq);
 }
 
-fn body_choice(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_choice(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, fuel: usize, dst: &mut Vec<u8>, value: &mut Vec<u8>,
     lhs: &[u8], last: usize, tail: usize, ty: u64) -> bool uses alloc {
     let temp: u64 = st[1];
@@ -203,7 +209,7 @@ fn body_choice(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 
         && body_phi(&mut facts, &pos, &value, &a) && body_phi(&mut facts, &neg, &value, &b);
 }
 
-fn body_branch(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_branch(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, fuel: usize, dst: &mut Vec<u8>, value: &mut Vec<u8>,
     lhs: &[u8], and_op: bool) -> bool uses alloc {
     let temp: u64 = st[1];
@@ -248,7 +254,7 @@ fn body_branch(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 
 
 // A temporary for the checked index is bound even for a simple variable.
 // The bounds claim itself refers to the value before that copy.
-fn body_index(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_index(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, target: &[u8], fuel: usize, dst: &mut Vec<u8>,
     value: &mut Vec<u8>, list: &[u8], ty: u64) -> bool uses alloc {
     let mut ix: Vec<u8> = vec_new();
@@ -292,8 +298,11 @@ fn body_visible(s: &[u8], limit: usize, module: usize, name: usize) -> bool {
     return false;
 }
 
+// Reserve 1024 (name, signature) pairs after the version, control-flow
+// and visibility slots. No declaration can overwrite a live binder.
+
 fn body_callee(s: &[u8], pos: usize, st: &[u64]) -> usize {
-    let mut i: usize = 128;
+    let mut i: usize = 1283;
     while i < st[6] as usize
         decreases st[6] as usize - i
     {
@@ -303,9 +312,9 @@ fn body_callee(s: &[u8], pos: usize, st: &[u64]) -> usize {
     return 0;
 }
 
-fn body_record(st: &mut [u64; 1283], name: usize, semi: usize) -> bool {
+fn body_record(st: &mut [u64; 3331], name: usize, semi: usize) -> bool {
     let i: usize = st[6] as usize;
-    if i + 2 > 512 { return false; }
+    if i + 2 > 3331 { return false; }
     st[i] = name as u64;
     st[i + 1] = semi as u64;
     st[6] = st[6] + 2;
@@ -336,7 +345,7 @@ fn body_next_decl(s: &[u8], first: usize, limit: usize) -> usize {
     {
         let mut q: usize = p;
         if at(&s, q, b"pub") { q = next(&s, q); }
-        if at(&s, q, b"struct") || at(&s, q, b"spec") {
+        if at(&s, q, b"struct") || at(&s, q, b"spec") || at(&s, q, b"lemma") {
             let brace: usize = body_seek(&s, q, limit, b"{");
             if brace >= limit { return limit; }
             p = next(&s, closing(&s, brace));
@@ -349,9 +358,138 @@ fn body_next_decl(s: &[u8], first: usize, limit: usize) -> usize {
     return limit;
 }
 
-fn body_catalog(s: &[u8], limit: usize, module: &[u8], st: &mut [u64; 1283]) -> bool {
+// Resolve the flat prefix before using any declaration in an imported
+// contract. In this subset a visible name has exactly one declaration,
+// and imports are explicit, public and point to an earlier companion.
+fn linked_source(s: &[u8], limit: usize, begin: usize, stop: usize, item: usize, callable: bool) -> bool {
+    let mut p: usize = 0;
+    while p < stop
+        decreases stop - p
+    {
+        if p >= limit && p < begin { p = begin; }
+        else if same_token(&s, item, p) && (!callable || at(&s, next(&s, p), b"(")
+            || (p >= begin && at(&s, next(&s, p), b";"))) { return true; }
+        else { p = next(&s, p); }
+    }
+    return false;
+}
+
+fn linked_access(s: &[u8], limit: usize, module: &[u8], distinct: bool) -> bool {
+    let mut owner: usize = s.len();
+    let mut p: usize = skip(&s, limit);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let name: usize = next(&s, p);
+        let open: usize = next(&s, name);
+        if !at(&s, p, b"mod") || !ident(&s, name) || !at(&s, open, b"{") || closing(&s, open) >= s.len() { return false; }
+        if bytes_equal(&s[name..end(&s, name)], &module) {
+            if owner != s.len() { return false; }
+            owner = name;
+        }
+        p = next(&s, closing(&s, open));
+    }
+    if owner == s.len() { return bytes_equal(&module, b"main"); }
+    let start: usize = next(&s, next(&s, owner));
+    let stop: usize = closing(&s, next(&s, owner));
+    let mut cursor: usize = start;
+    let mut imports: usize = 0;
+    while cursor < stop && at(&s, cursor, b"use")
+        decreases stop - cursor
+    {
+        let external: usize = next(&s, cursor);
+        let sep: usize = next(&s, external);
+        let name: usize = next(&s, sep);
+        let semi: usize = next(&s, name);
+        if !ident(&s, external) || !at(&s, sep, b"::") || !ident(&s, name) || !at(&s, semi, b";") { return false; }
+        imports += 1;
+        cursor = next(&s, semi);
+    }
+    let mut found: usize = 0;
+    let mut table: [u64; 256] = [0; 256];
+    let mut count: usize = 0;
+    p = skip(&s, limit);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let local: usize = next(&s, p);
+        let open: usize = next(&s, local);
+        let close: usize = closing(&s, open);
+        let mut q: usize = next(&s, open);
+        while q < close
+            decreases close - q
+        {
+            let public: bool = at(&s, q, b"pub");
+            let mut kind: usize = q;
+            if public { kind = next(&s, kind); }
+            if at(&s, kind, b"spec") { kind = next(&s, kind); }
+            if at(&s, kind, b"const") || at(&s, kind, b"fn") {
+                let item: usize = next(&s, kind);
+                let mut j: usize = 0;
+                while j < count
+                    decreases count - j
+                {
+                    if same_token(&s, table[j] as usize, item) { return false; }
+                    j += 1;
+                }
+                if count >= 256 || !ident(&s, item) { return false; }
+                table[count] = item as u64;
+                count += 1;
+                if local != owner && linked_source(&s, limit, start, stop, item, distinct && at(&s, kind, b"fn")) {
+                    if !public || local >= owner { return false; }
+                    let mut use_pos: usize = start;
+                    let mut matched: bool = false;
+                    while use_pos < cursor
+                        decreases cursor - use_pos
+                    {
+                        let imported: usize = next(&s, use_pos);
+                        let symbol: usize = next(&s, next(&s, imported));
+                        if same_token(&s, symbol, item) && same_token(&s, imported, local) { matched = true; }
+                        use_pos = next(&s, next(&s, symbol));
+                    }
+                    if !matched { return false; }
+                    found += 1;
+                }
+                q = next(&s, item);
+            } else { q = next(&s, q); }
+        }
+        p = next(&s, close);
+    }
+    return found == imports;
+}
+
+// Imports in a companion are in scope in its implementation. On the
+// scoped path linked_access already validated the declaration, its
+// visibility, the import's owner and the absence of duplicate names.
+fn linked_visible(s: &[u8], limit: usize, module: &[u8], owner: usize, name: usize) -> bool {
+    let mut p: usize = skip(&s, limit);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let local: usize = next(&s, p);
+        let open: usize = next(&s, local);
+        let close: usize = closing(&s, open);
+        if !at(&s, p, b"mod") || !at(&s, open, b"{") || close >= s.len() { return false; }
+        if bytes_equal(&s[local..end(&s, local)], &module) {
+            let mut q: usize = next(&s, open);
+            while q < close && at(&s, q, b"use")
+                decreases close - q
+            {
+                let imported: usize = next(&s, q);
+                let member: usize = next(&s, next(&s, imported));
+                if same_token(&s, owner, imported) && same_token(&s, name, member) { return true; }
+                q = next(&s, next(&s, member));
+            }
+            return false;
+        }
+        p = next(&s, close);
+    }
+    return false;
+}
+
+fn body_catalog(s: &[u8], limit: usize, module: &[u8], st: &mut [u64; 3331]) -> bool {
     st[5] = limit as u64;
-    st[6] = 128;
+    st[6] = 1283;
     let mut p: usize = skip(&s, limit);
     while p < s.len()
         decreases s.len() - p
@@ -374,7 +512,8 @@ fn body_catalog(s: &[u8], limit: usize, module: &[u8], st: &mut [u64; 1283]) -> 
             if semi >= close { return false; }
             if at(&s, q, b"fn") {
                 let name: usize = next(&s, q);
-                if local || (exported && body_visible(&s, limit, owner, name)) {
+                if local || (exported && (body_visible(&s, limit, owner, name)
+                    || (st[643] == 1 && linked_visible(&s, limit, &module, owner, name)))) {
                     if body_callee(&s, name, &st) != 0 || !body_record(&mut st, name, semi) { return false; }
                 }
             }
@@ -392,7 +531,16 @@ fn body_catalog(s: &[u8], limit: usize, module: &[u8], st: &mut [u64; 1283]) -> 
             let name: usize = next(&s, p);
             let open: usize = body_open(&s, name, limit);
             if open >= limit { return false; }
-            if body_callee(&s, name, &st) == 0 && !body_record(&mut st, name, open) { return false; }
+            let mut signature: usize = open;
+            if st[644] >= 11 {
+                let dec: usize = body_seek(&s, name, open, b"decreases");
+                if dec < open && body_seek(&s, name, dec, b"ensures") < dec {
+                    let measure: usize = next(&s, dec);
+                    if !ident(&s, measure) || next(&s, measure) != open { return false; }
+                    signature = dec;
+                }
+            }
+            if body_callee(&s, name, &st) == 0 && !body_record(&mut st, name, signature) { return false; }
             p = closing(&s, open);
         }
         p = next(&s, p);
@@ -400,7 +548,7 @@ fn body_catalog(s: &[u8], limit: usize, module: &[u8], st: &mut [u64; 1283]) -> 
     return true;
 }
 
-fn body_result(st: &mut [u64; 1283], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty: u64,
+fn body_result(st: &mut [u64; 3331], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty: u64,
     target: &[u8], cr: &[u8], value: &mut Vec<u8>) -> bool uses alloc {
     let mut temp: Vec<u8> = vec_new();
     if !body_temp(st[1], 0, &mut temp) || !der_variable(ty, &temp, &mut vars)
@@ -411,7 +559,7 @@ fn body_result(st: &mut [u64; 1283], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty
     return body_bind(&mut st, &mut vars, &mut facts, ty, &target, &temp, &mut value);
 }
 
-fn body_new_vec(st: &mut [u64; 1283], vars: &mut Vec<u8>, facts: &mut Vec<u8>,
+fn body_new_vec(st: &mut [u64; 3331], vars: &mut Vec<u8>, facts: &mut Vec<u8>,
     target: &[u8], value: &mut Vec<u8>) -> bool uses alloc {
     let mut cr: Vec<u8> = vec_new();
     if !append_bytes(&mut cr, b"cr") || !put_decimal(&mut cr, st[0]) || !der_variable(15, &cr, &mut vars)
@@ -434,7 +582,7 @@ fn body_reserve(facts: &mut Vec<u8>, cr: &[u8], write: &[u8], prior: &[u8], n: &
         && append_bytes(&mut facts, b"))") && out_byte(&mut facts, 0);
 }
 
-fn body_vec_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_vec_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, target: &[u8], fuel: usize, dst: &mut Vec<u8>,
     value: &mut Vec<u8>) -> u64 uses alloc {
     let open: usize = next(&s, first);
@@ -462,7 +610,7 @@ fn body_vec_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64
     let mut write: Vec<u8> = vec_new();
     if !body_local(&s, name, st[j + 2], st[j + 640], &mut prior) { return 0; }
     let actual: u64 = body_term(&s, start, close, &key, &mut st, &mut vars, &mut facts, kind, b"", fuel, &mut dst, &mut argument);
-    if actual != kind && !(extend && actual >= 128 && actual % 8 == 3) { return 0; }
+    if actual != kind && !(extend && actual >= 128 && actual % 8 == 3) && !(extend && st[644] >= 11 && actual == 29) { return 0; }
     if reserve {
         if !append_bytes(&mut cr, b"cr") || !put_decimal(&mut cr, st[0]) || !der_variable(2, &cr, &mut vars) { return 0; }
     } else {
@@ -564,7 +712,7 @@ fn body_frame(facts: &mut Vec<u8>, cr: &[u8], prior: &[u8], write: &[u8], bytes:
         && out_text(&mut facts, b") & (") && append_bytes(&mut facts, &cr) && append_bytes(&mut facts, b" < (0 : Int)))") && out_byte(&mut facts, 0);
 }
 
-fn body_os(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_os(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, target: &[u8], fuel: usize, dst: &mut Vec<u8>,
     value: &mut Vec<u8>) -> u64 uses alloc {
     let open: usize = next(&s, first);
@@ -649,7 +797,52 @@ fn body_os(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283
     return 6;
 }
 
-fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+// The executable front end snapshots a local value before a later
+// by-value argument that can write. Within the supported expression
+// grammar a nested mutable borrow or subslice triggers that rule.
+// An outer borrow is not a by-value argument. Scan whole tokens so
+// comments and byte literals cannot act as operators.
+fn body_later_write(s: &[u8], comma: usize, close: usize) -> bool {
+    let mut p = comma;
+    while p < close
+        decreases close - p
+    {
+        let first = next(&s, p);
+        let stop = body_seek(&s, first, close, b",");
+        if stop <= p || stop > close { return false; }
+        if !at(&s, first, b"&") {
+            let mut q = first;
+            while q < stop
+                decreases stop - q
+            {
+                let after = next(&s, q);
+                if at(&s, q, b"..") || (at(&s, q, b"&") && at(&s, after, b"mut")) { return true; }
+                if after <= q { return false; }
+                q = after;
+            }
+        }
+        p = stop;
+    }
+    false
+}
+
+fn body_single_local(s: &[u8], first: usize, limit: usize, st: &[u64]) -> bool {
+    let mut p = first;
+    let mut stop = limit;
+    while p < stop && at(&s, p, b"(")
+        decreases s.len() - p
+    {
+        let end = closing(&s, p);
+        if end >= stop || next(&s, end) != stop { return false; }
+        stop = end;
+        let step = next(&s, p);
+        if step <= p { return false; }
+        p = step;
+    }
+    return p < stop && ident(&s, p) && next(&s, p) == stop && body_find(&s, p, &st) != 0;
+}
+
+fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, target: &[u8], fuel: usize, dst: &mut Vec<u8>,
     value: &mut Vec<u8>) -> u64 uses alloc {
     if at(&s, first, b"os_arg") || at(&s, first, b"os_read") || at(&s, first, b"os_open")
@@ -675,8 +868,10 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     let mut ctx: [u64; 128] = [0; 128];
     let mut env: Vec<u8> = vec_new();
     ctx[3] = 1;
-    if !der_parameters(&s, name, semi, &mut ctx) { return 0; }
+    if !der_parameters(&s, name, semi, st[644], &mut ctx) { return 0; }
     let mut writes: [u64; 128] = [0; 128];
+    let mut slices: [u64; 128] = [0; 128];
+    let mut versions: [u64; 128] = [0; 128];
     let mut p: usize = next(&s, open);
     let mut i: usize = 4;
     while i < ctx[2] as usize
@@ -684,29 +879,55 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     {
         if p >= close { return 0; }
         let t: u64 = ctx[i + 1];
+        if t == 25 && st[641] != 1 { return 0; }
         let q: usize = body_seek(&s, p, close, b",");
         let mut argument: Vec<u8> = vec_new();
         if at(&s, p, b"&") && t >= 7 {
             p = next(&s, p);
             if at(&s, p, b"mut") {
                 p = next(&s, p);
-                if t != 16 && t != 19 && (t < 128 || t % 16 < 8) { return 0; }
+                if t != 16 && t != 13 && t != 14 && t != 19 && t != 25 && (t < 128 || t % 16 < 8) { return 0; }
                 writes[i] = body_find(&s, p, &st) as u64;
-                if writes[i] == 0 || next(&s, p) != q { return 0; }
+                if writes[i] == 0 { return 0; }
+                let mut prior: usize = 4;
+                while prior < i
+                    decreases i - prior
+                {
+                    if writes[prior] == writes[i] { return 0; }
+                    prior += 3;
+                }
+                if next(&s, p) != q {
+                    let open_range: usize = next(&s, p);
+                    let close_range: usize = closing(&s, open_range);
+                    if t != 13 || !at(&s, open_range, b"[") || next(&s, close_range) != q
+                        || body_seek(&s, next(&s, open_range), close_range, b"..") >= close_range { return 0; }
+                    slices[i] = 1;
+                    versions[i] = st[writes[i] as usize + 2];
+                }
             }
         }
-        if t == 7 && ch(&s, p) == 98 && ch(&s, p + 1) == 34 {
+        if (t == 7 || t == 29) && ch(&s, p) == 98 && ch(&s, p + 1) == 34 {
             if next(&s, p) != q || !body_bytes(&s, p, false, &mut argument) { return 0; }
         } else {
             let actual: u64 = body_term(&s, p, q, &key, &mut st, &mut vars, &mut facts, t,
                 b"", fuel, &mut dst, &mut argument);
-            if (actual == 15 || actual == 16) && t == 7 {
+            if (actual == 15 || actual == 16) && (t == 7 || t == 29) {
                 if !append_bytes(&mut argument, b".elems") { return 0; }
             } else if actual != t && !(actual == 15 && t == 16) && !(t >= 128 && actual >= 128 && t / 16 == actual / 16 && t % 8 == actual % 8)
-                && !(actual >= 128 && (((t == 7 || t == 18 || t == 19) && actual % 8 == 3) || (t == 11 && actual % 8 == 5))) { return 0; }
+                && !(actual >= 128 && (((t == 7 || t == 18 || t == 19 || t == 14 || t == 29) && actual % 8 == 3) || ((t == 11 || (st[644] >= 9 && t == 13)) && actual % 8 == 5))) { return 0; }
+        }
+        if slices[i] != 0 {
+            if st[1] < 2 { return 0; }
+            slices[i] = st[1];
         }
         ctx[i + 2] = (s.len() + env.len()) as u64;
-        if !append_bytes(&mut env, &argument) || !out_byte(&mut env, 0) { return 0; }
+        if t >= 2 && t <= 6 && q < close && body_single_local(&s, p, q, &st)
+            && body_later_write(&s, q, close) {
+            let mut saved: Vec<u8> = vec_new();
+            if !body_bind(&mut st, &mut vars, &mut facts, t, b"", &argument, &mut saved)
+                || !append_bytes(&mut env, &saved) { return 0; }
+        } else if !append_bytes(&mut env, &argument) { return 0; }
+        if !out_byte(&mut env, 0) { return 0; }
         i += 3;
         p = q;
         if p < close { p = next(&s, p); }
@@ -727,9 +948,15 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
         obligation += 1;
     }
     if same_token(&s, first, st[7] as usize) {
-        let dec: usize = body_seek(&s, name, ctx[1] as usize, b"decreases");
+        let mut dec: usize = body_seek(&s, name, ctx[1] as usize, b"decreases");
+        let mut after: usize = ctx[1] as usize;
+        if st[644] >= 11 && at(&s, ctx[3] as usize, b"decreases") {
+            dec = ctx[3] as usize;
+            after = next(&s, next(&s, dec));
+            if !at(&s, after, b"{") { return 0; }
+        }
         let measure: usize = next(&s, dec);
-        if next(&s, measure) != ctx[1] as usize { return 0; }
+        if next(&s, measure) != after { return 0; }
         let mut j: usize = 4;
         while j < i && !same_token(&s, measure, ctx[j] as usize)
             decreases i - j
@@ -759,13 +986,14 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
             let wt: u64 = ctx[w + 1];
             let mut write: Vec<u8> = vec_new();
             if !append_bytes(&mut write, b"cw") || !put_decimal(&mut write, st[0]) || !out_byte(&mut write, 95)
-                || !put_decimal(&mut write, number) || !der_variable(wt, &write, &mut vars)
-                || !der_bound(wt, &write, &mut facts) || !out_byte(&mut facts, 0) { return 0; }
-            if wt == 16 {
+                || !put_decimal(&mut write, number) || !shape_var(&s, wt, &write, &mut vars)
+                || !shape_bound(&s, wt, &write, &mut facts) || !out_byte(&mut facts, 0) { return 0; }
+            if wt == 16 || wt == 25 {
                 let n: usize = ctx[0] as usize;
                 if n > 125 { return 0; }
                 ctx[n] = ctx[w];
-                ctx[n + 1] = 17;
+                ctx[n + 1] = wt;
+                if wt == 16 { ctx[n + 1] = 17; }
                 ctx[n + 2] = (s.len() + env.len()) as u64;
                 ctx[0] = ctx[0] + 3;
             } else {
@@ -779,6 +1007,10 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
                 ctx[n + 2] = (s.len() + env.len()) as u64;
                 ctx[0] = ctx[0] + 3;
             }
+            if slices[w] > 0 && (!append_bytes(&mut facts, b"(Makoto.Seq.len ") || !append_bytes(&mut facts, &write)
+                || !append_bytes(&mut facts, b") = (") || !body_temp(slices[w] - 1, 0, &mut facts)
+                || !append_bytes(&mut facts, b" - ") || !body_temp(slices[w] - 2, 0, &mut facts)
+                || !out_byte(&mut facts, 41) || !out_byte(&mut facts, 0)) { return 0; }
             if !append_bytes(&mut env, &write) || !out_byte(&mut env, 0) { return 0; }
             number += 1;
         }
@@ -817,8 +1049,16 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     {
         if writes[w] != 0 {
             let mut cw: Vec<u8> = vec_new();
+            if slices[w] > 0 {
+                let base: usize = writes[w] as usize;
+                if !append_bytes(&mut cw, b"(Makoto.V2.list_splice ")
+                    || !body_local(&s, st[base] as usize, versions[w], st[base + 640], &mut cw)
+                    || !out_byte(&mut cw, 32) || !body_temp(slices[w] - 2, 0, &mut cw)
+                    || !out_byte(&mut cw, 32) || !body_temp(slices[w] - 1, 0, &mut cw)
+                    || !out_byte(&mut cw, 32) { return 0; }
+            }
             if !append_bytes(&mut cw, b"cw") || !put_decimal(&mut cw, st[0]) || !out_byte(&mut cw, 95)
-                || !put_decimal(&mut cw, number)
+                || !put_decimal(&mut cw, number) || (slices[w] != 0 && !out_byte(&mut cw, 41))
                 || !body_written(&s, &st, writes[w] as usize, &cw, &mut facts) { return 0; }
             number += 1;
         }
@@ -836,7 +1076,7 @@ fn body_call(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     return ty;
 }
 
-fn body_slice(s: &[u8], first: usize, dots: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_slice(s: &[u8], first: usize, dots: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, fuel: usize, dst: &mut Vec<u8>, value: &mut Vec<u8>, list: &[u8]) -> bool uses alloc {
     let mut x: Vec<u8> = vec_new();
     let mut y: Vec<u8> = vec_new();
@@ -862,9 +1102,9 @@ fn body_slice(s: &[u8], first: usize, dots: usize, limit: usize, key: &[u8], st:
         && out_byte(&mut value, 32) && append_bytes(&mut value, &b) && out_byte(&mut value, 41);
 }
 
-fn body_shape(s: &[u8], st: &mut [u64; 1283], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty: u64,
+fn body_shape(s: &[u8], st: &mut [u64; 3331], vars: &mut Vec<u8>, facts: &mut Vec<u8>, ty: u64,
     target: &[u8], rhs: &[u8], value: &mut Vec<u8>) -> bool uses alloc {
-    if ty < 32 || ty >= 128 { return body_bind(&mut st, &mut vars, &mut facts, ty, &target, &rhs, &mut value); }
+    if ty != 28 && (ty < 32 || ty >= 128) { return body_bind(&mut st, &mut vars, &mut facts, ty, &target, &rhs, &mut value); }
     if target.len() == 0 {
         if !body_temp(st[1], 0, &mut value) { return false; }
         st[1] = st[1] + 1;
@@ -874,7 +1114,7 @@ fn body_shape(s: &[u8], st: &mut [u64; 1283], vars: &mut Vec<u8>, facts: &mut Ve
         && shape_bound(&s, ty, &value, &mut facts) && out_byte(&mut facts, 0);
 }
 
-fn body_constructor(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_constructor(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, target: &[u8], fuel: usize, dst: &mut Vec<u8>, value: &mut Vec<u8>) -> u64 uses alloc {
     let ty: u64 = shape_kind(&s, first);
     let name: usize = shape_name(&s, ty);
@@ -898,11 +1138,11 @@ fn body_constructor(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [
             || !append_bytes(&mut fields, &s[f..end(&s, f)]) || !append_bytes(&mut fields, b" := ")
             || body_term(&s, item, q, &key, &mut st, &mut vars, &mut facts, elem, b"", fuel, &mut dst, &mut term) != elem
             || !append_bytes(&mut fields, &term) { return 0; }
-        f = next(&s, next(&s, kind));
+        f = next(&s, der_annotation(&s, kind));
         p = q;
         if p < last {
-            if !append_bytes(&mut fields, b", ") { return 0; }
             p = next(&s, p);
+            if p < last && !append_bytes(&mut fields, b", ") { return 0; }
         }
     }
     if p != last || !at(&s, f, b"}") || !append_bytes(&mut fields, b" } : ") || !shape_label(&s, name, &mut fields)
@@ -910,14 +1150,31 @@ fn body_constructor(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [
     return ty;
 }
 
-fn body_table(s: &[u8], name: usize, limit: usize, dst: &mut Vec<u8>) -> u64 uses alloc {
-    let decl: usize = body_const(&s, name, limit);
+fn body_table(s: &[u8], name: usize, source_end: usize, key: &[u8], words: bool, expanded: bool, dst: &mut Vec<u8>) -> u64 uses alloc {
+    let mut limit: usize = source_end;
+    let mut decl: usize = body_const(&s, name, limit);
+    // A standalone library may define its constants in its companion.
+    // Do not search another module's private declarations.
+    if expanded && decl == 0 {
+        limit = s.len();
+        decl = body_const(&s, name, limit);
+    }
+    if words && decl == 0 {
+        let module: usize = skip(&s, source_end);
+        let owner: usize = next(&s, module);
+        let open: usize = next(&s, owner);
+        if !at(&s, module, b"mod") || !ident(&s, owner) || !at(&s, open, b"{")
+            || next(&s, closing(&s, open)) != s.len() || !ident(&key, 0)
+            || !bytes_equal(&s[owner..end(&s, owner)], &key[0..end(&key, 0)]) { return 0; }
+        limit = s.len();
+        decl = body_const(&s, name, limit);
+    }
     let ty: u64 = der_kind(&s, decl);
     let eq: usize = der_annotation(&s, decl);
     let start: usize = next(&s, eq);
-    if decl == 0 || ty < 128 || ty % 16 != 3 || !at(&s, eq, b"=") { return 0; }
+    if decl == 0 || ty < 128 || ty % 16 < 3 || ty % 16 > 5 || (!words && ty % 16 != 3) || !at(&s, eq, b"=") { return 0; }
     if ch(&s, start) == 98 && ch(&s, start + 1) == 34 {
-        if !body_bytes(&s, start, false, &mut dst) { return 0; }
+        if ty % 16 != 3 || !body_bytes(&s, start, false, &mut dst) { return 0; }
         return ty;
     }
     let stop: usize = closing(&s, start);
@@ -927,7 +1184,7 @@ fn body_table(s: &[u8], name: usize, limit: usize, dst: &mut Vec<u8>) -> u64 use
     while p < stop
         decreases stop - p
     {
-        if number_type(&s, p) != 9 || number_value(&s, p) > 255 || (n != 0 && !append_bytes(&mut dst, b", "))
+        if number_type(&s, p) != 9 || number_value(&s, p) > ex_max(ty % 8) || (n != 0 && !append_bytes(&mut dst, b", "))
             || !ex_int(&mut dst, number_value(&s, p)) { return 0; }
         n += 1;
         p = next(&s, p);
@@ -944,20 +1201,27 @@ fn body_const(s: &[u8], name: usize, limit: usize) -> usize {
     if !ident(&s, name) { return 0; }
     let mut p: usize = skip(&s, 0);
     while p < limit
-        decreases limit - p
+        decreases s.len() - p
     {
         if at(&s, p, b"const") && same_token(&s, name, next(&s, p)) {
             let colon: usize = next(&s, next(&s, p));
             if at(&s, colon, b":") { return next(&s, colon); }
             return 0;
         }
-        if at(&s, p, b"{") { p = closing(&s, p); }
         p = next(&s, p);
     }
     return 0;
 }
 
-fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+// Render the modulus explicitly for 64-bit values. 2^64 cannot
+// be formed in a machine word, though it is a valid mathematical Int.
+fn body_modulo(dst: &mut Vec<u8>, ty: u64) -> bool uses alloc {
+    if ty < 3 || ty > 5 || !append_bytes(&mut dst, b" % ") { return false; }
+    if ty == 5 { return append_bytes(&mut dst, b"(18446744073709551616 : Int))"); }
+    return ex_int(&mut dst, ex_max(ty) + 1) && out_byte(&mut dst, 41);
+}
+
+fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, expect: u64, target: &[u8], fuel: usize,
     dst: &mut Vec<u8>, value: &mut Vec<u8>) -> u64 uses alloc {
     if fuel == 0 || first >= limit || limit > s.len() { return 0; }
@@ -987,15 +1251,17 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     if op < limit {
         let mut rank: usize = ex_rank(&s, op);
         let division: bool = at(&s, op, b"/") || at(&s, op, b"%");
-        let left_shift: bool = at(&s, op, b"<<");
+        let wrap_shift: bool = at(&s, op, b"<<%");
+        if st[640] == 0 && (wrap_shift || at(&s, op, b"-%")) { return 0; }
+        let left_shift: bool = at(&s, op, b"<<") || wrap_shift;
         let shift: bool = left_shift || at(&s, op, b">>");
         let truncate: bool = at(&s, op, b"as%");
-        let wrapping: bool = at(&s, op, b"+%");
+        let wrapping: bool = at(&s, op, b"+%") || at(&s, op, b"-%");
         if division || shift || wrapping || at(&s, op, b"*") || at(&s, op, b"&") || at(&s, op, b"|") || at(&s, op, b"^") { rank = 5; }
         if (rank == 6 && at(&s, op, b"as")) || truncate {
             let cast: usize = next(&s, op);
             ty = der_kind(&s, cast);
-            if next(&s, cast) != limit || ty < 3 || (ty > 5 && ty != 23 && ty != 24) { return 0; }
+            if next(&s, cast) != limit || ty < 3 || (ty > 5 && !(ty == 6 && st[642] == 1) && ty != 23 && ty != 24) { return 0; }
             let prior: u64 = body_term(&s, first, op, &key, &mut st, &mut vars, &mut facts, 0, b"", fuel - 1, &mut dst, &mut rhs);
             let mut bound: Vec<u8> = vec_new();
             if truncate {
@@ -1044,13 +1310,16 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
         }
         let mut other: u64 = lhs;
         if shift { other = 4; }
-        if lhs < 2 || (lhs > 6 && lhs < 128 && lhs != 23 && lhs != 24) || ((lhs == 6 || lhs == 23 || lhs == 24) && rank != 4)
+        if lhs < 2 || (lhs > 6 && lhs < 128 && lhs != 23 && lhs != 24) || ((lhs == 6 || lhs == 23 || lhs == 24) && rank != 4 && !(st[644] >= 11 && lhs == 23 && division))
             || ((lhs == 2 || lhs >= 128) && !at(&s, op, b"==") && !at(&s, op, b"!="))
             || body_term(&s, r, limit, &key, &mut st, &mut vars, &mut facts, other, b"", fuel - 1, &mut dst, &mut right) != other { return 0; }
         if wrapping {
-            if lhs < 3 || lhs > 4 || !append_bytes(&mut rhs, b"((") || !append_bytes(&mut rhs, &left)
-                || !append_bytes(&mut rhs, b" + ") || !append_bytes(&mut rhs, &right) || !append_bytes(&mut rhs, b") % ")
-                || !ex_int(&mut rhs, ex_max(lhs) + 1) || !out_byte(&mut rhs, 41)
+            if lhs > 4 && st[640] == 0 { return 0; }
+            if !append_bytes(&mut rhs, b"((") || !append_bytes(&mut rhs, &left) { return 0; }
+            if at(&s, op, b"-%") {
+                if !append_bytes(&mut rhs, b" - ") { return 0; }
+            } else if !append_bytes(&mut rhs, b" + ") { return 0; }
+            if !append_bytes(&mut rhs, &right) || !out_byte(&mut rhs, 41) || !body_modulo(&mut rhs, lhs)
                 || !body_bind(&mut st, &mut vars, &mut facts, lhs, &target, &rhs, &mut value) { return 0; }
             return lhs;
         }
@@ -1061,7 +1330,7 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
             let mut check: Vec<u8> = vec_new();
             if lhs < 3 || !append_bytes(&mut check, &right) || !append_bytes(&mut check, b" < ")
                 || !ex_int(&mut check, width) || !body_emit(&key, &mut st, &vars, &facts, b".shift.", 1, &check, &mut dst)
-                || !out_byte(&mut rhs, 40) || !append_bytes(&mut rhs, &left) { return 0; }
+                || (wrap_shift && !out_byte(&mut rhs, 40)) || !out_byte(&mut rhs, 40) || !append_bytes(&mut rhs, &left) { return 0; }
             if left_shift {
                 if !append_bytes(&mut rhs, b" * ") { return 0; }
             } else if !append_bytes(&mut rhs, b" / ") { return 0; }
@@ -1078,7 +1347,9 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
             } else if !append_bytes(&mut rhs, b"(Makoto.pow2 ") || !append_bytes(&mut rhs, &right)
                 || !out_byte(&mut rhs, 41) { return 0; }
             if !out_byte(&mut rhs, 41) { return 0; }
-            if left_shift {
+            if wrap_shift {
+                if !body_modulo(&mut rhs, lhs) { return 0; }
+            } else if left_shift {
                 let mut range: Vec<u8> = vec_new();
                 if !der_bound(lhs, &rhs, &mut range) || !body_emit(&key, &mut st, &vars, &facts, b".overflow.", 1, &range, &mut dst) { return 0; }
             }
@@ -1135,6 +1406,18 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
         if !append_bytes(&mut rhs, &arg) || !out_byte(&mut rhs, 41) { return 0; }
     } else if second < limit && ident(&s, first) && at(&s, second, b"{") {
         return body_constructor(&s, first, limit, &key, &mut st, &mut vars, &mut facts, &target, fuel - 1, &mut dst, &mut value);
+    } else if expect == 28 && at(&s, first, b"None") && second == limit {
+        if !append_bytes(&mut rhs, b"(none : Option ") || !shape_label(&s, shape_name(&s, 32), &mut rhs)
+            || !out_byte(&mut rhs, 41) || !body_shape(&s, &mut st, &mut vars, &mut facts, 28, &target, &rhs, &mut value) { return 0; }
+        return 28;
+    } else if expect == 28 && at(&s, first, b"Some") && at(&s, second, b"(") {
+        let close: usize = closing(&s, second);
+        let mut item: Vec<u8> = vec_new();
+        if next(&s, close) != limit || body_term(&s, next(&s, second), close, &key, &mut st, &mut vars, &mut facts,
+            32, b"", fuel - 1, &mut dst, &mut item) != 32 || !append_bytes(&mut rhs, b"(some ")
+            || !append_bytes(&mut rhs, &item) || !out_byte(&mut rhs, 41)
+            || !body_shape(&s, &mut st, &mut vars, &mut facts, 28, &target, &rhs, &mut value) { return 0; }
+        return 28;
     } else if at(&s, first, b"None") && second == limit {
         ty = 21;
         if !append_bytes(&mut rhs, b"(none : Option Int)") { return 0; }
@@ -1145,7 +1428,7 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
         if next(&s, close) != limit || body_term(&s, next(&s, second), close, &key, &mut st, &mut vars,
             &mut facts, 5, b"", fuel - 1, &mut dst, &mut contained) != 5
             || !append_bytes(&mut rhs, b"(some ") || !append_bytes(&mut rhs, &contained) || !out_byte(&mut rhs, 41) { return 0; }
-    } else if at(&s, first, b"u64") && at(&s, second, b"::") && at(&s, next(&s, second), b"MAX")
+    } else if (at(&s, first, b"u64") || at(&s, first, b"usize")) && at(&s, second, b"::") && at(&s, next(&s, second), b"MAX")
         && next(&s, next(&s, second)) == limit {
         if target.len() == 0 {
             if !ex_int(&mut value, 18446744073709551615) { return 0; }
@@ -1170,7 +1453,7 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
             let j: usize = body_find(&s, first, &st);
             if j == 0 {
                 if expect == 7 && target.len() == 0 {
-                    return body_table(&s, first, st[5] as usize, &mut value);
+                    return body_table(&s, first, st[5] as usize, &key, st[640] == 1, st[642] == 1, &mut value);
                 }
                 if expect >= 32 && expect < 128 {
                     let pos: usize = shape_const(&s, first);
@@ -1178,11 +1461,14 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
                         || !body_shape(&s, &mut st, &mut vars, &mut facts, expect, &target, &rhs, &mut value) { return 0; }
                     return expect;
                 }
-                let decl: usize = body_const(&s, first, st[5] as usize);
+                let decl: usize = body_const(&s, first, s.len());
                 let eq: usize = next(&s, decl);
                 let item: usize = next(&s, eq);
                 ty = ex_kind(&s, decl);
-                if decl == 0 || !at(&s, eq, b"=") || ty < 3 || ty > 5 || number_type(&s, item) == 0
+                if st[642] == 1 && at(&s, decl, b"i64") {
+                    if !signed_constant(&s, first, &mut rhs) { return 0; }
+                    ty = 6;
+                } else if decl == 0 || !at(&s, eq, b"=") || ty < 3 || ty > 5 || number_type(&s, item) == 0
                     || !at(&s, next(&s, item), b";") || number_value(&s, item) > ex_max(ty)
                     || !ex_int(&mut rhs, number_value(&s, item)) { return 0; }
             } else {
@@ -1198,11 +1484,30 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
         let j: usize = body_find(&s, first, &st);
         if j == 0 && at(&s, second, b"[") {
             let mut entry: Vec<u8> = vec_new();
-            let kind: u64 = body_table(&s, first, st[5] as usize, &mut rhs);
+            let kind: u64 = body_table(&s, first, st[5] as usize, &key, st[640] == 1, st[642] == 1, &mut rhs);
             let close: usize = closing(&s, second);
             if kind == 0 || next(&s, close) != limit || !body_bind(&mut st, &mut vars, &mut facts, kind, b"", &rhs, &mut entry)
-                || !body_index(&s, next(&s, second), close, &key, &mut st, &mut vars, &mut facts, &target, fuel - 1, &mut dst, &mut value, &entry, 3) { return 0; }
-            return 3;
+                || !body_index(&s, next(&s, second), close, &key, &mut st, &mut vars, &mut facts, &target, fuel - 1, &mut dst, &mut value, &entry, kind % 8) { return 0; }
+            return kind % 8;
+        }
+        if j != 0 && st[j + 1] >= 32 && st[j + 1] < 128 && at(&s, second, b".") {
+            let field: usize = next(&s, second);
+            let kind: u64 = shape_field(&s, st[j + 1], field);
+            let bracket: usize = next(&s, field);
+            if kind >= 128 {
+                let mut owner: Vec<u8> = vec_new();
+                if !body_local(&s, first, st[j + 2], st[j + 640], &mut owner)
+                    || !der_field(&s, &owner, field, &mut rhs) { return 0; }
+                if bracket == limit {
+                    if target.len() == 0 && append_bytes(&mut value, &rhs) { return kind; }
+                    return 0;
+                }
+                let close: usize = closing(&s, bracket);
+                if !at(&s, bracket, b"[") || next(&s, close) != limit
+                    || !body_index(&s, next(&s, bracket), close, &key, &mut st, &mut vars, &mut facts, &target, fuel - 1,
+                        &mut dst, &mut value, &rhs, 3) { return 0; }
+                return 3;
+            }
         }
         if j != 0 && st[j + 1] >= 32 && st[j + 1] < 128 && at(&s, second, b".") && next(&s, next(&s, second)) == limit {
             let mut owner: Vec<u8> = vec_new();
@@ -1212,14 +1517,15 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
                 || !body_bind(&mut st, &mut vars, &mut facts, kind, &target, &rhs, &mut value) { return 0; }
             return kind;
         }
-        if j != 0 && st[j + 1] == 22 && at(&s, second, b".") && next(&s, next(&s, second)) == limit {
+        if j != 0 && (st[j + 1] == 22 || st[j + 1] == 25) && at(&s, second, b".") && next(&s, next(&s, second)) == limit {
             let mut owner: Vec<u8> = vec_new();
+            if st[j + 1] == 25 && shape_field(&s, 32, next(&s, second)) != 5 { return 0; }
             if !body_local(&s, first, st[j + 2], st[j + 640], &mut owner)
                 || !der_field(&s, &owner, next(&s, second), &mut rhs)
                 || !body_bind(&mut st, &mut vars, &mut facts, 5, &target, &rhs, &mut value) { return 0; }
             return 5;
         }
-        if j == 0 || (st[j + 1] != 7 && st[j + 1] != 18 && st[j + 1] != 19 && st[j + 1] != 11 && st[j + 1] != 15 && st[j + 1] != 16 && st[j + 1] < 128) { return 0; }
+        if j == 0 || (st[j + 1] != 7 && st[j + 1] != 18 && st[j + 1] != 19 && st[j + 1] != 14 && st[j + 1] != 29 && st[j + 1] != 11 && st[j + 1] != 13 && st[j + 1] != 14 && st[j + 1] != 15 && st[j + 1] != 16 && st[j + 1] < 128) { return 0; }
         let mut list: Vec<u8> = vec_new();
         if !body_local(&s, first, st[j + 2], st[j + 640], &mut list) { return 0; }
         if (st[j + 1] == 15 || st[j + 1] == 16) && !append_bytes(&mut list, b".elems") { return 0; }
@@ -1233,7 +1539,7 @@ fn body_term(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
                 return st[j + 1];
             }
             let mut element: u64 = 3;
-            if st[j + 1] == 11 { element = 5; }
+            if st[j + 1] == 11 || st[j + 1] == 13 { element = 5; }
             if st[j + 1] >= 128 { element = st[j + 1] % 8; }
             if next(&s, last) != limit
                 || !body_index(&s, next(&s, second), last, &key, &mut st, &mut vars, &mut facts, &target, fuel - 1,
@@ -1264,7 +1570,7 @@ fn body_seek(s: &[u8], first: usize, limit: usize, token: &[u8]) -> usize {
 
 // The checked frontend inserts a drop before a return for each owned
 // vector still in scope. Borrowed parameters do not own their storage.
-fn body_drops(st: &mut [u64; 1283], start: usize) {
+fn body_drops(st: &mut [u64; 3331], start: usize) {
     let mut i: usize = start;
     while i < st[4] as usize
         decreases st[4] as usize - i
@@ -1274,7 +1580,7 @@ fn body_drops(st: &mut [u64; 1283], start: usize) {
     }
 }
 
-fn body_return(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_return(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, clauses: &[u8], ctx: &mut [u64; 128],
     env: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
     let mut begin: usize = first;
@@ -1298,7 +1604,7 @@ fn body_return(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 
         decreases result_slot - argument
     {
         let t: u64 = ctx[argument + 1];
-        if t == 16 || t == 19 || (t >= 128 && t % 16 >= 8) {
+        if t == 16 || t == 13 || t == 14 || t == 19 || t == 25 || (t >= 128 && t % 16 >= 8) {
             let n: usize = ctx[0] as usize;
             if n > 125 { return false; }
             ctx[n] = ctx[argument];
@@ -1333,7 +1639,7 @@ fn body_return(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 
 
 // Evaluate list elements in order so each nonliteral element contributes
 // its own checks and its assigned value is available to the list expression.
-fn body_elements(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_elements(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, hint: u64, dst: &mut Vec<u8>, list: &mut Vec<u8>) -> u64 uses alloc {
     if !at(&s, first, b"[") || !append_bytes(&mut list, b"([") { return 0; }
     let close: usize = closing(&s, first);
@@ -1358,7 +1664,7 @@ fn body_elements(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64;
     return 128 + n * 16 + ty;
 }
 
-fn body_array(s: &[u8], first: usize, semi: usize, st: &mut [u64; 1283], vars: &mut Vec<u8>,
+fn body_array(s: &[u8], first: usize, semi: usize, st: &mut [u64; 3331], vars: &mut Vec<u8>,
     facts: &mut Vec<u8>, ty: u64, target: &[u8], value: &mut Vec<u8>) -> bool uses alloc {
     let init: usize = next(&s, first);
     let sep: usize = next(&s, init);
@@ -1373,14 +1679,16 @@ fn body_array(s: &[u8], first: usize, semi: usize, st: &mut [u64; 1283], vars: &
         && out_byte(&mut rhs, 41) && body_bind(&mut st, &mut vars, &mut facts, ty, &target, &rhs, &mut value);
 }
 
-fn body_write(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_write(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
     let open: usize = next(&s, name);
     let close: usize = closing(&s, open);
     let equals: usize = next(&s, close);
     let ty: u64 = st[j + 1];
+    let mut element: u64 = ty % 8;
+    if ty == 14 { element = 3; }
     let compound: bool = at(&s, equals, b"+=") || at(&s, equals, b"-=");
-    if (ty < 128 && ty != 19) || (!compound && !at(&s, equals, b"=")) { return false; }
+    if (ty < 128 && ty != 13 && ty != 14 && ty != 19) || (!compound && !at(&s, equals, b"=")) { return false; }
     let mut list: Vec<u8> = vec_new();
     let mut argument: Vec<u8> = vec_new();
     let mut index: Vec<u8> = vec_new();
@@ -1406,15 +1714,15 @@ fn body_write(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &mut
         let mut check: Vec<u8> = vec_new();
         if !append_bytes(&mut old_term, b"(Makoto.Seq.get ") || !append_bytes(&mut old_term, &list)
             || !out_byte(&mut old_term, 32) || !append_bytes(&mut old_term, &index) || !out_byte(&mut old_term, 41)
-            || !body_bind(&mut st, &mut vars, &mut facts, ty % 8, b"", &old_term, &mut left)
-            || body_term(&s, next(&s, equals), semi, &key, &mut st, &mut vars, &mut facts, ty % 8, b"", 48, &mut dst, &mut right) != ty % 8
+            || !body_bind(&mut st, &mut vars, &mut facts, element, b"", &old_term, &mut left)
+            || body_term(&s, next(&s, equals), semi, &key, &mut st, &mut vars, &mut facts, element, b"", 48, &mut dst, &mut right) != element
             || !out_byte(&mut sum, 40) || !append_bytes(&mut sum, &left) || !out_byte(&mut sum, 32)
             || !out_byte(&mut sum, ch(&s, equals)) || !out_byte(&mut sum, 32) || !append_bytes(&mut sum, &right)
-            || !out_byte(&mut sum, 41) || !der_bound(ty % 8, &sum, &mut check)
+            || !out_byte(&mut sum, 41) || !der_bound(element, &sum, &mut check)
             || !body_emit(&key, &mut st, &vars, &facts, b".overflow.", 1, &check, &mut dst)
-            || !body_bind(&mut st, &mut vars, &mut facts, ty % 8, b"", &sum, &mut item) { return false; }
-    } else if body_term(&s, next(&s, equals), semi, &key, &mut st, &mut vars, &mut facts, ty % 8,
-        b"", 48, &mut dst, &mut item) != ty % 8 { return false; }
+            || !body_bind(&mut st, &mut vars, &mut facts, element, b"", &sum, &mut item) { return false; }
+    } else if body_term(&s, next(&s, equals), semi, &key, &mut st, &mut vars, &mut facts, element,
+        b"", 48, &mut dst, &mut item) != element { return false; }
     st[j + 2] = st[j + 512] + 1;
     st[j + 512] = st[j + 2];
     return body_local(&s, name, st[j + 2], st[j + 640], &mut target)
@@ -1423,7 +1731,7 @@ fn body_write(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &mut
         && body_bind(&mut st, &mut vars, &mut facts, ty, &target, &rhs, &mut updated);
 }
 
-fn body_mutation(s: &[u8], st: &mut [u64; 1283], j: usize, write: &[u8], vars: &mut Vec<u8>, facts: &mut Vec<u8>) -> bool uses alloc {
+fn body_mutation(s: &[u8], st: &mut [u64; 3331], j: usize, write: &[u8], vars: &mut Vec<u8>, facts: &mut Vec<u8>) -> bool uses alloc {
     return body_changed(&s, &mut st, j, &mut vars) && body_written(&s, &st, j, &write, &mut facts);
 }
 
@@ -1432,16 +1740,16 @@ fn body_written(s: &[u8], st: &[u64], j: usize, write: &[u8], facts: &mut Vec<u8
     return body_local(&s, st[j] as usize, st[j + 2], st[j + 640], &mut name) && body_equal(&mut facts, &name, &write);
 }
 
-fn body_changed(s: &[u8], st: &mut [u64; 1283], j: usize, vars: &mut Vec<u8>) -> bool uses alloc {
-    if j == 0 || (st[j + 1] < 128 && st[j + 1] != 15 && st[j + 1] != 16) { return false; }
+fn body_changed(s: &[u8], st: &mut [u64; 3331], j: usize, vars: &mut Vec<u8>) -> bool uses alloc {
+    if j == 0 || (st[j + 1] < 128 && st[j + 1] != 13 && st[j + 1] != 14 && st[j + 1] != 15 && st[j + 1] != 16 && st[j + 1] != 25) { return false; }
     let mut name: Vec<u8> = vec_new();
     st[j + 2] = st[j + 512] + 1;
     st[j + 512] = st[j + 2];
     return body_local(&s, st[j] as usize, st[j + 2], st[j + 640], &mut name)
-        && der_variable(st[j + 1], &name, &mut vars);
+        && shape_var(&s, st[j + 1], &name, &mut vars);
 }
 
-fn body_compound(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_compound(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, dst: &mut Vec<u8>, value: &mut Vec<u8>) -> bool uses alloc {
     let op: usize = next(&s, name);
     let ty: u64 = st[j + 1];
@@ -1449,7 +1757,7 @@ fn body_compound(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &
     let mut left: Vec<u8> = vec_new();
     let mut right: Vec<u8> = vec_new();
     let mut formula: Vec<u8> = vec_new();
-    if ty < 3 || ty > 5 || !body_local(&s, name, st[j + 2], st[j + 640], &mut lhs)
+    if ty < 3 || (ty > 5 && !(ty == 6 && st[644] >= 8)) || !body_local(&s, name, st[j + 2], st[j + 640], &mut lhs)
         || !body_bind(&mut st, &mut vars, &mut facts, ty, b"", &lhs, &mut left)
         || body_term(&s, next(&s, op), semi, &key, &mut st, &mut vars, &mut facts, ty, b"", 48, &mut dst, &mut right) != ty { return false; }
     if at(&s, op, b"+=") || at(&s, op, b"-=") {
@@ -1465,7 +1773,7 @@ fn body_compound(s: &[u8], name: usize, j: usize, semi: usize, key: &[u8], st: &
     return body_bind(&mut st, &mut vars, &mut facts, ty, b"", &formula, &mut value);
 }
 
-fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_assignment(s: &[u8], block: usize, first: usize, semi: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
     if at(&s, first, b"assert") {
         let mut scope: [u64; 128] = [0; 128];
@@ -1476,6 +1784,15 @@ fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u6
             || body_check_access(&s, &scope, &env, start, semi, &key, &mut st, &vars, &facts, &mut dst, 1) == 0
             || !body_emit(&key, &mut st, &vars, &facts, b".assert.", 1, &prop, &mut dst)
             || !append_bytes(&mut facts, &prop) || !out_byte(&mut facts, 0) { return false; }
+        if st[644] >= 11 {
+            let mut scan: usize = start;
+            while scan < semi
+                decreases semi - scan
+            {
+                if at(&s, scan, b"forall") { st[766] = st[766] + 1; }
+                scan = next(&s, scan);
+            }
+        }
         st[0] = st[0] + 1;
         return true;
     }
@@ -1501,7 +1818,15 @@ fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u6
         st[k] = name as u64;
         st[767] = st[767] + 1;
         st[st[4] as usize + 640] = shadow;
-        if !ident(&s, name) || body_find(&s, name, &st) != 0 || !body_local(&s, name, 0, shadow, &mut target) { return false; }
+        // Admit scalar shadowing only across block boundaries. Never
+        // capture a parameter, a loan, or another local in this block.
+        // The initializer is evaluated before body_push installs the name.
+        let outer: usize = body_find(&s, name, &st);
+        if outer != 0 {
+            if shadow == 0 || st[outer] >= block as u64 || ty < 3 || ty > 5
+                || st[outer + 1] != ty || !at(&s, colon, b":") { return false; }
+        }
+        if !ident(&s, name) || !body_local(&s, name, 0, shadow, &mut target) { return false; }
         if at(&s, colon, b"=") {
             if ident(&s, ann) && at(&s, next(&s, ann), b"{") {
                 let mut literal: Vec<u8> = vec_new();
@@ -1512,6 +1837,24 @@ fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u6
                     && body_equal(&mut facts, &target, &literal) && append_bytes(&mut facts, &domain)
                     && out_byte(&mut facts, 0) && body_push(&mut st, name, 22);
             }
+            if st[640] == 1 && at(&s, ann, b"if") {
+                // Infer the result type from an existing local in the
+                // else arm. body_choice checks both arms against it.
+                let then: usize = body_seek(&s, next(&s, ann), semi, b"{");
+                let no: usize = next(&s, next(&s, closing(&s, then)));
+                let local: usize = next(&s, no);
+                let mut slot: usize = body_find(&s, local, &st);
+                if st[641] == 1 && slot == 0 && number_type(&s, local) == 9 {
+                    let candidate: usize = next(&s, then);
+                    if next(&s, candidate) == closing(&s, then) { slot = body_find(&s, candidate, &st); }
+                }
+                if slot == 0 || next(&s, local) != closing(&s, no) { return false; }
+                let kind: u64 = st[slot + 1];
+                let mut chosen: Vec<u8> = vec_new();
+                return kind >= 2 && kind <= 5 && body_term(&s, ann, semi, &key, &mut st, &mut vars, &mut facts,
+                    kind, b"", 48, &mut dst, &mut chosen) == kind && body_bind(&mut st, &mut vars, &mut facts, kind,
+                    &target, &chosen, &mut value) && body_push(&mut st, name, kind);
+            }
             if !at(&s, ann, b"[") {
                 let rhs_ty: u64 = body_term(&s, ann, semi, &key, &mut st, &mut vars, &mut facts, 0, &target, 48, &mut dst, &mut value);
                 return rhs_ty > 1 && body_push(&mut st, name, rhs_ty);
@@ -1519,7 +1862,8 @@ fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u6
             let base: usize = next(&s, ann);
             let divider: usize = next(&s, base);
             if at(&s, divider, b";") {
-                let elem: u64 = number_type(&s, base) as u64;
+                let mut elem: u64 = number_type(&s, base) as u64;
+                if st[644] >= 9 && elem == 6 { elem = 5; }
                 let count: u64 = number_value(&s, next(&s, divider));
                 if elem < 3 || elem > 5 || count > 65535 { return false; }
                 let array_type: u64 = 128 + count * 16 + elem;
@@ -1541,6 +1885,12 @@ fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u6
                     && body_push(&mut st, name, ty);
             }
             return body_array(&s, init, semi, &mut st, &mut vars, &mut facts, ty, &target, &mut value)
+                && body_push(&mut st, name, ty);
+        }
+        if at(&s, next(&s, eq), b"if") {
+            let mut chosen: Vec<u8> = vec_new();
+            return body_term(&s, next(&s, eq), semi, &key, &mut st, &mut vars, &mut facts, ty,
+                b"", 48, &mut dst, &mut chosen) == ty && body_bind(&mut st, &mut vars, &mut facts, ty, &target, &chosen, &mut value)
                 && body_push(&mut st, name, ty);
         }
         if (ty > 6 && ty < 32 && ty != 15 && ty != 23 && ty != 24) || body_term(&s, next(&s, eq), semi, &key, &mut st, &mut vars, &mut facts, ty,
@@ -1573,6 +1923,22 @@ fn body_assignment(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u6
     let op: usize = next(&s, name);
     if j != 0 && at(&s, op, b"[") { return body_write(&s, name, j, semi, &key, &mut st, &mut vars, &mut facts, &mut dst); }
     if j == 0 { return false; }
+    if st[j + 1] == 25 && at(&s, op, b".") {
+        let field: usize = next(&s, op);
+        let eq: usize = next(&s, field);
+        let mut record: Vec<u8> = vec_new();
+        let mut src: Vec<u8> = vec_new();
+        let mut result_value: Vec<u8> = vec_new();
+        if !at(&s, eq, b"=") || shape_field(&s, 32, field) != 5
+            || body_term(&s, next(&s, eq), semi, &key, &mut st, &mut vars, &mut facts, 5, b"", 48, &mut dst, &mut src) != 5
+            || !append_bytes(&mut record, b"({ ") || !body_local(&s, name, st[j + 2], st[j + 640], &mut record)
+            || !append_bytes(&mut record, b" with f_") || !append_bytes(&mut record, &s[field..end(&s, field)])
+            || !append_bytes(&mut record, b" := ") || !append_bytes(&mut record, &src) || !append_bytes(&mut record, b" })") { return false; }
+        st[j + 2] = st[j + 512] + 1;
+        st[j + 512] = st[j + 2];
+        return body_local(&s, name, st[j + 2], st[j + 640], &mut target)
+            && body_shape(&s, &mut st, &mut vars, &mut facts, 32, &target, &record, &mut result_value);
+    }
     let kind: u64 = st[j + 1];
     if !at(&s, op, b"=") {
         if !body_compound(&s, name, j, semi, &key, &mut st, &mut vars, &mut facts, &mut dst, &mut value) { return false; }
@@ -1629,7 +1995,7 @@ fn body_snapshot(st: &[u64], saved: &mut [u64; 128]) {
     }
 }
 
-fn body_restore(st: &mut [u64; 1283], saved: &[u64]) {
+fn body_restore(st: &mut [u64; 3331], saved: &[u64]) {
     st[4] = saved[4];
     let mut i: usize = 8;
     while i < st[4] as usize
@@ -1640,7 +2006,7 @@ fn body_restore(st: &mut [u64; 1283], saved: &[u64]) {
     }
 }
 
-fn body_join(s: &[u8], st: &mut [u64; 1283], yes: &[u64], on: &[u8], off: &[u8],
+fn body_join(s: &[u8], st: &mut [u64; 3331], yes: &[u64], on: &[u8], off: &[u8],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>) -> bool uses alloc {
     let mut i: usize = 8;
     while i < st[4] as usize
@@ -1687,10 +2053,13 @@ fn body_context(s: &[u8], st: &[u64], ctx: &mut [u64; 128], env: &mut Vec<u8>) -
     while i < st[4] as usize
         decreases st[4] as usize - i
     {
+        // The predicate context uses one spelling per binding. Refuse
+        // an ambiguous environment rather than using a hidden value.
+        if body_find(&s, st[i] as usize, &st) != i { return false; }
         ctx[i - 4] = st[i];
         ctx[i - 3] = st[i + 1];
         if st[i + 1] == 15 || st[i + 1] == 16 { ctx[i - 3] = 17; }
-        if st[i + 1] == 18 || st[i + 1] == 19 { ctx[i - 3] = 7; }
+        if st[i + 1] == 18 || st[i + 1] == 19 || st[i + 1] == 14 || st[i + 1] == 29 { ctx[i - 3] = 7; }
         if st[i + 1] >= 128 {
             ctx[i - 3] = 11;
             if st[i + 1] % 8 == 3 { ctx[i - 3] = 7; }
@@ -1701,11 +2070,14 @@ fn body_context(s: &[u8], st: &[u64], ctx: &mut [u64; 128], env: &mut Vec<u8>) -
     }
     ctx[0] = (i - 4) as u64;
     ctx[1] = st[766];
+    if st[644] >= 9 { ctx[127] = 18446744073709551614; }
+    if st[644] == 10 { ctx[127] = 18446744073709551613; }
+    if st[644] >= 11 { ctx[127] = 18446744073709551612; }
     return true;
 }
 
 fn body_check_access(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, key: &[u8],
-    st: &mut [u64; 1283], vars: &[u8], facts: &[u8], dst: &mut Vec<u8>, ordinal: usize) -> usize uses alloc {
+    st: &mut [u64; 3331], vars: &[u8], facts: &[u8], dst: &mut Vec<u8>, ordinal: usize) -> usize uses alloc {
     let mut id: Vec<u8> = vec_new();
     if !append_bytes(&mut id, &key) || !append_bytes(&mut id, b"#s")
         || !put_decimal(&mut id, st[0]) || !append_bytes(&mut id, b".spec_wf.") { return 0; }
@@ -1722,8 +2094,9 @@ fn body_check_access(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usi
         n += 1;
         p = q + 1;
     }
-    let next_id: usize = der_accesses(&s, &ctx, &env, first, limit, &id, &vars, &hyps, n, ordinal, 64, &mut dst);
-    if next_id < ordinal { return 0; }
+    let mut generated: Vec<u8> = vec_new();
+    let next_id: usize = der_accesses(&s, &ctx, &env, first, limit, &id, &vars, &hyps, n, ordinal, 64, &mut generated);
+    if next_id < ordinal || !body_append_statements(&mut dst, &generated) { return 0; }
     st[3] = st[3] + (next_id - ordinal) as u64;
     return next_id;
 }
@@ -1731,13 +2104,14 @@ fn body_check_access(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usi
 // Re-evaluate invariants on entry, at an arbitrary iteration and after
 // executing one symbolic iteration. Earlier clauses are available to
 // the next clause, including its index well-formedness conditions.
-fn body_invariants(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_invariants(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &[u8], facts: &mut Vec<u8>, dst: &mut Vec<u8>, mode: usize, ordinal: usize) -> usize uses alloc {
     let mut ctx: [u64; 128] = [0; 128];
     let mut env: Vec<u8> = vec_new();
     if !body_context(&s, &st, &mut ctx, &mut env) { return 0; }
     let mut p: usize = first;
     let mut i: usize = 1;
+    if mode >= 3 { i = 2; }
     let mut count: usize = ordinal;
     while p < limit
         decreases limit - p
@@ -1746,11 +2120,20 @@ fn body_invariants(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u
         let a: usize = next(&s, p);
         let b: usize = body_seek(&s, a, limit, b"invariant");
         let mut prop: Vec<u8> = vec_new();
+        if at(&s, a, b"forall") {
+            let mut scan: usize = next(&s, body_open(&s, st[7] as usize, st[5] as usize));
+            while scan < a
+                decreases a - scan
+            {
+                if at(&s, scan, b"forall") { ctx[1] = ctx[1] + 1; }
+                scan = next(&s, scan);
+            }
+        }
         if !der_predicate(&s, &ctx, &env, a, b, &mut prop) { return 0; }
         count = body_check_access(&s, &ctx, &env, a, b, &key, &mut st, &vars, &facts, &mut dst, count);
         if count == 0 { return 0; }
-        if mode == 0 && !body_emit(&key, &mut st, &vars, &facts, b".invariant_entry.", i, &prop, &mut dst) { return 0; }
-        if mode == 2 && !body_emit(&key, &mut st, &vars, &facts, b".invariant_preserved.", i, &prop, &mut dst) { return 0; }
+        if mode % 3 == 0 && !body_emit(&key, &mut st, &vars, &facts, b".invariant_entry.", i, &prop, &mut dst) { return 0; }
+        if mode % 3 == 2 && !body_emit(&key, &mut st, &vars, &facts, b".invariant_preserved.", i, &prop, &mut dst) { return 0; }
         if !append_bytes(&mut facts, &prop) || !out_byte(&mut facts, 0) { return 0; }
         i += 1;
         p = b;
@@ -1758,7 +2141,7 @@ fn body_invariants(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u
     return count;
 }
 
-fn body_measure(s: &[u8], first: usize, limit: usize, st: &mut [u64; 1283], value: &mut Vec<u8>,
+fn body_measure(s: &[u8], first: usize, limit: usize, st: &mut [u64; 3331], value: &mut Vec<u8>,
     key: &[u8], vars: &[u8], facts: &[u8], dst: &mut Vec<u8>, ordinal: usize) -> usize uses alloc {
     let mut ctx: [u64; 128] = [0; 128];
     let mut env: Vec<u8> = vec_new();
@@ -1787,9 +2170,10 @@ fn body_measure(s: &[u8], first: usize, limit: usize, st: &mut [u64; 1283], valu
     return ordinal;
 }
 
-fn body_fresh(s: &[u8], first: usize, limit: usize, st: &mut [u64; 1283],
-    vars: &mut Vec<u8>, facts: &mut Vec<u8>) -> bool uses alloc {
+fn body_fresh(s: &[u8], first: usize, limit: usize, st: &mut [u64; 3331],
+    vars: &mut Vec<u8>, facts: &mut Vec<u8>, counter: usize) -> bool uses alloc {
     let mut changed: [u64; 128] = [0; 128];
+    if counter != 0 { changed[counter] = 1; }
     let mut lengths: Vec<u8> = vec_new();
     // A return drops every still-owned vector, so the enclosing loop
     // changes those locals even when it never writes through a loan.
@@ -1802,6 +2186,10 @@ fn body_fresh(s: &[u8], first: usize, limit: usize, st: &mut [u64; 1283],
         if at(&s, p, b"return") { returns = true; }
         let mut write: usize = q;
         if at(&s, q, b"[") { write = next(&s, closing(&s, q)); }
+        if at(&s, q, b".") && at(&s, next(&s, next(&s, q)), b"=") {
+            let owner: usize = body_find(&s, p, &st);
+            if owner != 0 && st[owner + 1] == 25 { changed[owner] = 1; }
+        }
         if at(&s, write, b"=") || at(&s, write, b"+=") || at(&s, write, b"-=")
             || at(&s, p, b"mut") {
             let j: usize = body_find(&s, p, &st);
@@ -1826,9 +2214,9 @@ fn body_fresh(s: &[u8], first: usize, limit: usize, st: &mut [u64; 1283],
             let previous: u64 = st[i + 2];
             st[i + 2] = st[i + 512] + 1;
             st[i + 512] = st[i + 2];
-            if !body_local(&s, st[i] as usize, st[i + 2], st[i + 640], &mut name) || !der_variable(st[i + 1], &name, &mut vars) { return false; }
-            if st[i + 1] > 2 && (!der_bound(st[i + 1], &name, &mut facts) || !out_byte(&mut facts, 0)) { return false; }
-            if st[i + 1] == 19 && (!append_bytes(&mut lengths, b"(Makoto.Seq.len ") || !append_bytes(&mut lengths, &name)
+            if !body_local(&s, st[i] as usize, st[i + 2], st[i + 640], &mut name) || !shape_var(&s, st[i + 1], &name, &mut vars) { return false; }
+            if st[i + 1] > 2 && (!shape_bound(&s, st[i + 1], &name, &mut facts) || !out_byte(&mut facts, 0)) { return false; }
+            if (st[i + 1] == 19 || st[i + 1] == 13 || st[i + 1] == 14) && (!append_bytes(&mut lengths, b"(Makoto.Seq.len ") || !append_bytes(&mut lengths, &name)
                 || !append_bytes(&mut lengths, b") = (Makoto.Seq.len ") || !body_local(&s, st[i] as usize, previous, st[i + 640], &mut lengths)
                 || !out_byte(&mut lengths, 41) || !out_byte(&mut lengths, 0)) { return false; }
         }
@@ -1837,7 +2225,157 @@ fn body_fresh(s: &[u8], first: usize, limit: usize, st: &mut [u64; 1283],
     return append_bytes(&mut facts, &lengths);
 }
 
-fn body_loop(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+// The resolver's half-open range loop evaluates both endpoints once.
+// Its counter is a distinct local. A read-only shadow holds each
+// iteration's old counter while the implicit increment runs first.
+fn range_invariant(s: &[u8], name: usize, version: u64, low: &[u8], high: &[u8],
+    key: &[u8], st: &mut [u64; 3331], vars: &[u8], facts: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut index: Vec<u8> = vec_new();
+    let mut prop: Vec<u8> = vec_new();
+    if !body_local(&s, name, version, 0, &mut index) || !out_byte(&mut prop, 40) || !append_bytes(&mut prop, &low)
+        || !out_text(&mut prop, b" $ ") || !append_bytes(&mut prop, &index) || !out_text(&mut prop, b") & (")
+        || !append_bytes(&mut prop, &index) || !out_text(&mut prop, b" $ ") || !append_bytes(&mut prop, &high)
+        || !out_byte(&mut prop, 41) { return false; }
+    if version == 0 && !body_emit(&key, &mut st, &vars, &facts, b".invariant_entry.", 1, &prop, &mut dst) { return false; }
+    if version == 2 && !body_emit(&key, &mut st, &vars, &facts, b".invariant_preserved.", 1, &prop, &mut dst) { return false; }
+    return append_bytes(&mut facts, &prop) && out_byte(&mut facts, 0);
+}
+
+fn range_step(s: &[u8], name: usize, current: &[u8], key: &[u8], st: &mut [u64; 3331],
+    vars: &mut Vec<u8>, facts: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut shadow: Vec<u8> = vec_new();
+    let mut target: Vec<u8> = vec_new();
+    let mut sum: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let mut bound: Vec<u8> = vec_new();
+    let mut term: Vec<u8> = vec_new();
+    let mut step: Vec<u8> = vec_new();
+    let mut assigned: Vec<u8> = vec_new();
+    let j: usize = body_find(&s, name, &st);
+    let slot: usize = st[4] as usize;
+    if j == 0 || st[j + 2] != 1 || slot > 125
+        || !body_local(&s, name, 0, 1, &mut shadow) || !body_local(&s, name, 2, 0, &mut target)
+        || !body_bind(&mut st, &mut vars, &mut facts, 5, &shadow, &current, &mut value)
+        || !out_byte(&mut sum, 40) || !append_bytes(&mut sum, &current) || !append_bytes(&mut sum, b" + (1 : Int))")
+        || !der_bound(5, &sum, &mut bound)
+        || !body_emit(&key, &mut st, &vars, &facts, b".overflow.", 1, &bound, &mut dst)
+        || !body_bind(&mut st, &mut vars, &mut facts, 5, b"", &sum, &mut term)
+        || !body_bind(&mut st, &mut vars, &mut facts, 5, &target, &term, &mut assigned) { return false; }
+    st[j + 2] = 2;
+    st[j + 512] = 2;
+    st[slot + 640] = 1;
+    return body_push(&mut st, name, 5);
+}
+
+fn body_range(s: &[u8], name: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
+    vars: &mut Vec<u8>, facts: &mut Vec<u8>, clauses: &[u8], ctx: &mut [u64; 128],
+    env: &mut Vec<u8>, dst: &mut Vec<u8>, fuel: usize) -> usize uses alloc {
+    let word: usize = next(&s, name);
+    let low: usize = next(&s, word);
+    let dots: usize = next(&s, low);
+    let high: usize = next(&s, dots);
+    let mut inv: usize = next(&s, high);
+    if st[644] >= 11 && at(&s, inv, b".") {
+        let length: usize = next(&s, inv);
+        let left_paren: usize = next(&s, length);
+        let right_paren: usize = next(&s, left_paren);
+        if !at(&s, length, b"len") || !at(&s, left_paren, b"(") || !at(&s, right_paren, b")") { return 0; }
+        inv = next(&s, right_paren);
+    }
+    let open: usize = body_seek(&s, inv, limit, b"{");
+    let last: usize = closing(&s, open);
+    if !ident(&s, name) || body_find(&s, name, &st) != 0 || !at(&s, word, b"in") || !at(&s, dots, b"..")
+        || last >= limit || st[4] > 122 || st[767] > 1278 { return 0; }
+    let mut seen: usize = 768;
+    while seen < st[767] as usize
+        decreases st[767] as usize - seen
+    {
+        if same_token(&s, name, st[seen] as usize) { return 0; }
+        seen += 1;
+    }
+    st[seen] = name as u64;
+    st[seen + 1] = name as u64;
+    st[767] = st[767] + 2;
+    let mut left: Vec<u8> = vec_new();
+    let mut right: Vec<u8> = vec_new();
+    let mut start: Vec<u8> = vec_new();
+    let mut end: Vec<u8> = vec_new();
+    let mut initial: Vec<u8> = vec_new();
+    let mut current: Vec<u8> = vec_new();
+    let mut later: Vec<u8> = vec_new();
+    let mut binding: Vec<u8> = vec_new();
+    if body_term(&s, low, dots, &key, &mut st, &mut vars, &mut facts, 5, b"", 32, &mut dst, &mut left) != 5
+        || !body_bind(&mut st, &mut vars, &mut facts, 5, b"", &left, &mut start)
+        || body_term(&s, high, inv, &key, &mut st, &mut vars, &mut facts, 5, b"", 32, &mut dst, &mut right) != 5
+        || !body_bind(&mut st, &mut vars, &mut facts, 5, b"", &right, &mut end)
+        || !body_local(&s, name, 0, 0, &mut initial) || !body_local(&s, name, 1, 0, &mut current)
+        || !body_local(&s, name, 2, 0, &mut later) || !body_bind(&mut st, &mut vars, &mut facts, 5, &initial, &start, &mut binding) { return 0; }
+    let site: u64 = st[0];
+    let original: usize = st[4] as usize;
+    st[original + 640] = 0;
+    let mut entry: Vec<u8> = vec_new();
+    if !body_push(&mut st, name, 5) || !append_bytes(&mut entry, &facts)
+        || !range_invariant(&s, name, 0, &start, &end, &key, &mut st, &vars, &mut entry, &mut dst) { return 0; }
+    let a: usize = body_invariants(&s, inv, open, &key, &mut st, &vars, &mut entry, &mut dst, 3, 1);
+    if a == 0 || !body_fresh(&s, next(&s, open), last, &mut st, &mut vars, &mut facts, original)
+        || !range_invariant(&s, name, 1, &start, &end, &key, &mut st, &vars, &mut facts, &mut dst) { return 0; }
+    let b: usize = body_invariants(&s, inv, open, &key, &mut st, &vars, &mut facts, &mut dst, 4, a);
+    let mut saved: [u64; 128] = [0; 128];
+    body_snapshot(&st, &mut saved);
+    let mut nested: Vec<u8> = vec_new();
+    let mut test: Vec<u8> = vec_new();
+    let mut pred: Vec<u8> = vec_new();
+    let mut scoped: Vec<u8> = vec_new();
+    let mut reached: Vec<u8> = vec_new();
+    st[0] = site + 1;
+    if b == 0 || !append_bytes(&mut pred, b"(decide (") || !append_bytes(&mut pred, &current)
+        || !append_bytes(&mut pred, b" < ") || !append_bytes(&mut pred, &end) || !append_bytes(&mut pred, b"))")
+        || !body_bind(&mut st, &mut vars, &mut facts, 2, b"", &pred, &mut test)
+        || !append_bytes(&mut scoped, &vars) || !append_bytes(&mut reached, &facts) || !body_equal(&mut reached, &test, b"true")
+        || !range_step(&s, name, &current, &key, &mut st, &mut scoped, &mut reached, &mut nested)
+        || body_block(&s, next(&s, open), last, &key, &mut st, &mut scoped, &mut reached, &clauses,
+            &mut ctx, &mut env, &mut nested, fuel, b"", 0, 0) != 1 || st[original + 5] != 0 { return 0; }
+    body_drops(&mut st, saved[4] as usize);
+    let continuation: u64 = st[0];
+    st[0] = site;
+    st[4] = saved[4];
+    let mut decrease: Vec<u8> = vec_new();
+    if !range_invariant(&s, name, 2, &start, &end, &key, &mut st, &scoped, &mut reached, &mut dst)
+        || body_invariants(&s, inv, open, &key, &mut st, &scoped, &mut reached, &mut dst, 5, b) == 0
+        || !out_text(&mut decrease, b"((0 : Int) $ (") || !append_bytes(&mut decrease, &end)
+        || !append_bytes(&mut decrease, b" - ") || !append_bytes(&mut decrease, &current)
+        || !out_text(&mut decrease, b")) & ((") || !append_bytes(&mut decrease, &end)
+        || !append_bytes(&mut decrease, b" - ") || !append_bytes(&mut decrease, &later)
+        || !append_bytes(&mut decrease, b") < (") || !append_bytes(&mut decrease, &end)
+        || !append_bytes(&mut decrease, b" - ") || !append_bytes(&mut decrease, &current)
+        || !append_bytes(&mut decrease, b"))")
+        || !body_emit(&key, &mut st, &scoped, &reached, b".termination.", 1, &decrease, &mut dst)
+        || !append_bytes(&mut dst, &nested) || !body_equal(&mut facts, &test, b"false") { return 0; }
+    st[0] = continuation;
+    body_restore(&mut st, &saved);
+    st[4] = original as u64;
+    return next(&s, last);
+}
+
+fn body_continue(s: &[u8], start: usize, wf: usize, before: &[u8], key: &[u8], st: &mut [u64; 3331],
+    vars: &[u8], facts: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
+    if start == 0 || before.len() == 0 || wf == 0 { return false; }
+    let open: usize = body_seek(&s, start, s.len(), b"{");
+    let dec: usize = body_seek(&s, start, open, b"decreases");
+    let inv: usize = body_seek(&s, start, dec, b"invariant");
+    let c: usize = body_invariants(&s, inv, dec, &key, &mut st, &vars, &mut facts, &mut dst, 2, wf);
+    let mut after: Vec<u8> = vec_new();
+    let mut decrease: Vec<u8> = vec_new();
+    if c == 0 || body_measure(&s, next(&s, dec), open, &mut st, &mut after, &key, &vars, &facts, &mut dst, c) == 0
+        || !out_text(&mut decrease, b"((0 : Int) $ ") || !append_bytes(&mut decrease, &before)
+        || !out_text(&mut decrease, b") & (") || !append_bytes(&mut decrease, &after)
+        || !out_text(&mut decrease, b" < ") || !append_bytes(&mut decrease, &before) || !out_byte(&mut decrease, 41)
+        || !body_emit(&key, &mut st, &vars, &facts, b".termination.", 1, &decrease, &mut dst) { return false; }
+    st[0] = st[0] + 1;
+    return true;
+}
+
+fn body_loop(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, clauses: &[u8], ctx: &mut [u64; 128],
     env: &mut Vec<u8>, dst: &mut Vec<u8>, fuel: usize) -> usize uses alloc {
     let open: usize = body_seek(&s, first, limit, b"{");
@@ -1851,7 +2389,7 @@ fn body_loop(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     let mut entry: Vec<u8> = vec_new();
     if !append_bytes(&mut entry, &facts) { return 0; }
     let a: usize = body_invariants(&s, inv, dec, &key, &mut st, &vars, &mut entry, &mut dst, 0, 1);
-    if a == 0 || !body_fresh(&s, next(&s, open), last, &mut st, &mut vars, &mut facts) { return 0; }
+    if a == 0 || !body_fresh(&s, next(&s, open), last, &mut st, &mut vars, &mut facts, 0) { return 0; }
     let b: usize = body_invariants(&s, inv, dec, &key, &mut st, &vars, &mut facts, &mut dst, 1, a);
     let mut before: Vec<u8> = vec_new();
     if b == 0 { return 0; }
@@ -1867,7 +2405,7 @@ fn body_loop(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
     let mut reached: Vec<u8> = vec_new();
     if !append_bytes(&mut scoped, &vars) || !append_bytes(&mut reached, &facts) || !body_equal(&mut reached, &test, b"true")
         || body_block(&s, next(&s, open), last, &key, &mut st, &mut scoped, &mut reached, &clauses,
-            &mut ctx, &mut env, &mut nested, fuel) != 1 { return 0; }
+            &mut ctx, &mut env, &mut nested, fuel, &before, first, wf) != 1 { return 0; }
     body_drops(&mut st, saved[4] as usize);
     let continuation: u64 = st[0];
     st[0] = site;
@@ -1880,7 +2418,7 @@ fn body_loop(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
         || !out_text(&mut decrease, b") & (") || !append_bytes(&mut decrease, &after)
         || !out_text(&mut decrease, b" < ") || !append_bytes(&mut decrease, &before) || !out_byte(&mut decrease, 41)
         || !body_emit(&key, &mut st, &scoped, &reached, b".termination.", 1, &decrease, &mut dst)
-        || !append_bytes(&mut dst, &nested) || !body_equal(&mut facts, &test, b"false") { return 0; }
+        || !body_append_statements(&mut dst, &nested) || !body_equal(&mut facts, &test, b"false") { return 0; }
     st[0] = continuation;
     body_restore(&mut st, &saved);
     return next(&s, last);
@@ -1888,7 +2426,7 @@ fn body_loop(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 12
 
 // Destructure an optional byte. The supported source form handles Some
 // first, with an exiting None arm. Each arm sees its own hypotheses.
-fn body_match(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_match(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, clauses: &[u8], ctx: &mut [u64; 128],
     env: &mut Vec<u8>, dst: &mut Vec<u8>, fuel: usize) -> usize uses alloc {
     let open: usize = next(&s, first);
@@ -1936,14 +2474,14 @@ fn body_match(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1
         || !der_bound(3, &item, &mut branch) || !out_byte(&mut branch, 0) { return 0; }
     st[st[4] as usize + 637] = 0;
     st[0] = st[0] + 1;
-    let success: usize = body_block(&s, next(&s, yes), end_yes, &key, &mut st, &mut arm, &mut branch, &clauses, &mut ctx, &mut env, &mut dst, fuel);
+    let success: usize = body_block(&s, next(&s, yes), end_yes, &key, &mut st, &mut arm, &mut branch, &clauses, &mut ctx, &mut env, &mut dst, fuel, b"", 0, 0);
     if success == 0 { return 0; }
     st[4] = before[4];
     body_snapshot(&st, &mut live);
     body_restore(&mut st, &before);
     if !append_bytes(&mut empty, b"(Option.isSome ") || !append_bytes(&mut empty, &temp)
         || !append_bytes(&mut empty, b") = false") || !out_byte(&mut empty, 0)
-        || body_block(&s, next(&s, no), end_no, &key, &mut st, &mut other, &mut empty, &clauses, &mut ctx, &mut env, &mut dst, fuel) != 2 { return 0; }
+        || body_block(&s, next(&s, no), end_no, &key, &mut st, &mut other, &mut empty, &clauses, &mut ctx, &mut env, &mut dst, fuel, b"", 0, 0) != 2 { return 0; }
     if success == 2 {
         if next(&s, stop) != limit { return 0; }
         return 2;
@@ -1957,7 +2495,7 @@ fn body_match(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1
 
 // The source match may bind a successful Option<usize> while its other
 // arm returns. Keep the return path independent of the capture.
-fn body_capture(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_capture(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, clauses: &[u8], ctx: &mut [u64; 128],
     env: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
     let name: usize = next(&s, first);
@@ -2010,11 +2548,59 @@ fn body_capture(s: &[u8], first: usize, semi: usize, key: &[u8], st: &mut [u64; 
     return true;
 }
 
+fn body_lemma(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
+    vars: &[u8], facts: &mut Vec<u8>, dst: &mut Vec<u8>) -> usize uses alloc {
+    let open: usize = next(&s, first);
+    let mut call: usize = next(&s, open);
+    if st[644] >= 11 { call = first; }
+    let stop: usize = closing(&s, next(&s, call));
+    let semi: usize = next(&s, stop);
+    let close: usize = next(&s, semi);
+    if !at(&s, semi, b";") || (st[644] < 11 && (!at(&s, open, b"{") || !at(&s, close, b"}") || close >= limit)) || close > limit { return 0; }
+    let mut locals: [u64; 128] = [0; 128];
+    let mut data: Vec<u8> = vec_new();
+    let mut ctx: [u64; 128] = [0; 128];
+    let mut env: Vec<u8> = vec_new();
+    if !body_context(&s, &st, &mut locals, &mut data) { return 0; }
+    if st[644] >= 11 && body_check_access(&s, &locals, &data, call, semi, &key, &mut st, &vars, &facts, &mut dst, 1) == 0 { return 0; }
+    let mut p: usize = lemma_arguments(&s, st[5] as usize, call, stop, &locals, &data, &mut ctx, &mut env);
+    let mut count: usize = 1;
+    let mut post: bool = false;
+    if p == 0 { return 0; }
+    while p < s.len() && !at(&s, p, b"{") && !(st[644] >= 11 && at(&s, p, b"decreases"))
+        decreases s.len() - p
+    {
+        let start: usize = next(&s, p);
+        let mut last: usize = start;
+        while last < s.len() && !at(&s, last, b"{") && !at(&s, last, b"requires") && !at(&s, last, b"ensures") && !at(&s, last, b"decreases")
+            decreases s.len() - last
+        { last = next(&s, last); }
+        let mut term: Vec<u8> = vec_new();
+        if !der_predicate(&s, &ctx, &env, start, last, &mut term) { return 0; }
+        if at(&s, p, b"requires") {
+            if post || !body_emit(&key, &mut st, &vars, &facts, b".precondition.", count, &term, &mut dst) { return 0; }
+            count += 1;
+        } else if at(&s, p, b"ensures") {
+            if !append_bytes(&mut facts, &term) || !out_byte(&mut facts, 0) { return 0; }
+            post = true;
+        } else { return 0; }
+        p = last;
+    }
+    if st[644] >= 11 && at(&s, p, b"decreases") {
+        p = next(&s, next(&s, p));
+        if st[644] >= 12 && at(&s, p, b"-") { p = next(&s, next(&s, p)); }
+    }
+    if !post || !at(&s, p, b"{") || (st[644] < 11 && !at(&s, next(&s, p), b"}")) { return 0; }
+    st[0] = st[0] + 1;
+    if st[644] >= 11 { return close; }
+    return next(&s, close);
+}
+
 // Return 1 for a live successor, 2 when all paths have returned and
 // zero for syntax or operations outside this source checker.
-fn body_block(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1283],
+fn body_block(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 3331],
     vars: &mut Vec<u8>, facts: &mut Vec<u8>, clauses: &[u8], ctx: &mut [u64; 128],
-    env: &mut Vec<u8>, dst: &mut Vec<u8>, fuel: usize) -> usize uses alloc {
+    env: &mut Vec<u8>, dst: &mut Vec<u8>, fuel: usize, prior_measure: &[u8], loop_start: usize, wf: usize) -> usize uses alloc {
     if fuel == 0 || limit > s.len() { return 0; }
     let mut p: usize = first;
     while p < limit
@@ -2052,7 +2638,7 @@ fn body_block(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1
             let a: usize = yes.len();
             let b: usize = no.len();
             let y: usize = body_block(&s, next(&s, then), last, &key, &mut st, &mut left, &mut yes,
-                &clauses, &mut ctx, &mut env, &mut dst, fuel - 1);
+                &clauses, &mut ctx, &mut env, &mut dst, fuel - 1, &prior_measure, loop_start, wf);
             if y == 0 { return 0; }
             if y == 1 { body_drops(&mut st, before[4] as usize); }
             st[4] = before[4];
@@ -2071,7 +2657,7 @@ fn body_block(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1
                     stop = closing(&s, alternative);
                 }
                 n = body_block(&s, start, stop, &key, &mut st, &mut right, &mut no,
-                    &clauses, &mut ctx, &mut env, &mut dst, fuel - 1);
+                    &clauses, &mut ctx, &mut env, &mut dst, fuel - 1, &prior_measure, loop_start, wf);
                 if n == 0 { return 0; }
                 if n == 1 { body_drops(&mut st, before[4] as usize); }
                 st[4] = before[4];
@@ -2106,6 +2692,64 @@ fn body_block(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1
             if step == 2 && p >= 2 { return 2; }
             if step <= p || step > limit { return 0; }
             p = step;
+        } else if st[644] >= 11 && at(&s, p, b"proof") {
+            let start: usize = next(&s, p);
+            let last: usize = closing(&s, start);
+            if !at(&s, start, b"{") || last >= limit { return 0; }
+            let mut item: usize = next(&s, start);
+            while item < last
+                decreases last - item
+            {
+                if st[644] >= 12 && at(&s, item, b"if") {
+                    let cond: usize = next(&s, item);
+                    let yes: usize = body_seek(&s, cond, last, b"{");
+                    let close: usize = closing(&s, yes);
+                    let mut test: Vec<u8> = vec_new();
+                    let mut reached: Vec<u8> = vec_new();
+                    let mut branch: [u64; 128] = [0; 128];
+                    let mut env_test: Vec<u8> = vec_new();
+                    if close >= last || !body_context(&s, &st, &mut branch, &mut env_test)
+                        || body_check_access(&s, &branch, &env_test, cond, yes, &key, &mut st, &vars, &facts, &mut dst, 1) == 0
+                        || !der_predicate(&s, &branch, &env_test, cond, yes, &mut test)
+                        || !append_bytes(&mut reached, &facts) || !append_bytes(&mut reached, &test) || !out_byte(&mut reached, 0) { return 0; }
+                    let before: usize = reached.len();
+                    st[0] = st[0] + 1;
+                    if body_lemma(&s, next(&s, yes), close, &key, &mut st, &vars, &mut reached, &mut dst) != close
+                        || !out_byte(&mut facts, 40) || !append_bytes(&mut facts, &test) || !out_text(&mut facts, b") | (~(")
+                        || !append_bytes(&mut facts, &test) || !append_bytes(&mut facts, b"))") || !out_byte(&mut facts, 0)
+                        || !body_merge(&mut facts, &test, &reached, before) { return 0; }
+                    item = next(&s, close);
+                } else {
+                    let semi: usize = body_seek(&s, item, last, b";");
+                    if semi >= last { return 0; }
+                    if at(&s, item, b"assert") {
+                        if !body_assignment(&s, first, item, semi, &key, &mut st, &mut vars, &mut facts, &mut dst) { return 0; }
+                    } else if body_lemma(&s, item, last, &key, &mut st, &vars, &mut facts, &mut dst) != next(&s, semi) { return 0; }
+                    item = next(&s, semi);
+                }
+            }
+            p = next(&s, last);
+        } else if st[644] >= 9 && at(&s, p, b"proof") && at(&s, next(&s, next(&s, p)), b"assert") {
+            let open: usize = next(&s, p);
+            let check: usize = next(&s, open);
+            let semi: usize = body_seek(&s, check, limit, b";");
+            let last: usize = next(&s, semi);
+            if !at(&s, open, b"{") || last >= limit || !at(&s, last, b"}")
+                || !body_assignment(&s, first, check, semi, &key, &mut st, &mut vars, &mut facts, &mut dst) { return 0; }
+            p = next(&s, last);
+        } else if at(&s, p, b"proof") {
+            let continuation: usize = body_lemma(&s, p, limit, &key, &mut st, &vars, &mut facts, &mut dst);
+            if continuation <= p || continuation > limit { return 0; }
+            p = continuation;
+        } else if st[644] >= 8 && at(&s, p, b"for") {
+            let continuation: usize = body_range(&s, next(&s, p), limit, &key, &mut st, &mut vars,
+                &mut facts, &clauses, &mut ctx, &mut env, &mut dst, fuel - 1);
+            if continuation <= p || continuation > limit { return 0; }
+            p = continuation;
+        } else if st[644] >= 8 && at(&s, p, b"continue") {
+            if !at(&s, next(&s, p), b";") || next(&s, next(&s, p)) != limit
+                || !body_continue(&s, loop_start, wf, &prior_measure, &key, &mut st, &vars, &mut facts, &mut dst) { return 0; }
+            return 2;
         } else if at(&s, p, b"while") {
             let continuation: usize = body_loop(&s, next(&s, p), limit, &key, &mut st, &mut vars,
                 &mut facts, &clauses, &mut ctx, &mut env, &mut dst, fuel - 1);
@@ -2122,14 +2766,14 @@ fn body_block(s: &[u8], first: usize, limit: usize, key: &[u8], st: &mut [u64; 1
             }
             if at(&s, p, b"let") && at(&s, next(&s, next(&s, next(&s, p))), b"match") {
                 if !body_capture(&s, p, stop, &key, &mut st, &mut vars, &mut facts, &clauses, &mut ctx, &mut env, &mut dst) { return 0; }
-            } else if stop >= limit || !body_assignment(&s, p, stop, &key, &mut st, &mut vars, &mut facts, &mut dst) { return 0; }
+            } else if stop >= limit || !body_assignment(&s, first, p, stop, &key, &mut st, &mut vars, &mut facts, &mut dst) { return 0; }
             p = next(&s, stop);
         }
     }
     return 1;
 }
 
-fn body_one(s: &[u8], clauses: &[u8], key: &[u8], name: usize, semi: usize, st: &mut [u64; 1283], dst: &mut Vec<u8>) -> usize uses alloc {
+fn body_one(s: &[u8], clauses: &[u8], key: &[u8], name: usize, semi: usize, st: &mut [u64; 3331], dst: &mut Vec<u8>, legacy: bool) -> usize uses alloc {
     let mut ctx: [u64; 128] = [0; 128];
     st[0] = 0;
     st[1] = 0;
@@ -2138,12 +2782,12 @@ fn body_one(s: &[u8], clauses: &[u8], key: &[u8], name: usize, semi: usize, st: 
     let mut vars: Vec<u8> = vec_new();
     let mut facts: Vec<u8> = vec_new();
     ctx[3] = 1;
-    if !der_parameters(&clauses, name, semi, &mut ctx) { return 0; }
+    if !der_parameters(&clauses, name, semi, st[644], &mut ctx) { return 0; }
     let open: usize = body_header(&s[0..st[5] as usize], &clauses, name, ctx[1] as usize);
     if open >= st[5] as usize { return 0; }
     let limit: usize = closing(&s, open);
     if limit >= s.len() { return 0; }
-    st[2] = der_domain(&clauses, &mut ctx, &mut env, &mut vars, &mut facts, false) as u64;
+    st[2] = der_domain(&clauses, &mut ctx, &mut env, &mut vars, &mut facts, legacy) as u64;
     if st[2] == 0 || !out_byte(&mut facts, 0) { return 0; }
     let mut req: usize = body_seek(&clauses, name, ctx[1] as usize, b"requires");
     while req < ctx[1] as usize
@@ -2180,45 +2824,56 @@ fn body_one(s: &[u8], clauses: &[u8], key: &[u8], name: usize, semi: usize, st: 
         decreases ctx[2] as usize - i
     {
         let ty: u64 = ctx[i + 1];
+        if ty == 25 && st[641] != 1 { return 0; }
         if !body_push(&mut st, p, ty) { return 0; }
         st[st[4] as usize + 637] = 0;
         p = next(&s, next(&s, p));
         p = next(&s, der_annotation(&s, p));
         i += 3;
     }
-    let exit_kind: usize = body_block(&s, next(&s, open), limit, &key, &mut st, &mut vars, &mut facts, &clauses, &mut ctx, &mut env, &mut dst, 48);
+    let exit_kind: usize = body_block(&s, next(&s, open), limit, &key, &mut st, &mut vars, &mut facts, &clauses, &mut ctx, &mut env, &mut dst, 48, b"", 0, 0);
     if exit_kind == 0 || (exit_kind == 1 && ctx[ctx[2] as usize + 1] != 1) { return 0; }
     if exit_kind == 1 && !body_return(&s, limit, limit, &key, &mut st, &mut vars, &mut facts,
         &clauses, &mut ctx, &mut env, &mut dst) { return 0; }
-    return st[3] as usize;
+    return st[3] as usize + 1;
 }
 
-// Each function still uses the ordinary bounded scratch buffers. A module
-// can produce up to 32 MiB of complete statements, within the 64 MiB archive.
-fn body_append_function(dst: &mut Vec<u8>, part: &[u8]) -> bool uses alloc {
-    if part.len() > 16777216 || dst.len() > 33554432 - part.len() { return false; }
+// Render individual statements in the ordinary 16 MiB scratch space.
+// Accumulate complete statements with the same 32 MiB limit per function
+// and module. The aggregate archive is capped at 128 MiB.
+fn body_append_statements(dst: &mut Vec<u8>, part: &[u8]) -> bool uses alloc {
+    if part.len() > 33554432 || dst.len() > 33554432 - part.len() { return false; }
     let ok: bool = vec_try_reserve(&mut dst, part.len());
     if !ok { return false; }
     vec_extend_from_slice(&mut dst, &part);
     return true;
 }
 
-pub fn body_module(source: &[u8], catalog: &[u8], clauses: &[u8], module: &[u8], dst: &mut Vec<u8>, counts: &mut [u64; 3]) -> bool uses alloc {
+pub fn body_module(source: &[u8], catalog: &[u8], clauses: &[u8], module: &[u8], dst: &mut Vec<u8>, counts: &mut [u64; 3], profile: u64) -> bool uses alloc {
+    let legacy: bool = profile >= 3 && profile <= 5;
     if !valid_source(&source) || !valid_source(&clauses) { return false; }
-    let mut st: [u64; 1283] = [0; 1283];
+    let mut st: [u64; 3331] = [0; 3331];
+    // Version counters end before slot 640. Shadow counters start at
+    // 640 + 8. Slots 640 and 641 select word and record support.
+    if profile == 4 || profile == 5 { st[640] = 1; }
+    if profile == 5 { st[641] = 1; }
+    if profile >= 6 { st[642] = 1; }
+    if profile >= 7 { st[643] = 1; }
+    st[644] = profile;
     let mut s: Vec<u8> = vec_new();
     if !append_bytes(&mut s, &source) || !append_bytes(&mut s, b"\n") || !append_bytes(&mut s, &catalog)
+        || (profile >= 6 && !linked_access(&s, source.len(), &module, profile >= 12))
         || !body_catalog(&s, source.len(), &module, &mut st) { return false; }
     // Ukehi orders functions declared in the companion first. The
     // remaining definitions follow in implementation source order.
     let owner: usize = next(&catalog, skip(&catalog, 0));
-    if owner < catalog.len() && bytes_equal(&catalog[owner..end(&catalog, owner)], &module) {
+    if profile < 9 && owner < catalog.len() && bytes_equal(&catalog[owner..end(&catalog, owner)], &module) {
         let mut definitions: Vec<u8> = vec_new();
-        let more: usize = model_specs(&catalog, owner, &mut definitions, &mut dst);
+        let more: usize = model_specs(&catalog, owner, profile >= 6, &mut definitions, &mut dst);
         if more == 0 { return false; }
         counts[0] = counts[0] + (more - 1) as u64;
     }
-    let mut record: usize = 128;
+    let mut record: usize = 1283;
     while record < st[6] as usize
         decreases st[6] as usize - record
     {
@@ -2229,16 +2884,18 @@ pub fn body_module(source: &[u8], catalog: &[u8], clauses: &[u8], module: &[u8],
             if !append_bytes(&mut key, &module) || !append_bytes(&mut key, b"::")
                 || !append_bytes(&mut key, &s[name..end(&s, name)]) { return false; }
             let mut indexes: Vec<u8> = vec_new();
-            let declared: usize = der_declaration(&s, &key, name, semi, &mut indexes);
+            let declared: usize = der_declaration(&s, &key, name, semi, &mut indexes, legacy, profile);
+            if profile >= 6 && declared == 0 { return false; }
             if declared > 1 {
-                if !body_append_function(&mut dst, &indexes) { return false; }
+                if !body_append_statements(&mut dst, &indexes) { return false; }
                 counts[0] = counts[0] + (declared - 1) as u64;
             }
             let mut part: Vec<u8> = vec_new();
-            let n: usize = body_one(&s, &s, &key, name, semi, &mut st, &mut part);
-            if n > 0 {
-                if !body_append_function(&mut dst, &part) { return false; }
-                counts[1] = counts[1] + n as u64;
+            let n: usize = body_one(&s, &s, &key, name, semi, &mut st, &mut part, legacy);
+            if profile >= 6 && n == 0 { return false; }
+            if n > 1 {
+                if !body_append_statements(&mut dst, &part) { return false; }
+                counts[1] = counts[1] + (n - 1) as u64;
             }
         }
         record += 2;
@@ -2248,7 +2905,7 @@ pub fn body_module(source: &[u8], catalog: &[u8], clauses: &[u8], module: &[u8],
 
 // Fixed arrays in examples carry both an input and a post-call value.
 // Keep [v; n] compact as a replication and preserve the declared width.
-fn body_sample_value(s: &[u8], p: usize, ty: u64, value: &mut Vec<u8>) -> usize uses alloc {
+fn body_sample_value(s: &[u8], p: usize, ty: u64, profile: u64, value: &mut Vec<u8>) -> usize uses alloc {
     if ty == 1 {
         if !at(&s, p, b"(") || !at(&s, next(&s, p), b")") { return 0; }
         return next(&s, next(&s, p));
@@ -2272,19 +2929,51 @@ fn body_sample_value(s: &[u8], p: usize, ty: u64, value: &mut Vec<u8>) -> usize 
             || !ex_int(&mut value, number_value(&s, item)) || !out_byte(&mut value, 41) { return 0; }
         return next(&s, close);
     }
+    if profile >= 9 && ty == 23 {
+        if number_type(&s, p) != 9 || number_value(&s, p) > 65535 || !ex_int(&mut value, number_value(&s, p)) { return 0; }
+        return next(&s, p);
+    }
     if ty >= 3 && ty <= 5 {
         if (number_type(&s, p) != 9 && !(ty == 5 && number_type(&s, p) == 6)) || number_value(&s, p) > ex_max(ty) || !ex_int(&mut value, number_value(&s, p)) { return 0; }
         return next(&s, p);
     }
-    if ty == 7 && ch(&s, p) == 98 && ch(&s, p + 1) == 34 {
+    if ty == 6 {
+        if profile >= 8 && at(&s, p, b"-") {
+            let magnitude: usize = next(&s, p);
+            if number_type(&s, magnitude) != 9 || number_value(&s, magnitude) == 0 || number_value(&s, magnitude) > 9223372036854775808
+                || !append_bytes(&mut value, b"(-") || !put_decimal(&mut value, number_value(&s, magnitude))
+                || !append_bytes(&mut value, b" : Int)") { return 0; }
+            return next(&s, magnitude);
+        }
+        if number_type(&s, p) == 9 {
+            if number_value(&s, p) > 9223372036854775807 || !ex_int(&mut value, number_value(&s, p)) { return 0; }
+        } else if !signed_constant(&s, p, &mut value) { return 0; }
+        return next(&s, p);
+    }
+    if (ty == 7 || ty == 29) && ch(&s, p) == 98 && ch(&s, p + 1) == 34 {
         if !body_bytes(&s, p, false, &mut value) { return 0; }
         return next(&s, p);
     }
     if !at(&s, p, b"[") { return 0; }
     let stop: usize = closing(&s, p);
     if stop >= s.len() { return 0; }
-    if ty == 7 || ty == 11 || ty == 18 || ty == 19 {
-        if !ex_list(&s, p, ty != 11, &mut value) { return 0; }
+    if profile >= 11 && (ty == 15 || ty == 16) {
+        if !append_bytes(&mut value, b"({ elems := ") || !ex_list(&s, p, true, &mut value) { return 0; }
+        let mut count: u64 = 0;
+        let mut item: usize = next(&s, p);
+        while item < stop
+            decreases stop - item
+        {
+            count += 1;
+            item = next(&s, item);
+            if item < stop { item = next(&s, item); }
+        }
+        if !append_bytes(&mut value, b", cap := ") || !ex_int(&mut value, count)
+            || !append_bytes(&mut value, b" } : Makoto.V2.Vec Int)") { return 0; }
+        return next(&s, stop);
+    }
+    if ty == 7 || ty == 11 || ty == 13 || ty == 14 || ty == 29 || ty == 18 || ty == 19 {
+        if !ex_list(&s, p, ty != 11 && ty != 13, &mut value) { return 0; }
         return next(&s, stop);
     }
     if ty < 128 || ty % 8 != 5 { return 0; }
@@ -2328,16 +3017,16 @@ fn body_sample_domain(s: &[u8], ctx: &[u64], env: &[u8], dst: &mut Vec<u8>) -> b
         if ty > 2 {
             let mut term: Vec<u8> = vec_new();
             if !symbolic(&env, ctx[i + 2] as usize - s.len(), &mut term)
-                || (i + 3 != last || i > ctx[2] as usize) && !out_byte(&mut dst, 40) { return false; }
+                || (i + 3 != last || (i > ctx[2] as usize && ty != 16)) && !out_byte(&mut dst, 40) { return false; }
             if ty == 22 {
                 if !der_fields(&s, &term, &mut dst) { return false; }
             } else if !shape_bound(&s, ty, &term, &mut dst) { return false; }
-            if i + 3 != last || i > ctx[2] as usize {
+            if i + 3 != last || (i > ctx[2] as usize && ty != 16) {
                 if !out_text(&mut dst, b") & (") { return false; }
                 depth += 1;
             }
         }
-        if i > ctx[2] as usize {
+        if (i > ctx[2] as usize && ty != 16) {
             let loan: usize = ctx[i] as usize;
             let more: bool = i + 3 < ctx[0] as usize;
             if more && !out_byte(&mut dst, 40) { return false; }
@@ -2387,11 +3076,11 @@ fn body_sample_posts(s: &[u8], ctx: &[u64], env: &[u8], negated: bool, dst: &mut
     return (!negated || out_byte(&mut dst, 41)) && out_byte(&mut dst, 0);
 }
 
-fn body_array_sample(s: &[u8], name: &[u8], index: u64, decl: usize, call: usize, semi: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+fn body_array_sample(s: &[u8], name: &[u8], index: u64, decl: usize, call: usize, semi: usize, profile: u64, dst: &mut Vec<u8>) -> bool uses alloc {
     let mut ctx: [u64; 128] = [0; 128];
     let mut env: Vec<u8> = vec_new();
     let stop: usize = body_seek(&s, decl, call, b";");
-    if !der_parameters(&s, decl, stop, &mut ctx) || body_seek(&s, decl, stop, b"requires") < stop { return false; }
+    if !der_parameters(&s, decl, stop, profile, &mut ctx) || body_seek(&s, decl, stop, b"requires") < stop { return false; }
     let open: usize = next(&s, call);
     let mut p: usize = next(&s, open);
     let mut i: usize = 4;
@@ -2402,9 +3091,9 @@ fn body_array_sample(s: &[u8], name: &[u8], index: u64, decl: usize, call: usize
     {
         let ty: u64 = ctx[i + 1];
         ctx[i + 2] = (s.len() + env.len()) as u64;
-        p = body_sample_value(&s, p, ty, &mut env);
+        p = body_sample_value(&s, p, ty, profile, &mut env);
         if p == 0 || !out_byte(&mut env, 0) { return false; }
-        if (ty >= 128 && ty % 16 >= 8) || ty == 19 {
+        if (ty >= 128 && ty % 16 >= 8) || ty == 19 || ty == 13 || ty == 14 || (profile >= 11 && ty == 16) {
             let extra: usize = ctx[0] as usize;
             if extra > 125 || !at(&s, p, b"=>") { return false; }
             loan = ctx[i] as usize;
@@ -2412,7 +3101,7 @@ fn body_array_sample(s: &[u8], name: &[u8], index: u64, decl: usize, call: usize
             ctx[extra + 1] = ty;
             ctx[extra + 2] = (s.len() + env.len()) as u64;
             ctx[0] = ctx[0] + 3;
-            p = body_sample_value(&s, next(&s, p), ty, &mut env);
+            p = body_sample_value(&s, next(&s, p), ty, profile, &mut env);
             if p == 0 || !out_byte(&mut env, 0) { return false; }
         }
         i += 3;
@@ -2421,13 +3110,14 @@ fn body_array_sample(s: &[u8], name: &[u8], index: u64, decl: usize, call: usize
             p = next(&s, p);
         }
     }
-    if !at(&s, p, b")") || (loan == 0 && ctx[i + 1] != 21 && ctx[i + 1] != 5 && ctx[i + 1] != 2 && ctx[i + 1] < 32) { return false; }
+    if profile >= 6 && at(&s, p, b",") { p = next(&s, p); }
+    if !at(&s, p, b")") || (loan == 0 && !(profile >= 6 && (ctx[i + 1] == 3 || ctx[i + 1] == 6)) && ctx[i + 1] != 21 && ctx[i + 1] != 5 && ctx[i + 1] != 2 && ctx[i + 1] < 32) { return false; }
     p = next(&s, p);
     let negated: bool = at(&s, p, b"forbids") || at(&s, p, b"!=");
     if p < semi {
         if !negated && !at(&s, p, b"admits") && !at(&s, p, b"==") { return false; }
         ctx[i + 2] = (s.len() + env.len()) as u64;
-        p = body_sample_value(&s, next(&s, p), ctx[i + 1], &mut env);
+        p = body_sample_value(&s, next(&s, p), ctx[i + 1], profile, &mut env);
         if p != semi || !out_byte(&mut env, 0) { return false; }
     } else if p != semi || ctx[i + 1] != 1 { return false; }
     return body_sample_key(&name, index, 1, &mut dst) && body_sample_domain(&s, &ctx, &env, &mut dst)
@@ -2471,14 +3161,21 @@ fn body_simple_sample(s: &[u8], name: &[u8], index: u64, decl: usize, sample: us
     return n;
 }
 
-pub fn body_examples(raw: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize uses io, alloc {
+pub fn body_examples(raw: &[u8], name: &[u8], catalog: &[u8], profile: u64, dst: &mut Vec<u8>) -> usize uses io, alloc {
     let mut s: Vec<u8> = vec_new();
-    if !append_bytes(&mut s, b"mod ") || !append_bytes(&mut s, &name) || !append_bytes(&mut s, b";\n")
+    let mut owner: Vec<u8> = vec_new();
+    if profile >= 6 && profile < 9 {
+        let pos: usize = next(&catalog, skip(&catalog, 0));
+        if !ident(&catalog, pos) || !append_bytes(&mut owner, &catalog[pos..end(&catalog, pos)]) { return 0; }
+    } else if !append_bytes(&mut owner, &name) { return 0; }
+    if !append_bytes(&mut s, b"mod ") || !append_bytes(&mut s, &owner) || !append_bytes(&mut s, b";\n")
         || !append_bytes(&mut s, &raw) { return 0; }
-    return body_samples(&s, &name, &mut dst);
+    let limit: usize = s.len();
+    if profile >= 6 && !append_bytes(&mut s, &catalog) { return 0; }
+    return body_samples(&s, &name, limit, profile, &mut dst);
 }
 
-fn body_samples(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize uses io, alloc {
+fn body_samples(s: &[u8], name: &[u8], limit: usize, profile: u64, dst: &mut Vec<u8>) -> usize uses io, alloc {
     if !valid_source(&s) { return 0; }
     let mut p: usize = skip(&s, 0);
     p = next(&s, next(&s, next(&s, p)));
@@ -2486,23 +3183,26 @@ fn body_samples(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize uses io, allo
     if at(&s, p, b"pub") && at(&s, next(&s, p), b"struct") {
         p = next(&s, closing(&s, next(&s, next(&s, next(&s, p)))));
     }
-    let mut has_spec: bool = false;
+    while profile >= 6 && p < limit && at(&s, p, b"use")
+        decreases limit - p
+    { p = next(&s, body_seek(&s, p, limit, b";")); }
+    let mut has_spec: bool = profile >= 6;
     let mut seek: usize = p;
-    while seek < s.len()
-        decreases s.len() - seek
+    while seek < limit
+        decreases limit - seek
     {
         if at(&s, seek, b"spec") { has_spec = true; }
         seek = next(&s, seek);
     }
-    p = body_next_decl(&s, p, s.len());
+    p = body_next_decl(&s, p, limit);
     let begin: usize = p;
     let mut index: u64 = 0;
     let mut count: usize = 0;
-    while p < s.len()
-        decreases s.len() - p
+    while p < limit
+        decreases limit - p
     {
-        let semi: usize = body_seek(&s, p, s.len(), b";");
-        if semi >= s.len() { return 0; }
+        let semi: usize = body_seek(&s, p, limit, b";");
+        if semi >= limit { return 0; }
         if at(&s, p, b"example") {
             let call: usize = next(&s, p);
             let mut q: usize = begin;
@@ -2531,7 +3231,7 @@ fn body_samples(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize uses io, allo
             }
             if at(&s, stop, b";") && number_type(&s, next(&s, next(&s, call))) == 6 { fixed = true; }
             if fixed {
-                if !body_array_sample(&s, &name, index, decl, call, semi, &mut dst) { return 0; }
+                if !body_array_sample(&s, &name, index, decl, call, semi, profile, &mut dst) { return 0; }
                 count += 2;
             } else {
                 let n: usize = body_simple_sample(&s, &name, index, decl, p, semi, &mut dst);
@@ -2539,7 +3239,7 @@ fn body_samples(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize uses io, allo
                 count += n;
             }
         } else if !at(&s, p, b"pub") && !at(&s, p, b"fn") { return 0; }
-        p = body_next_decl(&s, next(&s, semi), s.len());
+        p = body_next_decl(&s, next(&s, semi), limit);
     }
     return count;
 }

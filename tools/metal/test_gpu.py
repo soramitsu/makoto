@@ -1,6 +1,5 @@
 """Opt in with MAKOTOC_METAL=/path/to/makotoc on a Mac with Metal tools."""
 
-import importlib.util
 import os
 from pathlib import Path
 from random import Random
@@ -50,12 +49,9 @@ class MetalIntegration(unittest.TestCase):
 
     def test_packed_arrays_partial_groups_replay_and_bad_reference(self):
         package = a.HERE.parents[1] / "examples/metal-map"
-        spec = importlib.util.spec_from_file_location("pixel_data", package / "data.py")
-        data = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(data)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            data.generate(root)
+            a.generate_pixels(os.environ["MAKOTOC_METAL"], root)
             src = root / "pixels.bin"
             ref = root / "expected.bin"
             out = root / "run"

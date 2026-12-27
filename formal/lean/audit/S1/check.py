@@ -12,45 +12,12 @@ import subprocess
 import sys
 import tempfile
 
-import accumulator
-import array_cases
-import blend_cases
 import chain_cases
-import control_cases
-import cross_cases
-import dispatch_cases
-import drop_matrix
-import dual_mix
-import dual_slice
-import dynamic_cases
-import extended
-import flow_controls
-import forest_cases
-import frame_loop
-import grid_cases
-import heap_cases
-import interleave_cases
-import inventory
-import linear_cases
-import loan_matrix
-import multi_cases
-import multi_frame
-import mutable_cases
-import nest_cases
 import production
-import projection_cases
-import scatter_mix
-import signed_scale
-import signed_slice
-import signed_tree
-import split_mix
-import tuple_cases
-import weighted_cases
-import wide_mix
-import woven
 
 
 HERE = Path(__file__).resolve().parent
+AUDIT = production.flow_fixture("Modules")
 LEAN = HERE.parents[1]
 SUPPORT = {
     "Makoto.Prelude": LEAN / "Makoto/Prelude.lean",
@@ -153,7 +120,7 @@ ScatterMixReplay ScatterMixRelease
 WovenSyntax WovenDecode WovenGoals WovenRows WovenCuts WovenSufficient WovenProbe WovenValid
 WovenAttempt WovenPrepare WovenGuard WovenStep WovenLoop WovenSchedule WovenRun WovenOrder
 WovenReplay WovenFlow WovenRelease""".split()
-MODULES += drop_matrix.MODULES + heap_cases.MODULES
+MODULES += AUDIT["drop_modules"] + AUDIT["heap_modules"]
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -256,16 +223,8 @@ Bridge.Emit.rank_sound Bridge.Emit.rank_stable Bridge.Extended.rank_snapshot
 Bridge.Total.of_verified Bridge.Total.argument_snapshot
 Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
-CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
-CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
-CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
-CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES + weighted_cases.NAMES
-CHECKED += signed_scale.NAMES + interleave_cases.NAMES
-CHECKED += signed_slice.NAMES + dispatch_cases.NAMES + blend_cases.NAMES
-CHECKED += dual_slice.NAMES + dual_mix.NAMES + split_mix.NAMES
-CHECKED += drop_matrix.NAMES + heap_cases.NAMES
-CHECKED += frame_loop.NAMES + signed_tree.NAMES + wide_mix.NAMES
-CHECKED += multi_frame.NAMES + scatter_mix.NAMES + woven.NAMES
+CHECKED += AUDIT["accumulator"]
+CHECKED_FAMILIES = len(CHECKED)
 CHECKED += ["Grid.check_at", "Dispatch.compare_byte"]
 CHECKED += ["Woven." + name for name in """
 Shape.room Room.small Room.word checked projected Site.rows_iff Site.prior_iff Site.nonempty
@@ -661,26 +620,10 @@ RecursionControls.reject_bad_ranks BranchControls.one_sided BranchControls.no_su
 exit_collision_control CompileControls.both_return CompileControls.reject_bad_calls
 CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
-Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
-CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
-CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
-CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
-CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS + weighted_cases.CONTROLS
-CONTROLS += signed_scale.CONTROLS + interleave_cases.CONTROLS
-CONTROLS += signed_slice.CONTROLS + dispatch_cases.CONTROLS + blend_cases.CONTROLS
-CONTROLS += dual_slice.CONTROLS + dual_mix.CONTROLS + split_mix.CONTROLS
-CONTROLS += heap_cases.CONTROLS
-CONTROLS += frame_loop.CONTROLS + signed_tree.CONTROLS + wide_mix.CONTROLS
-CONTROLS += multi_frame.CONTROLS + scatter_mix.CONTROLS + woven.CONTROLS
-GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
-GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
-GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
-GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES + weighted_cases.MODULES
-GENERATED += signed_scale.MODULES + interleave_cases.MODULES
-GENERATED += signed_slice.MODULES + dispatch_cases.MODULES + blend_cases.MODULES
-GENERATED += dual_slice.MODULES + dual_mix.MODULES + split_mix.MODULES
-GENERATED += frame_loop.MODULES + signed_tree.MODULES + wide_mix.MODULES
-GENERATED += multi_frame.MODULES + scatter_mix.MODULES + woven.MODULES
+Straight.changed_refused Straight.changed_false""".split() + AUDIT["flow_controls"] + AUDIT["accumulator_controls"]
+CONTROLS_FAMILIES = len(CONTROLS)
+GENERATED = []
+GENERATED_FAMILIES = len(GENERATED)
 
 
 def replay(directory, name):
@@ -767,31 +710,56 @@ def audit(directory, imports, names):
     print(f"Replayed all modules and audited the assumptions of {len(names)} conclusions.")
 
 
+def with_families(items, position, key, kamotsu=None):
+    # Interleave the independent audits at their original positions.
+    plans = chain_cases.plans(kamotsu)
+    extra = []
+    for family in ("Extended", "Tuple", "Mutable", "Control", "Projection", "Linear", "Dynamic"):
+        extra.extend(production.render_plan(family, kamotsu)[key])
+    for family, plan in plans.items():
+        if family == "Interleave":
+            extra.extend(production.render_plan("SignedScale", kamotsu)[key])
+        if family == "Dispatch":
+            extra.extend(production.render_plan("SignedSlice", kamotsu)[key])
+        if family == "DualMix":
+            extra.extend(production.render_plan("DualSlice", kamotsu)[key])
+        if family == "FrameLoop":
+            if key == "NAMES":
+                extra.extend(AUDIT["drop_names"])
+            if key in ("NAMES", "CONTROLS"):
+                extra.extend(AUDIT["heap_" + key.lower()])
+        extra.extend(plan[key])
+    return items[:position] + extra + items[position:]
+
+
 def check(directory, args):
-    names = CHECKED + (CONTROLS if args.controls else [])
-    modules = [*SUPPORT, *MODULES, *GENERATED]
-    if len(modules) != len(set(modules)) or len(names) != len(set(names)):
-        raise ValueError("duplicate S1 module or conclusion")
     if args.heap_only:
         deps = ["Control", "Rules", "Soundness", "Heap", "Allocations", "SchemaSyntax", "Schema"]
-        prepare(directory, SUPPORT, deps + heap_cases.MODULES, args.jobs)
-        heap_cases.standalone(directory, args.release, args.kamotsu)
+        prepare(directory, SUPPORT, deps + AUDIT["heap_modules"], args.jobs)
+        production.standalone_heap(directory, args.release, args.kamotsu)
         replay(directory, "HeapCalls")
-        audit(directory, ["AxiomCheck", "HeapCalls"], heap_cases.NAMES + heap_cases.CONTROLS)
+        audit(directory, ["AxiomCheck", "HeapCalls"], AUDIT["heap_names"] + AUDIT["heap_controls"])
         return
     if args.drops_only:
         deps = ["Control", "Rules", "Soundness", "Words", "Values", "Loans", "ProjectedFields"]
-        prepare(directory, ["Makoto.Prelude", "AxiomCheck"], deps + drop_matrix.MODULES, args.jobs)
-        drop_matrix.generate(directory, args.release)
+        prepare(directory, ["Makoto.Prelude", "AxiomCheck"], deps + AUDIT["drop_modules"], args.jobs)
+        production.drop_cases(directory, args.release, args.kamotsu)
         replay(directory, "DropMatrix")
-        audit(directory, ["AxiomCheck", "DropRounds", "DropFrames", "DropLinear"], drop_matrix.NAMES)
+        audit(directory, ["AxiomCheck", "DropRounds", "DropFrames", "DropLinear"], AUDIT["drop_names"])
         return
+    names = with_families(CHECKED, CHECKED_FAMILIES, "NAMES", args.kamotsu)
+    if args.controls:
+        names += with_families(CONTROLS, CONTROLS_FAMILIES, "CONTROLS", args.kamotsu)
+    generated = with_families(GENERATED, GENERATED_FAMILIES, "MODULES", args.kamotsu)
+    modules = [*SUPPORT, *MODULES, *generated]
+    if len(modules) != len(set(modules)) or len(names) != len(set(names)):
+        raise ValueError("duplicate S1 module or conclusion")
     prepare(directory, SUPPORT, MODULES, args.jobs)
     corpus(directory)
     if args.controls:
-        loan_matrix.generate(directory, args.kamotsu)
+        production.loan_cases(directory, args.kamotsu)
         replay(directory, "LoanMatrix")
-        drop_matrix.generate(directory, args.release)
+        production.drop_cases(directory, args.release, args.kamotsu)
         replay(directory, "DropMatrix")
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
     replay(directory, "HostTable")
@@ -800,7 +768,7 @@ def check(directory, args):
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
-    replay_group(directory, GENERATED, args.jobs)
+    replay_group(directory, generated, args.jobs)
     if args.controls:
         replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
@@ -814,10 +782,17 @@ def check(directory, args):
                "WindowControls", "MixedTrace", "BlendActualRelease", "BlendReadProof", "SplitMixControls",
                "FrameLoopControls", "MultiFrameControls", "SignedTreeRunControls",
                "SignedTreeDivisionControls", "SignedTreeIntervals", "WideMixRelease", "ScatterMixRelease",
-               "WovenRelease", "DropRounds", "DropFrames", "DropLinear", *GENERATED,
+               "WovenRelease", "DropRounds", "DropFrames", "DropLinear", *generated,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit(directory, imports, names)
+
+
+def inventory(controls, kamotsu):
+    env = os.environ.copy()
+    if kamotsu is not None:
+        env["KAMOTSU"] = str(kamotsu)
+    subprocess.run([HERE / "inventory.sh", *(["--controls"] if controls else [])], check=True, env=env)
 
 
 def main():
@@ -841,7 +816,7 @@ def main():
     if not actual.startswith(f"Lean (version {version},"):
         raise SystemExit(f"expected Lean {version}, found {actual.strip()}")
     if not args.drops_only:
-        inventory.check(args.controls or args.heap_only)
+        inventory(args.controls or args.heap_only, args.kamotsu)
     with tempfile.TemporaryDirectory(prefix="s1-replay-") as directory:
         check(Path(directory), args)
 

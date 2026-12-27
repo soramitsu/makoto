@@ -1,6 +1,6 @@
 # Which regressions remain?
 
-The [comparison](compare.py) matches dimension, function and instance.
+The [comparison](compare.sh) matches dimension, function and instance.
 A hit closes at least 50% of the gap from the midpoint cost to the
 known optimum. We check every previous 50%, 90% and 99% hit for a
 delay, every recorded checkpoint for lost progress, and each final
@@ -248,7 +248,7 @@ Instances 1312, 1370, 1372, 1379 and 1398 hit on calls 860, 812, 710,
 lost ground on 1446, 1493 and 1535. The final version matched every
 best cost on 1446 and 1535 and moved 1493 from 1,067 to 795 calls.
 
-The [audit](turns.py) found no lost or delayed hit across 3,400
+The [audit](study.sh) found no lost or delayed hit across 3,400
 Weierstrass problems. Both versions still missed the fixed cap on
 640D development instances 1425 and 1505 and on held-out instances
 1631, 1633, 1669, 1682, 1695 and 1696. All eight crossed by call
@@ -265,7 +265,7 @@ The three 640D searches needed 625–744 calls.
 On [200 fresh problems](plateau/README.md#unseen-problems), both
 versions had five fixed-budget misses, all at 640D. Instances 1312,
 1370, 1372, 1379 and 1398 reached the target by call 1,149. The
-[comparison](plateau.py) keeps these cases separate from the four
+[comparison](study.sh) keeps these cases separate from the four
 used to develop the changes.
 
 ## The two misses in 2,400 Weierstrass cases
@@ -274,7 +274,7 @@ The [earlier study](stalls/README.md) recovered 640D instances 1101
 and 1129. Both versions missed the fixed cap on four of 200 new
 problems. At 640D, 1202, 1203 and 1209 hit on call 1,033. At 320D,
 1297 reached only 21.25% gap closure with a separate 4,096-call
-budget. The [comparison](stalls.py) includes a version without the
+budget. The [comparison](study.sh) includes a version without the
 two stall checks. It worsened at least one best-so-far cost on 79
 of 91 cases and delayed 16 first hits. The final optimizer retained
 every earlier success without any such delay.
@@ -286,7 +286,7 @@ misses and all 22 at 640D. The updated search improved 36,015
 best-so-far costs across those cases and worsened none. On 200 new
 problems both versions missed the fixed cap on 640D instances 1101
 and 1129. They crossed the threshold on calls 1,067 and 1,030.
-The [archive check](continuation.py) tests earlier hits, prefix
+The [archive check](study.sh) tests earlier hits, prefix
 counts, timing repeats and the other 23 functions.
 
 ## Seven fixed-budget misses in the previous 1,070 cases
@@ -295,7 +295,7 @@ The [preceding study](wide/README.md) recovered all seven by call 979.
 It also completed the previously partial screen, adding 1,030 full cases
 at both sizes, and tested 100 new cases. The 24 fixed-budget misses in
 that expanded study also missed with the previous optimizer. The
-[comparison script](wide.py) lists them by dimension and instance.
+[comparison script](study.sh) lists them by dimension and instance.
 No earlier hit moved later and no best cost worsened.
 
 The sections below document earlier versions, including the measurements
@@ -332,7 +332,7 @@ for the exact conditions and scales.
 | 400 | 272 | 36.03% → 40.97% | 48.25% → 57.30% | 64.72% → 68.17% | 1,067 → 795 |
 | 416 | 278 | 35.77% → 37.55% | 49.92% → 54.75% | 65.43% → 67.11% | 1,033 → 829 |
 
-The [diagnosis](diagnose.py) reconstructs the early measurements and
+The [diagnosis](diagnose.sh) reconstructs the early measurements and
 checks that both searches use the same first 268 proposals. It verifies
 the center and all 16 offsets at the switch, then compares every
 incumbent through 2,048 calls. The best cost improved after 1,777 calls
@@ -406,7 +406,7 @@ incomplete sweep. All three centers must have been measured, with
 the pre-switch winner still best. The fourth batch distributes the
 axes evenly across the signed directions and uses the faster decay of
 the recovery search with the narrower initial radius. It reuses the
-second center's measurement. The [replay](diagnose.py) checks the
+second center's measurement. The [replay](diagnose.sh) checks the
 first changed call, the center and offsets of all 16 probes, and the
 incumbent after every call.
 
@@ -449,7 +449,7 @@ moving between fitted points without improving the best measured cost.
 | 230 | 385 | 894 | 1,030 → 1,013 | 48.4895% → 50.2972% |
 | 302 | 65 | 982 | 1,084 → 1,016 | 49.8422% → 50.1537% |
 
-The [replay](diagnose.py) compares every proposal in the two 1,024-call
+The [replay](diagnose.sh) compares every proposal in the two 1,024-call
 runs. In each, the best point before the switch beat all 32 probes
 from the first two batches. The number of probes beating the midpoint
 declined from 15 to 14 on instance 230 and from four to three on 302.
@@ -470,7 +470,7 @@ are the reliable part of this comparison.
 
 A looser rule had temporary losses after the second batch, invisible
 by call 128. The declining count and two-batch test guard against
-discarding useful measurements. The [paired runner](paired.py) now
+discarding useful measurements. The [paired runner](paired.sh) now
 counts improvements and losses at **every evaluation**, outside the
 timed region. The archive tests require no losses on these runs.
 This is an empirical check. A skipped center could win on a different
@@ -484,7 +484,7 @@ one fixed miss, 640D instance 385. Both versions tested then needed
 
 The [previous search](projected/holdout.csv.gz) missed three problems
 in the scaled study of instances 86–135 and a fourth with the fixed
-cap. The [replay](diagnose.py) checks the archived results against both
+cap. The [replay](diagnose.sh) checks the archived results against both
 implementations. All four pairs of runs proposed exactly the same
 first 256 points. The new search began joint probes on call 257.
 

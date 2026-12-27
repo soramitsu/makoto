@@ -1,0 +1,67 @@
+/// Decode a single quoted JSON string to UTF-8. Reject raw controls,
+/// trailing input, malformed escapes and unpaired UTF-16 surrogates.
+pub fn decode(s: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(bytes) => bytes.len() + 2 <= s.len(),
+        None => true,
+    };
+
+example decode(b"\"\"") admits Some([]);
+example decode(b"\"\\n\\b\\r\\t\\f\\\"\\\\\\/\"") admits Some([10, 8, 13, 9, 12, 34, 92, 47]);
+example decode(b"\"\\u0000\\u00E9\\u20ac\"") admits Some([0, 195, 169, 226, 130, 172]);
+example decode(b"\"\\ud83d\\ude03\"") admits Some([240, 159, 152, 131]);
+example decode(b"\"\\uD800\"") admits None;
+example decode(b"\"\\uD800\\u0041\"") admits None;
+example decode(b"\"\\uDC00\"") admits None;
+example decode(b"\"\\x01\"") admits None;
+example decode([34, 192, 128, 34]) admits None;
+example decode(b"\"x\"null") admits None;
+example decode(b"\"x\"") forbids Some([1, 2]);
+
+/// Quote UTF-8 as one JSON string, preserving non-ASCII scalars. Use short
+/// escapes where available and lowercase hex for other control bytes.
+/// Invalid UTF-8 and allocation failure return None.
+pub fn encode(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(bytes) => bytes.len() >= text.len() + 2,
+        None => true,
+    };
+
+example encode([]) admits Some([34, 34]);
+example encode([34, 92, 47]) admits Some([34, 92, 34, 92, 92, 47, 34]);
+example encode([8, 9, 10, 12, 13]) admits Some([
+    34,
+    92,
+    98,
+    92,
+    116,
+    92,
+    110,
+    92,
+    102,
+    92,
+    114,
+    34,
+]);
+example encode([0, 31, 195, 169]) admits Some([
+    34,
+    92,
+    117,
+    48,
+    48,
+    48,
+    48,
+    92,
+    117,
+    48,
+    48,
+    49,
+    102,
+    195,
+    169,
+    34,
+]);
+example encode([237, 160, 128]) admits None;
+example encode([10]) forbids Some([34, 34]);

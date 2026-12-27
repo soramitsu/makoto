@@ -1,0 +1,279 @@
+// Only the two input slopes may steer symbolic multiplication. The probe
+// type hides all other coefficients, including the symbolic heads.
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::source_text::compact;
+use std::source_text::section;
+use std::source_text::replace_unique;
+
+fn count(s: &[u8], pattern: &[u8]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let i = find(&s, &pattern, p);
+        if i >= s.len() {
+            break;
+        }
+        if i < p || n > 500 {
+            return None;
+        }
+        n += 1;
+        p = i + 1;
+    }
+    Some(n)
+}
+
+fn body(s: &[u8], head: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let start = find(&s, &head, 0);
+    if start >= s.len() {
+        return None;
+    }
+    let stop = find(&s, b"\n    }\n", start);
+    if stop < start || stop > s.len() || s.len() - stop < 6 {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &s[start..stop + 6]);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}
+
+fn symbol(s: &[u8], probe: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let mut binary = body(&s, b"fn binary(")?;
+    let numeric = body(&s, b"fn int_binary(")?;
+    if count(&numeric, b"[1..].iter().all(|&x| x == 0)")? != 2
+        || count(&numeric, b"[1..]")? != 2
+        || count(&numeric, b".iter()")? != 2 {
+        return None;
+    }
+    let add = count(&numeric, b"i128::checked_add")?;
+    let sub = count(&numeric, b"i128::checked_sub")?;
+    if add > 500 || sub > 500 || count(&numeric, b"i128::checked_")? != add + sub {
+        return None;
+    }
+    let operations = section(&s, b"fn scale(", b"// If the variable part is a multiple")?;
+    let shape = compact(&operations)?;
+    if !equal(
+        &shape,
+        b"fnscale(muta:Row,n:i128)->Result<Row>{forxin&muta{*x=x.checked_mul(n).ok_or(OVERFLOW)?;}Ok(a)}fncombine(muta:Row,b:&[i128],op:fn(i128,i128)->Option<i128>)->Result<Row>{for(x,&y)ina.iter_mut().zip(b){*x=op(*x,y).ok_or(OVERFLOW)?;}Ok(a)}",
+    ) {
+        return None;
+    }
+    let newline = append(&mut binary, b"\n");
+    let copied = append(&mut binary, &numeric);
+    if !newline || !copied {
+        return None;
+    }
+    let code = replace_unique(&probe, b"// METHODS", &binary)?;
+    print_bytes(&code);
+    Some(true)
+}
+
+fn gate(data: &[u8], start: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let a = find(&data, &start, 0);
+    if a >= data.len() || start.len() >= data.len() - a {
+        return None;
+    }
+    let p = a + start.len();
+    let stop = find(&data, b"(..));", p);
+    if stop <= p || stop >= data.len() {
+        return None;
+    }
+    let mut value: Vec<u8> = vec_new();
+    let ok = append(&mut value, &data[p..stop]);
+    if !ok {
+        return None;
+    }
+    Some(value)
+}
+
+fn tag(name: &[u8]) -> Option<bool>
+    uses io
+{
+    if equal(&name, b"And") {
+        print_str("conj");
+    } else if equal(&name, b"Or") {
+        print_str("disj");
+    } else if equal(&name, b"Iff") {
+        print_str("equiv");
+    } else {
+        return None;
+    }
+    Some(true)
+}
+
+fn tags(s: &[u8], template: &[u8], changed: bool) -> Option<bool>
+    uses alloc, io
+{
+    let insert = body(&s, b"fn insert(")?;
+    let eq = gate(&insert, b"let equal = matches!(formula, Formula::")?;
+    let decisive = gate(&insert, b"let decisive = matches!(formula, Formula::")?;
+    let full = replace_unique(&template, b"EQUAL", &eq)?;
+    let expected = replace_unique(&full, b"DECISIVE", &decisive)?;
+    let original = compact(&insert)?;
+    let checked = compact(&expected)?;
+    if !equal(&original, &checked) {
+        return None;
+    }
+    if !changed {
+        print_str(
+            "\ninductive Bin where | conj | disj | equiv deriving DecidableEq\ndef equalTag : Bin := .",
+        );
+        tag(&eq)?;
+        print_str("\ndef decisiveTag : Bin := .");
+        tag(&decisive)?;
+        println();
+    } else {
+        print_str("def changedDecisive : Bin := .");
+        tag(&decisive)?;
+        print_str("\n\nend NativeProof.ScalarSource\n");
+    }
+    Some(true)
+}
+
+fn kind(k: usize)
+    uses io
+{
+    if k == 0 {
+        print_str("num");
+    } else if k == 1 {
+        print_str("bool");
+    } else {
+        print_str("prop");
+    }
+}
+
+fn flag(x: bool)
+    uses io
+{
+    if x {
+        print_str("true");
+    } else {
+        print_str("false");
+    }
+}
+
+fn emit(data: &[u8], name: &[u8]) -> Option<bool>
+    uses io
+{
+    let ops = b"add sub mul div mod eq ne lt le gt ge and or imp iff ";
+    print_str("\ndef ");
+    print_bytes(&name);
+    print_str(" : Op → Kind → Kind → Bool → Bool → Code\n");
+    let mut p = 0usize;
+    let mut start = 0usize;
+    for op in 0usize..15 {
+        let limit = find(&ops, b" ", start);
+        if limit <= start || limit >= ops.len() {
+            return None;
+        }
+        for a in 0usize..3 {
+            for b in 0usize..3 {
+                let mut left = [0usize; 4];
+                let mut right = [0usize; 4];
+                let mut uniform = true;
+                for k in 0usize..4 {
+                    for f in 0usize..5 {
+                        let end = find(&data, b",", p);
+                        if end <= p || end >= data.len() {
+                            return None;
+                        }
+                        if f < 3 {
+                            let id = if f == 0 { op } else if f == 1 { a } else { b };
+                            if parse_u64(&data[p..end])? != id as u64 {
+                                return None;
+                            }
+                        } else {
+                            let on = if f == 3 { k >= 2 } else { k == 1 || k == 3 };
+                            if (on && !equal(&data[p..end], b"true"))
+                                || (!on && !equal(&data[p..end], b"false")) {
+                                return None;
+                            }
+                        }
+                        p = end + 1;
+                    }
+                    let last = find(&data, b"\n", p);
+                    if last <= p || last >= data.len() {
+                        return None;
+                    }
+                    left[k] = p;
+                    right[k] = last;
+                    let x = left[0];
+                    let y = right[0];
+                    if x > y || y > data.len() {
+                        return None;
+                    }
+                    if !equal(&data[p..last], &data[x..y]) {
+                        uniform = false;
+                    }
+                    p = last + 1;
+                }
+                for k in 0usize..4 {
+                    if uniform && k > 0 {
+                        break;
+                    }
+                    let x = left[k];
+                    let y = right[k];
+                    if x >= y || y > data.len() {
+                        return None;
+                    }
+                    if uniform && equal(&data[x..y], b".reject") {
+                        break;
+                    }
+                    print_str("  | .");
+                    print_bytes(&ops[start..limit]);
+                    print_str(", .");
+                    kind(a);
+                    print_str(", .");
+                    kind(b);
+                    print_str(", ");
+                    if uniform {
+                        print_str("_, _");
+                    } else {
+                        flag(k >= 2);
+                        print_str(", ");
+                        flag(k == 1 || k == 3);
+                    }
+                    print_str(" => ");
+                    print_bytes(&data[x..y]);
+                    println();
+                }
+            }
+        }
+        start = limit + 1;
+    }
+    if p != data.len() {
+        return None;
+    }
+    print_str("  | _, _, _, _, _ => .reject\n");
+    Some(true)
+}
+
+pub fn dispatch(kind: usize, s: &[u8], other: &[u8]) -> bool {
+    if kind > 3 || s.len() == 0 {
+        return false;
+    }
+    let action = if kind == 0 {
+        symbol(&s, &other)
+    } else if kind == 1 {
+        emit(&s, &other)
+    } else {
+        tags(&s, &other, kind == 3)
+    };
+    match action {
+        Some(true) => true,
+        _ => false,
+    }
+}

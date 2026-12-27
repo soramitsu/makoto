@@ -240,18 +240,18 @@ optimizers.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [audit](../range14.py)
-checks the archived results with the Python standard library. To replay
+Run from `examples/learn-minimize/scaling`. The [audit](../study.sh)
+checks the archived results with Kamotsu, gzip and shell utilities. To replay
 the fourteen changed paths and check the proposed inputs, restore both
 versions of the optimizer in a temporary directory.
 
 ```sh
-python3 -S range14.py
+./study.sh range14
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -266,11 +266,12 @@ patch -d "$src" -F0 -p1 < trough7/previous.patch
 patch -d "$src" -F0 -p1 < horizon5/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -F0 -p1 < range14/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R range14 reconsider crossing "$runner/"
 cp plateau/target.rs "$runner/plateau/"
-python "$runner/range14.py" --replay "$old"
-python "$runner/overhead.py" --previous "$old" --check-inputs
+"$runner/study.sh" range14 --replay "$old"
+"$runner/overhead.sh" --previous "$old" --check-inputs
 ```
 
 To regenerate all 67 data files, run `bash range14/reproduce.sh` from
@@ -282,7 +283,7 @@ It regenerates the old histories live. We used cached measurements
 checked against archived results, then ran live pairs for every
 changed history and all new cases. The final replay independently
 checks the first changed input, first improvement and balanced
-probe offsets through a 4,096-call run. The [audit](../range14.py)
+probe offsets through a 4,096-call run. The [audit](../study.sh)
 also validates all repeated objective results and timing coverage.
 
 The recorded runs used Python 3.12.16, COCO 2.8.4 and Rust 1.95.0

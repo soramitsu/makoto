@@ -39,14 +39,14 @@ in this byte pool is `(i % 256, i / 256)` with integer division.
 
 ## Verify all four functions
 
-Use Python 3 and Clang on macOS or Linux. The [script](benchmark.py)
+Use jq and Clang on macOS or Linux. The [script](benchmark.sh)
 trains each replacement in a fresh copy. After the fit it compiles the
 checked source and compares both functions with an independent expanded
 polynomial over all 65,536 byte pairs. A two-probe disk fit must fail
 verification and leave no package behind.
 
 ```sh
-python3 -B examples/learn-conic/benchmark.py --kamotsu "$tools/kamotsu" \
+examples/learn-conic/benchmark.sh --kamotsu "$tools/kamotsu" \
   --makotoc "$tools/makotoc" --probes 48 --report "$out/conic.json"
 cargo run --release --locked -p makoto-learn --example conic > "$out/grid.csv"
 cargo run --release --locked -p makoto-learn --example conic -- --holdout > "$out/extra.csv"

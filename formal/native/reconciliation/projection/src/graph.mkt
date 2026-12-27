@@ -1,0 +1,303 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+fn cut(pc: usize) -> bool {
+    pc == 84 || pc == 761 || pc == 805
+}
+
+// 989 means no edge, 990 an invalid displacement. Only scalar words
+// and the selector entry itself can be branch targets.
+fn target(pc: usize, w: u32) -> usize {
+    let mut delta = (w >> 5) as usize;
+    let mut sign = 262144usize;
+    if w >> 26 == 5 {
+        delta = w as usize;
+        sign = 33554432;
+    } else if w & 0xfff80000 == 0x37000000 {
+        sign = 8192;
+    } else if w & 0xff000010 != 0x54000000 && w & 0x7e000000 != 0x34000000 {
+        return 989;
+    }
+    if pc >= 989 || sign > 33554432 || sign == 0 {
+        return 990;
+    }
+    let dist = delta % (2 * sign);
+    if dist < sign {
+        if dist >= 989 - pc {
+            return 990;
+        }
+        return pc + dist;
+    }
+    let back = 2 * sign - dist;
+    if back > pc { 990 } else { pc - back }
+}
+
+fn root(out: &mut Writer, pc: usize)
+    uses alloc
+{
+    if pc == 0 {
+        put(&mut out, b"entry");
+    } else if pc == 84 {
+        put(&mut out, b"checked");
+    } else if pc == 761 {
+        put(&mut out, b"regular");
+    } else {
+        put(&mut out, b"mixed");
+    }
+}
+
+fn link(out: &mut Writer, pc: usize, flow: bool)
+    uses alloc
+{
+    if cut(pc) {
+        if flow {
+            put(&mut out, b"(Flow.stop ");
+            number(&mut out, pc as u64);
+            put(&mut out, b" .");
+            root(&mut out, pc);
+            put(&mut out, b" rfl)");
+        } else {
+            put(&mut out, b"loop ctx .");
+            root(&mut out, pc);
+        }
+    } else if flow {
+        put(&mut out, b"block");
+        number(&mut out, pc as u64);
+    } else {
+        put(&mut out, b"at");
+        number(&mut out, pc as u64);
+        put(&mut out, b" ctx");
+    }
+}
+
+fn header(out: &mut Writer, pc: usize, flow: bool)
+    uses alloc
+{
+    put(&mut out, b"\n\n");
+    if flow {
+        if pc == 0 || cut(pc) {
+            put(&mut out, b"theorem ");
+            root(&mut out, pc);
+            put(&mut out, b" : Flow true ");
+        } else {
+            put(&mut out, b"private theorem block");
+            number(&mut out, pc as u64);
+            put(&mut out, b" : Flow false ");
+        }
+        number(&mut out, pc as u64);
+        put(&mut out, b" at");
+        number(&mut out, pc as u64);
+        put(&mut out, b" :=\n  ");
+    } else {
+        put(&mut out, b"def at");
+        number(&mut out, pc as u64);
+        put(&mut out, b" (ctx : Context) (s : CPU) : Option Stop := do");
+    }
+}
+
+fn block(out: &mut Writer, raw: &[u8], start: usize, last: usize, dest: usize, flow: bool) -> bool
+    uses alloc
+{
+    if start > last || last >= 989 || raw.len() != 3956 {
+        return false;
+    }
+    header(&mut out, start, flow);
+    if start == 171 {
+        if flow {
+            put(&mut out, b"(Flow.vector vectorWords block749)");
+        } else {
+            put(&mut out, b"\n  let s ← sample ctx s\n  at749 ctx s");
+        }
+        return true;
+    }
+    for pc in start..last + 1 {
+        let w = load32(&raw, pc * 4);
+        let branch = pc == last && dest != 989;
+        if pc == 988 {
+            if flow {
+                put(&mut out, b"(Flow.done rfl)");
+            } else {
+                put(&mut out, b"\n  finish ctx s 0x");
+                hexadecimal(&mut out, w as u64, 0);
+            }
+        } else if flow {
+            if !branch {
+                put(&mut out, b"(Flow.linear ");
+            } else if w >> 26 == 5 {
+                put(&mut out, b"(Flow.goto ");
+            } else {
+                put(&mut out, b"(Flow.branch ");
+            }
+            if pc == 0 || cut(pc) {
+                put(&mut out, b"true ");
+            } else {
+                put(&mut out, b"false ");
+            }
+            number(&mut out, pc as u64);
+            put(&mut out, b" 0x");
+            hexadecimal(&mut out, w as u64, 0);
+            if branch {
+                put(&mut out, b" ");
+                number(&mut out, dest as u64);
+                put(&mut out, b" rfl ");
+                link(&mut out, dest, true);
+                if w >> 26 != 5 {
+                    put(&mut out, b" ");
+                    link(&mut out, pc + 1, true);
+                }
+                put(&mut out, b")");
+            } else {
+                put(&mut out, b" rfl\n    ");
+                if pc == last {
+                    link(&mut out, pc + 1, true);
+                }
+            }
+        } else if branch {
+            put(&mut out, b"\n  jump ctx s ");
+            number(&mut out, pc as u64);
+            put(&mut out, b" 0x");
+            hexadecimal(&mut out, w as u64, 0);
+            put(&mut out, b" ");
+            number(&mut out, dest as u64);
+            put(&mut out, b" (");
+            link(&mut out, dest, false);
+            put(&mut out, b") (");
+            if w >> 26 == 5 {
+                put(&mut out, b"fun _ => none");
+            } else {
+                link(&mut out, pc + 1, false);
+            }
+            put(&mut out, b")");
+        } else {
+            put(&mut out, b"\n  let s ← step ctx s 0x");
+            hexadecimal(&mut out, w as u64, 0);
+            if pc == last {
+                put(&mut out, b"\n  ");
+                link(&mut out, pc + 1, false);
+                put(&mut out, b" s");
+            }
+        }
+    }
+    if flow {
+        for pc in start..last + 1 {
+            if pc != 988 && (pc != last || dest == 989) {
+                put(&mut out, b")");
+            }
+        }
+    }
+    true
+}
+
+pub fn graph(raw: &[u8], flow: bool) -> Option<Vec<u8>> {
+    if raw.len() != 3956 || load32(&raw, 3952) != 0xd65f03c0 {
+        return None;
+    }
+    let mut heads = [false; 989];
+    let mut targets = [989usize; 989];
+    let roots = [0usize, 84, 761, 805];
+    for i in 0usize..989 {
+        if i == 0 || i == 171 || i == 749 || cut(i) {
+            heads[i] = true;
+        }
+        if i < 171 || i >= 749 {
+            let dest = target(i, load32(&raw, i * 4));
+            targets[i] = dest;
+            if dest != 989 {
+                if dest >= 989 || (dest > 171 && dest < 749) || i >= 988 {
+                    return None;
+                }
+                heads[i + 1] = true;
+                heads[dest] = true;
+            }
+        }
+    }
+    let mut out = writer();
+    if flow {
+        put(&mut out, b"import LinkedFlow\nnamespace NiuePay.A64.Residual.Fetch\nopen Publication\nset_option maxRecDepth 32768\nset_option maxHeartbeats 8000000");
+    } else {
+        put(&mut out, b"import ResidualPhysicalStep\nnamespace NiuePay.A64.Residual.Physical\nopen NiuePay.Batch Adaptive\nset_option autoImplicit false");
+    }
+
+    // Explicit depth-first traversal. A block has at most two children.
+    // Emit it only after its dependencies, taking the branch target first.
+    let mut state = [0u8; 989];
+    let mut stack = [0usize; 989];
+    let mut visited = 0usize;
+    for r in 0usize..4 {
+        let first = roots[r];
+        if first >= 989 || state[first] != 0 {
+            return None;
+        }
+        stack[0] = first;
+        state[first] = 1;
+        let mut depth = 1usize;
+        for turn in 0usize..2967 {
+            if depth == 0 {
+                break;
+            }
+            if depth > 989 {
+                return None;
+            }
+            let pc = stack[depth - 1];
+            if pc >= 989 || !heads[pc] {
+                return None;
+            }
+            let mut last = pc;
+            while last < 988 && pc != 171 && targets[last] == 989 && !heads[last + 1]
+                decreases 989 - last
+            {
+                last += 1;
+            }
+            if last < pc || last >= 989 {
+                return None;
+            }
+            let dest = targets[last];
+            let mut next = 989usize;
+            if state[pc] == 1 {
+                state[pc] = 2;
+                next = dest;
+            } else if state[pc] == 2 {
+                state[pc] = 3;
+                if pc == 171 {
+                    next = 749;
+                } else if last != 988 && load32(&raw, last * 4) >> 26 != 5 {
+                    next = last + 1;
+                }
+            } else {
+                let ok = block(&mut out, &raw, pc, last, dest, flow);
+                if !ok || visited > 989 {
+                    return None;
+                }
+                visited += last - pc + 1;
+                state[pc] = 4;
+                depth -= 1;
+                continue;
+            }
+            if next < 989 && !cut(next) && state[next] != 4 {
+                if state[next] != 0 || depth >= 989 {
+                    return None;
+                }
+                stack[depth] = next;
+                depth += 1;
+                state[next] = 1;
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    if visited != 412 {
+        return None;
+    }
+    if flow {
+        put(&mut out, b"\n#print axioms entry\n#print axioms checked\n#print axioms regular\n#print axioms mixed\nend NiuePay.A64.Residual.Fetch\n");
+    } else {
+        put(&mut out, b"\nend NiuePay.A64.Residual.Physical\n");
+    }
+    finish(out)
+}

@@ -260,7 +260,11 @@ fn tree_rules(s: &[u8], start: usize, rules: &mut [u64; 65]) -> usize {
                 p = single;
                 rules[leaves] = 1;
             } else {
-                p = matrix_rule(&s, p, true);
+                // A thin tree leaf selects four premises and then uses
+                // ordinary focused matrices. Decode only its wire shape.
+                let thin: usize = witness_text(&s, p, b"\"thin\"");
+                if thin < s.len() { p = thin; }
+                else { p = matrix_rule(&s, p, true); }
                 rules[leaves] = 2;
             }
             pending -= 1;
@@ -425,10 +429,16 @@ pub fn other_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
     } else if rules[0] > 0 {
         p = witness_text(&s, p, b"\"translation\":");
         let cases: usize = witness_text(&s, p, b"\"cases\"");
+        let split: usize = witness_text(&s, p, b"\"case_components\"");
         let control: usize = witness_text(&s, p, b"\"control\"");
         if cases < s.len() {
             if rules[0] > 16 { return s.len(); }
             p = cases;
+        } else if split < s.len() {
+            // A case can produce several conjuncts. Require the same
+            // ordered leaf grammar and bounded partition as components.
+            // This decodes the envelope only, never the case derivation.
+            p = split;
         } else if control < s.len() {
             p = control;
         } else {
@@ -438,7 +448,12 @@ pub fn other_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
         p = witness_text(&s, p, b"\"translation\":");
         let single: usize = singleton_rule(&s, p);
         let wide: usize = witness_text(&s, p, b"\"arithmetic_classes\"");
-        if wide < s.len() {
+        let sparse: usize = witness_text(&s, p, b"\"sparse\"");
+        if prepared >= s.len() && sparse < s.len() {
+            // The standalone unprepared sparse selector carries ordinary
+            // branch arrays. This reader does not replay its selection.
+            p = sparse;
+        } else if wide < s.len() {
             p = wide;
             rules[0] = 1;
             rules[1] = 4;

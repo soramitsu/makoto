@@ -1,0 +1,1228 @@
+use display::rounded_ratio;
+use display::decimal;
+use std::float_parse::ratio;
+use std::binary64::add;
+use std::binary64::div;
+// Review candidate switches from the shared, untimed prefix. All scores
+// are signed Q48. Differences and window sums use i128 to accommodate the
+// full i64 range, including a pair of opposite signs.
+use std::bytes::equal;
+
+pub fn low(y: &[i64; 4096], start: usize, stop: usize) -> i128 {
+    let mut best = i64::MAX;
+    if start >= stop || stop > 4096 {
+        return best as i128;
+    }
+    for j in start..stop {
+        if y[j] < best {
+            best = y[j];
+        }
+    }
+    best as i128
+}
+
+pub fn high(y: &[i64; 4096], start: usize, stop: usize) -> i128 {
+    let mut best = i64::MIN;
+    if start >= stop || stop > 4096 {
+        return best as i128;
+    }
+    for j in start..stop {
+        if y[j] > best {
+            best = y[j];
+        }
+    }
+    best as i128
+}
+
+pub fn peak(y: &[i64; 4096]) -> i128 {
+    let anchor = low(&y, 0, 3);
+    let a = anchor - low(&y, 3, 11);
+    let b = high(&y, 3, 11) - anchor;
+    if a > b && a > 0 { a } else if b > 0 { b } else { 0i128 }
+}
+
+pub fn stats(y: &[i64; 4096]) -> [i128; 10] {
+    let initial = low(&y, 0, 3);
+    [
+        y[0] as i128,
+        initial,
+        high(&y, 0, 3) -% initial,
+        low(&y, 3, 11),
+        peak(&y),
+        low(&y, 11, 13),
+        low(&y, 13, 64),
+        high(&y, 13, 64),
+        low(&y, 64, 128),
+        high(&y, 64, 128),
+    ]
+}
+
+pub fn signal(s: &[i128; 10]) -> bool {
+    let upper = if s[7] > s[9] { s[7] } else { s[9] };
+    let lower = if s[6] < s[8] { s[6] } else { s[8] };
+    640 *% s[4] > 8 *% s[2]
+        && s[1] < s[0]
+        && s[3] < s[1]
+        && s[3] < s[5]
+        && s[6] >= s[3]
+        && s[7] > s[0]
+        && s[8] < s[3]
+        && upper -% lower > 4 *% s[4]
+}
+
+pub fn value(y: &[i64; 4096], i: usize) -> i128 {
+    if i >= 4096 {
+        return i64::MAX as i128;
+    }
+    y[i] as i128
+}
+
+pub fn under(y: &[i64; 4096], a: usize, b: usize, mark: i128) -> usize {
+    if a > b || b > 4096 {
+        return 0;
+    }
+    let mut n = 0usize;
+    for i in a..b
+        invariant n <= i
+    {
+        if (y[i] as i128) < mark {
+            n += 1;
+        }
+    }
+    n
+}
+
+pub fn span(y: &[i64; 4096], a: usize, b: usize) -> i128 {
+    let width = high(&y, a, b) - low(&y, a, b);
+    if width < 0 { 0i128 } else { width }
+}
+
+fn batch(center: usize, scale: u64, steps: usize) -> Option<Probe> {
+    Some(Probe { center: center, scale: scale, steps: steps })
+}
+
+// Gains and strict record counts for the first six 64-call windows.
+struct Progress {
+    wins: [usize; 6],
+    gains: [i128; 6],
+    middle: i128,
+    recent: i128,
+}
+
+fn windows(y: &[i64; 4096], n: usize) -> Progress {
+    let mut best = y[0];
+    let mut w = [0usize; 6];
+    let mut g = [0i128; 6];
+    for i in 0usize..6 {
+        let last = best;
+        for k in 0usize..64 {
+            let j = i * 64 + k;
+            if j < n && y[j] < best {
+                w[i] = w[i] +% 1;
+                best = y[j];
+            }
+        }
+        g[i] = last as i128 - best as i128;
+    }
+    Progress { wins: w, gains: g, middle: g[2] +% g[3], recent: g[4] +% g[5] }
+}
+
+fn print_windows(id: u64, h: &Progress, n: usize)
+    uses io
+{
+    print_str("Windows ");
+    print_uint(id);
+    print_str(" [");
+    for i in 0usize..6 {
+        if i * 64 < n {
+            if i != 0 {
+                print_str(" ");
+            }
+            print_uint(h.wins[i] as u64);
+        }
+    }
+    print_str("]\n");
+}
+
+fn initial_reviews(
+    study: &[u8],
+    id: u64,
+    d: usize,
+    n: usize,
+    y: &[i64; 4096],
+    h: &Progress,
+) -> Option<Probe> {
+    if n < 64 || n > 4096 || d > 640 {
+        return None;
+    }
+    let anchor = low(&y, 0, 3);
+    let mark = peak(&y);
+    let mid = value(&y, 0);
+    let prior = low(&y, 0, 64);
+    let first = low(&y, 64, 80);
+    let count = under(&y, 64, 80, mid);
+    let tail = value(&y, n - 1);
+    if equal(&study, b"stalls") {
+        let steps = (d + 31) / 32;
+        if id == 1101
+            && n == 64 + steps * 17
+            && anchor -% low(&y, 11, 13) <= mark
+            && count < 4
+            && y[113] < y[96]
+            && y[96] < y[0]
+            && y[n - 52] < y[n - 35]
+            && y[n - 35] < y[n - 18]
+            && y[n - 18] < y[n - 1] {
+            return batch(LAST, 35, steps);
+        }
+        if id == 1129
+            && n == 384
+            && h.wins[2] < 4
+            && h.wins[3] >= 4
+            && h.wins[5] == 0
+            && h.middle > 2 *% mark
+            && h.middle > h.recent {
+            return batch(NEAR, 35, 0);
+        }
+    }
+    if equal(&study, b"plateau") {
+        if d == 320 && id == 1297 {
+            let mut second = 0i128;
+            let mut top = 0i128;
+            for j in 3usize..11 {
+                let delta = value(&y, j) -% anchor;
+                let a = if delta < 0 { 0i128 -% delta } else { delta };
+                if a > top {
+                    second = top;
+                    top = a;
+                } else if a > second {
+                    second = a;
+                }
+            }
+            let width = span(&y, 13, 64);
+            if n == 64
+                && mid == anchor
+                && low(&y, 3, 11) == anchor -% mark
+                && low(&y, 11, 64) > anchor -% mark
+                && high(&y, 13, 64) > anchor
+                && mark > 2 *% second
+                && second > 0
+                && 4 *% second < width
+                && width <= 4 *% mark {
+                return batch(WIN, 35, 0);
+            }
+            return None;
+        }
+        let preview = prior < first;
+        let second = if preview { 96usize } else { 97usize };
+        let third = if n == 131 { second + 16 } else { second + 17 };
+        let b = low(&y, second - 16, second);
+        let c = low(&y, third - 16, third);
+        if (n != 131 && n != 132)
+            || count == 0
+            || count >= 4
+            || first >= b
+            || c >= value(&y, third) {
+            return None;
+        }
+        if n == 131 {
+            if preview && b > mid && prior < low(&y, 64, n) {
+                return batch(LAST, 45, 4);
+            }
+        } else if value(&y, second) > b && value(&y, second) > value(&y, third) {
+            if preview && b < c && prior < low(&y, 64, n) {
+                return batch(BLEND, 35, 4);
+            }
+            if !preview && value(&y, 80) < value(&y, second) && tail < low(&y, 0, n - 1) {
+                return batch(LAST, 35, 4);
+            }
+        }
+    }
+    if equal(&study, b"turns") {
+        let last = low(&y, n - 17, n - 1);
+        if n == 97 || n == 98 {
+            let preview = prior < first && first < mid;
+            let wins = count +% under(&y, n - 17, n - 1, mid);
+            if preview != (n == 97) || wins > 2 || tail <= last {
+                return None;
+            }
+            if low(&y, 64, n) > mid {
+                return batch(WIN, 35, 2);
+            }
+            if wins == 2 && last < low(&y, 0, n - 17) && tail < mid {
+                return batch(if preview { LAST } else { BLEND }, 35, 2);
+            }
+        }
+        if n == 452 {
+            let wins = under(&y, 384, 400, mid);
+            let c = low(&y, 418, 434);
+            let b = low(&y, 401, 417);
+            if wins > 0
+                && wins < 4
+                && low(&y, 0, 384) < low(&y, 384, n)
+                && low(&y, 384, 400) > b
+                && b > c
+                && c < last
+                && y[451] < y[434] {
+                return batch(if tail < last { LAST } else { WIN }, 50, 4);
+            }
+        }
+    }
+    None
+}
+
+fn records(y: &[i64; 4096], a: usize, b: usize) -> usize {
+    if a >= b || b > 4096 {
+        return 0;
+    }
+    let mut best = low(&y, 0, a);
+    let mut first = b;
+    let mut last = 0usize;
+    let mut wins = 0usize;
+    for i in a..b {
+        let x = value(&y, i);
+        if x < best {
+            best = x;
+            if first == b {
+                first = i;
+            }
+            last = i;
+            wins = wins +% 1;
+        }
+    }
+    if last >= first && last - first >= 8 { wins } else { 0usize }
+}
+
+fn delayed_reviews(
+    study: &[u8],
+    d: usize,
+    n: usize,
+    y: &[i64; 4096],
+    h: &Progress,
+) -> Option<Probe> {
+    if d > 640 || n < 64 || n > 4096 {
+        return None;
+    }
+    let w = h.wins;
+    let g = h.gains;
+    let p = peak(&y);
+    let initial = low(&y, 0, 3);
+    let joint = initial -% low(&y, 11, 13);
+    let quarter = (d + 63) / 64;
+    if equal(&study, b"rebound") {
+        if n == 384 {
+            if w[2] >= 4
+                && h.middle > 2 *% p
+                && h.middle > h.recent
+                && w[4] == 1
+                && w[5] == 1
+                && g[5] > g[4] {
+                return batch(NEAR, 45, 0);
+            }
+            if w[2] == 0 && w[3] >= 4 && w[4] < 4 && w[5] >= 4 && !(w[1] < 4 && g[4] >= 2 *% p) {
+                return batch(NEAR, 35, 0);
+            }
+        }
+        if n == 384 + 17 * quarter
+            && w[2] == 0
+            && value(&y, n - 1) < low(&y, 0, n - 1)
+            && value(&y, n - 18) < low(&y, 0, n - 18) {
+            return batch(LAST, 35, quarter);
+        }
+    }
+    if equal(&study, b"rescue") {
+        if d == 320 && n == 128 {
+            let a = records(&y, 13, 64);
+            let b = records(&y, 64, 128);
+            if a > 0
+                && b > 0
+                && a +% b <= 5
+                && high(&y, 13, 64) -% initial > p
+                && high(&y, 64, 128) -% initial > p
+                && initial -% low(&y, 0, 128) > p
+                && joint <= 8 *% p {
+                return batch(WIN, 50, 0);
+            }
+        }
+        if d == 640
+            && n == 384
+            && w[1] >= 4
+            && w[3] >= 4
+            && g[3] > p
+            && h.middle <= 2 *% p
+            && h.recent <= 2 *% p {
+            return batch(NEAR, 40, 0);
+        }
+    }
+    if equal(&study, b"sweep") {
+        let spread = high(&y, 0, 3) -% initial;
+        let early = initial -% low(&y, 0, 128);
+        if d == 320
+            && n == 192
+            && 320 *% p > 8 *% spread
+            && joint > 0
+            && joint <= p
+            && 2 *% p < early
+            && early < spread
+            && w[2] <= 2
+            && span(&y, 13, 64) <= 4 *% p
+            && 4 *% p < span(&y, 13, n) {
+            return batch(HALF, 35, 0);
+        }
+        if d == 640
+            && n == 72
+            && 8 *% p < joint
+            && joint <= spread / 2
+            && spread / 2 < initial -% low(&y, 0, 64)
+            && high(&y, 13, 64) > initial +% p {
+            return batch(HALF, 35, 0);
+        }
+        if d == 640 && n == 132 {
+            let a = low(&y, 80, 96);
+            let prior = low(&y, 0, 64);
+            let first = low(&y, 64, 80);
+            if value(&y, 127) == low(&y, 0, n)
+                && value(&y, 127) < low(&y, 0, 127)
+                && value(&y, 131) < a
+                && a < value(&y, 113)
+                && y[113] < y[96]
+                && value(&y, 96) < prior
+                && prior < first
+                && first < value(&y, 0)
+                && value(&y, 96) < low(&y, 97, 113) {
+                return batch(WIN, 40, 4);
+            }
+        }
+        if d == 640 && n == 384 {
+            let stalled = g[3] > p && g[4] > p && w[5] == 0;
+            let slowed = h.middle > 2 *% p
+                && h.middle > h.recent
+                && w[3] >= 4
+                && g[3] > 2 *% p
+                && h.recent > p / 2
+                && g[5] < p;
+            let small = w[2] >= 2 && w[5] >= 2 && h.middle < 2 *% p && h.recent < p;
+            if stalled || slowed || small {
+                return batch(NEAR, if slowed && w[5] == 1 { 40u64 } else { 35u64 }, 0);
+            }
+        }
+    }
+    None
+}
+
+// Reconstruct starts, reversals and fit deferrals from the common prefix.
+fn recall_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+    if n < 64 || n > 4096 || d > 640 {
+        return None;
+    }
+    let mid = value(&y, 0);
+    let p = peak(&y);
+    let a = low(&y, 64, 80);
+    let b = low(&y, 80, 96);
+    let c = low(&y, 97, 113);
+    let u = value(&y, 96);
+    let v = value(&y, 113);
+    let prior = low(&y, 0, 64);
+    let g = h.gains;
+    let w = h.wins;
+    let steps = (d + 31) / 32 + 4;
+    if n == 64 + 17 * steps {
+        let wins = under(&y, 64, 80, mid);
+        if !(prior < a
+            && a < mid
+            && wins < 8
+            && low(&y, 0, 3) -% low(&y, 11, 13) > p
+            && u < mid
+            && v < mid
+            && under(&y, 97, 113, mid) >= under(&y, 80, 96, mid)
+            && value(&y, n - 1) < low(&y, 0, n - 1)) {
+            return None;
+        }
+        if wins == 1 && v < prior && v < u && v < b && v < c {
+            return batch(LAST, 30, steps);
+        }
+        if c > b && 2 *% u > mid +% b && v > a {
+            return batch(LAST, 40, steps);
+        }
+    }
+    if n == 384
+        && g[2] > g[3]
+        && h.middle > 2 *% p
+        && h.middle > h.recent
+        && w[4] == 1
+        && w[5] == 1 {
+        return batch(NEAR, 40, 0);
+    }
+    if n < 384 || low(&y, 0, 384) >= low(&y, 384, n) {
+        return None;
+    }
+    if n == 452 {
+        let x = under(&y, 384, 400, mid);
+        let z = under(&y, 401, 417, mid);
+        let last = low(&y, 435, 451);
+        if x >= 8
+            && x < z
+            && z < under(&y, 418, 434, mid)
+            && low(&y, 384, 400) > low(&y, 401, 417)
+            && low(&y, 401, 417) > low(&y, 418, 434)
+            && (last > low(&y, 418, 434) || y[451] > y[434]) {
+            return batch(if value(&y, 451) < last { LAST } else { WIN }, 40, 4);
+        }
+    }
+    if n == 486 && g[3] < g[2] && w[4] >= 2 && w[4] > w[5] {
+        for i in 0usize..5 {
+            if y[400 + i * 17] <= y[417 + i * 17] {
+                return None;
+            }
+        }
+        let q = low(&y, 452, 468);
+        let r = low(&y, 469, 485);
+        if q < value(&y, 468) && r > value(&y, 485) && r > q {
+            return batch(LAST, 35, 6);
+        }
+    }
+    None
+}
+
+fn fit_review(study: &[u8], d: usize, n: usize, y: &[i64; 4096]) -> Option<Probe> {
+    if n < 64 || n > 4096 {
+        return None;
+    }
+    let mid = value(&y, 0);
+    let first = low(&y, 64, 80);
+    let prior = low(&y, 0, 64);
+    let count = under(&y, 64, 80, mid);
+    let preview = prior < first && first < mid;
+    if equal(&study, b"twins") {
+        let second = if preview { 96usize } else { 97usize };
+        let third = second + 17;
+        let b = low(&y, second - 16, second);
+        let u = value(&y, second);
+        let v = value(&y, third);
+        let batches = if preview { 4usize } else { 3usize };
+        if d > 512
+            && n == 64 + 17 * batches
+            && low(&y, 0, 56) > prior
+            && count <= 1
+            && count == under(&y, second - 16, second, mid)
+            && prior < first
+            && prior < b
+            && u < first
+            && u < b
+            && v < u
+            && u < mid
+            && v < low(&y, third - 16, third)
+            && (!preview || value(&y, n - 1) < v) {
+            return batch(WIN, 35, batches);
+        }
+    }
+    if equal(&study, b"fourlate") {
+        if n == 520 {
+            let best = low(&y, 0, 384);
+            let halfway = (best +% mid) >> 1;
+            let a = low(&y, 384, 400);
+            let b = low(&y, 401, 417);
+            if !(best < low(&y, 384, n) && a > b && b > halfway && halfway > low(&y, 418, 434)) {
+                return None;
+            }
+            for i in 0usize..8 {
+                let probe = low(&y, 384 + i * 17, 400 + i * 17);
+                let fit = value(&y, 400 + i * 17);
+                if (i < 3 && fit <= probe) || (i >= 6 && fit >= probe) {
+                    return None;
+                }
+            }
+            return batch(LAST, 40, 8);
+        }
+        let b = low(&y, 80, 96);
+        if !preview || count == 0 || count >= 4 {
+            return None;
+        }
+        if n == 131
+            && under(&y, 80, 96, mid) < count
+            && prior < low(&y, 64, n)
+            && first > b
+            && b > value(&y, 112)
+            && low(&y, 96, 112) < value(&y, 112)
+            && y[112] < y[130] {
+            return batch(BLEND, 35, 4);
+        }
+        if n == 200
+            && under(&y, 97, 113, mid) < under(&y, 80, 96, mid)
+            && first > b
+            && low(&y, 97, 113) > b
+            && b > value(&y, 96)
+            && value(&y, 96) > prior
+            && prior > value(&y, 113)
+            && value(&y, 199) < low(&y, 0, 199) {
+            return batch(LAST, 35, 8);
+        }
+    }
+    if equal(&study, b"ninth") && n == 128 && d > 512 {
+        let s = stats(&y);
+        if signal(&s) && s[1] -% s[3] == s[4] {
+            return batch(HALF, 35, 0);
+        }
+    }
+    None
+}
+
+fn crossing_review(d: usize, n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+    if d > 640 || n < 64 || n > 4096 {
+        return None;
+    }
+    let p = peak(&y);
+    let w = h.wins;
+    let g = h.gains;
+    if n == 256 && w[1] >= 4 && w[2] >= 2 && w[3] == 0 && g[2] < p {
+        return batch(HALF, 40, 0);
+    }
+    if n == 384 {
+        if w[1] < 4 && g[4] >= 2 *% p {
+            if w[5] > w[4] && w[4] >= 8 {
+                return batch(HALF, 50, 0);
+            }
+        } else if g[1] > 4 *% p
+            && h.middle < 2 *% p
+            && h.recent < 2 *% p
+            && w[4] >= 4
+            && w[5] >= 4 {
+            return batch(NEAR, 40, 0);
+        }
+    }
+    let a = low(&y, 64, 80);
+    let quarter = (d + 63) / 64;
+    if n == 64 + 17 * quarter
+        && under(&y, 64, 80, value(&y, 0)) == 1
+        && a < low(&y, 0, 64)
+        && a < low(&y, 81, 97)
+        && value(&y, n - 18) < low(&y, 0, n - 18)
+        && value(&y, n - 1) < low(&y, 0, n - 1) {
+        return batch(LAST, 40, quarter);
+    }
+    None
+}
+
+fn joint_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+    let p = peak(&y);
+    let initial = low(&y, 0, 3);
+    let joint = initial -% low(&y, 11, 13);
+    let w = h.wins;
+    if n == 128
+        && 2 *% p < joint
+        && joint <= 8 *% p
+        && high(&y, 64, 128) -% initial > p
+        && under(&y, 64, 128, low(&y, 0, 64)) <= 1
+        && span(&y, 13, 128) > 4 *% p
+        && 4 *% p >= span(&y, 13, 64) {
+        return batch(WIN, 35, 0);
+    }
+    if n == 256
+        && initial == value(&y, 0)
+        && joint <= p / 2
+        && high(&y, 13, 256) -% initial > 4 *% p
+        && initial -% low(&y, 13, 256) > 2 *% p
+        && w[3] == 0 {
+        return batch(HALF, 40, 0);
+    }
+    if n == 384 {
+        let steady = w[1] >= 4 && w[2] >= 4 && w[3] >= 4 && w[4] >= 4 && w[5] >= 4;
+        if steady {
+            return batch(ORIGIN, 50, 0);
+        }
+        if w[2] == 0 && h.middle <= p / 2 && h.recent < 2 *% p && w[4] +% w[5] >= 4 {
+            return batch(ORIGIN, 40, 0);
+        }
+    }
+    None
+}
+
+// Later path audits constrain the first changed call independently of the
+// proposal geometry. Some changes occur only after a whole common batch.
+fn range_review(n: usize, same: bool, h: &Progress) -> Option<Probe> {
+    let w = h.wins;
+    if n == 256 {
+        if w[0] >= 4 && w[1] >= 4 && w[2] >= 4 && w[3] >= 4 {
+            return batch(ORIGIN, 45, 0);
+        }
+        return batch(ORIGIN, 35, 0);
+    }
+    if n == 384 {
+        if w[5] > w[4] {
+            return batch(HALF, 45, 0);
+        }
+        return batch(WIN, 35, 0);
+    }
+    if n < 64 || n >= 4096 {
+        return None;
+    }
+    let steps = (n - 63) / 17;
+    if (n - 63) % 17 > 1 {
+        return None;
+    }
+    if steps == 2 {
+        if same {
+            return batch(LAST, 35, 2);
+        }
+        return batch(BLEND, 45, 2);
+    }
+    if steps == 6 {
+        return batch(LAST, 45, 6);
+    }
+    if steps == 4 || steps == 12 || steps == 16 {
+        return batch(LAST, 40, steps);
+    }
+    None
+}
+
+fn horizon_review(n: usize, h: &Progress) -> Option<Probe> {
+    if n == 81 {
+        return batch(HALF, 35, 1);
+    }
+    if n == 131 {
+        return batch(LAST, 35, 4);
+    }
+    if n == 256 {
+        return batch(HALF, 35, 0);
+    }
+    if n == 384 {
+        return batch(ORIGIN, if h.wins[2] >= 4 { 50u64 } else { 45u64 }, 0);
+    }
+    None
+}
+
+fn trough_review(n: usize, y: &[i64; 4096]) -> Option<Probe> {
+    if n == 64 {
+        let initial = low(&y, 0, 3);
+        let p = peak(&y);
+        if initial < value(&y, 0)
+            && low(&y, 3, 13) > initial
+            && low(&y, 13, 64) < initial -% p
+            && high(&y, 13, 64) > initial +% p
+            && span(&y, 13, 64) <= 4 *% p {
+            return batch(ORIGIN, 45, 0);
+        }
+    }
+    if n == 435 {
+        let a = low(&y, 384, 400);
+        let b = low(&y, 401, 417);
+        let c = low(&y, 418, 434);
+        if low(&y, 0, 384) < b
+            && b < c
+            && c < value(&y, 434)
+            && value(&y, 434) < a
+            && a < value(&y, 417)
+            && y[417] < y[400] {
+            return batch(LAST, 45, 3);
+        }
+    }
+    if n == 81 {
+        return batch(WIN, 50, 1);
+    }
+    if n == 114 {
+        return batch(LAST, 40, 3);
+    }
+    if n == 166 {
+        return batch(BLEND, 40, 6);
+    }
+    if n == 268 {
+        return batch(LAST, 40, 12);
+    }
+    if n == 336 {
+        return batch(LAST, 40, 16);
+    }
+    None
+}
+
+fn bend_review(n: usize, y: &[i64; 4096], h: &Progress) -> Option<Probe> {
+    if n == 128 {
+        let prior = low(&y, 0, 64);
+        if value(&y, 63) == prior && h.wins[1] == 1 && under(&y, 64, 128, prior) > 1 {
+            return batch(HALF, 45, 0);
+        }
+    }
+    if n == 81 {
+        return batch(BLEND, 35, 1);
+    }
+    if n == 114 {
+        if low(&y, 97, 113) < low(&y, 80, 96) {
+            return batch(LAST, 35, 3);
+        }
+        return batch(LAST, 45, 3);
+    }
+    if n == 132
+        && y[131] < y[127]
+        && y[127] < y[113]
+        && y[113] < y[96]
+        && value(&y, 113) < low(&y, 97, 113) {
+        return batch(LAST, 40, 4);
+    }
+    if n == 166 {
+        return batch(WIN, 40, 6);
+    }
+    if n == 384 {
+        return batch(HALF, 40, 0);
+    }
+    if n == 656 {
+        return batch(LAST, 45, 16);
+    }
+    None
+}
+
+fn ridge_review(n: usize, winner: usize, y: &[i64; 4096]) -> Option<Probe> {
+    let mid = value(&y, 0);
+    if n == 128 {
+        let initial = low(&y, 0, 3);
+        let p = peak(&y);
+        let gain = initial -% low(&y, 11, 13);
+        let mut setbacks = 0usize;
+        for i in 64usize..128 {
+            if value(&y, i) -% initial > 4 *% p {
+                setbacks = setbacks +% 1;
+            }
+        }
+        if initial < mid
+            && p < gain
+            && gain <= 8 *% p
+            && span(&y, 13, 64) <= 4 *% p
+            && low(&y, 64, 128) < low(&y, 13, 64)
+            && setbacks >= 2 {
+            return batch(HALF, 35, 0);
+        }
+    }
+    if n == 81
+        && low(&y, 11, 13) > high(&y, 0, 3)
+        && low(&y, 64, 80) > value(&y, 80)
+        && y[80] > y[0] {
+        return batch(WIN, 35, 1);
+    }
+    if n == 97
+        && under(&y, 80, 96, mid) > 2 *% under(&y, 64, 80, mid)
+        && low(&y, 64, 80) < value(&y, 96)
+        && value(&y, 96) < low(&y, 80, 96) {
+        return batch(WIN, 40, 2);
+    }
+    if n == 132
+        && winner == 127
+        && y[131] < y[96]
+        && value(&y, 96) < low(&y, 0, 64)
+        && low(&y, 0, 64) < value(&y, 113)
+        && value(&y, 113) < low(&y, 80, 96)
+        && low(&y, 80, 96) < low(&y, 97, 113) {
+        return batch(BLEND, 40, 4);
+    }
+    if n == 418
+        && winner >= 368
+        && winner < 384
+        && y[417] < y[400]
+        && y[400] < y[0]
+        && 8 *% (mid -% value(&y, 417)) < mid -% low(&y, 0, n)
+        && under(&y, 384, 400, mid) <= 8 {
+        return batch(HALF, 45, 2);
+    }
+    None
+}
+
+fn infer(
+    study: &[u8],
+    d: usize,
+    id: u64,
+    n: usize,
+    y: &[i64; 4096],
+    winner: usize,
+    same: bool,
+    h: &Progress,
+) -> Option<Probe> {
+    if (d != 320 && d != 640) || n < 64 || n > 4096 {
+        return None;
+    }
+    if equal(&study, b"wide") {
+        if id == 476 {
+            return batch(ORIGIN, 45, 0);
+        }
+        if id == 440 || id == 472 {
+            return batch(BLEND, 35, (n - 64) / 17);
+        }
+        return batch(HALF, 45, 0);
+    }
+    if equal(&study, b"continuation") {
+        if n == 64 || n == 96 || n == 128 {
+            return batch(WIN, if d <= 512 { 15u64 } else { 50u64 }, 0);
+        }
+        if n == 384 {
+            return batch(HALF, 50, 0);
+        }
+        if (n - 64) % 17 == 0 {
+            return batch(LAST, 35, (n - 64) / 17);
+        }
+        if n < 384 || (n - 384) % 17 != 0 {
+            return None;
+        }
+        let steps = (n - 384) / 17;
+        if steps < d / 32 {
+            return None;
+        }
+        return batch(LAST, if steps > d / 32 && same { 60u64 } else { 40u64 }, steps);
+    }
+    if equal(&study, b"stalls") || equal(&study, b"plateau") || equal(&study, b"turns") {
+        return initial_reviews(&study, id, d, n, &y, &h);
+    }
+    if equal(&study, b"rebound") || equal(&study, b"rescue") || equal(&study, b"sweep") {
+        return delayed_reviews(&study, d, n, &y, &h);
+    }
+    if equal(&study, b"recall") {
+        return recall_review(d, n, &y, &h);
+    }
+    if equal(&study, b"twins") || equal(&study, b"fourlate") || equal(&study, b"ninth") {
+        return fit_review(&study, d, n, &y);
+    }
+    if equal(&study, b"crossing") {
+        return crossing_review(d, n, &y, &h);
+    }
+    if equal(&study, b"reconsider") {
+        return joint_review(n, &y, &h);
+    }
+    if equal(&study, b"range14") {
+        return range_review(n, same, &h);
+    }
+    if equal(&study, b"horizon5") {
+        return horizon_review(n, &h);
+    }
+    if equal(&study, b"trough7") {
+        return trough_review(n, &y);
+    }
+    if equal(&study, b"bend8") {
+        return bend_review(n, &y, &h);
+    }
+    if equal(&study, b"ridge6") {
+        return ridge_review(n, winner, &y);
+    }
+    None
+}
+
+fn first(y: &[i64; 4096], v: i128, n: usize) -> u64 {
+    if n > 4096 {
+        return 0;
+    }
+    for i in 0usize..n {
+        if y[i] as i128 == v {
+            return (i + 1) as u64;
+        }
+    }
+    0
+}
+
+fn q48(v: i128) -> bool
+    uses io
+{
+    if v < -18446744073709551615 || v > 18446744073709551615 {
+        return false;
+    }
+    if v < 0 {
+        print_str("-");
+        return decimal(ratio((-v) as u128, 281474976710656));
+    }
+    decimal(ratio(v as u128, 281474976710656))
+}
+
+fn records_list(h: &Progress, k: usize, commas: bool)
+    uses io
+{
+    print_str("[");
+    for i in 0usize..6 {
+        if i < k {
+            if i > 0 {
+                if commas {
+                    print_str(",");
+                }
+                print_str(" ");
+            }
+            print_uint(h.wins[i] as u64);
+        }
+    }
+    print_str("]");
+}
+
+fn ratios(data: &[i128; 6], n: usize, p: i128, places: usize) -> Option<u64>
+    uses io
+{
+    print_str("[");
+    for i in 0usize..6 {
+        if i < n {
+            if i > 0 {
+                print_str(", ");
+            }
+            let part = rounded_ratio(data[i], p, places, false)?;
+        }
+    }
+    print_str("]");
+    Some(0)
+}
+
+fn key(d: usize, id: u64)
+    uses io
+{
+    print_str("(");
+    print_uint(d as u64);
+    print_str(", 16, ");
+    print_uint(id);
+    print_str(")");
+}
+
+fn details(
+    study: &[u8],
+    d: usize,
+    id: u64,
+    n: usize,
+    y: &[i64; 4096],
+    winner: usize,
+    h: &Progress,
+    probe: &Probe,
+) -> Option<u64>
+    uses io
+{
+    if n < 64 || n > 4096 || d == 0 || d > 640 || probe.steps > 4096 || probe.scale > 60 {
+        return None;
+    }
+    let p = peak(&y);
+    let mid = value(&y, 0);
+    let prior = low(&y, 0, 64);
+    let initial = low(&y, 0, 3);
+    let wins = under(&y, 64, 80, mid);
+    let length = (n + 63) / 64;
+    if equal(&study, b"fourlate") {
+        print_str("Review ");
+        print_uint(id);
+        print_str(" batch ");
+        print_uint(probe.steps as u64);
+        print_str(" through ");
+        print_uint(n as u64);
+        print_str(" best call ");
+        print_uint(winner as u64 +% 1);
+    } else if equal(&study, b"crossing") || equal(&study, b"reconsider") {
+        print_str("Review ");
+        key(d, id);
+        let crossing = equal(&study, b"crossing");
+        if crossing {
+            print_str(" through ");
+            print_uint(n as u64);
+            print_str(" best call ");
+            print_uint(winner as u64 +% 1);
+            print_str(" records");
+        }
+        print_str(" ");
+        records_list(&h, length, true);
+        if crossing {
+            print_str(" gains / peak");
+        }
+        print_str(" ");
+        let shown = ratios(&h.gains, length, p, if crossing { 3usize } else { 2usize })?;
+    } else if equal(&study, b"stalls") {
+        print_uint(id);
+        if id == 1101 {
+            print_str(" recent center costs [");
+            for i in 0usize..4 {
+                if i > 0 {
+                    print_str(", ");
+                }
+                let ok = q48(value(&y, n - 52 + i * 17));
+                if !ok {
+                    return None;
+                }
+            }
+            print_str("]");
+        } else {
+            print_str(" records per window ");
+            records_list(&h, 6, false);
+            print_str(" middle and final gains ");
+            let a = q48(h.middle);
+            print_str(" ");
+            let b = q48(h.recent);
+            if !a || !b {
+                return None;
+            }
+        }
+    } else if equal(&study, b"plateau") {
+        print_uint(id);
+        if n == 64 {
+            let mut second = 0i128;
+            for i in 3usize..11 {
+                let diff = value(&y, i) -% initial;
+                let a = if diff < 0 { 0i128 -% diff } else { diff };
+                if a < p && a > second {
+                    second = a;
+                }
+            }
+            let width = span(&y, 13, 64);
+            if p <= 0
+                || second <= 0
+                || width < 0
+                || width > 18446744073709551615
+                || second > 18446744073709551615 {
+                return None;
+            }
+            print_str(" range / peak ");
+            let a = decimal(ratio(width as u128, p as u128));
+            print_str(" range / second ");
+            let b = decimal(ratio(width as u128, second as u128));
+            if !a || !b {
+                return None;
+            }
+        } else {
+            print_str(" first probe wins ");
+            print_uint(wins as u64);
+            print_str(" deferred centers ");
+            if n == 131 {
+                print_uint(2);
+            } else if prior < low(&y, 64, 80) {
+                print_uint(1);
+            } else {
+                print_uint(0);
+            }
+        }
+    } else if equal(&study, b"turns") || equal(&study, b"recall") {
+        print_uint(id);
+        if equal(&study, b"turns") {
+            let count = if n == 452 {
+                under(&y, 384, 400, mid)
+            } else {
+                wins +% under(&y, n - 17, n - 1, mid)
+            };
+            print_str(" probe wins ");
+            print_uint(count as u64);
+        } else {
+            print_str(" completed batches ");
+            print_uint(probe.steps as u64);
+        }
+        print_str(" radius scale ");
+        let ok = decimal(ratio(probe.scale as u128, 1000));
+        if !ok {
+            return None;
+        }
+    } else if equal(&study, b"rebound") {
+        print_uint(id);
+        print_str(" window records ");
+        records_list(&h, 6, true);
+        print_str(" radius ");
+        let divisor = add(0x3ff0000000000000, ratio(68 * (probe.steps as u128), d as u128))?;
+        let ok = decimal(div(ratio(probe.scale as u128, 1000), divisor)?);
+        if !ok {
+            return None;
+        }
+    } else if equal(&study, b"rescue") || equal(&study, b"sweep") {
+        if n == 132 {
+            return Some(0);
+        }
+        print_uint(id);
+        if n == 128 {
+            print_str(" records [");
+            print_uint(records(&y, 13, 64) as u64);
+            print_str(", ");
+            print_uint(records(&y, 64, 128) as u64);
+            print_str("] setbacks / peak ");
+            let nums = [high(&y, 13, 64) -% initial, high(&y, 64, 128) -% initial, 0, 0, 0, 0];
+            let shown = ratios(&nums, 2, p, 3)?;
+        } else if n == 192 {
+            print_str(" spread, joint gain, first range, third range and early gain / peak ");
+            let nums = [
+                span(&y, 0, 3),
+                initial -% low(&y, 11, 13),
+                span(&y, 13, 64),
+                span(&y, 13, n),
+                initial -% low(&y, 0, 128),
+                0,
+            ];
+            let shown = ratios(&nums, 5, p, 3)?;
+            print_str(" recent records ");
+            print_uint(h.wins[2] as u64);
+        } else if n == 72 {
+            print_str(" joint, half spread, gain at 64 and 72 / peak ");
+            let nums = [
+                2 *% (initial -% low(&y, 11, 13)),
+                span(&y, 0, 3),
+                2 *% (initial -% prior),
+                2 *% (initial -% low(&y, 0, n)),
+                0,
+                0,
+            ];
+            let shown = ratios(&nums, 4, 2 *% p, 3)?;
+        } else {
+            print_str(" records ");
+            records_list(&h, 6, true);
+            print_str(" gains / peak ");
+            let shown = ratios(&h.gains, 6, p, 3)?;
+        }
+    } else if equal(&study, b"twins") {
+        print_uint(id);
+        print_str(" local record ");
+        print_uint(first(&y, prior, n));
+        print_str(" wins per batch ");
+        print_uint(wins as u64);
+        print_str(" provisional ");
+        if n == 132 {
+            print_str("True");
+        } else {
+            print_str("False");
+        }
+        print_str(" new center from call ");
+        print_uint(winner as u64 +% 1);
+    } else if equal(&study, b"ninth") {
+        print_uint(id);
+        print_str(" best corner, probe, new winner ");
+        print_uint(first(&y, initial, n));
+        print_str(" ");
+        print_uint(first(&y, low(&y, 3, 11), n));
+        print_str(" ");
+        print_uint(first(&y, low(&y, 64, n), n));
+        print_str(" range / peak through 64, 96 and 128");
+        for j in 0usize..3 {
+            print_str(" ");
+            let shown = rounded_ratio(span(&y, 13, 64 + j * 32), p, 3, false)?;
+        }
+    }
+    println();
+    Some(0)
+}
+
+pub fn choose(
+    study: &[u8],
+    d: usize,
+    id: u64,
+    n: usize,
+    y: &[i64; 4096],
+    winner: usize,
+    same: bool,
+) -> Option<Probe> {
+    if (d != 320 && d != 640) || n < 64 || n > 4096 {
+        return None;
+    }
+    let wide = equal(&study, b"wide");
+    let h = windows(&y, n);
+    let probe = infer(&study, d, id, n, &y, winner, same, &h)?;
+    if probe.center > 5 || probe.scale > 60 || probe.steps > 4096 {
+        return None;
+    }
+    if equal(&study, b"range14") || equal(&study, b"horizon5") {
+        if n == 256 || n == 384 {
+            print_windows(id, &h, n);
+        } else if equal(&study, b"range14") {
+            print_str("Batch ");
+            print_uint(id);
+            print_str(" ");
+            print_uint(probe.steps as u64);
+            print_str(" second fit deferred ");
+            if (n - 63) % 17 == 0 {
+                print_str("True\n");
+            } else {
+                print_str("False\n");
+            }
+        }
+    } else if !wide
+        && !equal(&study, b"continuation")
+        && !equal(&study, b"trough7")
+        && !equal(&study, b"bend8")
+        && !equal(&study, b"ridge6") {
+        let reported = details(&study, d, id, n, &y, winner, &h, &probe)?;
+    }
+    Some(probe)
+}

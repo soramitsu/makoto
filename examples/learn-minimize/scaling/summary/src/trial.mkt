@@ -1,0 +1,413 @@
+use std::bytes::equal;
+use std::csv::field;
+use std::decimal::parse_u64;
+use number::ordered;
+use number::remaining;
+use number::close;
+
+const ONE: i128 = 0x3ff0000000000000;
+const POINTS: [u64; 5] = [64, 128, 256, 512, 1024];
+
+fn column(value: &[u8]) -> usize {
+    if equal(&value, b"d") {
+        return 0;
+    }
+    if equal(&value, b"f") {
+        return 1;
+    }
+    if equal(&value, b"instance") {
+        return 2;
+    }
+    if equal(&value, b"seed") {
+        return 3;
+    }
+    if equal(&value, b"solver") {
+        return 4;
+    }
+    if equal(&value, b"budget") {
+        return 5;
+    }
+    if equal(&value, b"calls") {
+        return 6;
+    }
+    if equal(&value, b"f0") {
+        return 7;
+    }
+    if equal(&value, b"fopt") {
+        return 8;
+    }
+    if equal(&value, b"best") {
+        return 9;
+    }
+    if equal(&value, b"duration_us") {
+        return 10;
+    }
+    if equal(&value, b"gap64") {
+        return 11;
+    }
+    if equal(&value, b"gap128") {
+        return 12;
+    }
+    if equal(&value, b"gap256") {
+        return 13;
+    }
+    if equal(&value, b"gap512") {
+        return 14;
+    }
+    if equal(&value, b"gap1024") {
+        return 15;
+    }
+    if equal(&value, b"n50") {
+        return 16;
+    }
+    if equal(&value, b"us50") {
+        return 17;
+    }
+    if equal(&value, b"n90") {
+        return 18;
+    }
+    if equal(&value, b"us90") {
+        return 19;
+    }
+    if equal(&value, b"n99") {
+        return 20;
+    }
+    if equal(&value, b"us99") {
+        return 21;
+    }
+    if equal(&value, b"version") {
+        return 22;
+    }
+    if equal(&value, b"repeat") {
+        return 23;
+    }
+    if equal(&value, b"better_prefixes") {
+        return 24;
+    }
+    if equal(&value, b"worse_prefixes") {
+        return 25;
+    }
+    26
+}
+
+fn solver(value: &[u8]) -> usize {
+    if equal(&value, b"AMM") {
+        return 0;
+    }
+    if equal(&value, b"L-SRTDE") {
+        return 1;
+    }
+    if equal(&value, b"Makoto") {
+        return 2;
+    }
+    if equal(&value, b"Random") {
+        return 3;
+    }
+    if equal(&value, b"Subplex") {
+        return 4;
+    }
+    if equal(&value, b"diag-CMA") {
+        return 5;
+    }
+    6
+}
+
+fn next_row(data: &[u8], cursor: usize) -> usize {
+    let mut pos = cursor;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] != 10 && data[pos] != 13 {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+pub fn header(data: &[u8], paired: bool) -> Option<Header> {
+    let mut order = [0usize; 26];
+    let mut seen = [false; 26];
+    let mut pos = 0usize;
+    let n = if paired { 26usize } else { 22usize };
+    for i in 0usize..n {
+        let c = field(&data, pos)?;
+        if c.start > c.end || c.end > data.len() || c.last != (i + 1 == n) {
+            return None;
+        }
+        let k = column(&data[c.start..c.end]);
+        if k >= n || k >= 26 || seen[k] || i >= 26 {
+            return None;
+        }
+        seen[k] = true;
+        order[i] = k;
+        pos = c.next;
+    }
+    let next = next_row(&data, pos);
+    if next == 0 || next > data.len() {
+        return None;
+    }
+    Some(Header { order: order, paired: paired, next: next })
+}
+
+fn integer(data: &[u8], bounds: &[usize; 52], k: usize) -> Option<u64> {
+    if k >= 26 {
+        return None;
+    }
+    let a = bounds[2 * k];
+    let b = bounds[2 * k + 1];
+    if a > b || b > data.len() {
+        return None;
+    }
+    parse_u64(&data[a..b])
+}
+
+fn decimal(data: &[u8], bounds: &[usize; 52], k: usize) -> Option<i128> {
+    if k >= 26 {
+        return None;
+    }
+    let a = bounds[2 * k];
+    let b = bounds[2 * k + 1];
+    if a > b || b > data.len() {
+        return None;
+    }
+    ordered(&data[a..b])
+}
+
+pub fn read(data: &[u8], pos: usize, h: &Header) -> Option<Trial> {
+    let mut bounds = [0usize; 52];
+    let mut cursor = pos;
+    let n = if h.paired { 26usize } else { 22usize };
+    for i in 0usize..n {
+        let c = field(&data, cursor)?;
+        if i >= 26 {
+            return None;
+        }
+        let k = h.order[i];
+        if k >= n || k >= 26 || c.last != (i + 1 == n) {
+            return None;
+        }
+        bounds[2 * k] = c.start;
+        bounds[2 * k + 1] = c.end;
+        cursor = c.next;
+    }
+    let next = next_row(&data, cursor);
+    if next <= pos || next > data.len() {
+        return None;
+    }
+    let dimension = integer(&data, &bounds, 0)?;
+    let function = integer(&data, &bounds, 1)?;
+    let instance = integer(&data, &bounds, 2)?;
+    let budget = integer(&data, &bounds, 5)?;
+    let calls = integer(&data, &bounds, 6)?;
+    let duration = integer(&data, &bounds, 10)?;
+    if dimension == 0 || dimension > u64::MAX / 16 || function == 0 || function > 24 {
+        return None;
+    }
+    if calls == 0 || calls > budget {
+        return None;
+    }
+    let a = bounds[8];
+    let b = bounds[9];
+    if a > b || b > data.len() {
+        return None;
+    }
+    let name = solver(&data[a..b]);
+    if name >= 6 {
+        return None;
+    }
+    let seed = integer(&data, &bounds, 3)?;
+    let initial = decimal(&data, &bounds, 7)?;
+    let optimum = decimal(&data, &bounds, 8)?;
+    let best = decimal(&data, &bounds, 9)?;
+    let gap = remaining(initial, optimum, best)?;
+    let mut previous = ONE;
+    let mut points = [0u64; 6];
+    let mut gaps = [0i128; 6];
+    for i in 0usize..5 {
+        let n = POINTS[i];
+        if n <= budget {
+            let value = decimal(&data, &bounds, 11 + i)?;
+            gaps[i] = value;
+            if n == budget {
+                if !close(value, gap) {
+                    return None;
+                }
+            } else {
+                if value < -0x3ddb7cdfd9d7bdbbi128 || value > previous {
+                    return None;
+                }
+                points[i] = n;
+                previous = value;
+            }
+        }
+    }
+    if gap < -0x3ddb7cdfd9d7bdbbi128 || gap > previous {
+        return None;
+    }
+    gaps[5] = gap;
+    points[5] = budget;
+    let mut hits = [0u64; 3];
+    let mut times = [0u64; 3];
+    let limits = [0x3fe0000000000000i128, 0x3fb999999999999a, 0x3f847ae147ae147b];
+    let mut earliest = 2u64;
+    let mut elapsed = 0u64;
+    for t in 0usize..3 {
+        let k = 16 + 2 * t;
+        let present = bounds[2 * k] != bounds[2 * k + 1];
+        if present != (bounds[2 * k + 2] != bounds[2 * k + 3]) {
+            return None;
+        }
+        if present {
+            let hit = integer(&data, &bounds, k)?;
+            let time = integer(&data, &bounds, k + 1)?;
+            if earliest == 0 || hit < earliest || hit > calls || time < elapsed || time > duration {
+                return None;
+            }
+            hits[t] = hit;
+            times[t] = time;
+            earliest = hit;
+            elapsed = time;
+        } else {
+            earliest = 0;
+        }
+        for j in 0usize..6 {
+            if points[j] > 0
+                && ((earliest > 0 && earliest <= points[j]) != (gaps[j] <= limits[t])) {
+                return None;
+            }
+        }
+    }
+
+    let mut side = 0usize;
+    let mut repeat = 0u64;
+    let mut better = 0u64;
+    let mut worse = 0u64;
+    if h.paired {
+        let x = bounds[44];
+        let y = bounds[45];
+        if x > y || y > data.len() {
+            return None;
+        }
+        if equal(&data[x..y], b"current") {
+            side = 1;
+        } else if !equal(&data[x..y], b"previous") {
+            return None;
+        }
+        repeat = integer(&data, &bounds, 23)?;
+        better = integer(&data, &bounds, 24)?;
+        worse = integer(&data, &bounds, 25)?;
+        if repeat == 0 || better > calls || worse > calls - better {
+            return None;
+        }
+    }
+    Some(Trial {
+        dimension: dimension,
+        function: function,
+        instance: instance,
+        seed: seed,
+        solver: name,
+        budget: budget,
+        calls: calls,
+        duration: duration,
+        initial: initial,
+        optimum: optimum,
+        best: best,
+        gap: gap,
+        hits: hits,
+        times: times,
+        gaps: gaps,
+        side: side,
+        repeat: repeat,
+        better: better,
+        worse: worse,
+        bounds: bounds,
+        next: next,
+    })
+}
+
+pub fn same(data: &[u8], a: &Trial, other: &[u8], b: &Trial, mode: usize) -> bool {
+    if mode > 2 {
+        return false;
+    }
+    for k in 0usize..26 {
+        if mode == 0 && k != 3 && k != 7 && k != 8 {
+            continue;
+        }
+        if k == 10 || k == 17 || k == 19 || k == 21 || k == 22 || k == 23 || (k >= 24 && mode < 2) {
+            continue;
+        }
+        let x = a.bounds[2 * k];
+        let y = a.bounds[2 * k + 1];
+        let p = b.bounds[2 * k];
+        let q = b.bounds[2 * k + 1];
+        if x > y
+            || y > data.len()
+            || p > q
+            || q > other.len()
+            || !equal(&data[x..y], &other[p..q]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn pairing(data: &[u8], rows: &[Trial], item: &Trial) -> u8 {
+    let mut status = 1u8;
+    for i in 0usize..rows.len() {
+        if rows[i].dimension == item.dimension
+            && rows[i].function == item.function
+            && rows[i].instance == item.instance {
+            if rows[i].solver == item.solver {
+                return 0;
+            }
+            if !same(&data, &rows[i], &data, &item, 0) {
+                return 0;
+            }
+            status = 2;
+        }
+    }
+    status
+}
+
+pub fn check_set(data: &[u8], rows: &[Trial], scaled: bool, full: bool) -> bool {
+    if rows.len() == 0 {
+        return false;
+    }
+    let mut cases = 0usize;
+    for i in 0usize..rows.len()
+        invariant cases <= i
+    {
+        let dimension = rows[i].dimension;
+        let instance = rows[i].instance;
+        if dimension == 0
+            || dimension > u64::MAX / 16
+            || rows[i].solver >= 6
+            || rows[i].function < 1
+            || rows[i].function > 24 {
+            return false;
+        }
+        if full
+            && (instance < 11
+                || instance > 15
+                || (dimension != 20
+                    && dimension != 40
+                    && dimension != 80
+                    && dimension != 160
+                    && dimension != 320
+                    && dimension != 640)) {
+            return false;
+        }
+        if rows[i].budget != (if scaled { 16 * dimension / 5 } else { 1024u64 }) {
+            return false;
+        }
+        let status = pairing(&data, &rows[0..i], &rows[i]);
+        if status == 0 {
+            return false;
+        }
+        if status == 1 {
+            cases += 1;
+        }
+    }
+    cases <= usize::MAX / 6 && rows.len() == 6 * cases && (!full || cases == 720)
+}

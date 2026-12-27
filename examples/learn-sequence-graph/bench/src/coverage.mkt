@@ -1,0 +1,154 @@
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::decimal::parse_u64;
+use graphs::length;
+
+fn number(data: &[u8], pos: usize) -> usize {
+    let stop = end(&data, pos);
+    if pos >= stop || stop > data.len() { return usize::MAX; }
+    match parse_u64(&data[pos..stop]) {
+        Some(v) => v as usize,
+        None => usize::MAX,
+    }
+}
+
+fn operand(data: &[u8], pos: usize, a: usize, b: usize) -> usize {
+    let constant = field(&data, pos, b"constant");
+    if constant != data.len() { return number(&data, constant); }
+    let channel = number(&data, field(&data, pos, b"channel"));
+    if channel == 0 { return a; }
+    if channel == 1 { return b; }
+    usize::MAX
+}
+
+fn decision(data: &[u8], root: usize, a: usize, b: usize, expected: bool) -> bool {
+    let mut node = root;
+    while node < data.len()
+        decreases data.len() - node
+    {
+        if is_value(&data, node, b"true") { return expected; }
+        if is_value(&data, node, b"false") { return !expected; }
+        let test = field(&data, node, b"test");
+        let op = field(&data, test, b"op");
+        let left = operand(&data, field(&data, test, b"left"), a, b);
+        let right = operand(&data, field(&data, test, b"right"), a, b);
+        if left > 255 || right > 255 { return false; }
+        let equal = is_value(&data, op, b"\"==\"");
+        if !equal && !is_value(&data, op, b"\"<=\"") { return false; }
+        let yes = if equal { left == right } else { left <= right };
+        let child = if yes { field(&data, node, b"yes") } else { field(&data, node, b"no") };
+        if child <= node { return false; }
+        node = child;
+    }
+    false
+}
+
+fn predicate(kind: u8, data: &[u8]) -> bool {
+    let root = field(&data, 0, b"tree");
+    for a in 0usize..256 {
+        if kind == 3 {
+            if !decision(&data, root, a, usize::MAX, a == 3 || a == 7) { return false; }
+        } else {
+            for b in 0usize..256 {
+                if !decision(&data, root, a, b, a <= 2 || b >= 9) { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn count(kind: u8, data: &[u8], row: usize, steps: usize) -> usize {
+    let edges = field(&data, row, b"edges");
+    let nodes = field(&data, row, b"nodes");
+    let bonus = field(&data, row, b"edge_features");
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..4097
+        invariant a <= 510 * i && b <= 255 * i
+    {
+        let edge = item(&data, edges, i);
+        if edge == data.len() {
+            let x = if a > 255 { 255u8 } else { a as u8 };
+            let y = if b > 255 { 255u8 } else { b as u8 };
+            return length(kind, x, y, steps);
+        }
+        let source = number(&data, item(&data, edge, 0));
+        let node = item(&data, nodes, source);
+        let x = if kind >= 4 { item(&data, node, 0) } else { node };
+        let v = number(&data, x);
+        if v > 255 { return usize::MAX; }
+        a += v;
+        if kind == 4 {
+            let w = number(&data, item(&data, node, 1));
+            if w > 255 { return usize::MAX; }
+            b += w;
+        } else if kind == 5 {
+            let w = number(&data, item(&data, item(&data, bonus, i), 0));
+            if w > 255 { return usize::MAX; }
+            a += w;
+        }
+    }
+    usize::MAX
+}
+
+fn measure(kind: u8, data: &[u8], name: &[u8], training: bool) -> bool
+    uses io
+{
+    let rows = field(&data, 0, &name);
+    let mut row = item(&data, rows, 0);
+    let mut inputs = 0usize;
+    let mut outputs = 0usize;
+    let mut empty = 0usize;
+    let mut longest = 0usize;
+    let mut truncated = false;
+    let mut stopped = false;
+    while row < data.len()
+        invariant inputs <= 65536 && empty <= inputs && outputs <= 131073 * inputs
+        decreases data.len() - row
+    {
+        let steps = if kind == 0 || kind == 5 { 0usize }
+            else { number(&data, field(&data, row, b"steps")) };
+        let emitted = count(kind, &data, row, steps);
+        if inputs >= 65536 || steps > 131073 || emitted > 131073 { return false; }
+        inputs += 1;
+        outputs += emitted;
+        if emitted > longest { longest = emitted; }
+        if emitted == 0 { empty += 1; }
+        if emitted > 0 && emitted == steps { truncated = true; }
+        if emitted > 0 && emitted < steps { stopped = true; }
+        let next = end(&data, row);
+        if next <= row || next >= data.len() { return false; }
+        if data[next] == 93 { break; }
+        if data[next] != 44 { return false; }
+        row = next + 1;
+    }
+    if inputs == 0 { return false; }
+    if training && kind < 4 {
+        if empty == 0 { return false; }
+        if kind == 0 && longest != 255 { return false; }
+        if kind == 1 && longest <= 255 { return false; }
+        if kind >= 2 && (!truncated || !stopped) { return false; }
+    }
+    print_str("{\"inputs\":");
+    print_uint(inputs as u64);
+    print_str(",\"output_rows\":");
+    print_uint(outputs as u64);
+    print_str(",\"empty_outputs\":");
+    print_uint(empty as u64);
+    print_str("}");
+    true
+}
+
+pub fn check(kind: u8, json: &[u8]) -> bool {
+    if kind > 5 || json.len() == 0 { return false; }
+    if (kind == 3 || kind == 4) && !predicate(kind, &json) { return false; }
+    print_str("{\"training\":");
+    if !measure(kind, &json, b"training", true) { return false; }
+    print_str(",\"domain\":");
+    if !measure(kind, &json, b"domain", false) { return false; }
+    print_str("}");
+    println();
+    true
+}

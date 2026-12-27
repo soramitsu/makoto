@@ -1,0 +1,146 @@
+use std::bytes::append;
+use std::bytes::find;
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+fn normalize(text: &[u8], remove: bool) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(v) => v.len() <= text.len(),
+        None => true,
+    }
+{
+    let mut out: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut out, text.len());
+    if !ok {
+        return None;
+    }
+    let mut gap = false;
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        invariant out.len() <= i
+        invariant capacity(out) >= text.len()
+        decreases text.len() - i
+    {
+        if remove && text[i] == 47 && text.len() - i >= 2 && text[i + 1] == 47 {
+            let end = find(&text, b"\n", i + 2);
+            if end <= i || end > text.len() {
+                return None;
+            }
+            i = end;
+        } else if space(text[i]) {
+            gap = !remove && out.len() > 0;
+            i += 1;
+        } else {
+            if gap {
+                vec_push(&mut out, 32);
+                gap = false;
+            }
+            if out.len() > i {
+                return None;
+            }
+            vec_push(&mut out, text[i]);
+            i += 1;
+        }
+        if out.len() > i {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+pub fn compact(text: &[u8]) -> Option<Vec<u8>> {
+    normalize(&text, true)
+}
+
+pub fn words(text: &[u8]) -> Option<Vec<u8>> {
+    normalize(&text, false)
+}
+
+pub fn unique(text: &[u8], part: &[u8]) -> bool {
+    let start = find(&text, &part, 0);
+    if start >= text.len() || part.len() == 0 || part.len() > text.len() - start {
+        return false;
+    }
+    find(&text, &part, start + part.len()) == text.len()
+}
+
+pub fn replace_unique(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 || !unique(&text, &before) {
+        return None;
+    }
+    let i = find(&text, &before, 0);
+    if i >= text.len() || before.len() > text.len() - i {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let a = append(&mut out, &text[0..i]);
+    if !a || out.len() != i {
+        return None;
+    }
+    let b = append(&mut out, &after);
+    if !b {
+        return None;
+    }
+    let c = append(&mut out, &text[i + before.len()..text.len()]);
+    if !c {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn replace_all(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len()
+        invariant pos <= text.len()
+        decreases text.len() - pos
+    {
+        let next = find(&text, &before, pos);
+        if next < pos || next > text.len() {
+            return None;
+        }
+        let prefix = append(&mut out, &text[pos..next]);
+        if !prefix {
+            return None;
+        }
+        if next == text.len() {
+            break;
+        }
+        if before.len() > text.len() - next {
+            return None;
+        }
+        let inserted = append(&mut out, &after);
+        if !inserted {
+            return None;
+        }
+        pos = next + before.len();
+    }
+    Some(out)
+}
+
+pub fn section(text: &[u8], first: &[u8], limit: &[u8]) -> Option<Vec<u8>> {
+    if first.len() == 0 || limit.len() == 0 {
+        return None;
+    }
+    let start = find(&text, &first, 0);
+    if start >= text.len() || first.len() > text.len() - start {
+        return None;
+    }
+    let stop = find(&text, &limit, start + first.len());
+    if stop < start + first.len() || stop >= text.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &text[start..stop]);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}

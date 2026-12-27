@@ -87,3 +87,26 @@ fn a_sibling_without_grants_is_not_charged_for_any_carried_module() {
         assert!(!checked.has_error("E0701"), "std::{module}: {}", checked.summary());
     }
 }
+
+#[test]
+fn writing_a_file_needs_fs_but_not_the_allocator_used_by_read() {
+    let d = Dir::new("carried-fs");
+    package(d.path(), "plain", "", "pub fn seven() -> u8 { 7 }\n", PLAIN_SPEC);
+    // The writer reaches only write_new. Loading fs also brings in bytes
+    // through read, but neither the writer nor plain should need alloc.
+    let writer = d.path().join("writer");
+    let dependencies = "[dependencies]\nplain = { path = \"../plain\" }\n";
+    let source = "use std::fs::write_new;\nuse std::path;\n\n\
+                  pub fn save() -> Result<(), i64> { write_new(b\"out\", b\"x\") }\n";
+    let spec = "pub fn save() -> Result<(), i64> uses fs\n\
+                ensures match result { Ok(_) => true, Err(e) => -4095 <= e && e < 0 };\n\
+                example save() admits Ok(());\nexample save() forbids Err(0);\n";
+    let granted = format!("[capabilities]\nfs = true\n{dependencies}");
+    package(d.path(), "writer", &granted, source, spec);
+    kamotsu::load(&writer).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+
+    package(d.path(), "writer", dependencies, source, spec);
+    let refused = kamotsu_without_lean(&writer, &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(refused.messages_of("E0701").iter().any(|m| m.contains("`writer::save` uses `fs`")), "{}", refused.summary());
+}

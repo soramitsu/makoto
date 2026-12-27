@@ -1,0 +1,44 @@
+// For each axis a and b store asymmetry coefficients or wall endpoints.
+// A rotated or crossed objective uses a[i] for the pair (i, i + 1).
+#[derive(Copy)]
+pub struct Objective {
+    pub family: usize,
+    pub dimension: usize,
+    pub floor: i64,
+    pub center: [i64; 3],
+    pub a: [i64; 3],
+    pub b: [i64; 3],
+}
+
+/// Consume the objective's own seeded stream. Dimension zero signals
+/// invalid arguments or exhaustion of the rejection sampler.
+pub fn generate(family: usize, dimension: usize, state: &mut [u32; 624], cursor: &mut [usize; 1]) -> Objective
+    ensures result.dimension == 0 || (result.dimension == dimension && dimension <= 3 && result.family == family && family < 10)
+    ensures -1000000 <= result.floor && result.floor <= 1000000;
+
+/// Independently evaluate the generated teacher on signed 16-bit inputs.
+/// Reject an invalid point or out-of-range total with i64::MIN.
+pub fn cost(obj: &Objective, point: &[i64; 3]) -> i64
+    ensures result == i64::MIN || (result >= obj.floor && result < obj.floor + 1073741824);
+
+/// Emit model.mkt or model.spec.mkt for the objective.
+pub fn emit(obj: &Objective, specification: bool) -> bool
+    uses io
+    ensures result ==> obj.family < 10 && 1 <= obj.dimension && obj.dimension <= 3;
+
+/// Build a fresh set of distinct rows, continuing the seed stream left
+/// by the previous set. The stride is three even for fewer dimensions.
+pub fn training(state: &mut [u32; 624], cursor: &mut [usize; 1], dimension: usize, size: usize, rows: &mut [i64; 192]) -> bool
+    ensures result ==> 1 <= dimension && dimension <= 3 && 1 <= size && size <= 64;
+
+example generate(0, 1, [0u32; 624] => [0u32; 624], [0] => [2]) admits
+    Objective { family: 0, dimension: 1, floor: -1000000, center: [-30000, 0, 0], a: [0; 3], b: [0; 3] };
+example generate(0, 4, [0u32; 624] => [0u32; 624], [0] => [0]) forbids
+    Objective { family: 0, dimension: 4, floor: 0, center: [0; 3], a: [0; 3], b: [0; 3] };
+example cost(Objective { family: 0, dimension: 1, floor: -5, center: [0; 3], a: [0; 3], b: [0; 3] }, [64, 0, 0]) admits -1;
+example cost(Objective { family: 9, dimension: 3, floor: 4, center: [0; 3], a: [0; 3], b: [0; 3] }, [0, 0, -1]) admits 1004;
+example cost(Objective { family: 6, dimension: 2, floor: 0, center: [0; 3], a: [4; 3], b: [0; 3] }, [0; 3]) forbids -1;
+example emit(Objective { family: 0, dimension: 1, floor: 0, center: [0; 3], a: [0; 3], b: [0; 3] }, true) admits true;
+example emit(Objective { family: 0, dimension: 0, floor: 0, center: [0; 3], a: [0; 3], b: [0; 3] }, true) forbids true;
+example training([0u32; 624] => [0u32; 624], [0] => [3], 3, 1, [-32768; 192] => [-32768; 192]) admits true;
+example training([0u32; 624] => [0u32; 624], [0] => [0], 3, 65, [0; 192] => [0; 192]) forbids true;

@@ -100,6 +100,9 @@ file per release. Each false edit failed for the expected obligation.
 The matching verifier rejected all three damaged releases with
 `O0804`. The frontend refused three uses after move with `E0650`
 and a repeated argument with `E0652`.
+The [source edit helper](render/src/main.mkt) builds with the current
+`KAMOTSU` or the `kamotsu` on PATH. The `--kamotsu` argument still selects
+the pinned compiler for all frontend and release verdicts.
 
 ## Reproduction
 

@@ -1,0 +1,859 @@
+// Binary Norito V1 payload operations. Every read is bounded by the exclusive
+// end of its enclosing value. Check the returned cursor against that end when
+// decoding a complete value. Writers leave the destination untouched on error.
+
+fn fits(at: usize, size: usize, end: usize) -> bool
+    ensures result == (at + size <= end)
+{
+    at <= end && size <= end - at
+}
+
+fn scalar_width(width: usize) -> bool
+    ensures result == word_width(width as int)
+{
+    width == 1 || width == 2 || width == 4 || width == 8
+}
+
+fn put_le(out: &mut [u8], at: usize, width: usize, value: u64)
+    requires at <= out.len() && width <= out.len() - at
+    requires width <= 8 && value < capacity(256, width as int)
+    ensures wrote(old(out), out, at as int, at as int + width)
+    ensures le_value(out, at as int, width as int) == value
+{
+    let mut rest = value;
+    let mut i: usize = 0;
+    while i < width
+        invariant i <= width
+        invariant wrote(old(out), out, at as int, at as int + i)
+        invariant digits(out, at as int, i as int, 256, 0, value as int)
+        invariant capacity(256, i as int) > 0
+        invariant rest == value / capacity(256, i as int)
+        decreases width - i
+    {
+        ghost let before = out;
+        out[at + i] = rest as% u8;
+        proof {
+            append_digit(before, out, at as int, i as int, 256, 0, value as int);
+        }
+        rest = rest >> 8;
+        i += 1;
+    }
+    proof {
+        digits_le(out, at as int, width as int, value as int);
+    }
+}
+
+fn get_le(data: &[u8], at: usize, width: usize) -> u64
+    requires at <= data.len() && width <= data.len() - at && width <= 8
+    ensures result == le_value(data, at as int, width as int)
+    ensures result < capacity(256, width as int)
+{
+    let mut value: u64 = 0;
+    let mut i = width;
+    while i > 0
+        invariant i <= width
+        invariant value == le_value(data, at as int + i, width as int - i)
+        invariant value < capacity(256, width as int - i)
+        decreases i
+    {
+        i -= 1;
+        value = (value <<% 8) | (data[at + i] as u64);
+    }
+    value
+}
+
+pub fn write_word(out: &mut [u8], at: usize, width: usize, value: u64) -> Option<usize> {
+    if !scalar_width(width) || !fits(at, width, out.len()) {
+        return None;
+    }
+    if width < 8 && (value >> ((width * 8) as u32)) != 0 {
+        return None;
+    }
+    put_le(&mut out, at, width, value);
+    Some(at + width)
+}
+
+pub fn read_word(data: &[u8], at: usize, end: usize, width: usize) -> Option<Word> {
+    if !scalar_width(width) || end > data.len() || !fits(at, width, end) {
+        return None;
+    }
+    Some(Word { value: get_le(&data, at, width), next: at + width })
+}
+
+pub fn write_signed(out: &mut [u8], at: usize, width: usize, value: i64) -> Option<usize> {
+    let bits = match width {
+        1 => {
+            if value < (i8::MIN as i64) || value > (i8::MAX as i64) {
+                return None;
+            }
+            value as% u8 as u64
+        }
+        2 => {
+            if value < (i16::MIN as i64) || value > (i16::MAX as i64) {
+                return None;
+            }
+            value as% u16 as u64
+        }
+        4 => {
+            if value < (i32::MIN as i64) || value > (i32::MAX as i64) {
+                return None;
+            }
+            value as% u32 as u64
+        }
+        8 => value as% u64,
+        _ => {
+            return None;
+        }
+    };
+    write_word(&mut out, at, width, bits)
+}
+
+pub fn read_signed(data: &[u8], at: usize, end: usize, width: usize) -> Option<Signed> {
+    match read_word(&data, at, end, width) {
+        Some(word) => {
+            let value = match width {
+                1 => word.value as% i8 as i64,
+                2 => word.value as% i16 as i64,
+                4 => word.value as% i32 as i64,
+                _ => word.value as% i64,
+            };
+            Some(Signed { value: value, next: word.next })
+        }
+        None => None,
+    }
+}
+
+pub fn write_nonzero(out: &mut [u8], at: usize, width: usize, value: u64) -> Option<usize> {
+    if width == 1 || value == 0 {
+        return None;
+    }
+    write_word(&mut out, at, width, value)
+}
+
+pub fn read_nonzero(data: &[u8], at: usize, end: usize, width: usize) -> Option<Word> {
+    if width == 1 {
+        return None;
+    }
+    match read_word(&data, at, end, width) {
+        Some(word) => if word.value == 0 { None } else { Some(word) },
+        None => None,
+    }
+}
+
+pub fn write_wide(out: &mut [u8], at: usize, low: u64, high: u64) -> Option<usize> {
+    if !fits(at, 16, out.len()) {
+        return None;
+    }
+    put_le(&mut out, at, 8, low);
+    put_le(&mut out, at + 8, 8, high);
+    Some(at + 16)
+}
+
+pub fn read_wide(data: &[u8], at: usize, end: usize) -> Option<Wide> {
+    if end > data.len() || !fits(at, 16, end) {
+        return None;
+    }
+    Some(Wide { low: get_le(&data, at, 8), high: get_le(&data, at + 8, 8), next: at + 16 })
+}
+
+pub fn write_bool(out: &mut [u8], at: usize, value: bool) -> Option<usize> {
+    if at >= out.len() {
+        return None;
+    }
+    out[at] = if value { 1 } else { 0 };
+    Some(at + 1)
+}
+
+pub fn read_bool(data: &[u8], at: usize, end: usize) -> Option<Word> {
+    if end > data.len() || at >= end || data[at] > 1 {
+        return None;
+    }
+    Some(Word { value: data[at] as u64, next: at + 1 })
+}
+
+fn unicode_scalar(value: u64) -> bool
+    ensures result == (value <= 0x10ffff && (value < 0xd800 || value > 0xdfff))
+{
+    value <= 0x10ffff && (value < 0xd800 || value > 0xdfff)
+}
+
+pub fn write_char(out: &mut [u8], at: usize, value: u32) -> Option<usize> {
+    if !unicode_scalar(value as u64) {
+        return None;
+    }
+    write_word(&mut out, at, 4, value as u64)
+}
+
+pub fn read_char(data: &[u8], at: usize, end: usize) -> Option<Word> {
+    match read_word(&data, at, end, 4) {
+        Some(word) => if unicode_scalar(word.value) { Some(word) } else { None },
+        None => None,
+    }
+}
+
+fn varint_width(value: u64) -> usize
+    ensures 1 <= result <= 10 && result == groups(value as int)
+{
+    let mut rest = value;
+    let mut n: usize = 1;
+    while rest >= 128
+        invariant 1 <= n <= 10
+        invariant 1 <= groups(rest as int) <= 11 - n
+        invariant n + groups(rest as int) == groups(value as int) + 1
+        decreases rest
+    {
+        rest = rest >> 7;
+        n += 1;
+    }
+    n
+}
+
+fn prefix_width(varint: bool, value: u64) -> usize
+    ensures 1 <= result <= 10
+    ensures result == (if varint { groups(value as int) } else { 8 })
+{
+    if varint { varint_width(value) } else { 8 }
+}
+
+fn put_prefix(out: &mut [u8], at: usize, varint: bool, value: u64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && n == at + (if varint { groups(value as int) } else { 8 })
+            && prefix(out, at as int, n as int, varint, value as int),
+        None => out == old(out) && at + (if varint { groups(value as int) } else { 8 }) > out.len(),
+    }
+{
+    let n = prefix_width(varint, value);
+    if !fits(at, n, out.len()) {
+        return None;
+    }
+    if !varint {
+        put_le(&mut out, at, 8, value);
+        return Some(at + 8);
+    }
+    let mut pos = at;
+    let mut rest = value;
+    while rest >= 128
+        invariant at <= pos < at + n
+        invariant pos + groups(rest as int) == at + n
+        invariant wrote(old(out), out, at as int, pos as int)
+        invariant digits(out, at as int, pos as int - at, 128, 128, value as int)
+        invariant capacity(128, pos as int - at) > 0
+        invariant rest == value / capacity(128, pos as int - at)
+        invariant pos > at ==> rest > 0
+        decreases rest
+    {
+        ghost let before = out;
+        out[pos] = ((rest & 127) as u8) | 128;
+        proof {
+            append_digit(before, out, at as int, pos as int - at, 128, 128, value as int);
+        }
+        rest = rest >> 7;
+        pos += 1;
+    }
+    out[pos] = rest as u8;
+    Some(pos + 1)
+}
+
+fn get_prefix(data: &[u8], at: usize, end: usize, varint: bool) -> Option<Word>
+    ensures match result {
+        Some(w) => at < w.next <= end <= data.len()
+            && prefix(data, at as int, w.next as int, varint, w.value as int),
+        None => !has_prefix(data, at as int, end as int, varint, 18446744073709551615, false),
+    }
+{
+    if !varint {
+        return read_word(&data, at, end, 8);
+    }
+    if end > data.len() || at > end {
+        return None;
+    }
+    let mut pos = at;
+    let mut shift: u32 = 0;
+    let mut value: u64 = 0;
+    while pos < end
+        invariant at <= pos <= end
+        invariant shift == (pos - at) * 7
+        invariant shift <= 63
+        invariant digits(data, at as int, pos as int - at, 128, 128, value as int)
+        invariant value < capacity(128, pos as int - at)
+        decreases end - pos
+    {
+        let byte = data[pos];
+        let group = (byte & 127) as u64;
+        // At bit 63 the only valid new group is a terminal one.
+        if shift == 63 && byte != 1 {
+            return None;
+        }
+        value |= group << shift;
+        pos += 1;
+        if byte < 128 {
+            if shift != 0 && group == 0 {
+                return None;
+            }
+            return Some(Word { value: value, next: pos });
+        }
+        shift += 7;
+    }
+    None
+}
+
+pub fn length_size(layout: Layout, value: u64) -> usize {
+    prefix_width(layout != Layout::Fixed, value)
+}
+
+pub fn write_length(out: &mut [u8], at: usize, layout: Layout, value: u64) -> Option<usize> {
+    put_prefix(&mut out, at, layout != Layout::Fixed, value)
+}
+
+pub fn read_length(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Word> {
+    get_prefix(&data, at, end, layout != Layout::Fixed)
+}
+
+pub fn write_count(out: &mut [u8], at: usize, layout: Layout, value: u64) -> Option<usize> {
+    put_prefix(&mut out, at, layout == Layout::Dense, value)
+}
+
+pub fn read_count(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Word> {
+    get_prefix(&data, at, end, layout == Layout::Dense)
+}
+
+pub fn write_tag(out: &mut [u8], at: usize, layout: Layout, value: u32) -> Option<usize> {
+    if layout == Layout::Dense {
+        put_prefix(&mut out, at, true, value as u64)
+    } else {
+        write_word(&mut out, at, 4, value as u64)
+    }
+}
+
+pub fn read_tag(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Word> {
+    if layout != Layout::Dense {
+        return read_word(&data, at, end, 4);
+    }
+    match get_prefix(&data, at, end, true) {
+        Some(word) => if word.value <= 0xffffffff { Some(word) } else { None },
+        None => None,
+    }
+}
+
+fn copy_bytes(out: &mut [u8], at: usize, bytes: &[u8])
+    requires at <= out.len() && bytes.len() <= out.len() - at
+    ensures wrote(old(out), out, at as int, at as int + bytes.len())
+    ensures out.subrange(at, at + bytes.len()) == bytes
+{
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len()
+        invariant wrote(old(out), out, at as int, at as int + i)
+        invariant forall |j in 0..i| out[at + j] == bytes[j]
+        decreases bytes.len() - i
+    {
+        out[at + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_span(out: &mut [u8], at: usize, varint: bool, bytes: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && bytes_after_prefix(out, at as int, n as int, varint, bytes),
+        None => out == old(out) && at + field_size(varint, bytes.len()) > out.len(),
+    }
+{
+    let size = bytes.len();
+    let prefix = prefix_width(varint, size as u64);
+    if !fits(at, prefix, out.len()) || !fits(at + prefix, size, out.len()) {
+        return None;
+    }
+    let header = put_prefix(&mut out, at, varint, size as u64);
+    match header {
+        Some(start) => {
+            copy_bytes(&mut out, start, &bytes);
+            Some(start + size)
+        }
+        None => None,
+    }
+}
+
+fn get_span(data: &[u8], at: usize, end: usize, varint: bool) -> Option<Span>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end <= data.len()
+            && prefix(data, at as int, s.start as int, varint, s.end as int - s.start as int),
+        None => !has_prefix(data, at as int, end as int, varint, 18446744073709551615, true),
+    }
+{
+    match get_prefix(&data, at, end, varint) {
+        Some(word) => {
+            if word.value > ((end - word.next) as u64) {
+                return None;
+            }
+            Some(Span { start: word.next, end: word.next + (word.value as usize) })
+        }
+        None => None,
+    }
+}
+
+pub fn write_field(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize> {
+    put_span(&mut out, at, layout != Layout::Fixed, &bytes)
+}
+
+pub fn read_field(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Span> {
+    get_span(&data, at, end, layout != Layout::Fixed)
+}
+
+pub fn write_bytes(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize> {
+    put_span(&mut out, at, layout == Layout::Dense, &bytes)
+}
+
+pub fn read_bytes(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Span> {
+    get_span(&data, at, end, layout == Layout::Dense)
+}
+
+pub fn valid_utf8(data: &[u8], at: usize, end: usize) -> bool {
+    simdutf8::valid_utf8(&data, at, end)
+}
+
+pub fn write_string(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize> {
+    if !simdutf8::valid_utf8(&bytes, 0, bytes.len()) {
+        return None;
+    }
+    write_field(&mut out, at, layout, &bytes)
+}
+
+pub fn read_string(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Span> {
+    match read_field(&data, at, end, layout) {
+        Some(span) => if simdutf8::valid_utf8(&data, span.start, span.end) {
+            Some(span)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+// A standalone [u8; N] has individually framed bytes in minor 0. In a
+// derived record's direct byte-array field, use write_field instead.
+fn array_stride(layout: Layout) -> usize
+    ensures result
+        == match layout {
+            Layout::Fixed => 9,
+            Layout::Compact => 2,
+            Layout::Dense => 1,
+        }
+{
+    match layout {
+        Layout::Fixed => 9,
+        Layout::Compact => 2,
+        Layout::Dense => 1,
+    }
+}
+
+pub fn write_array(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize> {
+    let stride = array_stride(layout);
+    if at > out.len() || bytes.len() > (out.len() - at) / stride {
+        return None;
+    }
+    let mut pos = at;
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len()
+        invariant pos == at + i * stride
+        invariant array_headers(out, at as int, i as int, stride as int)
+        invariant forall |j in 0..i| out[at + (j + 1) * stride - 1] == bytes[j]
+        invariant wrote(old(out), out, at as int, pos as int)
+        decreases bytes.len() - i
+    {
+        if stride > 1 {
+            put_le(&mut out, pos, stride - 1, 1);
+        }
+        out[pos + stride - 1] = bytes[i];
+        pos += stride;
+        i += 1;
+    }
+    Some(pos)
+}
+
+pub fn read_array(
+    data: &[u8],
+    at: usize,
+    end: usize,
+    layout: Layout,
+    out: &mut [u8],
+) -> Option<usize> {
+    let stride = array_stride(layout);
+    if end > data.len() || at > end || out.len() > (end - at) / stride {
+        return None;
+    }
+    let count = out.len();
+    let finish = at + count * stride;
+    let mut pos = at;
+    if stride > 1 {
+        while pos < finish
+            invariant at <= pos <= finish <= end
+            invariant (finish - pos) % stride == 0
+            invariant array_headers(data, at as int, (pos as int - at) / stride, stride as int)
+            decreases finish - pos
+        {
+            if get_le(&data, pos, stride - 1) != 1 {
+                return None;
+            }
+            pos += stride;
+        }
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        invariant forall |j in 0..i| out[j] == data[at + (j + 1) * stride - 1]
+        decreases count - i
+    {
+        out[i] = data[at + i * stride + (stride - 1)];
+        i += 1;
+    }
+    Some(finish)
+}
+
+fn put_tagged(out: &mut [u8], at: usize, layout: Layout, tag: bool, bytes: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && at < n
+            && out[at] == (if tag { 1 } else { 0 })
+            && bytes_after_prefix(out, at as int + 1, n as int, layout != Layout::Fixed, bytes),
+        None => out == old(out)
+            && at + 1 + field_size(layout != Layout::Fixed, bytes.len()) > out.len(),
+    }
+{
+    if at >= out.len() {
+        return None;
+    }
+    let field = write_field(&mut out, at + 1, layout, &bytes);
+    match field {
+        Some(next) => {
+            out[at] = if tag { 1 } else { 0 };
+            Some(next)
+        }
+        None => None,
+    }
+}
+
+pub fn write_option(
+    out: &mut [u8],
+    at: usize,
+    layout: Layout,
+    present: bool,
+    bytes: &[u8],
+) -> Option<usize> {
+    if present {
+        return put_tagged(&mut out, at, layout, true, &bytes);
+    }
+    if bytes.len() != 0 {
+        return None;
+    }
+    write_bool(&mut out, at, false)
+}
+
+pub fn write_result(
+    out: &mut [u8],
+    at: usize,
+    layout: Layout,
+    error: bool,
+    bytes: &[u8],
+) -> Option<usize> {
+    put_tagged(&mut out, at, layout, error, &bytes)
+}
+
+fn get_tagged(
+    data: &[u8],
+    at: usize,
+    end: usize,
+    layout: Layout,
+    optional: bool,
+) -> Option<TaggedSpan>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end <= data.len()
+            && s.tag <= 1
+            && s.tag == data[at]
+            && (if optional && s.tag == 0 {
+                s.start == at + 1 && s.end == s.start
+            } else {
+                prefix(
+                    data,
+                    at as int + 1,
+                    s.start as int,
+                    layout != Layout::Fixed,
+                    s.end as int - s.start as int,
+                )
+            }),
+        None => end > data.len()
+            || at >= end
+            || data[at] > 1
+            || ((!optional || data[at] != 0)
+                && !has_prefix(
+                    data,
+                    at as int + 1,
+                    end as int,
+                    layout != Layout::Fixed,
+                    18446744073709551615,
+                    true,
+                )),
+    }
+{
+    if end > data.len() || at >= end || data[at] > 1 {
+        return None;
+    }
+    let tag = data[at];
+    if optional && tag == 0 {
+        return Some(TaggedSpan { tag: 0, start: at + 1, end: at + 1 });
+    }
+    match read_field(&data, at + 1, end, layout) {
+        Some(span) => Some(TaggedSpan { tag: tag, start: span.start, end: span.end }),
+        None => None,
+    }
+}
+
+pub fn read_option(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<TaggedSpan> {
+    get_tagged(&data, at, end, layout, true)
+}
+
+pub fn read_result(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<TaggedSpan> {
+    get_tagged(&data, at, end, layout, false)
+}
+
+pub fn begin_field(out: &mut [u8], at: usize, layout: Layout) -> Option<usize> {
+    let width: usize = if layout == Layout::Fixed { 8 } else { 1 };
+    if !fits(at, width, out.len()) {
+        return None;
+    }
+    Some(at + width)
+}
+
+pub fn finish_field(out: &mut [u8], at: usize, child_end: usize, layout: Layout) -> Option<usize> {
+    let reserved: usize = if layout == Layout::Fixed { 8 } else { 1 };
+    if child_end > out.len() || !fits(at, reserved, child_end) {
+        return None;
+    }
+    let start = at + reserved;
+    let size = child_end - start;
+    let width = prefix_width(layout != Layout::Fixed, size as u64);
+    let extra = width - reserved;
+    if !fits(child_end, extra, out.len()) {
+        return None;
+    }
+    if extra != 0 {
+        let mut pos = child_end;
+        while pos > start
+            invariant start <= pos <= child_end
+            invariant wrote(old(out), out, pos as int + extra, child_end as int + extra)
+            invariant forall |j in pos..child_end| out[j + extra] == old(out)[j]
+            decreases pos - start
+        {
+            pos -= 1;
+            out[pos + extra] = out[pos];
+        }
+    }
+    let written = write_length(&mut out, at, layout, size as u64);
+    match written {
+        Some(_) => Some(child_end + extra),
+        None => None,
+    }
+}
+
+#[test]
+fn scalar_payloads() {
+    let mut wire = [0xaau8; 18];
+    let end = write_word(&mut wire, 1, 2, 0x8123);
+    assert end == Some(3);
+    assert wire[0] == 0xaa && wire[1] == 0x23 && wire[2] == 0x81 && wire[3] == 0xaa;
+    let word = read_word(&wire, 1, 3, 2);
+    assert word == Some(Word { value: 0x8123, next: 3 });
+    let wide = write_wide(&mut wire, 1, u64::MAX, 0x8000000000000000);
+    let decoded = read_wide(&wire, 1, 17);
+    assert wide == Some(17);
+    assert decoded == Some(Wide { low: 0xffffffffffffffff, high: 0x8000000000000000, next: 17 });
+    assert wire[1] == 255 && wire[8] == 255 && wire[9] == 0 && wire[16] == 128;
+    let before = wire;
+    let overflow = write_word(&mut wire, 0, 1, 256);
+    let short = write_wide(&mut wire, 3, 0, 0);
+    let bad_width = read_word(&wire, 0, 18, 3);
+    let truncated = read_wide(&wire, 1, 16);
+    assert overflow == None && short == None && before == wire;
+    assert bad_width == None && truncated == None;
+}
+
+#[test]
+fn boolean_and_character_payloads() {
+    let mut wire = [0u8; 8];
+    let b = write_bool(&mut wire, 0, true);
+    let c = write_char(&mut wire, 1, 0x10ffff);
+    let read_b = read_bool(&wire, 0, 1);
+    let read_c = read_char(&wire, 1, 5);
+    assert b == Some(1) && c == Some(5);
+    assert read_b == Some(Word { value: 1, next: 1 });
+    assert read_c == Some(Word { value: 0x10ffff, next: 5 });
+    let bad_bool = [2u8];
+    let surrogate = [0u8, 0xd8, 0, 0];
+    let rejected_b = read_bool(&bad_bool, 0, 1);
+    let rejected_c = read_char(&surrogate, 0, 4);
+    let invalid = write_char(&mut wire, 0, 0x110000);
+    assert rejected_b == None && rejected_c == None && invalid == None;
+}
+
+#[test]
+fn prefix_canonicality() {
+    let mut out = [0u8; 11];
+    let fixed_size = length_size(Layout::Fixed, 0);
+    let compact_size = length_size(Layout::Compact, 127);
+    let dense_size = length_size(Layout::Dense, 128);
+    let maximum_size = length_size(Layout::Dense, u64::MAX);
+    assert fixed_size == 8 && compact_size == 1 && dense_size == 2 && maximum_size == 10;
+    let range = read_length(&out, usize::MAX, 11, Layout::Compact);
+    let short_output = write_length(&mut out, usize::MAX, Layout::Fixed, 1);
+    assert range == None && short_output == None;
+    let compact = write_length(&mut out, 1, Layout::Compact, u64::MAX);
+    assert compact == Some(11);
+    assert out == [0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1];
+    let decoded = read_length(&out, 1, 11, Layout::Compact);
+    let truncated = read_length(&out, 1, 10, Layout::Compact);
+    assert decoded == Some(Word { value: u64::MAX, next: 11 });
+    assert truncated == None;
+    out[10] = 2;
+    let overflow = read_length(&out, 1, 11, Layout::Dense);
+    out[10] = 129;
+    let continued = read_length(&out, 1, 11, Layout::Dense);
+    let nonminimal = [255u8, 0];
+    let overlong = read_length(&nonminimal, 0, 2, Layout::Compact);
+    assert overflow == None && continued == None && overlong == None;
+    let count = write_count(&mut out, 0, Layout::Compact, 128);
+    let fixed = read_count(&out, 0, 8, Layout::Compact);
+    assert count == Some(8) && fixed == Some(Word { value: 128, next: 8 });
+    assert out[0] == 128 && out[1] == 0 && out[7] == 0;
+    let dense = write_count(&mut out, 0, Layout::Dense, 128);
+    assert dense == Some(2) && out[0] == 128 && out[1] == 1;
+    let tag = write_tag(&mut out, 0, Layout::Dense, 300);
+    let read = read_tag(&out, 0, 2, Layout::Dense);
+    assert tag == Some(2) && out[0] == 172 && out[1] == 2;
+    assert read == Some(Word { value: 300, next: 2 });
+    let oversized = [128u8, 128, 128, 128, 16];
+    let rejected = read_tag(&oversized, 0, 5, Layout::Dense);
+    assert rejected == None;
+}
+
+#[test]
+fn byte_and_string_payloads() {
+    let bytes = [0xf0u8, 0x9f, 0x98, 0x80, 0];
+    let mut wire = [0xeeu8; 14];
+    let vec = write_bytes(&mut wire, 1, Layout::Compact, &bytes);
+    let vec_read = read_bytes(&wire, 1, 14, Layout::Compact);
+    assert vec == Some(14) && vec_read == Some(Span { start: 9, end: 14 });
+    let string = write_string(&mut wire, 0, Layout::Compact, &bytes);
+    let string_read = read_string(&wire, 0, 6, Layout::Compact);
+    assert string == Some(6) && string_read == Some(Span { start: 1, end: 6 });
+    let short = read_string(&wire, 0, 5, Layout::Compact);
+    assert short == None;
+    let invalid = [0xedu8, 0xa0, 0x80];
+    let before = wire;
+    let bad = write_string(&mut wire, 1, Layout::Fixed, &invalid);
+    assert bad == None && before == wire;
+    let invalid_utf = [2u8, 0xc1, 0xaf];
+    let rejected = read_string(&invalid_utf, 0, 3, Layout::Dense);
+    let allowed = read_bytes(&invalid_utf, 0, 3, Layout::Dense);
+    assert rejected == None && allowed == Some(Span { start: 1, end: 3 });
+    let high = [0xf4u8, 0x90, 0x80, 0x80];
+    let two = [0xdfu8, 0xbf];
+    let three = [0xe0u8, 0xa0, 0x80];
+    let high_ok = valid_utf8(&high, 0, 4);
+    let two_ok = valid_utf8(&two, 0, 2);
+    let three_ok = valid_utf8(&three, 0, 3);
+    assert !high_ok && two_ok && three_ok;
+}
+
+#[test]
+fn fixed_byte_arrays() {
+    let bytes = [9u8, 3];
+    let mut out = [0u8; 20];
+    let fixed = write_array(&mut out, 0, Layout::Fixed, &bytes);
+    assert fixed == Some(18) && out[0] == 1 && out[8] == 9 && out[9] == 1 && out[17] == 3;
+    let mut raw = [0u8; 2];
+    let copied = read_array(&out, 0, 18, Layout::Fixed, &mut raw);
+    assert copied == Some(18) && raw == bytes;
+    let c = write_array(&mut out, 0, Layout::Compact, &bytes);
+    assert c == Some(4) && out[0] == 1 && out[1] == 9 && out[2] == 1 && out[3] == 3;
+    out[2] = 2;
+    raw = [77, 88];
+    let bad = read_array(&out, 0, 4, Layout::Compact, &mut raw);
+    assert bad == None && raw == [77, 88];
+    let d = write_array(&mut out, 0, Layout::Dense, &bytes);
+    assert d == Some(2) && out[0] == 9 && out[1] == 3;
+    let dense = read_array(&out, 0, 2, Layout::Dense, &mut raw);
+    assert dense == Some(2) && raw == bytes;
+}
+
+#[test]
+fn option_result_and_field_boundaries() {
+    let mut wire = [99u8; 8];
+    let unit: [u8; 0] = [];
+    let value = [7u8];
+    let some = write_option(&mut wire, 0, Layout::Dense, true, &unit);
+    let decode_some = read_option(&wire, 0, 2, Layout::Dense);
+    assert some == Some(2) && wire[0] == 1 && wire[1] == 0;
+    assert decode_some == Some(TaggedSpan { tag: 1, start: 2, end: 2 });
+    let none = write_option(&mut wire, 0, Layout::Compact, false, &unit);
+    let decode_none = read_option(&wire, 0, 2, Layout::Compact);
+    assert none == Some(1) && decode_none == Some(TaggedSpan { tag: 0, start: 1, end: 1 });
+    let err = write_result(&mut wire, 0, Layout::Compact, true, &value);
+    let decode_err = read_result(&wire, 0, 3, Layout::Compact);
+    assert err == Some(3) && decode_err == Some(TaggedSpan { tag: 1, start: 2, end: 3 });
+    assert wire[0] == 1 && wire[1] == 1 && wire[2] == 7;
+    let bad = [2u8, 0];
+    let tag = read_option(&bad, 0, 2, Layout::Compact);
+    let short = read_result(&wire, 0, 2, Layout::Compact);
+    let before = wire;
+    let small = write_result(&mut wire, 6, Layout::Fixed, false, &value);
+    assert tag == None && short == None && small == None && wire == before;
+}
+
+#[test]
+fn backpatch_nested_derived_fields() {
+    let mut out = [0u8; 132];
+    let start = begin_field(&mut out, 0, Layout::Compact);
+    assert start == Some(1);
+    let raw = [42u8; 127];
+    let inner = write_field(&mut out, 1, Layout::Compact, &raw);
+    assert inner == Some(129);
+    let outer = finish_field(&mut out, 0, 129, Layout::Compact);
+    assert outer == Some(130);
+    assert out[0] == 0x80 && out[1] == 1 && out[2] == 127 && out[129] == 42;
+    let a = read_field(&out, 0, 130, Layout::Compact);
+    let b = read_field(&out, 2, 130, Layout::Compact);
+    assert a == Some(Span { start: 2, end: 130 }) && b == Some(Span { start: 3, end: 130 });
+    let before = out;
+    let short = finish_field(&mut out, 0, 132, Layout::Compact);
+    assert short == None && out == before;
+}
+
+#[test]
+fn signed_and_nonzero_payloads() {
+    let mut wire = [0xccu8; 9];
+    let one = write_signed(&mut wire, 0, 1, -128);
+    let one_read = read_signed(&wire, 0, 1, 1);
+    assert one == Some(1) && wire[0] == 128;
+    assert one_read == Some(Signed { value: -128, next: 1 });
+    let two = write_signed(&mut wire, 1, 2, -257);
+    let two_read = read_signed(&wire, 1, 3, 2);
+    assert two == Some(3) && wire[1] == 255 && wire[2] == 254;
+    assert two_read == Some(Signed { value: -257, next: 3 });
+    let four = write_signed(&mut wire, 0, 4, i32::MIN as i64);
+    let four_read = read_signed(&wire, 0, 4, 4);
+    assert four == Some(4) && four_read == Some(Signed { value: -2147483648, next: 4 });
+    let eight = write_signed(&mut wire, 1, 8, i64::MIN);
+    let eight_read = read_signed(&wire, 1, 9, 8);
+    assert eight == Some(9) && eight_read == Some(Signed { value: i64::MIN, next: 9 });
+    let before = wire;
+    let over = write_signed(&mut wire, 0, 2, 32768);
+    let under = write_signed(&mut wire, 0, 1, -129);
+    let zero = write_nonzero(&mut wire, 0, 8, 0);
+    assert over == None && under == None && zero == None && wire == before;
+    let invalid = read_nonzero(&wire, 1, 3, 2);
+    let valid = write_nonzero(&mut wire, 0, 2, 65535);
+    let read = read_nonzero(&wire, 0, 2, 2);
+    assert invalid == None && valid == Some(2) && read == Some(Word { value: 65535, next: 2 });
+}

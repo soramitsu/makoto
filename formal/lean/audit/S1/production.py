@@ -1,5 +1,6 @@
 """Render a Lean witness from checked 0.2 Core, raw Ukehi terms and rule-2 statements."""
 
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -9,40 +10,9 @@ import subprocess
 import sys
 import tempfile
 
-import accumulator
-import array_cases
-import blend_cases
 import chain_cases
-import control_cases
-import cross_cases
-import dispatch_cases
-import dual_mix
-import dual_slice
-import dynamic_cases
-import extended
-import flow_controls
 import flow_terms
-import forest_cases
-import frame_loop
-import grid_cases
-import heap_cases
-import host_table
-import interleave_cases
-import linear_cases
-import multi_cases
-import multi_frame
-import mutable_cases
-import nest_cases
-import projection_cases
-import scatter_mix
-import signed_scale
-import signed_slice
-import signed_tree
-import split_mix
-import tuple_cases
-import weighted_cases
-import wide_mix
-import woven
+import projection_terms
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -71,6 +41,334 @@ end MakotoPkg
 # Only the checked arithmetic vocabulary may be inserted as theorem types.
 # Lean additionally reconstructs the complete spelling from the projection.
 SYNTAX = re.compile(r"(?:[0-9]|[ ()+,=:∀≤→∧¬\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
+
+
+RENDER = HERE / "render"
+
+
+@lru_cache(maxsize=1)
+def render_package(kamotsu):
+    directory = tempfile.TemporaryDirectory(prefix="s1-render-")
+    subprocess.run([RENDER / "build.sh", directory.name, kamotsu or os.environ.get("KAMOTSU", "kamotsu")],
+                   check=True)
+    return directory
+
+
+def renderer(kamotsu):
+    return Path(render_package(kamotsu).name) / "target/debug/s1_render"
+
+
+@lru_cache(maxsize=None)
+def flow_fixture(family):
+    return json.loads((RENDER / "fixtures" / (family + ".json")).read_bytes())
+
+
+@lru_cache(maxsize=None)
+def render_plan(family, kamotsu):
+    fixture = RENDER / "fixtures" / (family + ".json")
+    rows = subprocess.check_output([renderer(kamotsu), "--plan", fixture]).decode().splitlines()
+    result = {"NAMES": [], "MODULES": [], "CONTROLS": []}
+    for row in rows:
+        key, value = row.split()
+        result[key].append(value)
+    return result
+
+
+def render_run(work, kamotsu, mode, *parts):
+    files = []
+    for i, data in enumerate(parts):
+        path = work / f"render-{i}"
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+        files.append(path)
+    return subprocess.check_output([renderer(kamotsu), mode, *files])
+
+
+def render_edit(work, kamotsu, source, before, after, count=1):
+    mode = {1: "--edit", 2: "--first-of-two"}[count]
+    return render_run(work, kamotsu, mode, source, before, after)
+
+
+def render_observation(work, kamotsu, raw, info, request, flow, failed=None):
+    terms = flow_terms if flow else projection_terms
+    probe = ""
+    if failed is not None:
+        index = [g["id"] for g in info["goals"]].index(failed)
+        goal = info["goals"][index]
+        request.update(index=index, failed=failed, observed=goal["id"], binders=goal["binders"])
+        request.setdefault("row", index + 1)
+        probe = flow_terms.goal(goal) if flow else projection_terms.row(goal)
+    if "selected" in request:
+        request["hyps"] = [[flow_terms.term(h, len(g["binders"])) for h in g["hyps"]]
+                           for g in info["goals"]]
+    shape = request.pop("shape", "")
+    return render_run(work, kamotsu, RENDER / "templates", json.dumps(request, ensure_ascii=False),
+                      raw, tree(json.loads(raw)), terms.inventory(info), probe, shape)
+
+
+def check_source(tool, src, error=None):
+    """Check a fresh 0.2 source against an exact frontend verdict before proving."""
+    with tempfile.TemporaryDirectory(prefix="s1-loan-") as tmp:
+        pkg = Path(tmp) / "probe"
+        (pkg / "src").mkdir(parents=True)
+        shutil.copyfile(HERE / "fixture/Kamotsu.toml", pkg / "Kamotsu.toml")
+        (pkg / "src/main.mkt").write_bytes(src)
+        env = {**os.environ, "PATH": tmp, "ELAN_HOME": str(pkg / "absent"),
+               "KAMOTSU_EVIDENCE_CACHE": "off"}
+        proc = subprocess.run([tool, "--message-format", "json", "check"], cwd=pkg,
+                              env=env, input=b"", capture_output=True)
+        errors = {r["code"] for r in map(json.loads, proc.stdout.splitlines())
+                  if r["kind"] == "diagnostic" and r["severity"] == "error"}
+        if proc.returncode != int(error is not None) or errors != ({error} if error else set()):
+            raise ValueError(f"expected {error} for {src!r}, saw {errors}, "
+                             f"exit {proc.returncode}, {proc.stderr[-500:]!r}")
+
+
+@lru_cache(maxsize=1)
+def matrix_package(kamotsu):
+    directory = tempfile.TemporaryDirectory(prefix="s1-matrix-")
+    subprocess.run([RENDER / "matrix/build.sh", directory.name, kamotsu or os.environ.get("KAMOTSU", "kamotsu")],
+                   check=True)
+    return directory
+
+
+def matrix(kamotsu):
+    return Path(matrix_package(kamotsu).name) / "target/debug/s1_matrix"
+
+
+def compare_rows(work, kamotsu, baseline, info, changes):
+    """Limit the transport to identity, binder and digest fields in observer order."""
+    def rows(observation):
+        return [[g[k] for k in ("id", "class", "binders", "carriers", "digest")]
+                for g in observation["goals"]]
+
+    path = work / "rows.json"
+    path.write_bytes(canonical([baseline["core"], info["core"], changes, rows(baseline), rows(info)]))
+    subprocess.run([matrix(kamotsu), "--compare", path], check=True)
+
+
+def drop_cases(directory, release, kamotsu):
+    with tempfile.TemporaryDirectory(prefix="drop-validator-") as tmp:
+        work = Path(tmp)
+        exe = observer(work, HERE / "drop_matrix.rs", release, execution=True)
+        path = work / "validator"
+        path.write_bytes(subprocess.check_output([exe]))
+        proof = subprocess.check_output([matrix(kamotsu), "--drop-matrix", path])
+        (directory / "DropMatrix.lean").write_bytes(proof)
+    print("Validator accepted 16 and refused 1008 owner plans", flush=True)
+    print("Validator accepted 7 and refused 73 linear wrapper plans", flush=True)
+
+
+def loan_cases(directory, kamotsu):
+    driver = matrix(kamotsu)
+    if kamotsu is not None:
+        lines = iter(subprocess.check_output([driver, "--loan-sources"]).splitlines(keepends=True))
+        for verdict, a, b, c in zip(*[lines]*4, strict=True):
+            check_source(kamotsu, a + b + c, {"ok": None, "E0652": "E0652"}[verdict.decode().strip()])
+        print("Compiler accepted 402 calls and rejected 327 with E0652", flush=True)
+    (directory / "LoanMatrix.lean").write_bytes(subprocess.check_output([driver, "--loan-matrix"]))
+
+
+def render_flow(directory, exe, work, src, spec, kamotsu, baseline):
+    edits = flow_fixture("Flow")
+    chunks = []
+    for i, (edit, steps, cfg, changes, failures) in enumerate(edits):
+        candidate = src
+        for before, after in steps:
+            candidate = render_edit(work, kamotsu, candidate, before, after)
+        raw, info = observe(exe, work, candidate, spec, flow=True)
+        compare_rows(work, kamotsu, baseline, info, changes)
+        if kamotsu is not None:
+            ids = tuple(goal_id for _, goal_id, _ in failures)
+            verify_release(kamotsu, raw, info, sources=(candidate, spec), open_ids=ids)
+        request = dict(family="Flow", action="observation", edit=edit, cfg=cfg)
+        chunks.append(render_observation(work, kamotsu, raw, info, request, True))
+        for row, failed, values in failures:
+            request = dict(family="Flow", edit=edit, row=row, ints=values, action="probe")
+            chunks.append(render_observation(work, kamotsu, raw, info, request, True, failed))
+        if failures:
+            row, failed, values = failures[0]
+            request = dict(family="Flow", edit=edit, row=row, ints=values, action="reject", last=i+1 == len(edits))
+            chunks.append(render_observation(work, kamotsu, raw, info, request, True, failed))
+    (directory / "FlowControls.lean").write_bytes(b"".join(chunks))
+
+
+def render_accumulator(directory, exe, work, controls, kamotsu):
+    data = flow_fixture("Accumulator")
+    src = (HERE / data["source"]).read_bytes()
+    spec = (HERE / "flow/main.spec.mkt").read_bytes()
+    raw, info = observe(exe, work, src, spec, flow=True, flow_count=data["goals"])
+    if info["core"] != data["core"]:
+        raise ValueError("unexpected accumulator Core identity")
+    if kamotsu is not None:
+        verify_release(kamotsu, raw, info, sources=(src, spec))
+    request = dict(family="Accumulator", last=not controls)
+    text = render_observation(work, kamotsu, raw, info, request, True)
+    if controls:
+        edit, ((before, after),), _, changes, ((row, failed, values),) = data["edit"]
+        candidate = render_edit(work, kamotsu, src, before, after)
+        changed, goals = observe(exe, work, candidate, spec, flow=True, flow_count=data["goals"])
+        compare_rows(work, kamotsu, info, goals, changes)
+        if kamotsu is not None:
+            verify_release(kamotsu, changed, goals, sources=(candidate, spec), open_ids=(failed,))
+        request = dict(family="Accumulator", edit=edit, row=row, ints=values, last=True)
+        text += render_observation(work, kamotsu, changed, goals, request, True, failed)
+    (directory / "Accumulator.lean").write_bytes(text)
+    print(f"Observed {info['core']} with {len(raw)} bytes and nine accumulator goals", flush=True)
+
+
+def render_heap(directory, exe, work, controls, kamotsu):
+    data = flow_fixture("Heap")
+    source = (HERE / "heap/main.mkt").read_bytes()
+    raw, info = observe(exe, work, source, b"", aggregate=True, flow_count=5)
+    if info["core"] != data["core"]:
+        raise ValueError(f"changed heap wrapper Core: {info['core']}")
+    print(f"Heap wrappers: {len(raw)} Core bytes, {info['core']}", flush=True)
+    request = dict(data, family="Heap", action="guarded")
+    proof = render_run(work, kamotsu, RENDER / "templates", canonical(request),
+                       raw, tree(json.loads(raw)), canonical(info))
+    if kamotsu is not None:
+        verify_release(kamotsu, raw, info, sources=(source, b""), alloc=True)
+    if controls:
+        extra = "".join(body + "\n" for body, *_ in data["missing"])
+        (work / "main.mkt").write_bytes(source + extra.encode())
+        (work / "main.spec.mkt").write_bytes(b"")
+        rows = subprocess.check_output([exe, work, work, "--heap-missing"]).splitlines()
+        render_run(work, kamotsu, RENDER / "templates", canonical(dict(request, diagnostics=list(map(json.loads, rows)))))
+        print("All six undeclared heap operations refused with U0007 at the expected callers", flush=True)
+        for guard in data["guards"]:
+            source = render_edit(work, kamotsu, source, guard, b"")
+        altered, info = observe(exe, work, source, b"", aggregate=True, flow_count=5)
+        request["action"] = "open"
+        proof += render_run(work, kamotsu, RENDER / "templates", canonical(request), b"", b"", canonical(info))
+        if kamotsu is not None:
+            verify_release(kamotsu, altered, info, sources=(source, b""), alloc=True, open_ids=data["ids"])
+    (directory / "HeapCalls.lean").write_bytes(proof)
+
+
+def standalone_heap(directory, release, kamotsu):
+    with tempfile.TemporaryDirectory(prefix="heap-core-") as tmp:
+        work = Path(tmp)
+        exe = observer(work, HERE / "production.rs", release, extra_crates=["makoto_core", "serde_json"])
+        render_heap(directory, exe, work, True, kamotsu)
+
+
+def render_family(family, directory, exe, work, controls, kamotsu):
+    """Feed real observer output to the same renderer for good and changed programs."""
+    generated = family in ("Array", "Cross", "Multi")
+    data = chain_cases.families(kamotsu)[family] if generated else flow_fixture(family)
+    flow = not generated and not data.get("projection", False)
+    spec = (HERE / "flow/main.spec.mkt").read_bytes()
+    if family == "Extended":
+        shutil.copyfile(RENDER / "templates/ExtendedSupport.lean.in", directory / "ExtendedSupport.lean")
+    for case, *fields in data["cases"]:
+        if not generated:
+            src = (HERE / family.lower() / (case.lower() + ".mkt")).read_bytes().replace(b"\r\n", b"\n")
+            shape = ""
+            count, digest, edits = fields
+        else:
+            (src, shape), count, digest, edits = fields
+        alloc = family == "Cross" and b"uses alloc" in src
+        definitions = DEFINITIONS
+        if family == "Projection" and case == "Fields":
+            definitions = (RENDER / "templates/PairDefinitions.lean.in").read_text(encoding="utf-8")
+        flags = dict(flow=flow, aggregate=not flow, flow_count=count, definitions=definitions)
+        raw, info = observe(exe, work, src, spec, **flags)
+        if info["core"] != "sha256:" + digest:
+            raise ValueError(f"unexpected {case} Core identity")
+        if kamotsu is not None:
+            verify_release(kamotsu, raw, info, sources=(src, spec), alloc=alloc, definitions=definitions)
+        label = "linear " if family == "Linear" else ""
+        print(f"Observed {info['core']} with {len(raw)} bytes and {count} {label}{case} goals", flush=True)
+        request = dict(family=family, case=case, shape=shape, controls=controls, last=not controls or not edits)
+        if case in data.get("selected", {}):
+            request["selected"] = data["selected"][case]
+        chunks = [render_observation(work, kamotsu, raw, info, request, flow)]
+        if controls and kamotsu is not None and family in ("Array", "Projection"):
+            for code, *steps in flow_fixture("Ownership").get(case, []):
+                changed = src
+                for step in steps:
+                    changed = render_edit(work, kamotsu, changed, *step)
+                check_source(kamotsu, changed, code)
+        for i, entry in enumerate(edits if controls else []):
+            request = dict(family=family, case=case, edit=entry[0], last=i+1 == len(edits))
+            if data.get("projection"):
+                _, replacements, changes, failed, request["ints"] = entry
+                candidate = src
+                for before, after in replacements:
+                    candidate = render_edit(work, kamotsu, candidate, before, after)
+            elif flow:
+                _, before, after, changes, request["row"], failed, request["ints"] = entry
+                candidate = render_edit(work, kamotsu, src, before, after)
+            else:
+                _, candidate, request["shape"], changes, failed, request["ints"], request["lengths"], *tail = entry
+                if family != "Multi":
+                    before, after, *tail = tail
+                    if render_edit(work, kamotsu, src, before, after) != candidate:
+                        raise ValueError(f"unexpected mutation site for {case}.{entry[0]}")
+                if family == "Multi":
+                    request["flags"], = tail
+                elif family == "Cross":
+                    request["flags"], request["options"] = tail
+            altered, goals = observe(exe, work, candidate, spec, **flags)
+            compare_rows(work, kamotsu, info, goals, changes)
+            if kamotsu is not None:
+                verify_release(kamotsu, altered, goals, sources=(candidate, spec), open_ids=(failed,),
+                               alloc=alloc, definitions=definitions)
+            chunks.append(render_observation(work, kamotsu, altered, goals, request, flow, failed))
+        if controls and kamotsu is not None and family == "Linear":
+            for before, after, code in data["invalid"][case]:
+                check_source(kamotsu, render_edit(work, kamotsu, src, before, after), code)
+        prefix = "Observed" + family if generated else data["prefix"]
+        (directory / (prefix + case + ".lean")).write_bytes(b"".join(chunks))
+    if family == "Array":
+        shutil.copyfile(HERE / "ArrayStores.lean", directory / "ArrayStores.lean")
+
+
+def render_signed(family, directory, exe, work, controls, kamotsu):
+    data = flow_fixture(family)
+    spec = (HERE / "flow/main.spec.mkt").read_bytes()
+    scale = family == "SignedScale"
+    flags = dict(flow=scale, aggregate=not scale, flow_count=data["goals"])
+    for case, args, digest, edits in data["cases"]:
+        quoter = chain_cases.Quoter(signed=True) if family == "DualSlice" else None
+
+        def emit(action, *parts, **fields):
+            request = dict(family=family, case=case, action=action, **fields)
+            return render_run(work, kamotsu, RENDER / "templates", json.dumps(request), *parts)
+
+        def evidence(raw, info, **fields):
+            if quoter:
+                terms = quoter.rows(info)
+            else:
+                terms = (flow_terms if scale else projection_terms).inventory(info, signed=True)
+            return emit("observation", raw, tree(json.loads(raw)), terms, **fields)
+
+        src = emit("source", args=args)
+        raw, info = observe(exe, work, src, spec, **flags)
+        if info["core"] != "sha256:" + digest:
+            raise ValueError(f"unexpected {family}.{case} Core identity")
+        if kamotsu is not None:
+            verify_release(kamotsu, raw, info, sources=(src, spec))
+        chunks = [evidence(raw, info, args=args)]
+        if controls and case == "Mixed":
+            chunks.append(chain_cases.decode_controls(kamotsu, family, case, raw).encode())
+        for edit, params, changes, failures in edits if controls else []:
+            candidate = emit("source", args=params)
+            altered, goals = observe(exe, work, candidate, spec, **flags)
+            compare_rows(work, kamotsu, info, goals, changes)
+            chunks.append(evidence(altered, goals, args=params, edit=edit))
+            ids = []
+            for row, expected, values in failures:
+                g = goals["goals"][row-1]
+                ids.append(g["id"])
+                probe = flow_terms.goal(g, signed=True) if scale else projection_terms.row(g, signed=True)
+                chunks.append(emit("probe", b"", b"", b"", probe, row=row, args=params, values=values,
+                                   failed=g["id"], expected=expected))
+            if kamotsu is not None:
+                verify_release(kamotsu, altered, goals, sources=(candidate, spec), open_ids=tuple(ids))
+            chunks.append(emit("reject", edit=edit, args=params, first=failures[0][0]))
+        header = emit("header", quoter.declarations() if quoter else b"")
+        (directory / f"Observed{family}{case}.lean").write_bytes(header + b"".join(chunks) + emit("footer"))
 
 
 def observe(exe, work, implementation, specification, *, scalar=False, flow=False, flow_count=7,
@@ -440,9 +738,23 @@ end Makoto.S1.Bridge
 """
     (directory / "FlowObserved.lean").write_bytes(text.encode("utf-8"))
     if controls:
-        flow_controls.generate(directory, exe, work, src, spec, kamotsu, info)
+        render_flow(directory, exe, work, src, spec, kamotsu, info)
     print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} control flow goals",
           flush=True)
+
+
+def host_table(directory, work, controls, kamotsu):
+    package = HERE / "inventory/hosts"
+    with tempfile.TemporaryDirectory(prefix="s1-hosts-") as tmp:
+        subprocess.run([package / "build.sh", tmp, kamotsu or os.environ.get("KAMOTSU", "kamotsu")],
+                       check=True)
+        command = [Path(tmp) / "target/debug/s1_hosts", package / "rules.json",
+                   work / "hosts.json", ROOT / "std/intrinsics.spec.mkt"]
+        output = subprocess.check_output(command + (["--controls"] if controls else []))
+    (directory / "HostTable.lean").write_bytes(output)
+    if controls:
+        print("Checked 13 declaration and 7 Rust host controls, including 4 alternative Lean shapes", flush=True)
+    print("Observed 51 host signatures, effects, status bounds and write windows", flush=True)
 
 
 def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=None):
@@ -454,10 +766,10 @@ def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=Non
         work = Path(temp)
         exe = observer(work, HERE / "production.rs", release, execution=True, root=root)
         raw, info = observe(exe, work, src, spec)
-        host_table.generate(directory, json.loads((work / "hosts.json").read_bytes()), controls)
+        host_table(directory, work, controls, kamotsu)
         if kamotsu is not None:
             verify_release(kamotsu, raw, info)
-        heap_cases.generate(directory, exe, work, controls, kamotsu)
+        render_heap(directory, exe, work, controls, kamotsu)
         text = """import Production
 import Schema
 namespace Makoto.S1.Production
@@ -499,34 +811,34 @@ end {label}
         (directory / "Observed.lean").write_bytes(text.encode("utf-8"))
         scalar_table(exe, work, directory, controls, kamotsu)
         flow_table(exe, work, directory, controls, kamotsu)
-        accumulator.generate(directory, exe, work, controls, kamotsu)
-        extended.generate(directory, exe, work, controls, kamotsu)
-        tuple_cases.generate(directory, exe, work, controls, kamotsu)
-        mutable_cases.generate(directory, exe, work, controls, kamotsu)
-        control_cases.generate(directory, exe, work, controls, kamotsu)
-        projection_cases.generate(directory, exe, work, controls, kamotsu)
-        linear_cases.generate(directory, exe, work, controls, kamotsu)
-        dynamic_cases.generate(directory, exe, work, controls, kamotsu)
-        array_cases.generate(directory, exe, work, controls, kamotsu)
-        cross_cases.generate(directory, exe, work, controls, kamotsu)
-        multi_cases.generate(directory, exe, work, controls, kamotsu)
+        render_accumulator(directory, exe, work, controls, kamotsu)
+        render_family("Extended", directory, exe, work, controls, kamotsu)
+        render_family("Tuple", directory, exe, work, controls, kamotsu)
+        render_family("Mutable", directory, exe, work, controls, kamotsu)
+        render_family("Control", directory, exe, work, controls, kamotsu)
+        render_family("Projection", directory, exe, work, controls, kamotsu)
+        render_family("Linear", directory, exe, work, controls, kamotsu)
+        render_family("Dynamic", directory, exe, work, controls, kamotsu)
+        render_family("Array", directory, exe, work, controls, kamotsu)
+        render_family("Cross", directory, exe, work, controls, kamotsu)
+        render_family("Multi", directory, exe, work, controls, kamotsu)
         chain_cases.generate(directory, exe, work, controls, kamotsu)
-        forest_cases.generate(directory, exe, work, controls, kamotsu)
-        grid_cases.generate(directory, exe, work, controls, kamotsu)
-        nest_cases.generate(directory, exe, work, controls, kamotsu)
-        weighted_cases.generate(directory, exe, work, controls, kamotsu)
-        signed_scale.generate(directory, exe, work, controls, kamotsu)
-        interleave_cases.generate(directory, exe, work, controls, kamotsu)
-        signed_slice.generate(directory, exe, work, controls, kamotsu)
-        dispatch_cases.generate(directory, exe, work, controls, kamotsu)
-        blend_cases.generate(directory, exe, work, controls, kamotsu)
-        dual_slice.generate(directory, exe, work, controls, kamotsu)
-        dual_mix.generate(directory, exe, work, controls, kamotsu)
-        split_mix.generate(directory, exe, work, controls, kamotsu)
-        frame_loop.generate(directory, exe, work, controls, kamotsu)
-        multi_frame.generate(directory, exe, work, controls, kamotsu)
-        signed_tree.generate(directory, exe, work, controls, kamotsu)
-        wide_mix.generate(directory, exe, work, controls, kamotsu)
-        scatter_mix.generate(directory, exe, work, controls, kamotsu)
-        woven.generate(directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Forest", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Grid", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Nest", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Weighted", directory, exe, work, controls, kamotsu)
+        render_signed("SignedScale", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Interleave", directory, exe, work, controls, kamotsu)
+        render_signed("SignedSlice", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Dispatch", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Blend", directory, exe, work, controls, kamotsu)
+        render_signed("DualSlice", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("DualMix", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("SplitMix", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("FrameLoop", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("MultiFrame", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("SignedTree", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("WideMix", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("ScatterMix", directory, exe, work, controls, kamotsu)
+        chain_cases.generate_family("Woven", directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

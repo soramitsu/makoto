@@ -65,8 +65,15 @@ commands:
                                      discover a computation graph from observed answers
   learn --item MODULE::FN [--as MODULE::FN] --learn-representation --samples N --max-error 0 [--out NEW-DIR]
                                      learn numeric coordinates with additional teacher queries
-  learn --item MODULE::FN [--as MODULE::FN] --induce [--ranking size|learned] --samples N --max-error 0 [--out NEW-DIR]
+  learn --item MODULE::FN [--as MODULE::FN] --induce --samples N --max-error 0 [--out NEW-DIR]
+        [--ranking size|learned|adaptive] [--counterexamples off|auto|opaque|bit|feedback|guided|exhaustive|boundary]
+        [--probe-values FILE] [--probe-limit N]
                                      learn a Makoto expression from whole values and teacher queries
+                                     opaque probes can use a JSON array of 1 to 64 distinct u64 values
+                                     bit observes whether an odd number of the first 32 integer
+                                     == or != tests had a smaller left operand
+                                     feedback observes operand ordering at integer equality tests
+                                     opaque, bit and feedback allow 65536 to 131072 additional teacher calls
   learn --item MODULE::FN [--as MODULE::FN] --learn-memory --samples N --max-error 0 [--out NEW-DIR]
                                      learn a memory model from whole values and teacher queries
   learn --item MODULE::FN [--as MODULE::FN] (--max-error N | --keys FILE)

@@ -1,0 +1,27 @@
+import audit.NativeProof.MixedPartial
+open NativeProof NativeProof.MixedPartial NativeProof.BinderRead
+def decls : MixedInteger.Decls
+  | 0 => some (2,.int) | 1 => some (0,.list 0) | 2 => some (1,.prop) | _ => none
+
+def sample (k : Nat) : Conjunction :=
+  let left := if k = 6 then .literal .prop false else .input (.comparison .ge (.var 0) (.lit 0))
+  let bind := DirectLet.Expr.letE 3 (.list 0) (.var 1)
+  let right : DirectLet.Expr := match k with
+    | 0 => bind (.var 2) | 1 | 6 => bind .unsupported
+    | 2 => bind (.var 3) | 3 => bind (.var 4)
+    | 4 => .letE 3 .int (.var 1) (.var 2)
+    | _ => bind (.letE 3 .prop (.var 2) (.var 3))
+  ⟨left,right⟩
+
+abbrev Snapshot := Int × List Nat × List (Option Val) × List Nat × List (ScalarNodes.Node (List Int))
+
+def observe : List Nat → State → Option (List Snapshot)
+  | [], _ => some []
+  | k::ks, s => do
+    let (out,st) ← visit decls 64 (sample k) s
+    let code : Int := match st with | .accepted i => i | .unsupported => -1 | .failed => -2
+    let here := (code,out.used,(List.range 3).map out.cache,out.lengths,out.arena.nodes)
+    if st = .failed then return [here] else return here :: (← observe ks out)
+
+set_option maxRecDepth 16384
+set_option synthInstance.maxSize 4096

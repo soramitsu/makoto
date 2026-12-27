@@ -1,6 +1,6 @@
 # Proof-obligation ledger
 
-<!-- Generated from formal/ledger/ledger.toml by formal/ledger/ledger.py. -->
+<!-- Generated from formal/ledger/ledger.toml by formal/ledger/ledger.sh. -->
 
 This ledger lists the proof obligations between the current S0 toolchain and
 the later assurance stages of the [charter](../kotowari/00-charter.md). An
@@ -16,7 +16,7 @@ the merged sources. The drivers compare source digests, so on the merged sources
 `assurance_packet.py` also checks a packet only against the sources it was made
 from and refuses later ones.
 
-Run `python3.12 -B formal/ledger/ledger.py --write` after editing the source
+Run `formal/ledger/ledger.sh --write` after editing the source
 file. The [task list](native-proof-tasks.md) holds the history and measured
 coverage.
 

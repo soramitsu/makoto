@@ -1,5 +1,10 @@
 # Benchmarking learned expression ranking
 
+The [follow-up comparison](learn-adaptive.md) adds adaptive scheduling,
+generated counterexamples and wider inputs. The Rust driver now also
+runs nine more tasks and a third ranking. The results here use its
+original twelve tasks and the size and learned rows.
+
 Use [`--induce --ranking learned`](learn.md#induce-an-expression-from-whole-values)
 to try common typed operators earlier. On 12 held-out compositions it
 reduced search work by **64%** at the normal limit. Under a smaller limit
@@ -160,8 +165,9 @@ resulting code.
 The other learners provide coverage comparisons on these expressions.
 They have different search and query limits. Discovery lacked parent
 assignment coverage on 14 cases. Representation and memory rejected
-12 and 15 respectively during fitting or emission. Twelve bit-tree
-candidates failed proof replay and two failed validation. The initial
+12 and 15 respectively during fitting or emission. Native proof search
+left open obligations for twelve bit-tree candidates. Two others failed
+validation. The initial
 five-second process limit expired for ten bit-tree and two memory runs.
 All twelve finished with the reported rejections when rerun with 30 seconds.
 

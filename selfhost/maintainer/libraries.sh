@@ -17,6 +17,21 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-libraries.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
+# The seed emits platform TLS bindings only for packages which call
+# them. Keep OpenSSL out of the compiler and other native programs.
+link_program() {
+    if grep -q '^#include <openssl/ssl.h>$' "$1"; then
+        prefix=${OPENSSL_PREFIX:-}
+        if [ -z "$prefix" ] && command -v pkg-config >/dev/null 2>&1; then
+            prefix=$(pkg-config --variable=prefix openssl 2>/dev/null || :)
+        fi
+        if [ -n "$prefix" ]; then
+            set -- "$@" "-I$prefix/include" "-L$prefix/lib"
+        fi
+        set -- "$@" -lssl -lcrypto
+    fi
+    "${CC:-cc}" -std=c11 -Werror=return-type -pthread "$@"
+}
 probe() {
     stage=lock
     "$bin/makoto-package" lock "$1" > "$work/lock" || return 1
@@ -25,11 +40,11 @@ probe() {
     stage=compile
     "$bin/makoto-package" build-locked "$1" "$work/lock" > "$work/library.c" || return 1
     stage='link'
-    "${CC:-cc}" -std=c11 -Werror=return-type "$work/library.c" -o "$work/library" || return 1
+    link_program "$work/library.c" -o "$work/library" || return 1
     stage=checked
     "$bin/makoto-checked" < "$work/stream" > "$work/checked.c" || return 1
     stage=checked-link
-    "${CC:-cc}" -std=c11 -Werror=return-type "$work/checked.c" -o "$work/checked" || return 1
+    link_program "$work/checked.c" -o "$work/checked" || return 1
 }
 failed=0
 printf 'package\tresult\tdetail\n'

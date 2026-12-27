@@ -1,0 +1,56 @@
+// Navigate an already validated compact JSON document, starting at offset 0.
+// Keys and values compare encoded bytes. These functions do not check JSON
+// syntax, unescape strings or skip whitespace between tokens.
+
+/// Exclusive end of a compact JSON token. An invalid position is unchanged.
+pub fn end(json: &[u8], pos: usize) -> usize
+    ensures pos <= json.len() ==> result <= json.len();
+
+/// Look up an unquoted ASCII key in a compact object. Missing fields return json.len().
+pub fn field(json: &[u8], object: usize, key: &[u8]) -> usize
+    ensures result <= json.len();
+
+/// Index into a compact array. Missing elements return json.len().
+pub fn item(json: &[u8], array: usize, index: usize) -> usize
+    ensures result <= json.len();
+
+/// Compare the whole token, including quotes for strings.
+pub fn is_value(json: &[u8], pos: usize, wanted: &[u8]) -> bool
+    ensures result ==> pos < json.len() && wanted.len() > 0;
+
+example end(b"[\"}\",1]", 0) == 7;
+example end(b"[", 0) == 0;
+example end(b"2", 0) != 2;
+example field(b"{\"x\":{\"a\":1},\"a\":2}", 0, b"a") == 17;
+example field(b"{\"x\":1}", 0, b"z") == 7;
+example field(b"{\"a\":1}", 0, b"a") != 8;
+example item(b"[[1,2],3]", 0, 1) == 7;
+example item(b"[]", 0, 0) == 2;
+example item(b"[0]", 0, 1) != 4;
+example is_value(b"17", 0, b"17") == true;
+example is_value(b"17", 0, b"1") == false;
+example is_value(b"[]", 2, b"[]") != true;
+
+/// A member of a validated, compact JSON object. The key includes its
+/// surrounding quotes. The value occupies value..limit. Pass next to
+/// member again, or stop when it points to the closing brace.
+pub struct Member {
+    pub key: usize,
+    pub value: usize,
+    pub limit: usize,
+    pub next: usize,
+}
+
+/// Read one object member, beginning just after '{' or a comma.
+/// Scanning every member in order visits each byte a bounded number of times.
+pub fn member(json: &[u8], pos: usize) -> Option<Member>
+    ensures match result {
+        Some(m) => m.key == pos && pos + 2 < m.value && m.value < m.limit
+            && m.limit <= m.next && m.next < json.len(),
+        None => true,
+    };
+
+example member(b"{\"a\":1,\"b\":[]}", 1) == Some(Member { key: 1, value: 5, limit: 6, next: 7 });
+example member(b"{\"a\":1,\"b\":[]}", 7) == Some(Member { key: 7, value: 11, limit: 13, next: 13 });
+example member(b"{}", 1) == None;
+example member(b"1:0}", 0) != Some(Member { key: 0, value: 2, limit: 3, next: 3 });

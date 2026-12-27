@@ -1,0 +1,207 @@
+// Select zero-return leaves after successful source replay. Lean checks
+// the actual machine words independently via zeroReturn and EntryAdapter.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::sha256::hex;
+use std::decimal::parse_u64;
+use std::little_endian::load32;
+use std::json::field;
+use std::json::end;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::fs::read;
+
+fn read_arg(i: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 16 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn scalar(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn unit(d: &[u8], f: usize) -> bool {
+    is_value(&d, field(&d, f, b"ret"), b"\"Unit\"")
+        && is_value(&d, field(&d, f, b"params"), b"[]")
+        && is_value(&d, field(&d, f, b"effects"), b"[]")
+        && is_value(&d, field(&d, f, b"requires"), b"[]")
+}
+
+fn pair(out: &mut Writer, w: u32, ret: u32)
+    uses alloc
+{
+    put(&mut out, b"0x");
+    hexadecimal(&mut out, w as u64, 0);
+    put(&mut out, b" 0x");
+    hexadecimal(&mut out, ret as u64, 0);
+}
+
+fn adapter(d: &[u8], code: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let f = field(&d, 0, b"function");
+    let body = field(&d, f, b"body");
+    let statement = item(&d, body, 0);
+    let i = scalar(&d, field(&d, 0, b"entry"))?;
+    let pc = scalar(&d, field(&d, 0, b"address"))?;
+    let exported = scalar(&d, field(&d, 0, b"export"))?;
+    if !unit(&d, f) || item(&d, body, 1) != d.len()
+        || !is_value(&d, field(&d, statement, b"kind"), b"{\"Return\":{\"value\":null}}")
+        || pc != exported || code.len() != 8 {
+        return None;
+    }
+    let digest = hex(&code);
+    let mut out = writer();
+    put(&mut out, b"{\"symbol\":\"_norito_generated_main\",\"address\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"machine_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"reachable_words\":2,\"core_entry\":");
+    number(&mut out, i);
+    put(&mut out, b",\"property\":\"returns zero to LR and preserves memory, SP and X1-X30\"}\n");
+    put(&mut out, b"import EntryAdapter\nopen Norito.Native.EntryAdapter\n");
+    put(&mut out, b"theorem adapter (s : State) : returnsZero ");
+    pair(&mut out, load32(&code, 0), load32(&code, 4));
+    put(&mut out, b" s := by rfl\n");
+    finish(out)
+}
+
+fn name(d: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, pos);
+    if pos >= q || q > d.len() { return None; }
+    decode(&d[pos..q])
+}
+
+fn qualified(d: &[u8], f: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let id = field(&d, f, b"name");
+    let path = name(&d, field(&d, id, b"module"))?;
+    let ident = name(&d, field(&d, id, b"name"))?;
+    let mut out = writer();
+    put(&mut out, &path);
+    put(&mut out, b"::");
+    put(&mut out, &ident);
+    let s = finish(out)?;
+    encode(&s)
+}
+
+fn leaves(d: &[u8], image: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if d.len() < 2 || d[0] != 91 { return None; }
+    let mut report = writer();
+    let mut proof_text = writer();
+    put(&mut report, b"[");
+    put(&mut proof_text, b"import Std\ndef zeroReturn (w ret : Nat) := w &&& 0xff80001f == 0x52800000 && ");
+    put(&mut proof_text, b"(w >>> 5) % 65536 == 0 && (w >>> 21) % 4 < 2 && ret == 0xd65f03c0\n");
+    let mut found = false;
+    let mut row = 1usize;
+    while row < d.len()
+        decreases d.len() - row
+    {
+        if d[row] == 93 { break; }
+        let q = end(&d, row);
+        if q <= row || q >= d.len() || (d[q] != 44 && d[q] != 93) { return None; }
+        let id = scalar(&d, item(&d, row, 0))?;
+        let addr = scalar(&d, item(&d, row, 1))?;
+        let start = scalar(&d, item(&d, row, 2))?;
+        let size = scalar(&d, item(&d, row, 3))?;
+        let f = item(&d, row, 4);
+        if start > image.len() as u64 || size > image.len() as u64 - start || f >= d.len() {
+            return None;
+        }
+        if size == 8 && unit(&d, f) {
+            let pos = start as usize;
+            if pos > image.len() || image.len() - pos < 8 { return None; }
+            let w = load32(&image, pos);
+            let ret = load32(&image, pos + 4);
+            if (w & 0xff80001f) == 0x52800000 && ((w >> 5) & 65535) == 0
+                && ((w >> 21) & 3) < 2 && ret == 0xd65f03c0 {
+                let text = qualified(&d, f)?;
+                if found { put(&mut report, b","); }
+                found = true;
+                put(&mut report, b"{\"id\":");
+                number(&mut report, id);
+                put(&mut report, b",\"name\":");
+                put(&mut report, &text);
+                put(&mut report, b",\"address\":");
+                number(&mut report, addr);
+                put(&mut report, b",\"domain\":\"no parameters, pure total Core, no mutable input or external effects\",");
+                put(&mut report, b"\"proof\":\"source certificate and leaf MOVZ W0,#0; RET X30\"}");
+                put(&mut proof_text, b"theorem returns");
+                number(&mut proof_text, id);
+                put(&mut proof_text, b" : zeroReturn ");
+                pair(&mut proof_text, w, ret);
+                put(&mut proof_text, b" = true := by decide +kernel\n");
+            }
+        }
+        row = q + 1;
+    }
+    if !found { return None; }
+    let text = finish(proof_text)?;
+    put(&mut report, b"]\n");
+    put(&mut report, &text);
+    finish(report)
+}
+
+// Require the actual published proof names before the private cache and
+// fixture drivers consume any of those results.
+fn supplied(d: &[u8], key: &[u8]) -> bool {
+    is_value(&d, field(&d, 0, &key), b"true")
+}
+
+fn run() -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut cmd = [0u8; 32];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 { return None; }
+    let input = read_arg(2)?;
+    let d = compact(&input)?;
+    if equal(&cmd[0..n as usize], b"frame") {
+        if !supplied(&d, b"literal::prefix_crc") || !supplied(&d, b"simdutf8::valid_utf8")
+            || !supplied(&d, b"frame::inspect_header") || !supplied(&d, b"frame::write_frame")
+            || !supplied(&d, b"frame::write_header") || !supplied(&d, b"frame::write_word")
+            || !supplied(&d, b"frame::crc64_xz") {
+            return None;
+        }
+        let mut out = writer();
+        put(&mut out, b"[\"frame-closed\",\"literal-io\",\"literal-cache\"]");
+        return finish(out);
+    }
+    let data = read_arg(3)?;
+    if equal(&cmd[0..n as usize], b"adapter") { return adapter(&d, &data); }
+    if equal(&cmd[0..n as usize], b"leaves") { return leaves(&d, &data); }
+    None
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid Unit entry, linked function or frame proof inventory\n"); 1 },
+    }
+}

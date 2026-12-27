@@ -103,19 +103,21 @@ fn negative_row(data: &mut [u64; 65535], row: usize, width: usize) -> usize {
     return dest;
 }
 
-// Case state stores four counters followed by known values, a LIFO change
-// stack, a FIFO split queue (512 entries each) and up to 128 row offsets.
+// Case state uses [0..4] for counters, [4..1028] for known values,
+// [1028..2052] for the change stack, [2052..3076] for the split queue
+// and [3076..3204] for up to 128 row offsets. One assignment per node.
+// The graph can have 1,024 nodes but still at most 512 roots.
 // A gate can enter the queue only when assigned with both children unknown.
 // Known values use 0 for unknown, 1 for false and 2 for true.
-fn assign(state: &mut [u64; 1668], id: usize, value: u64) -> bool {
+fn assign(state: &mut [u64; 3204], id: usize, value: u64) -> bool {
     // Malformed state must propagate as a resource failure, never as
-    // a Boolean contradiction. Stack depth 513 is outside the arena.
-    if id >= 512 || value == 0 || value > 2 { state[0] = 513; return false; }
+    // a Boolean contradiction. Stack depth 1025 is outside the arena.
+    if id >= 1024 || value == 0 || value > 2 { state[0] = 1025; return false; }
     if state[4 + id] != 0 { return state[4 + id] == value; }
     state[4 + id] = value;
     let slot: usize = state[0] as usize;
-    if slot >= 512 { state[0] = 513; return false; }
-    state[516 + slot] = id as u64;
+    if slot >= 1024 { state[0] = 1025; return false; }
+    state[1028 + slot] = id as u64;
     state[0] = (slot + 1) as u64;
     return true;
 }
@@ -123,19 +125,19 @@ fn assign(state: &mut [u64; 1668], id: usize, value: u64) -> bool {
 // Graph words hold columns and node count, then triples (tag, left, right).
 // Atom operands point to the positive and negative rows respectively.
 // Return 0 on malformed input, 1 on success, 2 on inconsistent assignments.
-fn parse_graph(s: &[u8], nodes: &mut [u64; 1538], data: &mut [u64; 65535],
-    state: &mut [u64; 1668]) -> usize {
+fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
+    state: &mut [u64; 3204]) -> usize {
     let mut record: [u64; 195] = [0; 195];
     let mut pos: usize = fields(&s, 0, 3, &mut record);
     if pos == 0 || record[0] == 0 || record[0] > 65 || record[1] == 0
-        || record[1] > 512 || record[2] == 0 || record[2] > 512 { return 0; }
+        || record[1] > 1024 || record[2] == 0 || record[2] > 512 { return 0; }
     nodes[0] = record[0];
     nodes[1] = record[1];
     let columns: usize = record[0] as usize;
     let width: usize = 3 * columns;
     let count: usize = record[1] as usize;
     let roots: usize = record[2] as usize;
-    if count > 512 || width > 195 { return 0; }
+    if count > 1024 || width > 195 { return 0; }
     // Reserve the first row for the propositionally impossible case.
     data[0] = 1;
     data[1] = 1;
@@ -188,7 +190,7 @@ fn parse_graph(s: &[u8], nodes: &mut [u64; 1538], data: &mut [u64; 65535],
         if pos == 0 || record[0] >= count as u64 || bit > 1 { return 0; }
         let consistent: bool = assign(&mut state, record[0] as usize, bit + 1);
         if !consistent {
-            if state[0] > 512 { return 0; }
+            if state[0] > 1024 { return 0; }
             status = 2;
         }
         j = j + 1;
@@ -202,23 +204,23 @@ fn equal_bits(a: u64, b: u64) -> u64 {
     return 1;
 }
 
-fn propagate(nodes: &[u64], state: &mut [u64; 1668], id: usize) -> bool {
-    if nodes.len() != 1538 || id >= 512 { state[0] = 513; return false; }
+fn propagate(nodes: &[u64], state: &mut [u64; 3204], id: usize) -> bool {
+    if nodes.len() != 3074 || id >= 1024 { state[0] = 1025; return false; }
     let base: usize = 2 + 3 * id;
     let tag: u64 = nodes[base];
     if tag < 2 { return true; }
     let known: u64 = state[4 + id];
     let a: usize = nodes[base + 1] as usize;
-    if a >= id || known > 2 || tag > 5 { state[0] = 513; return false; }
+    if a >= id || known > 2 || tag > 5 { state[0] = 1025; return false; }
     let left: u64 = state[4 + a];
-    if left > 2 { state[0] = 513; return false; }
+    if left > 2 { state[0] = 1025; return false; }
     if tag == 2 {
         if known != 0 { return assign(&mut state, a, 3u64 - known); }
         if left != 0 { return assign(&mut state, id, 3u64 - left); }
         return true;
     }
     let b: usize = nodes[base + 2] as usize;
-    if b >= id { state[0] = 513; return false; }
+    if b >= id { state[0] = 1025; return false; }
     let right: u64 = state[4 + b];
     if tag == 5 {
         if left != 0 && right != 0 { return assign(&mut state, id, equal_bits(left, right)); }
@@ -239,8 +241,8 @@ fn propagate(nodes: &[u64], state: &mut [u64; 1668], id: usize) -> bool {
         if right != 0 { return assign(&mut state, a, known); }
     }
     let slot: usize = state[2] as usize;
-    if slot >= 512 { state[0] = 513; return false; }
-    state[1028 + slot] = id as u64;
+    if slot >= 1024 { state[0] = 1025; return false; }
+    state[2052 + slot] = id as u64;
     state[2] = (slot + 1) as u64;
     return true;
 }
@@ -340,7 +342,7 @@ pub fn difference_edge(data: &[u64], row: usize, width: usize) -> usize {
 // Budget words count remaining gate visits, remaining edge relaxations,
 // and branches saved for emission. No proof search or witness cuts.
 fn cycle(data: &[u64], width: usize, state: &[u64], budget: &mut [u64; 3]) -> bool {
-    if state.len() < 1668 { return false; }
+    if state.len() < 3204 { return false; }
     let rows: usize = state[3] as usize;
     if rows < 3 || rows > 128 || budget[1] < state[3] { return false; }
     let mut edges: [u64; 384] = [0; 384];
@@ -350,7 +352,7 @@ fn cycle(data: &[u64], width: usize, state: &[u64], budget: &mut [u64; 3]) -> bo
     while i < rows
         decreases rows - i
     {
-        let row: usize = state[1540 + i] as usize;
+        let row: usize = state[3076 + i] as usize;
         let pair: usize = difference_edge(&data, row, width);
         if pair < 4225 {
             let from: usize = pair / 65;
@@ -393,11 +395,11 @@ fn cycle(data: &[u64], width: usize, state: &[u64], budget: &mut [u64; 3]) -> bo
 
 // Return 0 on exhausted resources, 1 on Boolean inconsistency, 2 on
 // arithmetic prefix, 3 at the fixed point. Visit parents in node order.
-fn settle(nodes: &mut [u64; 1538], data: &mut [u64; 65535], state: &mut [u64; 1668], budget: &mut [u64; 3]) -> usize {
-    if nodes.len() != 1538 { return 0; }
+fn settle(nodes: &mut [u64; 3074], data: &mut [u64; 65535], state: &mut [u64; 3204], budget: &mut [u64; 3]) -> usize {
+    if nodes.len() != 3074 { return 0; }
     let columns: usize = nodes[0] as usize;
     let count: usize = nodes[1] as usize;
-    if columns == 0 || columns > 65 || count > 512 { return 0; }
+    if columns == 0 || columns > 65 || count > 1024 { return 0; }
     let width: usize = 3 * columns;
     let mut left: usize = count;
     while state[0] > 0
@@ -406,9 +408,9 @@ fn settle(nodes: &mut [u64; 1538], data: &mut [u64; 65535], state: &mut [u64; 16
         if left == 0 { return 0; }
         left = left - 1;
         let top: usize = state[0] as usize;
-        if top == 0 || top > 512 { return 0; }
+        if top == 0 || top > 1024 { return 0; }
         state[0] = (top - 1) as u64;
-        let id: usize = state[516 + top - 1] as usize;
+        let id: usize = state[1028 + top - 1] as usize;
         if id >= count { return 0; }
         let base: usize = 2 + 3 * id;
         if nodes[base] == 1 {
@@ -424,13 +426,13 @@ fn settle(nodes: &mut [u64; 1538], data: &mut [u64; 65535], state: &mut [u64; 16
                 row = nodes[base + 2] as usize;
                 if row > 65534 - width { return 0; }
             }
-            state[1540 + rows] = row as u64;
+            state[3076 + rows] = row as u64;
             state[3] = (rows + 1) as u64;
             let mut i: usize = 0;
             while i < rows
                 decreases rows - i
             {
-                if opposite(&data, row, state[1540 + i] as usize, width) { return 2; }
+                if opposite(&data, row, state[3076 + i] as usize, width) { return 2; }
                 i = i + 1;
             }
         }
@@ -446,7 +448,7 @@ fn settle(nodes: &mut [u64; 1538], data: &mut [u64; 65535], state: &mut [u64; 16
                 budget[0] = remaining - 1;
                 let consistent: bool = propagate(&nodes, &mut state, gate);
                 if !consistent {
-                    if state[0] > 512 { return 0; }
+                    if state[0] > 1024 { return 0; }
                     return 1;
                 }
             }
@@ -459,15 +461,15 @@ fn settle(nodes: &mut [u64; 1538], data: &mut [u64; 65535], state: &mut [u64; 16
 // Split only when both inputs are still unknown. The first child is false
 // first for conjunction, true first for disjunction and equivalence. Clone
 // the small case state at each split, keeping the coefficient table shared.
-fn expand(nodes: &mut [u64; 1538], data: &mut [u64; 65535], initial: &[u64], budget: &mut [u64; 3],
+fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], budget: &mut [u64; 3],
     output: &mut [u64; 16512], depth: usize) -> bool {
-    if initial.len() != 1668 || nodes.len() != 1538 { return false; }
+    if initial.len() != 3204 || nodes.len() != 3074 { return false; }
     let columns: usize = nodes[0] as usize;
     if columns == 0 || columns > 65 { return false; }
-    let mut state: [u64; 1668] = [0; 1668];
+    let mut state: [u64; 3204] = [0; 3204];
     let mut i: usize = 0;
-    while i < 1668
-        decreases 1668 - i
+    while i < 3204
+        decreases 3204 - i
     {
         state[i] = initial[i];
         i = i + 1;
@@ -478,12 +480,12 @@ fn expand(nodes: &mut [u64; 1538], data: &mut [u64; 65535], initial: &[u64], bud
     let mut done: bool = status == 2;
     let mut head: usize = state[1] as usize;
     let tail: usize = state[2] as usize;
-    if head > tail || tail > 512 { return false; }
+    if head > tail || tail > 1024 { return false; }
     while !done && head < tail
         decreases tail - head
     {
-        let gate: usize = state[1028 + head] as usize;
-        if gate >= 512 { return false; }
+        let gate: usize = state[2052 + head] as usize;
+        if gate >= 1024 { return false; }
         head += 1;
         state[1] = head as u64;
         let slot: usize = 2 + gate * 3;
@@ -515,17 +517,17 @@ fn expand(nodes: &mut [u64; 1538], data: &mut [u64; 65535], initial: &[u64], bud
     while j < rows
         decreases rows - j
     {
-        output[offset + 1 + j] = state[1540 + j];
+        output[offset + 1 + j] = state[3076 + j];
         j = j + 1;
     }
     budget[2] = (saved + 1) as u64;
     return true;
 }
 
-pub fn derive(graph: &[u8], nodes: &mut [u64; 1538], data: &mut [u64; 65535],
+pub fn derive(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
     output: &mut [u64; 16512]) -> usize {
     if graph.len() == 0 || graph.len() > 1048576 { return 0; }
-    let mut state: [u64; 1668] = [0; 1668];
+    let mut state: [u64; 3204] = [0; 3204];
     let status: usize = parse_graph(&graph, &mut nodes, &mut data, &mut state);
     if status == 0 { return 0; }
     let mut budget: [u64; 3] = [0; 3];
@@ -547,7 +549,7 @@ pub fn derive(graph: &[u8], nodes: &mut [u64; 1538], data: &mut [u64; 65535],
 
 // Emit only after the complete expansion succeeds.
 pub fn matrices(graph: &[u8]) -> bool {
-    let mut nodes: [u64; 1538] = [0; 1538];
+    let mut nodes: [u64; 3074] = [0; 3074];
     let mut data: [u64; 65535] = [0; 65535];
     let mut output: [u64; 16512] = [0; 16512];
     let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);
@@ -605,7 +607,7 @@ pub fn verify_graph_as(graph: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: 
         pos = witness_weights(&cert, &base, &goal, &id);
     }
     if pos >= cert.len() { return false; }
-    let mut nodes: [u64; 1538] = [0; 1538];
+    let mut nodes: [u64; 3074] = [0; 3074];
     let mut data: [u64; 65535] = [0; 65535];
     let mut output: [u64; 16512] = [0; 16512];
     let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);

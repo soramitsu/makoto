@@ -39,7 +39,9 @@ cp "$date/aw_date.mkt" "$date/aw_date.spec.mkt" "$kit/$date/"
 mkdir -p "$kit/selfhost" "$kit/$kernel" "$kit/$library" "$kit/$unicode" "$kit/$flate"
 cp "$flate/flate_crc.mkt" "$flate/flate_crc.spec.mkt" "$kit/$flate/"
 cp "$unicode/ue_tables.mkt" "$unicode/ue_tables.spec.mkt" "$kit/$unicode/"
-mkdir -p "$kit/selfhost/maintainer/arithmetic"
+mkdir -p "$kit/selfhost/maintainer/arithmetic" "$kit/std/collections/tests"
+cp std/collections/tests/owned.mkt "$kit/std/collections/tests/"
+cp -R selfhost/maintainer/sliced-focus selfhost/maintainer/focused-countdown selfhost/maintainer/observed-data selfhost/maintainer/focused-data selfhost/maintainer/context-data selfhost/maintainer/grounded-data selfhost/maintainer/boolean-cases selfhost/maintainer/scalar-frames selfhost/maintainer/class-matrices selfhost/maintainer/class-splits "$kit/selfhost/maintainer/"
 cp selfhost/maintainer/arithmetic/kernel.patch "$kit/selfhost/maintainer/arithmetic/"
 cp LICENSE "$kit/"
 cp "$kernel/kernel.mkt" "$kit/$kernel/"
@@ -47,7 +49,7 @@ for module in kg_crc64 kg_refusal; do
     cp "$library/$module.mkt" "$library/$module.spec.mkt" "$kit/$library/"
 done
 cp "$out/makoto-seed.c" "$kit/seed.c"
-cp -R selfhost/src selfhost/tests selfhost/tools selfhost/*.toml selfhost/*.sh selfhost/*.qualification selfhost/README.md "$kit/selfhost/"
+cp -R selfhost/norito-pinned selfhost/norito.sources selfhost/norito.witnesses selfhost/norito.direct selfhost/norito.normalized selfhost/norito.bounds selfhost/norito.relations selfhost/norito.ordered selfhost/norito.closed selfhost/norito.encodings selfhost/norito.recurrences selfhost/norito.finite selfhost/norito.list-context selfhost/norito.pairs selfhost/norito.values selfhost/norito.cuts selfhost/norito.inactive selfhost/norito.intervals selfhost/norito.opaque selfhost/norito.selected selfhost/norito.numeric selfhost/norito.domains selfhost/norito.prefix selfhost/norito.relational selfhost/norito.observed selfhost/norito.core selfhost/norito.absent selfhost/norito.updates selfhost/norito.slice selfhost/norito.endpoints selfhost/norito.leaves selfhost/norito.repeated selfhost/norito.outcomes selfhost/norito.equations selfhost/norito.extents selfhost/norito.predicates selfhost/norito.traversal selfhost/norito.suffixes selfhost/norito.validators selfhost/norito.strides selfhost/norito.inverted selfhost/norito.offsets selfhost/norito.forwarded selfhost/norito.marked selfhost/norito.layouts selfhost/runtime selfhost/src selfhost/tests selfhost/tools selfhost/*.toml selfhost/*.sh selfhost/*.qualification selfhost/README.md "$kit/selfhost/"
 if command -v sha256sum >/dev/null 2>&1; then
     hash=$(sha256sum < "$kit/seed.c")
 else

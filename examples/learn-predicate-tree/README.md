@@ -18,7 +18,7 @@ at most nine pairs, even for a very deep tree or a large budget.
 
 ## Train and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -69,15 +69,15 @@ This proof applies only to the enumerated inputs.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-success --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-success --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-success.json"
 ```
 
-The [shared checks](../learn-predicate-graph/predicate.py) evaluate the
-learned decision tree on every pair of bytes and replay the proof.
-The [native driver](benchmark.py) checks all 65,536 leaves at a budget
+The [Makoto validator](../learn-fold/bench/src/validation.mkt) checks
+both branches of the stopping predicate. The launcher replays the proof.
+The [native driver](benchmark.sh) checks all 65,536 leaves at a budget
 of 257. It calculates the two distances to the stopping boundaries and
 uses the smaller distance, capped by the budget, to determine how many
 rows to expect.
@@ -111,9 +111,9 @@ zero-based position. This rule only needs the current pair. The
 position to distinguish indices over 255.
 
 ```sh
-python3 -B "$pkg/benchmark.py" --stop-predicate --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --stop-predicate --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-function.json"
-python3 -B "$pkg/benchmark.py" --stop-predicate --all-success \
+sh "$pkg/benchmark.sh" --stop-predicate --all-success \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/tree-function-success.json"
 ```

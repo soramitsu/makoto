@@ -1,0 +1,88 @@
+// Gateway callers supply items in header order. Equal weights leave the
+// earlier choice in place, so position is unused on this path.
+pub fn gw_observe(state: &mut GwState, kind: u8, quality: u16, position: u64) {
+    if kind <= 3 && quality > state.weight {
+        state.weight = quality;
+        if kind == 3 {
+            state.language = Language::Japanese;
+        } else if kind == 2 {
+            state.language = Language::Niuean;
+        } else {
+            state.language = Language::English;
+        }
+    }
+}
+
+pub fn gw_finish(state: &GwState, visible: bool) -> Language {
+    if !visible || state.weight == 0 { return Language::English; }
+    state.language
+}
+
+fn replace(present: bool, weight: u16, place: u64, quality: u16, position: u64) -> bool
+    ensures result == wins(present, weight, place, quality, position)
+{
+    !present || quality > weight || (quality == weight && position < place)
+}
+
+pub fn fi_observe(state: &mut FiState, kind: u8, quality: u16, position: u64) {
+    if kind == 0 && replace(state.wildcard_present, state.wildcard_weight, state.wildcard_position, quality, position) {
+        state.wildcard_present = true;
+        state.wildcard_weight = quality;
+        state.wildcard_position = position;
+        return;
+    }
+    if kind == 1 && replace(state.english_present, state.english_weight, state.english_position, quality, position) {
+        state.english_present = true;
+        state.english_weight = quality;
+        state.english_position = position;
+        return;
+    }
+    if kind == 2 && replace(state.niuean_present, state.niuean_weight, state.niuean_position, quality, position) {
+        state.niuean_present = true;
+        state.niuean_weight = quality;
+        state.niuean_position = position;
+        return;
+    }
+    if kind == 3 && replace(state.japanese_present, state.japanese_weight, state.japanese_position, quality, position) {
+        state.japanese_present = true;
+        state.japanese_weight = quality;
+        state.japanese_position = position;
+    }
+}
+
+#[derive(Copy)]
+struct Rank {
+    present: bool,
+    weight: u16,
+    position: u64,
+}
+
+// A wildcard fills absent slots only. It cannot revive an explicit q=0.
+fn effective(present: bool, weight: u16, position: u64, wildcard: Rank) -> Rank {
+    if present { return Rank { present: true, weight: weight, position: position }; }
+    wildcard
+}
+
+// Traverse in English, Niuean, Japanese order. Keeping the current winner
+// when both keys tie gives the desired deterministic preference order.
+fn ahead(candidate: Rank, winner: Rank) -> bool {
+    if !candidate.present || candidate.weight == 0 { return false; }
+    if !winner.present || candidate.weight > winner.weight { return true; }
+    candidate.weight == winner.weight && candidate.position < winner.position
+}
+
+pub fn fi_finish(state: &FiState, selected: u8, visible: bool) -> Language {
+    if selected == 2 { return Language::Niuean; }
+    if selected == 3 { return Language::Japanese; }
+    if selected == 1 || !visible { return Language::English; }
+    let wildcard: Rank = Rank { present: state.wildcard_present, weight: state.wildcard_weight, position: state.wildcard_position };
+    let en: Rank = effective(state.english_present, state.english_weight, state.english_position, wildcard);
+    let niu: Rank = effective(state.niuean_present, state.niuean_weight, state.niuean_position, wildcard);
+    let ja: Rank = effective(state.japanese_present, state.japanese_weight, state.japanese_position, wildcard);
+    if ahead(niu, en) {
+        if ahead(ja, niu) { return Language::Japanese; }
+        return Language::Niuean;
+    }
+    if ahead(ja, en) { return Language::Japanese; }
+    Language::English
+}

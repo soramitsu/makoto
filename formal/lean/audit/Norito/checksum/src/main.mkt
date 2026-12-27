@@ -1,0 +1,228 @@
+// Rust source correspondence for the literal CRC-16 and binding of the
+// CRC-64 contract to the exact Ukehi definitions checked by Lean.
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::find;
+use std::fs::read;
+use std::sha256::hex;
+
+fn hex_digit(b: u8) -> u64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u64;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as u64;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as u64;
+    }
+    16
+}
+
+fn constant(line: &[u8], expected: u64) -> bool {
+    if line.len() < 4
+        || line[0] != 48
+        || (line[1] != 120 && line[1] != 88)
+        || line[line.len() - 1] != 59 {
+        return false;
+    }
+    let mut value = 0u64;
+    for i in 2usize..line.len() - 1 {
+        if line[i] == 95 {
+            continue;
+        }
+        let digit = hex_digit(line[i]);
+        if digit >= 16 || value > 4095 {
+            return false;
+        }
+        value = 16 * value + digit;
+    }
+    value == expected
+}
+
+fn word(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b >= 128
+}
+
+fn starts(line: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= line.len() && equal(&line[0..prefix.len()], &prefix)
+}
+
+fn push(dst: &mut Vec<u8>, data: &[u8]) -> Option<()>
+    uses alloc
+{
+    let ok = append(&mut dst, &data);
+    if ok { Some(()) } else { None }
+}
+
+// Normalize only the selected function. The audited body contains no
+// strings or raw strings, and its sole byte literal is the separator.
+fn checksum_body(body: &[u8]) -> Option<()>
+    uses alloc
+{
+    let mut expected: Vec<u8> = vec_new();
+    push(&mut expected, b"fncrc16(tag:&str,body:&str)->u16{letmutcrc=CRC_INIT;")?;
+    push(&mut expected, b"forbyteintag.as_bytes().iter().copied().chain(Some(b':'))")?;
+    push(&mut expected, b".chain(body.as_bytes().iter().copied()){crc^=(byteasu16)<<8;")?;
+    push(&mut expected, b"for_in0..8{if(crc&0x8000)!=0{crc=(crc<<1)^CRC_POLY;}")?;
+    push(&mut expected, b"else{crc<<=1;}}}crc}")?;
+    let mut pos = 0usize;
+    let mut k = 0usize;
+    while pos < body.len()
+        decreases body.len() - pos
+    {
+        let b = body[pos];
+        pos += 1;
+        if b == 32 || (b >= 9 && b <= 13) {
+            continue;
+        }
+        if b == 47 && pos < body.len() {
+            if body[pos] == 47 {
+                pos = find(&body, b"\n", pos);
+                continue;
+            }
+            if body[pos] == 42 {
+                let end = find(&body, b"*/", pos + 1);
+                if end >= body.len() || end < pos {
+                    return None;
+                }
+                pos = end + 2;
+                continue;
+            }
+        }
+        if k >= expected.len() || b != expected[k] {
+            return None;
+        }
+        k += 1;
+    }
+    if k != expected.len() {
+        return None;
+    }
+    Some(())
+}
+
+// Require exactly one complete function and one declaration of each
+// parameter. The Rust constants are top-level hexadecimal u16 literals.
+fn rust(source: &[u8]) -> bool
+    uses io, alloc
+{
+    let mut initial = false;
+    let mut poly = false;
+    let mut begin = source.len();
+    let mut end = source.len();
+    let mut found = false;
+    let mut pos = 0usize;
+    let init = b"const CRC_INIT: u16 = ";
+    let polynomial = b"const CRC_POLY: u16 = ";
+    while pos < source.len()
+        decreases source.len() - pos
+    {
+        let next = find(&source, b"\n", pos);
+        if next < pos || next > source.len() {
+            return false;
+        }
+        let n = if next > pos && source[next - 1] == 13 { next - 1 } else { next };
+        if n < pos || n > source.len() {
+            return false;
+        }
+        if starts(&source[pos..n], &init) {
+            if initial || init.len() > n - pos || !constant(&source[pos + init.len()..n], 0xffff) {
+                eprint_bytes(b"Rust CRC_INIT differs from the verified constant\n");
+                return false;
+            }
+            initial = true;
+        }
+        if starts(&source[pos..n], &polynomial) {
+            if poly
+                || polynomial.len() > n - pos
+                || !constant(&source[pos + polynomial.len()..n], 0x1021) {
+                eprint_bytes(b"Rust CRC_POLY differs from the verified constant\n");
+                return false;
+            }
+            poly = true;
+        }
+        if starts(&source[pos..n], b"fn crc16")
+            && (n - pos == 8 || (n - pos > 8 && !word(source[pos + 8]))) {
+            if begin != source.len() {
+                return false;
+            }
+            begin = pos;
+        }
+        if begin < pos && !found && source[pos] == 125 {
+            end = pos + 1;
+            found = true;
+        }
+        if next == source.len() {
+            break;
+        }
+        pos = next + 1;
+    }
+    if !initial || !poly || !found || begin >= end || end > source.len() {
+        eprint_bytes(b"missing checksum function or parameters\n");
+        return false;
+    }
+    match checksum_body(&source[begin..end]) {
+        None => {
+            eprint_bytes(b"Rust crc16 update differs from the verified recurrence\n");
+            false
+        },
+        Some(_) => {
+            print_str("Rust crc16 body and parameters match.");
+            println();
+            true
+        },
+    }
+}
+
+fn definitions(data: &[u8]) -> Option<()>
+    uses io, alloc
+{
+    let sha = hex(&data);
+    let mut tagged: Vec<u8> = vec_new();
+    push(&mut tagged, b"makoto.definitions.v1\x00")?;
+    push(&mut tagged, &data)?;
+    let ofuda = hex(&tagged);
+    print_str("{\"contract\": \"frame::checksum\", \"definitions_sha256\": \"");
+    print_bytes(&sha);
+    print_str("\", \"ofuda_definitions\": \"sha256:");
+    print_bytes(&ofuda);
+    print_str("\", \"theorem\": \"Norito.Crc64Contract.checksum_correct\"}");
+    println();
+    Some(())
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    let mut mode = [0u8; 16];
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut mode);
+    let p = os_arg(2, &mut path);
+    let mut empty = [0u8; 1];
+    let extra = os_arg(3, &mut empty);
+    if n <= 0 || p <= 0 || extra != -2 {
+        return 2;
+    }
+    let data = match read(&path[0..p as usize], 67108864) {
+        Ok(v) => v,
+        Err(_) => {
+            eprint_bytes(b"cannot read checksum input\n");
+            return 1;
+        },
+    };
+    if equal(&mode[0..n as usize], b"rust") {
+        let ok = rust(&data);
+        return if ok { 0 } else { 1 };
+    }
+    if equal(&mode[0..n as usize], b"definitions") {
+        match definitions(&data) {
+            Some(_) => {
+                return 0;
+            },
+            None => {
+                return 1;
+            },
+        }
+    }
+    2
+}

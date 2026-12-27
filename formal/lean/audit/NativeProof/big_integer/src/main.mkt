@@ -1,0 +1,320 @@
+mod report;
+use report::check;
+mod values;
+use values::value;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::fs::write_new;
+
+fn expand(text: &[u8]) -> bool
+    uses io
+{
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let a = find(&text, b"@{", i);
+        if a < i || a > text.len() {
+            return false;
+        }
+        print_bytes(&text[i..a]);
+        if a == text.len() {
+            return true;
+        }
+        if text.len() - a < 2 {
+            return false;
+        }
+        let b = find(&text, b"}", a + 2);
+        if b <= a + 2 || b >= text.len() {
+            return false;
+        }
+        let number = match value(&text[a + 2..b]) {
+            Some(n) => n,
+            None => {
+                return false;
+            },
+        };
+        print_bigint(number);
+        i = b + 1;
+    }
+    true
+}
+
+fn module_name(name: &[u8]) -> bool {
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if c != 95 && !(c >= 48 && c <= 57) && !(c >= 97 && c <= 122) {
+            return false;
+        }
+    }
+    name.len() > 0
+}
+
+fn save(path: &[u8], body: &[u8]) -> bool
+    uses fs
+{
+    let written = write_new(&path, &body);
+    match written {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn source(dir: &[u8], name: &[u8], suffix: &[u8], body: &[u8]) -> bool
+    uses alloc, fs
+{
+    let mut path: Vec<u8> = vec_new();
+    let a = append(&mut path, &dir);
+    let b = append(&mut path, &name);
+    let c = append(&mut path, &suffix);
+    let mut text: Vec<u8> = vec_new();
+    let d = append(&mut text, &body);
+    let e = append(&mut text, b"\n");
+    if !a || !b || !c || !d || !e {
+        return false;
+    }
+    save(&path, &text)
+}
+
+fn emit(names: &mut Vec<u8>, dir: &[u8], name: &[u8], specification: &[u8], body: &[u8]) -> bool
+    uses alloc, fs
+{
+    if !module_name(&name) || specification.len() == 0 || body.len() == 0 {
+        return false;
+    }
+    let one = source(&dir, &name, b".spec.mkt", &specification);
+    let two = source(&dir, &name, b".mkt", &body);
+    if !one || !two {
+        return false;
+    }
+    if names.len() > 0 {
+        let comma = append(&mut names, b", ");
+        if !comma {
+            return false;
+        }
+    }
+    let a = append(&mut names, b"\"");
+    let b = append(&mut names, &name);
+    let c = append(&mut names, b"\"");
+    a && b && c
+}
+
+// Edits deliberately change only the first occurrence. Search the contract
+// first, then the body, as the same literal can appear in both.
+fn edit(text: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let i = find(&text, &from, 0);
+    if i >= text.len() || from.len() > text.len() - i || equal(&from, &to) {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let a = append(&mut out, &text[0..i]);
+    let b = append(&mut out, &to);
+    let c = append(&mut out, &text[i + from.len()..text.len()]);
+    if !a || !b || !c {
+        return None;
+    }
+    Some(out)
+}
+
+fn variant(
+    names: &mut Vec<u8>,
+    name: &[u8],
+    k: usize,
+    specification: &[u8],
+    body: &[u8],
+    from: &[u8],
+    to: &[u8],
+) -> bool
+    uses alloc, fs
+{
+    let mut label: Vec<u8> = vec_new();
+    let a = append(&mut label, &name);
+    let b = append(&mut label, b"_f");
+    let c = append_decimal(&mut label, k as u64);
+    if !a || !b || !c || from.len() == 0 {
+        return false;
+    }
+    if find(&specification, &from, 0) < specification.len() {
+        let changed = match edit(&specification, &from, &to) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        return emit(&mut names, b"false/src/", &label, &changed, &body);
+    }
+    let changed = match edit(&body, &from, &to) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    emit(&mut names, b"false/src/", &label, &specification, &changed)
+}
+
+// A blank line terminates a case. Delimiters on their own lines leave
+// multiline function bodies and replacement fragments intact.
+fn write_case(data: &[u8], good: &mut Vec<u8>, bad: &mut Vec<u8>) -> Option<usize>
+    uses alloc, fs
+{
+    if data.len() <= 8 || !equal(&data[0..8], b"%module ") {
+        return None;
+    }
+    let a = find(&data, b"\n", 8);
+    let b = find(&data, b"\n%body\n", a);
+    let c = find(&data, b"\n%replace\n", b);
+    if a <= 8 || b <= a || b >= data.len() || c <= b || c > data.len() || c - b <= 7 {
+        return None;
+    }
+    let ok = emit(&mut good, b"true/src/", &data[8..a], &data[a + 1..b], &data[b + 7..c]);
+    if !ok {
+        return None;
+    }
+    let mut i = c;
+    let mut k = 0usize;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if data.len() - i <= 10 {
+            return None;
+        }
+        let p = find(&data, b"\n%with\n", i + 10);
+        let j = find(&data, b"\n%replace\n", i + 10);
+        if p <= i + 10 || j <= p || j > data.len() || j - p <= 7 || k == usize::MAX {
+            return None;
+        }
+        let changed = variant(
+            &mut bad,
+            &data[8..a],
+            k,
+            &data[a + 1..b],
+            &data[b + 7..c],
+            &data[i + 10..p],
+            &data[p + 7..j],
+        );
+        if !changed {
+            return None;
+        }
+        k += 1;
+        i = j;
+    }
+    Some(k)
+}
+
+fn manifest(path: &[u8], names: &[u8]) -> bool
+    uses alloc, fs
+{
+    let mut data: Vec<u8> = vec_new();
+    let a = append(
+        &mut data,
+        b"[package]\nname = \"corpus\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n[library]\nmodules = [",
+    );
+    let b = append(&mut data, &names);
+    let c = append(&mut data, b"]\n");
+    if !a || !b || !c {
+        return false;
+    }
+    save(&path, &data)
+}
+
+fn prepare(data: &[u8]) -> bool
+    uses alloc, fs
+{
+    let mut good: Vec<u8> = vec_new();
+    let mut bad: Vec<u8> = vec_new();
+    let mut n = 0usize;
+    let mut m = 0usize;
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        let j = find(&data, b"\n\n", i);
+        if j <= i || j >= data.len() || data.len() - j < 2 {
+            return false;
+        }
+        let count = write_case(&data[i..j], &mut good, &mut bad);
+        let k = match count {
+            Some(t) => t,
+            None => {
+                return false;
+            },
+        };
+        if n >= 88 || m > 109 || k > 109 - m {
+            return false;
+        }
+        n += 1;
+        m += k;
+        i = j + 2;
+    }
+    if n != 88 || m != 109 {
+        return false;
+    }
+    let one = manifest(b"true/Kamotsu.toml", &good);
+    let two = manifest(b"false/Kamotsu.toml", &bad);
+    one && two
+}
+
+fn main() -> u8
+    uses io, alloc, fs, env
+{
+    let mut mode = [0u8; 12];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 || n > 12 {
+        return 2;
+    }
+    if equal(&mode[0..n as usize], b"expand") {
+        let data = match read(b"cases.txt", 1048576) {
+            Ok(v) => v,
+            Err(_) => {
+                return 2;
+            },
+        };
+        let ok = expand(&data);
+        return if ok { 0 } else { 1 };
+    }
+    if equal(&mode[0..n as usize], b"prepare") {
+        let data = match read(b"expanded", 1048576) {
+            Ok(v) => v,
+            Err(_) => {
+                return 2;
+            },
+        };
+        let ok = prepare(&data);
+        return if ok { 0 } else { 1 };
+    }
+    if equal(&mode[0..n as usize], b"check") {
+        let tm = match read(b"true/Kamotsu.toml", 65536) {
+            Ok(v) => v,
+            Err(_) => {
+                return 2;
+            },
+        };
+        let fm = match read(b"false/Kamotsu.toml", 65536) {
+            Ok(v) => v,
+            Err(_) => {
+                return 2;
+            },
+        };
+        let tr = match read(b"true/report.json", 16777216) {
+            Ok(v) => v,
+            Err(_) => {
+                return 2;
+            },
+        };
+        let fr = match read(b"false/report.json", 16777216) {
+            Ok(v) => v,
+            Err(_) => {
+                return 2;
+            },
+        };
+        let good = check(&tm, &tr, true);
+        let bad = check(&fm, &fr, false);
+        return if good && bad { 0 } else { 1 };
+    }
+    2
+}

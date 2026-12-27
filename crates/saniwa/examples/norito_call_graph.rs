@@ -33,10 +33,11 @@ fn run(mode: &str, image: &Path, work: &Path, file: &Path) -> Result<(), String>
         Sha256::digest(fs::read(image).map_err(|e| e.to_string())?)
     );
     let lifter = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../formal/native/release/call_graph_goals.py");
+        .join("../../formal/native/release/call_graph.py");
     let output = Command::new("python3")
         .arg("-I")
         .arg(lifter)
+        .arg("--emit")
         .arg(image)
         .output()
         .map_err(|e| e.to_string())?;

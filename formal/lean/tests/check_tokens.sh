@@ -1,0 +1,112 @@
+#!/bin/sh
+# Apply the same native source checker to negative controls and all authored
+# inputs. Use a NUL-delimited inventory so file names are never shell syntax.
+set -eu
+tests=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$tests/build.sh"
+work=$(mktemp -d "${TMPDIR:-/tmp}/lean-tokens.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' INT TERM HUP
+build_driver tokens
+driver="$work/tokens/target/debug/lean_tokens"
+check() {
+    "$driver" "$tests/tokens/words.txt" "$tests/tokens/signatures.txt" "$@"
+}
+reject() {
+    if check "$1" "$2" > "$work/log" 2>&1; then
+        echo "Token policy accepted a negative control for $1" >&2
+        cat "$2" >&2
+        exit 1
+    fi
+    if ! grep -Eq 'forbidden token|expected all bodyless host observations' "$work/log"; then
+        cat "$work/log" >&2
+        exit 1
+    fi
+    if [ "$#" -eq 3 ] && [ "$(wc -l < "$work/log")" -ne "$3" ]; then
+        cat "$work/log" >&2
+        exit 1
+    fi
+}
+sample() {
+    printf '%s\n' "$@" | sed 's/k_//g' > "$work/sample"
+}
+p="$work/sample"
+audit=audit/NativeProof
+host=$audit/fixture.py
+sample 'theorem unfinished : False := k_sorry'
+for file in Makoto/Fixture.lean "$audit/Generated.lean" tests/Fixture.lean.in; do reject "$file" "$p" 1; done
+sample 'k_sorry k_axiom k_native_decide k_bv_decide k_unsafe k_partial k_implemented_by k_extern k_opaque'
+reject tests/Fixture.lean "$p" 9
+sample 'αk_sorry k_axiom９ 𐐀k_partial k_unsafe_name'
+check tests/Fixture.lean "$p"
+sample '∀k_axiom → k_sorry∧'
+reject tests/Fixture.lean "$p" 2
+args='args = ["rustc", "--k_extern", artifact]'
+sample "$args"
+check "$host" "$p"
+reject "$audit/subdir/fixture.py" "$p" 1
+sample "$args" 'lean = """' 'theorem unfinished : False := k_sorry' '"""'
+reject "$host" "$p" 1
+sample '# "--k_extern"' 'lean = """' '"--k_extern"' '"""' 'f"--k_extern"'
+reject "$host" "$p" 3
+sample 'lean = """' 'k_opaque hidden : Nat := 0' '"""'
+reject "$audit/countdown_projection.py" "$p" 1
+sample 'lean = "k_opaque" + " hidden : Nat := 0"'
+reject "$audit/countdown_projection.py" "$p" 1
+while IFS='|' read -r path reviewed; do
+    sample "    $reviewed"
+    check "$path" "$p"
+    reject "$audit/other.rs" "$p" 1
+    sample "    $reviewed // theorem unfinished : False := k_sorry"
+    reject "$path" "$p"
+done <<'END'
+audit/NativeProof/countdown_projection.rs|if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {
+audit/S1/raw_data.rs|f.k_partial().public();
+audit/S1/raw_observe.rs|f.k_partial();
+audit/NativeProof/interpreter_driver.sh|set -- "$@" --k_extern "$lib=$file"
+audit/NativeProof/probe.sh|rustc --edition=2021 -Dwarnings "$work/observe.rs" --k_extern "ukehi=$ukehi" \
+audit/NativeProof/countdown_projection.py|RUST_NODE = "k_opaque"
+audit/NativeProof/runner/src/prefix.mkt|if equal(&s[a..i], b"k_unsafe") {
+END
+
+v2=Makoto/V2.lean
+valid="$work/valid"
+{
+    printf 'namespace Makoto.V2\nend Makoto.V2\n'
+    sed 's/^k_//' "$tests/tokens/signatures.txt" | while IFS= read -r signature; do
+        printf '\n%s\n' "$signature"
+    done
+} > "$valid"
+check "$v2" "$valid"
+reject Makoto/Other.lean "$valid" 9
+for line in 4 6 8 10 12 14 16 18 20; do
+    sed "${line}d" "$valid" > "$p"
+    reject "$v2" "$p"
+    awk -v n="$line" '{print} NR==n {print "  := default"}' "$valid" > "$p"
+    reject "$v2" "$p"
+    sed "${line}s/List Int/List Nat/" "$valid" > "$p"
+    reject "$v2" "$p"
+done
+first=$(sed -n '4p' "$valid")
+second=$(sed -n '6p' "$valid")
+for edit in 's/Env.lookup/Env.read/' 's/→ Int$/→ Prop/' "4s|.*|$second|" '6s/^/-- /'; do
+    sed "$edit" "$valid" > "$p"
+    reject "$v2" "$p"
+done
+awk '{print} NR==4 {print "  := fun _ _ => 0"}' "$valid" > "$p"
+reject "$v2" "$p"
+for extra in '  := fun _ => []' "$second"; do
+    cat "$valid" > "$p"
+    echo "$extra" >> "$p"
+    reject "$v2" "$p"
+done
+awk -v sig="$second" 'NR==4 {print "/-- " sig " -/"} {print}' "$valid" > "$p"
+reject "$v2" "$p"
+printf 'def text := "%s"\n' "$first" > "$p"
+cat "$valid" >> "$p"
+reject "$v2" "$p"
+
+cd "$(dirname "$tests")"
+find . -type d \( -name .lake -o -name __pycache__ \) -prune -o \( -type f -o -type l \) -print0 > "$work/inputs"
+check scan "$work/inputs"
+echo 'Source token check passed'

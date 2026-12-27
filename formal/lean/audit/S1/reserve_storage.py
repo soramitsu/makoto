@@ -5,7 +5,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import check
-import heap_cases
+import production
+from check import AUDIT
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = "HeapReserve HeapStorage HeapLifetime".split()
@@ -36,7 +37,7 @@ def main():
     version = (check.LEAN / "lean-toolchain").read_text().strip().split(":v")[-1]
     if not subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"):
         raise SystemExit(f"expected Lean {version}")
-    check.inventory.check(True)
+    check.inventory(True, tool)
     # Use the qualified AxiomCheck name throughout, including the two
     # existing native reserve proofs. Importing both names would load
     # the same declaration twice into a single Lean environment.
@@ -47,8 +48,8 @@ def main():
         support.append(name)
     with TemporaryDirectory(prefix="s1-reserve-") as tmp:
         directory = Path(tmp)
-        check.prepare(directory, support, CORE + heap_cases.MODULES + BRIDGE, args.jobs)
-        heap_cases.standalone(directory, args.release, tool)
+        check.prepare(directory, support, CORE + AUDIT["heap_modules"] + BRIDGE, args.jobs)
+        production.standalone_heap(directory, args.release, tool)
         with (directory / "HeapCalls.lean").open("a", encoding="utf-8") as out:
             out.write((HERE / "ReserveSite.lean.inc").read_text(encoding="utf-8"))
         check.replay(directory, "HeapCalls")
@@ -56,7 +57,7 @@ def main():
             "HeapSequence", "HeapReadback", "HeapOwners", "HeapOwnersControls",
         ], 1)
         check.audit(directory, ["audit.NativeProof.AxiomCheck", "HeapOwnersControls"],
-                    heap_cases.NAMES + heap_cases.CONTROLS + CONCLUSIONS)
+                    AUDIT["heap_names"] + AUDIT["heap_controls"] + CONCLUSIONS)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,67 @@
+use std::bytes::equal;
+use std::binary64::add;
+use std::binary64::div;
+use std::binary64::from_u64;
+use std::float_parse::parse;
+
+const SIGN: u64 = 0x8000000000000000;
+const INFINITY: i128 = 0x7ff0000000000000;
+
+pub fn ordered(token: &[u8]) -> Option<i128> {
+    if token.len() == 0 {
+        return None;
+    }
+    if equal(&token, b"-inf") {
+        return Some(-INFINITY);
+    }
+    let raw = parse(&token)?;
+    if raw >= SIGN { Some(-((raw - SIGN) as i128)) } else { Some(raw as i128) }
+}
+
+pub fn milliseconds(us: u64) -> Option<i128> {
+    if us == 0 {
+        return Some(0i128);
+    }
+    let ms = div(from_u64(us), from_u64(1000))?;
+    Some(ms as i128)
+}
+
+fn bits(x: i128) -> Option<u64> {
+    if x <= -INFINITY || x >= INFINITY {
+        return None;
+    }
+    if x < 0 { Some(SIGN | ((-x) as u64)) } else { Some(x as u64) }
+}
+
+pub fn median(lo: i128, hi: i128, scale: u64) -> Option<i128> {
+    if scale != 1 && scale != 10 && scale != 100 {
+        return None;
+    }
+    if lo == -INFINITY {
+        return Some(lo);
+    }
+    let a = bits(lo)?;
+    let b = bits(hi)?;
+    let total = add(a, b)?;
+    let mean = div(total, 0x4000000000000000)?;
+    let magnitude = mean % SIGN;
+    let exp = (magnitude >> 52) as% u32;
+    if exp < 1015 {
+        return Some(0i128);
+    }
+    if exp > 1075 {
+        return None;
+    }
+    // Round the original binary64 value once at the requested decimal
+    // precision. Scaling a float first would lose some halfway cases.
+    let m = 4503599627370496u64 + magnitude % 4503599627370496u64;
+    let n = if scale == 100 { m * 100 } else if scale == 10 { m * 10 } else { m };
+    let d = 1u64 <<% (1075u32 - exp);
+    if d == 0 {
+        return None;
+    }
+    let q = n / d;
+    let r = n % d;
+    let rounded = if d > 1 && (r > d / 2 || (r == d / 2 && q % 2 == 1)) { q +% 1 } else { q };
+    if mean >= SIGN { Some(-(rounded as i128)) } else { Some(rounded as i128) }
+}

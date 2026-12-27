@@ -665,6 +665,7 @@ fn cancellation_of_a_parked_task_reports_the_native_error() {
 fn the_world_file_answers_time_rand_and_env() {
     let mut b = ProgramBuilder::new("world");
     let steady = host(&mut b, HostOp::SteadyMs);
+    let nanos = host(&mut b, HostOp::SteadyNs);
     let env = host(&mut b, HostOp::EnvGet);
     let random = host(&mut b, HostOp::Random);
     let arg = host(&mut b, HostOp::Arg);
@@ -672,7 +673,7 @@ fn the_world_file_answers_time_rand_and_env() {
     let pi = intrinsic_id(Intrinsic::PrintInt);
     let mut f = FnBuilder::new("main", "main", Ty::Unit);
     let i64t = int(IntTy::I64);
-    let rs: Vec<LocalId> = (0..7).map(|_| f.temp(i64t.clone())).collect();
+    let rs: Vec<LocalId> = (0..9).map(|_| f.temp(i64t.clone())).collect();
     let name = f.local("name", Ty::Array(Box::new(int(U8)), 1));
     let out = f.local_mut("out", Ty::Array(Box::new(int(U8)), 4));
     let (k, kc, x) = (f.temp(int(USIZE)), f.temp(int(USIZE)), f.temp(int(U8)));
@@ -686,6 +687,8 @@ fn the_world_file_answers_time_rand_and_env() {
         call(Some(rs[4]), arg, vec![Arg::Value(cint(2, USIZE)), Arg::Mut(pl(out))]),
         call(Some(rs[5]), arg, vec![Arg::Value(cint(0, USIZE)), Arg::Mut(pl(out))]),
         call(Some(rs[6]), random, vec![Arg::Mut(pl(out)), Arg::Value(cint(1, USIZE))]),
+        call(Some(rs[7]), nanos, vec![]),
+        call(Some(rs[8]), nanos, vec![]),
     ];
     for r in &rs {
         body.push(call(None, pi, vec![Arg::Value(copy(*r))]));
@@ -709,13 +712,13 @@ fn the_world_file_answers_time_rand_and_env() {
     };
     b.set_entry(main);
     let p = b.finish();
-    let world = World::from_json(r#"{"env":{"K":"value"},"args":["oversize","xy"],"steady_ms":[10,20],"random_hex":"ab"}"#).unwrap();
+    let world = World::from_json(r#"{"env":{"K":"value"},"args":["oversize","xy"],"steady_ms":[10,20,30,9223372036854775807],"random_hex":"ab"}"#).unwrap();
     let r = entry_run(&p, RunOptions { world, ..RunOptions::default() });
-    // The third `os_steady_ms` finds its sequence exhausted.
+    // Both clock units consume the same sequence, now exhausted.
     assert!(matches!(&r.outcome, Outcome::Inconclusive(m) if m.contains("steady_ms")), "{:?}", r.outcome);
     let enobufs = if cfg!(any(target_os = "linux", windows)) { 105 } else { 55 };
     // Arg 1 writes "xy". Missing and oversized arguments leave it intact. Random overwrites byte 0.
-    assert_eq!(output(&r), format!("10 20 5 2 -2 -{enobufs} 0 121"));
+    assert_eq!(output(&r), format!("10 20 5 2 -2 -{enobufs} 0 30000000 -34 121"));
     let err = Interpreter::unvalidated(&p).run_function(fs, &[], &[], &mut std::io::sink()).unwrap_err();
     assert!(err.to_string().contains("os_open requires checked native execution"), "{err}");
 }

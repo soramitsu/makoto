@@ -1,0 +1,77 @@
+/// Remove ASCII whitespace and // comments through the next newline or EOF.
+/// This is a textual projection, including inside quotes. Use a language
+/// lexer when whitespace in literals or token boundaries must be retained.
+pub fn compact(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => out.len() <= text.len(),
+        None => true,
+    };
+
+/// Trim leading and trailing ASCII whitespace and replace each internal
+/// run with one space. Slashes and non-ASCII bytes pass through unchanged.
+pub fn words(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => out.len() <= text.len(),
+        None => true,
+    };
+
+/// True when a nonempty fragment occurs exactly once, counting
+/// nonoverlapping matches from left to right.
+pub fn unique(text: &[u8], part: &[u8]) -> bool
+    ensures result ==> part.len() > 0 && part.len() <= text.len();
+
+/// Replace the single nonoverlapping occurrence of before. Return None
+/// for an empty, missing or repeated fragment, or allocation failure.
+pub fn replace_unique(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => before.len() > 0 && out.len() + before.len() == text.len() + after.len(),
+        None => true,
+    };
+
+example compact(b" x // comment\r\n y\t/ z") admits Some([120, 121, 47, 122]);
+example compact(b"// no newline") admits Some([]);
+example compact(b"  x") forbids Some([32, 32, 120, 32]);
+example words(b"  x  y\n  z ") admits Some([120, 32, 121, 32, 122]);
+example words(b"//") admits Some([47, 47]);
+example words(b"") forbids Some([32]);
+example unique(b"abc", b"bc") == true;
+example unique(b"aaa", b"aa") == true;
+example unique(b"abab", b"ab") == false;
+example unique(b"abc", b"") != true;
+example replace_unique(b"xy", b"x", b"12") admits Some([49, 50, 121]);
+example replace_unique(b"x", b"x", b"") admits Some([]);
+example replace_unique(b"abab", b"ab", b"c") admits None;
+example replace_unique(b"xy", b"x", b"12") forbids Some([49, 50]);
+
+/// Replace nonoverlapping matches from left to right, without searching
+/// the replacement. An empty pattern or allocation failure returns None.
+pub fn replace_all(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(_) => before.len() > 0,
+        None => true,
+    };
+
+example replace_all(b"aaa", b"aa", b"x") admits Some([120, 97]);
+example replace_all(b"ab", b"a", b"aa") admits Some([97, 97, 98]);
+example replace_all(b"aab", b"a", b"") admits Some([98]);
+example replace_all(b"", b"x", b"q") admits Some([]);
+example replace_all(b"a", b"", b"x") admits None;
+example replace_all(b"aa", b"", b"x") forbids Some([97, 97]);
+
+/// Copy the first section from the opening marker through the byte before
+/// the next closing marker. Return None if either marker is empty or absent.
+pub fn section(text: &[u8], first: &[u8], limit: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => first.len() > 0 && limit.len() > 0 && first.len() <= out.len() && out.len() < text.len(),
+        None => true,
+    };
+
+example section(b"]x[ab]cd]", b"[", b"]") admits Some([91, 97, 98]);
+example section(b"---", b"-", b"-") admits Some([45]);
+example section(b"abc", b"b", b"a") admits None;
+example section(b"ab", b"", b"b") forbids Some([97]);

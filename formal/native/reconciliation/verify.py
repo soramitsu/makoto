@@ -13,12 +13,11 @@ import sys
 import tempfile
 
 if __package__:
-    from . import arm, core_row, driver, execution, source, timing, wrapper
+    from . import arm, core_row, driver, source, timing, wrapper
 else:
     import arm
     import core_row
     import driver
-    import execution
     import source
     import timing
     import wrapper
@@ -173,7 +172,8 @@ def generate(image, output, controls):
     (output / "Linked.lean").write_text(code, encoding="utf-8")
     core, report["core_row"] = core_row.generate(image.parent / "package", controls)
     (output / "CoreRow.lean").write_text(core, encoding="utf-8")
-    machine, report["execution"] = execution.generate(raw)
+    entry, iteration, _ = arm.lift(raw)
+    machine, report["execution"] = arm.batch_module("image", raw, "Execution.lean.in", entry, iteration)
     (output / "Execution.lean").write_text(machine, encoding="utf-8")
     adapter = wrapper.lift(image)
     template = (HERE / "Wrapper.lean.in").read_text(encoding="utf-8")

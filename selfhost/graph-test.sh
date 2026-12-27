@@ -106,7 +106,7 @@ graph overflow-negation '2,1,1\n1,0,0,0,1,0,9223372036854775808\n0,0\n'
 graph word-overflow '1,1,1\n1,0,18446744073709551616,0\n0,1\n'
 graph leading-zero '01,1,1\n0,1\n0,0\n'
 graph too-wide '66,1,1\n0,1\n0,0\n'
-graph too-many-nodes '1,513,1\n'
+graph too-many-nodes '1,1025,1\n'
 graph too-many-roots '1,1,513\n'
 zeros=$(awk 'BEGIN {for(i=1;i<65;i++)printf ",0,0,0"}')
 graph widest '65,1,1\n0,1\n0,0\n' "65,1,1,0$zeros\n"
@@ -157,4 +157,136 @@ splits 7 > "$tmp/input"
 "$tmp/graph" < "$tmp/input" > "$tmp/actual"
 [ "$(wc -l < "$tmp/actual")" -eq 128 ]
 graph too-many-branches "$(splits 8)\n"
+
+# All node slots must be reachable. The newest atom fills the final
+# assignment stack slot after the constants. Flipping its truth leaves
+# a satisfiable branch and must fail the original arithmetic checker.
+at_limit=$(awk 'BEGIN {
+    print "1,1024,1"
+    for(i=0;i<1023;i++) print "0,1"
+    print "1,1,9,0"
+    print "1023,1"
+}')
+graph final-stack-slot "$at_limit\n" '1,1,9,0\n'
+direct final-stack-slot 0 '[[1]]' "$at_limit\n"
+direct final-stack-false 1 '[[1]]' "$(printf '%s' "$at_limit" | sed '$s/1023,1/1023,0/')\n"
+graph final-stack-bad-root "$(printf '%s' "$at_limit" | sed '$s/1023,1/1024,1/')\n"
+graph final-gate-self-reference "$(printf '%s' "$at_limit" | sed 's/^1,1,9,0$/2,1023/')\n"
+over=$(awk 'BEGIN {
+    print "1,1025,1"
+    for(i=0;i<1024;i++) print "0,1"
+    print "1,1,9,0"
+    print "1024,1"
+}')
+graph beyond-last-node "$over\n"
+direct beyond-last-node 1 '[[1]]' "$over\n"
+
+# The unchanged 512 roots assign 513 OR gates through one AND.
+# Both children remain unknown until the first queued split.
+queued=$(awk 'BEGIN {
+    print "1,516,512"
+    print "1,1,5,0"
+    print "1,1,8,0"
+    for(i=2;i<=514;i++) print "4,0,1"
+    print "3,2,3"
+    for(i=4;i<=515;i++) print i ",1"
+}')
+graph across-old-queue "$queued\n" '1,1,5,0\n1,0,4,0,1,8,0\n'
+direct across-old-queue 0 '[[1],[0,1]]' "$queued\n"
+direct swapped-weights 1 '[[1],[1,0]]' "$queued\n"
+graph too-many-root-records "$(printf '%s' "$queued" | sed '1s/,512$/,513/')\n515,1\n"
+
+# Compile a small adapter for both inputs to the direct graph reader.
+# Feed its results to the graph and direct binaries above.
+cat > "$tmp/main.mkt" <<'MKT'
+mod records;
+mod lower;
+mod statement;
+mod branches;
+mod witness;
+mod bundle;
+mod digest;
+mod files;
+use records::record_graph;
+use lower::statement_graph;
+use branches::read_graph_packet;
+
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    let mut g: Vec<u8> = vec_new();
+    let loaded = read_graph_packet(&mut s, 1048577);
+    if !loaded || s.len() == 0 { return 1; }
+    if s[0] == 123 {
+        let parsed = record_graph(&s, b"\"x\"", b"\"e\"", &mut g);
+        if !parsed { return 1; }
+    } else {
+        let lowered = statement_graph(&s, false, &mut g);
+        if !lowered { return 1; }
+    }
+    print_bytes(&g);
+    return 0;
+}
+MKT
+set -- records lower statement branches witness bundle digest files
+for module in records lower statement bundle digest files; do
+    cp "$here/tools/$module.mkt" "$tmp/"
+    if [ -f "$here/tools/$module.spec.mkt" ]; then cp "$here/tools/$module.spec.mkt" "$tmp/"; fi
+done
+"$here/input.sh" "$tmp" "$@" > "$tmp/generate.mkt"
+"$compiler" < "$tmp/generate.mkt" > "$tmp/generate.c"
+"${CC:-cc}" -std=c11 -O2 -Werror=return-type "$tmp/generate.c" -o "$tmp/generate"
+
+record() {
+    awk -v n="$1" -v roots="$2" 'BEGIN {
+        printf "{\"evidence\":\"e\",\"graph\":{\"columns\":[],\"nodes\":["
+        for(i=1;i<n;i++) printf "[\"constant\",true],"
+        printf "[\"atom\",[\"-9\"]]],\"roots\":["
+        for(i=0;i<roots;i++) printf "%s[%d,true]", (i==0?"":","), n-1
+        printf "]},\"id\":\"x\"}"
+    }'
+}
+refuse() {
+    rc=0
+    "$tmp/generate" < "$tmp/source" > "$tmp/g" || rc=$?
+    if [ "$rc" != 1 ] || [ -s "$tmp/g" ]; then echo "Graph input accepted for $1" >&2; exit 1; fi
+}
+record 1024 1 > "$tmp/source"
+"$tmp/generate" < "$tmp/source" > "$tmp/g"
+printf '%s\n' "$at_limit" > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/g"
+record 1025 1 > "$tmp/source"
+refuse record-node-count
+record 1 513 > "$tmp/source"
+refuse record-root-count
+
+# n distinct inequalities, their n negations, 2n-1 gates and a true
+# conclusion reach exactly 4n nodes. Exercise former internal sentinel
+# values 513 and 514 as valid formula IDs, then the new hard boundary.
+formula() {
+    awk -v n="$1" -v extra="$2" '
+    function tree(a, n, neg,  m) {
+        if(n == 1) return (neg ? "¬" : "") "(x0_x ≤ (" a " : Int))"
+        m = int(n/2)
+        return "(" tree(a,m,neg) " ∧ " tree(a+m,n-m,neg) ")"
+    }
+    BEGIN {
+        term = tree(0,n,0) " ∨ " tree(0,n,1)
+        if(extra == 1) term = "¬(" term ")"
+        if(extra == 2) term = "(" term ") ∧ (x0_x ≤ (" n " : Int))"
+        printf "∀ (x0_x : Int),\n  (h1 : %s) →\n  True", term
+    }'
+}
+lowered() {
+    formula "$1" "$2" > "$tmp/source"
+    "$tmp/generate" < "$tmp/source" > "$tmp/g"
+    [ "$(head -n 1 "$tmp/g")" = "2,$3,2" ]
+    graph "lowered-$3" "$(cat "$tmp/g")\n" '2,1,1,0,0,0,0\n'
+    direct "lowered-$3" 0 '[[1]]' "$(cat "$tmp/g")\n"
+}
+lowered 128 0 512
+lowered 128 1 513
+lowered 128 2 514
+lowered 256 0 1024
+formula 256 1 > "$tmp/source"
+refuse lowerer-node-count
 echo 'Direct graph expansion and replay checks passed'

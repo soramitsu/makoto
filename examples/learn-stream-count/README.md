@@ -15,7 +15,7 @@ is odd, so the [contract](src/tree.spec.mkt) rules out a two-row answer.
 
 ## Fit and check
 
-Run from the repository root with Clang and the Makoto 0.2 toolchain.
+Run from the repository root with Clang, `jq` and the Makoto 0.2 toolchain.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -49,11 +49,11 @@ see [the two-channel tree model](../learn-stream-tree/README.md).
 ## Native benchmark
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/count.json"
 ```
 
-The [driver](benchmark.py) compares both functions with independently
+The [driver](benchmark.sh) compares both functions with independently
 calculated readings, including a 262,144-node chain generating 524,289
 rows on a 64 KiB worker stack. It also tests a long chain where only the
 deepest node contributes. It records 16 paired timings per workload

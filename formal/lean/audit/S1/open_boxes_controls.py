@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-import linear_cases
+import production
 import loan_counter as pinned
 import open_boxes_release as releases
 
@@ -17,7 +17,8 @@ def negative(compiler, archive):
         tool = pinned.freeze(compiler, base / "kamotsu", pinned.COMPILER)
         env = dict(os.environ, PATH=str(base / "empty"), ELAN_HOME=str(base / "absent"),
                    KAMOTSU_EVIDENCE_CACHE="off", KAMOTSU_JOBS="1")
-        for case, _, _, edits in linear_cases.CASES:
+        linear = production.flow_fixture("Linear")
+        for case, _, _, edits in linear["cases"]:
             work = base / case
             folder = archive / case.lower()
             root = work / "target/release"
@@ -31,10 +32,11 @@ def negative(compiler, archive):
                 shutil.copyfile(folder / name, root / name)
             shutil.copytree(folder / "arith.evidence", root / "arith.evidence")
             src = (folder / "main.mkt").read_bytes()
-            mutations = [(old, new, goal) for _, old, new, _, _, goal, _ in edits]
+            mutations = [(old.encode(), new.encode(), goal) for _, old, new, _, _, goal, _ in edits]
             rejected = pinned.controls(work, tool, src, work, env, mutations)
-            for old, new, code in linear_cases.INVALID[case]:
-                linear_cases.loan_matrix.check_source(tool, linear_cases.changed(src, old, new), code)
+            for old, new, code in linear["invalid"][case]:
+                changed = production.render_edit(base, None, src, old, new)
+                production.check_source(tool, changed, code)
                 rejected.append(code)
             print(case, *rejected, flush=True)
         pinned.require(pinned.digest(tool.read_bytes()) == pinned.COMPILER, "changed verifier")

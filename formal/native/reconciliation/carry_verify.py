@@ -8,14 +8,13 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import arm, carry_arm, carry_core, carry_run, core_row, execution, source, verify
+    from . import arm, carry_arm, carry_core, carry_run, core_row, source, verify
 else:
     import arm
     import carry_arm
     import carry_core
     import carry_run
     import core_row
-    import execution
     import source
     import verify
 
@@ -39,14 +38,10 @@ def generate(raw, package, base, output, controls):
     code = (HERE / "CarryLinked.lean.in").read_text(encoding="utf-8")
     code = code.replace("@ENTRY@", entry).replace("@ITERATION@", iteration)
     (output / "CarryLinked.lean").write_text(code, encoding="utf-8")
-    code, report["execution"] = execution.serialize(raw, entry, iteration, "CarryExecution.lean.in")
+    code, report["execution"] = arm.batch_module("image", raw, "CarryExecution.lean.in", entry, iteration)
     (output / "CarryExecution.lean").write_text(code, encoding="utf-8")
     if controls:
-        if __package__:
-            from . import carry_arm_tests
-        else:
-            import carry_arm_tests
-        tests, report["controls"] = carry_arm_tests.module(raw)
+        tests, report["controls"] = arm.batch_module("carry", raw, "CarryControls.lean.in")
         (output / "CarryControls.lean").write_text(tests, encoding="utf-8")
         modules.append("CarryControls")
     report["source"] = verify.inventory(output)

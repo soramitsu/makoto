@@ -12,11 +12,10 @@ from flow import PIN
 from macho import Image, require
 from norito import digest, sha, write_json
 from release.acyclic_progress import compile_module
-from release.composition_source import bind_source
+from release.composition_source import bind_source, signed_clauses
 from release.module_identity import check_archive, objects, stale_archive_control
 from release.string_results import archived, replay_assertion
 from release.tagged_rows import lifted
-from release.tagged_signed import declarations
 
 
 def source_controls(core):
@@ -43,7 +42,7 @@ def source_controls(core):
         else:
             rhs, = (t['If'][2] for t in some if 'If' in t and t['If'][2]['kind']=={'Int':'0'})
             rhs['kind']={'Int':'1'}
-    changed_source = declarations(changed).replace('TaggedSigned','TaggedMutated')
+    changed_source = signed_clauses(changed, 'tagged').replace('TaggedSigned','TaggedMutated')
     return 'import TaggedSigned\n'+changed_source+'''
 namespace Norito.Release.TaggedControl
 open MakotoPkg.m_payload Makoto.Seq
@@ -119,7 +118,7 @@ def run(public_file, span_file, string_file, stage):
     modules={}
     def compile(name,source_text):
         modules[name] = compile_module(stage,name,source_text,paths)
-    compile('TaggedSigned',declarations(core))
+    compile('TaggedSigned',signed_clauses(core, 'tagged'))
     compile('TaggedRows',(HERE/'tagged_rows.lean.inc').read_text().replace('READ_ROWS',str(read)).replace('WRITE_ROWS',str(write)))
     for module,file in [('TaggedReader','tagged_reader'),('TaggedWriter','tagged_writer'),
                         ('TaggedReadBytes','tagged_read_bytes'),('TaggedWriteBytes','tagged_write_bytes')]:

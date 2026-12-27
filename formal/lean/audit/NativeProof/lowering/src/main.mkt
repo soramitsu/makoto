@@ -1,0 +1,464 @@
+// Each rule names one reviewed Rust decision and its counterfactual.
+// Normalize only those decisions, then check the entire surrounding text
+// against its reviewed digest before publishing the Lean definitions.
+mod interval;
+mod limits;
+mod projection;
+use projection::project;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::decode;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::source_text::unique;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let mut buf = [0u8; 4096];
+    let n = os_arg(i, &mut buf);
+    if n <= 0 {
+        return None;
+    }
+    match read(&buf[0..n as usize], 16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn string(s: &[u8], object: usize, key: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let p = field(&s, object, &key);
+    let stop = end(&s, p);
+    if stop <= p || stop > s.len() {
+        return None;
+    }
+    let data = decode(&s[p..stop])?;
+    if data.len() == 0 || find(&data, b"\x00", 0) < data.len() {
+        return None;
+    }
+    Some(data)
+}
+
+fn count(s: &[u8], array: usize) -> Option<usize> {
+    if array >= s.len() || s[array] != 91 {
+        return None;
+    }
+    for i in 0usize..129 {
+        if item(&s, array, i) == s.len() {
+            if i == 0 {
+                return None;
+            }
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn mutate(s: &[u8], rule: usize, text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let before = string(&s, rule, b"original")?;
+    if is_value(&s, field(&s, rule, b"changed"), b"\"\"") {
+        return replace_unique(&text, &before, b"");
+    }
+    let after = string(&s, rule, b"changed")?;
+    replace_unique(&text, &before, &after)
+}
+
+fn extract(s: &[u8], span: usize, text: &[u8], out: &mut Vec<u8>) -> Option<bool>
+    uses alloc
+{
+    if is_value(&s, field(&s, span, b"file"), b"true") {
+        let ok = append(&mut out, &text);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    if field(&s, span, b"line") < s.len() {
+        let line = string(&s, span, b"line")?;
+        let pos = find(&text, &line, 0);
+        if pos >= text.len() || line.len() > text.len() - pos {
+            return None;
+        }
+        let a = append(&mut out, &text[pos..pos + line.len()]);
+        let b = append(&mut out, b"\n");
+        if !a || !b {
+            return None;
+        }
+        return Some(true);
+    }
+    if field(&s, span, b"prefix") < s.len() {
+        let marker = string(&s, span, b"prefix")?;
+        let b = find(&text, &marker, 0);
+        if b == 0 || b >= text.len() {
+            return None;
+        }
+        let ok = append(&mut out, &text[0..b]);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    if field(&s, span, b"suffix") < s.len() {
+        let marker = string(&s, span, b"suffix")?;
+        let a = find(&text, &marker, 0);
+        if a >= text.len() {
+            return None;
+        }
+        let ok = append(&mut out, &text[a..text.len()]);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    let start = string(&s, span, b"start")?;
+    if is_value(&s, field(&s, span, b"unique"), b"true") && !unique(&text, &start) {
+        return None;
+    }
+    let stop = string(&s, span, b"stop")?;
+    let mut at = 0usize;
+    if field(&s, span, b"after") < s.len() {
+        let anchor = string(&s, span, b"after")?;
+        at = find(&text, &anchor, 0);
+        if at >= text.len() {
+            return None;
+        }
+    }
+    let a = find(&text, &start, at);
+    let b = find(&text, &stop, a);
+    if a >= b || b >= text.len() {
+        return None;
+    }
+    let mut first = a;
+    let mut last = b;
+    if is_value(&s, field(&s, span, b"include_stop"), b"true") {
+        if stop.len() > text.len() - last {
+            return None;
+        }
+        last += stop.len();
+    }
+    if is_value(&s, field(&s, span, b"skip_start"), b"true") {
+        if start.len() > text.len() - first {
+            return None;
+        }
+        first += start.len();
+    }
+    if first >= last || last > text.len() {
+        return None;
+    }
+    let ok = append(&mut out, &text[first..last]);
+    if !ok {
+        return None;
+    }
+    Some(true)
+}
+
+// Keep separately pinned regions apart with NUL, which is forbidden in
+// both the source files and the substitutions. Ranges within a single
+// region are concatenated in the order of the original extraction.
+fn selection(s: &[u8], regions: usize, first: &[u8], second: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut body: Vec<u8> = vec_new();
+    let n = count(&s, regions)?;
+    for i in 0usize..n {
+        let group = item(&s, regions, i);
+        let ranges = field(&s, group, b"ranges");
+        let m = count(&s, ranges)?;
+        for j in 0usize..m {
+            if j > 0 && is_value(&s, field(&s, 0, b"lines"), b"true") {
+                let newline = append(&mut body, b"\n");
+                if !newline {
+                    return None;
+                }
+            }
+            let span = item(&s, ranges, j);
+            if is_value(&s, field(&s, span, b"second"), b"true") {
+                let ok = extract(&s, span, &second, &mut body);
+                ok?;
+            } else {
+                let ok = extract(&s, span, &first, &mut body);
+                ok?;
+            }
+        }
+        let saved = append(&mut body, b"\x00");
+        if !saved {
+            return None;
+        }
+    }
+    Some(body)
+}
+
+fn pinned(s: &[u8], regions: usize, body: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let n = count(&s, regions)?;
+    let mut p = 0usize;
+    for i in 0usize..n {
+        let wanted = string(&s, item(&s, regions, i), b"sha256")?;
+        let stop = find(&body, b"\x00", p);
+        if stop <= p || stop >= body.len() {
+            return None;
+        }
+        let actual = hex(&body[p..stop]);
+        if !equal(&actual, &wanted) {
+            return None;
+        }
+        p = stop + 1;
+    }
+    if p != body.len() {
+        return None;
+    }
+    Some(true)
+}
+
+fn identifier(text: &[u8]) -> bool {
+    if text.len() == 0 {
+        return false;
+    }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && !(i != 0 && c >= 48 && c <= 57) {
+            return false;
+        }
+    }
+    true
+}
+
+fn render(s: &[u8], rules: usize, n: usize, flags: &[bool; 128]) -> Option<bool>
+    uses alloc, io
+{
+    let comment = string(&s, 0, b"comment")?;
+    let model = string(&s, 0, b"model")?;
+    let gap = is_value(&s, field(&s, 0, b"spacing"), b"true");
+    if n > 128 || !identifier(&model) {
+        return None;
+    }
+    for j in 0usize..comment.len() {
+        if j >= comment.len() || comment[j] < 32 || comment[j] > 126 {
+            return None;
+        }
+    }
+    print_str("-- ");
+    print_bytes(&comment);
+    print_str("\nnamespace NativeProof.");
+    print_bytes(&model);
+    print_str("\n");
+    if gap {
+        print_str("\n");
+    }
+    for i in 0usize..n {
+        let flag = string(&s, item(&s, rules, i), b"flag")?;
+        if !identifier(&flag) {
+            return None;
+        }
+        print_str("def ");
+        print_bytes(&flag);
+        if is_value(&s, field(&s, item(&s, rules, i), b"list"), b"true") {
+            print_str(" (xs : List α) := xs");
+            if !flags[i] {
+                print_str(".take 1");
+            }
+            println();
+        } else if flags[i] {
+            print_str(" : Bool := true\n");
+        } else {
+            print_str(" : Bool := false\n");
+        }
+    }
+    if gap {
+        print_str("\n");
+    }
+    print_str("end NativeProof.");
+    print_bytes(&model);
+    print_str("\n");
+    Some(true)
+}
+
+fn source(s: &[u8], regions: usize, first: &[u8], second: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut body: Vec<u8> = vec_new();
+    if regions < s.len() {
+        let selected = selection(&s, regions, &first, &second)?;
+        let n = selected.len();
+        if n == 0 {
+            return None;
+        }
+        let width = if is_value(&s, field(&s, 0, b"pinned"), b"true") { n } else { n - 1 };
+        let ok = append(&mut body, &selected[0..width]);
+        if !ok {
+            return None;
+        }
+    } else {
+        let ok = append(&mut body, &first);
+        if !ok {
+            return None;
+        }
+    }
+    Some(body)
+}
+
+fn run() -> Option<bool>
+    uses env, fs, io, alloc
+{
+    let description = input(1)?;
+    let s = compact(&description)?;
+    let rules = field(&s, 0, b"rules");
+    let n = count(&s, rules)?;
+    let regions = field(&s, 0, b"regions");
+    let mut first = input(2)?;
+    let second = input(3)?;
+    if find(&first, b"\x00", 0) != first.len() || find(&second, b"\x00", 0) != second.len() {
+        return None;
+    }
+    let mut action = [0u8; 16];
+    let size = os_arg(4, &mut action);
+    if size > 0 && equal(&action[0..size as usize], b"--count") {
+        print_uint(n as u64);
+        return Some(true);
+    }
+    if size > 0 && equal(&action[0..size as usize], b"--refusals") {
+        if is_value(&s, field(&s, 0, b"core_types"), b"true") {
+            let template = input(5)?;
+            let mut baseline: Vec<u8> = vec_new();
+            let valid = project(&s, &first, &template, &mut baseline);
+            valid?;
+            let extra = field(&s, 0, b"refusals");
+            let m = count(&s, extra)?;
+            for i in 0usize..m {
+                let control = item(&s, extra, i);
+                let changed = mutate(&s, control, &first)?;
+                let mut ignored: Vec<u8> = vec_new();
+                let tested = project(&s, &changed, &template, &mut ignored);
+                match tested {
+                    Some(_) => {
+                        return None;
+                    },
+                    None => {},
+                };
+                let before = string(&s, control, b"original")?;
+                let after = string(&s, control, b"changed")?;
+                print_str("Type dispatch mutation refused: ");
+                print_bytes(&before);
+                print_str(" -> ");
+                print_bytes(&after);
+                println();
+            }
+            return Some(true);
+        }
+        let source = selection(&s, regions, &first, &second)?;
+        pinned(&s, regions, &source)?;
+        let extra = field(&s, 0, b"refusals");
+        let m = count(&s, extra)?;
+        for i in 0usize..m {
+            let test = mutate(&s, item(&s, extra, i), &source)?;
+            match pinned(&s, regions, &test) {
+                Some(_) => {
+                    return None;
+                },
+                None => {},
+            }
+        }
+        if m > 128 || n > 128 {
+            return None;
+        }
+        if is_value(&s, field(&s, 0, b"routing"), b"true") {
+            print_str("Rejected ");
+            print_uint(m as u64);
+            print_str(" changes to item collection and model dispatch.");
+            println();
+            return Some(true);
+        }
+        if is_value(&s, field(&s, 0, b"quiet"), b"true") {
+            return Some(true);
+        }
+        print_uint((n + m) as u64);
+        print_str(" Rust rule mutations distinguished\n");
+        return Some(true);
+    }
+    if size > 0 && equal(&action[0..size as usize], b"--probe") {
+        let block = source(&s, regions, &first, &second)?;
+        let combined = replace_unique(&second, b"/* PRODUCTION FUNCTION */", &block)?;
+        print_bytes(&combined);
+        return Some(true);
+    }
+    let k = argument(4, 128)? as usize;
+    if k > n || n > 128 {
+        return None;
+    }
+    let whole = is_value(&s, field(&s, 0, b"whole_source"), b"true");
+    if whole && k != 0 {
+        first = mutate(&s, item(&s, rules, k - 1), &first)?;
+    }
+    if field(&s, 0, b"patterns") < s.len() {
+        let mut code = source(&s, regions, &first, &second)?;
+        if !whole && k != 0 {
+            code = mutate(&s, item(&s, rules, k - 1), &code)?;
+        }
+        let template = input(5)?;
+        let mut model: Vec<u8> = vec_new();
+        let emitted = project(&s, &code, &template, &mut model);
+        let shape = emitted?;
+        if is_value(&s, field(&s, 0, b"pinned"), b"true") {
+            pinned(&s, regions, &shape)?;
+        }
+        print_bytes(&model);
+        return Some(true);
+    }
+    let mut body = selection(&s, regions, &first, &second)?;
+    if !whole && k != 0 {
+        body = mutate(&s, item(&s, rules, k - 1), &body)?;
+    }
+    // Two independent controls can target the same Rust statement. In
+    // that case, resolve all edits before checking original multiplicity.
+    let shared = is_value(&s, field(&s, 0, b"shared_sites"), b"true");
+    let mut flags = [true; 128];
+    for i in 0usize..n {
+        let rule = item(&s, rules, i);
+        let before = string(&s, rule, b"original")?;
+        let after = string(&s, rule, b"changed")?;
+        if find(&body, &after, 0) < body.len() {
+            if !shared && find(&body, &before, 0) < body.len() {
+                return None;
+            }
+            body = replace_unique(&body, &after, &before)?;
+            flags[i] = false;
+        } else if !shared && !unique(&body, &before) {
+            return None;
+        }
+    }
+    pinned(&s, regions, &body)?;
+    if shared {
+        for i in 0usize..n {
+            let original = string(&s, item(&s, rules, i), b"original")?;
+            if !unique(&body, &original) {
+                return None;
+            }
+        }
+    }
+    render(&s, rules, n, &flags)
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    match run() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"unrecognized lowering decision or changed source region\n");
+            1
+        },
+    }
+}

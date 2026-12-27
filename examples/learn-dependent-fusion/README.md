@@ -13,7 +13,7 @@ For `x = [3]` and `y = [5]`, the writer computes 8. The reader computes
 
 ## Compare the implementations
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -52,7 +52,7 @@ storage. See the [proof rules](../../docs/learn.md#check-all-well-typed-inputs).
 measure_fusion() {
     report="$1"
     shift
-    python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+    sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
         --makotoc "$tools/makotoc" --report "$out/$report.json" "$@"
 }
 measure_fusion nested
@@ -61,9 +61,9 @@ measure_fusion nested-fail --failures
 measure_fusion flat-fail --flat --failures
 ```
 
-Each [benchmark](benchmark.py) replays a fresh comparison, runs the
+Each [benchmark](benchmark.sh) replays a fresh comparison, runs the
 native examples and checks all 65,536 single-byte pairs per allocation
-schedule against a direct Python sum. Eight timing workloads cover
+schedule against a direct Makoto sum. Eight timing workloads cover
 empty inputs through the maximum scratch length. Each has 16 randomized
 timing pairs. A split-to-joined ratio above one favors fusion.
 
@@ -74,3 +74,5 @@ timing pairs. A split-to-joined ratio above one favors fusion.
   still need the first reservation. The driver times success and forced
   failure separately. The checker must account for two redundant
   reservations on the split side and one on the joined side.
+  The [shared timer](../learn-sequence-graph/bench/README.md) records
+  `clock_batches` when it groups short failed batches in one measurement.

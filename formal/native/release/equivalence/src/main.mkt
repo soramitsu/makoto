@@ -1,0 +1,450 @@
+// Verify one proof transfer over a private, fixed set of staged inputs.
+// The decoder supplies deterministic descriptions of loaded images, never
+// a verdict on their equivalence. Compare those and the file bytes here.
+mod image;
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::sha256::hex;
+
+fn input(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    match read(&path, 67108864) {
+        Ok(data) => data,
+        Err(_) => vec_new(),
+    }
+}
+
+fn document(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    let raw = input(&path);
+    match compact(&raw) {
+        Some(data) => data,
+        None => vec_new(),
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() > 0 && equal(&a, &b)
+}
+
+fn number(data: &[u8], p: usize) -> usize {
+    let stop = end(&data, p);
+    if p >= stop || stop > data.len() {
+        return usize::MAX;
+    }
+    match parse_u64(&data[p..stop]) {
+        Some(n) => n as usize,
+        None => usize::MAX,
+    }
+}
+
+fn value(data: &[u8], key: &[u8]) -> usize {
+    number(&data, field(&data, 0, &key))
+}
+
+fn matches(data: &[u8], p: usize, digest: &[u8]) -> bool {
+    let stop = end(&data, p);
+    if p >= stop || stop > data.len() || stop - p != 66 || data[p] != 34 || data[stop - 1] != 34 {
+        return false;
+    }
+    same(&data[p + 1..stop - 1], &digest)
+}
+
+fn image_matches(data: &[u8], p: usize, digest: &[u8]) -> bool {
+    matches(&data, field(&data, p, b"image_sha256"), &digest)
+}
+
+fn verified_report() -> Vec<u8>
+    uses fs, alloc
+{
+    let data = input(b"prior");
+    let expected = input(b"expected");
+    let digest = hex(&data);
+    if !same(&expected, &digest) {
+        return vec_new();
+    }
+    match compact(&data) {
+        Some(json) => json,
+        None => vec_new(),
+    }
+}
+
+// Only a sibling directory name may be used to locate the reference
+// executable. Verify the caller's independently supplied digest first.
+fn archive() -> bool
+    uses io, alloc, fs
+{
+    let prior = verified_report();
+    let start = field(&prior, 0, b"proof_directory");
+    let stop = end(&prior, start);
+    if stop <= start || stop > prior.len() || stop - start < 3 || prior[start] != 34 {
+        return false;
+    }
+    for i in start + 1..stop - 1 invariant stop <= prior.len() {
+        let c = prior[i];
+        if !((65 <= c && c <= 90) || (97 <= c && c <= 122) || (48 <= c && c <= 57)
+            || c == 45 || c == 95 || (c == 46 && i != start + 1)) {
+            return false;
+        }
+    }
+    print_bytes(&prior[start + 1..stop - 1]);
+    println();
+    true
+}
+
+fn linked(data: &[u8], model: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let offset = value(&model, b"link_offset");
+    let size = value(&model, b"link_size");
+    if offset == usize::MAX || size == usize::MAX {
+        return vec_new();
+    }
+    image::normalized(&data, offset, size)
+}
+
+// Return a distinct reason for each control. A malformed image must not
+// pass a test that expects a specific byte or loader discrepancy.
+fn compare(reference: &[u8], candidate: &[u8], original_model: &[u8], model: &[u8]) -> u8
+    uses alloc
+{
+    let bytes = linked(&candidate, &model);
+    if reference.len() == 0 || bytes.len() == 0 {
+        return 3;
+    }
+    if !same(&reference, &bytes) {
+        return 1;
+    }
+    if !same(&original_model, &model) {
+        return 2;
+    }
+    0
+}
+
+fn byte_control(reference: &[u8], raw: &[u8], model: &[u8], address: usize) -> bool
+    uses alloc
+{
+    let base = value(&model, b"text_address");
+    let file = value(&model, b"text_offset");
+    if address < base || file >= raw.len() || address - base >= raw.len() - file {
+        return false;
+    }
+    let pos = file + (address - base);
+    let mut changed: Vec<u8> = vec_new();
+    let ok = append(&mut changed, &raw);
+    if !ok || pos >= changed.len() {
+        return false;
+    }
+    changed[pos] = changed[pos] ^ 1;
+    compare(&reference, &changed, &model, &model) == 1
+}
+
+fn binding_control(reference: &[u8], raw: &[u8], model: &[u8]) -> bool
+    uses alloc
+{
+    // The decoder emits sorted [address,symbol,ordinal,addend] tuples.
+    let start = field(&model, 0, b"bindings");
+    let stop = end(&model, start);
+    if start >= stop || stop > model.len() {
+        return false;
+    }
+    let needle = b",\"_bzero\",1,0]";
+    let p = find(&model, &needle, start);
+    if p >= stop || needle.len() > stop - p {
+        return false;
+    }
+    let next = p + needle.len();
+    if find(&model, &needle, next) < stop {
+        return false;
+    }
+    let mut changed: Vec<u8> = vec_new();
+    let first = append(&mut changed, &model[0..p]);
+    let middle = append(&mut changed, b",\"_memcpy\",1,0]");
+    let last = append(&mut changed, &model[next..model.len()]);
+    if !first || !middle || !last {
+        return false;
+    }
+    compare(&reference, &raw, &model, &changed) == 2
+}
+
+fn controls(reference: &[u8], raw: &[u8], model: &[u8]) -> bool
+    uses alloc
+{
+    let entries = field(&model, 0, b"entries");
+    let encoder = field(&model, entries, b"_makoto_encode_prepared");
+    let addr = number(&model, item(&model, encoder, 0));
+    let table = value(&model, b"crc_table");
+    byte_control(&reference, &raw, &model, addr)
+        && byte_control(&reference, &raw, &model, table)
+        && binding_control(&reference, &raw, &model)
+}
+
+fn count(model: &[u8], key: &[u8], backed_only: bool) -> usize {
+    let array = field(&model, 0, &key);
+    let stop = end(&model, array);
+    if array >= stop || stop > model.len() || model[array] != 91 {
+        return 0;
+    }
+    let mut i = array + 1;
+    let mut n = 0usize;
+    while i < stop - 1
+        invariant n <= i
+        decreases stop - i
+    {
+        if !backed_only || is_value(&model, field(&model, i, b"backed"), b"true") {
+            n += 1;
+        }
+        let next = end(&model, i);
+        if next <= i || next >= stop {
+            return 0;
+        }
+        i = next + 1;
+    }
+    n
+}
+
+fn differences(a: &[u8], b: &[u8]) -> usize {
+    if a.len() != b.len() {
+        return usize::MAX;
+    }
+    let mut n = 0usize;
+    for i in 0usize..a.len()
+        invariant n <= i
+    {
+        if a[i] != b[i] {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn claims(prior: &[u8], digest: &[u8]) -> bool
+    uses fs, alloc
+{
+    let core = input(b"prior.library");
+    let expected = hex(&core);
+    core.len() > 0 && matches(&prior, field(&prior, 0, b"core_json_sha256"), &expected)
+        && image_matches(&prior, field(&prior, 0, b"preflight"), &digest)
+        && image_matches(&prior, field(&prior, 0, b"crc64"), &digest)
+        && image_matches(&prior, field(&prior, 0, b"crc64_progress"), &digest)
+        && image_matches(&prior, field(&prior, 0, b"complete_frame"), &digest)
+        && image_matches(&prior, field(&prior, 0, b"completion"), &digest)
+}
+
+fn same_value(data: &[u8], a: usize, b: usize) -> bool {
+    let stop = end(&data, a);
+    if a >= stop || stop > data.len() {
+        return false;
+    }
+    is_value(&data, b, &data[a..stop])
+}
+
+fn log_identified(data: &[u8], p: usize, key: &[u8], path: &[u8]) -> bool
+    uses fs, alloc
+{
+    let log = input(&path);
+    let digest = hex(&log);
+    log.len() > 0 && matches(&data, field(&data, p, &key), &digest)
+}
+
+fn build_log(data: &[u8], entry: usize, report: usize) -> bool
+    uses fs, alloc
+{
+    let source = field(&data, entry, b"log");
+    if is_value(&data, source, b"\"standard.log\"") {
+        return log_identified(&data, report, b"build_log_sha256", b"standard.log");
+    }
+    if is_value(&data, source, b"\"short.log\"") {
+        return log_identified(&data, report, b"build_log_sha256", b"short.log");
+    }
+    if is_value(&data, source, b"\"build.log\"") {
+        return log_identified(&data, report, b"build_log_sha256", b"build.log");
+    }
+    false
+}
+
+fn preflight(builds: &[u8], digest: &[u8]) -> bool
+    uses fs, alloc
+{
+    let old_goal = input(b"prior.library.goal");
+    let new_goal = input(b"library.goal");
+    let old_info = input(b"prior.library.info");
+    let new_info = input(b"library.info");
+    if !same(&old_goal, &new_goal) || !same(&old_info, &new_info) {
+        return false;
+    }
+    let goal = hex(&new_goal);
+    let first = item(&builds, 0, 0);
+    if first >= builds.len() || item(&builds, 0, 3) < builds.len() {
+        return false;
+    }
+    let rust = field(&builds, first, b"rust");
+    for i in 0usize..3usize {
+        let entry = item(&builds, 0, i);
+        if entry == builds.len() {
+            break;
+        }
+        let program = field(&builds, entry, b"program");
+        if !image_matches(&builds, program, &digest)
+            || !matches(&builds, field(&builds, program, b"preflight_proposition_sha256"), &goal)
+            || !build_log(&builds, entry, program) {
+            return false;
+        }
+        let other = field(&builds, entry, b"rust");
+        if rust != other && !same_value(&builds, rust, other) {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit(data: &[u8], object: usize, key: &[u8]) -> bool
+    uses io
+{
+    let p = field(&data, object, &key);
+    let stop = end(&data, p);
+    if p >= stop || stop > data.len() {
+        return false;
+    }
+    print_bytes(&data[p..stop]);
+    true
+}
+
+fn properties(prior: &[u8]) -> bool
+    uses io
+{
+    let frame = field(&prior, 0, b"complete_frame");
+    let completion = field(&prior, 0, b"completion");
+    let progress = field(&prior, 0, b"crc64_progress");
+    print_str(",\"complete_frame\":");
+    let a = emit(&prior, frame, b"property");
+    print_str(",\"domain\":");
+    let b = emit(&prior, frame, b"domain");
+    print_str(",\"completion_domain\":");
+    let c = emit(&prior, completion, b"domain");
+    print_str(",\"completion_partitions\":");
+    let d = emit(&prior, completion, b"partitions");
+    print_str(",\"crc64_progress_obligation\":");
+    let e = emit(&prior, progress, b"obligation_sha256");
+    a && b && c && d && e
+}
+
+fn transfer() -> bool
+    uses io, fs, alloc
+{
+    let prior = verified_report();
+    let original = input(b"original");
+    let original_digest = hex(&original);
+    if !claims(&prior, &original_digest) {
+        eprint_bytes(b"reference proof report, executable or Core differs\n");
+        return false;
+    }
+    let old_model = document(b"original.model");
+    let raw = input(b"candidate");
+    let model = document(b"candidate.model");
+    let reference = linked(&original, &old_model);
+    if compare(&reference, &raw, &old_model, &model) != 0 {
+        eprint_bytes(b"linked executable bytes or loaded model differ\n");
+        return false;
+    }
+    if !controls(&reference, &raw, &model) {
+        eprint_bytes(b"failed encoder, CRC or loader mutation control\n");
+        return false;
+    }
+    let digest = hex(&raw);
+    let builds = document(b"builds");
+    if !preflight(&builds, &digest) {
+        eprint_bytes(b"preflight, build log or Rust reference differs\n");
+        return false;
+    }
+    let standard = document(b"standard.json");
+    let short = document(b"short.json");
+    if !image_matches(&standard, 0, &digest) || !image_matches(&short, 0, &digest)
+        || !log_identified(&standard, 0, b"log_sha256", b"standard.log")
+        || !log_identified(&short, 0, b"log_sha256", b"short.log")
+        || !is_value(&standard, field(&standard, 0, b"sweep"), b"\"standard\"")
+        || !is_value(&short, field(&short, 0, b"sweep"), b"\"short\"") {
+        eprint_bytes(b"wrong timing report for this executable or log\n");
+        return false;
+    }
+    let path = document(b"name");
+    let expected = input(b"expected");
+    let normalized = hex(&reference);
+    let text = value(&model, b"text_size");
+    let backed = count(&model, b"sections", true);
+    let bindings = count(&model, b"bindings", false);
+    if path.len() < 2 || path[0] != 34 || text == usize::MAX || text == 0 || backed == 0 || bindings == 0 {
+        return false;
+    }
+    print_str("{\"method\":\"same modeled Mach-O program and Core preflight as the referenced native proof\"");
+    print_str(",\"image_sha256\":\"");
+    print_bytes(&digest);
+    print_str("\",\"reference_image_sha256\":\"");
+    print_bytes(&original_digest);
+    print_str("\",\"reference_report_sha256\":\"");
+    print_bytes(&expected);
+    print_str("\",\"reference_report\":");
+    print_bytes(&path);
+    print_str(",\"linked_execution_sha256\":\"");
+    print_bytes(&normalized);
+    print_str("\",\"identical_executable_instruction_bytes\":");
+    print_uint(text as u64);
+    print_str(",\"identical_file_backed_sections\":");
+    print_uint(backed as u64);
+    print_str(",\"same_dynamic_bindings\":");
+    print_uint(bindings as u64);
+    print_str(",\"different_file_bytes\":");
+    print_uint(differences(&original, &raw) as u64);
+    print_str(",\"mutation_controls\":[\"_makoto_encode_prepared\",\"_mk_crc64_byte\",\"_bzero\"]");
+    let first = item(&builds, 0, 0);
+    print_str(",\"benchmark_program\":");
+    let program = emit(&builds, first, b"program");
+    let proven = properties(&prior);
+    print_str(",\"timings\":");
+    print_bytes(&standard);
+    print_str(",\"short_timings\":");
+    print_bytes(&short);
+    if field(&builds, first, b"rust") < builds.len() {
+        print_str(",\"rust_reference\":");
+        let valid = emit(&builds, first, b"rust");
+        if !valid {
+            return false;
+        }
+    }
+    print_str("}");
+    println();
+    program && proven
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 {
+        return 2;
+    }
+    if same(&mode[0..n as usize], b"archive") {
+        let valid = archive();
+        if !valid {
+            eprint_bytes(b"wrong reference report digest or proof directory\n");
+            return 1;
+        }
+        return 0;
+    }
+    if same(&mode[0..n as usize], b"transfer") {
+        let valid = transfer();
+        return if valid { 0u8 } else { 1u8 };
+    }
+    2
+}

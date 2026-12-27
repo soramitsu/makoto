@@ -2,8 +2,8 @@
 
 The packet embeds the previous one and the original text of every file that has
 changed since. The previous verifier runs in a copy of the tree with those
-originals put back. The new checks then run on the current tree. No compiler,
-Lean or solver is needed.
+originals put back. The new checks then run on the current tree. The ledger
+check builds its native reader with Kamotsu. Lean and solvers are unnecessary.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +28,63 @@ SEMANTICS = "32d23a58ebcf82995acb985fda28e26df4d7fe89ac83122812448462015e6a7b"
 PINS = json.loads(read(HERE/"assurance_pins.json", 1 << 20))
 PREVIOUS = 1548
 STORE = "lake env python3 -B audit/NativeProof/kvstore_controls.py --lean"
+# The sealed audit logs predate the Makoto drivers. Only these exact command
+# lines have a different spelling in today's stage lists.
+ARCHIVED_COMMAND = {
+    "bash audit/NativeProof/lowering.sh worklist_table":
+        "python3 -B audit/NativeProof/worklist_table.py",
+    "bash audit/NativeProof/direct_constructor_refusal.sh":
+        "python3 -B audit/NativeProof/direct_constructor_refusal.py",
+    "bash audit/NativeProof/splice_selection.sh --mutations":
+        "python3 -B audit/NativeProof/splice_selection.py --mutations",
+    "lake env bash audit/NativeProof/direct_formula.sh --mutations":
+        "lake env python3 -B audit/NativeProof/direct_formula.py --mutations",
+    "lake env bash audit/NativeProof/mixed_declarations.sh --mutations":
+        "lake env python3 -B audit/NativeProof/mixed_declarations.py --mutations",
+    "bash audit/NativeProof/direct_constructor_refusal.sh --mutations":
+        "python3 -B audit/NativeProof/direct_constructor_refusal.py --mutations",
+    "bash audit/NativeProof/canonical_strings.sh --mutations":
+        "python3 -B audit/NativeProof/canonical_strings.py --mutations",
+}
+ARCHIVED_COMMAND.update({
+    f"bash audit/NativeProof/observer.sh {name}{option}":
+        f"python3 -B audit/NativeProof/{name}.py{option}"
+    for name, option in (("affine_atom", ""), ("prefix_source", ""), ("scalar_dag", ""),
+                         ("boolean_traversal", " --mutations"), ("direct_let", " --mutations"))
+})
+ARCHIVED_COMMAND.update({
+    f"lake env bash audit/NativeProof/observer.sh {name}{option}":
+        f"lake env python3 -B audit/NativeProof/{name}.py{option}"
+    for name, option in (
+        ("affine_atom", " --cases"), ("mixed_integer", ""),
+        ("mixed_compare", " --mutations --cases"), ("mixed_scalar_cases", ""),
+        ("mixed_visit_limits", ""), ("scoped_visits", " --mutations"),
+        ("mixed_partial_cases", ""), ("sparse_goal", " --mutations"), ("pruned_receipt", ""),
+    )
+})
+ARCHIVED_COMMAND.update({
+    f"bash audit/NativeProof/lowering.sh {name}{option}":
+        f"python3 -B audit/NativeProof/{name}.py{option}"
+    for name in ("initial_case", "storage_columns", "translate_roots", "direct_equality",
+                 "binder_read", "pointwise_store", "pointwise_ids", "pointwise_copy",
+                 "countdown_measure", "direct_sequence", "record_calls", "branch_goals",
+                 "loop_goals", "structural_intern", "goal_inventory", "binder_scope",
+                 "context_rules", "runtime_measure", "list_bounds", "descent_goal",
+                 "radix_binders", "context_implications", "scheduler",
+                 "range_rules", "radix_rules", "radix_codec_rules")
+    for option in ("", " --mutations")
+})
+ARCHIVED_COMMAND.update({
+    f"bash audit/NativeProof/lowering.sh {name} --mutations":
+        f"python3 -B audit/NativeProof/{name}.py --mutations"
+    for name in ("scoped_render", "vector_slice", "field_slice", "intern_cases",
+                 "goal_connectives", "well_formed_types")
+})
+ARCHIVED_COMMAND.update({
+    f"bash audit/NativeProof/lowering.sh guarded_sum{option}":
+        f"python3 -B audit/NativeProof/guarded_sum.py{option}"
+    for option in ("", " --declaration --mutations")
+})
 SKIP = {".git", "target", ".lake", "site", "__pycache__", "node_modules"}
 LIBRARIES = {"norito", "sha2", "simdutf8"}
 REAL = "mask divrem search transfer codec fill ledger sha2 norito".split()
@@ -144,7 +201,7 @@ def regressions(root, before):
         script = read(ROOT/"formal/lean/audit/NativeProof/check.sh", 1 << 20).decode()
         asked = script.split(f"<<'{stage}'\n")[1].split(f"\n{stage}\n")[0].splitlines()
         # The KVSTORE command is one of the CASES, but it ran by itself. Its log is checked below.
-        asked = [x for x in asked if x != STORE]
+        asked = [ARCHIVED_COMMAND.get(x, x) for x in asked if x != STORE]
         *done, last = [l.removeprefix("Passed ") for l in lines if l.startswith("Passed ")]
         check(sorted(done) == sorted(asked) and last == f"{len(done)} audit commands." and
               not any(l.startswith("Failed") for l in lines), "maintainer audit "+stage)
@@ -246,7 +303,7 @@ def checks(root, before, evidence, tmp):
     shutil.rmtree(stage)
     for name in PINS["core"]:
         dispatch.run(joint.S1/(name+".py"), "--archive", root/name)
-    dispatch.run(ROOT/"formal/ledger/ledger.py")
+    subprocess.run([ROOT/"formal/ledger/ledger.sh"], cwd=ROOT, check=True)
     regressions(root, before)
     reals(root)
 

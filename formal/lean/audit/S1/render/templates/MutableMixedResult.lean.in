@@ -1,0 +1,26 @@
+
+theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.decode q)
+    (x y z : Int) (wx : wf x) (wy : wf y) (wz : wf z) (bound : z < 4294967295) :
+    let p := Mutable.program q
+    let s := initial [x,y,z]
+    let updated := fun t : State => t 0 = some y ∧ t 1 = some (z + 1) ∧ t 2 = some z
+    Terminates p (p.lookup 6).body s ∧
+    (∃ t g, Run p (p.lookup 6).body s t (.ret y) g ∧ g ∧ updated t) ∧
+    ∀ t v g, Run p (p.lookup 6).body s t (.ret v) g → g ∧ v = y ∧ updated t := by
+  cases projected.unique read
+  have ready : ((Mutable.program ds).lookup 6).pre (initial [x,y,z]) := by
+    change ∃ xs, initial [x,y,z] = initial xs ∧ xs.length = 3 ∧ (∀ x ∈ xs, wf x) ∧
+      clauses (initial [x,y,z]) none [.binary .lt (.reg 2) (.num 4294967295)]
+    exact ⟨[x,y,z],rfl,rfl,by simp [wx,wy,wz],
+      by simp [clauses,holds,defined,eval,compute,initial,wz,bound]⟩
+  refine answer 6 (accepted ds projected) ready (by core_refl) ?_
+  intro t v h
+  have live : ∀ i, i < 3 → (t i).isSome = true := h.1.live
+  have frozen : t 2 = some z := h.1.frozen 2 (by decide +kernel) (by decide +kernel)
+  have spec : clauses (pair (initial [x,y,z]) t) (some v)
+      [.binary .eq (.reg 0) (.reg 3),.binary .eq (.reg 2) (.binary .add (.reg 4) (.num 1)),
+       .binary .eq .result (.reg 3)] := h.2.2
+  obtain ⟨a,ha⟩ := Option.isSome_iff_exists.mp (live 0 (by decide))
+  obtain ⟨b,hb⟩ := Option.isSome_iff_exists.mp (live 1 (by decide))
+  simp [clauses,holds,eval,compute,pair,initial,ha,hb,frozen] at spec
+  simp [ha,hb,frozen,spec.1.2,spec.2.1.2,spec.2.2.2]

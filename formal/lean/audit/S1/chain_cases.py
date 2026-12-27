@@ -1,19 +1,17 @@
 """Replay independent box grants with permuted slice roots through branches, loops and recursion."""
 
+from functools import lru_cache
 import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 
-from chain_inputs import CASES
 from chain_print import Quoter
-from cross_cases import OPTION_BYTE
-import flow_controls
 import projection_terms
 
 
-MODULES = [f"ObservedChain{name}" for name, *_ in CASES]
-NAMES = [f"Chain.Cases.{case}.{name}" for case, *_ in CASES
-         for name in ("source", "matched", "valid", "correct")]
-CONTROLS = [f"Chain.Cases.{case}.{edit}.{name}" for case, _, _, _, edits in CASES
-            for edit, *_ in edits for name in ("false_row", "rejected")]
+OPTION_BYTE = (Path(__file__).parent / "render/templates/OptionByte.lean.in").read_text(encoding="utf-8")
 
 
 def header(family, *, signed=False):
@@ -198,8 +196,78 @@ theorem rejected :
 """
 
 
+FAMILIES = ("Array", "Cross", "Multi", "Chain", "Forest", "Grid", "Nest", "Weighted",
+            "Interleave", "Dispatch", "Blend", "DualMix", "SplitMix", "FrameLoop",
+            "SignedTree", "WideMix", "MultiFrame", "ScatterMix", "Woven")
+
+
+@lru_cache(maxsize=1)
+def observed_inputs(kamotsu):
+    # Both the planner and the observer consume precisely the same batch.
+    env = dict(os.environ)
+    if kamotsu is not None:
+        env["KAMOTSU"] = str(kamotsu)
+    here = Path(__file__).parent
+    data = subprocess.check_output([here / "inputs/run.sh"], env=env)
+    batch = json.loads(data)
+    if tuple(row["family"] for row in batch) != FAMILIES:
+        raise ValueError("unexpected S1 fixture order")
+    plan = subprocess.check_output([here / "case_plan.sh"], input=data, env=env)
+    for row in batch:
+        for _, pair, _, _, edits in row["cases"]:
+            pair[0] = pair[0].encode()
+            for edit in edits:
+                edit[1] = edit[1].encode()
+    return dict(zip(FAMILIES, batch, strict=True)), dict(zip(FAMILIES, json.loads(plan), strict=True))
+
+
+def families(kamotsu):
+    return observed_inputs(kamotsu)[0]
+
+
+def plans(kamotsu=None):
+    return observed_inputs(kamotsu)[1]
+
+
+@lru_cache(maxsize=1)
+def decoder(kamotsu):
+    directory = tempfile.TemporaryDirectory(prefix="s1-decoder-")
+    build = Path(__file__).parent / "inputs/controls/build.sh"
+    subprocess.run([build, directory.name, kamotsu or os.environ.get("KAMOTSU", "kamotsu")],
+                   check=True)
+    return directory
+
+
+def decode_controls(kamotsu, family, case, raw):
+    from production import tree
+
+    package = decoder(kamotsu)
+    driver = Path(package.name) / "target/debug/s1_controls"
+    rules = Path(__file__).parent / "inputs/controls/rules" / (family + case + ".json")
+    # Use the bytes whose identity was checked, even if the observer reuses its workspace.
+    with tempfile.TemporaryDirectory(prefix="s1-observation-") as folder:
+        core = Path(folder) / "core.json"
+        core.write_bytes(raw)
+        changes = json.loads(subprocess.check_output([driver, core, rules]))
+    declarations = "".join(f"\nprivate def {name} : J := {tree(value)}" for name, value in changes)
+    return declarations + rules.with_suffix(".lean.in").read_text(encoding="utf-8")
+
+
+def generate_family(name, directory, exe, work, controls, kamotsu):
+    inputs = families(kamotsu)[name]
+    options = {key: inputs[key] for key in ("byte", "byte_roots", "guarded") if key in inputs}
+    if "arrays" in inputs:
+        options["arrays"] = {(case, edit): cells for case, edit, cells in inputs["arrays"]}
+    if "controls" in inputs:
+        options["decoded"] = {case for case, kind in inputs["controls"] if kind == "decode_controls"}
+    if name in ("Blend", "DualMix", "SplitMix", "SignedTree", "Woven"):
+        options["signed"] = True
+    generate_cases(directory, exe, work, controls, kamotsu, name, inputs["cases"],
+                   plans(kamotsu)[name]["roots"], **options)
+
+
 def generate(directory, exe, work, controls, kamotsu):
-    generate_cases(directory, exe, work, controls, kamotsu, "Chain", CASES, {"p": 4, "q": 5, "r": 6})
+    generate_family("Chain", directory, exe, work, controls, kamotsu)
 
 
 def probes(failed, values):
@@ -213,8 +281,8 @@ def probes(failed, values):
 
 
 def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *,
-                   byte=0, byte_roots=None, signed=False, guarded=(), arrays=None, decode_controls=None):
-    from production import HERE, observe, verify_release
+                   byte=0, byte_roots=None, signed=False, guarded=(), arrays=None, decoded=()):
+    from production import HERE, compare_rows, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
     lengths = set(roots.values())
@@ -238,8 +306,8 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
         text = evidence(raw, info, shape, quoter, family) + accept(family, case in guarded)
         if controls:
             text += OPTION_BYTE
-            if decode_controls is not None:
-                text += decode_controls(case, raw)
+            if case in decoded:
+                text += decode_controls(kamotsu, family, case, raw)
             if arrays and any(key[0] == case for key in arrays):
                 text += """
 private theorem sampleBytes {xs : List Int}
@@ -258,7 +326,7 @@ private theorem probeBytes (n : Nat) : BytesOK (List.replicate n {byte}) := by
 """
             for edit, candidate, changed, changes, failed, values, *sample in edits:
                 altered, goals = observe(exe, work, candidate, spec, aggregate=True, flow_count=count)
-                flow_controls.compare_rows(info, goals, changes)
+                compare_rows(work, kamotsu, info, goals, changes)
                 examples = probes(failed, values)
                 if kamotsu is not None:
                     ids = tuple(goal for _, goal, _ in examples)

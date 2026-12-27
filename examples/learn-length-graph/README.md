@@ -53,14 +53,17 @@ check even when it matches every input in the finite domain.
 
 ## Native benchmark
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) checks the fit, replays the proof and times
+The [driver](benchmark.sh) checks the fit, replays the proof and times
 both release implementations against a separate calculation. The nine
 workloads include 288 graphs with mixed output lengths, duplicate edges,
 saturation and up to 4,096 vertices and 4,096 edges. Seven additional

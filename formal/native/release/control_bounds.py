@@ -110,7 +110,8 @@ def prove(image, core, out, replay=None):
     out = out.resolve()
     out.mkdir(exist_ok=True, parents=True)
     build_rules = [Path(__file__).resolve(), HERE / "ControlBounds.lean.inc", HERE.parent / "Flow.lean",
-                   HERE.parent / "flow.py", HERE.parent / "macho.py"]
+                   HERE.parent / "flow.py", HERE.parent / "macho.py", HERE.parent / "core_binding.py",
+                   HERE.parent / "image/Kamotsu.toml", *(HERE.parent / "image/src").rglob("*.mkt")]
     inputs = {path.name: sha(path.read_bytes()) for path in build_rules}
     imports, probes = linkage(image)
     def array(values):

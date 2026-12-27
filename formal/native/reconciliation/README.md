@@ -396,15 +396,18 @@ equal the corresponding residual expressions before the row proof can
 be shared. Results for one release cannot identify the other.
 
 The [call audit](linked_verify.py) starts by replaying the projected
-proof below. Its additional checks cover the following parts of the call.
+proof below. The [Makoto generator](projection/README.md) supplies the
+instruction lists, branch graph, store traces, page tree and negative
+controls. It needs a Kamotsu built from this checkout. The additional
+checks cover the following parts of the call.
 
 * [SIMD execution](SelectorISA.lean) interprets words 171 through 748.
   Lean checks the load indices, widths, initialized registers and local
   spills, then proves that the returned X8 equals the reduction over
   the 256 adjacent pairs. The input window contains 257 bytes. The
-  [controls](selector_isa.py) include a one-transition sample, two valid
+  [controls](SelectorISAControls.lean) include a one-transition sample, two valid
   instruction edits that lose the transition and six rejected operations.
-* The [scalar graph](residual_physical.py) covers the other 411 words.
+* The [scalar graph](projection/src/graph.mkt) covers the other 411 words.
   [Addressed execution](ResidualPhysicalAgreement.lean) tracks the
   descriptor and data bases, cursor, stack slots, output words and
   preserved registers in one representation. At each loop head the
@@ -808,12 +811,25 @@ and a per-module log. A failed run may leave intermediate files.
    succeed, every receipt is valid, the totals equal the seven sums
    over the entire ledger, and scheduled maintenance fees equal collected
    plus waived fees. The failure path stops at the assertion handler.
-8. [Timing replay](timing.py) regenerates the seven sums independently
+8. [Makoto timing replay](replay/src/main.mkt) regenerates the seven sums independently
    from the receipt generator, checks every trial and execution order,
    and recomputes the paired medians, wins, balanced cycles and speed
    gate. A hash and an internally consistent log cannot authenticate a
    clock reading. [Linux runs](../../../crates/makoto-cgen/benchmarks/reconciliation/linux.md)
    test the same C on other targets separately.
+
+The timing reader builds with a current `kamotsu` on PATH or specified by
+`KAMOTSU`. The original compiler pair under `--tools` still verifies the
+archived release. To check the timing files alone, run
+`formal/native/reconciliation/timing.sh --archive DIR`. The reader uses
+binary64 for paired speedups, including averaging the two central ratios.
+Only the displayed decimals are rounded. The exit check uses the unrounded
+wall-clock median and number of wins against the Rust columns.
+
+Run [the standalone regression](replay/test.sh) without a retained archive.
+It first checks that the production reader rejects a synthetic self-check
+prefix. It then builds a temporary copy pinned to that fixture to exercise
+both clocks, rounding ties, digest mismatches and altered input fields.
 
 Run with `--mutations` to check [source](source_tests.py), [archive and
 image](archive_tests.py), [timing](timing_tests.py) and [instruction](arm_tests.py)
@@ -909,9 +925,17 @@ guards and 16 measured intervals agree, and runs Lean and leanchecker on
 fresh modules. Run each release verifier separately to check its source
 certificate and its clean rebuild. The decoder comparison checks all
 operands against LLVM and three deliberate changes in each image. The
-[carry controls](carry_arm_tests.py) distinguish execution faults from
+[carry controls](../batch_controls/src/main.mkt) distinguish execution faults from
 successful executions with wrong outcomes. In particular, a lost carry
 must produce a concrete disagreement on a boundary input.
+
+The Makoto [batch generator](../batch_controls/src/main.mkt) renders the
+carry and payment controls and the Lean execution modules. The symbolic
+interpreter supplies the candidate trees. Lean checks them against the
+linked words. Set `KAMOTSU` to an absolute path to a current compiler or
+put it on PATH. Run `formal/native/batch_controls/test.sh` from the
+repository root to check rendering and malformed inputs on synthetic
+images. The retained image is still required for machine qualification.
 
 ## Payment validation and column bytes
 

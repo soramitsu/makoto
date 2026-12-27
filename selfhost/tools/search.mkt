@@ -253,9 +253,74 @@ fn combine(rows: &mut [u64; 49152], a: usize, b: usize, dst: usize, column: usiz
     return kind;
 }
 
+// When a projection fills the table, try the same order again with
+// duplicate rows suppressed. The constants are the dot products of
+// the original constants and the two multiplier vectors. Compare their
+// difference exactly in six limbs, including the sign of each input.
+fn same_constant(data: &[u64], offsets: &[u64], left: &[u64], right: &[u64]) -> bool {
+    if left.len() != offsets.len() || right.len() != offsets.len() { return false; }
+    let mut pos: [u64; 6] = [0; 6];
+    let mut neg: [u64; 6] = [0; 6];
+    let mut i: usize = 0;
+    while i < offsets.len()
+        decreases offsets.len() - i
+    {
+        if left[i] != right[i] {
+            let p: usize = offsets[i] as usize;
+            if p >= data.len() || data.len() - p < 3 { return false; }
+            let mut diff: u64 = 0;
+            let mut minus: bool = data[p] == 1;
+            if left[i] < right[i] {
+                diff = right[i] - left[i];
+                minus = !minus;
+            } else { diff = left[i] - right[i]; }
+            let mut ok: bool = false;
+            if minus { ok = add_constant(&mut neg, data[p + 1], data[p + 2], diff); }
+            else { ok = add_constant(&mut pos, data[p + 1], data[p + 2], diff); }
+            if !ok { return false; }
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 6
+        decreases 6 - j
+    {
+        if pos[j] != neg[j] { return false; }
+        j += 1;
+    }
+    return true;
+}
+
+fn same_projection(data: &[u64], offsets: &[u64], rows: &[u64], base: usize, other: usize, vars: usize) -> bool {
+    if rows.len() != 49152 || base > 48960 || other > 48960 || vars > 64 || offsets.len() > 128 { return false; }
+    let mut j: usize = 0;
+    while j < vars
+        decreases vars - j
+    {
+        if rows[base + j] != rows[other + j] { return false; }
+        j += 1;
+    }
+    let left: usize = base + vars;
+    let right: usize = other + vars;
+    return same_constant(&data, &offsets, &rows[left..left + offsets.len()], &rows[right..right + offsets.len()]);
+}
+
+fn duplicate_projection(data: &[u64], offsets: &[u64], rows: &[u64], live: &[u64],
+    vars: usize, slot: usize) -> bool {
+    if live.len() != 256 || slot >= 256 { return false; }
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        if live[i] == 1 && same_projection(&data, &offsets, &rows, 192 * slot, 192 * i, vars) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
 // Live tags 2 and 3 distinguish the opposite sides of this pass. Fresh
 // rows use tag 1, so they cannot feed back into their own elimination.
-fn eliminate(data: &[u64], offsets: &[u64], cols: usize, selected: &mut [u64; 128]) -> bool {
+fn eliminate(data: &[u64], offsets: &[u64], cols: usize, compact: bool, selected: &mut [u64; 128]) -> bool {
     if offsets.len() > 128 || cols < 2 || cols > 65 { return false; }
     let vars: usize = cols - 1;
     let width: usize = vars + offsets.len();
@@ -302,7 +367,9 @@ fn eliminate(data: &[u64], offsets: &[u64], cols: usize, selected: &mut [u64; 12
                         if empty >= 256 { return false; }
                         let kind: usize = combine(&mut rows, a, b, empty, column, vars, width);
                         if kind == 0 { return false; }
-                        if kind == 1 { live[empty] = 1; }
+                        if kind == 1 {
+                            if !compact || !duplicate_projection(&data, &offsets, &rows, &live, vars, empty) { live[empty] = 1; }
+                        }
                         else {
                             let first: usize = 192 * empty + vars;
                             let stop: usize = first + offsets.len();
@@ -340,8 +407,11 @@ fn write_branch(dst: &mut Vec<u8>, data: &[u64], offsets: &[u64], cols: usize) -
     if offsets.len() > selected.len() { return false; }
     let proposed: bool = propose(&data, &offsets, cols, &mut selected);
     if !proposed {
-        let fallback: bool = eliminate(&data, &offsets, cols, &mut selected);
-        if !fallback { return false; }
+        let fallback: bool = eliminate(&data, &offsets, cols, false, &mut selected);
+        if !fallback {
+            let compact: bool = eliminate(&data, &offsets, cols, true, &mut selected);
+            if !compact { return false; }
+        }
     }
     let opened: bool = append_bytes(&mut dst, b"[");
     if !opened { return false; }
@@ -369,7 +439,7 @@ fn write_branch(dst: &mut Vec<u8>, data: &[u64], offsets: &[u64], cols: usize) -
 }
 
 fn candidate(graph: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
-    let mut nodes: [u64; 1538] = [0; 1538];
+    let mut nodes: [u64; 3074] = [0; 3074];
     let mut data: [u64; 65535] = [0; 65535];
     let mut output: [u64; 16512] = [0; 16512];
     let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);

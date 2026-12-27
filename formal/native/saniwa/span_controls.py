@@ -10,8 +10,7 @@ from macho import Image, require
 from norito import sha
 from release.acyclic_progress import compile_module
 from release.encoder_span_rows import NAMES, rows
-from saniwa.span_goals import generate
-from saniwa.verify import native_evidence
+from saniwa.verify import native_evidence, portable_goals
 from span_calls import bind
 
 
@@ -43,7 +42,7 @@ def check(imagefile, artifact, ofuda, bundle, replay, stage):
         with tempfile.TemporaryDirectory(dir=stage) as temp:
             file = Path(temp)/'changed.dylib'
             file.write_bytes(data)
-            goal = generate(file, artifact)[full]['proposition']
+            goal = portable_goals("spans", file, artifact)[full]['proposition']
         changed[full] = dict(address=pc+0x3c, word=word, replacement=word ^ 0x1000, image_sha256=sha(data))
         proof.extend([f'theorem {name} : ¬({goal}) := by','  intro all',
                       '  exact (by decide +kernel : _ ≠ _) (all (1 : Fin 3) false false true)'])
@@ -57,7 +56,7 @@ def check(imagefile, artifact, ofuda, bundle, replay, stage):
         file = Path(tmp)/'changed.core'
         file.write_text(json.dumps(altered))
         try:
-            generate(imagefile,file)
+            portable_goals("spans", imagefile, file)
         except ValueError as exc:
             require('different signed cursor/failure/length update' in str(exc), 'unrelated Core mutation refusal')
         else:

@@ -25,18 +25,17 @@ cp -R "$src" "$old"
 patch -d "$old" -p1 < twins/previous.patch
 
 # Keep the historical data and the target timing bridge beside the audit.
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R sweep "$runner/"
 mkdir "$runner/twins"
 cp twins/early.patch twins/broad.patch "$runner/twins/"
-mkdir "$runner/plateau"
-cp plateau/target.rs "$runner/plateau/"
 cd "$runner"
 
 run_pair() {
     local name="$1"
     shift
-    python paired.py --previous "$old" --out "$work/$name.csv" "$@"
+    ./paired.sh --previous "$old" --out "$work/$name.csv" "$@"
 }
 
 for pilot in early broad
@@ -46,9 +45,9 @@ do
     (cd "$work/$pilot/examples/learn-minimize/scaling" &&
         run_pair "$pilot" --workers 2 --scaled --dimensions 640 --functions 16 --instances 2059 2089 2271 2277)
 done
-python benchmark.py --workers 4 --out "$work/fixed.csv"
-python benchmark.py --workers 5 --scaled --out "$work/scaled.csv"
-python benchmark.py --workers 1 --instances 10 --out "$work/serial.csv"
+./benchmark.sh --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --workers 5 --scaled --out "$work/scaled.csv"
+./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
 run_pair main --workers 4 --repeats 4
 run_pair family --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85)
 run_pair weier-a --workers 10 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 1150)
@@ -62,7 +61,7 @@ run_pair other --workers 3 --scaled --dimensions 640 --functions $(seq 1 15) $(s
 run_pair replay640 --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 2271 2277
 for suffix in "" "-repeat"
 do
-    python target_time.py --study twins --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study twins --previous "$old" --current "$src" --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2301 2350)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2301 2350)
 done
@@ -70,15 +69,15 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2351 2400)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    python overhead.py --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
 done
 
 for suffix in "" "-repeat" "-3"
 do
-    python overhead.py --previous "$old" --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
-    python overhead.py --previous "$old" --short-batches --collide-dimensions --out "$work/cold$suffix.csv"
+    ./overhead.sh --previous "$old" --short-batches --vary-dimensions --out "$work/vary$suffix.csv"
+    ./overhead.sh --previous "$old" --short-batches --collide-dimensions --out "$work/cold$suffix.csv"
 done
 
 run_pair short-serial --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2301 2400)
-python overhead.py --previous "$old" --check-inputs
-python twins.py "$work" --replay "$old"
+./overhead.sh --previous "$old" --check-inputs
+./study.sh twins "$work" --replay "$old"

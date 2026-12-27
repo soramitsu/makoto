@@ -55,7 +55,7 @@ fn pure_rhs(a: &[u64], state: &[u64], value: usize) -> usize {
 // Literal bindings are always kept but never connect two components.
 // Each term's free variable occurrences occupy refs[stop[k-1]..stop[k]].
 // Duplicate occurrences have no effect on membership.
-fn mark_component(a: &[u64], keep: &mut [u64; 1026]) -> usize {
+fn mark_component(infix: bool, a: &[u64], keep: &mut [u64; 1026]) -> usize {
     if a.len() != 65535 || a[0] > 65535 || a[2] <= 6 || a[2] > 6150 || a[2] >= a[0] { return 0; }
     let mut state: [u64; 1025] = [0; 1025];
     let mut stop: [u64; 1026] = [0; 1026];
@@ -72,7 +72,11 @@ fn mark_component(a: &[u64], keep: &mut [u64; 1026]) -> usize {
         let op: u64 = a[i];
         // Conservative term size in the original grammar, including
         // application heads, variable leaves and compact range clauses.
-        cost += 6;
+        // The infix profile counts one operator plus at most two
+        // outer-variable occurrences. Every non-variable operand already
+        // has a separate node in the arena. Keep the 512-node ceiling.
+        if infix && op >= 16 && op <= 25 { cost += 3; }
+        else { cost += 6; }
         if op == 6 || op == 28 {
             if a[i + 3] > 255 { return 0; }
             cost += a[i + 3] as usize;
@@ -168,13 +172,17 @@ fn mark_component(a: &[u64], keep: &mut [u64; 1026]) -> usize {
 // conclusion delimiters. Copy only complete premises and renumber h1...
 // in order. Hypothesis labels cannot occur in a formula. Reparse the
 // smaller statement to keep discarded terms out of congruence entirely.
-fn component_statement(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn component_statement(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return select_component(false, &s, &mut dst);
+}
+
+fn select_component(infix: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     if s.len() > 65535 || !component_source(&s) { return false; }
     let mut a: [u64; 65535] = [0; 65535];
     let claim: usize = statement_tree(&s, &mut a);
     if claim == 0 { return false; }
     let mut keep: [u64; 1026] = [0; 1026];
-    let n: usize = mark_component(&a, &mut keep);
+    let n: usize = mark_component(infix, &a, &mut keep);
     if n == 0 || n > 1024 { return false; }
     let mut k: usize = 0;
     let mut i: usize = 0;
@@ -402,4 +410,12 @@ pub fn focused_countdown(s: &[u8]) -> usize {
     let ok: bool = countdown_focus(&mut a, x, y);
     if !ok { return 0; }
     return countdown_columns(&a, x, y);
+}
+
+// makoto-sliced-infix/1 changes only the conservative term estimate.
+// Still require a strictly smaller component and prove its actual claim.
+pub fn infix_only(s: &[u8]) -> bool uses alloc {
+    let mut dst: Vec<u8> = vec_new();
+    let ok: bool = select_component(true, &s, &mut dst);
+    return ok && ordered_only(&dst);
 }

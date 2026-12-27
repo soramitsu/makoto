@@ -7,10 +7,9 @@ import struct
 import subprocess
 
 if __package__:
-    from . import arm, execution, grouped_arm, grouped_iteration, pay_arm, room_iteration
+    from . import arm, grouped_arm, grouped_iteration, pay_arm, room_iteration
 else:
     import arm
-    import execution
     import grouped_arm
     import grouped_iteration
     import pay_arm
@@ -138,8 +137,8 @@ def generate(image, out, objdump=None, *, saved=None):
     template = (HERE / "CountMachine.lean.in").read_text()
     for key, value in {
         "BYTES": ", ".join(map(str, raw)), "WORDS": ", ".join(map(hex, words)),
-        "LLVM": ",\n  ".join(map(term, ops)), "FAST": fast, "FAST_RESULT": execution.candidate(fast),
-        "SLOW_RESULT": execution.candidate(slow), "CONTROLS": tests,
+        "LLVM": ",\n  ".join(map(term, ops)), "FAST": fast, "FAST_RESULT": arm.candidate(fast),
+        "SLOW_RESULT": arm.candidate(slow), "CONTROLS": tests,
     }.items():
         arm.require(template.count("@" + key + "@") == 1, "count template " + key)
         template = template.replace("@" + key + "@", value)

@@ -1,0 +1,2212 @@
+use statement::list_item;
+use projection::focus_source;
+use projection::focus_context;
+use projection::focus_make;
+use component::component_statement;
+use branches::derive;
+use witness::witness_branch;
+use statement::statement_tree;
+use reduce::reduce_constants;
+use lower::tree_graph;
+
+// Substitute only unconditionally known scalar values. Keep the original
+// binder slots so unused columns can later be removed in declaration order.
+fn literal(a: &[u64], x: usize) -> bool {
+    return x >= 6 && x <= 65529 && a[x] >= 1 && a[x] <= 4;
+}
+
+fn known_values(a: &mut [u64; 65535]) -> bool {
+    let end: usize = a[0] as usize;
+    let mut rounds: usize = 8;
+    while rounds > 0
+        decreases rounds
+    {
+        rounds -= 1;
+        let mut changed = false;
+        let mut i: usize = a[2] as usize;
+        while i < end
+            decreases end - i
+        {
+            if i > 65529 { return false; }
+            if a[i + 5] == 1 && a[i] == 16 {
+                let mut x: usize = a[i + 1] as usize;
+                let mut y: usize = a[i + 2] as usize;
+                if x >= i || y >= i { return false; }
+                if literal(&a, x) {
+                    let old_x = x;
+                    x = y;
+                    y = old_x;
+                }
+                if a[x] == 5 && literal(&a, y) {
+                    if x >= a[2] as usize || a[x + 4] != a[y + 4] || a[y + 2] != 0 { return false; }
+                    a[x] = a[y];
+                    a[x + 1] = a[y + 1];
+                    a[x + 2] = 0;
+                    a[x + 3] = 0;
+                    changed = true;
+                }
+            }
+            i += 6;
+        }
+        if !changed { return true; }
+    }
+    return false;
+}
+
+// Introduce the conclusion's single implication. Only positive conjunctions
+// are split. Marked premises remain in their original left-to-right order.
+fn opened(a: &mut [u64; 65535], root: usize) -> usize {
+    if root > 65529 || a[root] != 24 { return 0; }
+    let condition: usize = a[root + 1] as usize;
+    let claim: usize = a[root + 2] as usize;
+    if condition >= root || claim >= root || a[condition] != 23 || a[claim] != 16 { return 0; }
+    a[condition + 5] = 1;
+    let mut end: usize = root;
+    while end > a[2] as usize && end >= 6
+        decreases end
+    {
+        end -= 6;
+        if a[end + 5] == 1 && a[end] == 22 {
+            let x: usize = a[end + 1] as usize;
+            let y: usize = a[end + 2] as usize;
+            if x >= end || y >= end || x < a[2] as usize || y < a[2] as usize { return 0; }
+            a[end + 5] = 0;
+            a[x + 5] = 1;
+            a[y + 5] = 1;
+        }
+    }
+    return claim;
+}
+
+// Compact positive definitions into references to prior terms, retaining
+// their defining equations. Only scalar right hand sides are admitted.
+fn substitute(a: &[u64], b: &mut [u64; 65535], claim: usize) -> usize {
+    let mut map: [u64; 10926] = [0; 10926];
+    let first: usize = a[2] as usize;
+    let end: usize = a[0] as usize;
+    if a.len() != 65535 || first > 3048 || end > 64400 || claim >= end { return 0; }
+    b[0] = (end + 18) as u64;
+    b[2] = (first + 18) as u64;
+    let mut j = first;
+    while j < first + 18
+        decreases first + 18 - j
+    {
+        b[j] = 5;
+        b[j + 4] = 1;
+        j += 6;
+    }
+    let mut n: usize = 0;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        let op = a[i];
+        let mut p = i;
+        if i >= first { p += 18; }
+        if op == 0 || op == 12 || op == 14 || op == 15 || op > 24 || (op == 1 && a[i + 2] != 0) { return 0; }
+        b[p] = op;
+        b[p + 4] = a[i + 4];
+        map[i / 6] = p as u64;
+        if op <= 6 {
+            b[p + 1] = a[i + 1];
+            b[p + 2] = a[i + 2];
+            b[p + 3] = a[i + 3];
+        } else {
+            let x: usize = a[i + 1] as usize;
+            let y: usize = a[i + 2] as usize;
+            if x >= i || y >= i { return 0; }
+            b[p + 1] = map[x / 6];
+            b[p + 2] = map[y / 6];
+        }
+        if a[i + 5] == 1 {
+            let x: usize = b[p + 1] as usize;
+            let y: usize = b[p + 2] as usize;
+            if x >= p || y >= p { return 0; }
+            let mut keep: bool = true;
+            if op == 2 {
+                if x != 1 { return 0; }
+                keep = false;
+            } else if op == 24 && b[x] == 2 {
+                if b[x + 1] != 0 { return 0; }
+                keep = false;
+            } else if op == 16 && b[x] == 5 {
+                if x >= first || x == y || b[x + 4] == 3 { return 0; }
+                if b[y] != 5 && b[y] != 8 && b[y] != 11 && b[y] != 13 { return 0; }
+                map[x / 6] = y as u64;
+            }
+            if keep {
+                b[p + 5] = 1;
+                n += 1;
+            }
+        }
+        i += 6;
+    }
+    if n > 119 { return 0; }
+    b[3] = map[claim / 6];
+    return n;
+}
+
+fn put(a: &mut [u64; 65535], op: u64, x: usize, y: usize) -> usize {
+    let p: usize = a[0] as usize;
+    if p > 65529 || x >= p || y >= p { return 0; }
+    a[p] = op;
+    a[p + 1] = x as u64;
+    a[p + 2] = y as u64;
+    a[p + 4] = 4;
+    if op == 1 || op == 8 { a[p + 4] = 1; }
+    a[0] += 6;
+    return p;
+}
+
+fn premise(a: &mut [u64; 65535], op: u64, x: usize, y: usize) -> bool {
+    let p = put(&mut a, op, x, y);
+    if p == 0 { return false; }
+    a[p + 5] = 1;
+    return true;
+}
+
+// Two whole instantiations of the original byte range universal.
+// Only the first guard can be discharged by an existing 0 <= index fact.
+fn instance(a: &mut [u64; 65535], index: usize, element: usize, zero: usize, max: usize, size: usize) -> usize {
+    let low = put(&mut a, 19, zero, element);
+    let high = put(&mut a, 19, element, max);
+    let bounded = put(&mut a, 22, low, high);
+    let lt = put(&mut a, 18, index, size);
+    let body = put(&mut a, 24, lt, bounded);
+    let mut guard: usize = 0;
+    if index == zero { guard = put(&mut a, 2, 1, 0); }
+    else { guard = put(&mut a, 19, zero, index); }
+    let ok: bool = premise(&mut a, 24, guard, body);
+    if !ok || low == 0 || high == 0 || bounded == 0 || lt == 0 || guard == 0 { return 0; }
+    return body;
+}
+
+fn same_read(a: &mut [u64; 65535], x: usize, y: usize, first: usize, second: usize) -> bool {
+    let indices = put(&mut a, 16, x, y);
+    let values = put(&mut a, 16, first, second);
+    if indices == 0 || values == 0 { return false; }
+    return premise(&mut a, 24, indices, values);
+}
+
+fn out_of_range(a: &mut [u64; 65535], index: usize, value: usize, zero: usize, size: usize) -> bool {
+    let lt = put(&mut a, 18, index, size);
+    let empty = put(&mut a, 16, value, zero);
+    if lt == 0 || empty == 0 { return false; }
+    return premise(&mut a, 23, lt, empty);
+}
+
+// Fresh reads are ordered by first occurrence. The claim contains no
+// reads, the premises contain one observed read, then the two instances
+// add the claim's scalar and literal in that order.
+fn readings(a: &mut [u64; 65535]) -> bool {
+    let claim = a[3] as usize;
+    let end = a[0] as usize;
+    let first = a[2] as usize;
+    if claim < first || claim >= end || end > 64424 || first < 24 || a[claim] != 16 { return false; }
+    let result_index = a[claim + 1] as usize;
+    let zero = a[claim + 2] as usize;
+    if result_index >= first - 18 || a[result_index] != 5 || a[result_index + 4] != 1 || zero >= claim || a[zero] != 1 || a[zero + 1] != 0 { return false; }
+    let mut live: [u64; 10926] = [0; 10926];
+    live[claim / 6] = 1;
+    let mut list: usize = 0;
+    let mut read: usize = 0;
+    let mut i = end;
+    while i >= 6 && i > first
+        decreases i
+    {
+        i -= 6;
+        if a[i + 5] == 1 || live[i / 6] == 1 {
+            let op = a[i];
+            if op == 7 {
+                if list != 0 || a[i + 5] != 1 { return false; }
+                list = a[i + 1] as usize;
+            }
+            if op == 9 {
+                if read != 0 { return false; }
+                read = i;
+            }
+            if op >= 7 {
+                let x = a[i + 1] as usize;
+                let y = a[i + 2] as usize;
+                if x >= i || y >= i { return false; }
+                live[x / 6] = 1;
+                live[y / 6] = 1;
+            }
+        }
+    }
+    if read == 0 || list == 0 || list >= first - 18 || a[list] != 5 || a[list + 4] != 3 || a[read + 1] != list as u64 { return false; }
+    let index = a[read + 2] as usize;
+    if index == 0 || index >= first - 18 || index == result_index || a[index] != 5 { return false; }
+    let mut nonnegative = false;
+    let mut result_nonnegative = false;
+    i = first;
+    while i < end
+        decreases end - i
+    {
+        if a[i] >= 7 {
+            if a[i + 1] == read as u64 { a[i + 1] = (first - 18) as u64; }
+            if a[i + 2] == read as u64 { a[i + 2] = (first - 18) as u64; }
+        }
+        if a[i + 5] == 1 && a[i] == 19 {
+            let x = a[i + 1] as usize;
+            if x >= i { return false; }
+            if a[x] == 1 && a[x + 1] == 0 {
+                if a[i + 2] == index as u64 { nonnegative = true; }
+                if a[i + 2] == result_index as u64 { result_nonnegative = true; }
+            }
+        }
+        i += 6;
+    }
+    if !nonnegative || !result_nonnegative { return false; }
+    let max = put(&mut a, 1, 255, 0);
+    let size = put(&mut a, 8, list, 0);
+    if size == 0 || max == 0 { return false; }
+    let observation = first - 18;
+    let result_read = first - 12;
+    let zero_read = first - 6;
+    let known = instance(&mut a, result_index, result_read, zero, max, size);
+    let second = instance(&mut a, zero, zero_read, zero, max, size);
+    if known == 0 || known > 65529 || second == 0 { return false; }
+    let antecedent = a[known + 1] as usize;
+    let consequent = a[known + 2] as usize;
+    let copied = premise(&mut a, 24, antecedent, consequent);
+    if !copied { return false; }
+    let first_range = out_of_range(&mut a, index, observation, zero, size);
+    if !first_range { return false; }
+    let first_equal = same_read(&mut a, result_index, index, result_read, observation);
+    if !first_equal { return false; }
+    let result_range = out_of_range(&mut a, result_index, result_read, zero, size);
+    if !result_range { return false; }
+    let second_equal = same_read(&mut a, zero, index, zero_read, observation);
+    if !second_equal { return false; }
+    let third_equal = same_read(&mut a, zero, result_index, zero_read, result_read);
+    if !third_equal { return false; }
+    return out_of_range(&mut a, zero, zero_read, zero, size);
+}
+
+fn focused_graph(s: &[u8], graph: &mut Vec<u8>) -> bool uses alloc {
+    let mut a: [u64; 65535] = [0; 65535];
+    let root: usize = statement_tree(&s, &mut a);
+    if root == 0 || root > 65529 || a[0] > 64400 { return false; }
+    let known = known_values(&mut a);
+    if !known { return false; }
+    reduce_constants(&s, &mut a);
+    let claim = opened(&mut a, root);
+    if claim == 0 { return false; }
+    let mut b: [u64; 65535] = [0; 65535];
+    let n = substitute(&a, &mut b, claim);
+    if n == 0 { return false; }
+    let ready = readings(&mut b);
+    if !ready { return false; }
+    return tree_graph(&b, b[3] as usize, &mut graph);
+}
+
+// The caller authenticated the exact unprepared envelope. Reconstruct
+// every branch before inspecting the corresponding coefficients. The
+// sliced profile additionally requires one genuine multi-row branch.
+// The unchanged arithmetic kernel follows this module.
+// Each row is one of c, c +/- u, c + u - v, c +/- (x - d*q).
+// The same x,q and d > 1 apply throughout a branch. A second pass
+// forbids a unit x-q difference. The other differences are unrestricted.
+fn rounded_shape(cells: &[u64], rows: usize, columns: usize, m: &mut [u64; 512]) -> bool {
+    if rows > 126 || columns < 3 || columns > 65 || cells.len() != 24960 { return false; }
+    let width = 3 * columns;
+    let mut i: usize = 0;
+    while i < rows
+        decreases rows - i
+    {
+        let p = i * width;
+        if cells[p + 2] > 1 { return false; }
+        let mut first: usize = 0;
+        let mut second: usize = 0;
+        let mut j: usize = 3;
+        while j < width
+            decreases width - j
+        {
+            if cells[p + j + 2] != 0 { return false; }
+            if cells[p + j + 1] != 0 {
+                if first == 0 { first = j; }
+                else if second == 0 { second = j; }
+                else { return false; }
+            }
+            j += 3;
+        }
+        if first != 0 {
+            if cells[p + first + 1] > 1 {
+                let tmp = second;
+                second = first;
+                first = tmp;
+            }
+            if first == 0 || cells[p + first + 1] != 1 { return false; }
+            let slot = 4 + 4 * i;
+            m[slot] = first as u64;
+            m[slot + 1] = cells[p + first];
+            if second > 0 {
+                if cells[p + second] == cells[p + first] { return false; }
+                let scale = cells[p + second + 1];
+                m[slot + 2] = second as u64;
+                if scale > 1 {
+                    // These caps also bound every scaled sum in the
+                    // reference elimination by less than 2^98.
+                    if scale > 2147483647 { return false; }
+                    if m[0] != 0 && (m[0] != first as u64 || m[1] != second as u64 || m[2] != scale) { return false; }
+                    m[0] = first as u64;
+                    m[1] = second as u64;
+                    m[2] = scale;
+                    m[slot + 3] = 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if m[0] == 0 { return false; }
+    i = 0;
+    while i < rows
+        decreases rows - i
+    {
+        let slot = 4 + 4 * i;
+        if m[slot + 2] > 0 && m[slot + 3] == 0
+            && ((m[slot] == m[0] && m[slot + 2] == m[1]) || (m[slot] == m[1] && m[slot + 2] == m[0])) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// For this profile require each candidate sum to be a nonnegative u64.
+// Subtract the smaller magnitude before narrowing, even at the limb
+// boundary. Unsupported sums cause refusal, never a dropped cut.
+fn rounded_sum(cells: &[u64], a: usize, b: usize, value: &mut [u64; 1]) -> bool {
+    if cells.len() != 24960 || a > 24957 || b > 24957 { return false; }
+    let mut plus = a;
+    let mut minus = b;
+    if cells[a] == 1 { plus = b; minus = a; }
+    if cells[plus] != 0 { return false; }
+    let left = cells[plus + 1];
+    let right = cells[minus + 1];
+    if cells[minus] == 0 {
+        if cells[plus + 2] != 0 || cells[minus + 2] != 0 || left > 18446744073709551615u64 - right { return false; }
+        value[0] = left + right;
+    } else if cells[plus + 2] == cells[minus + 2] && left >= right {
+        value[0] = left - right;
+    } else if cells[plus + 2] == 1 && cells[minus + 2] == 0 && left < right {
+        value[0] = 18446744073709551615u64 - (right - left) + 1;
+    } else { return false; }
+    return true;
+}
+
+// Unit differences cancel to a difference, a unit, or zero. Cancelling
+// the q column against a unit leaves x with coefficient +/-1, and
+// against another scaled row gives zero coefficients. Cancelling x
+// against a difference leaves a unit y, so the gcd is one. Only an
+// opposite single x can thus leave a nonprimitive row, +/- d*q + c.
+// Dividing it by d gives floor(c/d) +/- q. New rows have just a unit q
+// and cannot generate another cut. Keep the tightest constant per sign
+// and use the producer's lexicographic tie order, -q before +q.
+fn rounded_rows(cells: &mut [u64; 24960], rows: usize, columns: usize, work: &mut [u64; 1]) -> usize {
+    if rows == 0 || rows > 126 || columns < 3 || columns > 65 { return 0; }
+    let mut m: [u64; 512] = [0; 512];
+    if !rounded_shape(&cells, rows, columns, &mut m) { return 0; }
+    let width = columns * 3;
+    let q = m[1] as usize;
+    let d = m[2];
+    if d < 2 || q < 3 || q > 192 || q + 2 >= width { return 0; }
+    let mut count = rows;
+    let mut round: u64 = 0;
+    while round < 2
+        decreases 2 - round
+    {
+        let sign: u64 = 1 - round;
+        let mut best = 18446744073709551615u64;
+        let mut prior = 18446744073709551615u64;
+        let mut i: usize = 0;
+        while i < rows
+            decreases rows - i
+        {
+            let s = 4 + 4 * i;
+            let p = i * width;
+            if m[s] == m[1] && m[s + 2] == 0 && m[s + 1] == sign {
+                if cells[p] == 1 { prior = 0; }
+                else if cells[p + 2] == 0 && cells[p + 1] < prior { prior = cells[p + 1]; }
+            }
+            if m[s + 3] != 0 && m[s + 1] != sign {
+                let mut j: usize = 0;
+                while j < rows
+                    decreases rows - j
+                {
+                    let t = 4 + 4 * j;
+                    if m[t] == m[0] && m[t + 1] == sign && m[t + 2] == 0 {
+                        let mut sum: [u64; 1] = [0; 1];
+                        if !rounded_sum(&cells, p, j * width, &mut sum) { return 0; }
+                        if sum[0] % d != 0 && sum[0] / d < best { best = sum[0] / d; }
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if best < prior {
+            let start = count * width;
+            if count >= 128 || start > 24960 - width { return 0; }
+            let mut k: usize = 0;
+            while k < width
+                decreases width - k
+            {
+                cells[start + k] = 0;
+                k += 1;
+            }
+            cells[start + 1] = best;
+            cells[start + q] = sign;
+            cells[start + q + 1] = 1;
+            count += 1;
+        }
+        round += 1;
+    }
+    let cost = (count * (count - 1) / 2 * (columns - 1)) as u64;
+    if cost > work[0] { return 0; }
+    work[0] -= cost;
+    return count;
+}
+
+fn replay_end(cuts: bool, graph: &[u8], cert: &[u8], start: usize, sliced: bool) -> usize {
+    if start >= cert.len() || cert[start] != 91 || cert.len() > 1048576 { return cert.len(); }
+    let mut nodes: [u64; 3074] = [0; 3074];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut rows: [u64; 16512] = [0; 16512];
+    let count = derive(&graph, &mut nodes, &mut data, &mut rows);
+    let columns = nodes[0] as usize;
+    if count == 0 || count > 128 || columns == 0 || columns > 65 { return cert.len(); }
+    if sliced && (count != 1 || rows[0] < 2 || columns < 4) { return cert.len(); }
+    let width = 3 * columns;
+    let mut cells: [u64; 24960] = [0; 24960];
+    let mut weights: [u64; 129] = [0; 129];
+    let mut branch: usize = 0;
+    let mut pos = start;
+    let mut work: [u64; 1] = [120000; 1];
+    let mut extended = false;
+    while branch < count
+        decreases count - branch
+    {
+        let offset = branch * 129;
+        let mut n = rows[offset] as usize;
+        if n == 0 || n > 128 || pos >= cert.len() { return cert.len(); }
+        let after = witness_branch(&cert, pos + 1, &mut weights);
+        if after >= cert.len() { return cert.len(); }
+        let mut r: usize = 0;
+        while r < n
+            decreases n - r
+        {
+            let first = rows[offset + r + 1] as usize;
+            if first > data.len() - width { return cert.len(); }
+            let mut i: usize = 0;
+            while i < width
+                decreases width - i
+            {
+                cells[r * width + i] = data[first + i];
+                i += 1;
+            }
+            r += 1;
+        }
+        if cuts {
+            let count_after = rounded_rows(&mut cells, n, columns, &mut work);
+            if count_after == 0 || count_after > 128 { return cert.len(); }
+            if count_after > n { extended = true; }
+            n = count_after;
+        }
+        if weights[0] != n as u64 { return cert.len(); }
+        if !contradiction(&cells[0..n * width], &weights[1..n + 1], columns) { return cert.len(); }
+        branch += 1;
+        if branch == count {
+            if cuts && !extended { return cert.len(); }
+            return after;
+        }
+        if cert[after] != 44 { return cert.len(); }
+        pos = after;
+    }
+    return cert.len();
+}
+
+pub fn replay_matrices(graph: &[u8], cert: &[u8], start: usize, sliced: bool) -> bool {
+    let after = replay_end(false, &graph, &cert, start, sliced);
+    return after < cert.len() && cert.len() - after == 2 && cert[after] == 93 && cert[after + 1] == 125;
+}
+
+pub fn replay_rounded(graph: &[u8], cert: &[u8], start: usize) -> bool {
+    let after = replay_end(true, &graph, &cert, start, false);
+    return after < cert.len() && cert.len() - after == 2 && cert[after] == 93 && cert[after + 1] == 125;
+}
+
+// The first component consumes precisely the number of branches derived
+// from its graph. Every other component has a single constant row [-1].
+pub fn replay_cases(graph: &[u8], cert: &[u8], start: usize, grounded: bool) -> bool {
+    if start >= cert.len() || cert[start] != 91 || cert.len() > 1048576 || grounded != (graph.len() > 0) { return false; }
+    let mut left: usize = 8;
+    let mut pos = start;
+    if grounded {
+        pos = replay_end(false, &graph, &cert, start, false);
+        if pos >= cert.len() || cert[pos] != 44 { return false; }
+        left = 7;
+    }
+    let mut weights: [u64; 129] = [0; 129];
+    let mut cells: [u64; 3] = [0; 3];
+    cells[0] = 1;
+    cells[1] = 1;
+    while left > 0
+        decreases left
+    {
+        if pos >= cert.len() { return false; }
+        let after = witness_branch(&cert, pos + 1, &mut weights);
+        if after >= cert.len() || weights[0] != 1 || !contradiction(&cells[0..3], &weights[1..2], 1) { return false; }
+        left -= 1;
+        if left == 0 { return cert.len() - after == 2 && cert[after] == 93 && cert[after + 1] == 125; }
+        if cert[after] != 44 { return false; }
+        pos = after;
+    }
+    return false;
+}
+
+// makoto-sliced-focus/1 requires the entire smaller component and an
+// independently established claim. Select the graph from the statement
+// alone. Zero leaves the original singleton rule unchanged. A recognized
+// graph returns 1 on failure and 2 on success, never falling back to the
+// singleton after inspecting a weight.
+pub fn replay_component(s: &[u8], cert: &[u8], pos: usize) -> usize uses alloc {
+    let mut smaller: Vec<u8> = vec_new();
+    let sliced = component_statement(&s, &mut smaller);
+    if !sliced { return 1; }
+    let mut graph: Vec<u8> = vec_new();
+    let ok = focused_graph(&smaller, &mut graph);
+    if !ok { return 0; }
+    if !replay_matrices(&graph, &cert, pos, true) { return 1; }
+    return 2;
+}
+
+// Arithmetic classes use expression order, starting with the conclusion.
+// state[0..5] holds the node count, remaining work, change flag, split
+// and contradiction flag. The raw interned slot map starts at 16.
+// For an id i, the fields at 20000+i, 25000+i, 30000+i and 35000+i
+// hold the raw term, parent, rigid literal and integer column label.
+fn class_id(state: &[u64], p: usize) -> usize {
+    if state.len() != 65535 || p < 4 || p > 65531 { return 0; }
+    return state[16 + p / 4] as usize;
+}
+
+fn class_term(m: &[u64], state: &mut [u64; 65535], p: usize, depth: usize) -> usize {
+    if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 || state[1] == 0 { return 0; }
+    let prior = class_id(&state, p);
+    if prior != 0 { return prior; }
+    state[1] -= 1;
+    let op = m[p];
+    // Only the retained scalar, list and range forms are in scope.
+    if op == 0 || (op > 25 && op != 28 && op != 29 && op != 30 && op != 31 && op != 32
+        && op != 36 && op != 39 && op != 40 && op != 41 && op != 42 && op != 43 && op != 54
+        && !(state[10] == 1 && (op == 44 || op == 45))) { return 0; }
+    if op == 1 && m[p + 2] != 0 { return 0; }
+    if op >= 7 && op != 28 {
+        let l = m[p + 1] as usize;
+        let r = m[p + 2] as usize;
+        if l >= p || r >= p || class_term(&m, &mut state, l, depth - 1) == 0 { return 0; }
+        if r > 0 && class_term(&m, &mut state, r, depth - 1) == 0 { return 0; }
+    }
+    if state[0] >= 4096 { return 0; }
+    state[0] += 1;
+    let id = state[0] as usize;
+    state[16 + p / 4] = id as u64;
+    state[20000 + id] = p as u64;
+    state[25000 + id] = id as u64;
+    return id;
+}
+
+fn class_root(state: &[u64], index: usize) -> usize {
+    if state.len() != 65535 || index > 4096 { return 0; }
+    let mut id = index;
+    while id != 0 && state[25000 + id] < id as u64
+        decreases id
+    {
+        id = state[25000 + id] as usize;
+    }
+    return id;
+}
+
+fn class_of(state: &[u64], p: usize) -> usize {
+    return class_root(&state, class_id(&state, p));
+}
+
+fn class_join(state: &mut [u64; 65535], i: usize, j: usize) {
+    let a = class_root(&state, i);
+    let b = class_root(&state, j);
+    if a == 0 || b == 0 { state[4] = 1; return; }
+    if a != b {
+        if a < b { state[25000 + b] = a as u64; }
+        else { state[25000 + a] = b as u64; }
+        state[2] = 1;
+        if a <= 4 && b <= 4 { state[4] = 2; }
+    }
+}
+
+fn class_start(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64], state: &mut [u64; 65535]) -> bool {
+    if g.len() != 1026 || g[0] > 1024 { return false; }
+    state[1] = 32768;
+    let yes = focus_make(&mut m, &mut ctx, 2, 1, 0);
+    let no = focus_make(&mut m, &mut ctx, 2, 0, 0);
+    let one = focus_make(&mut m, &mut ctx, 4, 1, 0);
+    let zero = focus_make(&mut m, &mut ctx, 3, 0, 0);
+    if class_term(&m, &mut state, yes, 128) != 1 || class_term(&m, &mut state, no, 128) != 2 { return false; }
+    if class_term(&m, &mut state, one, 128) != 3 || class_term(&m, &mut state, zero, 128) != 4 { return false; }
+    let mut i: usize = 0;
+    while i <= g[0] as usize
+        decreases g[0] as usize + 1 - i
+    {
+        let id = class_term(&m, &mut state, g[1 + i] as usize, 128);
+        if id == 0 { return false; }
+        if i == 0 { class_join(&mut state, id, 2); }
+        else { class_join(&mut state, id, 1); }
+        i += 1;
+    }
+    state[1] = 320000;
+    state[8] = 1000000;
+    return true;
+}
+
+fn class_key(m: &[u64], state: &[u64], p: usize) -> u64 {
+    if m.len() != 65535 || p < 4 || p > 65531 { return 0; }
+    let op = m[p];
+    if op <= 6 || op > 54 || op == 28 { return 0; }
+    let mut x = class_of(&state, m[p + 1] as usize);
+    let mut y = class_of(&state, m[p + 2] as usize);
+    if x == 0 || (m[p + 2] != 0 && y == 0) { return 0; }
+    if x > y && (op == 10 || op == 16 || op == 17 || op == 22 || op == 23 || op == 25 || op == 29) {
+        let first = x;
+        x = y;
+        y = first;
+    }
+    return (op * 4097 + x as u64) * 4097 + y as u64;
+}
+
+fn class_canonical(m: &[u64], state: &mut [u64; 65535]) -> bool {
+    if m.len() != 65535 || state[0] > 4096 { return false; }
+    let mut table: [u64; 16381] = [0; 16381];
+    let mut i: usize = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        state[30000 + i] = 0;
+        i += 1;
+    }
+    i = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return false; }
+        let op = m[p];
+        let id = class_root(&state, i);
+        if op >= 1 && op <= 4 {
+            if state[30000 + id] > 0 && state[30000 + id] != p as u64 { state[4] = 2; }
+            state[30000 + id] = p as u64;
+        }
+        if op >= 7 && op != 28 {
+            let key = class_key(&m, &state, p);
+            if key == 0 { return false; }
+            let mut slot = ((key * 257) % 16381) as usize;
+            let mut fuel: usize = 128;
+            let mut done = false;
+            while !done
+                decreases fuel
+            {
+                if fuel == 0 { return false; }
+                fuel -= 1;
+                let prior = table[slot];
+                if prior == 0 {
+                    table[slot] = key * 4097 + i as u64;
+                    done = true;
+                } else if prior / 4097 == key {
+                    class_join(&mut state, i, (prior % 4097) as usize);
+                    done = true;
+                } else { slot = (slot + 1) % 16381; }
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Enumerate all valuations of the gate consistent with assigned bits.
+// A forced bit belongs to every such valuation.
+fn class_gate(op: u64, state: &mut [u64; 65535], id: usize, x: usize, y: usize) {
+    let fixed = class_root(&state, id);
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    let mut value: usize = 0;
+    let mut n: usize = 0;
+    while n < 4
+        decreases 4 - n
+    {
+        let a = 1 + n / 2;
+        let b = 1 + n % 2;
+        let mut bit: usize = 2;
+        if (op == 22 && a == 1 && b == 1) || (op == 23 && (a == 1 || b == 1))
+            || (op == 24 && (a == 2 || b == 1)) || (op == 25 && a == b) { bit = 1; }
+        if (fixed > 2 || fixed == bit) && (x > 2 || x == a) && (y > 2 || y == b) {
+            left = left | a;
+            right = right | b;
+            value = value | bit;
+        }
+        n += 1;
+    }
+    if value == 0 { state[4] = 2; return; }
+    if left < 3 { class_join(&mut state, x, left); }
+    if right < 3 { class_join(&mut state, y, right); }
+    if value < 3 { class_join(&mut state, id, value); }
+    if fixed <= 2 && left == 3 && right == 3 { state[3] = x as u64; }
+}
+
+fn class_fact(m: &[u64], state: &mut [u64; 65535], id: usize) -> bool {
+    if m.len() != 65535 || id == 0 || id > 4096 { return false; }
+    let p = state[20000 + id] as usize;
+    if p < 4 || p > 65531 { return false; }
+    let op = m[p];
+    if op < 12 || op > 25 { return true; }
+    let x = class_of(&state, m[p + 1] as usize);
+    let y = class_of(&state, m[p + 2] as usize);
+    if x == 0 || (op != 13 && op != 14 && op != 15 && y == 0) { return false; }
+    let z = class_root(&state, id);
+    if op >= 22 { class_gate(op, &mut state, id, x, y); }
+    if op == 12 {
+        let pair = m[p + 2] as usize;
+        if pair >= p || m[pair] != 54 { return false; }
+        let a = class_of(&state, m[pair + 1] as usize);
+        let b = class_of(&state, m[pair + 2] as usize);
+        if x == 1 || a == b { class_join(&mut state, id, a); }
+        else if x == 2 { class_join(&mut state, id, b); }
+        else if z <= 2 { state[3] = x as u64; }
+    }
+    if op == 13 {
+        if x <= 2 { class_join(&mut state, id, x + 2); }
+        if z == 3 || z == 4 { class_join(&mut state, x, z - 2); }
+    }
+    if op == 14 {
+        if x == 3 || x == 4 { class_join(&mut state, id, 7 - x); }
+        if z == 3 || z == 4 { class_join(&mut state, x, 7 - z); }
+    }
+    if op == 15 {
+        if x <= 2 { class_join(&mut state, id, 3 - x); }
+        if z <= 2 { class_join(&mut state, x, 3 - z); }
+    }
+    if op == 16 || op == 17 {
+        let mut eq: usize = 1;
+        if op == 17 { eq = 2; }
+        if z == eq { class_join(&mut state, x, y); }
+        if x == y { class_join(&mut state, id, eq); }
+        else if state[30000 + x] != 0 && state[30000 + y] != 0 { class_join(&mut state, id, 3 - eq); }
+        if z == 3 - eq {
+            if x <= 2 { class_join(&mut state, y, 3 - x); }
+            if y <= 2 { class_join(&mut state, x, 3 - y); }
+            if x == 3 || x == 4 { class_join(&mut state, y, 7 - x); }
+            if y == 3 || y == 4 { class_join(&mut state, x, 7 - y); }
+        }
+    }
+    if op >= 18 && op <= 21 {
+        let a = state[30000 + x] as usize;
+        let b = state[30000 + y] as usize;
+        if a > 65531 || b > 65531 { return false; }
+        if x == y {
+            if op == 19 || op == 21 { class_join(&mut state, id, 1); }
+            else { class_join(&mut state, id, 2); }
+        } else if (a > 0 && b > 0 && m[a] == 1 && m[b] == 1 && m[a + 2] == 0 && m[b + 2] == 0) {
+            let u = m[a + 1];
+            let v = m[b + 1];
+            if (op == 18 && u < v) || (op == 19 && u <= v) || (op == 20 && u > v) || (op == 21 && u >= v) {
+                class_join(&mut state, id, 1);
+            } else { class_join(&mut state, id, 2); }
+        }
+    }
+    return true;
+}
+
+fn class_settle(m: &[u64], state: &mut [u64; 65535]) -> usize {
+    if state[0] == 0 || state[0] > 4096 { return 0; }
+    state[2] = 1;
+    while state[2] != 0
+        decreases state[1]
+    {
+        if state[1] < state[0] { return 0; }
+        state[1] -= state[0];
+        state[2] = 0;
+        state[3] = 0;
+        if !class_canonical(&m, &mut state) { return 0; }
+        if state[2] == 0 {
+            let mut i: usize = 1;
+            while i <= state[0] as usize
+                decreases state[0] as usize + 1 - i
+            {
+                if !class_fact(&m, &mut state, i) { return 0; }
+                i += 1;
+            }
+        }
+        if state[2] == 0 && state[4] == 0 {
+            let answer = class_order(&m, &mut state);
+            if answer != 1 { return answer; }
+        }
+        if state[4] == 1 { return 0; }
+        if state[4] == 2 { return 2; }
+    }
+    return 1;
+}
+
+// The statement parser established the exact grammar of each List Int
+// literal. Compare all bytes up to the closing bracket before merging.
+fn class_lists(s: &[u8], m: &[u64], state: &mut [u64; 65535]) -> bool {
+    if state[0] > 4096 || m.len() != 65535 { return false; }
+    let mut first: [u64; 4096] = [0; 4096];
+    let mut n: usize = 0;
+    let mut i: usize = 1;
+    let mut fuel: usize = 262144;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return false; }
+        if m[p] == 6 || m[p] == 28 {
+            let mut j: usize = 0;
+            let mut found = false;
+            while j < n && !found
+                decreases n - j
+            {
+                let id = first[j] as usize;
+                if id == 0 || id >= i { return false; }
+                let prior = state[20000 + id] as usize;
+                if prior > 65531 { return false; }
+                let mut a = m[p + 1] as usize;
+                let mut b = m[prior + 1] as usize;
+                while a < s.len() && b < s.len() && s[a] == s[b] && !found
+                    decreases s.len() - a
+                {
+                    if fuel == 0 { return false; }
+                    fuel -= 1;
+                    if s[a] == 93 {
+                        class_join(&mut state, i, id);
+                        found = true;
+                    }
+                    a += 1;
+                    b += 1;
+                }
+                j += 1;
+            }
+            if !found {
+                if n >= 4096 { return false; }
+                first[n] = i as u64;
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// An entry (i,j) of cost c means value[j] <= value[i] + c.
+// Vertex zero is the constant 0. A distance is two base-2^64 limbs
+// with 2^62 added to the high limb. The top high bit marks infinity.
+fn class_edge(d: &mut [u64; 32768], i: usize, j: usize, high: u64, low: u64) {
+    if i >= 113 || j >= 113 { return; }
+    let p = 2 * (i * 128 + j);
+    if high < d[p] || (high == d[p] && low < d[p + 1]) {
+        d[p] = high;
+        d[p + 1] = low;
+        d[32767] = 1;
+    }
+}
+
+fn class_offset(d: &mut [u64; 32768], x: usize, y: usize, delta: u64) {
+    class_edge(&mut d, x, y, 4611686018427387904, delta);
+    if delta == 0 { class_edge(&mut d, y, x, 4611686018427387904, 0); }
+    else { class_edge(&mut d, y, x, 4611686018427387903, 18446744073709551615u64 - delta + 1); }
+}
+
+fn class_paths(d: &mut [u64; 32768], n: usize) -> usize {
+    if n > 113 { return 0; }
+    let half: u64 = 4611686018427387904;
+    let inf: u64 = 9223372036854775808;
+    let mut k: usize = 0;
+    while k < n
+        decreases n - k
+    {
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let a = 2 * (i * 128 + k);
+            let left = d[a];
+            let lo = d[a + 1];
+            if left < inf {
+                let mut j: usize = 0;
+                while j < n
+                    decreases n - j
+                {
+                    let b = 2 * (k * 128 + j);
+                    if d[b] < inf {
+                        let mut high = left + d[b];
+                        let mut low = d[b + 1];
+                        if low > 18446744073709551615u64 - lo {
+                            high += 1;
+                            low -= 18446744073709551615u64 - lo + 1;
+                        } else { low += lo; }
+                        if high < half || high >= inf + half { return 0; }
+                        class_edge(&mut d, i, j, high - half, low);
+                    }
+                    j += 1;
+                }
+                if d[258 * i] < half { return 2; }
+            }
+            i += 1;
+        }
+        k += 1;
+    }
+    return 1;
+}
+
+// 2 means a strictly negative path, 1 a zero path and 0 neither.
+fn class_path(d: &[u64], i: usize, j: usize) -> usize {
+    if d.len() != 32768 || i >= 64 || j >= 64 { return 0; }
+    let p = 2 * (i * 128 + j);
+    if d[p] < 4611686018427387904 { return 2; }
+    if d[p] == 4611686018427387904 && d[p + 1] == 0 { return 1; }
+    return 0;
+}
+
+fn class_distances(m: &[u64], state: &[u64], d: &mut [u64; 32768]) -> bool {
+    if m.len() != 65535 || state.len() != 65535 || state[0] > 4096 { return false; }
+    let mut i: usize = 0;
+    while i < 8192
+        decreases 8192 - i
+    {
+        if i % 129 == 0 { d[i * 2] = 4611686018427387904; }
+        else { d[i * 2] = 9223372036854775808; }
+        i += 1;
+    }
+    i = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return false; }
+        let op = m[p];
+        let z = class_root(&state, i);
+        let r = state[40000 + z] as usize;
+        if op == 1 {
+            if r == 0 || r >= 64 || m[p + 2] != 0 { return false; }
+            class_offset(&mut d, 0, r, m[p + 1]);
+        }
+        if op == 10 || op == 11 || (op >= 18 && op <= 21 && z <= 2) {
+            let x = class_of(&state, m[p + 1] as usize);
+            let y = class_of(&state, m[p + 2] as usize);
+            let a = state[40000 + x] as usize;
+            let b = state[40000 + y] as usize;
+            if a == 0 || b == 0 || a >= 64 || b >= 64 { return false; }
+            if op == 10 || op == 11 {
+                let u = state[30000 + x] as usize;
+                let v = state[30000 + y] as usize;
+                if u > 65531 || v > 65531 || r == 0 || r >= 64 { return false; }
+                if v != 0 {
+                    if m[v] != 1 { return false; }
+                    if op == 10 { class_offset(&mut d, a, r, m[v + 1]); }
+                    else { class_offset(&mut d, r, a, m[v + 1]); }
+                } else if op == 10 && u != 0 {
+                    if m[u] != 1 { return false; }
+                    class_offset(&mut d, b, r, m[u + 1]);
+                }
+            } else {
+                let mut hi: u64 = 4611686018427387904;
+                let mut lo: u64 = 0;
+                if (z == 1) == (op == 18 || op == 20) {
+                    hi -= 1;
+                    lo = 18446744073709551615u64;
+                }
+                if (z == 1) == (op <= 19) { class_edge(&mut d, b, a, hi, lo); }
+                else { class_edge(&mut d, a, b, hi, lo); }
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn class_order(m: &[u64], state: &mut [u64; 65535]) -> usize {
+    if m.len() != 65535 || state[0] > 4096 { return 0; }
+    let mut i: usize = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        state[40000 + i] = 0;
+        i += 1;
+    }
+    i = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return 0; }
+        let op = m[p];
+        let math = op == 10 || op == 11 || op == 29 || op == 44 || op == 45;
+        if op == 1 || math {
+            let z = class_root(&state, i);
+            state[40000 + z] = 1;
+        }
+        if math || (op >= 18 && op <= 21) {
+            let x = class_of(&state, m[p + 1] as usize);
+            let y = class_of(&state, m[p + 2] as usize);
+            if x == 0 || y == 0 { return 0; }
+            state[40000 + x] = 1;
+            state[40000 + y] = 1;
+        }
+        i += 1;
+    }
+    i = 1;
+    let mut n: usize = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        if state[40000 + i] != 0 {
+            if n == 64 { return 1; }
+            state[40000 + i] = n as u64;
+            state[45000 + n] = i as u64;
+            n += 1;
+        }
+        i += 1;
+    }
+    let work = (n * n * n) as u64;
+    if n < 2 || state[8] < work { return 1; }
+    state[8] -= work;
+    let mut d: [u64; 32768] = [0; 32768];
+    if !class_distances(&m, &state, &mut d) { return 0; }
+    let answer = class_paths(&mut d, n);
+    if answer != 1 { return answer; }
+    i = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return 0; }
+        let op = m[p];
+        if op >= 16 && op <= 21 {
+            let x = class_of(&state, m[p + 1] as usize);
+            let y = class_of(&state, m[p + 2] as usize);
+            let a = state[40000 + x] as usize;
+            let b = state[40000 + y] as usize;
+            if a != 0 && b != 0 {
+                let mut le = class_path(&d, b, a);
+                let mut ge = class_path(&d, a, b);
+                if op > 19 {
+                    let prev = le;
+                    le = ge;
+                    ge = prev;
+                }
+                let eq = le != 0 && ge != 0;
+                let ne = le == 2 || ge == 2;
+                if (op == 16 && eq) || (op == 17 && ne)
+                    || ((op == 18 || op == 20) && le == 2) || ((op == 19 || op == 21) && le != 0) {
+                    class_join(&mut state, i, 1);
+                } else if (op == 16 && ne) || (op == 17 && eq)
+                    || ((op == 18 || op == 20) && ge != 0) || ((op == 19 || op == 21) && ge == 2) {
+                    class_join(&mut state, i, 2);
+                }
+            }
+        }
+        i += 1;
+    }
+    i = 1;
+    while i < n
+        decreases n - i
+    {
+        let mut j: usize = 1;
+        while j < i
+            decreases i - j
+        {
+            if class_path(&d, i, j) != 0 && class_path(&d, j, i) != 0 {
+                let left = state[45000 + i] as usize;
+                let right = state[45000 + j] as usize;
+                class_join(&mut state, left, right);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return 1;
+}
+
+fn class_columns(m: &[u64], state: &mut [u64; 65535]) -> usize {
+    if state[0] == 0 || state[0] > 4096 || m.len() != 65535 { return 0; }
+    state[7] = 0;
+    let mut j: usize = 1;
+    while j <= state[0] as usize
+        decreases state[0] as usize + 1 - j
+    {
+        state[35000 + j] = 0;
+        j += 1;
+    }
+    let mut i: usize = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return 0; }
+        let op = m[p];
+        if op == 1 || op == 8 || (op == 5 && m[p + 2] == 1) {
+            let id = class_root(&state, i);
+            state[35000 + id] = 1;
+        }
+        i += 1;
+    }
+    let mut rounds: usize = 8;
+    let mut changed = true;
+    while rounds > 0 && changed
+        decreases rounds
+    {
+        rounds -= 1;
+        changed = false;
+        i = 1;
+        while i <= state[0] as usize
+            decreases state[0] as usize + 1 - i
+        {
+            let p = state[20000 + i] as usize;
+            if p > 65531 { return 0; }
+            let op = m[p];
+            let math = op == 10 || op == 11 || op == 29 || op == 44 || op == 45;
+            if math || (op >= 16 && op <= 21) {
+                let id = class_root(&state, i);
+                let x = class_of(&state, m[p + 1] as usize);
+                let y = class_of(&state, m[p + 2] as usize);
+                if x == 0 || y == 0 { return 0; }
+                if (math && state[35000 + id] != 0) || state[35000 + x] != 0 || state[35000 + y] != 0 {
+                    if state[35000 + x] == 0 || state[35000 + y] == 0 || (math && state[35000 + id] == 0) { changed = true; }
+                    state[35000 + x] = 1;
+                    state[35000 + y] = 1;
+                    if math { state[35000 + id] = 1; }
+                }
+            }
+            i += 1;
+        }
+    }
+    let mut count: usize = 1;
+    i = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        if state[35000 + i] == 1 {
+            let p = state[30000 + i] as usize;
+            if p > 65531 { return 0; }
+            if p == 0 {
+                if count > 112 { state[7] = 1; return 0; }
+                state[35000 + i] = (count + 1) as u64;
+                count += 1;
+            } else if m[p] != 1 { return 0; }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// A signed cell uses the kernel's sign and two magnitude limbs. Each
+// increment is a checked short product. Signed zero has one encoding.
+fn class_add(cells: &mut [u64; 65535], pos: usize, negative: bool, v: u64) -> bool {
+    if pos > 65532 { return false; }
+    if v == 0 { return true; }
+    let mut sign: u64 = 0;
+    if negative { sign = 1; }
+    let lo = cells[pos + 1];
+    let hi = cells[pos + 2];
+    if cells[pos] == sign {
+        if v > 18446744073709551615u64 - lo {
+            if hi >= 9223372036854775807 { return false; }
+            cells[pos + 1] = v - (18446744073709551615u64 - lo) - 1;
+            cells[pos + 2] += 1;
+        } else { cells[pos + 1] += v; }
+    } else if lo >= v {
+        cells[pos + 1] -= v;
+        if hi == 0 && lo == v { cells[pos] = 0; }
+    } else if hi > 0 {
+        cells[pos + 2] -= 1;
+        cells[pos + 1] = 18446744073709551615u64 - (v - lo - 1);
+    } else {
+        cells[pos] = sign;
+        cells[pos + 1] = v - lo;
+    }
+    return true;
+}
+
+fn class_factor(m: &[u64], state: &[u64], cells: &mut [u64; 65535], base: usize, id: usize, neg: bool, amount: u64) -> bool {
+    if m.len() != 65535 || state.len() != 65535 || id == 0 || id > 4096 || base > 65000 { return false; }
+    let slot = state[35000 + id] as usize;
+    if slot == 0 || slot > 113 { return false; }
+    if slot > 1 { return class_add(&mut cells, base + 3 * (slot - 1), neg, amount); }
+    let p = state[30000 + id] as usize;
+    if p == 0 || p > 65531 || m[p] != 1 || m[p + 2] > 1 { return false; }
+    let v = m[p + 1];
+    if amount > 0 && v > 18446744073709551615u64 / amount {
+        // In the split profile, multiplication of two literals may
+        // fill both magnitude limbs. It must start from an empty cell.
+        if state[10] != 1 || cells[base] != 0 || cells[base + 1] != 0 || cells[base + 2] != 0 { return false; }
+        let mut product: [u64; 7] = [0; 7];
+        if !add_product(&mut product, v, 0, amount) { return false; }
+        if product[3] > 2147483647 || product[4] != 0 || product[5] != 0 || product[6] != 0 { return false; }
+        if neg != (m[p + 2] == 1) { cells[base] = 1; }
+        cells[base + 1] = product[0] + product[1] * 4294967296;
+        cells[base + 2] = product[2] + product[3] * 4294967296;
+        return true;
+    }
+    return class_add(&mut cells, base, neg != (m[p + 2] == 1), amount * v);
+}
+
+fn class_keep(state: &mut [u64; 65535], cells: &[u64]) -> bool {
+    if cells.len() != 65535 || state[5] > 128 || state[6] == 0 || state[6] > 113 { return false; }
+    let width = 3 * state[6] as usize;
+    let count = state[5] as usize;
+    let pos = width * count;
+    let mut useful = cells[pos] == 1;
+    let mut j: usize = 3;
+    while j < width && !useful
+        decreases width - j
+    {
+        if cells[pos + j] != 0 { useful = true; }
+        j += 1;
+    }
+    if !useful { return true; }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let start = i * width;
+        j = 0;
+        while j < width && cells[start + j] == cells[pos + j]
+            decreases width - j
+        {
+            j += 1;
+        }
+        if j == width { return true; }
+        i += 1;
+    }
+    if count == 128 { return false; }
+    state[5] += 1;
+    return true;
+}
+
+fn class_row(m: &[u64], state: &mut [u64; 65535], cells: &mut [u64; 65535], tag: u64, x: usize, y: usize, z: usize, neg: bool) -> bool {
+    if m.len() != 65535 || state[5] > 128 || state[6] == 0 || state[6] > 113 || x > 4096 || y > 4096 { return false; }
+    let width = 3 * state[6] as usize;
+    let pos = width * state[5] as usize;
+    let mut k: usize = 0;
+    while k < width
+        decreases width - k
+    {
+        cells[pos + k] = 0;
+        k += 1;
+    }
+    if tag == 10 || tag == 11 {
+        if !class_factor(&m, &state, &mut cells, pos, z, neg, 1)
+            || !class_factor(&m, &state, &mut cells, pos, x, !neg, 1)
+            || !class_factor(&m, &state, &mut cells, pos, y, neg != (tag == 10), 1) { return false; }
+    } else if tag == 29 {
+        let mut p = state[30000 + x] as usize;
+        let mut arg = y;
+        if p == 0 { p = state[30000 + y] as usize; arg = x; }
+        if p == 0 { return true; }
+        if p > 65531 || m[p] != 1 || m[p + 2] > 1 { return false; }
+        let sign = neg != (m[p + 2] == 1);
+        if !class_factor(&m, &state, &mut cells, pos, arg, sign, m[p + 1])
+            || !class_factor(&m, &state, &mut cells, pos, z, !neg, 1) { return false; }
+    } else if tag >= 18 && tag <= 21 {
+        if z != 1 && z != 2 { return true; }
+        let direct = (z == 1) == (tag <= 19);
+        if (z == 1) == (tag == 18 || tag == 20) {
+            cells[pos] = 1;
+            cells[pos + 1] = 1;
+        }
+        if !class_factor(&m, &state, &mut cells, pos, x, direct, 1)
+            || !class_factor(&m, &state, &mut cells, pos, y, !direct, 1) { return false; }
+    } else { return false; }
+    return class_keep(&mut state, &cells);
+}
+
+fn class_matrix(m: &[u64], state: &mut [u64; 65535], cells: &mut [u64; 65535]) -> bool {
+    if m.len() != 65535 || state[0] > 4096 { return false; }
+    let cols = class_columns(&m, &mut state);
+    if cols == 0 || cols > 113 { return false; }
+    state[5] = 0;
+    state[6] = cols as u64;
+    let mut i: usize = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return false; }
+        let op = m[p];
+        let math = op == 10 || op == 11 || op == 29;
+        if op == 44 || op == 45 {
+            let x = class_of(&state, m[p + 1] as usize);
+            let y = class_of(&state, m[p + 2] as usize);
+            let z = class_root(&state, i);
+            if x == 0 || y == 0 || z == 0 || !split_division(&m, &mut state, &mut cells, op, x, y, z) { return false; }
+        } else if math || (op >= 18 && op <= 21) {
+            let x = class_of(&state, m[p + 1] as usize);
+            let y = class_of(&state, m[p + 2] as usize);
+            let z = class_root(&state, i);
+            if x == 0 || y == 0 || z == 0 { return false; }
+            if state[35000 + x] != 0 && state[35000 + y] != 0 {
+                if math && !class_row(&m, &mut state, &mut cells, op, x, y, z, true) { return false; }
+                if !class_row(&m, &mut state, &mut cells, op, x, y, z, false) { return false; }
+            }
+        }
+        i += 1;
+    }
+    return state[5] > 0;
+}
+
+// For Euclidean division by a positive constant d, x-d*q and the
+// remainder both lie between 0 and d-1. If both expressions occur
+// with equal operands they satisfy x = d*q + r.
+fn split_quotient(m: &[u64], state: &[u64], x: usize, y: usize) -> usize {
+    if m.len() != 65535 || state.len() != 65535 || state[0] > 4096 { return 0; }
+    let mut i: usize = 1;
+    while i <= state[0] as usize
+        decreases state[0] as usize + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return 0; }
+        if m[p] == 45 && class_of(&state, m[p + 1] as usize) == x
+            && class_of(&state, m[p + 2] as usize) == y { return class_root(&state, i); }
+        i += 1;
+    }
+    return 0;
+}
+
+fn split_division(m: &[u64], state: &mut [u64; 65535], cells: &mut [u64; 65535], op: u64, x: usize, y: usize, z: usize) -> bool {
+    if state[10] != 1 || m.len() != 65535 || y == 0 || y > 4096 || state[6] > 113 || state[6] == 0 { return false; }
+    let p = state[30000 + y] as usize;
+    if p == 0 { return true; }
+    if p > 65531 || m[p] != 1 || m[p + 2] != 0 { return false; }
+    let factor = m[p + 1];
+    if factor == 0 { return true; }
+    let width = 3 * state[6] as usize;
+    let mut paired: usize = 0;
+    if op == 44 { paired = split_quotient(&m, &state, x, y); }
+    let mut n: usize = 2;
+    if paired != 0 { n = 4; }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if state[5] > 128 { return false; }
+        let base = width * state[5] as usize;
+        let mut j: usize = 0;
+        while j < width
+            decreases width - j
+        {
+            cells[base + j] = 0;
+            j += 1;
+        }
+        if i >= 2 {
+            if !class_factor(&m, &state, &mut cells, base, paired, i == 3, factor)
+                || !class_factor(&m, &state, &mut cells, base, x, i == 2, 1)
+                || !class_factor(&m, &state, &mut cells, base, z, i == 3, 1) { return false; }
+        } else {
+            if op == 44 {
+                if !class_factor(&m, &state, &mut cells, base, z, i == 1, 1) { return false; }
+            } else {
+                if !class_factor(&m, &state, &mut cells, base, z, i == 0, factor)
+                    || !class_factor(&m, &state, &mut cells, base, x, i == 1, 1) { return false; }
+            }
+            if i == 1 && !class_add(&mut cells, base, false, factor - 1) { return false; }
+        }
+        if !class_keep(&mut state, &cells) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// makoto-class-matrices/1 supports the unsplit class matrix and a
+// single forced split when the column limit is exceeded. In the latter
+// case the positive arm must close by propagation. Never consult a
+// multiplier when choosing the gate, assigning a column or emitting a row.
+fn class_source(s: &[u8], cells: &mut [u64; 65535], dimensions: &mut [u64; 3]) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let mut state: [u64; 65535] = [0; 65535];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    if !class_start(&mut m, &mut ctx, &g, &mut state) { return false; }
+    if !class_lists(&s, &m, &mut state) { return false; }
+    if class_settle(&m, &mut state) != 1 { return false; }
+    dimensions[2] = 0;
+    if !class_matrix(&m, &mut state, &mut cells) {
+        if state[7] == 0 || state[3] < 5 || state[3] > state[0] { return false; }
+        let split = state[3] as usize;
+        let mut other: [u64; 65535] = [0; 65535];
+        let mut j: usize = 0;
+        while j < 65535
+            decreases 65535 - j
+        {
+            other[j] = state[j];
+            j += 1;
+        }
+        class_join(&mut other, split, 1);
+        if class_settle(&m, &mut other) != 2 { return false; }
+        state[1] = other[1];
+        state[8] = other[8];
+        class_join(&mut state, split, 2);
+        if class_settle(&m, &mut state) != 1 || !class_matrix(&m, &mut state, &mut cells) { return false; }
+        dimensions[2] = 1;
+    }
+    dimensions[0] = state[5];
+    dimensions[1] = state[6];
+    return true;
+}
+
+// Caller authenticated and fully decoded the unprepared envelope.
+// Optional multi-branch splits remain outside this profile. Once the
+// split count is supported the kernel must accept every weight.
+pub fn replay_classes(s: &[u8], cert: &[u8], start: usize) -> usize uses alloc {
+    if start >= cert.len() || cert[start] != 91 || cert.len() > 1048576 { return 1; }
+    let mut cells: [u64; 65535] = [0; 65535];
+    let mut dims: [u64; 3] = [0; 3];
+    if !class_source(&s, &mut cells, &mut dims) { return 0; }
+    let n = dims[0] as usize;
+    let width = dims[1] as usize;
+    if n == 0 || n > 128 || width == 0 || width > 113 { return 1; }
+    let mut pos = start;
+    let mut weights: [u64; 129] = [0; 129];
+    if dims[2] == 1 {
+        let mut impossible: [u64; 3] = [0; 3];
+        impossible[0] = 1;
+        impossible[1] = 1;
+        pos = witness_branch(&cert, start + 1, &mut weights);
+        if pos >= cert.len() || cert[pos] != 44 || weights[0] != 1
+            || !contradiction(&impossible, &weights[1..2], 1) { return 1; }
+    } else {
+        let mut p = start + 1;
+        while p < cert.len() && cert[p] != 93
+            decreases cert.len() - p
+        {
+            p += 1;
+        }
+        if p < cert.len() && p + 1 < cert.len() && cert[p + 1] == 44 { return 0; }
+    }
+    let end = witness_branch(&cert, pos + 1, &mut weights);
+    if end >= cert.len() || cert.len() - end != 2 || cert[end] != 93 || cert[end + 1] != 125 { return 1; }
+    if weights[0] != n as u64 || !contradiction(&cells[0..n * width * 3], &weights[1..n + 1], width) { return 1; }
+    return 2;
+}
+
+// Literal lists introduce integer constants even where no comparison
+// mentions an element. They count towards difference closure work.
+fn split_literals(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], state: &mut [u64; 65535]) -> bool {
+    let count = state[0] as usize;
+    if count > 4096 { return false; }
+    let mut value: [u64; 1] = [0; 1];
+    let mut i: usize = 1;
+    let mut budget: usize = 262144;
+    while i <= count
+        decreases count + 1 - i
+    {
+        let p = state[20000 + i] as usize;
+        if p < 4 || p > 65531 { return false; }
+        if m[p] == 7 || m[p] == 36 || m[p] == 39 || m[p] == 40 || m[p] == 43 {
+            // The range parser retains the quantified body's shape.
+            let mut ceiling: u64 = 255;
+            if m[p] == 39 || m[p] == 40 { ceiling = 18446744073709551615u64; }
+            let floor = focus_make(&mut m, &mut ctx, 1, 0, 0);
+            let top = focus_make(&mut m, &mut ctx, 1, ceiling, 0);
+            if class_term(&m, &mut state, floor, 1) == 0 || class_term(&m, &mut state, top, 1) == 0 { return false; }
+        }
+        if (m[p] == 6 || m[p] == 28) && class_root(&state, i) == i {
+            let size = m[p + 2] as usize;
+            let start = m[p + 1] as usize;
+            if size > 128 || size * size > budget { return false; }
+            budget -= size * size;
+            let mut j: usize = 0;
+            while j < size
+                decreases size - j
+            {
+                if !list_item(&s, start, j, &mut value) { return false; }
+                let v = focus_make(&mut m, &mut ctx, 1, value[0], 0);
+                if class_term(&m, &mut state, v, 1) == 0 { return false; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// The split frontier is determined from source alone. Entries [0,28928)
+// are differences. Each record at 29000 + 6*i is a signed offset,
+// a direction and three variable indices. A zero index is constant 0.
+// Only the kernel checks contradictions, using the original class rows.
+fn split_edges(cells: &[u64], rows: usize, width: usize, d: &mut [u64; 32768]) -> bool {
+    if cells.len() != 65535 || rows == 0 || rows > 128 || width == 0 || width > 113 { return false; }
+    let mut i: usize = 0;
+    while i < width * 128
+        decreases width * 128 - i
+    {
+        if i % 129 == 0 { d[i * 2] = 4611686018427387904; }
+        else { d[i * 2] = 9223372036854775808; }
+        i += 1;
+    }
+    i = 0;
+    while i < rows
+        decreases rows - i
+    {
+        let p = 29000 + i * 6;
+        let start = i * width * 3;
+        if cells[start + 2] >= 4611686018427387904 { return false; }
+        let mut hi = 4611686018427387904u64 + cells[start + 2];
+        let mut lo = cells[start + 1];
+        if cells[start] == 1 {
+            hi = 4611686018427387904u64 - cells[start + 2];
+            if lo != 0 {
+                hi -= 1;
+                lo = 18446744073709551615u64 - lo + 1;
+            }
+        }
+        d[p] = hi;
+        d[p + 1] = lo;
+        let mut a: usize = 0;
+        let mut b: usize = 0;
+        let mut c: usize = 0;
+        let mut e: usize = 0;
+        let mut ok = true;
+        let mut j: usize = 1;
+        while j < width && ok
+            decreases width - j
+        {
+            let at = start + 3 * j;
+            let mut count = cells[at + 1];
+            if cells[at + 2] != 0 || count > 2 { ok = false; }
+            while count > 0 && ok
+                decreases count
+            {
+                if cells[at] == 0 {
+                    if a == 0 { a = j; }
+                    else if b == 0 { b = j; }
+                    else { ok = false; }
+                } else {
+                    if c == 0 { c = j; }
+                    else if e == 0 { e = j; }
+                    else { ok = false; }
+                }
+                count -= 1;
+            }
+            j += 1;
+        }
+        if ok {
+            if b == 0 && e == 0 { class_edge(&mut d, a, c, hi, lo); }
+            else if e == 0 {
+                // c <= a + b + offset
+                d[p + 2] = 1;
+                d[p + 3] = a as u64;
+                d[p + 4] = b as u64;
+                d[p + 5] = c as u64;
+            } else if b == 0 {
+                // c + e <= a + offset
+                d[p + 2] = 2;
+                d[p + 3] = c as u64;
+                d[p + 4] = e as u64;
+                d[p + 5] = a as u64;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Sum two or four distances. A missing distance supplies no bound.
+fn split_sum(d: &mut [u64; 32768], x: usize, y: usize, p: usize, q: usize, r: usize, s: usize) -> bool {
+    if p > 32765 || q > 32765 || r > 32765 || s > 32765 || x >= 113 || y >= 113 { return false; }
+    let mut hi: u64 = 4611686018427387904;
+    let mut lo: u64 = 0;
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        let mut term = p;
+        if i == 1 { term = q; }
+        if i == 2 { term = r; }
+        if i == 3 { term = s; }
+        if d[term] >= 9223372036854775808 { return true; }
+        hi += d[term];
+        if lo > 18446744073709551615u64 - d[term + 1] {
+            hi += 1;
+            lo -= 18446744073709551615u64 - d[term + 1] + 1;
+        } else { lo += d[term + 1]; }
+        if hi < 4611686018427387904 || hi >= 13835058055282163712 { return false; }
+        hi -= 4611686018427387904;
+        i += 1;
+    }
+    class_edge(&mut d, x, y, hi, lo);
+    return true;
+}
+
+fn split_bounds(d: &mut [u64; 32768], rows: usize) -> bool {
+    if rows > 128 { return false; }
+    // d[32000..32002] supplies zero even after finding a negative cycle.
+    d[32000] = 4611686018427387904;
+    let mut i: usize = 0;
+    while i < rows
+        decreases rows - i
+    {
+        let p = 29000 + 6 * i;
+        let a = d[p + 3] as usize;
+        let b = d[p + 4] as usize;
+        let z = d[p + 5] as usize;
+        if a >= 113 || b >= 113 || z >= 113 { return false; }
+        if d[p + 2] == 1 {
+            if !split_sum(&mut d, a, z, p, 2 * b, 32000, 32000)
+                || !split_sum(&mut d, b, z, p, 2 * a, 32000, 32000) { return false; }
+            let mut j: usize = 0;
+            while j < rows
+                decreases rows - j
+            {
+                let q = 29000 + 6 * j;
+                if d[q + 2] == 2 {
+                    let x = d[q + 3] as usize;
+                    let y = d[q + 4] as usize;
+                    let w = d[q + 5] as usize;
+                    if x >= 113 || y >= 113 || w >= 113 { return false; }
+                    // z <= a+b+c and x+y <= w+e yield
+                    // z-w <= c+e+(a-x)+(b-y), in both matchings.
+                    if !split_sum(&mut d, w, z, p, q, 256 * x + 2 * a, 256 * y + 2 * b)
+                        || !split_sum(&mut d, w, z, p, q, 256 * x + 2 * b, 256 * y + 2 * a) { return false; }
+                }
+                j += 1;
+            }
+        } else if d[p + 2] == 2 {
+            if !split_sum(&mut d, z, a, p, 256 * b, 32000, 32000)
+                || !split_sum(&mut d, z, b, p, 256 * a, 32000, 32000) { return false; }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// 0 unavailable, 1 split the pending gate, 2 keep the current matrix.
+fn split_frontier(cells: &[u64], state: &mut [u64; 65535]) -> usize {
+    let width = state[6] as usize;
+    let rows = state[5] as usize;
+    let mut d: [u64; 32768] = [0; 32768];
+    if !split_edges(&cells, rows, width, &mut d) { return 0; }
+    let mut left: usize = 6;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        let work = (width * width * width + rows * rows) as u64;
+        if work > state[9] { return 0; }
+        state[9] -= work;
+        let outcome = class_paths(&mut d, width);
+        if outcome != 1 { return outcome; }
+        d[32767] = 0;
+        if !split_bounds(&mut d, rows) { return 0; }
+        if d[32767] == 0 { return 1; }
+    }
+    return 1;
+}
+
+// A local plan contains the two dimensions and all signed cells of
+// each leaf, in traversal order. No certificate bytes enter this pass.
+fn split_append(plan: &mut Vec<u8>, cells: &[u64], rows: usize, width: usize) -> bool uses alloc {
+    if cells.len() != 65535 || rows == 0 || rows > 128 || width == 0 || width > 113 { return false; }
+    let size = 2 + rows * width * 17;
+    if plan.len() > 8388608 - size || !vec_try_reserve(&mut plan, size) { return false; }
+    vec_push(&mut plan, rows as u8);
+    vec_push(&mut plan, width as u8);
+    let mut i: usize = 0;
+    while i < rows * width * 3
+        decreases rows * width * 3 - i
+    {
+        vec_push(&mut plan, cells[i] as u8);
+        let mut j: usize = 0;
+        while j < 2
+            decreases 2 - j
+        {
+            let mut value = cells[i + j + 1];
+            let mut k: usize = 8;
+            while k > 0
+                decreases k
+            {
+                vec_push(&mut plan, (value % 256) as u8);
+                value = value / 256;
+                k -= 1;
+            }
+            j += 1;
+        }
+        i += 3;
+    }
+    return true;
+}
+
+// Component preparation computes the length of literal sequences at
+// their source positions. Rebuild the ancestors without changing the
+// order of hypotheses, unnamed operands or the outer binder ordinals.
+fn component_constants(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
+    let mut table: [u64; 16384] = [0; 16384];
+    let end = m[0] as usize;
+    if end > 65535 || g[0] > 1024 { return false; }
+    let mut i: usize = 4;
+    while i < end
+        decreases end - i
+    {
+        if i > 65531 { return false; }
+        let op = m[i];
+        let mut q = i;
+        if op >= 7 && op != 28 {
+            let x = m[i + 1] as usize;
+            let y = m[i + 2] as usize;
+            if x >= i || y >= i { return false; }
+            let a = table[x / 4] as usize;
+            let b = table[y / 4] as usize;
+            if a < 4 || a > 65531 || b > 65531 { return false; }
+            if op == 8 && (m[a] == 6 || m[a] == 28) {
+                let length = m[a + 2];
+                q = focus_make(&mut m, &mut ctx, 1, length, 0);
+            } else if a != x || b != y {
+                q = focus_make(&mut m, &mut ctx, op, a as u64, b as u64);
+            }
+        }
+        if q == 0 { return false; }
+        table[i / 4] = q as u64;
+        i += 4;
+    }
+    i = 1;
+    while i <= g[0] as usize + 1
+        decreases g[0] as usize + 2 - i
+    {
+        if g[i] < 4 || g[i] >= end as u64 { return false; }
+        g[i] = table[g[i] as usize / 4];
+        i += 1;
+    }
+    return true;
+}
+
+// makoto-class-components/1 accepts two scalar comparisons, with no
+// nested conjunction, universal introduction or conditional in either
+// root. Each component starts with a fresh partition and the original
+// simplified context. Never carry a hypothetical split to the next one.
+fn component_plan(s: &[u8], plan: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut original: [u64; 1026] = [0; 1026];
+    let mut g: [u64; 1026] = [0; 1026];
+    if plan.len() != 0 || !focus_source(&s, &mut m, &mut ctx, &mut original) { return false; }
+    if !component_constants(&mut m, &mut ctx, &mut original) { return false; }
+    if !focus_context(&s, &mut m, &mut ctx, &original, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let a = m[root + 1] as usize;
+    let b = m[root + 2] as usize;
+    if a >= root || b >= root || m[a] < 18 || m[a] > 21 || m[b] < 18 || m[b] > 21 { return false; }
+    g[1] = a as u64;
+    if !class_branches(&s, &mut m, &mut ctx, &g, &mut plan, 1) { return false; }
+    g[1] = b as u64;
+    return class_branches(&s, &mut m, &mut ctx, &g, &mut plan, 1);
+}
+
+fn split_plan(s: &[u8], plan: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if plan.len() != 0 || !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    return class_branches(&s, &mut m, &mut ctx, &g, &mut plan, 2);
+}
+
+// The stack holds only the equivalence relation at each open fork.
+// Propagation rebuilds literal identities and all column labels after
+// restoring a fork. All three work budgets are shared across both arms.
+fn class_branches(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64], plan: &mut Vec<u8>, minimum: usize) -> bool uses alloc {
+    let mut state: [u64; 65535] = [0; 65535];
+    state[10] = 1;
+    if !class_start(&mut m, &mut ctx, &g, &mut state) { return false; }
+    if !class_lists(&s, &m, &mut state) { return false; }
+    if !split_literals(&s, &mut m, &mut ctx, &mut state) { return false; }
+    let count = state[0] as usize;
+    if count < 4 || count > 4096 { return false; }
+    let mut saved: [u64; 24588] = [0; 24588];
+    let mut cells: [u64; 65535] = [0; 65535];
+    let mut pending: usize = 0;
+    let mut depth: usize = 0;
+    let mut leaves: usize = 0;
+    let mut nodes: usize = 63;
+    state[9] = 32000000;
+    while nodes > 0
+        decreases nodes
+    {
+        nodes -= 1;
+        let outcome = class_settle(&m, &mut state);
+        if outcome == 0 || pending > 6 || depth > 6 { return false; }
+        let mut cut = true;
+        if outcome == 2 {
+            cells[0] = 1;
+            cells[1] = 1;
+            cells[2] = 0;
+            state[5] = 1;
+            state[6] = 1;
+        } else if class_matrix(&m, &mut state, &mut cells) {
+            let decision = split_frontier(&cells, &mut state);
+            if decision == 0 { return false; }
+            cut = decision == 2;
+        } else {
+            if state[7] == 0 { return false; }
+            cut = false;
+        }
+        if cut {
+            if !split_append(&mut plan, &cells, state[5] as usize, state[6] as usize) { return false; }
+            leaves += 1;
+            if pending == 0 { return leaves >= minimum && leaves <= 32; }
+            pending -= 1;
+            let start = pending * 4098;
+            let gate = saved[start] as usize;
+            depth = saved[start + 1] as usize;
+            let mut j: usize = 1;
+            while j <= count
+                decreases count + 1 - j
+            {
+                state[25000 + j] = saved[start + 1 + j];
+                j += 1;
+            }
+            state[4] = 0;
+            class_join(&mut state, gate, 2);
+        } else {
+            if pending >= 6 || depth >= 6 || leaves + pending >= 31 { return false; }
+            let gate = state[3] as usize;
+            if gate < 5 || gate > count || class_root(&state, gate) != gate { return false; }
+            let start = pending * 4098;
+            depth += 1;
+            saved[start] = gate as u64;
+            saved[start + 1] = depth as u64;
+            let mut j: usize = 1;
+            while j <= count
+                decreases count + 1 - j
+            {
+                saved[start + 1 + j] = state[25000 + j];
+                j += 1;
+            }
+            pending += 1;
+            class_join(&mut state, gate, 1);
+        }
+    }
+    return false;
+}
+
+fn split_verify(plan: &[u8], cert: &[u8], start: usize) -> bool {
+    if start >= cert.len() || cert[start] != 91 || plan.len() == 0 || plan.len() > 8388608 { return false; }
+    let mut p = start;
+    let mut cells: [u64; 65535] = [0; 65535];
+    let mut weights: [u64; 129] = [0; 129];
+    let mut at: usize = 0;
+    let mut leaves: usize = 0;
+    while at < plan.len()
+        decreases plan.len() - at
+    {
+        if plan.len() - at < 2 || p >= cert.len() || leaves >= 32 { return false; }
+        let rows = plan[at] as usize;
+        let width = plan[at + 1] as usize;
+        at += 2;
+        if rows == 0 || rows > 128 || width == 0 || width > 113 || plan.len() - at < rows * width * 17 { return false; }
+        let end = witness_branch(&cert, p + 1, &mut weights);
+        if end >= cert.len() || weights[0] != rows as u64 { return false; }
+        let mut i: usize = 0;
+        while i < rows * width * 3
+            decreases rows * width * 3 - i
+        {
+            if plan[at] > 1 { return false; }
+            cells[i] = plan[at] as u64;
+            at += 1;
+            let mut j: usize = 0;
+            while j < 2
+                decreases 2 - j
+            {
+                let mut word: u64 = 0;
+                let mut k: usize = 8;
+                while k > 0
+                    decreases k
+                {
+                    k -= 1;
+                    word = word * 256 + plan[at + k] as u64;
+                }
+                at += 8;
+                cells[i + j + 1] = word;
+                j += 1;
+            }
+            i += 3;
+        }
+        if !contradiction(&cells[0..i], &weights[1..rows + 1], width) { return false; }
+        leaves += 1;
+        if at == plan.len() { return leaves >= 2 && cert.len() - end == 2 && cert[end] == 93 && cert[end + 1] == 125; }
+        if cert[end] != 44 { return false; }
+        p = end;
+    }
+    return false;
+}
+
+pub fn replay_splits(s: &[u8], cert: &[u8], start: usize) -> usize uses alloc {
+    let mut plan: Vec<u8> = vec_new();
+    if !split_plan(&s, &mut plan) { return 0; }
+    if !split_verify(&plan, &cert, start) { return 1; }
+    return 2;
+}
+
+pub fn replay_components(s: &[u8], cert: &[u8], start: usize) -> usize uses alloc {
+    let mut plan: Vec<u8> = vec_new();
+    if !component_plan(&s, &mut plan) { return 0; }
+    if !split_verify(&plan, &cert, start) { return 1; }
+    return 2;
+}
+
+
+// makoto-archive-replay/14. Rows stand for c + v.x >= 0 on integers.
+// The scratch row and candidate area are disjoint from every input.
+// A nonzero high limb or an unrepresentable intermediate refuses the
+// whole receipt. Never skip a candidate to fit an arithmetic bound.
+fn cut_gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y > 0
+        decreases y
+    {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    return x;
+}
+
+// Cancel a coordinate by positive multiples of the two rows. Return 1
+// when there is no rounding, 2 for a candidate, and 0 on exhaustion.
+fn cut_cancel(c: &mut [u64; 65535], a: usize, b: usize, k: usize, w: usize) -> usize {
+    let lhs = c[a+k+1];
+    let rhs = c[b+k+1];
+    if lhs == 0 || rhs == 0 || c[a+k] == c[b+k] { return 1; }
+    let common = cut_gcd(lhs, rhs);
+    if common == 0 { return 0; }
+    let x = rhs / common;
+    let y = lhs / common;
+    if x == 0 || y == 0 { return 0; }
+    let tmp = 256*w;
+    let mut div: u64 = 0;
+    let mut i: usize = 0;
+    while i < w
+        decreases w-i
+    {
+        if c[a+i+1] > 18446744073709551615u64 / x || c[b+i+1] > 18446744073709551615u64 / y { return 0; }
+        let l = x*c[a+i+1];
+        let r = y*c[b+i+1];
+        let mut sign = c[a+i];
+        let mut mag: u64 = 0;
+        if sign == c[b+i] {
+            if l > 18446744073709551615u64 - r { return 0; }
+            mag = l+r;
+        } else if l < r {
+            mag = r-l;
+            sign = c[b+i];
+        } else { mag = l-r; }
+        if mag == 0 { sign = 0; }
+        c[tmp+i] = sign;
+        c[tmp+i+1] = mag;
+        c[tmp+i+2] = 0;
+        if i != 0 && div != 1 { div = cut_gcd(div, mag); }
+        i += 3;
+    }
+    if c[tmp+k+1] != 0 { return 0; }
+    if div <= 1 || c[tmp+1] % div == 0 { return 1; }
+    // All variable coefficients divide exactly. For a negative
+    // nonmultiple the floor has magnitude one greater than truncation.
+    c[tmp+1] = c[tmp+1]/div + c[tmp];
+    i = 3;
+    while i < w
+        decreases w-i
+    {
+        if c[tmp+i+1] % div != 0 { return 0; }
+        c[tmp+i+1] = c[tmp+i+1]/div;
+        i += 3;
+    }
+    return 2;
+}
+
+fn cut_less(c: &[u64], a: usize, b: usize) -> bool {
+    if c[a] != c[b] { return c[a] == 1; }
+    if c[a] == 1 { return c[a+1] > c[b+1]; }
+    return c[a+1] < c[b+1];
+}
+
+// Compare support size, then signed coefficient vectors in ordinary
+// lexicographic order. Equal vectors have one tightest constant.
+fn cut_order(c: &[u64], a: usize, b: usize, w: usize) -> usize {
+    let mut l: usize = 0;
+    let mut r: usize = 0;
+    let mut order: usize = 0;
+    let mut i: usize = 3;
+    while i < w
+        decreases w-i
+    {
+        if c[a+i+1] > 0 { l += 1; }
+        if c[b+i+1] > 0 { r += 1; }
+        if order == 0 {
+            if cut_less(&c, a+i, b+i) { order = 1; }
+            else if cut_less(&c, b+i, a+i) { order = 2; }
+        }
+        i += 3;
+    }
+    if l < r { return 1; }
+    if l > r { return 2; }
+    return order;
+}
+
+fn cut_insert(c: &mut [u64; 65535], w: usize, rows: usize, count: usize) -> usize {
+    let tmp = 256*w;
+    let mut p: usize = 0;
+    while p < rows
+        decreases rows-p
+    {
+        if cut_order(&c, tmp, p*w, w) == 0 && !cut_less(&c, tmp, p*w) { return count; }
+        p += 1;
+    }
+    let mut pos = count;
+    p = 0;
+    while p < count && pos == count
+        decreases count-p
+    {
+        let here = (128+p)*w;
+        let order = cut_order(&c, tmp, here, w);
+        if order == 0 {
+            if cut_less(&c, tmp, here) {
+                c[here] = c[tmp];
+                c[here+1] = c[tmp+1];
+            }
+            return count;
+        }
+        if order == 1 { pos = p; }
+        p += 1;
+    }
+    if count >= 128 { return 129; }
+    let dst = (128+pos)*w;
+    let mut i = (128+count)*w;
+    while i > dst
+        decreases i-dst
+    {
+        i -= 1;
+        c[i+w] = c[i];
+    }
+    i = 0;
+    while i < w
+        decreases w-i
+    {
+        c[dst+i] = c[tmp+i];
+        i += 1;
+    }
+    return count+1;
+}
+
+// Each round visits the pairs involving a new row, in production
+// order. Sort and filter the entire candidate set before taking 24.
+fn cut_extend(c: &mut [u64; 65535], rows: usize, columns: usize) -> usize {
+    if rows == 0 || rows > 128 || columns < 2 || columns > 65 { return 0; }
+    let w = 3*columns;
+    let mut n = rows;
+    let mut start: usize = 0;
+    let mut rounds: usize = 3;
+    let mut work: usize = 120000;
+    let mut proposals: usize = 4096;
+    while rounds > 0
+        decreases rounds
+    {
+        rounds -= 1;
+        let mut count: usize = 0;
+        let mut j = start;
+        while j < n
+            decreases n-j
+        {
+            let mut i: usize = 0;
+            while i < j
+                decreases j-i
+            {
+                let mut k: usize = 3;
+                while k < w
+                    decreases w-k
+                {
+                    if work == 0 { return 0; }
+                    work -= 1;
+                    let kind = cut_cancel(&mut c, i*w, j*w, k, w);
+                    if kind == 0 { return 0; }
+                    if kind == 2 {
+                        if proposals == 0 { return 0; }
+                        proposals -= 1;
+                        count = cut_insert(&mut c, w, n, count);
+                        if count > 128 { return 0; }
+                    }
+                    k += 3;
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        if count == 0 { return n; }
+        if count > 24 { count = 24; }
+        if n+count > 128 { return 0; }
+        let mut slot: usize = 0;
+        while slot < count*w
+            decreases count*w-slot
+        {
+            c[n*w+slot] = c[128*w+slot];
+            slot += 1;
+        }
+        start = n;
+        n += count;
+    }
+    return n;
+}
+
+// Reconstruct the single supported branch before consuming any weight.
+fn cut_matrix(graph: &[u8], c: &mut [u64; 65535], shape: &mut [u64; 2]) -> bool {
+    let mut nodes: [u64; 3074] = [0; 3074];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut rows: [u64; 16512] = [0; 16512];
+    if derive(&graph, &mut nodes, &mut data, &mut rows) != 1 { return false; }
+    let columns = nodes[0] as usize;
+    let n = rows[0] as usize;
+    if n == 0 || n > 128 || columns < 2 || columns > 65 { return false; }
+    let w = columns*3;
+    let mut i: usize = 0;
+    while i < n
+        decreases n-i
+    {
+        let src = rows[1+i] as usize;
+        if src > data.len()-w { return false; }
+        let mut j: usize = 0;
+        while j < w
+            decreases w-j
+        {
+            if data[src+j+2] != 0 || data[src+j] > 1 { return false; }
+            c[i*w+j] = data[src+j];
+            c[i*w+j+1] = data[src+j+1];
+            c[i*w+j+2] = 0;
+            j += 3;
+        }
+        i += 1;
+    }
+    let after = cut_extend(&mut c, n, columns);
+    if after <= n || after > 128 { return false; }
+    shape[0] = after as u64;
+    shape[1] = columns as u64;
+    return true;
+}
+
+pub fn replay_integer_cuts(graph: &[u8], cert: &[u8], start: usize) -> bool {
+    if start >= cert.len() || cert[start] != 91 { return false; }
+    let mut cells: [u64; 65535] = [0; 65535];
+    let mut shape: [u64; 2] = [0; 2];
+    if !cut_matrix(&graph, &mut cells, &mut shape) { return false; }
+    let mut weights: [u64; 129] = [0; 129];
+    let end = witness_branch(&cert, start+1, &mut weights);
+    if end >= cert.len() || cert.len()-end != 2 || cert[end] != 93 || cert[end+1] != 125
+        || shape[0] != weights[0] { return false; }
+    let n = shape[0] as usize;
+    let columns = shape[1] as usize;
+    return contradiction(&cells[0..n*columns*3], &weights[1..n+1], columns);
+}

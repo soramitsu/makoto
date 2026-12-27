@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 import corevc_native as native
@@ -149,7 +148,7 @@ def check_trace(raw, *, trace=TRACE, counts=lambda x: (47+49*x,6+8*x)):
 
 def interpreter(work, folder, trace, *, verify=check_trace):
     exe = work/"counter"
-    subprocess.run([sys.executable,"-OB",HERE.parent/"NativeProof/interpreter_driver.py",work,
+    subprocess.run(["sh",HERE.parent/"NativeProof/interpreter_driver.sh",work,
                     HERE/"loan_counter.rs",exe],cwd=ROOT,check=True)
     raw = subprocess.check_output([exe,folder/"core.json"])
     report = verify(raw)

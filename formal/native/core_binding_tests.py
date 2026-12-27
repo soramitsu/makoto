@@ -2,10 +2,18 @@
 import copy
 import unittest
 
-from core_binding import binding_digest
+from core_binding import binding_digest, compare_core
 
 
 class CoreBindingTests(unittest.TestCase):
+    def test_transfer_adapter(self):
+        core = dict(entry=None, files=[], fns=[], lemmas=[], package="m", spec_fns=[],
+                    types=[], consts=[], examples=[])
+        report = compare_core(core, dict(reversed(list(core.items()))))
+        self.assertEqual(report["added_examples"], 0)
+        with self.assertRaisesRegex(ValueError, "executable Core"):
+            compare_core(core, dict(core, package="other"))
+
     def setUp(self):
         self.functions = [{"name":{"module":"m","name":name}} for name in ("a","b")]
         self.core = {"fns": self.functions, "spec_fns": list(reversed(self.functions))}

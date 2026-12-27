@@ -23,18 +23,17 @@ cp -R "$src" "$old"
 patch -d "$old" -p1 < fourlate/previous.patch
 
 # Keep the historical data and the target timing bridge beside the audit.
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R ninth "$runner/"
 mkdir "$runner/fourlate"
 cp fourlate/broad.patch fourlate/early.patch fourlate/cache.patch "$runner/fourlate/"
-mkdir "$runner/plateau"
-cp plateau/target.rs "$runner/plateau/"
 cd "$runner"
 
 run_pair() {
     local name="$1"
     shift
-    python paired.py --previous "$old" --out "$work/$name.csv" "$@"
+    ./paired.sh --previous "$old" --out "$work/$name.csv" "$@"
 }
 
 for pilot in early broad
@@ -50,15 +49,13 @@ do
 done
 
 # Include every match from the preceding 10,000-instance screen.
-ids=$(python -S -c 'import screen_corner
-from pathlib import Path
-print(*screen_corner.selected(Path("ninth/screen.csv.gz")))')
+ids=$(./screen_corner.sh --selected ninth/screen.csv.gz)
 run_pair follow --workers 3 --scaled --dimensions 640 --functions 16 --instances $ids
 run_pair independent --workers 3 --scaled --dimensions 320 640 --functions 16 --instances $(seq 20001 20100)
 
-python benchmark.py --workers 4 --out "$work/fixed.csv"
-python benchmark.py --workers 5 --scaled --out "$work/scaled.csv"
-python benchmark.py --workers 1 --instances 10 --out "$work/serial.csv"
+./benchmark.sh --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --workers 5 --scaled --out "$work/scaled.csv"
+./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
 run_pair main --workers 4 --repeats 4
 run_pair multimodal --workers 4 --repeats 4 --dimensions 320 640 --functions $(seq 15 24) --instances 11 12 13 14 15
 run_pair focus --workers 1 --repeats 16 --dimensions 320 640 --functions 16 --instances 11 12 13 14 15
@@ -76,7 +73,7 @@ run_pair other-new --workers 3 --scaled --dimensions 640 --functions $(seq 1 15)
 run_pair replay640 --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 2409 2454 2457 2459
 for suffix in "" "-repeat"
 do
-    python target_time.py --study fourlate --pairs 16 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study fourlate --pairs 16 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2501 2550)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2501 2550)
 done
@@ -90,13 +87,13 @@ do
     fi
     for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
     do
-        python overhead.py --previous "$old" --short-batches $flag --out "$work/overhead$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --out "$work/overhead$layout$suffix.csv"
     done
     for suffix in "" "-repeat" "-3"
     do
-        python overhead.py --previous "$old" --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
-        python overhead.py --previous "$old" --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
-        python overhead.py --previous "$old" --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
     done
 done
 
@@ -118,9 +115,9 @@ do
     for variant in current search table cache
     do
         (cd "$work/$variant/examples/learn-minimize/scaling" &&
-            python overhead.py --previous "$old" --short-batches --evict-dimensions \
+            ./overhead.sh --previous "$old" --short-batches --evict-dimensions \
                 --out "$work/stress-$variant-$trial.csv")
     done
 done
-python overhead.py --previous "$old" --check-inputs
-python fourlate.py "$work" --replay "$old"
+./overhead.sh --previous "$old" --check-inputs
+./study.sh fourlate "$work" --replay "$old"

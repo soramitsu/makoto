@@ -190,7 +190,8 @@ def run(image, out):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     rule_files = [Path(__file__).resolve(), HERE/'guards.lean.inc', HERE.parent/'Flow.lean',
-                  HERE.parent/'flow.py', HERE.parent/'macho.py']
+                  HERE.parent/'flow.py', HERE.parent / "macho.py", HERE.parent / "core_binding.py",
+                   HERE.parent / "image/Kamotsu.toml", *(HERE.parent / "image/src").rglob("*.mkt")]
     def source_hashes():
         return {str(p.relative_to(HERE.parents[2])):hashlib.sha256(p.read_bytes()).hexdigest() for p in rule_files}
     rules = source_hashes()

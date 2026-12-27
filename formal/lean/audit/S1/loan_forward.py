@@ -4,7 +4,6 @@ from hashlib import sha256
 import gzip
 import json
 import os
-import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -47,7 +46,7 @@ def capture(root, compiler, observer, harness):
     with tempfile.TemporaryDirectory(prefix="forward-interpreter-") as tmp:
         work = Path(tmp).resolve()
         exe = work/"observe"
-        subprocess.run([sys.executable,"-OBS",DRIVER,work,RUST,exe],check=True,
+        subprocess.run(["sh",DRIVER,work,RUST,exe],check=True,
                        env=dict(os.environ,CARGO_BUILD_JOBS="1"))
         raw = subprocess.check_output([exe,path/"core.json"])
         (root/"interpreter.json.gz").write_bytes(gzip.compress(raw,mtime=0))
@@ -61,8 +60,15 @@ ROOT = "LoanForwardEvaluate"
 CONTROLS = "dropped reversed flatRank missing previous wrongName projectedArgument".split()
 
 
-DRIVER = machine.HERE.parent/"NativeProof/interpreter_driver.py"
+DRIVER = machine.HERE.parent/"NativeProof/interpreter_driver.sh"
 RUST = machine.HERE/"loan_forward.rs"
+# The sealed packet predates the Makoto probe. Its driver identity is
+# historical metadata. Fresh captures bind the full build and link driver.
+ARCHIVED_DRIVER = "e8521bfa445a9b48fc152001f4e85c8002ed5bf3285dcbc5111ae5d94adc6bec"
+# The two launcher versions linked byte-identical loan_forward and
+# loan_counter observers with the same Cargo artifacts and output paths.
+# Requalify the adapter before using a changed driver with the old report.
+REPLAY_DRIVER = "092c54b4a15ea0443a6f59f8f1fbe6c3cad1bf8af4b9220b9fc9b44c05a772af"
 RUNS = "875e43b72346dbc4aedefc83a74f19fec744db1cb6db6cba5a8e7ab1f5cabe90"
 EVAL = """import Lean
 import LoanForwardEvaluate
@@ -91,7 +97,19 @@ def observed_rows(root):
     return [[i,*before,*after] for i,_,_,before,after in rows]
 
 
-def validate(root, kernel):
+def driver_digest():
+    probes = DRIVER.parent / "probes"
+    files = [DRIVER, DRIVER.parent / "probe.sh", probes / "Kamotsu.toml",
+             *sorted((probes / "src").rglob("*.mkt"))]
+    return sha256(obs.canonical({str(p.relative_to(DRIVER.parent)): obs.sha(p) for p in files})).hexdigest()
+
+
+def sealed_driver():
+    check(driver_digest() == REPLAY_DRIVER, "changed forwarding probe or link command")
+    return ARCHIVED_DRIVER
+
+
+def validate(root, kernel, driver=None):
     path = root/"Forward"
     release = lengths.loan_counter.validate(path,archive=ARCHIVE,fixture="LoanForward.mkt",total=3)
     traces = json.loads(gzip.decompress((root/"observed.json.gz").read_bytes()))
@@ -107,7 +125,7 @@ def validate(root, kernel):
         check(audited["matrices"]==[[[-1]]] and cert["weights"]==[[1]],"changed signed claim")
         selectors.append([goal["id"],cert["translation"]])
     observations = observed_rows(root)
-    runs = dict(trace=RUNS,source=obs.sha(RUST),driver=obs.sha(DRIVER),count=len(observations),
+    runs = dict(trace=RUNS,source=obs.sha(RUST),driver=driver or sealed_driver(),count=len(observations),
                 evaluation=sha256(EVAL.encode()).hexdigest(),
                 rows=sha256(obs.canonical(observations)).hexdigest())
     return dict(release=release,traces=OBSERVED,selectors=selectors,controls=rejected,interpreter=runs,
@@ -136,7 +154,7 @@ def dependency_audit(modules):
     return template
 
 
-def projection(owner, artifacts, packet):
+def projection(owner, artifacts, packet, *, driver=None):
     prior, extra, _, _, old = summaries.projection(owner,artifacts)
     raw = (artifacts/"summaries/report.json").read_bytes()
     check(sha256(raw).hexdigest()==summaries.PIN,"changed parent report")
@@ -145,7 +163,7 @@ def projection(owner, artifacts, packet):
           "source or earlier release changed")
     prior.update(extra)
     observed = json.loads(gzip.decompress((artifacts/"rebase/observed.json.gz").read_bytes()))
-    production = validate(packet,observed[3]["kernel"])
+    production = validate(packet,observed[3]["kernel"],driver)
     new = {"LoanForward"+n:(machine.HERE/f"LoanForward{n}.lean").read_text() for n in HAND}
     new["LoanForwardEvidence"] = instance(packet/"Forward")
     check(not new.keys() & prior.keys(),"module name collision")
@@ -184,8 +202,12 @@ def main():
     check(not (args.check_report and (args.checked_dependencies or any(tools))),"offline mode")
     if any(tools):
         check(all(tools) and args.packet,"supply all tools and a new --packet path together")
+        driver = driver_digest()
         capture(packet, *(tool.resolve() for tool in tools))
-    prior,new,audit,sweep,inputs = projection(owner,artifacts,packet)
+        check(driver == driver_digest(), "changed interpreter driver during capture")
+    else:
+        driver = None
+    prior,new,audit,sweep,inputs = projection(owner,artifacts,packet,driver=driver)
     print(f"Matched {len(prior)} parent modules and {len(new)} new modules. "
           "Three production receipts and their traces agree.",flush=True)
     if args.emit:

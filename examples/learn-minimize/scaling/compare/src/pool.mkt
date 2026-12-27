@@ -1,0 +1,587 @@
+use std::bytes::equal;
+use std::csv::field;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::float_parse::parse;
+use std::float_parse::ratio;
+use std::binary64::from_u64;
+use std::binary64::div;
+use std::fs::read;
+use stats::median;
+use std::statistics::median_bits;
+use stats::interval;
+use stats::select;
+use stats::write;
+use trial::Trial;
+
+fn file(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut arg = [0u8; 4096];
+    let n = os_arg(i, &mut arg);
+    if n <= 0 {
+        return None;
+    }
+    match read(&arg[0..n as usize], 134217728) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn push(out: &mut Vec<u64>, x: u64) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut out, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut out, x);
+    true
+}
+
+fn space()
+    uses io
+{
+    print_str(" ");
+}
+
+fn bounds(values: &[u64]) -> bool
+    uses io
+{
+    let k = match interval(values.len()) {
+        Some(i) => i,
+        None => {
+            return false;
+        },
+    };
+    if k >= values.len() {
+        return false;
+    }
+    let lo = write(select(&values, k), 4, 0, 0);
+    space();
+    let hi = write(select(&values, values.len() - 1 - k), 4, 0, 0);
+    println();
+    lo && hi
+}
+
+fn confidence() -> bool
+    uses io, env, alloc
+{
+    let mut values: Vec<u64> = vec_new();
+    let mut arg = [0u8; 128];
+    for i in 2usize..1000002 {
+        let n = os_arg(i, &mut arg);
+        if n == -2 {
+            break;
+        }
+        if n <= 0 {
+            return false;
+        }
+        let x = match parse(&arg[0..n as usize]) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        if x >= 0x8000000000000000 {
+            return false;
+        }
+        let ok = push(&mut values, x);
+        if !ok {
+            return false;
+        }
+    }
+    bounds(&values)
+}
+
+struct Batch {
+    key: usize,
+    previous: u64,
+    current: u64,
+    quotient: u64,
+}
+
+fn native_rows(data: &[u8], size: u64, out: &mut Vec<Batch>) -> Option<usize>
+    uses alloc
+{
+    let names = b"workload,d,budget,repeat,runs,previous_ns,current_ns";
+    let mut pos = names.len();
+    if pos >= data.len() || (data[pos] != 13 && data[pos] != 10) || size == 0 || size > 2400 {
+        return None;
+    }
+    // The swapped experiments deliberately reverse execution order. Their
+    // headers identify the solver side independently of its physical column.
+    let swapped = equal(&data[0..pos], b"workload,d,budget,repeat,runs,current_ns,previous_ns");
+    if !swapped && !equal(&data[0..pos], &names) {
+        return None;
+    }
+    let repeats = 2400u64 / size;
+    if repeats > 2400 {
+        return None;
+    }
+    let mut seen = [false; 28800];
+    let mut count = 0usize;
+    while pos < data.len()
+        invariant count <= pos
+        decreases data.len() - pos
+    {
+        if data[pos] == 13 || data[pos] == 10 {
+            pos += 1;
+            continue;
+        }
+        let mut cursor = pos;
+        let mut cells = [0u64; 7];
+        for i in 0usize..7 {
+            let c = field(&data, cursor)?;
+            if c.start > c.end || c.end > data.len() || c.last != (i == 6) {
+                return None;
+            }
+            if i == 0 {
+                if equal(&data[c.start..c.end], b"replay") {
+                    cells[0] = 1;
+                } else if !equal(&data[c.start..c.end], b"quadratic") {
+                    return None;
+                }
+            } else {
+                cells[i] = parse_u64(&data[c.start..c.end])?;
+            }
+            cursor = c.next;
+        }
+        if cursor <= pos {
+            return None;
+        }
+        pos = cursor;
+        let d = if cells[1] == 320 {
+            0usize
+        } else if cells[1] == 640 {
+            1usize
+        } else {
+            return None;
+        };
+        let cap = if cells[2] == 64 {
+            0usize
+        } else if cells[2] == 128 {
+            1usize
+        } else if cells[2] == 256 {
+            2usize
+        } else {
+            return None;
+        };
+        let n = cells[3];
+        if cells[0] > 1
+            || n == 0
+            || n > repeats
+            || n > 2400
+            || cells[4] != size
+            || cells[5] == 0
+            || cells[6] == 0 {
+            return None;
+        }
+        let key = (cells[0] as usize) * 6 + 3 * d + cap;
+        if key >= 12 {
+            return None;
+        }
+        let index = key * 2400 + (n as usize) - 1;
+        if index >= 28800 || seen[index] {
+            return None;
+        }
+        seen[index] = true;
+        let den = 1000 * (size as u128);
+        let previous = if swapped { cells[6] } else { cells[5] };
+        let current = if swapped { cells[5] } else { cells[6] };
+        let a = ratio(previous as u128, den);
+        let b = ratio(current as u128, den);
+        let r = div(b, a)?;
+        let room = vec_try_reserve(&mut out, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut out, Batch { key: key, previous: a, current: b, quotient: r });
+        count += 1;
+    }
+    if count != 12 * (repeats as usize) {
+        return None;
+    }
+    Some(count)
+}
+
+fn workload(
+    rows: &[Batch],
+    key: usize,
+    per_file: usize,
+    precision: usize,
+    ranges: bool,
+) -> Option<u64>
+    uses io, alloc
+{
+    if key >= 12 || per_file == 0 {
+        return None;
+    }
+    let mut a: Vec<u64> = vec_new();
+    let mut b: Vec<u64> = vec_new();
+    let mut quotients: Vec<u64> = vec_new();
+    let mut start = 0usize;
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    for j in 0usize..rows.len() {
+        if rows[j].key == key {
+            let x = push(&mut a, rows[j].previous);
+            let y = push(&mut b, rows[j].current);
+            let z = push(&mut quotients, rows[j].quotient);
+            if !x || !y || !z {
+                return None;
+            }
+        }
+        if ranges && (j + 1) % per_file == 0 {
+            if start >= quotients.len() {
+                return None;
+            }
+            let r = median(&quotients[start..quotients.len()])?;
+            if r < lo {
+                lo = r;
+            }
+            if r > hi {
+                hi = r;
+            }
+            start = quotients.len();
+        }
+    }
+    if key < 6 {
+        print_str("quadratic ");
+    } else {
+        print_str("replay ");
+    }
+    if key % 6 < 3 {
+        print_str("320 ");
+    } else {
+        print_str("640 ");
+    }
+    let budgets = [64u64, 128, 256];
+    print_uint(budgets[key % 3]);
+    space();
+    let old_time = median_bits(&mut a)?;
+    let new_time = median_bits(&mut b)?;
+    let r = median_bits(&mut quotients)?;
+    let x = write(old_time, precision, 0, 0);
+    space();
+    let y = write(new_time, precision, 0, 0);
+    space();
+    let z = write(r, 4, 0, 0);
+    if !x || !y || !z {
+        return None;
+    }
+    if ranges {
+        space();
+        let left = write(lo, 4, 0, 0);
+        space();
+        let right = write(hi, 4, 0, 0);
+        if !left || !right {
+            return None;
+        }
+    }
+    println();
+    Some(r)
+}
+
+fn overhead() -> Option<u64>
+    uses env, fs, alloc, io
+{
+    let size = argument(2, 2400)?;
+    let precision = argument(3, 6)?;
+    let ranges = argument(4, 1)?;
+    let count = argument(5, 65536)?;
+    if count == 0 || count > 65536 {
+        return None;
+    }
+    let mut rows: Vec<Batch> = vec_new();
+    let mut per_file = 0usize;
+    for i in 0usize..count as usize {
+        let data = file(i + 6)?;
+        per_file = native_rows(&data, size, &mut rows)?;
+    }
+    for k in 0usize..12 {
+        let outcome = workload(&rows, k, per_file, precision as usize, ranges == 1)?;
+        if outcome == 0 {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+struct Case {
+    d: u64,
+    f: u64,
+    instance: u64,
+    head: usize,
+}
+
+struct Pair {
+    source: usize,
+    repeat: u64,
+    previous: u64,
+    current: u64,
+    next: usize,
+}
+
+fn key(cases: &mut Vec<Case>, row: &Trial) -> Option<usize>
+    uses alloc
+{
+    let mut i = cases.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i >= cases.len() {
+            return None;
+        }
+        if cases[i].d == row.dimension
+            && cases[i].f == row.function
+            && cases[i].instance == row.instance {
+            return Some(i);
+        }
+    }
+    let slot = cases.len();
+    let room = vec_try_reserve(&mut cases, 1);
+    if !room {
+        return None;
+    }
+    vec_push(
+        &mut cases,
+        Case { d: row.dimension, f: row.function, instance: row.instance, head: usize::MAX },
+    );
+    Some(slot)
+}
+
+fn sample(
+    pairs: &mut Vec<Pair>,
+    head: usize,
+    row: &Trial,
+    source: usize,
+    field: usize,
+) -> Option<usize>
+    uses alloc
+{
+    if field > 4 {
+        return None;
+    }
+    let value = if field == 0 || (field == 1 && row.hits[0] == 0) {
+        row.duration
+    } else if field == 1 {
+        row.times[0]
+    } else {
+        row.times[field - 2]
+    };
+    if value == 0 {
+        return None;
+    }
+    let mut index = head;
+    for i in 0usize..pairs.len() {
+        if index >= pairs.len() {
+            break;
+        }
+        if pairs[index].source == source && pairs[index].repeat == row.repeat {
+            if row.side == 0 {
+                if pairs[index].previous != 0 {
+                    return None;
+                }
+                pairs[index].previous = value;
+            } else {
+                if pairs[index].current != 0 {
+                    return None;
+                }
+                pairs[index].current = value;
+            }
+            return Some(head);
+        }
+        index = pairs[index].next;
+    }
+    let slot = pairs.len();
+    let room = vec_try_reserve(&mut pairs, 1);
+    if !room {
+        return None;
+    }
+    let a = if row.side == 0 { value } else { 0u64 };
+    let b = if row.side == 1 { value } else { 0u64 };
+    vec_push(
+        &mut pairs,
+        Pair { source: source, repeat: row.repeat, previous: a, current: b, next: head },
+    );
+    Some(slot)
+}
+
+fn collect(
+    data: &[u8],
+    source: usize,
+    field: usize,
+    cases: &mut Vec<Case>,
+    pairs: &mut Vec<Pair>,
+) -> Option<usize>
+    uses alloc
+{
+    let h = trial::header(&data, true)?;
+    let mut pos = h.next;
+    let before = pairs.len();
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let row = trial::read(&data, pos, &h)?;
+        if row.next <= pos {
+            return None;
+        }
+        pos = row.next;
+        let k = key(&mut cases, &row)?;
+        if k >= cases.len() {
+            return None;
+        }
+        let head = sample(&mut pairs, cases[k].head, &row, source, field)?;
+        cases[k].head = head;
+    }
+    if pairs.len() == before {
+        return None;
+    }
+    Some(pairs.len())
+}
+
+fn series(pairs: &[Pair], head: usize, adjacent: &mut Vec<u64>) -> Option<u64>
+    uses alloc
+{
+    let mut a: Vec<u64> = vec_new();
+    let mut b: Vec<u64> = vec_new();
+    let mut index = head;
+    for i in 0usize..pairs.len() {
+        if index >= pairs.len() {
+            break;
+        }
+        let x = from_u64(pairs[index].previous);
+        let y = from_u64(pairs[index].current);
+        if x == 0 || y == 0 {
+            return None;
+        }
+        let r = div(y, x)?;
+        let p = push(&mut a, x);
+        let q = push(&mut b, y);
+        let ok = push(&mut adjacent, r);
+        if !p || !q || !ok {
+            return None;
+        }
+        index = pairs[index].next;
+    }
+    let old_time = median_bits(&mut a)?;
+    let new_time = median_bits(&mut b)?;
+    div(new_time, old_time)
+}
+
+fn group(cases: &[Case], pairs: &[Pair], d: u64, intervals: bool) -> Option<u64>
+    uses alloc, io
+{
+    let mut ratios: Vec<u64> = vec_new();
+    let mut adjacent: Vec<u64> = vec_new();
+    let mut wins = 0usize;
+    let mut next = u64::MAX;
+    for i in 0usize..cases.len()
+        invariant wins <= i
+    {
+        let dimension = cases[i].d;
+        if dimension > d && dimension < next {
+            next = dimension;
+        }
+        if d == 0 || dimension == d {
+            let r = series(&pairs, cases[i].head, &mut adjacent)?;
+            if r < 0x3ff0000000000000 {
+                wins += 1;
+            }
+            let ok = push(&mut ratios, r);
+            if !ok {
+                return None;
+            }
+        }
+    }
+    let r = median_bits(&mut ratios)?;
+    let j = median_bits(&mut adjacent)?;
+    if d == 0 {
+        print_str("all");
+    } else {
+        print_uint(d);
+    }
+    space();
+    print_uint(ratios.len() as u64);
+    space();
+    let a = write(r, 4, 0, 0);
+    space();
+    print_uint(wins as u64);
+    space();
+    print_uint(adjacent.len() as u64);
+    space();
+    let b = write(j, 4, 0, 0);
+    println();
+    if !a || !b {
+        return None;
+    }
+    if intervals && ratios.len() >= 6 {
+        print_str("95% median ratio interval ");
+        let ok = bounds(&ratios);
+        if !ok {
+            return None;
+        }
+    }
+    Some(next)
+}
+
+fn pooled() -> Option<u64>
+    uses env, fs, alloc, io
+{
+    let field = argument(2, 4)?;
+    let intervals = argument(3, 1)?;
+    let count = argument(4, 65536)?;
+    if count == 0 || count > 65536 {
+        return None;
+    }
+    let mut cases: Vec<Case> = vec_new();
+    let mut pairs: Vec<Pair> = vec_new();
+    for i in 0usize..count as usize {
+        let n = 5 + 2 * i;
+        let data = file(n)?;
+        let total = collect(&data, i, field as usize, &mut cases, &mut pairs)?;
+        if total == 0 {
+            return None;
+        }
+    }
+    print_str("Pooled timings");
+    for i in 0usize..count as usize {
+        let mut name = [0u8; 4096];
+        let n = os_arg(6 + 2 * i, &mut name);
+        if n <= 0 {
+            return None;
+        }
+        space();
+        print_bytes(&name[0..n as usize]);
+    }
+    println();
+    print_str("dimension cases median_ratio faster pairs median_adjacent_ratio");
+    println();
+    let mut d = 0u64;
+    if cases.len() == usize::MAX {
+        return None;
+    }
+    for i in 0usize..cases.len() + 1 {
+        d = group(&cases, &pairs, d, intervals == 1)?;
+        if d == u64::MAX {
+            break;
+        }
+    }
+    Some(count)
+}
+
+pub fn run(mode: u64) -> bool {
+    if mode == 3 {
+        return confidence();
+    }
+    if mode < 1 || mode > 2 {
+        return false;
+    }
+    let outcome = if mode == 1 { overhead() } else { pooled() };
+    match outcome {
+        Some(_) => true,
+        None => false,
+    }
+}

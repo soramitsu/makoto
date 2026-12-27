@@ -1,6 +1,6 @@
 # Makoto 0.1 Lean proof library
 
-Run `./check.sh` from `formal/lean/` with the installed Lean 4.30.0 toolchain and Python 3. The Lake manifest has no package dependencies. The check builds with `lake build --wfail`, compiles the fixtures offline, audits the proofs and runs the real-goal harness on Ukehi's golden modules. The token scan covers authored sources and embedded Lean, with narrow exceptions for literal Rust linker flags and named Rust source probes in the host-side audit scripts.
+Run `./check.sh` from `formal/lean/` with the installed Lean 4.30.0 toolchain, Python 3 and a current build of Kamotsu on `PATH` or selected by `KAMOTSU`. The Lake manifest has no package dependencies. The check builds with `lake build --wfail`, compiles the fixtures offline, audits the proofs and runs the real-goal harness on Ukehi's golden modules. The token scan covers authored sources and embedded Lean, with narrow exceptions for literal Rust linker flags and named Rust source probes in the host-side audit scripts.
 
 ## Rules 2 helper checks
 
@@ -44,7 +44,7 @@ rejections produce no domain to check.
 
 Run `bash audit/NativeProof/check.sh` with Python 3.10 or newer on the
 path to build the independent audit modules and run the negative controls.
-After that build, `python3 -B audit/NativeProof/well_formed_types.py --mutations`
+After that build, `bash audit/NativeProof/lowering.sh well_formed_types --mutations`
 repeats just the source lift and its mutation tests.
 
 ## Replay base and termination
@@ -107,12 +107,12 @@ Exhaustion leaves the obligation open. The search midpoint fixtures exercise sor
 
 ## Real generated goals
 
-`tests/real/run.py` checks the portfolio on the modules Ukehi actually emits. It reads `crates/ukehi/tests/golden/<program>/{Defs,Goals}.lean` and `goals.txt` without changing them. It copies each pair to `.lake/real/<program>/MakotoPkg/` and compiles it under the three fixed frontend options. It then elaborates the exact A1 §8.7 wrapper with `ukehi_auto` for every goal and audits each closed proof as above. `check.sh` runs it and prints a skip message when the golden directory is absent.
+`tests/real/run.sh` checks the portfolio on the modules Ukehi actually emits. It reads `crates/ukehi/tests/golden/<program>/{Defs,Goals}.lean` and `goals.txt` without changing them. It copies each pair to `.lake/real/<program>/MakotoPkg/` and compiles it under the three fixed frontend options. It then elaborates the exact A1 §8.7 wrapper with `ukehi_auto` for every goal and audits each closed proof as above. `check.sh` runs it and prints a skip message when the golden directory is absent.
 
 ```
-lake env python3 tests/real/run.py                      # all programs, audited
-lake env python3 tests/real/run.py --program touch_slice --goal 12 --no-audit
-lake env python3 tests/real/run.py --golden DIR --record observed.txt
+lake env bash tests/real/run.sh                      # all programs, audited
+lake env bash tests/real/run.sh --program touch_slice --goal 12 --no-audit
+lake env bash tests/real/run.sh --golden DIR --record observed.txt
 ```
 
 `tests/real/expected.txt` lists one line per goal: `<program> G<n> auto|script|open <obligation id> [note]`.
@@ -183,14 +183,45 @@ The audit runs in a fresh process per fixture or wrapper. It collects dependenci
 
 ## Parallel maps and scalar fallback
 
-The [caller audit](audit/parallel_guards.py) checks the initial loop index,
+The [caller audit](audit/parallel_guards.sh) checks the initial loop index,
 the declarations and the slice bounds emitted by the compiler. The
-[shift audit](audit/parallel_shift_guards.py) compares Lean with compiled
-C at 8, 16, 32 and 64 bits. Controls change the caller, shift bound,
-argument order and mask. The [fallback audit](audit/parallel_scalar_fallback.py)
+[shift audit](audit/parallel_shift_guards.sh) uses a [Makoto reader](audit/shift/src/main.mkt)
+to extract plans from emitted C and compare its execution with the scalar
+result at 8, 16, 32 and 64 bits. Lean checks every plan and its counterexamples.
+Controls change the caller, shift bound,
+argument order and mask. The [fallback audit](audit/parallel/fallback.sh)
 checks the individual stores and fault outcomes for one and two input
 streams. Run `bash formal/lean/check.sh` from the repository root for
-these checks and the [lane and dispatch proofs](audit/parallel_lanes.py).
+these checks and the [lane](audit/parallel_lanes.sh) and
+[dispatch](audit/parallel_dispatch.sh) proofs.
+
+The [Makoto reader](audit/parallel/src/main.mkt) checks the C emitted in
+ordinary and release modes, decodes fault messages and reconstructs the
+Lean definitions. It also computes the scalar reference for all 680 callback
+ranges. The C harness records the actual memory after each call. The audit
+passes the observed differences to Lean and replays the resulting theorems
+with `leanchecker`.
+
+Run `formal/lean/audit/parallel_lanes.sh --work-dir /path/to/new-directory`
+to retain the emitted C, Ukehi declarations, observed buffers, control
+diagnostics and Lean modules. The launcher needs Kamotsu from this checkout,
+jq, a C compiler and the pinned Lean toolchain. It builds the compiler and
+publication observer with Cargo offline unless you supply `--makotoc FILE`
+and `--observer FILE`. Use matching revisions of both executables.
+
+Each retained `runtime/inputs1`, `runtime/inputs2`, `fixed/inputs1` and
+`fixed/inputs2` directory has a `Stores.lean` proof and a
+`ControlWitnesses.lean` file with concrete differences. The audit requires
+both the rejection of a changed store equation and an independently checked
+word that distinguishes the changed computation. The
+[pipeline controls](audit/parallel/pipeline.sh) also check the location and
+diagnostic of the first proof failure for a changed guard or worker.
+
+This reader supports the specific emitted map, integer helpers and grouped
+local declarations. Its [source contracts](audit/parallel/src/scan.spec.mkt)
+cover bounds and decimal spelling. The C-to-Lean translation and the host C
+compiler remain trusted. The range probe uses a little-endian, 64-bit host
+and a dispatch stub that executes workers in reverse order.
 
 ## Grouped CRC64 copies on ARM64
 
@@ -207,8 +238,10 @@ The native CRC-16 audit proves the slicing-by-four tables and 128-bit carry-less
 To compare the native proof with the actual package contract and the Rust reference, run the following from the Makoto repository root. The command regenerates the selected package’s Lean definitions through Kamotsu and Ukehi in a temporary directory and runs leanchecker on the resulting proof.
 
 ```sh
-python3 formal/lean/audit/check_norito_crc16.py --package libraries/norito --iroha ../iroha
+formal/lean/audit/check_norito_crc16.sh --package libraries/norito --iroha ../iroha
 ```
+
+The [Makoto checker](audit/Norito/checksum/src/main.mkt) compares the Rust body and constants. Run `formal/lean/audit/Norito/checksum/check.sh` for the source mutations and digest tests with Kamotsu alone. The [CRC64 contract check](../native/crc64_contract.sh) accepts the same `--package` argument and can save the exact definitions checked by Lean with `--retain-definitions FILE`.
 
 The theorem identifies Norito’s generated `literal::crc` for every byte list, including a tag, the colon byte and a body. The Rust check compares the complete checksum function and its parameters with that recurrence. The compiled C implementation relies on the target’s fixed-width operations, byte ordering, intrinsic semantics and C compiler. Checked native tests exercise those implementation assumptions. The public parser and formatter retain their own package contracts.
 

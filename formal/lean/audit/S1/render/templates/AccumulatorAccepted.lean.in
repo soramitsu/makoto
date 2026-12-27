@@ -1,0 +1,48 @@
+
+theorem observed_valid : Valid observed.goals := by
+  unfold observed
+  flow_valid
+
+theorem accepted : ∀ q, CoreBytes.Projected bytes decodeFlow q → Correct (program q) :=
+  Total.released projected allowed matched observed_valid
+
+theorem extended : ∀ q, CoreBytes.Projected bytes decodeFlow q → Correct (program q) :=
+  Extended.released projected (by core_refl) ⟨by core_refl,matched.printed⟩ observed_valid
+
+-- Pin the contract of the procedure at position six directly on the decoded
+-- table. There is no independent model of its body or its loop.
+private theorem input :
+    ((program ds).lookup 6).pre = fun s =>
+      ∃ xs, s = initial xs ∧ xs.length = 1 ∧ (∀ x ∈ xs, wf x) ∧ clauses s none [] := by
+  core_refl
+
+private theorem output :
+    ((program ds).lookup 6).post = fun s _ v =>
+      wf v ∧ clauses s (some v) [.binary .eq .result (.reg 0)] := by
+  core_refl
+
+theorem result {q : Table} (decoded : CoreBytes.Projected bytes decodeFlow q)
+    (x : Int) (range : wf x) :
+    let p := program q
+    Terminates p (p.lookup 6).body (initial [x]) ∧
+    (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret x) g ∧ g) ∧
+    ∀ v, (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret v) g) ↔ v = x := by
+  cases projected.unique decoded
+  have ready : ((program ds).lookup 6).pre (initial [x]) := by
+    rw [input]
+    exact ⟨[x],rfl,rfl,by simpa using range,by simp [clauses]⟩
+  have value {t v} (postcond : ((program ds).lookup 6).post (initial [x]) t v) : v = x := by
+    rw [output] at postcond
+    have eq := (postcond.2 _ List.mem_cons_self).2
+    simpa [eval,compute,initial] using eq
+  have ok := accepted ds projected
+  obtain ⟨term,t,v,g,run,checked,postcond⟩ := ok.total _ _ ready (total _ _)
+  have returned := value postcond
+  subst v
+  refine ⟨term,⟨t,g,run,checked⟩,fun y => ⟨?_,?_⟩⟩
+  · rintro ⟨u,h,exec⟩
+    obtain ⟨w,same,spec⟩ := (ok.safe _ _ ready _ _ _ exec).2.resolve_left (by simp)
+    cases same
+    exact value spec
+  · rintro rfl
+    exact ⟨t,g,run⟩

@@ -8,42 +8,26 @@ import os
 import re
 import subprocess
 
+from core_binding import compare_core, core_check, encoded, run_checker
 from macho import require
 from norito import digest, sha
-from release.core_equivalence import compare_core
+
+
+def signed_clauses(core, mode, fid=None):
+    args = [] if fid is None else [str(fid)]
+    return run_checker("release/signed", [mode], [encoded(core)], trailing=args).decode()
 
 
 def bind_source(image, checked_bytes, canonical, ofuda, replay):
-    cert = json.loads(ofuda)
-    summary = cert["summary"]
-    count = len(cert["obligations"])
-    require(cert["stage"] == "S0" and cert["package"]["name"] == "norito"
-            and cert["package"]["kind"] == "lib" and cert["assumptions"] == []
-            and summary == {"total": count, "proved": count, "open": 0, "assumed": 0} and count
-            and all(o["status"] == "proved" and o["evidence"] for o in cert["obligations"]),
-            "expected a fully proved Norito source Ofuda")
-    core_id = digest("core", canonical)
-    artifact_id = digest("artifact", canonical)
-    ofuda_id = digest("ofuda", ofuda)
-    require(cert["core"] == core_id and cert["artifact"]["digest"] == artifact_id
-            and cert["artifact"]["size"] == len(canonical), "signed Core differs from source Ofuda")
-    messages = [json.loads(line) for line in replay.splitlines()]
-    verified = [m for m in messages if m["kind"] == "verify"]
-    require(len(verified) == 1 and verified[0]["ofuda"] == ofuda_id
-            and verified[0]["artifact"] == artifact_id and verified[0]["outcome"] == "accepted"
-            and not any(m.get("severity") == "error" for m in messages),
-            "independent verifier did not accept this source Ofuda and artifact")
+    # Preserve the verifier's raw bytes for every identity. Only the Core
+    # transfer uses sorted JSON, independently of the linked entry map.
+    receipt = json.loads(core_check("source", checked_bytes, canonical, ofuda, replay))
     checked, signed = json.loads(checked_bytes), json.loads(canonical)
     transfer = compare_core(checked, signed)
     entries = image.core_entries(checked)
     require(image.core_entries(signed) == entries, "signed Core-to-library entry bindings differ")
-    return dict(checked_core_sha256=sha(checked_bytes), signed_core_sha256=sha(canonical),
-                ofuda_sha256=sha(ofuda), core=core_id, artifact=artifact_id, ofuda=ofuda_id,
-                independent_verifier_sha256=sha(replay), source_tree=cert["sources"]["tree"],
-                stage=cert["stage"], obligations=summary, linked_core_entries=len(entries),
-                linked_generated_entries=len(image.starts) - len(entries), transfer=transfer,
-                exact_canonical_bytes=checked_bytes == canonical,
-                exact_emit_core_bytes=checked_bytes == canonical + b"\n")
+    return dict(receipt, linked_core_entries=len(entries),
+                linked_generated_entries=len(image.starts) - len(entries), transfer=transfer)
 
 
 def bind_revision_receipt(source, ofuda, replay, receipt, repositories):

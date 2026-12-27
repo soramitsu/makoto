@@ -18,19 +18,13 @@ from release import normal_effects
 from release.normal_effects import generated_routines
 from release.progress import run as check_width_progress
 from release.scalars import check as check_encoder
-from crc64_contract import check as checksum_contract
 from release.crc_span import check as crc64_wrapper
 from crc64_machine import check as check_crc64
 from flow import run as check_flow
 from macho import Image, require
 from norito import PACKAGE, ROOT, build, command, parse_source_verification, sha, snapshot_source, write_json
-from saniwa.verify import native_evidence
-from saniwa.entry_mutations import check as entry_controls
-from saniwa.guard_mutations import check as guard_controls
-from saniwa.width_mutations import check as width_controls
-from saniwa.padding_mutations import check as padding_controls
+from saniwa.verify import counterexamples, native_evidence
 from saniwa.span_controls import DOMAIN as SPAN_DOMAIN, check as span_controls
-from saniwa.tail_mutations import check as tail_controls
 
 def build_release(work, compiler, ofuda, artifact, candidate, *, package=PACKAGE):
     # Both modes use the same signed Core and retained Core-to-native entry table.
@@ -44,15 +38,25 @@ def build_release(work, compiler, ofuda, artifact, candidate, *, package=PACKAGE
 
 
 def verification_sources():
-    from native_suite import proof_sources
+    from native_suite import checker_sources, proof_sources
 
     # Capture the inputs of this verifier. Standalone verification experiments
     # can run in the same directory without changing these proof obligations.
-    stems = {"normal_effects", "guards", "benchmark", "prevalidated", "verify", "crc_span", "CrcSpan", "FieldRelease",
+    stems = {"normal_effects", "guards", "benchmark", "benchmark_core", "benchmark_equivalence", "encoder_contracts",
+             "prevalidated", "verify", "crc_span", "CrcSpan", "FieldRelease",
              "fields", "encoder_span_rows", "encoder_text_rows", "control_bounds", "ControlBounds", "acyclic_progress", "fixtures", "frames", "literals", "progress", "scalars", "sha"}
     files = [path for path in (HERE / "release").iterdir()
-             if path.suffix in {".py", ".inc", ".lean"} and
+             if path.suffix in {".py", ".inc", ".lean", ".sh"} and
              (path.name.split(".")[0] in stems or path.name.startswith(("container", "call_graph", "streaming_")))]
+    for package in ("bench", "encoder", "equivalence", "signed", "call_rank", "crc_schedule", "crc_rank"):
+        files.extend(checker_sources(HERE / "release" / package))
+    files.extend(HERE / "release" / path for path in
+                 ("crc_rank/Legacy.lean.inc", "crc_rank/RankBase.lean.inc",
+                  "crc_schedule/blocks.json", "crc_schedule/contracts.json",
+                  "encoder/drive.sh", "encoder/engines.py", "equivalence/observations.py"))
+    benchmark = ROOT / "examples/norito/benchmark"
+    files.extend(checker_sources(benchmark / "reference"))
+    files.extend((benchmark / "rust_reference.sh", benchmark / "rust_reference.py"))
     files.append(ROOT / "crates/saniwa/examples/norito_call_graph.rs")
     return proof_sources() | {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in files}
 
@@ -110,7 +114,10 @@ def qualify(args, stage):
         helper = check_crc64(imagefile, "_mk_crc64_xz_copy", True)
         wrapper = crc64_wrapper(Image(imagefile), core, helper, stage / "crc64-wrapper")
         definitions = stage / "PackageDefs.lean"
-        contract = checksum_contract(args.package, retain_definitions=definitions)
+        contract = json.loads(command(
+            [HERE / "crc64_contract.sh", "--package", args.package, "--retain-definitions", definitions],
+            stdout=subprocess.PIPE,
+        ).stdout)
         require(contract["ofuda_definitions"] == certificate["definitions"], "wrong CRC64 Core definitions")
         flow, (_, a2), (_, guards) = flow_future.result(), a2_future.result(), guards_future.result()
         additional = {family: job.result()[1] for family, job in extra_futures.items()}
@@ -125,12 +132,12 @@ def qualify(args, stage):
         and scalar["core_sha256"] == sha(corefile.read_bytes()),
         "release source identities differ",
     )
-    guards["rejected_changes"] = guard_controls(imagefile, artifact, stage / "guard-mutations")
+    guards["rejected_changes"] = counterexamples("guards", imagefile, artifact, stage / "guard-mutations")
     controls = {
-        "scalar_entries": entry_controls(imagefile, artifact, stage / "entry-mutations"),
-        "widths_and_loops": width_controls(imagefile, artifact, stage / "width-mutations"),
-        "tails": tail_controls(imagefile, artifact, stage / "tail-mutations"),
-        "padding": padding_controls(imagefile, artifact, stage / "padding-mutations"),
+        "scalar_entries": counterexamples("entry", imagefile, artifact, stage / "entry-mutations"),
+        "widths_and_loops": counterexamples("widths", imagefile, artifact, stage / "width-mutations"),
+        "tails": counterexamples("tails", imagefile, artifact, stage / "tail-mutations"),
+        "padding": counterexamples("padding", imagefile, artifact, stage / "padding-mutations"),
     }
     span_bundle = additional["spans"]
     span_bundle["scope"] = SPAN_DOMAIN
@@ -147,7 +154,7 @@ def qualify(args, stage):
             "release encoder proofs refer to different inputs")
     progress = check_width_progress(image, core, stage / "progress")
     require(progress["image_sha256"] == meta["image_sha256"], "loop bounds refer to another image")
-    command([sys.executable, ROOT / "formal/lean/audit/check_norito_crc16.py", "--package", args.package], cwd=ROOT)
+    command(["sh", ROOT / "formal/lean/audit/check_norito_crc16.sh", "--package", args.package], cwd=ROOT)
     groups = {
         "core": scalar["entries"],
         "encoder": encoder["entries"],

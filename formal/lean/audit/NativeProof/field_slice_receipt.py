@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 
-import field_slice
 import mixed_receipt as mixed
 import receipt_identity as identity
 
@@ -228,7 +227,7 @@ def build(work, tool, source, package, env):
 
 
 def qualify(work, tool, harness, package, lean_bin, lean_path):
-    field_slice.check()
+    subprocess.run(["bash", Path(__file__).with_name("lowering.sh"), "field_slice"], check=True)
     source = (loans.SOURCE / "main.mkt").read_bytes()
     definitions = (loans.SOURCE / "Definitions.lean.inc").read_text()
     observer = loans.production.observer(work, S1 / "production.rs", False,

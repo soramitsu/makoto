@@ -72,7 +72,7 @@ incumbent. On 1203 it kept the latest center, increased the radius
 and retained a scheduled interpolation. On 1209 it kept the winning
 fourth center. All three switched to balanced directions without
 adding calls. The [algorithm description](../../../../docs/learn-minimize.md#how-the-search-works)
-gives the full conditions. The [live replay](../plateau.py) checks
+gives the full conditions. The [live replay](../study.sh) checks
 the observed costs, the first new center and the offsets of all 16
 probes including clipping at the boundaries.
 
@@ -122,7 +122,14 @@ when the cost is satisfactory.
 ### Did returning the model cost much of the saving?
 
 We also passed an explicit cost ceiling to the [native API](target.rs)
-and timed the complete call in a [separate experiment](../target_time.py).
+and timed the complete call in a [separate experiment](../target_time.sh).
+The [Makoto driver](../timing/src/main.mkt) schedules the pairs, computes
+the ceiling and checks the charged calls, return value and first hit
+against the replay. The live adapter connects both Rust solvers to COCO.
+With `kamotsu` on PATH, run `sh ../target_time.sh --archive target.csv.gz`
+from this directory to check the saved timings and report median return
+times, ratios and faster pairs. Run `sh ../timing/check.sh` to check all
+16 archived study schedules and 32 timing reports without installing COCO.
 The ceiling is halfway between the recorded starting cost and the
 continuous optimum, rounded down to the Q48 grid. This tests early
 return on a known ceiling. It does not estimate that ceiling for an
@@ -146,7 +153,7 @@ machine load varied between experiments.
 
 ## Evaluation efficiency across dimensions
 
-The [COCO study](../benchmark.py) uses the Learn library directly
+The [COCO study](../benchmark.sh) uses the Learn library directly
 on a grid with 48 bits per axis. The CLI still accepts up to 256
 inputs. The midpoint costs one evaluation. The scorer uses the
 continuous optimum to compute the initial gap. We kept the fixed cap
@@ -314,19 +321,19 @@ scaled hits on each version.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../plateau.py)
-uses the Python standard library. Live measurements used Python 3.12,
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. Live measurements used Python 3.12,
 rustc 1.95.0 and the [pinned dependencies](../requirements.txt).
 The [reverse patch](previous.patch) restores the baseline optimizer
 from the version measured here.
 
 ```sh
-python3 plateau.py
+./study.sh plateau
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore the optimizer and its baseline in a disposable tree.
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -352,9 +359,10 @@ patch -d "$src" -p1 < recall/previous.patch
 patch -d "$src" -p1 < turns/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < plateau/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R plateau stalls "$runner/"
-python "$runner/plateau.py" --replay "$old"
+"$runner/study.sh" plateau --replay "$old"
 ```
 
 | Optimizer source | SHA-256 |

@@ -1,0 +1,139 @@
+use std::statistics::median_rank95;
+use std::binary64::add;
+use std::binary64::div;
+
+pub fn select(values: &[u64], rank: usize) -> u64 {
+    if rank >= values.len() {
+        return 0;
+    }
+    let mut low = 0u64;
+    let mut high = u64::MAX;
+    for j in 0usize..64 {
+        if low >= high {
+            break;
+        }
+        let mid = low + (high - low) / 2;
+        if mid >= high {
+            break;
+        }
+        let mut count = 0usize;
+        for i in 0usize..values.len()
+            invariant count <= i
+        {
+            if values[i] <= mid {
+                count += 1;
+            }
+        }
+        if count <= rank {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+pub fn median(values: &[u64]) -> Option<u64> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let hi = select(&values, n / 2);
+    if n % 2 == 1 {
+        return Some(hi);
+    }
+    let lo = select(&values, n / 2 - 1);
+    let sum = add(lo, hi)?;
+    div(sum, 0x4000000000000000)
+}
+
+pub fn interval(n: usize) -> Option<usize> {
+    let k = median_rank95(n);
+    if k == 0 || n < 6 || k > n {
+        return None;
+    }
+    Some(k - 1)
+}
+
+fn rounded(value: u64, scale: u64) -> Option<u64> {
+    if scale > 1000000 {
+        return None;
+    }
+    let exp = (value >> 52) as% u32;
+    if exp < 1000 {
+        return Some(0u64);
+    }
+    if exp > 1075 {
+        return None;
+    }
+    let n = ((4503599627370496u64 + value % 4503599627370496u64) as u128) * (scale as u128);
+    let d = 1u128 <<% (1075u32 - exp);
+    if d == 0 {
+        return None;
+    }
+    let q = n / d;
+    let r = n % d;
+    if q >= u64::MAX as u128 {
+        return None;
+    }
+    if d > 1 && (r > d / 2 || (r == d / 2 && q % 2 == 1)) {
+        return Some((q as u64) + 1);
+    }
+    Some(q as u64)
+}
+
+pub fn write(value: u64, places: usize, style: usize, width: usize) -> bool {
+    if places > 6 || style > 2 || width > 128 {
+        return false;
+    }
+    let powers = [1u64, 10, 100, 1000, 10000, 100000, 1000000];
+    let scale = powers[places];
+    if scale == 0 {
+        return false;
+    }
+    let n = match rounded(value, scale) {
+        Some(x) => x,
+        None => {
+            return false;
+        },
+    };
+    let whole = n / scale;
+    let mut x = whole;
+    let mut digits = 1usize;
+    for j in 0usize..20
+        invariant digits <= j + 1
+    {
+        if x < 10 {
+            break;
+        }
+        x = x / 10;
+        digits += 1;
+    }
+    if digits > 21 {
+        return false;
+    }
+    let padded = if places == 0 { digits } else { digits + 1 + places };
+    if width > padded {
+        for j in 0usize..width - padded {
+            print_str(" ");
+        }
+    }
+    print_uint(whole);
+    if places == 0 || (style == 1 && n % scale == 0) {
+        return true;
+    }
+    print_str(".");
+    let mut remainder = n % scale;
+    for i in 0usize..places {
+        let f = powers[places - 1 - i];
+        if f == 0 {
+            return false;
+        }
+        print_uint(remainder / f);
+        remainder = remainder % f;
+        if remainder == 0 && style != 2 {
+            break;
+        }
+    }
+    true
+}

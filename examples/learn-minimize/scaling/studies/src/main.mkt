@@ -1,0 +1,1561 @@
+// Archive modes used by study.sh and studies/layout.sh. Modes 1 and 2
+// schedule and audit isolated libraries. Modes 3, 4 and 5 reconstruct
+// the predecessor, compare production cohorts and export diagnostic pairs.
+// Modes 6 and 7 check paired and six-solver CSVs. Mode 8 pools timings.
+use std::statistics::sort_u64;
+use std::binary64::sub;
+use std::binary64::mul;
+mod stats;
+mod number;
+mod trial;
+use trial::Trial;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::binary64::from_u64;
+use std::binary64::div;
+use std::bytes::equal;
+use std::mt19937::seed;
+use std::mt19937::shuffle;
+use std::statistics::median_bits;
+use std::csv::field;
+
+fn load(index: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut name = [0u8; 4096];
+    let n = os_arg(index, &mut name);
+    if n <= 0 {
+        return None;
+    }
+    match read(&name[0..n as usize], 67108864) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn put(v: &mut Vec<u64>, value: u64) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut v, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut v, value);
+    true
+}
+
+// The same six permutations specify both library loading and call order.
+fn order(index: u32) -> [usize; 3] {
+    if index == 0 {
+        return [0, 1, 2];
+    }
+    if index == 1 {
+        return [0, 2, 1];
+    }
+    if index == 2 {
+        return [1, 0, 2];
+    }
+    if index == 3 {
+        return [1, 2, 0];
+    }
+    if index == 4 {
+        return [2, 0, 1];
+    }
+    return [2, 1, 0];
+}
+
+fn name(i: usize)
+    uses io
+{
+    if i == 0 {
+        print_str("prior");
+    } else if i == 1 {
+        print_str("previous");
+    } else {
+        print_str("current");
+    }
+}
+
+fn names(index: u32)
+    uses io
+{
+    let permutation = order(index);
+    for j in 0usize..3 {
+        if j > 0 {
+            print_str(" ");
+        }
+        name(permutation[j]);
+    }
+}
+
+fn schedule(load_order: u32) -> bool
+    uses io
+{
+    let mut stream = [0u32; 624];
+    seed(&mut stream, 0);
+    let mut cursor = [0usize];
+    let mut group = [0u32, 1, 2, 3, 4, 5];
+    names(load_order);
+    println();
+    for cycle in 0usize..240 {
+        let ok = shuffle(&mut stream, &mut cursor, &mut group);
+        if !ok {
+            return false;
+        }
+        for j in 0usize..6 {
+            names(group[j]);
+            println();
+        }
+    }
+    true
+}
+
+struct Measurement {
+    ns: [u64; 3],
+    position: [usize; 3],
+}
+
+fn measurements(data: &[u8], start: usize, rows: &mut Vec<Measurement>) -> Option<usize>
+    uses alloc
+{
+    let mut stream = [0u32; 624];
+    seed(&mut stream, 0);
+    let mut cursor = [0usize];
+    let mut group = [0u32, 1, 2, 3, 4, 5];
+    let mut pos = start;
+    let header = b"order,prior,previous,current\n";
+    if pos > data.len() || data.len() - pos < header.len() {
+        return None;
+    }
+    if !equal(&data[pos..pos + header.len()], &header) {
+        return None;
+    }
+    pos += header.len();
+    for cycle in 0usize..240 {
+        let ok = shuffle(&mut stream, &mut cursor, &mut group);
+        if !ok {
+            return None;
+        }
+        for j in 0usize..6 {
+            let permutation = order(group[j]);
+            let mut position = [0usize; 3];
+            for k in 0usize..3 {
+                let id = permutation[k];
+                if id >= 3 {
+                    return None;
+                }
+                position[id] = k;
+                let n = if id == 0 { 5usize } else { if id == 1 { 8usize } else { 7usize } };
+                if pos >= data.len() || data.len() - pos <= n {
+                    return None;
+                }
+                if (id == 0 && !equal(&data[pos..pos + n], b"prior"))
+                    || (id == 1 && !equal(&data[pos..pos + n], b"previous"))
+                    || (id == 2 && !equal(&data[pos..pos + n], b"current")) {
+                    return None;
+                }
+                pos += n;
+                if data[pos] != (if k == 2 { 44u8 } else { 32u8 }) {
+                    return None;
+                }
+                pos += 1;
+            }
+            let mut ns = [0u64; 3];
+            for k in 0usize..3 {
+                let cell = field(&data, pos)?;
+                if cell.last != (k == 2) {
+                    return None;
+                }
+                let v = parse_u64(&data[cell.start..cell.end])?;
+                if v == 0 {
+                    return None;
+                }
+                ns[k] = v;
+                pos = cell.next;
+            }
+            let ok = vec_try_reserve(&mut rows, 1);
+            if !ok {
+                return None;
+            }
+            vec_push(&mut rows, Measurement { ns: ns, position: position });
+        }
+    }
+    Some(pos)
+}
+
+fn statistic(rows: &[Measurement], i: usize, j: usize, when: usize) -> Option<u64>
+    uses alloc
+{
+    if i >= 3 || j >= 3 {
+        return None;
+    }
+    let mut samples: Vec<u64> = vec_new();
+    for k in 0usize..rows.len() {
+        if when == 0 || ((when == 1) == (rows[k].position[i] < rows[k].position[j])) {
+            let value = from_u64(rows[k].ns[i]);
+            let sample = if i == j { value } else { div(value, from_u64(rows[k].ns[j]))? };
+            let ok = put(&mut samples, sample);
+            if !ok {
+                return None;
+            }
+        }
+    }
+    let med = median_bits(&mut samples);
+    let m = med?;
+    if i == j { div(m, from_u64(5000)) } else { Some(m) }
+}
+
+fn layout(data: &[u8], count: usize) -> Option<bool>
+    uses alloc, io
+{
+    if count != 1 && count != 6 {
+        return None;
+    }
+    let mut rows: Vec<Measurement> = vec_new();
+    let mut pos = 0usize;
+    for i in 0usize..count {
+        let start = rows.len();
+        let next = measurements(&data, pos, &mut rows);
+        pos = next?;
+        if start > rows.len() || rows.len() - start != 1440 {
+            return None;
+        }
+        if count == 6 {
+            print_str("Load order ");
+            print_uint(i as u64 + 1);
+            print_str(" ");
+            names(i as u32);
+            print_str(" ");
+            let ratio = statistic(&rows[start..rows.len()], 2, 1, 0)?;
+            show(ratio, 4);
+            println();
+        }
+    }
+    if pos != data.len() {
+        return None;
+    }
+    if count == 6 {
+        print_str("All six load orders ");
+        print_uint(rows.len() as u64);
+        print_str(" ");
+        let ratio = statistic(&rows, 2, 1, 0)?;
+        show(ratio, 4);
+        println();
+        return Some(true);
+    }
+    print_str("Isolated builds 1440 groups of five, median microseconds per search\n");
+    for i in 0usize..3 {
+        name(i);
+        print_str(" ");
+        let value = statistic(&rows, i, i, 0)?;
+        show(value, 3);
+        println();
+    }
+    for i in 1usize..3 {
+        for j in 0usize..i {
+            name(i);
+            print_str(" / ");
+            name(j);
+            for k in 0usize..3 {
+                if k == 1 {
+                    print_str(" earlier / later");
+                }
+                print_str(" ");
+                let value = statistic(&rows, i, j, k)?;
+                show(value, 4);
+            }
+            println();
+        }
+    }
+    Some(true)
+}
+
+fn show(value: u64, digits: usize)
+    uses io
+{
+    let ok = stats::write(value, digits, 0, 0);
+    if !ok {
+        print_str("overflow");
+    }
+}
+
+// The earlier studies collected both solvers on every problem. Starting
+// with reconsider, a validated path can stand for an unchanged pair.
+// Retain the original byte ranges for exact CSV replay and independently
+// accumulate only first-repeat observations for the study populations.
+struct Case {
+    id: u64,
+    d: u64,
+    f: u64,
+    before: usize,
+    after: usize,
+    end: usize,
+    hits: [u64; 2],
+    budget: u64,
+    calls: u64,
+    better: u64,
+    worse: u64,
+    inherited: bool,
+    changed: bool,
+}
+
+fn record(a: &Trial, b: &Trial, begin: usize, mid: usize, prior: bool, changed: bool) -> Case {
+    Case {
+        id: b.instance,
+        d: b.dimension,
+        f: b.function,
+        before: begin,
+        after: mid,
+        end: b.next,
+        hits: [a.hits[0], b.hits[0]],
+        budget: b.budget,
+        calls: b.calls,
+        better: if begin == mid { 0u64 } else { b.better },
+        worse: if begin == mid { 0u64 } else { b.worse },
+        inherited: prior,
+        changed: changed,
+    }
+}
+
+fn prefix(a: &Trial, b: &Trial) -> bool {
+    if a.initial != b.initial
+        || a.optimum != b.optimum
+        || a.seed != b.seed
+        || a.calls > b.calls
+        || a.better > b.better {
+        return false;
+    }
+    if b.better - a.better > b.calls - a.calls {
+        return false;
+    }
+    for i in 0usize..3 {
+        let hit = b.hits[i];
+        if a.hits[i] != (if hit > a.budget { 0u64 } else { hit }) {
+            return false;
+        }
+    }
+    let caps = [64u64, 128, 256, 512, 1024];
+    for i in 0usize..5 {
+        if a.budget >= caps[i] && a.gaps[i] != b.gaps[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserves(data: &[u8], a: &Trial, b: &Trial) -> bool {
+    if a.side != 0
+        || b.side != 1
+        || a.solver != 2
+        || b.solver != 2
+        || a.dimension != b.dimension
+        || a.function != b.function
+        || a.instance != b.instance
+        || a.calls != a.budget
+        || b.calls != a.budget
+        || b.budget != a.budget
+        || a.repeat != b.repeat
+        || b.worse != 0
+        || b.best > a.best
+        || !trial::same(&data, &a, &data, &b, 0) {
+        return false;
+    }
+    if b.better == 0 && !trial::same(&data, &a, &data, &b, 1) {
+        return false;
+    }
+    for i in 0usize..6 {
+        if b.gaps[i] > a.gaps[i] {
+            return false;
+        }
+    }
+    for i in 0usize..3 {
+        if a.hits[i] != 0 && (b.hits[i] == 0 || b.hits[i] > a.hits[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_case(row: &Case) -> Case {
+    Case {
+        id: row.id,
+        d: row.d,
+        f: row.f,
+        before: row.before,
+        after: row.after,
+        end: row.end,
+        hits: row.hits,
+        budget: row.budget,
+        calls: row.calls,
+        better: row.better,
+        worse: row.worse,
+        inherited: row.inherited,
+        changed: row.changed,
+    }
+}
+fn miss(hit: u64, scaled: bool) -> bool {
+    hit == 0 || (!scaled && hit > 1024)
+}
+
+fn include(row: &Case, group: usize, known: u64, review: u64) -> bool {
+    if group == 0 {
+        return true;
+    }
+    if group == 1 {
+        return row.id <= known && row.d == 320;
+    }
+    if group == 2 {
+        return row.id <= known && row.d == 640;
+    }
+    if group == 3 {
+        return row.id <= known;
+    }
+    if group == 4 {
+        return row.id > known && row.id <= review;
+    }
+    if group == 5 {
+        return row.id > review;
+    }
+    if group == 6 {
+        return row.inherited;
+    }
+    if group == 7 {
+        return !row.inherited;
+    }
+    if group == 8 {
+        return row.id <= 485 || (row.id > 1000 && row.id <= 1050);
+    }
+    if group == 9 {
+        return row.id >= 486 && row.id <= 1000;
+    }
+    if group == 10 {
+        return row.inherited && row.id <= 2700;
+    }
+    if group == 11 {
+        return row.inherited && row.id >= 20001 && row.id <= 20100;
+    }
+    if group == 12 {
+        return row.inherited && row.id > 20100;
+    }
+    if group == 13 {
+        return row.inherited && row.changed;
+    }
+    if group == 14 {
+        return row.id <= known && miss(row.hits[0], false);
+    }
+    if group == 15 {
+        return !row.inherited && ((row.id >= 3101 && row.id <= 3200) || row.id >= 20601);
+    }
+    if group == 16 {
+        return !row.inherited && (row.id <= 3100 || (row.id >= 20501 && row.id <= 20600));
+    }
+    false
+}
+
+fn key(row: &Case)
+    uses io
+{
+    print_str("(");
+    print_uint(row.d);
+    print_str(", ");
+    print_uint(row.f);
+    print_str(", ");
+    print_uint(row.id);
+    print_str(")");
+}
+
+fn describe(title: &[u8], rows: &[Case], group: usize, known: u64, review: u64) -> Option<bool>
+    uses io
+{
+    let mut count = 0u64;
+    let mut calls = 0u64;
+    let mut better = 0u64;
+    let mut worse = 0u64;
+    let mut hits = [0u64; 4];
+    let mut costs = [0u64; 4];
+    for i in 0usize..rows.len() {
+        if !include(&rows[i], group, known, review) {
+            continue;
+        }
+        if count >= 1000000
+            || rows[i].budget > 1000000000
+            || rows[i].calls > 1000000000
+            || rows[i].better > 1000000000
+            || rows[i].worse > 1000000000
+            || calls > 1000000000000000
+            || better > 1000000000000000
+            || worse > 1000000000000000 {
+            return None;
+        }
+        count += 1;
+        calls += rows[i].calls;
+        better += rows[i].better;
+        worse += rows[i].worse;
+        for j in 0usize..4 {
+            let side = if j == 0 || j == 2 { 0usize } else { 1usize };
+            let limit = if j >= 2 { rows[i].budget } else { 1024u64 };
+            if side >= 2 {
+                return None;
+            }
+            let hit = rows[i].hits[side];
+            if hits[j] >= 1000000 || costs[j] > 1000000000000000 {
+                return None;
+            }
+            if hit > 0 && hit <= limit {
+                hits[j] += 1;
+                costs[j] += hit;
+            } else {
+                costs[j] += limit;
+            }
+        }
+    }
+    if count == 0 {
+        return Some(false);
+    }
+    print_bytes(&title);
+    print_str(" ");
+    print_uint(count);
+    print_str(" calls / better / worse ");
+    print_uint(calls);
+    print_str(" ");
+    print_uint(better);
+    print_str(" ");
+    print_uint(worse);
+    println();
+    for scaled in 0usize..2 {
+        if scaled == 0 {
+            print_str("fixed [");
+        } else {
+            print_str("scaled [");
+        }
+        for side in 0usize..2 {
+            if side == 1 {
+                print_str(", ");
+            }
+            let k = scaled * 2 + side;
+            print_str("(");
+            print_uint(hits[k]);
+            print_str(", ");
+            let mean = div(from_u64(costs[k]), from_u64(count))?;
+            if !stats::write(
+                mean,
+                3,
+                if count > 0 && costs[k] % count == 0 { 1usize } else { 0usize },
+                0,
+            ) {
+                return None;
+            }
+            print_str(")");
+        }
+        print_str("] remaining [");
+        let mut first = true;
+        for i in 0usize..rows.len() {
+            if include(&rows[i], group, known, review) && miss(rows[i].hits[1], scaled == 1) {
+                if !first {
+                    print_str(", ");
+                }
+                key(&rows[i]);
+                first = false;
+            }
+        }
+        print_str("]\n");
+    }
+    Some(true)
+}
+
+fn report(rows: &[Case], study: u64, known: u64, review: u64) -> Option<bool>
+    uses io
+{
+    if study == 1 {
+        describe(b"Original", &rows, 8, known, review)?;
+        describe(b"Additional", &rows, 9, known, review)?;
+        describe(b"Fresh", &rows, 5, known, review)?;
+        return describe(b"All", &rows, 0, known, review);
+    }
+    if study <= 13 {
+        describe(b"Known 320D", &rows, 1, known, review)?;
+        describe(b"Known 640D", &rows, 2, known, review)?;
+        describe(b"Known", &rows, 3, known, review)?;
+        describe(b"Additional development cases", &rows, 4, known, review)?;
+        describe(b"Held out", &rows, 5, known, review)?;
+        describe(b"Original misses", &rows, 14, known, review)?;
+    } else {
+        if study == 14 {
+            describe(b"Original", &rows, 10, known, review)?;
+            describe(b"Earlier independent", &rows, 11, known, review)?;
+            describe(b"Previous extra", &rows, 12, known, review)?;
+        }
+        describe(b"All earlier", &rows, 6, known, review)?;
+        if study == 17 {
+            describe(b"First additional sample", &rows, 16, known, review)?;
+            describe(b"Held out", &rows, 15, known, review)?;
+        } else {
+            describe(b"Held out", &rows, 7, known, review)?;
+        }
+    }
+    describe(b"Combined", &rows, 0, known, review)
+}
+
+fn cohort(data: &[u8], mode: u64, study: u64, known: u64, review: u64) -> Option<bool>
+    uses alloc, io, fs, env
+{
+    let h = trial::header(&data, true)?;
+    let mut pos = h.next;
+    let mut boundary = 0usize;
+    let mut rows: Vec<Case> = vec_new();
+    // Index by (dimension, instance), leaving zero for unobserved keys.
+    let mut index: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut index, 60000);
+    if !ok {
+        return None;
+    }
+    for i in 0usize..60000 {
+        let room = vec_try_reserve(&mut index, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut index, 0);
+    }
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if mode == 3 && data[pos] == 35 {
+            pos += 1;
+            boundary = pos;
+            continue;
+        }
+        let a = trial::read(&data, pos, &h)?;
+        if a.repeat != 1
+            || a.function != 16
+            || (a.dimension != 320 && a.dimension != 640)
+            || a.instance >= 30000
+            || a.next <= pos {
+            return None;
+        }
+        let k = (if a.dimension == 320 { 0usize } else { 30000usize }) + a.instance as usize;
+        if k >= index.len() {
+            return None;
+        }
+        let slot = index[k];
+        let mut row = record(&a, &a, pos, pos, true, false);
+        let mut next = a.next;
+        if a.side == 0 {
+            let b = trial::read(&data, a.next, &h)?;
+            if b.next <= a.next || !preserves(&data, &a, &b) {
+                return None;
+            }
+            next = b.next;
+            row = record(&a, &b, pos, a.next, slot != 0, b.better > 0);
+        } else if study < 14 {
+            return None;
+        }
+        if slot == 0 {
+            let room = vec_try_reserve(&mut rows, 1);
+            if !room {
+                return None;
+            }
+            vec_push(&mut rows, row);
+            index[k] = rows.len();
+        } else {
+            if slot > rows.len() {
+                return None;
+            }
+            let prev = rows[slot - 1].after;
+            let earlier = trial::read(&data, prev, &h)?;
+            if mode == 3 {
+                if a.side != 1 {
+                    return None;
+                }
+            } else if mode == 5 && a.budget == 4096 {
+                let prior = trial::read(&data, rows[slot - 1].before, &h)?;
+                let b = trial::read(&data, a.next, &h)?;
+                if !prefix(&prior, &a) || !prefix(&earlier, &b) {
+                    return None;
+                }
+            } else if a.side != 0 || !trial::same(&data, &earlier, &data, &a, 1) {
+                return None;
+            }
+            rows[slot - 1] = row;
+        }
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+    }
+    if rows.len() == 0 || h.next > data.len() {
+        return None;
+    }
+    if mode == 4 && study >= 14 {
+        let paths = load(6)?;
+        validate_paths(&data, &paths, &rows)?;
+    }
+    let mut sorted: Vec<Case> = vec_new();
+    if mode != 4 {
+        print_bytes(&data[0..h.next]);
+    }
+    for i in 0usize..index.len() {
+        if i >= index.len() {
+            return None;
+        }
+        let mut slot = index[i];
+        if study == 14 && mode == 3 {
+            slot = i + 1;
+        }
+        if slot == 0 || slot > rows.len() {
+            continue;
+        }
+        let row = copy_case(&rows[slot - 1]);
+        if mode == 4 {
+            let room = vec_try_reserve(&mut sorted, 1);
+            if !room {
+                return None;
+            }
+            vec_push(&mut sorted, row);
+        } else {
+            let mut start = row.after;
+            if mode == 5 {
+                let mut want = row.changed;
+                if study <= 4 {
+                    want = miss(row.hits[0], false) && row.id <= known;
+                    if study == 1 {
+                        want = want && include(&row, 8, known, review);
+                    }
+                }
+                if !want {
+                    continue;
+                }
+                start = row.before;
+            }
+            if start >= row.end || row.end > data.len() {
+                return None;
+            }
+            if mode == 3 && start < boundary {
+                let earlier = trial::read(&data, start, &h)?;
+                let suffix = earlier.bounds[48];
+                if start >= suffix || suffix > row.end {
+                    return None;
+                }
+                print_bytes(&data[start..suffix]);
+                print_str("0,0\n");
+            } else {
+                print_bytes(&data[start..row.end]);
+            }
+        }
+    }
+    if mode == 4 {
+        budget_table(&sorted, study)?;
+        return report(&sorted, study, known, review);
+    }
+    Some(true)
+}
+fn run() -> Option<bool>
+    uses env, fs, io, alloc
+{
+    let mode = argument(1, 10)?;
+    if mode == 1 {
+        let id = argument(2, 5)?;
+        return Some(schedule(id as u32));
+    }
+    let data = load(2)?;
+    if mode == 8 {
+        let kind = argument(3, 4)?;
+        let mut obs: Vec<Observation> = vec_new();
+        if kind <= 1 || kind == 4 {
+            let ok = target_rows(&data, &mut obs);
+            ok?;
+        } else {
+            let ok = replay_rows(&data, &mut obs, kind == 2);
+            ok?;
+        }
+        return distributions(&obs, kind);
+    }
+    if mode == 6 || mode == 7 {
+        let mut title = [0u8; 128];
+        let n = os_arg(3, &mut title);
+        if n <= 0 {
+            return None;
+        }
+        let style = argument(4, 3)?;
+        if mode == 6 {
+            return batch(&data, &title[0..n as usize], style);
+        }
+        return controls(&data, &title[0..n as usize], style == 1, style != 2);
+    }
+    if mode >= 3 && mode <= 5 {
+        let study = argument(3, 19)?;
+        let known = argument(4, 30000)?;
+        let review = argument(5, 30000)?;
+        return cohort(&data, mode, study, known, review);
+    }
+    if mode == 2 {
+        let count = argument(3, 6)?;
+        return layout(&data, count as usize);
+    }
+    None
+}
+
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    match run() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"invalid study inputs or measurements\n");
+            1
+        },
+    }
+}
+fn space(n: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(n);
+}
+
+fn budget_table(rows: &[Case], study: u64) -> Option<bool>
+    uses io
+{
+    let caps = [128u64, 256, 512, 576, 640, 768, 896, 960, 1024, 2048];
+    for n in 0usize..10 {
+        let mut hits = [0u64; 2];
+        let mut stops = [0u64; 2];
+        for i in 0usize..rows.len() {
+            for j in 0usize..2 {
+                let hit = rows[i].hits[j];
+                if rows[i].d == 640 && hit > 0 && hit <= caps[n] {
+                    if hits[j] >= 1000000 {
+                        return None;
+                    }
+                    hits[j] += 1;
+                }
+                if rows[i].inherited && rows[i].changed {
+                    let charged = if hit == 0 || hit > caps[n] { caps[n] } else { hit };
+                    if charged > 2048 || stops[j] > 1000000000000 {
+                        return None;
+                    }
+                    stops[j] += charged;
+                }
+            }
+        }
+        print_str("640D budget");
+        space(caps[n]);
+        space(hits[0]);
+        space(hits[1]);
+        println();
+        if study >= 14 && (caps[n] == 640 || caps[n] == 768 || caps[n] == 896 || caps[n] == 1024) {
+            print_str("Stop at target or");
+            space(caps[n]);
+            print_str(" calls");
+            space(stops[0]);
+            space(stops[1]);
+            println();
+        }
+    }
+    Some(true)
+}
+
+fn closure(gap: i128) -> Option<u64> {
+    if gap < 0 {
+        return Some(from_u64(100));
+    }
+    if gap > 0x3ff0000000000000 {
+        return None;
+    }
+    let closed = sub(from_u64(1), gap as u64)?;
+    mul(from_u64(100), closed)
+}
+
+fn details(a: &Trial, b: &Trial) -> Option<bool>
+    uses io
+{
+    print_str("Changed");
+    space(b.dimension);
+    space(b.function);
+    space(b.instance);
+    print_str(" first hit");
+    for i in 0usize..2 {
+        let v = if i == 0 { a.hits[0] } else { b.hits[0] };
+        if v == 0 {
+            print_str(" -");
+        } else {
+            space(v);
+        }
+    }
+    let index = if b.budget >= 1024 { 4usize } else { 5usize };
+    if index >= 6 {
+        return None;
+    }
+    print_str(" closure ");
+    let first = closure(a.gaps[index])?;
+    let second = closure(b.gaps[index])?;
+    show(first, 3);
+    print_str(" ");
+    show(second, 3);
+    print_str(" better / worse");
+    space(b.better);
+    space(b.worse);
+    println();
+    Some(true)
+}
+
+// Retain rejected pilot variants as observations. Their worse prefixes
+// are part of the measurement, unlike a proposed production replacement.
+fn batch(data: &[u8], title: &[u8], style: u64) -> Option<bool>
+    uses alloc, io
+{
+    let h = trial::header(&data, true)?;
+    let mut pos = h.next;
+    let mut rows: Vec<Case> = vec_new();
+    let mut first = 0usize;
+    let mut previous = 0u64;
+    let mut worse = 0u64;
+    let mut later = 0u64;
+    let mut delays = 0u64;
+    let mut better = 0u64;
+    let mut changed = 0u64;
+    let mut wins = [0u64; 3];
+    let mut losses = [0u64; 3];
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let a = trial::read(&data, pos, &h)?;
+        let b = trial::read(&data, a.next, &h)?;
+        if b.next <= pos
+            || a.side != 0
+            || b.side != 1
+            || a.repeat != b.repeat
+            || a.budget != b.budget
+            || a.dimension != b.dimension
+            || a.function != b.function
+            || a.instance != b.instance
+            || a.solver != 2
+            || b.solver != 2
+            || a.calls != a.budget
+            || b.calls != b.budget
+            || !trial::same(&data, &a, &data, &b, 0) {
+            return None;
+        }
+        if a.repeat == 1 {
+            first = pos;
+            let active = b.better > 0 || b.worse > 0;
+            if style == 2 && !preserves(&data, &a, &b) {
+                return None;
+            }
+            if active && style != 0 {
+                details(&a, &b)?;
+            }
+            if worse >= 1000000
+                || later >= 1000000
+                || changed >= 1000000
+                || delays > 1000000000000
+                || better > 1000000000000
+                || b.better > 1000000
+                || b.worse > 1000000 {
+                return None;
+            }
+            better += b.better;
+            delays += b.worse;
+            if active {
+                changed += 1;
+            }
+            if b.worse > 0 {
+                worse += 1;
+            }
+            for k in 0usize..3 {
+                if wins[k] >= 1000000 || losses[k] >= 1000000 {
+                    return None;
+                }
+                if a.hits[k] == 0 && b.hits[k] != 0 {
+                    wins[k] += 1;
+                }
+                if a.hits[k] != 0 && b.hits[k] == 0 {
+                    losses[k] += 1;
+                }
+            }
+            if a.hits[0] != 0 && (b.hits[0] == 0 || b.hits[0] > a.hits[0]) {
+                later += 1;
+            }
+            let row = record(&a, &b, pos, a.next, false, active);
+            let ok = vec_try_reserve(&mut rows, 1);
+            if !ok {
+                return None;
+            }
+            vec_push(&mut rows, row);
+        } else {
+            if first == 0 || a.repeat <= 1 || a.repeat - 1 != previous {
+                return None;
+            }
+            let x = trial::read(&data, first, &h)?;
+            let y = trial::read(&data, x.next, &h)?;
+            if !trial::same(&data, &a, &data, &x, 2) || !trial::same(&data, &b, &data, &y, 2) {
+                return None;
+            }
+        }
+        previous = a.repeat;
+        pos = b.next;
+    }
+    if rows.len() == 0 {
+        return None;
+    }
+    if style == 3 {
+        print_str("Pilot cases worse / later / worse prefixes");
+        space(worse);
+        space(later);
+        space(delays);
+        println();
+    }
+    if style != 0 && rows.len() <= 500 {
+        describe(&title, &rows, 0, 0, 0)?;
+    }
+    print_bytes(&title);
+    print_str(" cases / repeats");
+    space(rows.len() as u64);
+    space(previous);
+    print_str(" changed / worse / later");
+    space(changed);
+    space(worse);
+    space(later);
+    print_str(" better / worse prefixes");
+    space(better);
+    space(delays);
+    print_str(" gained / lost at 50 90 99");
+    for i in 0usize..3 {
+        space(wins[i]);
+        space(losses[i]);
+    }
+    println();
+    Some(true)
+}
+fn label(name: usize)
+    uses io
+{
+    if name == 0 {
+        print_str("AMM");
+    } else if name == 1 {
+        print_str("L-SRTDE");
+    } else if name == 2 {
+        print_str("Makoto");
+    } else if name == 3 {
+        print_str("Random");
+    } else if name == 4 {
+        print_str("Subplex");
+    } else {
+        print_str("diag-CMA");
+    }
+}
+
+fn controls(data: &[u8], title: &[u8], scaled: bool, full: bool) -> Option<bool>
+    uses alloc, io
+{
+    let h = trial::header(&data, false)?;
+    let mut pos = h.next;
+    let mut rows: Vec<Trial> = vec_new();
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let row = trial::read(&data, pos, &h)?;
+        if row.next <= pos {
+            return None;
+        }
+        pos = row.next;
+        let room = vec_try_reserve(&mut rows, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut rows, row);
+    }
+    if !trial::check_set(&data, &rows, scaled, full) {
+        return None;
+    }
+    print_bytes(&title);
+    space(rows.len() as u64);
+    print_str(" trials match all non-time fields\n");
+    solver_report(&rows)?;
+    if full {
+        half_times(&rows)?;
+    }
+    Some(true)
+}
+fn solver_report(rows: &[Trial]) -> Option<bool>
+    uses io
+{
+    for solver in 0usize..6 {
+        let mut count = 0u64;
+        let mut hits = [0u64; 3];
+        let mut calls = 0u64;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() {
+                return None;
+            }
+            if rows[i].solver == solver {
+                if count >= 1000000 {
+                    return None;
+                }
+                count += 1;
+                for j in 0usize..3 {
+                    if hits[j] >= 1000000 {
+                        return None;
+                    }
+                    if rows[i].hits[j] != 0 {
+                        hits[j] += 1;
+                    }
+                }
+                let hit = rows[i].hits[0];
+                let charged = if hit == 0 { rows[i].budget } else { hit };
+                if calls > 1000000000000 || charged > 1000000 {
+                    return None;
+                }
+                calls += charged;
+            }
+        }
+        label(solver);
+        print_str(" hits");
+        space(hits[0]);
+        space(hits[1]);
+        space(hits[2]);
+        let mean = div(from_u64(calls), from_u64(count))?;
+        print_str(" mean calls ");
+        show(mean, 3);
+        println();
+    }
+    Some(true)
+}
+
+// Trace rows are in reference order, which for reconsider is block order,
+// not global key order. A changed trajectory must have its own paired
+// observation. No later trial may silently replace a missing path.
+fn validate_paths(data: &[u8], paths: &[u8], rows: &[Case]) -> Option<bool>
+    uses io
+{
+    let header = b"d,instance,budget,trace_sha256,first_change\n";
+    if paths.len() < header.len() || !equal(&paths[0..header.len()], &header) {
+        return None;
+    }
+    let h = trial::header(&data, true)?;
+    let mut pos = header.len();
+    let mut count = 0u64;
+    for i in 0usize..rows.len() {
+        if !rows[i].inherited {
+            continue;
+        }
+        let mut values = [0u64; 5];
+        for j in 0usize..5 {
+            let cell = field(&paths, pos)?;
+            if cell.last != (j == 4) {
+                return None;
+            }
+            if j == 3 {
+                if cell.end - cell.start != 64 {
+                    return None;
+                }
+                for k in cell.start..cell.end {
+                    let c = paths[k];
+                    if (c < 48 || c > 57) && (c < 97 || c > 102) {
+                        return None;
+                    }
+                }
+            } else {
+                values[j] = parse_u64(&paths[cell.start..cell.end])?;
+            }
+            pos = cell.next;
+        }
+        if values[0] != rows[i].d
+            || values[1] != rows[i].id
+            || values[2] != rows[i].calls
+            || values[4] > values[2]
+            || (values[4] != 0) != rows[i].changed {
+            return None;
+        }
+        if values[4] != 0 {
+            let before = trial::read(&data, rows[i].before, &h)?;
+            let after = trial::read(&data, rows[i].after, &h)?;
+            if !miss(before.hits[0], false) || miss(after.hits[0], false) {
+                return None;
+            }
+            print_str("Recovery");
+            space(rows[i].id);
+            space(values[4]);
+            print_str(" ");
+            if before.hits[0] != 0 {
+                print_uint(before.hits[0]);
+            }
+            space(after.hits[0]);
+            let a = closure(before.gaps[4])?;
+            let b = closure(after.gaps[4])?;
+            print_str(" ");
+            show(a, 3);
+            print_str(" ");
+            show(b, 3);
+            println();
+        }
+        if count >= 60000 {
+            return None;
+        }
+        count += 1;
+    }
+    if count == 0 || pos != paths.len() {
+        return None;
+    }
+    print_str("Matched paths");
+    space(count);
+    println();
+    Some(true)
+}
+
+// Keep the per-problem distribution distinct from the distribution over
+// repeats. The timed return trials have already passed the signed-call
+// and ceiling checks in the target_time program.
+struct Observation {
+    d: u64,
+    id: u64,
+    first: usize,
+    a: u64,
+    b: u64,
+    ratio: u64,
+}
+
+fn observation(d: u64, id: u64, first: usize, a: u64, b: u64) -> Option<Observation> {
+    if a == 0 || b == 0 {
+        return None;
+    }
+    let x = from_u64(a);
+    let y = from_u64(b);
+    let ratio = div(y, x)?;
+    Some(Observation { d: d, id: id, first: first, a: x, b: y, ratio: ratio })
+}
+
+fn target_rows(data: &[u8], rows: &mut Vec<Observation>) -> Option<bool>
+    uses alloc
+{
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let start = pos;
+        let mut values = [0u64; 9];
+        let mut first = 0usize;
+        for i in 0usize..9 {
+            let c = field(&data, pos)?;
+            if (i == 8) != c.last {
+                return None;
+            }
+            if i == 3 {
+                if equal(&data[c.start..c.end], b"previous") {
+                    first = 1;
+                } else if equal(&data[c.start..c.end], b"current") {
+                    first = 2;
+                } else {
+                    return None;
+                }
+            } else if i == 0 || i == 1 || i == 7 || i == 8 {
+                values[i] = parse_u64(&data[c.start..c.end])?;
+            }
+            pos = c.next;
+        }
+        if pos <= start {
+            return None;
+        }
+        let row = observation(values[0], values[1], first, values[7], values[8])?;
+        let room = vec_try_reserve(&mut rows, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut rows, row);
+    }
+    Some(true)
+}
+
+fn replay_rows(data: &[u8], rows: &mut Vec<Observation>, stop: bool) -> Option<bool>
+    uses alloc
+{
+    let h = trial::header(&data, true)?;
+    let mut pos = h.next;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let a = trial::read(&data, pos, &h)?;
+        let b = trial::read(&data, a.next, &h)?;
+        if !preserves(&data, &a, &b) || b.next <= pos {
+            return None;
+        }
+        let x = if stop && a.hits[0] > 0 { a.times[0] } else { a.duration };
+        let y = if stop && b.hits[0] > 0 { b.times[0] } else { b.duration };
+        let row = observation(a.dimension, a.instance, 0, x, y)?;
+        let room = vec_try_reserve(&mut rows, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut rows, row);
+        pos = b.next;
+    }
+    Some(true)
+}
+
+fn interval(ratios: &[u64]) -> Option<bool>
+    uses io
+{
+    if ratios.len() < 6 {
+        return Some(false);
+    }
+    let k = stats::interval(ratios.len())?;
+    if k >= ratios.len() {
+        return None;
+    }
+    print_str(" ");
+    show(stats::select(&ratios, k), 4);
+    print_str(" ");
+    show(stats::select(&ratios, ratios.len() - k - 1), 4);
+    Some(true)
+}
+
+fn elapsed(
+    rows: &[Observation],
+    first: usize,
+    kind: u64,
+    per_case: bool,
+    by_case: &[u64],
+) -> Option<u64>
+    uses alloc, io
+{
+    let mut a: Vec<u64> = vec_new();
+    let mut b: Vec<u64> = vec_new();
+    let mut ratios: Vec<u64> = vec_new();
+    let mut wins = 0u64;
+    for i in 0usize..rows.len() {
+        if first != 0 && rows[i].first != first {
+            continue;
+        }
+        let one = put(&mut a, rows[i].a);
+        let two = put(&mut b, rows[i].b);
+        let three = put(&mut ratios, rows[i].ratio);
+        if !one || !two || !three {
+            return None;
+        }
+        if rows[i].ratio < 0x3ff0000000000000 {
+            if wins == u64::MAX {
+                return None;
+            }
+            wins += 1;
+        }
+    }
+    let med = stats::median(&ratios)?;
+    if kind == 0 {
+        if first != 0 {
+            if first == 1 {
+                print_str("First previous ");
+            } else {
+                print_str("First current ");
+            }
+            show(med, 4);
+            println();
+        } else if !per_case {
+            print_str("Stopped");
+            space(ratios.len() as u64);
+            print_str(" pairs");
+            space(wins);
+            print_str(" faster median ratio ");
+            show(med, 4);
+            let mid = stats::median(&by_case)?;
+            print_str(" median by case ");
+            show(mid, 4);
+            interval(&by_case)?;
+            println();
+        }
+        return Some(med);
+    }
+    let x = stats::median(&a)?;
+    let y = stats::median(&b)?;
+    let before = div(x, from_u64(1000))?;
+    let after = div(y, from_u64(1000))?;
+    if kind == 1 || kind == 4 {
+        space(ratios.len() as u64);
+        print_str(" faster");
+        space(wins);
+        print_str(" ms ");
+        show(before, 2);
+        print_str(" ");
+        show(after, 2);
+        print_str(" ratio ");
+        show(med, 4);
+        interval(&ratios)?;
+        println();
+        return Some(med);
+    }
+    let ratio = div(y, x)?;
+    if kind == 2 {
+        print_str("ms to stop ");
+        show(before, 3);
+        print_str(" ");
+        show(after, 3);
+        print_str(" ");
+        show(div(after, before)?, 4);
+        println();
+        print_str("stop50");
+    } else {
+        print_str("duration_us");
+    }
+    print_str(" ratio of medians ");
+    show(ratio, 4);
+    print_str(" faster");
+    space(wins);
+    print_str(" of");
+    space(ratios.len() as u64);
+    print_str(" paired median ");
+    show(med, 4);
+    if ratios.len() >= 6 {
+        print_str(" 95% interval");
+        interval(&ratios)?;
+    }
+    println();
+    div(after, before)
+}
+
+fn distributions(rows: &[Observation], kind: u64) -> Option<bool>
+    uses io, alloc
+{
+    if rows.len() == 0 {
+        return None;
+    }
+    let mut by_case: Vec<u64> = vec_new();
+    let mut start = 0usize;
+    let mut wins = 0u64;
+    for i in 0usize..rows.len() {
+        if i + 1 < rows.len() && rows[i].d == rows[i + 1].d && rows[i].id == rows[i + 1].id {
+            continue;
+        }
+        if start > i {
+            return None;
+        }
+        if kind == 4 {
+            print_str("Return ('expanded', ");
+            print_uint(rows[i].id);
+            print_str(")");
+        }
+        if kind == 1 {
+            print_str("Return (");
+            print_uint(rows[i].d);
+            print_str(", 16, ");
+            print_uint(rows[i].id);
+            print_str(")");
+        }
+        if kind == 2 {
+            print_uint(rows[i].id);
+            print_str(" ");
+        }
+        let ratio = elapsed(&rows[start..i + 1], 0, kind, true, &by_case)?;
+        if ratio < 0x3ff0000000000000 {
+            if wins == u64::MAX {
+                return None;
+            }
+            wins += 1;
+        }
+        let ok = put(&mut by_case, ratio);
+        if !ok {
+            return None;
+        }
+        start = i + 1;
+    }
+    if kind == 4 {
+        print_str("Return two");
+        elapsed(&rows, 0, kind, false, &by_case)?;
+        return Some(true);
+    }
+    if kind <= 1 {
+        for which in 0usize..3 {
+            if kind == 1 {
+                if which == 0 {
+                    print_str("Return six");
+                } else if which == 1 {
+                    print_str("Return previous");
+                } else {
+                    print_str("Return current");
+                }
+            }
+            elapsed(&rows, which, kind, false, &by_case)?;
+        }
+    } else if kind == 2 {
+        let median = stats::median(&by_case)?;
+        print_str("Median time ratio ");
+        show(median, 4);
+        print_str(" faster");
+        space(wins);
+        println();
+        if by_case.len() >= 6 {
+            print_str("95% median ratio interval");
+            interval(&by_case)?;
+            println();
+        }
+    }
+    Some(true)
+}
+
+// The denominator includes the misses. A solver reaches the halfway
+// mark only if at least half of all attempts hit 50% closure.
+fn half_time(rows: &[Trial], dimension: u64, solver: usize) -> Option<u64>
+    uses alloc
+{
+    let mut times: Vec<u64> = vec_new();
+    let mut count = 0usize;
+    for i in 0usize..rows.len() {
+        if rows[i].dimension == dimension && rows[i].solver == solver {
+            if count >= 1000000 {
+                return None;
+            }
+            count += 1;
+            if rows[i].hits[0] != 0 {
+                let ok = put(&mut times, rows[i].times[0]);
+                if !ok {
+                    return None;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let rank = (count - 1) / 2;
+    sort_u64(&mut times);
+    if rank >= times.len() {
+        return Some(0u64);
+    }
+    Some(times[rank])
+}
+
+fn half_times(rows: &[Trial]) -> Option<bool>
+    uses alloc, io
+{
+    let dimensions = [20u64, 40, 80, 160, 320, 640];
+    for i in 0usize..6 {
+        let d = dimensions[i];
+        let mut best = 0u64;
+        let mut other = 0usize;
+        let own = half_time(&rows, d, 2)?;
+        for solver in 0usize..6 {
+            if solver != 2 {
+                let t = half_time(&rows, d, solver)?;
+                if t != 0 && (best == 0 || t < best) {
+                    best = t;
+                    other = solver;
+                }
+            }
+        }
+        print_uint(d);
+        print_str(" half ms ");
+        if own != 0 {
+            show(div(from_u64(own), from_u64(1000))?, 3);
+        }
+        print_str(" next ");
+        if best == 0 {
+            print_str("None");
+        } else {
+            print_str("(");
+            show(div(from_u64(best), from_u64(1000))?, 3);
+            print_str(", '");
+            label(other);
+            print_str("')");
+        }
+        println();
+    }
+    Some(true)
+}

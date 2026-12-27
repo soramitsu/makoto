@@ -8,7 +8,7 @@ import tempfile
 
 import combined_release as releases
 import loan_counter as pinned
-import loan_matrix
+import production
 
 # In goal order. For the two branches, change just the return clause to
 # distinguish the branch with n positive from the branch with n zero.
@@ -74,7 +74,7 @@ def negative(compiler, archive):
             rejected = pinned.controls(work, tool, src, work, env, edits)
             for old, new, code in INVALID[case]:
                 pinned.require(src.count(old) == 1, "missing ownership control site")
-                loan_matrix.check_source(tool, src.replace(old, new), code)
+                production.check_source(tool, src.replace(old, new), code)
                 rejected.append(code)
             print(case, *rejected, flush=True)
         pinned.require(pinned.digest(tool.read_bytes()) == pinned.COMPILER, "changed verifier")

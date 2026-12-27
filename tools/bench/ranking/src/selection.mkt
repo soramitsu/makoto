@@ -1,0 +1,282 @@
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+
+fn has(json: &[u8], object: usize, key: &[u8], expected: &[u8]) -> bool {
+    is_value(&json, field(&json, object, &key), &expected)
+}
+
+// Parse an unsigned token, using u64::MAX for a missing or invalid count.
+fn count(json: &[u8], pos: usize) -> u64 {
+    let stop = end(&json, pos);
+    if stop <= pos || stop > json.len() {
+        return u64::MAX;
+    }
+    match parse_u64(&json[pos..stop]) {
+        Some(value) => value,
+        None => u64::MAX,
+    }
+}
+
+// The producer writes positive floating point summaries. Decode ordinary
+// and exponential notation into fixed point with 18 fractional places.
+const SCALE: u128 = 1000000000000000000;
+const MAX_DIGITS: u128 = 10000000000000000000000000000000000000;
+
+fn reported(json: &[u8], pos: usize) -> u128 {
+    let stop = end(&json, pos);
+    if stop <= pos || stop > json.len() {
+        return 0;
+    }
+    let mut i = pos;
+    let mut n = 0u128;
+    let mut point = false;
+    let mut places = 0usize;
+    let mut shift = 18usize;
+    while i < stop
+        invariant places <= 38
+        decreases stop - i
+    {
+        let c = json[i];
+        i += 1;
+        if c == 101 || c == 69 {
+            if i >= stop {
+                return 0;
+            }
+            let negative = json[i] == 45;
+            if negative || json[i] == 43 {
+                i += 1;
+            }
+            let exponent = count(&json, i);
+            if exponent > 38 {
+                return 0;
+            }
+            if negative {
+                places += exponent as usize;
+            } else {
+                shift = 18usize + (exponent as usize);
+            }
+            break;
+        }
+        if c == 46 && !point {
+            point = true;
+        } else {
+            if c < 48 || c > 57 || n >= MAX_DIGITS {
+                return 0;
+            }
+            n = n * 10 + ((c - 48) as u128);
+            if point {
+                if places >= 38 {
+                    return 0;
+                }
+                places += 1;
+            }
+        }
+    }
+    while places < shift
+        decreases shift - places
+    {
+        if n >= MAX_DIGITS {
+            return 0;
+        }
+        n = n * 10;
+        places += 1;
+    }
+    while places > shift
+        decreases places - shift
+    {
+        n = n / 10;
+        places -= 1;
+    }
+    n
+}
+
+// Same relative tolerance as math.isclose, with no absolute allowance.
+fn close(actual: u128, claimed: u128) -> bool {
+    if actual == 0 || claimed == 0 {
+        return false;
+    }
+    if actual >= claimed {
+        return actual - claimed <= actual / 1000000000;
+    }
+    claimed - actual <= claimed / 1000000000
+}
+
+// The native fit producer records 16 pairs. Insert each observation into
+// a sorted prefix, independently for both columns and the paired ratios.
+fn median(json: &[u8], samples: usize, n: usize, calls: u64, metric: u8) -> u128 {
+    if n < 2 || n > 16 || calls == 0 {
+        return 0;
+    }
+    let mut sorted = [0u128; 16];
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        let pair = item(&json, samples, i);
+        let a = count(&json, item(&json, pair, 0));
+        let b = count(&json, item(&json, pair, 1));
+        if a == 0
+            || b == 0
+            || a == u64::MAX
+            || b == u64::MAX
+            || item(&json, pair, 2) != json.len() {
+            return 0;
+        }
+        let numerator = if metric == 1 { b } else { a };
+        let divisor = if metric == 2 { b } else { calls };
+        let value = (numerator as u128) * SCALE / (divisor as u128);
+        let mut j = i;
+        while j > 0 && sorted[j - 1] > value
+            invariant j <= i
+            decreases j
+        {
+            sorted[j] = sorted[j - 1];
+            j -= 1;
+        }
+        sorted[j] = value;
+        i += 1;
+    }
+    let mid = n / 2;
+    if mid == 0 || mid >= 16 {
+        return 0;
+    }
+    let lower = sorted[mid - 1];
+    let upper = sorted[mid];
+    if upper < lower {
+        return 0;
+    }
+    lower + (upper - lower) / 2
+}
+
+// Return the recomputed candidate latency. Zero marks invalid evidence.
+fn timing(json: &[u8], native: usize) -> u128 {
+    let rows = count(&json, field(&json, native, b"rows"));
+    let repeats = count(&json, field(&json, native, b"repeats"));
+    let n = count(&json, field(&json, native, b"pairs"));
+    if rows == 0
+        || rows > 256
+        || repeats == 0
+        || repeats > 262144
+        || n < 2
+        || n > 16
+        || n % 2 != 0 {
+        return 0;
+    }
+    let product = (rows as u128) * (repeats as u128);
+    if product > 262144 {
+        return 0;
+    }
+    let calls = product as u64;
+    let recorded = field(&json, native, b"calls_per_batch");
+    if recorded != json.len() && count(&json, recorded) != calls {
+        return 0;
+    }
+    let samples = field(&json, native, b"paired_batch_ns");
+    if item(&json, samples, n as usize) != json.len() {
+        return 0;
+    }
+    let teacher = median(&json, samples, n as usize, calls, 0);
+    let candidate = median(&json, samples, n as usize, calls, 1);
+    let speedup = median(&json, samples, n as usize, calls, 2);
+    if !close(teacher, reported(&json, field(&json, native, b"teacher_ns")))
+        || !close(candidate, reported(&json, field(&json, native, b"candidate_ns")))
+        || !close(speedup, reported(&json, field(&json, native, b"speedup"))) {
+        return 0;
+    }
+    candidate
+}
+
+fn known_rank(json: &[u8], trials: usize, rank: u64) -> bool {
+    let mut i = 0usize;
+    while i < json.len()
+        decreases json.len() - i
+    {
+        let trial = item(&json, trials, i);
+        if trial == json.len() {
+            return false;
+        }
+        if count(&json, field(&json, trial, b"rank")) == rank {
+            return field(&json, trial, b"family") != json.len()
+                && field(&json, trial, b"capacity") != json.len();
+        }
+        i += 1;
+    }
+    false
+}
+
+fn fastest(json: &[u8], attempts: usize, trials: usize, chosen: u64) -> bool {
+    let mut best = 0u128;
+    let mut winner = 0usize;
+    let mut winning_rank = 0u64;
+    let mut i = 0usize;
+    while i < json.len()
+        decreases json.len() - i
+    {
+        let attempt = item(&json, attempts, i);
+        if attempt == json.len() {
+            break;
+        }
+        let native = field(&json, attempt, b"native");
+        if has(&json, attempt, b"accepted", b"true") {
+            let ranks = field(&json, attempt, b"ranks");
+            let rank = count(&json, item(&json, ranks, 0));
+            if rank == u64::MAX
+                || item(&json, ranks, 1) != json.len()
+                || !known_rank(&json, trials, rank) {
+                return false;
+            }
+            let latency = timing(&json, native);
+            if latency == 0 {
+                return false;
+            }
+            // An equal latency leaves the earlier attempt in place.
+            if best == 0 || latency < best {
+                best = latency;
+                winner = i;
+                winning_rank = rank;
+            }
+        } else if native != json.len() || !has(&json, attempt, b"accepted", b"false") {
+            return false;
+        }
+        i += 1;
+    }
+    best > 0
+        && winning_rank == chosen
+        && count(&json, field(&json, 0, b"selected_attempt")) == winner as u64
+}
+
+pub fn selected(json: &[u8]) -> bool {
+    if json.len() == 0
+        || !has(&json, 0, b"item", b"\"flow::incoming\"")
+        || !has(&json, 0, b"selection", b"\"native\"")
+        || !has(&json, 0, b"optimize", b"\"latency\"") {
+        return false;
+    }
+    let model = field(&json, 0, b"model");
+    if !has(&json, model, b"architecture", b"\"gnn\"")
+        || !has(&json, field(&json, 0, b"validation"), b"max_error", b"0") {
+        return false;
+    }
+    ranked(&json)
+}
+
+pub fn ranked(json: &[u8]) -> bool {
+    if json.len() == 0 {
+        return false;
+    }
+    let model = field(&json, 0, b"model");
+    let trials = field(&json, model, b"trials");
+    let index = count(&json, field(&json, model, b"selected_trial"));
+    if index >= json.len() as u64 {
+        return false;
+    }
+    let trial = item(&json, trials, index as usize);
+    let chosen = count(&json, field(&json, trial, b"rank"));
+    if chosen == u64::MAX {
+        return false;
+    }
+    fastest(&json, field(&json, 0, b"attempts"), trials, chosen)
+}

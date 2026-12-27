@@ -1,0 +1,784 @@
+// Binary payload contracts. A decoded child must consume its entire declared
+// span before its enclosing record, sequence, option or result is accepted.
+
+/// Fixed lengths (0.0/0x00), compact lengths (0.0/0x02), or dense (0.1/0x00).
+pub enum Layout {
+    Fixed,
+    Compact,
+    Dense,
+}
+
+#[derive(Copy)]
+pub struct Word {
+    pub value: u64,
+    pub next: usize,
+}
+
+#[derive(Copy)]
+pub struct Wide {
+    pub low: u64,
+    pub high: u64,
+    pub next: usize,
+}
+
+#[derive(Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Copy)]
+pub struct TaggedSpan {
+    pub tag: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Bytes outside a successful write are preserved.
+pub spec fn wrote(before: Seq<u8>, after: Seq<u8>, at: int, next: int) -> bool {
+    0 <= at <= next <= after.len()
+        && before.len() == after.len()
+        && forall |i in 0..before.len()| (i < at || i >= next) ==> after[i] == before[i]
+}
+
+pub spec fn word_width(width: int) -> bool {
+    width == 1 || width == 2 || width == 4 || width == 8
+}
+
+// The first n little-endian digits carry a value modulo radix^n. For
+// continuation bytes the stored digit also includes the high marker bit.
+pub spec fn capacity(radix: int, n: int) -> int
+    requires radix > 0 && n >= 0
+    decreases n
+{
+    if n == 0 { 1 } else { radix * capacity(radix, n - 1) }
+}
+
+spec fn digits(data: Seq<u8>, at: int, n: int, radix: int, marker: int, value: int) -> bool
+    requires radix > 0 && n >= 0 && 0 <= at && at + n <= data.len()
+    decreases n
+{
+    if n == 0 {
+        true
+    } else {
+        data[at] == marker + value % radix
+            && digits(data, at + 1, n - 1, radix, marker, value / radix)
+    }
+}
+
+spec fn le_value(data: Seq<u8>, at: int, width: int) -> int
+    requires 0 <= at && 0 <= width && at + width <= data.len()
+    decreases width
+{
+    if width == 0 { 0 } else { data[at] as int + 256 * le_value(data, at + 1, width - 1) }
+}
+
+/// Minimum length of an unsigned base-128 value.
+pub spec fn groups(value: int) -> int
+    requires value >= 0
+    decreases value
+{
+    if value < 128 { 1 } else { 1 + groups(value / 128) }
+}
+
+/// Unsigned LEB128, stopping only at the last significant group.
+spec fn var_bytes(data: Seq<u8>, at: int, value: int) -> bool
+    requires value >= 0
+    decreases value
+{
+    0 <= at < data.len()
+        && (if value < 128 {
+            data[at] == value
+        } else {
+            data[at] == 128 + value % 128 && var_bytes(data, at + 1, value / 128)
+        })
+}
+
+pub spec fn prefix(data: Seq<u8>, at: int, next: int, compact: bool, value: int) -> bool {
+    0 <= at < next <= data.len()
+        && value >= 0
+        && (if compact {
+            next == at + groups(value) && var_bytes(data, at, value)
+        } else {
+            next == at + 8 && le_value(data, at, 8) == value
+        })
+}
+
+// Recover a candidate from the low seven bits of each byte. The prefix
+// predicate independently checks continuation bits and minimality.
+spec fn low_groups(data: Seq<u8>, at: int, n: int) -> int
+    requires 0 <= at && 0 <= n && at + n <= data.len()
+    decreases n
+{
+    if n == 0 { 0 } else { data[at] as int % 128 + 128 * low_groups(data, at + 1, n - 1) }
+}
+
+// A u64 needs at most ten groups. Bounding the search by the encoded
+// width makes the failure condition executable even for the largest value.
+pub spec fn has_prefix(
+    data: Seq<u8>,
+    at: int,
+    end: int,
+    compact: bool,
+    limit: int,
+    include_child: bool,
+) -> bool {
+    0 <= at <= end <= data.len()
+        && exists |n in 1..11|
+            at + n <= end && accepts_prefix(data, at, end, n, compact, limit, include_child)
+}
+
+spec fn accepts_prefix(
+    data: Seq<u8>,
+    at: int,
+    end: int,
+    n: int,
+    compact: bool,
+    limit: int,
+    include_child: bool,
+) -> bool
+    requires 0 <= at && 1 <= n && at + n <= end <= data.len()
+{
+    let value = if compact { low_groups(data, at, n) } else { le_value(data, at, n) };
+    value <= limit
+        && (!include_child || at + n + value <= end)
+        && prefix(data, at, at + n, compact, value)
+}
+
+/// Decode exactly n prefix bytes. A negative result means the proposed width,
+/// extent, value or continuation bits fail the canonical wire checks.
+pub spec fn candidate(data: Seq<u8>, at: int, end: int, n: int, compact: bool, child: bool) -> int {
+    if 0 <= at
+        && 1 <= n <= 10
+        && at + n <= end <= data.len()
+        && accepts_prefix(data, at, end, n, compact, 18446744073709551615, child) {
+        if compact { low_groups(data, at, n) } else { le_value(data, at, n) }
+    } else {
+        -1
+    }
+}
+
+spec fn field_size(compact: bool, size: int) -> int
+    requires size >= 0
+{
+    size + (if compact { groups(size) } else { 8 })
+}
+
+spec fn text_at(data: Seq<u8>, at: int, end: int, n: int, compact: bool) -> bool
+    requires 0 <= at && 1 <= n && at + n <= end <= data.len()
+{
+    let size = if compact { low_groups(data, at, n) } else { le_value(data, at, n) };
+    accepts_prefix(data, at, end, n, compact, 18446744073709551615, true)
+        && simdutf8::accepts(data, at + n, at + n + size)
+}
+
+spec fn bytes_after_prefix(
+    data: Seq<u8>,
+    at: int,
+    end: int,
+    compact: bool,
+    bytes: Seq<u8>,
+) -> bool {
+    0 <= at <= end - bytes.len() <= end <= data.len()
+        && prefix(data, at, end - bytes.len(), compact, bytes.len())
+        && data.subrange(end - bytes.len(), end) == bytes
+}
+
+spec fn stride_of(layout: Layout) -> int {
+    match layout {
+        Layout::Fixed => 9,
+        Layout::Compact => 2,
+        Layout::Dense => 1,
+    }
+}
+
+spec fn array_headers(data: Seq<u8>, at: int, count: int, stride: int) -> bool {
+    0 <= at
+        && 0 <= count
+        && stride >= 1
+        && at + count * stride <= data.len()
+        && (stride == 1 || forall |i in 0..count| le_value(data, at + i * stride, stride - 1) == 1)
+}
+
+/// Write 1, 2, 4 or 8 little-endian bytes. Signed integers and IEEE floats can
+/// be supplied as their exact bits. Values outside the selected width fail.
+pub fn write_word(out: &mut [u8], at: usize, width: usize, value: u64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && word_width(width as int)
+            && n == at + width
+            && le_value(out, at as int, width as int) == value
+            && value < capacity(256, width as int),
+        None => out == old(out)
+            && (!word_width(width as int)
+                || at + width > out.len()
+                || value >= capacity(256, width as int)),
+    };
+
+pub fn read_word(data: &[u8], at: usize, end: usize, width: usize) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && word_width(width as int)
+            && w.next == at + width
+            && w.value == le_value(data, at as int, width as int)
+            && w.value < capacity(256, width as int),
+        None => !word_width(width as int) || end > data.len() || at + width > end,
+    };
+
+#[derive(Copy)]
+pub struct Signed {
+    pub value: i64,
+    pub next: usize,
+}
+
+spec fn signed_word(bits: int, width: int) -> int {
+    let sign = if width == 1 {
+        128
+    } else if width == 2 {
+        32768
+    } else if width == 4 {
+        2147483648
+    } else {
+        9223372036854775808
+    };
+    if bits < sign { bits } else { bits - 2 * sign }
+}
+
+/// Signed 1, 2, 4 or 8 byte scalar; an out-of-range input is rejected.
+pub fn write_signed(out: &mut [u8], at: usize, width: usize, value: i64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && word_width(width as int)
+            && n == at + width
+            && signed_word(le_value(out, at as int, width as int), width as int) == value,
+        None => out == old(out)
+            && (!word_width(width as int)
+                || at + width > out.len()
+                || 2 * value < 0 - capacity(256, width as int)
+                || 2 * value >= capacity(256, width as int)),
+    };
+
+pub fn read_signed(data: &[u8], at: usize, end: usize, width: usize) -> Option<Signed>
+    ensures match result {
+        Some(w) => at <= w.next <= end <= data.len()
+            && word_width(width as int)
+            && w.next == at + width
+            && w.value == signed_word(le_value(data, at as int, width as int), width as int),
+        None => !word_width(width as int) || end > data.len() || at + width > end,
+    };
+
+/// NonZeroU16, NonZeroU32 and NonZeroU64 in the Rust codec.
+pub fn write_nonzero(out: &mut [u8], at: usize, width: usize, value: u64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && word_width(width as int)
+            && width > 1
+            && n == at + width
+            && value > 0
+            && le_value(out, at as int, width as int) == value,
+        None => out == old(out)
+            && (!word_width(width as int)
+                || width == 1
+                || value == 0
+                || value >= capacity(256, width as int)
+                || at + width > out.len()),
+    };
+
+pub fn read_nonzero(data: &[u8], at: usize, end: usize, width: usize) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end <= data.len()
+            && word_width(width as int)
+            && width > 1
+            && w.next == at + width
+            && w.value > 0
+            && w.value == le_value(data, at as int, width as int),
+        None => !word_width(width as int)
+            || width == 1
+            || end > data.len()
+            || at + width > end
+            || le_value(data, at as int, width as int) == 0,
+    };
+
+/// Unsigned and signed 128-bit words use two little-endian 64-bit limbs.
+pub fn write_wide(out: &mut [u8], at: usize, low: u64, high: u64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && n == at + 16
+            && le_value(out, at as int, 8) == low
+            && le_value(out, at as int + 8, 8) == high,
+        None => out == old(out) && at + 16 > out.len(),
+    };
+
+pub fn read_wide(data: &[u8], at: usize, end: usize) -> Option<Wide>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && w.next == at + 16
+            && w.low == le_value(data, at as int, 8)
+            && w.high == le_value(data, at as int + 8, 8),
+        None => end > data.len() || at + 16 > end,
+    };
+
+pub fn write_bool(out: &mut [u8], at: usize, value: bool) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && n == at + 1
+            && out[at] == (if value { 1 } else { 0 }),
+        None => out == old(out) && at >= out.len(),
+    };
+
+pub fn read_bool(data: &[u8], at: usize, end: usize) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && w.next == at + 1
+            && w.value == data[at]
+            && w.value <= 1,
+        None => end > data.len() || at >= end || data[at] > 1,
+    };
+
+pub fn write_char(out: &mut [u8], at: usize, value: u32) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && n == at + 4
+            && value <= 0x10ffff
+            && (value < 0xd800 || value > 0xdfff)
+            && le_value(out, at as int, 4) == value,
+        None => out == old(out)
+            && (at + 4 > out.len() || value > 0x10ffff || 0xd800 <= value <= 0xdfff),
+    };
+
+pub fn read_char(data: &[u8], at: usize, end: usize) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && w.next == at + 4
+            && w.value == le_value(data, at as int, 4)
+            && w.value <= 0x10ffff
+            && (w.value < 0xd800 || w.value > 0xdfff),
+        None => end > data.len()
+            || at + 4 > end
+            || le_value(data, at as int, 4) > 0x10ffff
+            || 0xd800 <= le_value(data, at as int, 4) <= 0xdfff,
+    };
+
+/// Bytes in the per-value length prefix for this layout.
+pub fn length_size(layout: Layout, value: u64) -> usize
+    ensures 1 <= result <= 10
+    ensures result == (if layout == Layout::Fixed { 8 } else { groups(value as int) });
+
+/// Per-field, per-element and string lengths.
+pub fn write_length(out: &mut [u8], at: usize, layout: Layout, value: u64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && n == at + (if layout == Layout::Fixed { 8 } else { groups(value as int) })
+            && prefix(out, at as int, n as int, layout != Layout::Fixed, value as int),
+        None => out == old(out)
+            && at + (if layout == Layout::Fixed { 8 } else { groups(value as int) }) > out.len(),
+    };
+
+pub fn read_length(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && prefix(data, at as int, w.next as int, layout != Layout::Fixed, w.value as int),
+        None => !has_prefix(
+            data,
+            at as int,
+            end as int,
+            layout != Layout::Fixed,
+            18446744073709551615,
+            false,
+        ),
+    };
+
+/// Sequence and map counts are fixed u64 even in minor-0 compact mode.
+pub fn write_count(out: &mut [u8], at: usize, layout: Layout, value: u64) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && prefix(out, at as int, n as int, layout == Layout::Dense, value as int),
+        None => out == old(out)
+            && (at + (if layout == Layout::Dense { groups(value as int) } else { 8 }) > out.len()),
+    };
+
+pub fn read_count(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && prefix(data, at as int, w.next as int, layout == Layout::Dense, w.value as int),
+        None => !has_prefix(
+            data,
+            at as int,
+            end as int,
+            layout == Layout::Dense,
+            18446744073709551615,
+            false,
+        ),
+    };
+
+/// A derived enum's discriminant is a u32 in minor 0, a varint in minor 1.
+pub fn write_tag(out: &mut [u8], at: usize, layout: Layout, value: u32) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && (if layout == Layout::Dense {
+                prefix(out, at as int, n as int, true, value as int)
+            } else {
+                n == at + 4 && le_value(out, at as int, 4) == value
+            }),
+        None => out == old(out)
+            && (at + (if layout == Layout::Dense { groups(value as int) } else { 4 }) > out.len()),
+    };
+
+pub fn read_tag(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Word>
+    ensures match result {
+        Some(w) => at <= w.next <= end
+            && end <= data.len()
+            && w.value <= 0xffffffff
+            && (if layout == Layout::Dense {
+                prefix(data, at as int, w.next as int, true, w.value as int)
+            } else {
+                w.next == at + 4 && w.value == le_value(data, at as int, 4)
+            }),
+        None => if layout == Layout::Dense {
+            !has_prefix(data, at as int, end as int, true, 0xffffffff, false)
+        } else {
+            end > data.len() || at + 4 > end
+        },
+    };
+
+/// An already-encoded record or tuple field, collection element, or map key/value.
+pub fn write_field(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && bytes_after_prefix(out, at as int, n as int, layout != Layout::Fixed, bytes),
+        None => out == old(out)
+            && at + field_size(layout != Layout::Fixed, bytes.len()) > out.len(),
+    };
+
+pub fn read_field(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Span>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end
+            && end <= data.len()
+            && prefix(
+                data,
+                at as int,
+                s.start as int,
+                layout != Layout::Fixed,
+                s.end as int - s.start as int,
+            ),
+        None => !has_prefix(
+            data,
+            at as int,
+            end as int,
+            layout != Layout::Fixed,
+            18446744073709551615,
+            true,
+        ),
+    };
+
+/// A byte vector is count-prefixed and contiguous in every layout.
+pub fn write_bytes(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && bytes_after_prefix(out, at as int, n as int, layout == Layout::Dense, bytes),
+        None => out == old(out)
+            && at + field_size(layout == Layout::Dense, bytes.len()) > out.len(),
+    };
+
+pub fn read_bytes(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Span>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end
+            && end <= data.len()
+            && prefix(
+                data,
+                at as int,
+                s.start as int,
+                layout == Layout::Dense,
+                s.end as int - s.start as int,
+            ),
+        None => !has_prefix(
+            data,
+            at as int,
+            end as int,
+            layout == Layout::Dense,
+            18446744073709551615,
+            true,
+        ),
+    };
+
+/// Check one bounded UTF-8 string, including overlong forms, surrogates and the
+/// Unicode maximum. A byte vector may carry any byte, including invalid UTF-8.
+pub fn valid_utf8(data: &[u8], at: usize, end: usize) -> bool
+    ensures result ==> at <= end <= data.len()
+    ensures result == simdutf8::accepts(data, at as int, end as int);
+
+pub fn write_string(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && simdutf8::accepts(bytes, 0, bytes.len())
+            && bytes_after_prefix(out, at as int, n as int, layout != Layout::Fixed, bytes),
+        None => out == old(out)
+            && (!simdutf8::accepts(bytes, 0, bytes.len())
+                || at + field_size(layout != Layout::Fixed, bytes.len()) > out.len()),
+    };
+
+pub fn read_string(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Span>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end
+            && end <= data.len()
+            && simdutf8::accepts(data, s.start as int, s.end as int)
+            && prefix(
+                data,
+                at as int,
+                s.start as int,
+                layout != Layout::Fixed,
+                s.end as int - s.start as int,
+            ),
+        None => end > data.len()
+            || !(exists |n in 1..11|
+                at + n <= end && text_at(data, at as int, end as int, n, layout != Layout::Fixed)),
+    };
+
+/// Standalone fixed-size byte arrays have individually framed bytes in minor
+/// zero and contiguous bytes in dense mode. Direct record fields use write_field.
+pub fn write_array(out: &mut [u8], at: usize, layout: Layout, bytes: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && n == at + bytes.len() * stride_of(layout)
+            && array_headers(out, at as int, bytes.len(), stride_of(layout))
+            && forall |i in 0..bytes.len()| out[at + (i + 1) * stride_of(layout) - 1] == bytes[i],
+        None => out == old(out) && at + bytes.len() * stride_of(layout) > out.len(),
+    };
+
+/// The destination length is the schema's N. Validate all element lengths
+/// before writing any destination bytes.
+pub fn read_array(
+    data: &[u8],
+    at: usize,
+    end: usize,
+    layout: Layout,
+    out: &mut [u8],
+) -> Option<usize>
+    ensures match result {
+        Some(n) => at <= n <= end <= data.len()
+            && n == at + out.len() * stride_of(layout)
+            && array_headers(data, at as int, out.len(), stride_of(layout))
+            && forall |i in 0..out.len()| out[i] == data[at + (i + 1) * stride_of(layout) - 1],
+        None => out == old(out)
+            && (end > data.len()
+                || at + out.len() * stride_of(layout) > end
+                || !array_headers(data, at as int, out.len(), stride_of(layout))),
+    };
+
+pub fn write_option(
+    out: &mut [u8],
+    at: usize,
+    layout: Layout,
+    present: bool,
+    bytes: &[u8],
+) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && at < n
+            && out[at] == (if present { 1 } else { 0 })
+            && (if present {
+                bytes_after_prefix(out, at as int + 1, n as int, layout != Layout::Fixed, bytes)
+            } else {
+                bytes.len() == 0 && n == at + 1
+            }),
+        None => out == old(out)
+            && (if present {
+                at + 1 + field_size(layout != Layout::Fixed, bytes.len()) > out.len()
+            } else {
+                bytes.len() != 0 || at >= out.len()
+            }),
+    };
+
+pub fn write_result(
+    out: &mut [u8],
+    at: usize,
+    layout: Layout,
+    error: bool,
+    bytes: &[u8],
+) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && at < n
+            && out[at] == (if error { 1 } else { 0 })
+            && bytes_after_prefix(out, at as int + 1, n as int, layout != Layout::Fixed, bytes),
+        None => out == old(out)
+            && at + 1 + field_size(layout != Layout::Fixed, bytes.len()) > out.len(),
+    };
+
+pub fn read_option(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<TaggedSpan>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end
+            && end <= data.len()
+            && s.tag <= 1
+            && s.tag == data[at]
+            && (if s.tag == 0 {
+                s.start == at + 1 && s.end == s.start
+            } else {
+                prefix(
+                    data,
+                    at as int + 1,
+                    s.start as int,
+                    layout != Layout::Fixed,
+                    s.end as int - s.start as int,
+                )
+            }),
+        None => end > data.len()
+            || at >= end
+            || data[at] > 1
+            || (data[at] != 0
+                && !has_prefix(
+                    data,
+                    at as int + 1,
+                    end as int,
+                    layout != Layout::Fixed,
+                    18446744073709551615,
+                    true,
+                )),
+    };
+
+pub fn read_result(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<TaggedSpan>
+    ensures match result {
+        Some(s) => at < s.start <= s.end <= end
+            && end <= data.len()
+            && s.tag <= 1
+            && s.tag == data[at]
+            && prefix(
+                data,
+                at as int + 1,
+                s.start as int,
+                layout != Layout::Fixed,
+                s.end as int - s.start as int,
+            ),
+        None => end > data.len()
+            || at >= end
+            || data[at] > 1
+            || (!has_prefix(
+                data,
+                at as int + 1,
+                end as int,
+                layout != Layout::Fixed,
+                18446744073709551615,
+                true,
+            )),
+    };
+
+/// Reserve the smallest field header. Write the child starting at the returned
+/// cursor, then pass its actual ending cursor to finish_field. This also
+/// composes tuples, generic sequence elements and the two fields of a map entry.
+pub fn begin_field(out: &mut [u8], at: usize, layout: Layout) -> Option<usize>
+    ensures out == old(out)
+    ensures match result {
+        Some(n) => at < n <= out.len() && n == at + (if layout == Layout::Fixed { 8 } else { 1 }),
+        None => at + (if layout == Layout::Fixed { 8 } else { 1 }) > out.len(),
+    };
+
+/// Install the measured length and return the next cursor. In compact and
+/// dense mode a child of 128 or more bytes moves right to admit its prefix.
+pub fn finish_field(out: &mut [u8], at: usize, child_end: usize, layout: Layout) -> Option<usize>
+    ensures match result {
+        Some(n) => wrote(old(out), out, at as int, n as int)
+            && at + (if layout == Layout::Fixed { 8 } else { 1 }) <= child_end <= old(out).len()
+            && bytes_after_prefix(
+                out,
+                at as int,
+                n as int,
+                layout != Layout::Fixed,
+                old(out).subrange(at + (if layout == Layout::Fixed { 8 } else { 1 }), child_end),
+            ),
+        None => out == old(out)
+            && (child_end > out.len()
+                || at + (if layout == Layout::Fixed { 8 } else { 1 }) > child_end
+                || at
+                    + field_size(
+                        layout != Layout::Fixed,
+                        child_end as int - at - (if layout == Layout::Fixed { 8 } else { 1 }),
+                    )
+                    > out.len()),
+    };
+
+// Each pair fixes one observation and rules out a wrong byte, value or cursor.
+example write_word([0, 0] => [52, 18], 0, 2, 4660) == Some(2);
+example write_word([0, 0] => [18, 52], 0, 2, 4660) != Some(2);
+example read_word([52, 18], 0, 2, 2) == Some(Word { value: 4660, next: 2 });
+example read_word([52, 18], 0, 2, 2) != Some(Word { value: 13330, next: 2 });
+example write_signed([0] => [255], 0, 1, -1) == Some(1);
+example write_signed([0] => [1], 0, 1, -1) != Some(1);
+example read_signed([255], 0, 1, 1) == Some(Signed { value: -1, next: 1 });
+example read_signed([255], 0, 1, 1) != Some(Signed { value: 255, next: 1 });
+example write_nonzero([0, 0] => [1, 0], 0, 2, 1) == Some(2);
+example write_nonzero([0, 0] => [0, 0], 0, 2, 0) != Some(2);
+example read_nonzero([1, 0], 0, 2, 2) == Some(Word { value: 1, next: 2 });
+example read_nonzero([0, 0], 0, 2, 2) != Some(Word { value: 0, next: 2 });
+example write_wide([0u8; 16] => [0u8; 16], 0, 0, 0) == Some(16);
+example write_wide([0u8; 16] => [0u8; 16], 0, 1, 0) != Some(16);
+example read_wide([0u8; 16], 0, 16) == Some(Wide { low: 0, high: 0, next: 16 });
+example read_wide([0u8; 16], 0, 16) != Some(Wide { low: 0, high: 1, next: 16 });
+example write_bool([0] => [1], 0, true) == Some(1);
+example write_bool([0] => [2], 0, true) != Some(1);
+example read_bool([1], 0, 1) == Some(Word { value: 1, next: 1 });
+example read_bool([2], 0, 1) != Some(Word { value: 2, next: 1 });
+example write_char([0u8; 4] => [65, 0, 0, 0], 0, 65) == Some(4);
+example write_char([0u8; 4] => [0, 0, 0, 65], 0, 65) != Some(4);
+example read_char([65, 0, 0, 0], 0, 4) == Some(Word { value: 65, next: 4 });
+example read_char([0, 216, 0, 0], 0, 4) != Some(Word { value: 55296, next: 4 });
+
+example length_size(Layout::Compact, 128) == 2;
+example length_size(Layout::Compact, 128) != 1;
+example write_length([0, 0] => [128, 1], 0, Layout::Compact, 128) == Some(2);
+example write_length([0, 0] => [128, 0], 0, Layout::Compact, 128) != Some(2);
+example read_length([128, 1], 0, 2, Layout::Compact) == Some(Word { value: 128, next: 2 });
+example read_length([128, 0], 0, 2, Layout::Compact) != Some(Word { value: 0, next: 2 });
+example write_count([0u8; 8] => [0u8; 8], 0, Layout::Compact, 0) == Some(8);
+example write_count([0u8; 8] => [0u8; 8], 0, Layout::Compact, 0) != Some(1);
+example read_count([0u8; 8], 0, 8, Layout::Compact) == Some(Word { value: 0, next: 8 });
+example read_count([0u8; 8], 0, 8, Layout::Compact) != Some(Word { value: 0, next: 1 });
+example write_tag([0] => [7], 0, Layout::Dense, 7) == Some(1);
+example write_tag([0] => [7], 0, Layout::Fixed, 7) != Some(1);
+example read_tag([7], 0, 1, Layout::Dense) == Some(Word { value: 7, next: 1 });
+example read_tag([7], 0, 1, Layout::Fixed) != Some(Word { value: 7, next: 1 });
+
+example write_field([0, 0] => [1, 9], 0, Layout::Compact, [9]) == Some(2);
+example write_field([0, 0] => [2, 9], 0, Layout::Compact, [9]) != Some(2);
+example read_field([1, 9], 0, 2, Layout::Compact) == Some(Span { start: 1, end: 2 });
+example read_field([1, 9], 0, 2, Layout::Compact) != Some(Span { start: 1, end: 1 });
+example write_bytes([0, 0] => [1, 255], 0, Layout::Dense, [255]) == Some(2);
+example write_bytes([0, 0] => [1, 0], 0, Layout::Dense, [255]) != Some(2);
+example read_bytes([1, 255], 0, 2, Layout::Dense) == Some(Span { start: 1, end: 2 });
+example read_bytes([1, 255], 0, 2, Layout::Dense) != Some(Span { start: 0, end: 2 });
+example valid_utf8([65], 0, 1) == true;
+example valid_utf8([65], 0, 2) != true;
+example write_string([0, 0] => [1, 65], 0, Layout::Compact, [65]) == Some(2);
+example write_string([0, 0] => [1, 66], 0, Layout::Compact, [65]) != Some(2);
+example read_string([1, 65], 0, 2, Layout::Compact) == Some(Span { start: 1, end: 2 });
+example read_string([1, 65], 0, 2, Layout::Compact) != Some(Span { start: 1, end: 1 });
+example write_array([0] => [9], 0, Layout::Dense, [9]) == Some(1);
+example write_array([0] => [9], 0, Layout::Dense, [9]) != Some(2);
+example read_array([9], 0, 1, Layout::Dense, [0] => [9]) == Some(1);
+example read_array([9], 0, 1, Layout::Dense, [0] => [9]) != Some(2);
+
+example write_option([0, 0, 0] => [1, 1, 9], 0, Layout::Dense, true, [9]) == Some(3);
+example write_option([0, 0, 0] => [0, 1, 9], 0, Layout::Dense, true, [9]) != Some(3);
+example write_result([0, 0, 0] => [0, 1, 9], 0, Layout::Dense, false, [9]) == Some(3);
+example write_result([0, 0, 0] => [1, 1, 9], 0, Layout::Dense, false, [9]) != Some(3);
+example read_option([0], 0, 1, Layout::Dense) == Some(TaggedSpan { tag: 0, start: 1, end: 1 });
+example read_option([0], 0, 1, Layout::Dense) != Some(TaggedSpan { tag: 1, start: 1, end: 1 });
+example read_result([0, 1, 9], 0, 3, Layout::Dense) == Some(TaggedSpan {
+    tag: 0,
+    start: 2,
+    end: 3,
+});
+example read_result([0, 1, 9], 0, 3, Layout::Dense) != Some(TaggedSpan {
+    tag: 1,
+    start: 2,
+    end: 3,
+});
+example begin_field([9] => [9], 0, Layout::Compact) == Some(1);
+example begin_field([9] => [0], 0, Layout::Compact) != Some(1);
+example finish_field([0, 9] => [1, 9], 0, 2, Layout::Compact) == Some(2);
+example finish_field([0, 9] => [1, 9], 0, 2, Layout::Compact) != Some(3);

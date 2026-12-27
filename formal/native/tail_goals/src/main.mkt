@@ -1,0 +1,535 @@
+use std::little_endian::load32;
+use std::json::field;
+use std::json::is_value;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn string(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+
+fn index(d: &[u8], p: usize) -> Option<usize> {
+    let n = num(&d, p)?;
+    if n > 65535 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+fn length(d: &[u8], p: usize) -> Option<usize> {
+    if p >= d.len() || d[p] != 91 {
+        return None;
+    }
+    for i in 0usize..257 {
+        if item(&d, p, i) == d.len() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let stop = end(&d, a);
+    a < stop && stop <= d.len() && is_value(&d, b, &d[a..stop])
+}
+
+fn local_type(d: &[u8], f: usize, id: usize) -> usize {
+    field(&d, item(&d, field(&d, f, b"locals"), id), b"ty")
+}
+
+fn layout(d: &[u8], id: usize) -> bool {
+    let e = field(&d, item(&d, field(&d, 0, b"types"), id), b"Enum");
+    is_value(&d, field(&d, e, b"name"), b"{\"module\":\"payload\",\"name\":\"Layout\"}")
+        && is_value(&d, field(&d, e, b"variants"), b"[\"Fixed\",\"Compact\",\"Dense\"]")
+}
+
+// A Core enum type and each layer of the final Return have one member.
+fn sole(d: &[u8], obj: usize, key: &[u8]) -> usize {
+    if obj >= d.len() || d[obj] != 123 {
+        return d.len();
+    }
+    let p = field(&d, obj, &key);
+    let colon = end(&d, obj + 1);
+    if colon >= d.len() || p != colon + 1 {
+        return d.len();
+    }
+    let stop = end(&d, p);
+    if stop >= d.len() || d[stop] != 125 {
+        return d.len();
+    }
+    p
+}
+
+fn valid_type(d: &[u8], t: usize, mode: usize) -> bool {
+    if is_value(&d, mode, b"\"Ref\"") {
+        return is_value(&d, t, b"{\"Slice\":{\"Int\":\"U8\"}}");
+    }
+    if !is_value(&d, mode, b"\"Value\"") {
+        return false;
+    }
+    if is_value(&d, t, b"{\"Int\":\"Usize\"}") {
+        return true;
+    }
+    let id = sole(&d, t, b"Enum");
+    match index(&d, id) {
+        Some(n) => layout(&d, n),
+        None => false,
+    }
+}
+
+fn row(table: &[u8], fid: usize) -> Option<usize> {
+    let mut p = 1usize;
+    while p < table.len() && table[p] != 93
+        decreases table.len() - p
+    {
+        if index(&table, item(&table, p, 0))? == fid {
+            return Some(p);
+        }
+        let stop = end(&table, p);
+        if stop <= p || stop >= table.len() || table[stop] != 44 {
+            return None;
+        }
+        p = stop + 1;
+    }
+    None
+}
+
+// Values carry their origin and up to two operands. 1 is an input register,
+// 2 a slice length, 3 a Layout variant, 4/5 an Eq/Ne test, 6 a constant.
+fn evaluate(d: &[u8], f: usize, rv: usize, values: &[[u64; 3]]) -> Option<[u64; 3]> {
+    let loan = field(&d, rv, b"Len");
+    if loan < d.len() {
+        let id = index(&d, field(&d, loan, b"local"))?;
+        if id >= values.len()
+            || values[id][0] != 1
+            || !is_value(&d, field(&d, loan, b"proj"), b"[]")
+            || !is_value(&d, local_type(&d, f, id), b"{\"Slice\":{\"Int\":\"U8\"}}") {
+            return None;
+        }
+        return Some([2u64, values[id][1], 0]);
+    }
+    let variant = field(&d, rv, b"Variant");
+    if variant < d.len() {
+        let ix = num(&d, field(&d, variant, b"index"))?;
+        if ix >= 3 || !layout(&d, index(&d, field(&d, variant, b"ty"))?) {
+            return None;
+        }
+        return Some([3u64, ix, 0]);
+    }
+    let op = field(&d, rv, b"Binary");
+    let a = index(&d, field(&d, field(&d, op, b"lhs"), b"Copy"))?;
+    let b = index(&d, field(&d, field(&d, op, b"rhs"), b"Copy"))?;
+    let kind = field(&d, op, b"op");
+    if a >= values.len()
+        || b >= values.len()
+        || values[a][0] != 1
+        || values[b][0] != 3
+        || !same(&d, local_type(&d, f, a), local_type(&d, f, b)) {
+        return None;
+    }
+    if !is_value(&d, kind, b"\"Eq\"") && !is_value(&d, kind, b"\"Ne\"") {
+        return None;
+    }
+    Some([if is_value(&d, kind, b"\"Eq\"") { 4u64 } else { 5u64 }, values[a][1], values[b][1]])
+}
+
+fn argument(
+    d: &[u8],
+    f: usize,
+    arg: usize,
+    mode: usize,
+    t: usize,
+    values: &[[u64; 3]],
+) -> Option<[u64; 3]>
+    uses alloc
+{
+    let shared = field(&d, arg, b"Shared");
+    let value = field(&d, arg, b"Value");
+    let mut id = 0usize;
+    if shared < d.len() {
+        if !is_value(&d, field(&d, shared, b"proj"), b"[]") || !is_value(&d, mode, b"\"Ref\"") {
+            return None;
+        }
+        id = index(&d, field(&d, shared, b"local"))?;
+    } else {
+        if !is_value(&d, mode, b"\"Value\"") {
+            return None;
+        }
+        let k = field(&d, value, b"Const");
+        if k < d.len() {
+            let n = field(&d, k, b"Int");
+            if !is_value(&d, t, b"{\"Int\":\"Usize\"}")
+                || !is_value(&d, field(&d, n, b"ty"), b"\"Usize\"") {
+                return None;
+            }
+            let text = string(&d, field(&d, n, b"value"))?;
+            let number = parse_u64(&text)?;
+            return Some([6u64, number, 0]);
+        }
+        id = index(&d, field(&d, value, b"Copy"))?;
+    }
+    if id >= values.len() || !same(&d, t, local_type(&d, f, id)) {
+        return None;
+    }
+    Some(values[id])
+}
+
+fn derive(d: &[u8], f: usize, table: &[u8]) -> Option<[u64; 5]>
+    uses alloc, io
+{
+    let mut values = [[0u64; 3]; 256];
+    let params = field(&d, f, b"params");
+    let n = length(&d, params)?;
+    if n > 8 {
+        eprint_bytes(b"tail wrapper has stack-passed arguments");
+        return None;
+    }
+    for i in 0usize..n {
+        let param = item(&d, params, i);
+        let id = index(&d, field(&d, param, b"local"))?;
+        if id >= 256 || !valid_type(&d, local_type(&d, f, id), field(&d, param, b"mode")) {
+            eprint_bytes(b"unsupported tail argument type");
+            return None;
+        }
+        values[id] = [1u64, i as u64, 0];
+    }
+    let body = field(&d, f, b"body");
+    let size = length(&d, body)?;
+    if size < 2 {
+        return None;
+    }
+    for i in 0usize..size - 2 {
+        let stmt = field(&d, field(&d, item(&d, body, i), b"kind"), b"Let");
+        let dst = index(&d, field(&d, stmt, b"dst"))?;
+        if dst >= 256 || values[dst][0] != 0 {
+            return None;
+        }
+        let v = evaluate(&d, f, field(&d, stmt, b"rv"), &values)?;
+        values[dst] = v;
+    }
+    let call = field(&d, field(&d, item(&d, body, size - 2), b"kind"), b"Call");
+    let fid = index(&d, field(&d, field(&d, call, b"callee"), b"Fn"))?;
+    let target = item(&d, field(&d, 0, b"fns"), fid);
+    let target_params = field(&d, target, b"params");
+    let arity = length(&d, target_params)?;
+    if arity > 8 {
+        eprint_bytes(b"tail callee has stack-passed arguments");
+        return None;
+    }
+    let args = field(&d, call, b"args");
+    let last = field(&d, item(&d, body, size - 1), b"kind");
+    let copy = sole(&d, sole(&d, sole(&d, last, b"Return"), b"value"), b"Copy");
+    if !is_value(&d, field(&d, call, b"ghost_args"), b"[]")
+        || length(&d, args)? != arity
+        || !same(&d, field(&d, call, b"dst"), copy)
+        || !same(&d, field(&d, f, b"ret"), field(&d, target, b"ret")) {
+        return None;
+    }
+    let pc = num(&table, item(&table, row(&table, fid)?, 1))?;
+    let mut answer = [0u64; 5];
+    for i in 0usize..arity {
+        let param = item(&d, target_params, i);
+        let t = local_type(&d, target, index(&d, field(&d, param, b"local"))?);
+        let v = argument(&d, f, item(&d, args, i), field(&d, param, b"mode"), t, &values)?;
+        if v[0] != 1 || v[1] != i as u64 {
+            if answer[1] != 0 || (v[0] != 2 && v[0] != 4 && v[0] != 5 && v[0] != 6) {
+                return None;
+            }
+            answer = [i as u64, v[0], v[1], v[2], pc];
+        }
+    }
+    if answer[1] == 0 {
+        return None;
+    }
+    Some(answer)
+}
+
+fn load(out: &mut Buffer, reg: u64, delta: u64)
+    uses alloc
+{
+    put(&mut out, b"load64 mem (regs ");
+    number(&mut out, reg);
+    put(&mut out, b" + ");
+    number(&mut out, delta);
+    put(&mut out, b")");
+}
+
+fn expected(out: &mut Buffer, v: [u64; 5])
+    uses alloc
+{
+    if v[1] == 2 {
+        load(&mut out, v[2], 8);
+    } else if v[1] == 6 {
+        put(&mut out, b"(");
+        number(&mut out, v[2]);
+        put(&mut out, b" : BitVec 64)");
+    } else {
+        put(&mut out, b"(if (regs ");
+        number(&mut out, v[2]);
+        put(&mut out, b").setWidth 32 ");
+        if v[1] == 4 {
+            put(&mut out, b"= ");
+        } else {
+            put(&mut out, b"\\u2260 ");
+        }
+        number(&mut out, v[3]);
+        put(&mut out, b" then 1 else 0)");
+    }
+}
+
+// Decode the physical instruction sequence independently of Core's expected
+// register and expression. Lean sees the signed 26-bit branch immediate.
+fn claim(out: &mut Buffer, code: &[u8], pc: u64, p: usize, n: usize, v: [u64; 5]) -> Option<bool>
+    uses alloc
+{
+    if (n != 8 && n != 12) || p > code.len() || n > code.len() - p || pc > u64::MAX - 12 {
+        return None;
+    }
+    let a = load32(&code, p);
+    let b = load32(&code, p + 4);
+    let branch = load32(&code, p + n - 4);
+    if (branch >> 26) != 5 {
+        return None;
+    }
+    let mut rd = a % 32;
+    let rn = (a >> 5) % 32;
+    let mov = n == 8 && (a & 0xff800000) == 0x52800000;
+    let ldr = n == 8 && (a & 0xffc00000) == 0xf9400000;
+    let mut actual = buffer();
+    if mov {
+        if rd == 31 || (a & 0x400000) != 0 {
+            return None;
+        }
+        put(&mut actual, b"(((BitVec.ofNat 32 ");
+        number(&mut actual, ((a >> 5) % 65536) as u64);
+        put(&mut actual, b") <<< ");
+        number(&mut actual, 16 * (((a >> 21) % 4) as u64));
+        put(&mut actual, b").setWidth 64)");
+    } else if ldr {
+        if rd == 31 || rn == 31 {
+            return None;
+        }
+        load(&mut actual, rn as u64, 8 * (((a >> 10) % 4096) as u64));
+    } else {
+        if n != 12
+            || (a & 0xffc0001f) != 0x7100001f
+            || rn == 31
+            || (b & 0xffff0fe0) != 0x1a9f07e0
+            || b % 32 == 31 {
+            return None;
+        }
+        let cc = ((b >> 12) % 16) as u64;
+        if cc > 1 {
+            return None;
+        }
+        rd = b % 32;
+        put(&mut actual, b"(if ((regs ");
+        number(&mut actual, rn as u64);
+        put(&mut actual, b").setWidth 32 - ");
+        number(&mut actual, ((a >> 10) % 4096) as u64);
+        put(&mut actual, b" = 0) then ");
+        number(&mut actual, cc);
+        put(&mut actual, b" else ");
+        number(&mut actual, 1 - cc);
+        put(&mut actual, b")");
+    }
+    if !actual.ok {
+        return None;
+    }
+    put(
+        &mut out,
+        b"\\u2200 (regs : Nat \\u2192 BitVec 64) (sp : BitVec 64) (mem : BitVec 64 \\u2192 BitVec 8),",
+    );
+    if ldr || v[1] == 2 {
+        put(
+            &mut out,
+            b"\\n  let load64 := fun (m : BitVec 64 \\u2192 BitVec 8) (p : BitVec 64) => m (p+7) ++ m (p+6) ++ m (p+5) ++ m (p+4) ++ m (p+3) ++ m (p+2) ++ m (p+1) ++ m (p+0)",
+        );
+    }
+    put(&mut out, b"\\n  let pc : Int := ");
+    number(&mut out, pc + (if n == 8 { 4u64 } else { 8u64 }));
+    put(&mut out, b"\\n  let offset := ((BitVec.ofNat 26 ");
+    number(&mut out, (branch % 67108864) as u64);
+    put(&mut out, b").toInt * 4)\\n  let machine := fun (r : Nat) => if r=");
+    number(&mut out, rd as u64);
+    put(&mut out, b" then (");
+    put(&mut out, &actual.data);
+    put(&mut out, b" : BitVec 64) else regs r\\n  let expected := fun (r : Nat) => if r=");
+    number(&mut out, v[0]);
+    put(&mut out, b" then (");
+    expected(&mut out, v);
+    put(&mut out, b" : BitVec 64) else regs r\\n  (pc+offset,machine,sp,mem) = ((");
+    number(&mut out, v[4]);
+    put(&mut out, b" : Int),expected,sp,mem)");
+    Some(true)
+}
+
+fn wrapper(d: &[u8], f: usize) -> usize {
+    let name = field(&d, f, b"name");
+    if is_value(&d, name, b"{\"module\":\"frame\",\"name\":\"inspect_header\"}") {
+        return 0;
+    }
+    if is_value(&d, name, b"{\"module\":\"literal\",\"name\":\"checksum\"}") {
+        return 1;
+    }
+    if is_value(&d, name, b"{\"module\":\"payload\",\"name\":\"read_count\"}") {
+        return 2;
+    }
+    if is_value(&d, name, b"{\"module\":\"payload\",\"name\":\"read_length\"}") {
+        return 3;
+    }
+    4
+}
+
+fn run() -> Option<Vec<u8>>
+    uses alloc, env, fs, io
+{
+    let code = input(1)?;
+    let core = input(2)?;
+    let d = compact(&core)?;
+    let bindings = input(3)?;
+    let table = compact(&bindings)?;
+    let fns = field(&d, 0, b"fns");
+    if fns >= d.len() || d[fns] != 91 {
+        return None;
+    }
+    let mut p = fns + 1;
+    let mut out = buffer();
+    put(&mut out, b"{");
+    let mut seen = [false; 4];
+    for i in 0usize..65536 {
+        if p >= d.len() || d[p] == 93 {
+            break;
+        }
+        let key = wrapper(&d, p);
+        if key < 4 {
+            if seen[key] {
+                return None;
+            }
+            seen[key] = true;
+            let r = row(&table, i)?;
+            let pc = num(&table, item(&table, r, 1))?;
+            let offset = num(&table, item(&table, r, 2))? as usize;
+            let size = num(&table, item(&table, r, 3))? as usize;
+            let v = derive(&d, p, &table)?;
+            if out.data.len() > 1 {
+                put(&mut out, b", ");
+            }
+            if key == 0 {
+                put(&mut out, b"\"frame::inspect_header");
+            } else if key == 1 {
+                put(&mut out, b"\"literal::checksum");
+            } else if key == 2 {
+                put(&mut out, b"\"payload::read_count");
+            } else {
+                put(&mut out, b"\"payload::read_length");
+            }
+            put(&mut out, b"\": {\"kind\": \"Tail\", \"address\": ");
+            number(&mut out, pc);
+            put(&mut out, b", \"proposition\": \"");
+            let ok = claim(&mut out, &code, pc, offset, size, v);
+            ok?;
+            put(&mut out, b"\"}");
+        }
+        let stop = end(&d, p);
+        if stop <= p || stop >= d.len() {
+            return None;
+        }
+        if d[stop] == 93 {
+            break;
+        }
+        p = stop + 1;
+    }
+    for i in 0usize..4 {
+        if !seen[i] {
+            return None;
+        }
+    }
+    put(&mut out, b"}\n");
+    if !out.ok {
+        return None;
+    }
+    let goals = mem_replace(&mut out.data, vec_new());
+    Some(goals)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut extra = [0u8; 1];
+    let more = os_arg(4, &mut extra);
+    if more != -2 {
+        return 2;
+    }
+    match run() {
+        Some(data) => {
+            print_bytes(&data);
+            0
+        },
+        None => { 1 },
+    }
+}

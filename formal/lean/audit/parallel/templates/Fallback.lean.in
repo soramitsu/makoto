@@ -1,0 +1,73 @@
+
+
+theorem fallbackValue_source@capture@ : fallbackValue@args@ = sourceWord@args@ := by
+  calc
+    fallbackValue@args@ = emittedWord@args@ := by funext xs; rfl
+    _ = sourceWord@args@ := emittedWord_eq@args@
+
+open scoped Classical in
+theorem caller_result (checked apple interleave : Bool) (count d : Word) (addresses : Fin @arity@ → Word)
+    (dst : Nat) (src : Fin @arity@ → Nat)@capture@ (lengths : Fin @arity@ → Word)
+    (valid : ∀ k, count ≤ lengths k) (mem : WordMemory)
+    (destAddress : d.toNat = dst * 8) (srcAddress : ∀ k, (addresses k).toNat = src k * 8)
+    (order : (chunks : Word) → List (Fin chunks.toNat))
+    (once : ∀ chunks, DispatchAudit.Source.dispatch apple count @grain@ = some chunks →
+      ((order chunks).map Fin.val).Perm (List.range chunks.toNat)) :
+    (if @selected@ then
+      @scalar@ count
+        (runDispatch apple count @grain@ order
+          (fun first len fits => runWordCallback dst (wordValues8 src@args@) (wordValues1 src@args@)
+            first len 0 interleave fits (BitVec.le_def.mpr (Nat.zero_le _))) mem)
+    else @scalar@ 0 mem) =
+      some ((groupIndices (count := count.toNat) 0 count.toNat (by omega)).foldl
+        (MultiMap.step dst src (fun _ => sourceWord@args@)) mem) := by
+  rw [fallbackValue_source]
+  split
+  · rename_i accepted
+    rw [runCallerScalar, dif_neg (by simp)]
+    rw [map_result apple interleave count d addresses dst src@args@ mem destAddress srcAddress accepted.2.2 order once]
+  · exact callerScalar_eq_sequential checked dst src (sourceWord@args@) lengths count 0 count.toNat (by simp) valid mem
+
+open scoped Classical in
+/-- An accepted bulk call runs an admitted lane trace. A declined call starts
+the scalar loop on the initial memory. Trace obligations apply only on entry
+to the bulk call. Refinement of platform executions to these traces is external. -/
+theorem caller_interleaved_result (checked apple : Bool) (count d : Word) (addresses : Fin @arity@ → Word)
+    (dst : Nat) (src : Fin @arity@ → Nat)@capture@ (lengths : Fin @arity@ → Word)
+    (valid : ∀ k, count ≤ lengths k) (mem : WordMemory)
+    (destAddress : d.toNat = dst * 8) (srcAddress : ∀ k, (addresses k).toNat = src k * 8)
+    (order : (chunks : Word) → List (Fin chunks.toNat)) (trace : List (LaneAccess count.toNat @arity@))
+    (regs : LaneAccess.Registers count.toNat @arity@)
+    (admitted : (0 : Word) < count → @passed@ →
+      (∀ chunks, DispatchAudit.Source.dispatch apple count @grain@ = some chunks →
+        ((order chunks).map Fin.val).Perm (List.range chunks.toNat)) ∧
+      (LaneAccess.stores trace).Perm (scheduledIndices apple count @grain@ order) ∧
+      LaneAccess.ready (fun _ _ => false) trace) :
+    (if @selected@ then
+      @scalar@ count (LaneAccess.execute dst src (emittedWord@args@) mem regs trace)
+    else @scalar@ 0 mem) =
+      some ((groupIndices (count := count.toNat) 0 count.toNat (by omega)).foldl
+        (MultiMap.step dst src (fun _ => sourceWord@args@)) mem) := by
+  split
+  · rename_i accepted
+    obtain ⟨once, covered, ready⟩ := admitted accepted.1 accepted.2.2
+    rw [interleaved_result apple true count d addresses dst src@args@ mem destAddress srcAddress
+      accepted.2.2 order once trace covered ready regs]
+    have serial := caller_result checked apple true count d addresses dst src@args@ lengths valid mem
+      destAddress srcAddress order once
+    rwa [if_pos accepted] at serial
+  · rw [fallbackValue_source]
+    exact callerScalar_eq_sequential checked dst src (sourceWord@args@) lengths count 0 count.toNat (by simp) valid mem
+
+run_cmd checkLaneAxioms `Callback.fallbackValue_source
+run_cmd checkLaneAxioms `Callback.caller_result
+run_cmd checkLaneAxioms `Callback.caller_interleaved_result
+
+set_option linter.unusedVariables false in
+@bad_value@
+
+theorem changed_fallback_store : changedFallbackValue@values@ @inputs@ ≠
+    sourceWord@values@ @inputs@ := by
+  rw [← fallbackValue_source]
+  decide +kernel
+run_cmd checkLaneAxioms `Callback.changed_fallback_store

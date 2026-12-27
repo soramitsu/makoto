@@ -41,8 +41,8 @@ host_build() {
 # The only manually framed tool is the first package driver. Check its
 # independently discovered input and recompile it before installing it.
 set -- compiler statements expr storage scan modules symbols tokens number emit lex
-prepare package catalog tree resolver manifest digest files "$@"
-"$here/input.sh" "$root/src" catalog tree resolver manifest digest files "$@" > "$tmp/initial"
+prepare package catalog tree resolver standard manifest digest files "$@"
+"$here/input.sh" "$root/src" catalog tree resolver standard manifest digest files "$@" > "$tmp/initial"
 "$seed" < "$tmp/initial" > "$tmp/package.c"
 host_build "$tmp/package.c" "$out/makoto-package"
 mv "$out/makoto-package" "$tmp/first"
@@ -85,15 +85,18 @@ prepare regenerate examples binding claim logic reduce statement variant witness
 build_tool examples
 kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
 [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
-prepare derive optional receipts component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex
+prepare derive abstracted buffers algebra integers optional receipts intro focused observed projection selection countdown focus component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex
 sed '$d' "$kernel" >> "$root/src/branches.mkt"
+sed '$d' "$kernel" >> "$root/src/focus.mkt"
 build_tool derive
+prepare legacy resolver standard manifest digest files symbols tokens number emit lex
+build_tool models
 prepare replay witness
 sed '$d' "$kernel" >> "$root/src/main.mkt"
 build_tool replay
 for item in graph direct prove audit source; do
     if [ "$item" = source ]; then
-        prepare source execution ordering formula truncation sequence affine goals search branches witness resolver manifest digest files "$@"
+        prepare source execution ordering formula truncation sequence affine goals search branches witness resolver standard manifest digest files "$@"
     elif [ "$item" = audit ]; then
         prepare audit records search branches binding claim logic reduce statement variant witness inventory bundle digest files lex
     elif [ "$item" = prove ]; then

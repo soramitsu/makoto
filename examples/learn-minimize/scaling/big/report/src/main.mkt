@@ -1,0 +1,1117 @@
+mod number;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::binary64::from_u64;
+use std::csv::field;
+use std::fs::read;
+
+const FAMILY: usize = 0;
+const FAMILY_INPUTS: usize = 1;
+const BITS: usize = 2;
+const INPUTS: usize = 3;
+const ENDLESS: usize = 4;
+const MISS: u64 = u64::MAX;
+
+struct Family {
+    start: usize,
+    end: usize,
+    unbounded: bool,
+}
+
+struct Trial {
+    endless: bool,
+    family: usize,
+    bits: u64,
+    dimensions: u64,
+    instance: u64,
+    method: usize,
+    calls: u64,
+    hits: [u64; 3],
+    // Binary64 ordering keys. For an unbounded family the value is
+    // the bit depth of the best cost instead of the remaining log gap.
+    value: i128,
+    ms: i128,
+    flagged: bool,
+}
+
+struct Instance {
+    family: usize,
+    bits: u64,
+    dimensions: u64,
+    id: u64,
+    methods: u64,
+}
+
+fn column(token: &[u8]) -> usize {
+    if equal(&token, b"family") {
+        return 0;
+    }
+    if equal(&token, b"bits") {
+        return 1;
+    }
+    if equal(&token, b"dimensions") {
+        return 2;
+    }
+    if equal(&token, b"case") {
+        return 3;
+    }
+    if equal(&token, b"method") {
+        return 4;
+    }
+    if equal(&token, b"calls") {
+        return 5;
+    }
+    if equal(&token, b"hit_1pct") {
+        return 6;
+    }
+    if equal(&token, b"hit_1e6") {
+        return 7;
+    }
+    if equal(&token, b"hit_exact") {
+        return 8;
+    }
+    if equal(&token, b"log2_gap") {
+        return 9;
+    }
+    if equal(&token, b"depth") {
+        return 10;
+    }
+    if equal(&token, b"escaped") {
+        return 11;
+    }
+    if equal(&token, b"search_us") {
+        return 12;
+    }
+    13
+}
+
+fn method(token: &[u8]) -> Option<usize> {
+    if equal(&token, b"random") {
+        return Some(0usize);
+    }
+    if equal(&token, b"lines") {
+        return Some(1usize);
+    }
+    if equal(&token, b"model") {
+        return Some(2usize);
+    }
+    if equal(&token, b"guided") {
+        return Some(3usize);
+    }
+    if equal(&token, b"unrelated") {
+        return Some(4usize);
+    }
+    if equal(&token, b"opposite") {
+        return Some(5usize);
+    }
+    None
+}
+
+fn header(data: &[u8], order: &mut [usize; 13]) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut seen = [false; 13];
+    for i in 0usize..13 {
+        let c = field(&data, pos)?;
+        if c.start > c.end || c.end > data.len() || c.last != (i == 12) {
+            return None;
+        }
+        let k = column(&data[c.start..c.end]);
+        if k >= 13 || seen[k] {
+            return None;
+        }
+        seen[k] = true;
+        order[i] = k;
+        pos = c.next;
+    }
+    Some(pos)
+}
+
+fn record(
+    data: &[u8],
+    start: usize,
+    order: &[usize; 13],
+    cells: &mut [usize; 26],
+) -> Option<usize> {
+    let mut pos = start;
+    for i in 0usize..13 {
+        let c = field(&data, pos)?;
+        let k = order[i];
+        if k >= 13 || c.last != (i == 12) {
+            return None;
+        }
+        cells[2 * k] = c.start;
+        cells[2 * k + 1] = c.end;
+        pos = c.next;
+    }
+    Some(pos)
+}
+
+fn integer(data: &[u8], cells: &[usize; 26], k: usize) -> Option<u64> {
+    if k >= 13 {
+        return None;
+    }
+    let a = cells[2 * k];
+    let b = cells[2 * k + 1];
+    if a > b || b > data.len() {
+        return None;
+    }
+    if k >= 6 && k <= 8 && a == b {
+        return Some(MISS);
+    }
+    let value = parse_u64(&data[a..b])?;
+    if k >= 6 && k <= 8 && value == MISS {
+        return None;
+    }
+    Some(value)
+}
+
+fn depth(token: &[u8]) -> Option<i128> {
+    if token.len() == 0 {
+        return None;
+    }
+    if token[0] == 45 {
+        let magnitude = parse_u64(&token[1..token.len()])?;
+        return Some(-(from_u64(magnitude) as i128));
+    }
+    let value = parse_u64(&token)?;
+    Some(from_u64(value) as i128)
+}
+
+fn family(data: &[u8], a: usize, b: usize, names: &mut Vec<Family>) -> Option<usize>
+    uses alloc
+{
+    if a >= b || b > data.len() {
+        return None;
+    }
+    for i in 0usize..names.len() {
+        let start = names[i].start;
+        let end = names[i].end;
+        if start > end || end > data.len() {
+            return None;
+        }
+        if equal(&data[start..end], &data[a..b]) {
+            return Some(i);
+        }
+    }
+    let unbounded = equal(&data[a..b], b"unbounded");
+    let id = names.len();
+    let room = vec_try_reserve(&mut names, 1);
+    if !room {
+        return None;
+    }
+    vec_push(&mut names, Family { start: a, end: b, unbounded: unbounded });
+    Some(id)
+}
+
+fn trial(data: &[u8], c: &[usize; 26], names: &mut Vec<Family>) -> Option<Trial>
+    uses alloc
+{
+    let group = family(&data, c[0], c[1], &mut names)?;
+    if group >= names.len() || c[8] > c[9] || c[9] > data.len() {
+        return None;
+    }
+    let solver = method(&data[c[8]..c[9]])?;
+    let width = integer(&data, &c, 1)?;
+    let dims = integer(&data, &c, 2)?;
+    let case_id = integer(&data, &c, 3)?;
+    let calls = integer(&data, &c, 5)?;
+    if width == 0 || dims == 0 || calls == 0 || calls == MISS {
+        return None;
+    }
+    let mut hits = [MISS; 3];
+    let mut previous = 1u64;
+    for i in 0usize..3 {
+        let hit = integer(&data, &c, 6 + i)?;
+        if hit < previous || (hit != MISS && hit > calls) {
+            return None;
+        }
+        previous = hit;
+        hits[i] = hit;
+    }
+    let k = if names[group].unbounded { 20usize } else { 18usize };
+    if c[k] > c[k + 1] || c[k + 1] > data.len() {
+        return None;
+    }
+    let value = if k == 20 {
+        depth(&data[c[k]..c[k + 1]])?
+    } else {
+        number::ordered(&data[c[k]..c[k + 1]])?
+    };
+    if c[22] > c[23] || c[23] > data.len() {
+        return None;
+    }
+    let flagged = equal(&data[c[22]..c[23]], b"true");
+    if !flagged && !equal(&data[c[22]..c[23]], b"false") {
+        return None;
+    }
+    let duration = integer(&data, &c, 12)?;
+    let ms = number::milliseconds(duration)?;
+    Some(Trial {
+        endless: names[group].unbounded,
+        family: group,
+        bits: width,
+        dimensions: dims,
+        instance: case_id,
+        method: solver,
+        calls: calls,
+        hits: hits,
+        value: value,
+        ms: ms,
+        flagged: flagged,
+    })
+}
+
+// The producer normally writes all methods for a case together. Search
+// backward so adjacent methods are found first, without requiring order.
+fn register(item: &Trial, cases: &mut Vec<Instance>) -> bool
+    uses alloc
+{
+    if item.method >= 6 {
+        return false;
+    }
+    let bit = 1u64 <<% (item.method as u32);
+    let mut i = cases.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i >= cases.len() {
+            return false;
+        }
+        if cases[i].family == item.family
+            && cases[i].bits == item.bits
+            && cases[i].dimensions == item.dimensions
+            && cases[i].id == item.instance {
+            if (cases[i].methods & bit) != 0 {
+                return false;
+            }
+            cases[i].methods = cases[i].methods | bit;
+            return true;
+        }
+    }
+    let room = vec_try_reserve(&mut cases, 1);
+    if !room {
+        return false;
+    }
+    vec_push(
+        &mut cases,
+        Instance {
+            family: item.family,
+            bits: item.bits,
+            dimensions: item.dimensions,
+            id: item.instance,
+            methods: bit,
+        },
+    );
+    true
+}
+
+struct Report {
+    budget: u64,
+    instances: usize,
+    active: [bool; 6],
+}
+
+fn read_trials(data: &[u8], rows: &mut Vec<Trial>, names: &mut Vec<Family>) -> Option<Report>
+    uses alloc
+{
+    let mut order = [0usize; 13];
+    let mut cells = [0usize; 26];
+    let mut pos = header(&data, &mut order)?;
+    let mut cases: Vec<Instance> = vec_new();
+    let mut active = [false; 6];
+    let mut budget = 0u64;
+    let mut mask = 0u64;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] == 10 || data[pos] == 13 {
+            pos += 1;
+            continue;
+        }
+        let next = record(&data, pos, &order, &mut cells)?;
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+        let item = trial(&data, &cells, &mut names)?;
+        let valid = register(&item, &mut cases);
+        if !valid || item.method >= 6 {
+            return None;
+        }
+        active[item.method] = true;
+        mask = mask | (1u64 <<% (item.method as u32));
+        if item.calls > budget {
+            budget = item.calls;
+        }
+        let room = vec_try_reserve(&mut rows, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut rows, item);
+    }
+    if cases.len() == 0 {
+        return None;
+    }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || cases[i].methods != mask {
+            return None;
+        }
+    }
+    Some(Report { budget: budget, instances: cases.len(), active: active })
+}
+
+// Zero bits or dimensions and a missing family are wildcards. Retain
+// the input order of groups except in the sorted unbounded table.
+struct Group {
+    kind: usize,
+    family: usize,
+    bits: u64,
+    dimensions: u64,
+    slots: [usize; 6],
+}
+
+fn member(row: &Trial, key: &Group) -> bool {
+    row.endless == (key.kind == ENDLESS)
+        && (key.family == usize::MAX || key.family == row.family)
+        && (key.bits == 0 || key.bits == row.bits)
+        && (key.dimensions == 0 || key.dimensions == row.dimensions)
+}
+
+fn include(groups: &mut Vec<Group>, kind: usize, item: &Trial) -> bool
+    uses alloc
+{
+    if item.endless != (kind == ENDLESS) {
+        return true;
+    }
+    let mut pos = groups.len();
+    for i in 0usize..groups.len() {
+        if groups[i].kind != kind {
+            continue;
+        }
+        if member(&item, &groups[i]) {
+            return true;
+        }
+        if kind == ENDLESS
+            && (item.bits < groups[i].bits
+                || (item.bits == groups[i].bits && item.dimensions < groups[i].dimensions)) {
+            pos = i;
+            break;
+        }
+    }
+    let family = if kind == FAMILY || kind == FAMILY_INPUTS { item.family } else { usize::MAX };
+    let bits = if kind == BITS || kind == ENDLESS { item.bits } else { 0u64 };
+    let dims = if kind == INPUTS || kind == FAMILY_INPUTS || kind == ENDLESS {
+        item.dimensions
+    } else {
+        0u64
+    };
+    let room = vec_try_reserve(&mut groups, 1);
+    if !room {
+        return false;
+    }
+    let mut i = groups.len();
+    vec_push(
+        &mut groups,
+        Group { kind: kind, family: family, bits: bits, dimensions: dims, slots: [usize::MAX; 6] },
+    );
+    while i > pos
+        decreases i
+    {
+        if i >= groups.len() {
+            return false;
+        }
+        groups[i].bits = groups[i - 1].bits;
+        groups[i].dimensions = groups[i - 1].dimensions;
+        i -= 1;
+    }
+    if pos >= groups.len() {
+        return false;
+    }
+    groups[pos] = Group {
+        kind: kind,
+        family: family,
+        bits: bits,
+        dimensions: dims,
+        slots: [usize::MAX; 6],
+    };
+    true
+}
+
+fn insert(values: &mut Vec<i128>, x: i128) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut values, 1);
+    if !room {
+        return false;
+    }
+    let mut i = values.len();
+    vec_push(&mut values, x);
+    while i > 0
+        decreases i
+    {
+        if i >= values.len() {
+            return false;
+        }
+        let y = values[i - 1];
+        if y <= x {
+            break;
+        }
+        values[i] = y;
+        i -= 1;
+    }
+    if i >= values.len() {
+        return false;
+    }
+    values[i] = x;
+    true
+}
+
+struct Cell {
+    percent: u64,
+    middle: u64,
+    high: u64,
+}
+
+// Misses sort after every observed hit. The denominator for both
+// percentiles is the whole cohort, including these censored trials.
+fn cell(values: &[i128]) -> Option<Cell> {
+    let n = values.len();
+    if n == 0 || n > usize::MAX / 100 {
+        return None;
+    }
+    let mut hits = n;
+    while hits > 0
+        decreases hits
+    {
+        if hits > n {
+            return None;
+        }
+        if values[hits - 1] != (MISS as i128) {
+            break;
+        }
+        hits -= 1;
+    }
+    if hits == 0 {
+        return Some(Cell { percent: 0, middle: 0, high: 0 });
+    }
+    if hits > n {
+        return None;
+    }
+    let q = 100 * hits / n;
+    let r = 100 * hits % n;
+    if r >= n {
+        return None;
+    }
+    let rounded = if r > n - r || (r == n - r && q % 2 == 1) { q +% 1 } else { q };
+    let a = (n - 1) / 2;
+    let b = (9 * n - 1) / 10;
+    if a >= n || b >= n {
+        return None;
+    }
+    Some(Cell { percent: rounded as u64, middle: values[a] as% u64, high: values[b] as% u64 })
+}
+
+struct Summary {
+    levels: [Cell; 3],
+    value: i128,
+    time: u64,
+    flagged: usize,
+    count: usize,
+}
+
+fn summarize(rows: &[Trial], key: &Group, method: usize) -> Option<Summary>
+    uses alloc
+{
+    let mut first: Vec<i128> = vec_new();
+    let mut second: Vec<i128> = vec_new();
+    let mut exact: Vec<i128> = vec_new();
+    let mut gap: Vec<i128> = vec_new();
+    let mut times: Vec<i128> = vec_new();
+    let mut flagged = 0usize;
+    for i in 0usize..rows.len()
+        invariant flagged <= i
+    {
+        if rows[i].method != method || !member(&rows[i], &key) {
+            continue;
+        }
+        let hits = rows[i].hits;
+        let a = insert(&mut first, hits[0] as i128);
+        let b = insert(&mut second, hits[1] as i128);
+        let c = insert(&mut exact, hits[2] as i128);
+        let g = insert(&mut gap, rows[i].value);
+        let t = insert(&mut times, rows[i].ms);
+        if !a || !b || !c || !g || !t {
+            return None;
+        }
+        if rows[i].flagged {
+            flagged += 1;
+        }
+    }
+    let n = gap.len();
+    if n == 0 || n != times.len() {
+        return None;
+    }
+    let low = (n - 1) / 2;
+    let high = n / 2;
+    let value = number::median(gap[low], gap[high], 1)?;
+    let scale = if key.kind == ENDLESS { 10u64 } else { 100u64 };
+    let ms = number::median(times[low], times[high], scale)?;
+    if ms < 0 || ms > u64::MAX as i128 {
+        return None;
+    }
+    let a = cell(&first)?;
+    let b = cell(&second)?;
+    let c = cell(&exact)?;
+    Some(Summary { levels: [a, b, c], value: value, time: ms as u64, flagged: flagged, count: n })
+}
+
+fn aggregate(
+    rows: &[Trial],
+    report: &Report,
+    groups: &mut Vec<Group>,
+    summaries: &mut Vec<Summary>,
+) -> bool
+    uses alloc
+{
+    for kind in 0usize..5 {
+        for i in 0usize..rows.len() {
+            let ok = include(&mut groups, kind, &rows[i]);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    for k in 0usize..groups.len() {
+        if k >= groups.len() {
+            return false;
+        }
+        let mut slots = [usize::MAX; 6];
+        for m in 0usize..6 {
+            if !report.active[m] {
+                continue;
+            }
+            if k >= groups.len() {
+                return false;
+            }
+            let item = match summarize(&rows, &groups[k], m) {
+                Some(s) => s,
+                None => {
+                    return false;
+                },
+            };
+            let room = vec_try_reserve(&mut summaries, 1);
+            if !room {
+                return false;
+            }
+            slots[m] = summaries.len();
+            vec_push(&mut summaries, item);
+        }
+        if k >= groups.len() {
+            return false;
+        }
+        groups[k].slots = slots;
+    }
+    true
+}
+
+fn name(method: usize)
+    uses io
+{
+    if method == 0 {
+        print_str("Random");
+    } else if method == 1 {
+        print_str("Previous");
+    } else if method == 2 {
+        print_str("Current");
+    } else if method == 3 {
+        print_str("Displaced guide");
+    } else if method == 4 {
+        print_str("Unrelated guide");
+    } else {
+        print_str("Negated guide");
+    }
+}
+
+fn divider()
+    uses io
+{
+    print_str(" | ");
+}
+
+fn end_row()
+    uses io
+{
+    print_str(" |");
+    println();
+}
+
+fn rank(value: u64)
+    uses io
+{
+    if value == MISS {
+        print_str(">");
+    } else {
+        print_uint(value);
+    }
+}
+
+fn print_cell(value: &Cell)
+    uses io
+{
+    print_uint(value.percent);
+    print_str("%");
+    if value.middle != 0 {
+        print_str(", ");
+        rank(value.middle);
+        print_str(", ");
+        rank(value.high);
+    }
+}
+
+fn print_threshold(item: &Summary, level: usize)
+    uses io
+{
+    if level == 0 {
+        print_cell(&item.levels[0]);
+    } else {
+        print_cell(&item.levels[2]);
+    }
+}
+
+fn time(ms: u64, tenths: bool)
+    uses io
+{
+    if tenths {
+        print_uint(ms / 10);
+        print_str(".");
+        print_uint(ms % 10);
+    } else {
+        print_uint(ms / 100);
+        print_str(".");
+        print_uint(ms / 10 % 10);
+        print_uint(ms % 10);
+    }
+}
+
+// csv::field omits outer quotes and keeps escaped quotes as pairs.
+fn print_family(token: &[u8])
+    uses io
+{
+    let mut start = 0usize;
+    for i in 0usize..token.len()
+        invariant start <= token.len()
+    {
+        if i >= start && token[i] == 34 && i + 1 < token.len() && token[i + 1] == 34 {
+            print_bytes(&token[start..i + 1]);
+            start = i + 2;
+        }
+    }
+    if start < token.len() {
+        print_bytes(&token[start..token.len()]);
+    }
+}
+
+fn group_label(data: &[u8], names: &[Family], key: &Group) -> bool
+    uses io
+{
+    print_str("| ");
+    if key.kind == FAMILY || key.kind == FAMILY_INPUTS {
+        let id = key.family;
+        if id >= names.len() {
+            return false;
+        }
+        let a = names[id].start;
+        let b = names[id].end;
+        if a > b || b > data.len() {
+            return false;
+        }
+        print_family(&data[a..b]);
+    } else if key.kind == BITS || key.kind == ENDLESS {
+        print_uint(key.bits);
+    }
+    if key.kind == FAMILY_INPUTS || key.kind == ENDLESS {
+        divider();
+    }
+    if key.dimensions != 0 {
+        print_uint(key.dimensions);
+    }
+    true
+}
+
+fn table_heading(kind: usize)
+    uses io
+{
+    println();
+    if kind == FAMILY {
+        print_str("By family");
+    } else if kind == FAMILY_INPUTS {
+        print_str("By family and dimension");
+    } else if kind == BITS {
+        print_str("By magnitude");
+    } else if kind == INPUTS {
+        print_str("By dimension");
+    } else {
+        print_str("Unbounded below");
+    }
+    println();
+    println();
+    if kind == ENDLESS {
+        print_str(
+            "| Bits | Dimensions | Search | Median bits of the best cost | Flagged | Median ms |",
+        );
+        println();
+        print_str("| ---: | ---: | --- | ---: | ---: | ---: |");
+    } else {
+        if kind == FAMILY {
+            print_str("| Family");
+        } else if kind == FAMILY_INPUTS {
+            print_str("| Family | Dimensions");
+        } else if kind == BITS {
+            print_str("| Bits");
+        } else {
+            print_str("| Dimensions");
+        }
+        print_str(
+            " | Search | 99% of the gap | All but 10⁻⁶ | Exact minimum | Median gap left | Median ms |",
+        );
+        println();
+        if kind == FAMILY_INPUTS {
+            print_str("| --- ");
+        }
+        print_str("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+    }
+    println();
+}
+
+fn table_values(item: &Summary, endless: bool) -> bool
+    uses io
+{
+    if item.value < -9223372036854775807i128 || item.value > 9223372036854775807i128 {
+        return false;
+    }
+    if endless {
+        divider();
+        print_int(item.value as i64);
+        divider();
+        print_uint(item.flagged as u64);
+        print_str("/");
+        print_uint(item.count as u64);
+    } else {
+        for i in 0usize..3 {
+            divider();
+            print_cell(&item.levels[i]);
+        }
+        divider();
+        if item.value == -0x7ff0000000000000i128 {
+            print_str("0");
+        } else {
+            print_str("2^");
+            print_int(item.value as i64);
+        }
+    }
+    divider();
+    time(item.time, endless);
+    end_row();
+    true
+}
+
+fn table(data: &[u8], names: &[Family], groups: &[Group], stats: &[Summary], kind: usize) -> bool
+    uses io
+{
+    if kind != ENDLESS {
+        table_heading(kind);
+    }
+    let mut first = true;
+    for i in 0usize..groups.len() {
+        if groups[i].kind != kind {
+            continue;
+        }
+        if kind == ENDLESS && first {
+            table_heading(kind);
+        }
+        first = false;
+        let slots = groups[i].slots;
+        for m in 0usize..6 {
+            let index = slots[m];
+            if index == usize::MAX {
+                continue;
+            }
+            if index >= stats.len() {
+                return false;
+            }
+            let ok = group_label(&data, &names, &groups[i]);
+            if !ok {
+                return false;
+            }
+            divider();
+            name(m);
+            let written = table_values(&stats[index], kind == ENDLESS);
+            if !written {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn shown(kind: usize, method: usize, level: usize) -> bool {
+    method != 0 || kind == FAMILY || ((kind == BITS || kind == INPUTS) && level == 0)
+}
+
+fn wide_heading(kind: usize, active: &[bool; 6])
+    uses io
+{
+    println();
+    if kind == FAMILY {
+        print_str("Every search by family");
+    } else if kind == FAMILY_INPUTS {
+        print_str("Previous and current search by family and inputs");
+    } else if kind == BITS {
+        print_str("Scaling with magnitude");
+    } else {
+        print_str("Scaling with dimension");
+    }
+    println();
+    println();
+    if kind == FAMILY {
+        print_str("| Family");
+    } else if kind == FAMILY_INPUTS {
+        print_str("| Family | Inputs");
+    } else if kind == BITS {
+        print_str("| Bits");
+    } else {
+        print_str("| Inputs");
+    }
+    for line in 0usize..2 {
+        if line == 1 {
+            if kind == FAMILY {
+                print_str("| ---");
+            } else if kind == FAMILY_INPUTS {
+                print_str("| --- | ---:");
+            } else {
+                print_str("| ---:");
+            }
+        }
+        for level in 0usize..2 {
+            for m in 0usize..6 {
+                if active[m] && shown(kind, m, level) {
+                    divider();
+                    if line == 0 {
+                        name(m);
+                        if level == 0 {
+                            print_str(", 99%");
+                        } else {
+                            print_str(", exact");
+                        }
+                    } else {
+                        print_str("---:");
+                    }
+                }
+            }
+        }
+        if kind == BITS || kind == INPUTS {
+            for m in 1usize..3 {
+                if active[m] {
+                    divider();
+                    if line == 0 {
+                        name(m);
+                        print_str(", ms");
+                    } else {
+                        print_str("---:");
+                    }
+                }
+            }
+        }
+        end_row();
+    }
+}
+
+fn wide(
+    data: &[u8],
+    names: &[Family],
+    groups: &[Group],
+    stats: &[Summary],
+    kind: usize,
+    active: &[bool; 6],
+) -> bool
+    uses io
+{
+    wide_heading(kind, &active);
+    for i in 0usize..groups.len() {
+        if groups[i].kind != kind {
+            continue;
+        }
+        let ok = group_label(&data, &names, &groups[i]);
+        if !ok {
+            return false;
+        }
+        let slots = groups[i].slots;
+        for level in 0usize..2 {
+            for m in 0usize..6 {
+                if active[m] && shown(kind, m, level) {
+                    let index = slots[m];
+                    if index >= stats.len() {
+                        return false;
+                    }
+                    divider();
+                    print_threshold(&stats[index], level);
+                }
+            }
+        }
+        if kind == BITS || kind == INPUTS {
+            for m in 1usize..3 {
+                if active[m] {
+                    let index = slots[m];
+                    if index >= stats.len() {
+                        return false;
+                    }
+                    divider();
+                    time(stats[index].time, false);
+                }
+            }
+        }
+        end_row();
+    }
+    true
+}
+
+fn guides(data: &[u8], names: &[Family], groups: &[Group], stats: &[Summary]) -> bool
+    uses io
+{
+    println();
+    print_str("Guides by family");
+    println();
+    println();
+    print_str("| Family | Threshold | No guide | Displaced | Unrelated | Negated |");
+    println();
+    print_str("| --- | --- | ---: | ---: | ---: | ---: |");
+    println();
+    for i in 0usize..groups.len() {
+        if groups[i].kind != FAMILY {
+            continue;
+        }
+        let slots = groups[i].slots;
+        for level in 0usize..2 {
+            let ok = group_label(&data, &names, &groups[i]);
+            if !ok {
+                return false;
+            }
+            if level == 0 {
+                print_str(" | 99%");
+            } else {
+                print_str(" | exact");
+            }
+            for m in 0usize..6 {
+                let index = slots[m];
+                if index == usize::MAX {
+                    continue;
+                }
+                if index >= stats.len() {
+                    return false;
+                }
+                divider();
+                print_threshold(&stats[index], level);
+            }
+            end_row();
+        }
+    }
+    true
+}
+
+fn render(
+    data: &[u8],
+    label: &[u8],
+    names: &[Family],
+    report: &Report,
+    groups: &[Group],
+    stats: &[Summary],
+) -> bool
+    uses io
+{
+    println();
+    print_str("# ");
+    print_bytes(&label);
+    print_str(": ");
+    print_uint(report.instances as u64);
+    print_str(" instances, ");
+    print_uint(report.budget);
+    print_str(" calls each");
+    println();
+    let family = table(&data, &names, &groups, &stats, FAMILY);
+    if !family {
+        return false;
+    }
+    let active = report.active;
+    if active[3] {
+        let ok = guides(&data, &names, &groups, &stats);
+        if !ok {
+            return false;
+        }
+    } else if active[0] || active[1] {
+        for kind in 0usize..4 {
+            if active[0] || kind == FAMILY_INPUTS {
+                let ok = wide(&data, &names, &groups, &stats, kind, &active);
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    for kind in 1usize..5 {
+        let ok = table(&data, &names, &groups, &stats, kind);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn run(data: &[u8], label: &[u8]) -> bool
+    uses io, alloc
+{
+    let mut names: Vec<Family> = vec_new();
+    let mut rows: Vec<Trial> = vec_new();
+    let loaded = read_trials(&data, &mut rows, &mut names);
+    let report = match loaded {
+        Some(s) => s,
+        None => {
+            return false;
+        },
+    };
+    let mut groups: Vec<Group> = vec_new();
+    let mut summaries: Vec<Summary> = vec_new();
+    let ok = aggregate(&rows, &report, &mut groups, &mut summaries);
+    if !ok {
+        return false;
+    }
+    render(&data, &label, &names, &report, &groups, &summaries)
+}
+
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mut path = [0u8; 4096];
+    let mut label = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    let m = os_arg(2, &mut label);
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || m <= 0 || more != -2 {
+        eprint_bytes(b"usage: big_report PLAIN_CSV ARCHIVE_NAME\n");
+        return 2;
+    }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprint_bytes(b"cannot read arbitrary-precision trials\n");
+            return 1;
+        },
+    };
+    let success = run(&data, &label[0..m as usize]);
+    if !success {
+        eprint_bytes(b"invalid, duplicate or unpaired arbitrary-precision trial\n");
+        return 1;
+    }
+    0
+}

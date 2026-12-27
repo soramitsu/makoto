@@ -15,7 +15,7 @@ from norito import sha, write_json
 from release.acyclic_progress import compile_module
 from release.module_identity import objects, stale_archive_control, check_archive
 from release.string_results import archived
-from release.string_signed import clauses
+from release.composition_source import signed_clauses
 from span_calls import bind
 
 READERS = (('read_length', 'lengthMode'), ('read_count', 'countMode'))
@@ -58,8 +58,8 @@ def wrong_layout(core, fid):
     return changed
 
 
-def compile_readers(stage, core, entries, paths, renderer=clauses):
-    source = renderer(core, length_readers=True)
+def compile_readers(stage, core, entries, paths, renderer=signed_clauses):
+    source = renderer(core, 'lengths')
     modules = {'LengthSigned': compile_module(stage, 'LengthSigned', source, paths)}
     ids = bind(core)
     target = entries[ids['payload','get_prefix']][0]
@@ -97,7 +97,7 @@ def compile_readers(stage, core, entries, paths, renderer=clauses):
             refused.append(info | dict(theorem=mutated+'Differs'))
         kind = 'length' if name=='read_length' else 'count'
         tag = 1 if kind=='length' else 2
-        alternate = renderer(wrong_layout(core,fid),length_readers=True)
+        alternate = renderer(wrong_layout(core,fid), 'lengths')
         namespace = 'Changed'+symbol
         changed_specs.append(alternate.replace('import Utf8Pack','').replace('LengthSigned',namespace))
         negatives.extend([

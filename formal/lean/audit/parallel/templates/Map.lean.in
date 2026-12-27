@@ -1,0 +1,68 @@
+
+def sourceWord@capture@ (xs : Fin @arity@ → Word) : Word := declaredMix (xs 0) @mask@@shift@
+
+theorem callback_result (total : Word) (dst : Nat) (src : Fin @arity@ → Nat)@capture@
+    (safe : MultiMap.Independent dst src total.toNat) (first len : Word)
+    (interleave : Bool) (fits : first.toNat + len.toNat ≤ total.toNat) (mem : WordMemory) :
+    runWordCallback dst (wordValues8 src@args@) (wordValues1 src@args@) first len 0 interleave fits
+      (BitVec.le_def.mpr (Nat.zero_le _)) mem =
+      (groupIndices first.toNat len.toNat fits).foldl
+        (MultiMap.step dst src (fun _ => sourceWord@args@)) mem := by
+  rw [wordCallback_from_zero dst _ _ (values8 src@args@) (values1 src@args@) first len interleave fits mem
+    (fun i m h => wordValues8_exact src@args@ fits m h)
+    (fun i m h => wordValues1_exact src@args@ fits m h)]
+  exact callback_eq_sequential _ _ _ _ _ _ fits mem _
+    (fun start h m => group8_stores total.toNat start dst src@args@ m h safe)
+    (fun start h m => group1_stores total.toNat start dst src@args@ m h safe)
+
+theorem emitted_grain : DispatchAudit.Source.grain true @steps@ = some @grain@ := by decide
+
+theorem map_result (apple interleave : Bool) (count d : Word) (addresses : Fin @arity@ → Word)
+    (dst : Nat) (src : Fin @arity@ → Nat)@capture@ (mem : WordMemory)
+    (destAddress : d.toNat = dst * 8) (srcAddress : ∀ k, (addresses k).toNat = src k * 8)
+    (passed : GuardAudit.Source.@guard@ count d addresses)
+    (order : (chunks : Word) → List (Fin chunks.toNat))
+    (once : ∀ chunks, DispatchAudit.Source.dispatch apple count @grain@ = some chunks →
+      ((order chunks).map Fin.val).Perm (List.range chunks.toNat)) :
+    runDispatch apple count @grain@ order
+      (fun first len fits => runWordCallback dst (wordValues8 src@args@) (wordValues1 src@args@)
+        first len 0 interleave fits (BitVec.le_def.mpr (Nat.zero_le _))) mem =
+      (groupIndices (count := count.toNat) 0 count.toNat (by omega)).foldl (MultiMap.step dst src (fun _ => sourceWord@args@)) mem := by
+  have safe := GuardAudit.@guard@_independent count d addresses destAddress srcAddress passed
+  apply dispatch_eq_sequential _ _ _ _ _ (sourceWord@args@) safe once _ mem
+  exact fun first len fits m => callback_result _ dst src@args@ safe first len interleave fits m
+
+def emittedWord@capture@ (xs : Fin @arity@ → Word) : Word :=
+  (group1 @lane_args@).headD 0
+
+theorem emittedWord_eq@capture@ : emittedWord@args@ = sourceWord@args@ := by
+  funext xs
+  exact congrArg (fun ws : List Word => ws.headD 0)
+    (words_of_unsigned (group1_source @lane_args@))
+
+theorem interleaved_result (apple interleave : Bool) (count d : Word) (addresses : Fin @arity@ → Word)
+    (dst : Nat) (src : Fin @arity@ → Nat)@capture@ (mem : WordMemory)
+    (destAddress : d.toNat = dst * 8) (srcAddress : ∀ k, (addresses k).toNat = src k * 8)
+    (passed : GuardAudit.Source.@guard@ count d addresses)
+    (order : (chunks : Word) → List (Fin chunks.toNat))
+    (once : ∀ chunks, DispatchAudit.Source.dispatch apple count @grain@ = some chunks →
+      ((order chunks).map Fin.val).Perm (List.range chunks.toNat))
+    (trace : List (LaneAccess count.toNat @arity@))
+    (covered : (LaneAccess.stores trace).Perm (scheduledIndices apple count @grain@ order))
+    (ready : LaneAccess.ready (fun _ _ => false) trace)
+    (regs : LaneAccess.Registers count.toNat @arity@) :
+    LaneAccess.execute dst src (emittedWord@args@) mem regs trace =
+      runDispatch apple count @grain@ order
+        (fun first len fits => runWordCallback dst (wordValues8 src@args@) (wordValues1 src@args@)
+          first len 0 interleave fits (BitVec.le_def.mpr (Nat.zero_le _))) mem := by
+  rw [emittedWord_eq@args@]
+  have safe := GuardAudit.@guard@_independent count d addresses destAddress srcAddress passed
+  exact (LaneAccess.interleaved_eq_sequential apple count @grain@ order (sourceWord@args@)
+    safe once trace covered ready mem regs).trans
+    (map_result apple interleave count d addresses dst src@args@ mem destAddress srcAddress passed order once).symm
+
+run_cmd checkLaneAxioms `Callback.emittedWord_eq
+run_cmd checkLaneAxioms `Callback.interleaved_result
+run_cmd checkLaneAxioms `Callback.callback_result
+run_cmd checkLaneAxioms `Callback.emitted_grain
+run_cmd checkLaneAxioms `Callback.map_result

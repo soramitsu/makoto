@@ -1,0 +1,150 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::little_endian::load32;
+use std::sha256::hex;
+
+fn header(out: &mut Writer, data: &[u8], closure: &[u8], adapter: &[u8], raw: &[u8])
+    uses alloc
+{
+    let whole = hex(&data);
+    let first = hex(&closure);
+    let second = hex(&adapter);
+    let batch = hex(&raw);
+    put(&mut out, b"{\"image_sha256\":\"");
+    put(&mut out, &whole);
+    put(&mut out, b"\",\"image_bytes\":");
+    number(&mut out, data.len() as u64);
+    put(&mut out, b",\"closure_sha256\":\"");
+    put(&mut out, &first);
+    put(&mut out, b"\",\"adapter_sha256\":\"");
+    put(&mut out, &second);
+    put(&mut out, b"\",\"batch_sha256\":\"");
+    put(&mut out, &batch);
+    put(&mut out, b"\",\"first\":");
+    number(&mut out, 0x100003080);
+    put(&mut out, b",\"adapter\":");
+    number(&mut out, 0x10001098c);
+    put(&mut out, b",\"batch\":");
+    number(&mut out, 0x1000449d0);
+    put(&mut out, b",\"panic\":");
+    number(&mut out, 0x100045b78);
+    put(&mut out, b"}\n");
+}
+
+fn words(out: &mut Writer, data: &[u8])
+    uses alloc
+    requires data.len() <= 3956
+{
+    put(&mut out, b"[");
+    for i in 0usize..data.len() / 4 {
+        if i > 0 { put(&mut out, b", "); }
+        put(&mut out, b"0x");
+        hexadecimal(&mut out, load32(&data, i * 4) as u64, 0);
+    }
+    put(&mut out, b"]\n");
+}
+
+// Check the serialized page literals independently, including leading
+// zeroes on full pages and on the partial final page.
+fn roundtrip(data: &[u8], text: &[u8]) -> bool
+    requires data.len() <= 540672
+{
+    let digits = b"0123456789abcdef";
+    let mut cursor = 0usize;
+    for i in 0usize..((data.len() + 4095) / 4096) {
+        if i >= 132 { return false; }
+        let start = i * 4096;
+        let stop = if start + 4096 < data.len() { start + 4096 } else { data.len() };
+        let p = find(&text, b"0x", cursor);
+        if p >= text.len() || text.len() - p < 2 || start >= stop || stop > data.len() {
+            return false;
+        }
+        cursor = p + 2;
+        for j in start..stop {
+            if cursor >= text.len() || text.len() - cursor < 2 { return false; }
+            let v = data[stop - 1 - (j - start)] as usize;
+            if text[cursor] != digits[v / 16] || text[cursor + 1] != digits[v % 16] {
+                return false;
+            }
+            cursor += 2;
+        }
+        if cursor >= text.len() || (text[cursor] != 32 && text[cursor] != 41) {
+            return false;
+        }
+    }
+    find(&text, b"0x", cursor) == text.len()
+}
+
+fn pages(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    requires data.len() <= 540672
+{
+    let count = (data.len() + 4095) / 4096;
+    let mut out = writer();
+    put(&mut out, b"if index < ");
+    number(&mut out, count as u64);
+    put(&mut out, b" then ");
+    // Visit leaves in order. Open each balanced subtree at its leftmost
+    // leaf, emit the separator at its midpoint and close at its last leaf.
+    for i in 0usize..count {
+        let mut lo = 0usize;
+        let mut hi = count;
+        let mut close = 0usize;
+        for level in 0usize..9 {
+            if hi > 132 || lo >= hi || i < lo || i >= hi { return None; }
+            if hi == lo + 1 { break; }
+            let mid = (lo + hi) / 2;
+            if i == lo {
+                put(&mut out, b"(if index < ");
+                number(&mut out, mid as u64);
+                put(&mut out, b" then ");
+            }
+            if i == mid { put(&mut out, b" else "); }
+            if i == hi - 1 {
+                if close >= 9 { return None; }
+                close += 1;
+            }
+            if i < mid { hi = mid; } else { lo = mid; }
+        }
+        if i >= 132 || hi != i + 1 || lo != i { return None; }
+        put(&mut out, b"0x");
+        let start = i * 4096;
+        let stop = if start + 4096 < data.len() { start + 4096 } else { data.len() };
+        if start >= stop || stop > data.len() { return None; }
+        for j in start..stop {
+            let v = data[stop - 1 - (j - start)];
+            hexadecimal(&mut out, v as u64, 2);
+        }
+        for j in 0usize..close { put(&mut out, b")"); }
+    }
+    put(&mut out, b" else 0");
+    let text = finish(out)?;
+    if !roundtrip(&data, &text) { return None; }
+    Some(text)
+}
+
+pub fn image(data: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 533048 || data.len() > 0x84000 || raw.len() != 3956 { return None; }
+    if !equal(&data[0x449d0..0x449d0 + 3956], &raw) { return None; }
+    let table = pages(&data)?;
+    let mut out = writer();
+    header(&mut out, &data, &data[0x3080..0x3080 + 281 * 4], &data[0x1098c..0x1098c + 77 * 4], &raw);
+    put(&mut out, b"import Std\nnamespace NiuePay.Mach\nset_option maxRecDepth 16384\nset_option maxHeartbeats 8000000\ndef length : Nat := ");
+    number(&mut out, data.len() as u64);
+    put(&mut out, b"\ndef pages (index : Nat) : Nat := ");
+    put(&mut out, &table);
+    put(&mut out, b"\ndef closureWords : List Nat := ");
+    words(&mut out, &data[0x3080..0x3080 + 281 * 4]);
+    put(&mut out, b"def adapterWords : List Nat := ");
+    words(&mut out, &data[0x1098c..0x1098c + 77 * 4]);
+    put(&mut out, b"def batchWords : List Nat := ");
+    words(&mut out, &raw);
+    put(&mut out, b"end NiuePay.Mach\n");
+    finish(out)
+}

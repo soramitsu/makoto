@@ -1,0 +1,253 @@
+// Recover the direct B and BL edges among known routine starts. The
+// independent flow checker handles imports and validates control flow
+// inside each routine. This pass checks acyclicity across the whole image.
+use std::bytes::append;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+fn index(data: &[u8], offsets: &mut [usize]) -> bool {
+    let mut pos = 0usize;
+    let mut next = 0u64;
+    for i in 0usize..offsets.len() {
+        if pos > data.len() || data.len() - pos < 24 {
+            return false;
+        }
+        let address = load64(&data, pos);
+        let length = load64(&data, pos + 8);
+        let core = load64(&data, pos + 16);
+        if address < next
+            || address % 4 != 0
+            || length == 0
+            || length % 4 != 0
+            || length > (data.len() - pos - 24) as u64
+            || length > u64::MAX - address
+            || core > 1 {
+            return false;
+        }
+        offsets[i] = pos;
+        next = address + length;
+        pos += 24 + length as usize;
+    }
+    pos == data.len()
+}
+
+fn lookup(data: &[u8], offsets: &[usize], address: u64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = offsets.len();
+    while lo < hi
+        invariant lo <= hi && hi <= offsets.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        let found = load64(&data, offsets[mid]);
+        if address == found {
+            return mid;
+        }
+        if address < found {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    offsets.len()
+}
+
+// Sign-extend the 26-bit immediate before scaling by four. An out-of-range
+// target cannot be a known entry, so use the unaligned address u64::MAX.
+fn target(pc: u64, ins: u64) -> u64 {
+    let imm = ins & 0x03ffffff;
+    if imm < 0x02000000 {
+        let delta = imm * 4;
+        if pc > u64::MAX - delta {
+            return u64::MAX;
+        }
+        pc + delta
+    } else {
+        let delta = (0x04000000 - imm) * 4;
+        if pc < delta {
+            return u64::MAX;
+        }
+        pc - delta
+    }
+}
+
+fn bit(column: usize) -> u64 {
+    1u64 <<% ((column % 64) as u32)
+}
+
+// Each row has 64 words for up to 4096 callees. Count each destination
+// once even when multiple call sites name it.
+fn decode(data: &[u8], offsets: &[usize], edges: &mut [u64], pending: &mut [usize]) -> bool {
+    if offsets.len() > 4096 || pending.len() != offsets.len() {
+        return false;
+    }
+    for i in 0usize..offsets.len() {
+        let p = offsets[i];
+        if p > data.len() || data.len() - p < 24 {
+            return false;
+        }
+        let address = load64(&data, p);
+        let length = load64(&data, p + 8);
+        let start = p + 24;
+        if length > (data.len() - start) as u64 {
+            return false;
+        }
+        let stop = start + length as usize;
+        let mut pos = start;
+        let mut degree = 0usize;
+        while pos < stop
+            invariant start <= pos && pos <= stop
+            decreases stop - pos
+        {
+            if stop > data.len() || stop - pos < 4 || (pos - start) as u64 > u64::MAX - address {
+                return false;
+            }
+            let code = load32(&data, pos) as u64;
+            let pc = address + (pos - start) as u64;
+            pos += 4;
+            if (code & 0x7c000000) == 0x14000000 {
+                let destination = target(pc, code);
+                let j = lookup(&data, &offsets, destination);
+                // Given nonoverlapping ranges, the only in-routine branch
+                // that lands on a known start is B to our own entry.
+                if j < offsets.len() && (j != i || (code & 0x80000000) != 0) {
+                    let k = i * 64 + j / 64;
+                    if k >= edges.len() || degree > offsets.len() {
+                        return false;
+                    }
+                    let mask = bit(j);
+                    if (edges[k] & mask) == 0 {
+                        edges[k] = edges[k] | mask;
+                        degree += 1;
+                    }
+                }
+            }
+        }
+        pending[i] = degree;
+    }
+    true
+}
+
+// Visit callees before callers. A helper's completed row contains only
+// Core entries already visited, so substituting it cannot introduce a
+// dependency on an unvisited routine. Core callees end the traversal.
+fn resolve(data: &[u8], offsets: &[usize], edges: &mut [u64], pending: &mut [usize]) -> bool {
+    let n = offsets.len();
+    if n > 4096 || pending.len() != n || edges.len() != n * 64 {
+        return false;
+    }
+    for step in 0usize..n {
+        let mut sink = n;
+        for i in 0usize..n {
+            if pending[i] == 0 {
+                sink = i;
+                break;
+            }
+        }
+        if sink >= n {
+            return false;
+        }
+        pending[sink] = usize::MAX;
+        let p = offsets[sink];
+        if p > data.len() || data.len() - p < 24 {
+            return false;
+        }
+        let helper = load64(&data, p + 16) == 0;
+        let mask = bit(sink);
+        for caller in 0usize..n {
+            let base = caller * 64;
+            let k = base + sink / 64;
+            if k >= edges.len() {
+                return false;
+            }
+            if (edges[k] & mask) == 0 {
+                continue;
+            }
+            if pending[caller] == 0 || pending[caller] == usize::MAX {
+                return false;
+            }
+            pending[caller] -= 1;
+            if helper {
+                edges[k] = edges[k] ^ mask;
+                for j in 0usize..((n + 63) / 64) {
+                    if base + j >= edges.len() || sink * 64 + j >= edges.len() {
+                        return false;
+                    }
+                    edges[base + j] = edges[base + j] | edges[sink * 64 + j];
+                }
+            }
+        }
+    }
+    true
+}
+
+fn matrix(data: &[u8], offsets: &[usize], edges: &[u64]) -> Vec<u8>
+    uses alloc
+{
+    let n = offsets.len();
+    if n > 4096 || edges.len() != n * 64 {
+        return vec_new();
+    }
+    let mut result_bytes: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let p = offsets[i];
+        if p > data.len() || data.len() - p < 24 {
+            return vec_new();
+        }
+        let core = load64(&data, p + 16) == 1;
+        let mut row = [0u8; 4096];
+        for j in 0usize..n {
+            let k = i * 64 + j / 64;
+            if k >= edges.len() {
+                return vec_new();
+            }
+            if core && (edges[k] & bit(j)) != 0 {
+                row[j] = 1;
+            }
+        }
+        let ok = append(&mut result_bytes, &row[0..n]);
+        if !ok {
+            return vec_new();
+        }
+    }
+    result_bytes
+}
+
+pub fn frontier(data: &[u8], count: usize, out: &mut Vec<u8>) -> bool {
+    if count == 0 || count > 4096 || out.len() != 0 {
+        return false;
+    }
+    let mut offsets = [0usize; 4096];
+    let mut pending = [0usize; 4096];
+    let valid = index(&data, &mut offsets[0..count]);
+    if !valid {
+        return false;
+    }
+    let mut edges: Vec<u64> = vec_new();
+    let size = count * 64;
+    let room = vec_try_reserve(&mut edges, size);
+    if !room {
+        return false;
+    }
+    for i in 0usize..size
+        invariant capacity(edges) >= size
+    {
+        if edges.len() >= size {
+            return false;
+        }
+        vec_push(&mut edges, 0u64);
+    }
+    let parsed = decode(&data, &offsets[0..count], &mut edges, &mut pending[0..count]);
+    if !parsed {
+        return false;
+    }
+    let acyclic = resolve(&data, &offsets[0..count], &mut edges, &mut pending[0..count]);
+    if !acyclic {
+        return false;
+    }
+    let bytes = matrix(&data, &offsets[0..count], &edges);
+    if bytes.len() == 0 || bytes.len() != count * count {
+        return false;
+    }
+    append(&mut out, &bytes)
+}

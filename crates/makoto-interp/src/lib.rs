@@ -651,6 +651,27 @@ impl<'p> Interpreter<'p> {
         })
     }
 
+    /// Like [`Self::with_function_runner`], with opt-in feedback for adaptive
+    /// probes. Each call also returns the operand ordering (left versus right)
+    /// of the first 32 executed `==` or `!=` operations on machine integers up
+    /// to 64 bits. This can reveal branching behavior beyond the return value.
+    pub fn with_comparison_runner<T: Send>(
+        &self,
+        f: FnId,
+        driver: impl FnOnce(&dyn Fn(&[Value]) -> Result<(Run, Vec<std::cmp::Ordering>), Error>) -> T + Send,
+    ) -> Result<T, Error> {
+        on_big_stack(move || {
+            driver(&|args| {
+                let slots = exec::bind_arguments(self.program, f, args, &[])?;
+                let mut orders = Vec::new();
+                let mut machine = self.machine();
+                machine.comparisons = Some(&mut orders);
+                let run = machine.run_function(f, slots, true)?;
+                Ok((run, orders))
+            })
+        })
+    }
+
     /// Explore allocation outcomes on a single interpreter thread. Each
     /// run starts a fresh machine. The sorted zero-based indices override
     /// the configured allocator. All other oracle queries succeed.

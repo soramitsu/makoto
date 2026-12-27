@@ -1,5 +1,6 @@
 """Check the signed, read-only CRC helper's initializer, stack frame, and short returns."""
 import argparse
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -8,6 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import crc64_edges as arm
+from core_binding import encoded, run_checker
 from flow import PIN, words
 from macho import Image, require
 from norito import sha, write_json
@@ -122,6 +124,118 @@ def run(image_file, frame_file, schedule_file, lane_file, out):
     write_json(stage/'crc-read-entry.json', report)
     write_json(out/'crc-read-entry.json', report)
     return report
+
+
+# The CRC schedule checker produces the instruction-derived Lean sources and
+# checks the machine and receipt identities. Keep the existing Lean compiler
+# and compiled-module closure checks as a separate, independent replay.
+FAMILY = HERE/'crc_schedule'
+WIDE_SOURCES = (
+    ('CrcReadWide', 'crc_read_wide'),
+    ('DecodedWide', 'crc_read_wide_decoded'),
+    ('CrcWideTransfers', 'crc_read_wide_blocks'),
+    ('CrcWideResult', 'crc_read_wide_result'),
+)
+
+
+def schedule_source(data):
+    return run_checker('release/crc_schedule', ['schedule'], [
+        data, (FAMILY/'blocks.json').read_bytes(), (HERE/'crc_read_schedule.lean.inc').read_bytes()
+    ]).decode()
+
+
+def suffix_source(image, controls=False):
+    address, data = image.symbol('_mk_crc64_xz_copy')
+    table = image.address('_mk_crc64_byte')
+    return run_checker('release/crc_schedule', ['controls' if controls else 'suffix'], [
+        data, encoded([address, table]), (HERE/'crc_read_suffix.lean.inc').read_bytes(), image.read(table, 2048)
+    ]).decode()
+
+
+def run_phase(phase, image, frame, out, schedule=None, tail=None, lane=None, entry=None):
+    frame_file, image = frame, Image(image)
+    frame, root = validated_imports(frame_file)
+    _, data = image.symbol('_mk_crc64_xz_copy')
+    facts = dict(phase=phase, frame=frame, frame_pin=sha(frame_file.read_bytes()))
+    prior_file = schedule or tail or lane
+    if prior_file:
+        prior, previous = archived(prior_file)
+        facts.update(prior=prior, prior_pin=sha(prior_file.read_bytes()))
+    if entry:
+        parent, entry_root = archived(entry)
+        facts.update(entry=parent, entry_pin=sha(entry.read_bytes()),
+                     table_pin=sha(image.read(image.address('_mk_crc64_byte'), 2048)))
+    report = json.loads(run_checker('release/crc_schedule', ['bind'], [
+        data, encoded(facts), (FAMILY/'contracts.json').read_bytes(), image.data
+    ]))
+    if phase != 'suffix':
+        source = schedule_source(data)
+    lane_template = HERE/'crc_read_lane_tail.lean.inc'
+    if phase == 'lane_tail':
+        require(source.encode() == (previous/'CrcReadSchedule.lean').read_bytes(),
+                'schedule source differs from the instruction-derived proof')
+    if phase == 'wide':
+        require(source.encode() == (previous/'CrcReadSchedule.lean').read_bytes()
+                and (previous/'CrcReadLaneTail.lean').read_bytes() == lane_template.read_bytes(),
+                'different CRC instructions or single-lane semantics')
+
+    out.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='proofs-', dir=out.resolve()))
+    search = [stage, root, PIN/'.lake/build/lib/lean']
+
+    def objects(name):
+        return closure([stage/(name+'.olean')], search, artifact_roots=search)
+
+    def imports(compiled, *new):
+        return {k: v for k, v in compiled.items() if k not in new}
+
+    if phase == 'suffix':
+        search[1:1] = [entry_root, previous]
+        inputs = closure([entry_root/'CrcReadEntry.olean'], search, artifact_roots=search)
+        assert_objects(parent['compiled_modules'], inputs)
+        report['proof_sha256'] = compile_module(stage, 'CrcReadSuffix', suffix_source(image), search)
+        compiled = objects('CrcReadSuffix')
+        assert_objects(inputs, imports(compiled, 'CrcReadSuffix'))
+        report['mutation_source_sha256'] = compile_module(
+            stage, 'CrcReadSuffixControls', suffix_source(image, controls=True), search)
+    else:
+        proof = compile_module(stage, 'CrcReadSchedule', source, search)
+        if phase == 'wide':
+            compile_module(stage, 'CrcReadLaneTail', lane_template.read_text(), search)
+            inputs = objects('CrcReadLaneTail')
+            assert_objects(prior['compiled_modules'], inputs)
+            for name, stem in WIDE_SOURCES:
+                compile_module(stage, name, (HERE/(stem+'.lean.inc')).read_text(), search)
+            compiled = objects('CrcWideResult')
+            assert_objects(inputs, imports(compiled, *dict(WIDE_SOURCES)))
+        elif phase == 'lane_tail':
+            inputs = objects('CrcReadSchedule')
+            assert_objects(prior['compiled_modules'], inputs)
+            require(all(name in frame['compiled_modules'] and frame['compiled_modules'][name] == identity
+                        for name, identity in imports(inputs, 'CrcReadSchedule').items()), 'different frame modules')
+            report['proof_sha256'] = compile_module(stage, 'CrcReadLaneTail', lane_template.read_text(), search)
+            compiled = objects('CrcReadLaneTail')
+            assert_objects(inputs, imports(compiled, 'CrcReadLaneTail'))
+        else:
+            report['proof_sha256'] = proof
+            compiled = objects('CrcReadSchedule')
+            inputs = imports(compiled, 'CrcReadSchedule')
+            assert_objects({name: frame['compiled_modules'][name] for name in inputs}, inputs)
+    report.update(proof_directory=stage.name, compiled_modules=compiled)
+    filename = 'crc-read-' + phase.replace('_', '-') + '.json'
+    write_json(stage/filename, report)
+    write_json(out/filename, report)
+    return report
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['--phase']:
+    phase = sys.argv[2]
+    parser = argparse.ArgumentParser(prog=f'crc_read_{phase}.sh', description='Replay a CRC read proof stage.')
+    dependencies = {'schedule': (), 'lane_tail': ('schedule',), 'wide': ('tail',), 'suffix': ('lane', 'entry')}
+    for name in ('image', 'frame', *dependencies[phase], 'out'):
+        parser.add_argument(name, type=Path)
+    print(run_phase(phase, **vars(parser.parse_args(sys.argv[3:])))['theorem'])
+    sys.exit(0)
 
 
 if __name__ == '__main__':

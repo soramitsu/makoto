@@ -15,7 +15,12 @@ hit 970 and random search 346. [Some searches got worse](regions/README.md#what-
 including early calls on smooth costs with 9–16 axes. The search for 288
 or more movable axes is unchanged, so the 320D and 640D results below
 still hold. Their rows at 20–160D describe the previous solver.
-Run `python3 -S landscapes.py` and `python3 -S regions.py` to check the archives.
+Run `./landscapes.sh` and `./regions.sh` to check the archives.
+
+For arbitrary-precision integers and fitted guides, see the
+[measurement instructions](../../../docs/learn-minimize.md).
+`./big_trials.sh` and `./fitted.sh --summary` reproduce the archived
+tables without a solver installation.
 
 ## Previous study of six recoveries across 8,600 cases
 
@@ -33,7 +38,7 @@ comparisons. Both versions hit 393 of 400 fresh cases by 1,024.
 mixed. At 640D and 256 calls the pooled native replay was 1.2%
 faster on both runs, but independent libraries across six load orders
 were 0.65% slower overall. Live Weierstrass timing was inconclusive.
-Run `python3 -S ridge6.py` to check the archive or follow the
+Run `./study.sh ridge6` to check the archive or follow the
 [reproduction steps](ridge6/README.md#reproduce).
 
 ## Previous study of eight recoveries across 8,200 cases
@@ -51,7 +56,7 @@ cut median paired time by 30.3%. Across 8,200 cases, 8,194 hit by
 At [640D and 256 calls](bend8/README.md#short-budget-timing),
 native search replay was 3.1% faster and 3.4% faster on repeat.
 With live Weierstrass evaluations the fixed-budget result was
-inconclusive. Run `python3 -S bend8.py` to check the archive or
+inconclusive. Run `./study.sh bend8` to check the archive or
 follow the [reproduction steps](bend8/README.md#reproduce).
 
 ## Previous study of seven recoveries across 7,800 cases
@@ -69,7 +74,7 @@ cost worsened in 11,980,800 comparisons. Both solvers hit 395 of
 At [fixed short budgets](trough7/README.md#short-budget-timing),
 live Weierstrass times were inconclusive. Optimizer replay was 0.7%
 faster at 320D and 64 calls and 0.9% slower at 640D and 256 calls.
-Run `python3 -S trough7.py` to check the archive or follow the
+Run `./study.sh trough7` to check the archive or follow the
 [reproduction steps](trough7/README.md#reproduce).
 
 ## Previous study of five recoveries across 7,000 cases
@@ -87,7 +92,7 @@ The [320D replay at 64 calls](horizon5/README.md#the-64-call-slowdown)
 was 1.8% faster than the previous version and 1.5% faster than the
 one before the slowdown. Live Weierstrass times at 64 calls were
 effectively unchanged. See the [report](horizon5/README.md#reproduce)
-or run `python3 -S horizon5.py` to check the archive.
+or run `./study.sh horizon5` to check the archive.
 
 ## Previous study of fourteen recoveries across 6,600 cases
 
@@ -105,7 +110,7 @@ was 3.4% faster than the previous version and 1.3% faster than the
 one before the slowdown. Full Weierstrass timing at 256 calls was
 inconclusive. Fixed 320D replay at 64 calls slowed by 1.0%.
 See the [results and reproduction steps](range14/README.md#reproduce)
-or run `python3 -S range14.py` to check the archive.
+or run `./study.sh range14` to check the archive.
 
 ## Previous study of six recoveries through instance 2800
 
@@ -123,7 +128,7 @@ by 1,024. No best cost worsened in 9,523,200 comparisons.
 [Short-budget timings](reconsider/README.md#short-budget-wall-time)
 were mixed. Fixed 640D replay was slower at 256 calls. See the
 [reproduction steps](reconsider/README.md#reproduce) or run
-`python3 -S reconsider.py` to check the archive.
+`./study.sh reconsider` to check the archive.
 
 ## Previous study of four misses through instance 2600
 
@@ -142,7 +147,7 @@ the update in 58 of 60 configurations. Full 128-call Weierstrass
 searches showed no clear speedup. See the [six-optimizer
 comparison](crossing/README.md#six-optimizer-comparison) and
 [reproduction steps](crossing/README.md#reproduce). Run
-`python3 -S crossing.py` to audit the archive.
+`./study.sh crossing` to audit the archive.
 
 ## Previous study of four misses through instance 2500
 
@@ -160,7 +165,7 @@ favored the update in 41 of 48 configurations. Complete 128-call
 Weierstrass searches showed no clear speedup. See the [six-optimizer
 results](fourlate/README.md#six-optimizer-comparison) and
 [reproduction steps](fourlate/README.md#reproduce). Run
-`python3 -S fourlate.py` to audit the archive.
+`./study.sh fourlate` to audit the archive.
 
 ## Previous study of instance 2347
 
@@ -181,7 +186,7 @@ show faster searches for sizes six apart and small slowdowns on
 some other workloads. Overall time to target or cap was unchanged.
 See the [six-optimizer comparison](ninth/README.md#six-optimizer-comparison)
 and [reproduction steps](ninth/README.md#reproduce). Run
-`python3 -S ninth.py` to audit the results.
+`./study.sh ninth` to audit the results.
 
 ## Previous study of two misses
 
@@ -199,7 +204,7 @@ the same shuffle slot slowed some longer runs. See the
 [wall times](twins/README.md#short-budget-wall-time),
 [six-optimizer comparison](twins/README.md#six-optimizer-comparison)
 and [reproduction steps](twins/README.md#reproduce).
-Run `python3 -S twins.py` to audit the archives.
+Run `./study.sh twins` to audit the archives.
 
 ## Previous study of fourteen misses
 
@@ -217,7 +222,7 @@ The [timings](sweep/README.md#short-budget-wall-time) include a
 separate check of the one slower case. See the [six-optimizer
 comparison](sweep/README.md#six-optimizer-comparison) and
 [reproduction steps](sweep/README.md#reproduce).
-Run `python3 -S sweep.py` to audit the archives.
+Run `./study.sh sweep` to audit the archives.
 
 ## Previous study of six misses
 
@@ -236,7 +241,7 @@ speedup. On the final 200 held-out cases both versions hit 197
 fixed and 199 scaled targets. See the [timing details](rescue/README.md#short-budget-wall-time),
 [six-optimizer comparison](rescue/README.md#six-optimizer-comparison)
 and [reproduction steps](rescue/README.md#reproduce).
-Run `python3 -S rescue.py` to check the archives.
+Run `./study.sh rescue` to check the archives.
 
 ## Previous study of four late 640D misses
 
@@ -255,7 +260,7 @@ at 64, 128 and 256 calls. Changing dimension every search slowed
 effectively flat. See the [timings](rebound/README.md#short-budget-wall-time),
 [six-optimizer results](rebound/README.md#six-optimizer-comparison)
 and [reproduction steps](rebound/README.md#reproduce).
-Run `python3 -S rebound.py` to check the archives.
+Run `./study.sh rebound` to check the archives.
 
 ## Previous study of eight misses
 
@@ -273,7 +278,7 @@ At 128 calls, recorded-cost replay took 2.86% less time at 320D and
 speedup. See the [short-budget timings](recall/README.md#short-budget-wall-time),
 [six-optimizer comparison](recall/README.md#six-optimizer-comparison)
 and [reproduction steps](recall/README.md#reproduce).
-Run `python3 -S recall.py` to audit the archives.
+Run `./study.sh recall` to audit the archives.
 
 ## Previous study of five misses
 
@@ -290,7 +295,7 @@ At 128 calls recorded-cost replay took 1.26% less time at 320D and
 0.82% less at 640D. Complete 128-call Weierstrass searches were
 effectively tied. See the [timing results](turns/README.md#short-budget-wall-time)
 and [six-optimizer comparison](turns/README.md#six-optimizer-comparison).
-Run `python3 -S turns.py` to check the archives.
+Run `./study.sh turns` to check the archives.
 
 ## Previous study of four misses
 
@@ -307,7 +312,7 @@ At 128 calls the native optimizer used 3.3% less time at 320D and
 2.6% less at 640D when replaying recorded costs. For
 [complete Weierstrass searches](plateau/README.md#short-budget-wall-time),
 the median case ratio fell 3.0%, with uncertainty spanning no change.
-Run `python3 plateau.py` to check the archived comparisons.
+Run `./study.sh plateau` to check the archived comparisons.
 
 ## Previous study of two misses
 
@@ -321,7 +326,7 @@ evaluations, the best cost improved 3,191 times and never worsened.
 At 128 calls, replaying recorded costs reduced optimizer time by 4.7%
 at 320D and 6.9% at 640D. Full Weierstrass searches had a 5.5% higher
 median case time ratio, with uncertainty spanning no change.
-Run `python3 stalls.py` to audit the archived comparisons.
+Run `./study.sh stalls` to audit the archived comparisons.
 
 ## Previous study of 24 misses
 
@@ -332,7 +337,7 @@ The 24 recoveries took 455–962 calls and a median 13.2% less time to
 target or cap. On 200 fresh problems both versions hit 198 within the
 cap and all 200 with the scaled budget. At 128 calls the median paired
 time on fresh Weierstrass cases fell 1.5%, with uncertainty spanning
-no change. Run `python3 continuation.py` to check these comparisons.
+no change. Run `./study.sh continuation` to check these comparisons.
 
 The [preceding study](wide/README.md) recovered seven earlier 640D
 misses and extended the original sample to 2,200 problems.
@@ -355,7 +360,21 @@ On the 720-case fixed suite, the median paired time to target or cap
 rose 0.5%. The [short runs](#wall-time-at-128-calls) show how much
 the result varies with the workload and timing method.
 
-The [runner](benchmark.py) compiles the [Learn library](../../../crates/makoto-learn/src/minimize.rs)
+Build Kamotsu from this checkout and put it on PATH or pass `--kamotsu PATH`.
+The [Makoto driver](bench/src/main.mkt) schedules each selected case once
+and shuffles its six solvers. The [COCO adapter](coco/record.cc) runs the
+Python bindings and passes raw binary64 values, timestamps and COCO counts
+to the [Makoto scorer](results/src/main.mkt) after timing. It checks the
+counts, computes the best cost, normalized gaps and first hits, then emits
+CSV. The retraced launcher uses the original callback rounding and loader.
+
+The [paired runner](paired.sh) uses the same scorer to compare best costs
+at every evaluation. The [study runner](reconsider_trials.sh) reads the
+[batch selections](results/studies.txt), with inclusive ranges, for six
+historical studies. Both reuse the worker pool across cases. A worker
+returns a complete validated case before its rows are appended to the file.
+
+The [runner](benchmark.sh) compiles the [Learn library](../../../crates/makoto-learn/src/minimize.rs)
 through a [Rust adapter](bridge.rs) and uses external objectives.
 The CLI still limits numeric inputs to 256 coordinates and the budget
 to 1,024 calls. The [small examples](../../../docs/learn-minimize.md)
@@ -402,7 +421,7 @@ The solver receives no problem identifier or known optimum.
 | Gap closed at 2,048 | 64.72% → **68.17%** | 65.43% → **67.11%** |
 | Median ms to hit or 1,024-call cap | 677.50 → **582.82** | 507.27 → **472.21** |
 
-The [diagnostic replay](diagnose.py) checks the first 268 proposals,
+The [diagnostic replay](diagnose.sh) checks the first 268 proposals,
 all 16 offsets in the first changed batch and the incumbent at every
 call through 2,048. Both previous searches used the full fixed budget
 without reaching the target. The [timing comparison](replay-times.csv.gz)
@@ -410,7 +429,7 @@ used 24 alternating pairs on one worker. The median time to target
 or cap fell 14.0% on 400 and 6.9% on 416. The new search ran faster
 in 15 of 24 pairs on 400 and 19 of 24 on 416.
 
-**Why require a large reversal?** We [screened](screen.py) another
+**Why require a large reversal?** We [screened](screen.sh) another
 515 instances at 640D, comparing each proposed point through call 269.
 The [pilot](screening-pilot.csv) changed six paths. Full replays found
 temporary losses on five and later hits on two. Each of those six
@@ -423,7 +442,7 @@ tradeoffs and the earlier recoveries, including instance 385.
 
 ## Weierstrass results
 
-The [paired runner](paired.py) compares best costs after every call
+The [paired runner](paired.sh) compares best costs after every call
 outside the timed region. Each problem counts once. The scaled study
 gave 320D problems 1,024 calls and 640D problems 2,048. The fixed
 comparison uses the first 1,024 calls. Independent fixed runs on
@@ -463,7 +482,15 @@ sums for the first three queries using the fact that the first N odd
 integers sum to N². The all-zero corner always has key zero. The hash
 table still checks full inputs before rejecting duplicates.
 
-**Rust timing.** The [native benchmark](overhead.rs) checks every
+**Rust timing.** [The launcher](overhead.sh) builds a [Makoto driver](overhead/src/main.mkt)
+that schedules ten COCO searches and packs their 2,560 objectives into
+little-endian Q48 costs. The [callback](coco/trial.hpp) loads the previous
+solver and records the raw observations. Before publishing a CSV the driver
+checks every workload, budget, batch size, repeat number and measured time.
+[The standalone test](overhead/test.sh) exercises the conversion and archived
+trials without COCO.
+
+The [Rust benchmark](overhead.rs) checks every
 proposal and measured cost through call 256 against the previous
 solver before timing. Recorded costs come from Weierstrass instances
 11–15 at each size. The live quadratic uses a weighted sum of squared
@@ -491,8 +518,8 @@ comparisons were within 0.5% of even. The 256-call ratios were
 particularly sensitive to timing. For example, the 320D quadratic
 was 20.2% slower at 50 searches per sample and 1.0% slower at five.
 
-**Python timing.** Both versions call the same COCO function once per
-measurement. The updated [recorder](benchmark.py) avoids rounding work
+**COCO callback timing.** Both versions call the same COCO function once per
+measurement. The [recorder](coco/trial.hpp) avoids rounding work
 when a finite binary64 value is already a multiple of 2⁻⁴⁸. This change
 applies to all six solvers. During each synchronous Rust search the
 worker also keeps Python's interpreter lock across callbacks. Parallel
@@ -501,7 +528,7 @@ workers run in separate processes.
 We timed 128 calls including setup, coordinate conversion, callbacks and
 the objective. The matched rows use the updated recorder for both
 optimizers. The complete comparisons give the previous optimizer its
-[previous Python recorder and loader](retraced/benchmark.py). Each
+[previous recorder and loader](retraced/benchmark.sh). Each
 study ran 24 alternating pairs per problem on one worker. The first
 three ratios below use per-case medians and then the median over all
 100 new problems. Pooling uses 48 repeats per case. The last column
@@ -699,34 +726,54 @@ at each applicable checkpoint and the first call and elapsed microseconds
 for each target. Empty first-hit fields mean the target was missed.
 Paired archives also give counts of calls where the current best
 cost improved or worsened relative to the previous solver. Those
-counts repeat on both rows of each pair. Summaries need only Python's
-standard library.
+counts repeat on both rows of each pair. The Makoto summaries read CSV
+files up to 64 MiB after decompression. Decimal inputs to the summary
+reader must fit its [bounded converter](../../../std/float_parse.spec.mkt).
+The historical reports run in Makoto. Use [the study runner](studies/README.md)
+for archived or freshly measured trials.
+
+These regressions need a current Kamotsu, gzip and the shell utilities.
+They use retained inputs and synthetic observations, so COCO is optional.
 
 ```sh
 cd examples/learn-minimize/scaling
-python3 summarize.py
-python3 summarize.py --scaled
-python3 summarize.py --functions 15 16 17 18 19 20 21 22 23 24
-python3 compare.py
-python3 summarize.py retraced/trials.csv.gz
-python3 summarize.py --scaled retraced/scaled.csv.gz
-python3 summarize.py blended/trials.csv.gz
-python3 summarize.py --scaled blended/scaled.csv.gz
-python3 summarize.py recovery/trials.csv.gz
-python3 summarize.py --scaled recovery/scaled.csv.gz
-python3 summarize.py projected/trials.csv.gz
-python3 summarize.py --scaled projected/scaled.csv.gz
-python3 summarize.py ray/trials.csv.gz
-python3 summarize.py --scaled ray/scaled.csv.gz
-python3 summarize.py walsh/trials.csv.gz
-python3 summarize.py --scaled walsh/scaled.csv.gz
-python3 summarize.py adaptive/trials.csv.gz
-python3 summarize.py --scaled adaptive/scaled.csv.gz
-python3 summarize.py blocks/trials.csv.gz
-python3 summarize.py --scaled blocks/scaled.csv.gz
-python3 summarize.py baseline/trials.csv.gz
-python3 summarize.py --scaled baseline/scaled.csv.gz
-python3 summarize.py --partial serial.csv.gz
+./results/check.sh
+./test_scaling.sh
+./timing/check.sh
+./test_landscapes.sh
+./regions/test.sh
+./overhead/test.sh
+```
+
+For individual reports, run the following from the repository root.
+
+```sh
+cd examples/learn-minimize/scaling
+./summarize.sh
+./summarize.sh --scaled
+./summarize.sh --functions 15 16 17 18 19 20 21 22 23 24
+./compare.sh
+./study.sh wide --pilot wide/unconditional.csv.gz
+./study.sh ridge6
+./summarize.sh retraced/trials.csv.gz
+./summarize.sh --scaled retraced/scaled.csv.gz
+./summarize.sh blended/trials.csv.gz
+./summarize.sh --scaled blended/scaled.csv.gz
+./summarize.sh recovery/trials.csv.gz
+./summarize.sh --scaled recovery/scaled.csv.gz
+./summarize.sh projected/trials.csv.gz
+./summarize.sh --scaled projected/scaled.csv.gz
+./summarize.sh ray/trials.csv.gz
+./summarize.sh --scaled ray/scaled.csv.gz
+./summarize.sh walsh/trials.csv.gz
+./summarize.sh --scaled walsh/scaled.csv.gz
+./summarize.sh adaptive/trials.csv.gz
+./summarize.sh --scaled adaptive/scaled.csv.gz
+./summarize.sh blocks/trials.csv.gz
+./summarize.sh --scaled blocks/scaled.csv.gz
+./summarize.sh baseline/trials.csv.gz
+./summarize.sh --scaled baseline/scaled.csv.gz
+./summarize.sh --partial serial.csv.gz
 ```
 
 To rerun this earlier study, first copy the scaling directory and the
@@ -739,6 +786,7 @@ git clone --quiet --local --no-checkout ../../.. "$tree"
 src="$tree/crates/makoto-learn/src"
 mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
+./stage-results.sh "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -F0 -p1 < regions/previous.patch
@@ -764,8 +812,8 @@ patch -d "$src" -p1 < wide/previous.patch
 cd "$tree/examples/learn-minimize/scaling"
 ```
 
-For a new run, use Python 3.12, the [pinned packages](requirements.txt)
-and Rust. The original source is in commit `5d3738a7`. The runner prints
+For a new run, use Python 3.12 with development headers, the
+[pinned packages](requirements.txt), Rust and a C++17 compiler. The original source is in commit `5d3738a7`. The runner prints
 SHA-256 digests and builds with `rustc -O` (1.95.0 here). The measured
 `minimize.rs` digest was
 `95bd57fff76eb26c03d06df1f7a0ee0b5ccdad1ef7ea8f87df87e43126687e85`
@@ -778,14 +826,13 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
-python benchmark.py --dimensions 20 --functions 9 15 --instances 11 --out "$work/smoke.csv"
-python summarize.py --partial "$work/smoke.csv"
-python benchmark.py --workers 5 --out "$work/fixed.csv"
-python benchmark.py --workers 5 --scaled --out "$work/scaled.csv"
-python benchmark.py --workers 1 --instances 10 --out "$work/serial.csv"
-python summarize.py "$work/fixed.csv"
-python summarize.py --scaled "$work/scaled.csv"
+./benchmark.sh --dimensions 20 --functions 9 15 --instances 11 --out "$work/smoke.csv"
+./summarize.sh --partial "$work/smoke.csv"
+./benchmark.sh --workers 5 --out "$work/fixed.csv"
+./benchmark.sh --workers 5 --scaled --out "$work/scaled.csv"
+./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
+./summarize.sh "$work/fixed.csv"
+./summarize.sh --scaled "$work/scaled.csv"
 ```
 
 Reconstruct the previous search with the [reverse diff](retraced/previous.patch).
@@ -817,55 +864,55 @@ mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
 patch -d "$old" -p1 < retraced/previous.patch
-python diagnose.py --retraced "$old"
+./diagnose.sh --retraced "$old"
 cp -R "$old" "$work/blended"
 patch -d "$work/blended" -p1 < blended/previous.patch
-python diagnose.py --blended "$work/blended"
+./diagnose.sh --blended "$work/blended"
 cp -R "$work/blended" "$work/recovery"
 patch -d "$work/recovery" -p1 < recovery/previous.patch
-python diagnose.py --recovery "$work/recovery"
+./diagnose.sh --recovery "$work/recovery"
 cp -R "$work/recovery" "$work/projected"
 patch -d "$work/projected" -p1 < projected/previous.patch
-python diagnose.py --projected "$work/projected"
+./diagnose.sh --projected "$work/projected"
 cp -R "$work/projected" "$work/ray"
 patch -d "$work/ray" -p1 < ray/previous.patch
-python diagnose.py --ray "$work/ray"
+./diagnose.sh --ray "$work/ray"
 cp -R "$work/ray" "$work/walsh"
 patch -d "$work/walsh" -p1 < walsh/previous.patch
-python diagnose.py --walsh "$work/walsh"
+./diagnose.sh --walsh "$work/walsh"
 cp -R "$work/walsh" "$work/adaptive"
 patch -d "$work/adaptive" -p1 < adaptive/previous.patch
 cp -R "$work/adaptive" "$work/blocks"
 patch -d "$work/blocks" -p1 < blocks/previous.patch
-python diagnose.py --adaptive "$work/adaptive"
-python diagnose.py --previous "$work/blocks"
+./diagnose.sh --adaptive "$work/adaptive"
+./diagnose.sh --previous "$work/blocks"
 
-python paired.py --previous "$old" --workers 3 --repeats 6 --out "$work/paired.csv"
-python paired.py --previous "$old" --workers 1 --repeats 16 --dimensions 320 640 --functions 16 --out "$work/weierstrass-serial.csv"
-python paired.py --previous "$old" --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 400 416 --out "$work/replay-times.csv"
-python paired.py --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 65) --out "$work/weierstrass.csv"
-python paired.py --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 19 24 --instances $(seq 66 85) --out "$work/validation.csv"
-python paired.py --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 86 135) --out "$work/holdout.csv"
-python paired.py --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 136 310) --out "$work/audit1.csv"
-python paired.py --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 311 485) --out "$work/audit2.csv"
+./paired.sh --previous "$old" --workers 3 --repeats 6 --out "$work/paired.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 16 --dimensions 320 640 --functions 16 --out "$work/weierstrass-serial.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 24 --dimensions 640 --functions 16 --instances 400 416 --out "$work/replay-times.csv"
+./paired.sh --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 65) --out "$work/weierstrass.csv"
+./paired.sh --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 19 24 --instances $(seq 66 85) --out "$work/validation.csv"
+./paired.sh --previous "$old" --workers 2 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 86 135) --out "$work/holdout.csv"
+./paired.sh --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 136 310) --out "$work/audit1.csv"
+./paired.sh --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 311 485) --out "$work/audit2.csv"
 { cat "$work/audit1.csv"; tail -n +2 "$work/audit2.csv"; } > "$work/audit.csv"
-python paired.py --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh.csv"
-python paired.py --previous "$old" --workers 2 --repeats 4 --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh-fixed.csv"
-python paired.py --previous "$old" --workers 1 --repeats 2 --scaled --dimensions 640 --functions 16 --instances 524 558 642 866 875 953 --out "$work/protected.csv"
-python screen.py --previous "$old" --out "$work/screening.csv"
+./paired.sh --previous "$old" --workers 3 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh.csv"
+./paired.sh --previous "$old" --workers 2 --repeats 4 --dimensions 320 640 --functions 16 --instances $(seq 1001 1050) --out "$work/fresh-fixed.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 2 --scaled --dimensions 640 --functions 16 --instances 524 558 642 866 875 953 --out "$work/protected.csv"
+./screen.sh --previous "$old" --out "$work/screening.csv"
 for suffix in "" "-repeat"
 do
     for objective in short sphere
     do
         function_id=16
         if [ "$objective" = sphere ]; then function_id=1; fi
-        python paired.py --previous "$old" --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/$objective$suffix.csv"
-        python paired.py --previous "$old" --previous-runtime --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/runtime-$objective$suffix.csv"
+        ./paired.sh --previous "$old" --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/$objective$suffix.csv"
+        ./paired.sh --previous "$old" --previous-runtime --workers 1 --budget 128 --repeats 24 --dimensions 320 640 --functions "$function_id" --instances $(seq 1001 1050) --out "$work/runtime-$objective$suffix.csv"
     done
-    python overhead.py --previous "$old" --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous "$old" --out "$work/overhead$suffix.csv"
 done
-python overhead.py --previous "$old" --short-batches --out "$work/overhead-short.csv"
-python compare.py --replay-times "$work/replay-times.csv" --paired "$work/paired.csv" --weierstrass "$work/weierstrass.csv" --validation "$work/validation.csv" --holdout "$work/holdout.csv" --audit "$work/audit.csv" --fresh "$work/fresh.csv" --fresh-fixed "$work/fresh-fixed.csv" \
+./overhead.sh --previous "$old" --short-batches --out "$work/overhead-short.csv"
+./compare.sh --replay-times "$work/replay-times.csv" --paired "$work/paired.csv" --weierstrass "$work/weierstrass.csv" --validation "$work/validation.csv" --holdout "$work/holdout.csv" --audit "$work/audit.csv" --fresh "$work/fresh.csv" --fresh-fixed "$work/fresh-fixed.csv" \
     --weierstrass-serial "$work/weierstrass-serial.csv" \
     --short "$work/short.csv" --short-repeat "$work/short-repeat.csv" --sphere "$work/sphere.csv" --sphere-repeat "$work/sphere-repeat.csv" \
     --runtime-short "$work/runtime-short.csv" --runtime-short-repeat "$work/runtime-short-repeat.csv" --runtime-sphere "$work/runtime-sphere.csv" --runtime-sphere-repeat "$work/runtime-sphere-repeat.csv" \
@@ -881,7 +928,7 @@ mkdir -p "$work/pilot/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$work/pilot/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$work/pilot/minimize/"
 patch -d "$work/pilot" -p1 < screening-pilot.patch
-python screen.py --previous "$old" --candidate "$work/pilot" --out "$work/screening-pilot.csv"
+./screen.sh --previous "$old" --candidate "$work/pilot" --out "$work/screening-pilot.csv"
 ```
 
 The tests check the archived losses and recoveries, lost or delayed

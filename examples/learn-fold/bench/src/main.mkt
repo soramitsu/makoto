@@ -1,0 +1,797 @@
+// One generator for all tree output shapes. The private C bridge builds
+// pointer-linked arenas from these bytes outside of the timed region.
+mod validation;
+use std::fs::read;
+use std::mt19937::below;
+use std::mt19937::seed;
+use std::decimal::argument;
+use validation::FOLD;
+use validation::HIDDEN;
+use validation::ROOT;
+use validation::EACH;
+use validation::BOTH;
+use validation::LENGTH;
+use validation::SEQUENCE;
+use validation::STREAM;
+use validation::STOP;
+use validation::PREDICATE;
+use validation::FUNCTION;
+use validation::GENERALIZE;
+use validation::TICKS;
+
+// Preserve Random.sample's pool and duplicate-rejection paths. The old
+// fixtures sample at most 128 positions before drawing any reading.
+fn sample(
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    n: usize,
+    k: usize,
+    indices: &mut [usize; 128],
+) -> bool {
+    if n > 262144 || k > n || k > 128 {
+        return false;
+    }
+    let threshold = if k <= 5 {
+        21usize
+    } else if k <= 21 {
+        85usize
+    } else if k <= 85 {
+        277usize
+    } else {
+        1045usize
+    };
+    if n <= threshold && n <= 1045 {
+        let mut pool = [0usize; 1045];
+        for i in 0usize..n {
+            pool[i] = i;
+        }
+        for i in 0usize..k {
+            let j = below(&mut state, &mut cursor, n - i);
+            if j >= n - i {
+                return false;
+            }
+            indices[i] = pool[j];
+            pool[j] = pool[n - i - 1];
+        }
+        return true;
+    }
+    for i in 0usize..k {
+        let mut found = false;
+        let mut left = 128usize;
+        while !found && left > 0
+            decreases left
+        {
+            let j = below(&mut state, &mut cursor, n);
+            if j >= n {
+                return false;
+            }
+            found = true;
+            for p in 0usize..i {
+                if indices[p] == j {
+                    found = false;
+                }
+            }
+            if found {
+                indices[i] = j;
+            }
+            left -= 1;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn sparse(
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    supply: &mut [u8],
+    demand: &mut [u8],
+    kind: u8,
+) -> bool {
+    if supply.len() == 0 || supply.len() != demand.len() {
+        return false;
+    }
+    let n = if kind <= BOTH { supply.len() - 1 } else { supply.len() };
+    let wanted = if kind <= HIDDEN {
+        6usize
+    } else if kind <= BOTH {
+        24usize
+    } else if kind == LENGTH {
+        128usize
+    } else if kind < PREDICATE {
+        48usize
+    } else if kind == GENERALIZE {
+        8usize
+    } else {
+        3usize
+    };
+    let k = if n < wanted { n } else { wanted };
+    if k > 128 {
+        return false;
+    }
+    let mut indices = [0usize; 128];
+    let ok = sample(&mut state, &mut cursor, n, k, &mut indices);
+    if !ok {
+        return false;
+    }
+    let xs = [0usize, 30, 31, 15, 15, 15, 12, 8, 8, 12, 5, 5, 20];
+    let ys = [0usize, 0, 17, 18, 18, 18, 20, 12, 12, 8, 3, 3, 12];
+    if kind == 0 || kind > GENERALIZE {
+        return false;
+    }
+    let a = xs[kind as usize];
+    let b = ys[kind as usize];
+    for i in 0usize..k {
+        let j = indices[i];
+        if j >= supply.len() {
+            return false;
+        }
+        let x = below(&mut state, &mut cursor, a);
+        if x >= a || x > 31 {
+            return false;
+        }
+        let shift = if kind <= HIDDEN { 1u8 } else { 0u8 };
+        let scale = if kind == GENERALIZE { 2u8 } else { 1u8 };
+        supply[j] = (x as u8) * scale + shift;
+        if kind != FOLD {
+            let y = below(&mut state, &mut cursor, b);
+            if y >= b || y > 20 {
+                return false;
+            }
+            demand[j] = (y as u8) * scale + shift;
+        }
+    }
+    true
+}
+
+fn readings(
+    kind: u8,
+    row: usize,
+    cases: usize,
+    pattern: usize,
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    x: &mut [u8],
+    y: &mut [u8],
+) -> bool {
+    let n = x.len();
+    if n == 0 || y.len() != n || row >= 64 {
+        return false;
+    }
+    let last = n - 1;
+    for i in 0usize..n {
+        x[i] = 0;
+        y[i] = 0;
+    }
+    if kind <= HIDDEN {
+        let range = if kind == FOLD { 30usize } else { 79usize };
+        let v = below(&mut state, &mut cursor, range);
+        if v >= range || v > 78 {
+            return false;
+        }
+        x[last] = 1 + v as u8;
+        if (kind == FOLD && row >= 2) || (kind == HIDDEN && row % 4 != 0) {
+            let ok = sparse(&mut state, &mut cursor, &mut x, &mut y, kind);
+            if !ok {
+                return false;
+            }
+        }
+        if kind == FOLD {
+            if row >= cases / 2 {
+                x[0] = 254;
+            }
+        } else if row % 4 == 2 {
+            x[0] = 250;
+            y[last] = 130;
+        } else if row % 4 == 3 {
+            y[0] = 250;
+        }
+        return true;
+    }
+    if kind <= BOTH {
+        x[last] = 177;
+        y[last] = 40;
+        if row == 0 {
+            return true;
+        }
+        let ok = sparse(&mut state, &mut cursor, &mut x, &mut y, kind);
+        if row % 3 == 1 {
+            x[n / 2] = 250;
+            y[0] = 225;
+        }
+        if row % 3 == 2 {
+            y[n / 3] = 250;
+        }
+        return ok;
+    }
+    if kind == LENGTH {
+        if row % 4 == 0 {
+            x[0] = 4;
+        } else if row % 4 == 1 {
+            x[0] = 5;
+            x[last] = 4;
+            y[last] = 181;
+        } else if row % 4 == 2 {
+            for i in 0usize..n {
+                x[i] = 5;
+            }
+            y[last] = 193;
+        } else {
+            let ok = sparse(&mut state, &mut cursor, &mut x, &mut y, kind);
+            x[0] = 240;
+            y[last] = 222;
+            return ok;
+        }
+        return true;
+    }
+    if pattern > 0 {
+        if row >= 8 || n < 3 {
+            return false;
+        }
+        let a = if pattern == 1 { 7u8 } else { 2u8 };
+        let b = if pattern == 1 { 19u8 - (row as u8) } else { 5u8 + (row as u8) };
+        for i in 0usize..n {
+            x[i] = a + row as u8;
+            y[i] = b;
+        }
+        if pattern == 2 {
+            x[2] = 255;
+            y[2] = 255;
+        }
+        return true;
+    }
+    if row % 4 == 0 {
+        if kind == GENERALIZE {
+            x[last] = 1;
+            y[last] = 1;
+        } else {
+            y[last] = 47;
+        }
+    } else if row % 4 == 1 {
+        if kind <= STREAM {
+            x[last] = 7;
+            y[last] = 253;
+        } else {
+            x[last] = 253;
+            y[last] = if kind == STOP { 242u8 } else { 7u8 };
+        }
+    } else if row % 4 == 2 {
+        x[0] = 150;
+        x[last] = 255;
+        if kind == GENERALIZE {
+            y[0] = 99;
+        }
+        if kind >= FUNCTION {
+            y[last] = 255;
+        }
+        if kind <= STREAM {
+            y[last] = 11;
+        }
+    } else {
+        let ok = sparse(&mut state, &mut cursor, &mut x, &mut y, kind);
+        if !ok {
+            return false;
+        }
+        if kind == GENERALIZE {
+            if x[last] >= 255 || y[last] >= 255 {
+                return false;
+            }
+            x[last] += 1;
+            y[last] += 1;
+        }
+    }
+    true
+}
+
+// Each block starts with width, batch size, shape and whether to time it.
+// Each case carries two channels, a step limit and a byte-counted result.
+// All word fields are little-endian. Width zero is the end marker.
+fn word(n: usize)
+    uses io
+{
+    let bytes = [n as% u8, (n >> 8) as% u8, (n >> 16) as% u8, (n >> 24) as% u8];
+    print_bytes(&bytes);
+}
+
+fn header(width: usize, cases: usize, balanced: bool, timed: bool)
+    uses io
+{
+    word(width);
+    word(cases);
+    word(if balanced { 1usize } else { 0usize });
+    word(if timed { 1usize } else { 0usize });
+}
+
+fn clip(n: usize) -> u8 {
+    if n > 255 { 255u8 } else { n as u8 }
+}
+
+// Add all original readings in a wider type before clipping once.
+fn total(data: &[u8]) -> u8
+    requires data.len() <= 262144
+{
+    let mut sum = 0usize;
+    for i in 0usize..data.len()
+        invariant sum <= i * 255
+    {
+        sum += data[i] as usize;
+    }
+    clip(sum)
+}
+
+fn gain(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { 0u8 }
+}
+
+fn minimum(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+// Independent lengths, calculated before generating any rows. No model
+// weights, feedback from previous rows or teacher branches are consulted.
+fn length(kind: u8, supply: u8, demand: u8, limit: usize) -> usize {
+    let a = supply as usize;
+    let b = demand as usize;
+    if kind == SEQUENCE {
+        return a;
+    }
+    if kind == STREAM {
+        return limit;
+    }
+    if kind == STOP {
+        if a <= b {
+            return 0;
+        }
+        return minimum(limit, (a - b + 1) / 2);
+    }
+    if kind == PREDICATE {
+        if a <= 2 || b >= 9 {
+            return 0;
+        }
+        return minimum(limit, minimum(a - 2, 9 - b));
+    }
+    if kind == FUNCTION {
+        if a == 0 {
+            return 0;
+        }
+        return minimum(limit, minimum(257 + a, 300 + b));
+    }
+    minimum(limit, 263 + 3 * a + 2 * b)
+}
+
+fn sequence(kind: u8, a: u8, b: u8, limit: usize) -> bool
+    uses io
+{
+    let count = length(kind, a, b, limit);
+    if count > 131073 {
+        return false;
+    }
+    word(2 * count);
+    let mut buf = [0u8; 4096];
+    let mut start = 0usize;
+    while start < count
+        decreases count - start
+    {
+        let k = minimum(2048, count - start);
+        if k == 0 || k > 2048 || k > count - start {
+            return false;
+        }
+        for j in 0usize..k {
+            let i = start + j;
+            if kind == STREAM && i % 2 == 1 {
+                buf[2 * j] = b;
+                buf[2 * j + 1] = a;
+            } else if kind == SEQUENCE || kind == STOP || kind == PREDICATE {
+                if i > a as usize {
+                    return false;
+                }
+                buf[2 * j] = a - (i as u8);
+                buf[2 * j + 1] = clip((b as usize) + i);
+            } else {
+                buf[2 * j] = a;
+                buf[2 * j + 1] = b;
+            }
+        }
+        print_bytes(&buf[0..k * 2]);
+        start += k;
+    }
+    true
+}
+
+// For balanced inputs, children are at 2*i+1 and 2*i+2. For chains,
+// the next node always follows its parent, independent of link direction.
+fn leftmost(start: usize, n: usize) -> usize {
+    if n > 262144 || start >= n {
+        return n;
+    }
+    let mut i = start;
+    while i < n / 2
+        decreases n - i
+    {
+        i = 2 * i + 1;
+    }
+    i
+}
+
+fn successor(i: usize, n: usize, balanced: bool) -> usize {
+    if i == 0 || i >= n || n > 262144 {
+        return n;
+    }
+    if !balanced {
+        return i - 1;
+    }
+    if i % 2 == 1 && i + 1 < n {
+        return leftmost(i + 1, n);
+    }
+    (i - 1) / 2
+}
+
+// Mark qualifying nodes from the original input, then add each completed
+// subtree into its parent, including subtrees with no emissions.
+fn postorder(kind: u8, x: &mut [u8], y: &mut [u8], balanced: bool) -> bool
+    uses io, alloc
+{
+    let n = x.len();
+    if n == 0 || n > 262144 || y.len() != n {
+        return false;
+    }
+    let mut emit: Vec<u8> = vec_new();
+    let copied = vec_try_reserve(&mut emit, n);
+    if !copied {
+        return false;
+    }
+    vec_extend_from_slice(&mut emit, &x);
+    if emit.len() != n {
+        return false;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut out, n * 4);
+    if !ready {
+        return false;
+    }
+    let mut i = if balanced { leftmost(0, n) } else { n - 1 };
+    for j in 0usize..n
+        invariant capacity(out) >= n * 4
+        invariant emit.len() == n
+    {
+        if i >= n || out.len() > j * 4 {
+            return false;
+        }
+        if kind == EACH {
+            vec_push(&mut out, gain(x[i], y[i]));
+        } else if kind == BOTH {
+            let pair = [x[i], y[i]];
+            vec_extend_from_slice(&mut out, &pair);
+        } else if emit[i] >= 5 {
+            let twice = [x[i], y[i], x[i], y[i]];
+            vec_extend_from_slice(&mut out, &twice);
+        }
+        if i > 0 {
+            let parent = if balanced { (i - 1) / 2 } else { i - 1 };
+            if parent >= n {
+                return false;
+            }
+            x[parent] = clip((x[parent] as usize) + (x[i] as usize));
+            y[parent] = clip((y[parent] as usize) + (y[i] as usize));
+        }
+        i = successor(i, n, balanced);
+    }
+    if i != n {
+        return false;
+    }
+    word(out.len());
+    print_bytes(&out);
+    true
+}
+
+fn zeros(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok {
+        return out;
+    }
+    for i in 0usize..n
+        invariant capacity(out) >= n
+    {
+        if out.len() >= n {
+            return out;
+        }
+        vec_push(&mut out, 0u8);
+    }
+    out
+}
+
+fn timed(kind: u8, width: usize, cases: usize, balanced: bool, steps: usize, pattern: usize) -> bool
+    uses io, alloc
+{
+    if width == 0 || width > 262144 || cases == 0 || cases > 64 {
+        return false;
+    }
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, width as u32);
+    let mut x = zeros(width);
+    let mut y = zeros(width);
+    header(width, cases, balanced, true);
+    for i in 0usize..cases {
+        if x.len() != width || y.len() != width {
+            return false;
+        }
+        let made = readings(kind, i, cases, pattern, &mut state, &mut cursor, &mut x, &mut y);
+        if !made || x.len() != width || y.len() != width {
+            return false;
+        }
+        print_bytes(&x);
+        print_bytes(&y);
+        word(steps);
+        if kind >= EACH && kind <= LENGTH {
+            let ok = postorder(kind, &mut x, &mut y, balanced);
+            if !ok {
+                return false;
+            }
+        } else {
+            let a = total(&x);
+            let b = total(&y);
+            if kind == ROOT {
+                word(2);
+                let pair = [a, b];
+                print_bytes(&pair);
+            } else if kind <= HIDDEN {
+                word(1);
+                let one = [gain(a, b)];
+                print_bytes(&one);
+            } else {
+                if kind == GENERALIZE && (a % 2 == 0 || b % 2 == 0) {
+                    return false;
+                }
+                let ok = sequence(kind, a, b, steps);
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Full byte-pair grid. Generalized deadlines also get three adjacent
+// budgets per complementary pair and every partial saturation case.
+fn leaves(kind: u8) -> bool
+    uses io
+{
+    let steps = if kind == STREAM {
+        3usize
+    } else if kind == FUNCTION {
+        520usize
+    } else if kind == GENERALIZE {
+        1600usize
+    } else if kind == SEQUENCE {
+        0usize
+    } else {
+        257usize
+    };
+    for i in 0usize..256 {
+        header(1, 256, true, false);
+        for j in 0usize..256 {
+            let a = i as u8;
+            let b = j as u8;
+            let pair = [a, b];
+            print_bytes(&pair);
+            word(steps);
+            let ok = sequence(kind, a, b, steps);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    if kind != GENERALIZE {
+        return true;
+    }
+    for i in 0usize..256 {
+        let a = i as u8;
+        let b = 255u8 - a;
+        let pair = [a, b];
+        let stop = 263usize + 3 * i + 2 * (b as usize);
+        header(1, 3, true, false);
+        for offset in 0usize..3 {
+            let limit = stop - 1 + offset;
+            print_bytes(&pair);
+            word(limit);
+            let ok = sequence(kind, a, b, limit);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    for k in 0usize..6 {
+        let first = [255u8, 0, 128];
+        let second = [0u8, 255, 127];
+        let full = [first[k / 2], second[k / 2], 1u8];
+        header(3, 255, true, false);
+        for j in 1usize..256 {
+            let unfinished = [0u8, (j - 1) as u8, 1u8];
+            let mut x = 255u8;
+            let mut y = j as u8;
+            if k % 2 == 0 {
+                print_bytes(&full);
+                print_bytes(&unfinished);
+            } else {
+                print_bytes(&unfinished);
+                print_bytes(&full);
+                x = j as u8;
+                y = 255;
+            }
+            word(1600);
+            let ok = sequence(kind, x, y, 1600);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn ticks() -> bool
+    uses io, alloc
+{
+    let widths = [1usize, 1, 1, 256, 8192, 262144];
+    let weights = [0u8, 127, 128];
+    for j in 0usize..6 {
+        let n = widths[j];
+        let mut x = zeros(n);
+        let y = zeros(n);
+        if n == 0 || n > 262144 || x.len() != n || y.len() != n {
+            return false;
+        }
+        let mut total = 0usize;
+        for i in 0usize..n
+            invariant total <= i * 255
+            invariant x.len() == n
+        {
+            let value = if j < 3 {
+                weights[j]
+            } else if j == 3 {
+                i as% u8
+            } else if j == 4 {
+                if i == n - 1 { 255u8 } else { 0u8 }
+            } else {
+                1u8
+            };
+            x[i] = value;
+            total += value as usize;
+        }
+        if total > 262144 {
+            return false;
+        }
+        let rows = 2 * total + 1;
+        let mut expected = zeros(rows);
+        if expected.len() != rows {
+            return false;
+        }
+        for i in 0usize..rows {
+            if i >= expected.len() {
+                return false;
+            }
+            expected[i] = i as% u8;
+        }
+        header(n, 1, false, true);
+        print_bytes(&x);
+        print_bytes(&y);
+        word(0);
+        word(rows);
+        print_bytes(&expected);
+    }
+    true
+}
+
+fn workloads(kind: u8) -> bool
+    uses io, alloc
+{
+    if kind == TICKS {
+        return ticks();
+    }
+    if kind >= SEQUENCE {
+        let valid = leaves(kind);
+        if !valid {
+            return false;
+        }
+    }
+    if kind <= SEQUENCE {
+        if kind == SEQUENCE {
+            let ok = timed(kind, 1, 32, true, 0, 0);
+            if !ok {
+                return false;
+            }
+        }
+        let widths = [31usize, 2047, 64, 2048, 262144];
+        let last = if kind == FOLD {
+            4usize
+        } else if kind == HIDDEN {
+            16usize
+        } else if kind <= BOTH {
+            2usize
+        } else {
+            4usize
+        };
+        let cases = [32usize, 12, 32, 12, last];
+        for j in 0usize..5 {
+            let n = if kind <= HIDDEN && j < 4 { 64usize } else { cases[j] };
+            let ok = timed(kind, widths[j], n, j < 2, 0, 0);
+            if !ok {
+                return false;
+            }
+        }
+        return true;
+    }
+    let widths = [1usize, 1, 31, 31, 2047, 64, 2048, 262144, 16383, 131072];
+    let cases = [32usize, 16, 32, 32, 12, 32, 12, 4, 8, 4];
+    let short = if kind == STREAM { 255usize } else { 3usize };
+    let middle = if kind == GENERALIZE { 400usize } else { 257usize };
+    let long = if kind == GENERALIZE { 1538usize } else { 256usize };
+    let steps = [0usize, 131073, 1, middle, 65537, short, long, 65536, 1600, 1600];
+    for j in 0usize..10 {
+        if kind != GENERALIZE && j == 8 {
+            break;
+        }
+        let pattern = if j >= 8 { j - 7 } else { 0usize };
+        let ok = timed(kind, widths[j], cases[j], j < 5 || j == 8, steps[j], pattern);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn main() -> u8
+    uses alloc, env, io, fs
+{
+    let kind = match argument(1, 13) {
+        Some(number) => number as% u8,
+        None => {
+            return 2;
+        },
+    };
+    if kind == 0 {
+        return 2;
+    }
+    let mode = match argument(2, 3) {
+        Some(number) => number as% u8,
+        None => {
+            return 2;
+        },
+    };
+    let supplied = match argument(3, 1) {
+        Some(number) => number == 1,
+        None => {
+            return 2;
+        },
+    };
+    let mut path = [0u8; 4096];
+    let size = os_arg(4, &mut path);
+    if size <= 0 {
+        return 2;
+    }
+    let fit = match read(&path[0..size as usize], 16777216) {
+        Ok(data) => data,
+        Err(_) => {
+            return 1;
+        },
+    };
+    if !validation::validate(&fit, kind, mode, supplied) {
+        eprint_bytes(b"unexpected tree decoder, training results or proof\n");
+        return 1;
+    }
+    if mode == 3 {
+        return 0;
+    }
+    let ok = workloads(kind);
+    if !ok {
+        return 1;
+    }
+    word(0);
+    0
+}

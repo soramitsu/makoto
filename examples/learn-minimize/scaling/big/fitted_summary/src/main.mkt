@@ -1,0 +1,752 @@
+// Compare fitted guides on the same instances as two unguided searches.
+// A miss sorts after the last affordable call, including in paired counts.
+use std::bytes::equal;
+use std::csv::field;
+use std::decimal::parse_u64;
+use std::fs::read;
+
+const BUDGET: u64 = 256;
+const MISS: u64 = 257;
+const ALL: usize = 10;
+
+struct Instance {
+    family: usize,
+    dimensions: u64,
+    id: u64,
+    // Each threshold contributes default, exact, fitted-16 and fitted-64.
+    // Zero is an unfilled slot. Blank hits in the CSV are stored as MISS.
+    hits: [u64; 8],
+    training: [u64; 4],
+    models: [usize; 2],
+    fallback: [bool; 2],
+}
+
+struct Model {
+    start: usize,
+    end: usize,
+    counts: [u64; 2],
+}
+
+fn column(name: &[u8]) -> usize {
+    if equal(&name, b"family") {
+        return 0;
+    }
+    if equal(&name, b"dimensions") {
+        return 1;
+    }
+    if equal(&name, b"case") {
+        return 2;
+    }
+    if equal(&name, b"level") {
+        return 3;
+    }
+    if equal(&name, b"search") {
+        return 4;
+    }
+    if equal(&name, b"model") {
+        return 5;
+    }
+    if equal(&name, b"training") {
+        return 6;
+    }
+    if equal(&name, b"training_hit") {
+        return 7;
+    }
+    if equal(&name, b"calls") {
+        return 8;
+    }
+    if equal(&name, b"hit") {
+        return 9;
+    }
+    10
+}
+
+fn header(data: &[u8], order: &mut [usize; 10]) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut seen = [false; 10];
+    for i in 0usize..10 {
+        let cell = field(&data, pos)?;
+        if cell.start > cell.end || cell.end > data.len() || cell.last != (i == 9) {
+            return None;
+        }
+        let k = column(&data[cell.start..cell.end]);
+        if k >= 10 || seen[k] {
+            return None;
+        }
+        seen[k] = true;
+        order[i] = k;
+        pos = cell.next;
+    }
+    Some(pos)
+}
+
+fn family(token: &[u8]) -> Option<u64> {
+    if equal(&token, b"quadratic") {
+        return Some(0u64);
+    }
+    if equal(&token, b"distance") {
+        return Some(1u64);
+    }
+    if equal(&token, b"asymmetric") {
+        return Some(2u64);
+    }
+    if equal(&token, b"waves") {
+        return Some(3u64);
+    }
+    if equal(&token, b"steps") {
+        return Some(4u64);
+    }
+    if equal(&token, b"penalty") {
+        return Some(5u64);
+    }
+    if equal(&token, b"rotated") {
+        return Some(6u64);
+    }
+    if equal(&token, b"crossed") {
+        return Some(7u64);
+    }
+    if equal(&token, b"parabola") {
+        return Some(8u64);
+    }
+    if equal(&token, b"needle") {
+        return Some(9u64);
+    }
+    None
+}
+
+fn value(k: usize, token: &[u8]) -> Option<u64> {
+    if k == 0 {
+        return family(&token);
+    }
+    if k == 3 {
+        if equal(&token, b"99%") {
+            return Some(0u64);
+        }
+        if equal(&token, b"exact") {
+            return Some(1u64);
+        }
+        return None;
+    }
+    if k == 4 {
+        if equal(&token, b"default") {
+            return Some(0u64);
+        }
+        if equal(&token, b"exact") {
+            return Some(1u64);
+        }
+        if equal(&token, b"fitted-16") {
+            return Some(2u64);
+        }
+        if equal(&token, b"fitted-64") {
+            return Some(3u64);
+        }
+        return None;
+    }
+    if k >= 7 && token.len() == 0 {
+        return Some(MISS);
+    }
+    let n = parse_u64(&token)?;
+    if k >= 7 && (n == 0 || n > BUDGET) {
+        return None;
+    }
+    Some(n)
+}
+
+fn model(data: &[u8], start: usize, end: usize, models: &mut Vec<Model>) -> Option<usize>
+    uses alloc
+{
+    if start >= end || end > data.len() {
+        return None;
+    }
+    for i in 0usize..models.len() {
+        let a = models[i].start;
+        let b = models[i].end;
+        if a > b || b > data.len() {
+            return None;
+        }
+        if equal(&data[start..end], &data[a..b]) {
+            return Some(i);
+        }
+    }
+    let index = models.len();
+    let room = vec_try_reserve(&mut models, 1);
+    if !room {
+        return None;
+    }
+    vec_push(&mut models, Model { start: start, end: end, counts: [0; 2] });
+    Some(index)
+}
+
+fn instance(cases: &mut Vec<Instance>, group: usize, d: u64, id: u64) -> Option<usize>
+    uses alloc
+{
+    let mut i = cases.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i >= cases.len() {
+            return None;
+        }
+        if cases[i].family == group && cases[i].dimensions == d && cases[i].id == id {
+            return Some(i);
+        }
+    }
+    let index = cases.len();
+    let room = vec_try_reserve(&mut cases, 1);
+    if !room {
+        return None;
+    }
+    vec_push(
+        &mut cases,
+        Instance {
+            family: group,
+            dimensions: d,
+            id: id,
+            hits: [0; 8],
+            training: [MISS; 4],
+            models: [usize::MAX; 2],
+            fallback: [false; 2],
+        },
+    );
+    Some(index)
+}
+
+fn record(
+    data: &[u8],
+    pos: usize,
+    order: &[usize; 10],
+    cases: &mut Vec<Instance>,
+    models: &mut Vec<Model>,
+) -> Option<usize>
+    uses alloc
+{
+    let mut cursor = pos;
+    let mut fields = [0u64; 10];
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..10 {
+        let c = field(&data, cursor)?;
+        let k = order[i];
+        if k >= 10 || c.last != (i == 9) || c.start > c.end || c.end > data.len() {
+            return None;
+        }
+        if k == 5 {
+            a = c.start;
+            b = c.end;
+        } else {
+            fields[k] = value(k, &data[c.start..c.end])?;
+        }
+        cursor = c.next;
+    }
+    if a > b || b > data.len() || fields[0] >= 10 || fields[3] >= 2 || fields[4] >= 4 {
+        return None;
+    }
+    let group = fields[0] as usize;
+    let dimensions = fields[1];
+    let level = fields[3] as usize;
+    let search = fields[4] as usize;
+    if dimensions < 1 || dimensions > 3 || (group >= 6 && group <= 8 && dimensions == 1) {
+        return None;
+    }
+    let k = instance(&mut cases, group, dimensions, fields[2])?;
+    if k >= cases.len() {
+        return None;
+    }
+    let mut hits = cases[k].hits;
+    let slot = 4 * level + search;
+    if slot >= 8 || hits[slot] != 0 {
+        return None;
+    }
+    let training = fields[6];
+    let first = fields[7];
+    let calls = fields[8];
+    let hit = fields[9];
+    // "none" records a failed fit. Its training can still have met the
+    // target, but it has no guided search observations.
+    let failed = equal(&data[a..b], b"none");
+    if failed {
+        if calls != MISS || hit != MISS {
+            return None;
+        }
+    } else if calls == MISS || (hit != MISS && calls != hit) {
+        return None;
+    }
+    if search < 2 {
+        if a != b || training != 0 || first != MISS {
+            return None;
+        }
+    } else {
+        let size = search - 2;
+        if size >= 2
+            || training != (if size == 0 { 16u64 } else { 64u64 })
+            || (first != MISS && first > training) {
+            return None;
+        }
+        let kind = model(&data, a, b, &mut models)?;
+        if kind >= models.len() || k >= cases.len() {
+            return None;
+        }
+        let mut ids = cases[k].models;
+        if ids[size] != usize::MAX && ids[size] != kind {
+            return None;
+        }
+        ids[size] = kind;
+        cases[k].models = ids;
+        let mut fallback = cases[k].fallback;
+        fallback[size] = failed;
+        cases[k].fallback = fallback;
+        if k >= cases.len() {
+            return None;
+        }
+        let mut paid = cases[k].training;
+        paid[2 * level + size] = first;
+        cases[k].training = paid;
+        if level == 1 {
+            let mut counts = models[kind].counts;
+            if counts[size] == u64::MAX {
+                return None;
+            }
+            counts[size] += 1;
+            models[kind].counts = counts;
+        }
+    }
+    hits[slot] = hit;
+    if k >= cases.len() {
+        return None;
+    }
+    cases[k].hits = hits;
+    Some(cursor)
+}
+
+fn read_trials(data: &[u8], cases: &mut Vec<Instance>, models: &mut Vec<Model>) -> Option<usize>
+    uses alloc
+{
+    let mut order = [0usize; 10];
+    let mut pos = header(&data, &mut order)?;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] == 10 || data[pos] == 13 {
+            pos += 1;
+            continue;
+        }
+        let next = record(&data, pos, &order, &mut cases, &mut models)?;
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+    }
+    if cases.len() == 0 {
+        return None;
+    }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() {
+            return None;
+        }
+        let hits = cases[i].hits;
+        for slot in 0usize..8 {
+            if hits[slot] == 0 {
+                return None;
+            }
+        }
+        // The same training rows are reused at both thresholds. Search
+        // paths, in contrast, can differ when the threshold changes.
+        let training = cases[i].training;
+        if training[0] > training[2] || training[1] > training[3] {
+            return None;
+        }
+    }
+    Some(cases.len())
+}
+
+// Columns 0 and 1 are the two controls. Each fitted size contributes
+// a search-only column and a column including the cost of fitting.
+fn score(item: &Instance, level: usize, column: usize) -> u64 {
+    if level >= 2 || column >= 6 {
+        return MISS;
+    }
+    let offset = 4 * level;
+    if column < 2 {
+        return item.hits[offset + column];
+    }
+    let size = (column - 2) / 2;
+    if size >= 2 {
+        return MISS;
+    }
+    let after = if item.fallback[size] {
+        item.hits[offset + 1]
+    } else {
+        item.hits[offset + 2 + size]
+    };
+    if column % 2 == 0 {
+        return after;
+    }
+    let first = item.training[2 * level + size];
+    if first <= BUDGET {
+        return first;
+    }
+    let training = if size == 0 { 16u64 } else { 64u64 };
+    if after > BUDGET - training { MISS } else { training + after }
+}
+
+fn name(group: usize)
+    uses io
+{
+    if group == 0 {
+        print_str("quadratic");
+    } else if group == 1 {
+        print_str("distance");
+    } else if group == 2 {
+        print_str("asymmetric");
+    } else if group == 3 {
+        print_str("waves");
+    } else if group == 4 {
+        print_str("steps");
+    } else if group == 5 {
+        print_str("penalty");
+    } else if group == 6 {
+        print_str("rotated");
+    } else if group == 7 {
+        print_str("crossed");
+    } else if group == 8 {
+        print_str("parabola");
+    } else if group == 9 {
+        print_str("needle");
+    } else {
+        print_str("all");
+    }
+}
+
+fn divider()
+    uses io
+{
+    print_str(" | ");
+}
+
+fn percent(hits: usize, total: usize) -> u64 {
+    if total == 0 || hits > total {
+        return 0;
+    }
+    let n = total as u128;
+    let scaled = 100 * (hits as u128);
+    let q = scaled / n;
+    let remainder = scaled % n;
+    if remainder >= n {
+        return 0;
+    }
+    if remainder > n - remainder || (remainder == n - remainder && q % 2 == 1) {
+        (q +% 1) as% u64
+    } else {
+        q as% u64
+    }
+}
+
+// A histogram preserves the miss at rank 257. The lower middle order
+// statistic uses every instance, including the ones that never hit.
+fn cell(cases: &[Instance], group: usize, level: usize, column: usize) -> bool
+    uses io
+{
+    let mut frequencies = [0usize; 258];
+    let mut count = 0usize;
+    let mut hits = 0usize;
+    for i in 0usize..cases.len()
+        invariant hits <= count && count <= i
+    {
+        if group != ALL && cases[i].family != group {
+            continue;
+        }
+        let value = score(&cases[i], level, column);
+        if value == 0 || value > MISS {
+            return false;
+        }
+        let k = value as usize;
+        if k >= 258 || frequencies[k] > i {
+            return false;
+        }
+        frequencies[k] += 1;
+        count += 1;
+        if value < MISS {
+            hits += 1;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+    let mut rank = (count - 1) / 2;
+    for i in 1usize..258 {
+        let n = frequencies[i];
+        if n > rank {
+            divider();
+            print_uint(percent(hits, count));
+            print_str("%, ");
+            if i == 257 {
+                print_str(">");
+            } else {
+                print_uint(i as u64);
+            }
+            return true;
+        }
+        rank -= n;
+    }
+    false
+}
+
+fn summary(cases: &[Instance], level: usize) -> bool
+    uses io
+{
+    println();
+    if level == 0 {
+        print_str("Threshold: 99% of the way to the minimum. Success rate and median calls.");
+    } else {
+        print_str("Threshold: the exact minimum. Success rate and median calls.");
+    }
+    println();
+    println();
+    print_str(
+        "| Family | Runs | Default | Exact | 16 rows, search only | 16 rows, with training | 64 rows, search only | 64 rows, with training | Guides fitted |",
+    );
+    println();
+    print_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println();
+    for group in 0usize..11 {
+        let mut count = 0usize;
+        let mut small = 0usize;
+        let mut large = 0usize;
+        for i in 0usize..cases.len()
+            invariant count <= i && small <= i && large <= i
+        {
+            if group != ALL && cases[i].family != group {
+                continue;
+            }
+            count += 1;
+            if !cases[i].fallback[0] {
+                small += 1;
+            }
+            if !cases[i].fallback[1] {
+                large += 1;
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        print_str("| ");
+        name(group);
+        divider();
+        print_uint(count as u64);
+        for column in 0usize..6 {
+            let ok = cell(&cases, group, level, column);
+            if !ok {
+                return false;
+            }
+        }
+        divider();
+        print_uint(small as u64);
+        print_str(", ");
+        print_uint(large as u64);
+        print_str(" |");
+        println();
+    }
+    true
+}
+
+fn paired(cases: &[Instance])
+    uses io
+{
+    println();
+    print_str("Paired with the exact search on the same instance: fewer / equal / more calls");
+    println();
+    println();
+    print_str(
+        "| Family | Threshold | 16 rows, search only | 16 rows, with training | 64 rows, search only | 64 rows, with training |",
+    );
+    println();
+    print_str("| --- | --- | ---: | ---: | ---: | ---: |");
+    println();
+    for group in 0usize..11 {
+        for level in 0usize..2 {
+            let mut any = false;
+            for column in 2usize..6 {
+                let mut earlier = 0usize;
+                let mut same = 0usize;
+                let mut later = 0usize;
+                for i in 0usize..cases.len()
+                    invariant earlier <= i && same <= i && later <= i
+                {
+                    if group != ALL && cases[i].family != group {
+                        continue;
+                    }
+                    any = true;
+                    let a = score(&cases[i], level, column);
+                    let b = score(&cases[i], level, 1);
+                    if a < b {
+                        earlier += 1;
+                    } else if a > b {
+                        later += 1;
+                    } else {
+                        same += 1;
+                    }
+                }
+                if !any {
+                    break;
+                }
+                if column == 2 {
+                    print_str("| ");
+                    name(group);
+                    divider();
+                    if level == 0 {
+                        print_str("99%");
+                    } else {
+                        print_str("exact");
+                    }
+                }
+                divider();
+                print_uint(earlier as u64);
+                print_str(" / ");
+                print_uint(same as u64);
+                print_str(" / ");
+                print_uint(later as u64);
+            }
+            if any {
+                print_str(" |");
+                println();
+            }
+        }
+    }
+}
+
+fn less(a: &[u8], b: &[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    a.len() < b.len()
+}
+
+fn before(data: &[u8], a: &Model, b: &Model) -> bool {
+    if a.start > a.end || a.end > data.len() || b.start > b.end || b.end > data.len() {
+        return false;
+    }
+    less(&data[a.start..a.end], &data[b.start..b.end])
+}
+
+// csv::field strips outer quotes but preserves doubled quotes inside.
+fn print_model(token: &[u8])
+    uses io
+{
+    let mut start = 0usize;
+    for i in 0usize..token.len()
+        invariant start <= token.len()
+    {
+        if i >= start && token[i] == 34 && i + 1 < token.len() && token[i + 1] == 34 {
+            print_bytes(&token[start..i + 1]);
+            start = i + 2;
+        }
+    }
+    if start < token.len() {
+        print_bytes(&token[start..token.len()]);
+    }
+}
+
+// Keep new model families visible without having to update a label table.
+fn kinds(data: &[u8], models: &[Model]) -> bool
+    uses io
+{
+    println();
+    print_str("Fitted models: ");
+    let mut first = true;
+    for size in 0usize..2 {
+        let mut previous = models.len();
+        for j in 0usize..models.len() {
+            let mut next = models.len();
+            for i in 0usize..models.len() {
+                let counts = models[i].counts;
+                if counts[size] == 0 {
+                    continue;
+                }
+                if previous < models.len() && !before(&data, &models[previous], &models[i]) {
+                    continue;
+                }
+                if next >= models.len() || before(&data, &models[i], &models[next]) {
+                    next = i;
+                }
+            }
+            if next >= models.len() {
+                break;
+            }
+            previous = next;
+            let a = models[next].start;
+            let b = models[next].end;
+            if a > b || b > data.len() {
+                return false;
+            }
+            if !first {
+                print_str(", ");
+            }
+            first = false;
+            if size == 0 {
+                print_str("fitted-16 ");
+            } else {
+                print_str("fitted-64 ");
+            }
+            print_model(&data[a..b]);
+            print_str(" ");
+            let counts = models[next].counts;
+            print_uint(counts[size]);
+        }
+    }
+    println();
+    true
+}
+
+fn run(data: &[u8]) -> bool
+    uses alloc, io
+{
+    let mut cases: Vec<Instance> = vec_new();
+    let mut models: Vec<Model> = vec_new();
+    let parsed = read_trials(&data, &mut cases, &mut models);
+    match parsed {
+        Some(_) => {},
+        None => {
+            return false;
+        },
+    }
+    for level in 0usize..2 {
+        let complete = summary(&cases, level);
+        if !complete {
+            return false;
+        }
+    }
+    paired(&cases);
+    kinds(&data, &models)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut path = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    let more = os_arg(2, &mut extra);
+    if n <= 0 || more != -2 {
+        eprint_bytes(b"usage: fitted_summary INPUT.csv\n");
+        return 2;
+    }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprint_bytes(b"cannot read fitted-guide CSV\n");
+            return 1;
+        },
+    };
+    let ok = run(&data);
+    if !ok {
+        eprint_bytes(b"invalid, duplicate or incomplete fitted-guide trial\n");
+        return 1;
+    }
+    0
+}

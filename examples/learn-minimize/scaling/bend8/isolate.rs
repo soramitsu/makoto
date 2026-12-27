@@ -1,5 +1,5 @@
 //! Time five 640D searches in one independently compiled solver.
-//! The Python caller rotates the library order outside the measured region.
+//! The Makoto planner rotates the library order outside the measured region.
 #![allow(dead_code)]
 
 mod minimize;
@@ -16,7 +16,7 @@ const RUNS: usize = 5;
 pub extern "C" fn time_replay() -> u64 {
     static VALUES: OnceLock<Vec<u128>> = OnceLock::new();
     let values = VALUES.get_or_init(|| {
-        // overhead.prepare writes five 320D rows followed by five 640D rows.
+        // overhead.sh --prepare writes five 320D rows followed by five 640D rows.
         let bytes = include_bytes!("costs.bin");
         assert_eq!(bytes.len(), 2 * RUNS * BUDGET * 16);
         bytes[bytes.len() / 2..]

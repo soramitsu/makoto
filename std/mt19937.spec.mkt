@@ -1,0 +1,46 @@
+/// Initialize a deterministic MT19937 stream as in CPython Random(key)
+/// for a single unsigned 32-bit seed. For reproducible fixtures only.
+pub fn seed(state: &mut [u32; 624], key: u32)
+    ensures state[0] == 0x80000000;
+
+/// Draw one word. Start at index zero after seeding, then advance modulo 624.
+pub fn next_word(state: &mut [u32; 624], i: usize) -> u32
+    requires i < 624
+    ensures forall |p in 0..624| p != i ==> old(state)[p] == state[p];
+
+/// Draw from [0, upper) by rejection sampling, advancing cursor for each
+/// attempt. Start with [0] after seeding. An invalid bound, invalid cursor,
+/// or 128 rejections returns upper.
+pub fn below(state: &mut [u32; 624], cursor: &mut [usize; 1], upper: usize) -> usize
+    ensures result <= upper
+    ensures result < upper ==> cursor[0] < 624 && upper <= 4294967295 && old(cursor)[0] < 624;
+
+// Only the leading marker is specified here. The full seeded stream is
+// compared with independently generated benchmark fixtures.
+example seed([0u32; 624] => [2147483648u32; 624], 2027);
+example seed([0u32; 624] => [0u32; 624], 2027) forbids ();
+example next_word([0u32; 624] => [0u32; 624], 0) admits 0;
+example next_word([0u32; 624] => [1u32; 624], 0) forbids 0;
+example below([0u32; 624] => [0u32; 624], [0] => [1], 8) admits 0;
+example below([0u32; 624] => [0u32; 624], [623] => [0], 65536) admits 0;
+example below([0u32; 624] => [0u32; 624], [624] => [624], 1) admits 1;
+example below([0u32; 624] => [0u32; 624], [0] => [1], 8) forbids 9;
+
+/// Fisher-Yates on a stream already initialized with seed. Draws in the
+/// same order as Random.shuffle. A failed draw leaves a partial shuffle.
+pub fn shuffle(state: &mut [u32; 624], cursor: &mut [usize; 1], values: &mut [u32]) -> bool
+    ensures values.len() == old(values).len()
+    ensures values.len() <= 1 ==> result;
+
+example shuffle([0u32; 624] => [0u32; 624], [0] => [2], [1, 2, 3] => [2, 3, 1]) admits true;
+example shuffle([0u32; 624] => [0u32; 624], [624] => [624], [1, 2] => [1, 2]) admits false;
+example shuffle([0u32; 624] => [0u32; 624], [0] => [0], [1] => [1]) forbids false;
+
+/// Initialize from little-endian 32-bit limbs with the MT19937 array
+/// initialization algorithm. Supply a single zero limb for a zero seed.
+pub fn seed_words(state: &mut [u32; 624], words: &[u32])
+    requires words.len() > 0
+    ensures state[0] == 0x80000000;
+
+example seed_words([0u32; 624] => [2147483648u32; 624], [1, 2, 3]);
+example seed_words([0u32; 624] => [0u32; 624], [1, 2, 3]) forbids ();

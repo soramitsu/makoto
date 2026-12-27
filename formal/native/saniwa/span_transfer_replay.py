@@ -16,9 +16,7 @@ from release.acyclic_progress import compile_module
 from release.module_identity import check_archive, objects
 from release.span_writer_result import run as prove_callee
 from release.string_results import archived
-from saniwa.span_transfer_bridge import module
-from saniwa.span_transfer_goals import generate
-from saniwa.verify import native_evidence
+from saniwa.verify import native_evidence, portable_goals
 from span_calls import bind
 from utf8 import VerificationError
 
@@ -49,7 +47,7 @@ def changed_images(imagefile, artifact, stage):
             changed = Path(tmp)/'changed.dylib'
             changed.write_bytes(data)
             try:
-                generate(changed, artifact)
+                portable_goals("span-transfer", changed, artifact)
             except (VerificationError, ValueError) as exc:
                 require(reason in str(exc), 'unrelated refusal for '+label)
             else:
@@ -106,7 +104,7 @@ def qualify(args, stage):
     paths = [bridge, callee_dir, archive, archive/'full-word', PIN/'.lake/build/lib/lean', archive/'block', archive/'block/words']
     check_archive(public, archive, paths)
     check_archive(callee, callee_dir, paths)
-    proof = compile_module(bridge, 'SpanTransfer', module(image, artifact), paths)
+    proof = compile_module(bridge, 'SpanTransfer', portable_goals("bridge", image, artifact), paths)
     compiled = objects(bridge, paths)
     controls = changed_images(image, artifact, stage)
     swap = exchanged(image, artifact, ofuda, bundle, stage)

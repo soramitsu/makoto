@@ -1,0 +1,386 @@
+// Project the S1 fixture descriptions into ordered Lean module, proof,
+// and control lists. A multi-goal edit has one named probe per witness.
+// Read either the generator's complete batch or compact descriptors. Source
+// text and expected shapes are skipped when counting cases and witnesses.
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+
+fn number(s: &[u8], p: usize) -> Option<u64> {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() {
+        return None;
+    }
+    parse_u64(&s[p..stop])
+}
+
+fn length(s: &[u8], p: usize) -> Option<usize> {
+    if p >= s.len() || s[p] != 91 {
+        return None;
+    }
+    for i in 0usize..1025 {
+        if item(&s, p, i) == s.len() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn name(s: &[u8], pos: usize) -> Option<[usize; 2]> {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() || stop - pos < 3 || s[pos] != 34 {
+        return None;
+    }
+    for i in pos + 1..stop - 1 {
+        let b = s[i];
+        if !(b >= 65 && b <= 90)
+            && !(b >= 97 && b <= 122)
+            && b != 95
+            && !(i > pos + 1 && b >= 48 && b <= 57) {
+            return None;
+        }
+    }
+    Some([pos + 1, stop - 1])
+}
+
+fn write_name(s: &[u8], part: [usize; 2]) -> bool
+    uses io
+{
+    if part[0] >= part[1] || part[1] > s.len() {
+        return false;
+    }
+    print_bytes(&s[part[0]..part[1]]);
+    true
+}
+
+fn begin(i: usize)
+    uses io
+{
+    if i != 0 {
+        print_str(",");
+    }
+}
+
+struct Family {
+    name: [usize; 2],
+    array: bool,
+    // Zero for the compact [name, edits] format. Full rows end with an
+    // assignment whose shape differs between the positional and named models.
+    edit_width: usize,
+    positional: bool,
+}
+
+fn prefix(s: &[u8], family: &Family, fixture: [usize; 2]) -> bool
+    uses io
+{
+    print_str("\"");
+    if family.array {
+        print_str("ArrayCall");
+    } else if !write_name(&s, family.name) {
+        return false;
+    }
+    print_str(".Cases.");
+    if !write_name(&s, fixture) {
+        return false;
+    }
+    print_str(".");
+    true
+}
+
+fn theorem(s: &[u8], family: &Family, fixture: [usize; 2], suffix: &[u8]) -> bool
+    uses io
+{
+    if !prefix(&s, &family, fixture) {
+        return false;
+    }
+    print_bytes(&suffix);
+    print_str("\"");
+    true
+}
+
+fn control(
+    s: &[u8],
+    family: &Family,
+    fixture: [usize; 2],
+    edit: [usize; 2],
+    scope: u64,
+    rejected: bool,
+) -> bool
+    uses io
+{
+    if !prefix(&s, &family, fixture) || !write_name(&s, edit) {
+        return false;
+    }
+    if scope > 0 {
+        print_str(".Probe");
+        print_uint(scope);
+    }
+    if rejected {
+        print_str(".rejected\"");
+    } else {
+        print_str(".false_row\"");
+    }
+    true
+}
+
+// Zero means the single unscoped counterexample. An explicit goal list,
+// even of length one, uses numbered Probe namespaces.
+fn probes(s: &[u8], family: &Family, change: usize) -> Option<u64> {
+    let fields = length(&s, change)?;
+    if family.edit_width == 0 {
+        if fields != 3 {
+            return None;
+        }
+        let goals = item(&s, change, 1);
+        let values = item(&s, change, 2);
+        if is_value(&s, goals, b"null") && is_value(&s, values, b"null") {
+            return Some(0);
+        }
+        let count = number(&s, goals)?;
+        if count == 0 || count > 1024 || count != number(&s, values)? {
+            return None;
+        }
+        return Some(count);
+    }
+    if fields != family.edit_width {
+        return None;
+    }
+    let goals = item(&s, change, 4);
+    let values = item(&s, change, 5);
+    if goals >= s.len() || values >= s.len() {
+        return None;
+    }
+    if s[goals] == 34 {
+        let kind = if family.positional { 91u8 } else { 123u8 };
+        if s[values] != kind {
+            return None;
+        }
+        return Some(0);
+    }
+    let count = length(&s, goals)?;
+    if family.positional || count == 0 || count != length(&s, values)? {
+        return None;
+    }
+    for i in 0usize..count {
+        let id = item(&s, goals, i);
+        let probe = item(&s, values, i);
+        if id >= s.len() || probe >= s.len() || s[id] != 34 || s[probe] != 123 {
+            return None;
+        }
+    }
+    Some(count as u64)
+}
+
+fn controls(s: &[u8], family: &Family, cases: usize, n: usize, extra: usize) -> Option<bool>
+    uses io
+{
+    let mut first = true;
+    for i in 0usize..n {
+        let row = item(&s, cases, i);
+        let fixture = name(&s, item(&s, row, 0))?;
+        let edit_index = if family.edit_width == 0 { 1usize } else { 4usize };
+        let edits = item(&s, row, edit_index);
+        let m = length(&s, edits)?;
+        for j in 0usize..m {
+            let change = item(&s, edits, j);
+            let label = name(&s, item(&s, change, 0))?;
+            let scopes = probes(&s, &family, change)?;
+            let count = if scopes == 0 { 1u64 } else { scopes };
+            for k in 0u64..count {
+                if k >= 1024 {
+                    return None;
+                }
+                let scope = if scopes > 0 { k + 1 } else { 0 };
+                if !first {
+                    print_str(",");
+                }
+                first = false;
+                if !control(&s, &family, fixture, label, scope, false) {
+                    return None;
+                }
+                print_str(",");
+                if !control(&s, &family, fixture, label, scope, true) {
+                    return None;
+                }
+            }
+        }
+    }
+    // Decoder and execution checks are separate conclusions after all
+    // source edits, including cases that have no source edits of their own.
+    if extra < s.len() {
+        let m = length(&s, extra)?;
+        for i in 0usize..m {
+            let row = item(&s, extra, i);
+            if length(&s, row)? != 2 { return None; }
+            let id = name(&s, item(&s, row, 0))?;
+            let key = item(&s, row, 1);
+            if !is_value(&s, key, b"\"decode_controls\"")
+                && !is_value(&s, key, b"\"execution_controls\"") { return None; }
+            let suffix = name(&s, key)?;
+            if suffix[0] >= suffix[1] || suffix[1] > s.len() { return None; }
+            if !first { print_str(","); }
+            first = false;
+            if !theorem(&s, &family, id, &s[suffix[0]..suffix[1]]) { return None; }
+        }
+    }
+    Some(true)
+}
+
+fn plan(s: &[u8], pos: usize) -> Option<bool>
+    uses io
+{
+    let tag = field(&s, pos, b"family");
+    let sizes = field(&s, pos, b"sizes");
+    let roots = length(&s, sizes)?;
+    let cases = field(&s, pos, b"cases");
+    let n = length(&s, cases)?;
+    let width = length(&s, item(&s, cases, 0))?;
+    if width != 2 && width != 5 {
+        return None;
+    }
+    let full = width == 5;
+    let array = full && is_value(&s, tag, b"\"Array\"");
+    let cross = full && is_value(&s, tag, b"\"Cross\"");
+    let chain = full && is_value(&s, tag, b"\"Chain\"");
+    let family = Family {
+        name: name(&s, tag)?,
+        array: array,
+        edit_width: if !full { 0usize } else if cross { 11usize }
+            else if is_value(&s, tag, b"\"Multi\"") { 8usize } else { 9usize },
+        positional: array || cross,
+    };
+    let guarded = field(&s, pos, b"guarded");
+    let guards = if full && guarded == s.len() { 0usize } else { length(&s, guarded)? };
+    if roots == 0 || (chain && roots != 3) || n == 0 || guards > n {
+        return None;
+    }
+    print_str("{\"roots\":{");
+    for i in 0usize..roots {
+        let size = number(&s, item(&s, sizes, i))?;
+        begin(i);
+        if chain {
+            if i == 0 { print_str("\"p"); }
+            else if i == 1 { print_str("\"q"); }
+            else { print_str("\"r"); }
+        } else {
+            print_str("\"p");
+            print_uint(i as u64);
+        }
+        print_str("\":");
+        print_uint(size);
+    }
+    print_str("},\"MODULES\":[");
+    for i in 0usize..n {
+        let row = item(&s, cases, i);
+        if length(&s, row)? != width {
+            return None;
+        }
+        let id = name(&s, item(&s, row, 0))?;
+        begin(i);
+        print_str("\"Observed");
+        if !write_name(&s, family.name) || !write_name(&s, id) {
+            return None;
+        }
+        print_str("\"");
+    }
+    if array {
+        print_str(",\"ArrayStores\"");
+    }
+    print_str("],\"NAMES\":[");
+    for i in 0usize..n {
+        let row = item(&s, cases, i);
+        let id = name(&s, item(&s, row, 0))?;
+        begin(i);
+        if !theorem(&s, &family, id, b"source") {
+            return None;
+        }
+        print_str(",");
+        if !theorem(&s, &family, id, b"matched") {
+            return None;
+        }
+        print_str(",");
+        if !theorem(&s, &family, id, b"valid") {
+            return None;
+        }
+        print_str(",");
+        if !theorem(&s, &family, id, b"correct") {
+            return None;
+        }
+    }
+    for i in 0usize..guards {
+        let id = name(&s, item(&s, guarded, i))?;
+        let mut matches = 0usize;
+        for j in 0usize..n {
+            let row = item(&s, cases, j);
+            let key = name(&s, item(&s, row, 0))?;
+            if id[0] >= id[1] || id[1] > s.len() || key[0] >= key[1] || key[1] > s.len() {
+                return None;
+            }
+            if equal(&s[id[0]..id[1]], &s[key[0]..key[1]]) {
+                if matches != 0 {
+                    return None;
+                }
+                matches = 1;
+            }
+        }
+        if matches != 1 {
+            return None;
+        }
+        print_str(",");
+        if !theorem(&s, &family, id, b"requires_history") {
+            return None;
+        }
+    }
+    if array {
+        print_str(",\"ArrayCall.Cases.different_stores\"");
+    }
+    print_str("],\"CONTROLS\":[");
+    controls(&s, &family, cases, n, field(&s, pos, b"controls"))?;
+    print_str("]}");
+    Some(true)
+}
+
+fn run() -> Option<bool>
+    uses env, fs, alloc, io
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    let data = match read(&path[0..n as usize], 1048576) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return None;
+        },
+    };
+    let s = compact(&data)?;
+    let count = length(&s, 0)?;
+    if count == 0 {
+        return None;
+    }
+    print_str("[");
+    for i in 0usize..count {
+        begin(i);
+        plan(&s, item(&s, 0, i))?;
+    }
+    print_str("]\n");
+    Some(true)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"invalid S1 fixture or missing counterexample\n");
+            1
+        },
+    }
+}

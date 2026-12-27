@@ -159,7 +159,7 @@ and 35.49% of their gaps. The 640D case closed 37.80%.
 
 ### Actual return at the target
 
-The [stopping harness](../target_time.py) passes a ceiling to the native
+The [stopping harness](../target_time.sh) passes a ceiling to the native
 optimizer and checks both the returned call count and COCO's evaluation
 counter. Timing includes the live objective, callback, return and model
 destruction. Each of [two](target.csv.gz) [blocks](target-repeat.csv.gz)
@@ -297,8 +297,8 @@ The runs do not support a claim that all workloads got faster.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../rescue.py)
-uses only the Python standard library. Live replay needs the
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. Live replay needs the
 [pinned packages](../requirements.txt) and Rust. It checks the first
 changed input, the center and both offsets for every axis in the first
 changed batch, then compares every best value on all eight changed
@@ -306,12 +306,12 @@ trajectories. The measurements used Python 3.12.16 and rustc 1.95.0 on
 an Apple M2 Ultra.
 
 ```sh
-python3 -S rescue.py
+./study.sh rescue
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore the two optimizer versions in a temporary tree.
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -333,9 +333,10 @@ patch -d "$src" -p1 < twins/previous.patch
 patch -d "$src" -p1 < sweep/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < rescue/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R rescue rebound "$runner/"
-python "$runner/rescue.py" --replay "$old"
+"$runner/study.sh" rescue --replay "$old"
 ```
 
 The [reverse patch](previous.patch) restores the optimizer used in

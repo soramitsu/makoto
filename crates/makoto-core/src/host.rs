@@ -166,6 +166,8 @@ host_calls! {
     /// the process received (SIGINT 2, SIGQUIT 3, SIGTERM 15), waiting at most
     /// `timeout_ms`; 0 does not wait. The first call installs the handler (`env`, D-215).
     SignalWait => "os_signal_wait"(U32);
+    /// [0.2] Nanoseconds from a steady clock, for measuring elapsed time.
+    SteadyNs => "os_steady_ns"();
 }
 
 impl HostOp {
@@ -189,7 +191,7 @@ impl HostOp {
         )
     }
 
-    /// Whether the operation was added by the 0.2 profile (ch. 01 §8.11): the twenty
+    /// Whether the operation was added by the 0.2 profile (ch. 01 §8.11): the
     /// operations appended after `os_file_snapshot`.
     pub fn is_02(self) -> bool {
         self >= Self::EnvGet
@@ -213,7 +215,7 @@ impl HostOp {
             Arg | EnvGet | HardenProcess | SignalWait => Some(Effect::Env),
             Open | ReadAt | Read | Write | Sync | Close | Mkdir | Unlink | Link | FileSnapshot | DirNext
             | Temporary | FileStat | PathStat => Some(Effect::Fs),
-            SteadyMs | UnixSeconds | UnixMs | Sleep | SleepUntil => Some(Effect::Time),
+            SteadyMs | SteadyNs | UnixSeconds | UnixMs | Sleep | SleepUntil => Some(Effect::Time),
             Random => Some(Effect::Rand),
             Connect | TlsConnect | TlsVerified | TlsPeerDer | Listen | LocalPort | Accept | Recv | Send
             | Shutdown | NetClose | TlsClient | TlsAlpn | TlsServer | TlsServerNoClientAuth | TcpNodelay
@@ -244,9 +246,12 @@ mod tests {
                 assert!(op.effect().is_some(), "{op:?}");
             }
         }
-        // 04 §9.12: the 31 host operations of 0.1 and the 20 of 0.2.
-        assert_eq!(HostOp::ALL.len(), 51);
-        assert_eq!(HostOp::ALL.iter().filter(|op| op.is_02()).count(), 20);
+        // 04 §9.12: the 31 host operations of 0.1 and the 21 of 0.2.
+        assert_eq!(HostOp::ALL.len(), 52);
+        assert_eq!(HostOp::ALL[51], HostOp::SteadyNs);
+        assert_eq!(HostOp::SteadyNs.effect(), Some(Effect::Time));
+        assert!(HostOp::SteadyNs.params().is_empty());
+        assert_eq!(HostOp::ALL.iter().filter(|op| op.is_02()).count(), 21);
         assert_eq!(HostOp::TlsServer.effect(), Some(Effect::Net));
         // D-206: appended, so every earlier operation keeps its position and tag.
         assert_eq!(HostOp::ALL[43], HostOp::TlsServer);

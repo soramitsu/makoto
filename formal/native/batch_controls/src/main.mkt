@@ -1,0 +1,564 @@
+// Materialize counterexamples from the actual linked instruction words.
+// Faults must stop in the independent model. Semantic controls must return
+// and disagree. Priority controls require both precise, unchanged totals.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::find;
+use std::sha256::hex;
+use std::bytes::equal;
+use std::fs::read;
+use std::hex::append_u64;
+use std::little_endian::load32;
+use std::source_text::replace_unique;
+
+enum Edit {
+    Set(u32),
+    Toggle(u32),
+}
+
+enum Check {
+    Fault,
+    Disagree,
+    Status(u64, u64),
+}
+
+struct Cases {
+    pay: bool,
+    code: Vec<u8>,
+    faults: Vec<u8>,
+    semantic: Vec<u8>,
+    ok: bool,
+}
+
+fn put(c: &mut Cases, s: &[u8])
+    uses alloc
+{
+    let ok = append(&mut c.code, &s);
+    if !ok {
+        c.ok = false;
+    }
+}
+
+fn number(c: &mut Cases, x: u64)
+    uses alloc
+{
+    let ok = append_decimal(&mut c.code, x);
+    if !ok {
+        c.ok = false;
+    }
+}
+
+fn record(names: &mut Vec<u8>, name: &[u8]) -> bool
+    uses alloc
+{
+    if names.len() != 0 {
+        let comma = append(&mut names, b",");
+        if !comma {
+            return false;
+        }
+    }
+    let left = append(&mut names, b"\"");
+    let key = append(&mut names, &name);
+    let right = append(&mut names, b"\"");
+    left && key && right
+}
+
+fn altered(c: &mut Cases, pc: usize, word: u32)
+    uses alloc
+{
+    if pc == 0 {
+        if c.pay {
+            put(&mut c, b"payEntryRun (payImage.set ");
+        } else {
+            put(&mut c, b"carryEntryRun (carryImage.set ");
+        }
+    } else if c.pay {
+        put(&mut c, b"payIterationRun (payImage.set ");
+    } else {
+        put(&mut c, b"carryIterationRun (carryImage.set ");
+    }
+    number(&mut c, pc as u64);
+    put(&mut c, b" 0x");
+    let ok = append_u64(&mut c.code, word as u64);
+    if !ok {
+        c.ok = false;
+    }
+    put(&mut c, b") ");
+}
+
+fn test(c: &mut Cases, raw: &[u8], name: &[u8], pc: usize, edit: Edit, args: &[u8], check: Check)
+    uses alloc
+{
+    if pc >= raw.len() / 4 {
+        c.ok = false;
+        return;
+    }
+    let before = load32(&raw, pc * 4);
+    let word = match edit {
+        Edit::Set(x) => x,
+        Edit::Toggle(mask) => before ^ mask,
+    };
+    if before == word {
+        c.ok = false;
+        return;
+    }
+    if c.code.len() > 0 {
+        put(&mut c, b"\n");
+        if c.pay {
+            put(&mut c, b"\n");
+        }
+    }
+    put(&mut c, b"theorem ");
+    put(&mut c, &name);
+    match check {
+        Check::Fault => {
+            let ok = record(&mut c.faults, &name);
+            if !ok {
+                c.ok = false;
+            }
+            put(&mut c, b" : ");
+            altered(&mut c, pc, word);
+            put(&mut c, &args);
+            put(&mut c, b" = none := by rfl");
+        },
+        Check::Status(expected, wrong) => {
+            let ok = record(&mut c.semantic, &name);
+            if !ok || !c.pay || expected == wrong {
+                c.ok = false;
+            }
+            put(&mut c, b" :\n    payIterationRun payImage good 0 zero ");
+            put(&mut c, &args);
+            put(&mut c, b" = some (.ret ⟨zero, 0, ");
+            number(&mut c, expected);
+            put(&mut c, b"⟩) ∧\n    ");
+            altered(&mut c, pc, word);
+            put(&mut c, b"good 0 zero ");
+            put(&mut c, &args);
+            put(&mut c, b" = some (.ret ⟨zero, 0, ");
+            number(&mut c, wrong);
+            put(&mut c, b"⟩) := by\n  constructor <;> rfl");
+        },
+        Check::Disagree => {
+            let ok = record(&mut c.semantic, &name);
+            if !ok {
+                c.ok = false;
+            }
+            put(&mut c, b" :\n    disagrees (");
+            altered(&mut c, pc, word);
+            put(&mut c, &args);
+            if c.pay {
+                put(&mut c, b")\n      (");
+            } else {
+                put(&mut c, b") (");
+            }
+            put(&mut c, b"referenceIteration step ");
+            put(&mut c, &args);
+            put(&mut c, b") = true := by decide +kernel");
+        },
+    }
+}
+
+fn carry(c: &mut Cases, raw: &[u8])
+    uses alloc
+{
+    test(&mut c, &raw, b"shortFrame", 0, Edit::Set(0xd101c3ff), b"good zero", Check::Fault);
+    test(
+        &mut c,
+        &raw,
+        b"noLowFlags",
+        84,
+        Edit::Toggle(1 << 29),
+        b"good 0 { zero with sl := top } maint",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"wrongHighRegister",
+        85,
+        Edit::Toggle(1 << 5),
+        b"good 0 { zero with sl := top } maint",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"refuseOnSuccess",
+        87,
+        Edit::Toggle(1 << 24),
+        b"good 0 zero maint",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"ignoreWaivedOverflow",
+        97,
+        Edit::Toggle(1 << 24),
+        b"good 0 { zero with wh := top, wl := top } maint",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"commitFailedPayment",
+        132,
+        Edit::Toggle(1 << 24),
+        b"good 0 { zero with ph := top, pl := top } pay",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"indexAsPointer",
+        112,
+        Edit::Set(0xaa1603ea),
+        b"good 0 zero pay",
+        Check::Fault,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"staleFlags",
+        124,
+        Edit::Toggle(1 << 29),
+        b"good 0 { zero with ql := top } pay",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"wrongReturnAddress",
+        165,
+        Edit::Toggle(1 << 15),
+        b"good 0 zero pay",
+        Check::Fault,
+    );
+}
+
+fn payment(c: &mut Cases, raw: &[u8])
+    uses alloc
+{
+    test(&mut c, &raw, b"largeFrame", 0, Edit::Set(0xd10203ff), b"good zero", Check::Fault);
+    test(&mut c, &raw, b"unsetCarry", 53, Edit::Set(0x1a9f37ef), b"good 0 zero pay", Check::Fault);
+    test(
+        &mut c,
+        &raw,
+        b"lengthAsIndex",
+        53,
+        Edit::Toggle(1 << 16),
+        b"good 0 zero maint",
+        Check::Fault,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"wrongLinkSlot",
+        171,
+        Edit::Toggle(1 << 15),
+        b"good 0 zero pay",
+        Check::Fault,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"waivedStatus",
+        149,
+        Edit::Set(0x528000cf),
+        b"{ pay with c := 0, w := 1 }",
+        Check::Status(3, 6),
+    );
+    test(
+        &mut c,
+        &raw,
+        b"unknownOverflow",
+        152,
+        Edit::Set(0x528000c1),
+        b"{ pay with k := 2, s := 0, w := top }",
+        Check::Status(1, 6),
+    );
+    test(
+        &mut c,
+        &raw,
+        b"waivedOverflow",
+        152,
+        Edit::Set(0x52800061),
+        b"{ pay with s := 0, w := top }",
+        Check::Status(1, 3),
+    );
+    test(
+        &mut c,
+        &raw,
+        b"maintenanceMismatch",
+        156,
+        Edit::Set(0x52800041),
+        b"{ maint with s := 0 }",
+        Check::Status(1, 2),
+    );
+    test(
+        &mut c,
+        &raw,
+        b"paymentMismatch",
+        160,
+        Edit::Set(0x52800061),
+        b"{ pay with s := 0 }",
+        Check::Status(1, 3),
+    );
+    test(
+        &mut c,
+        &raw,
+        b"acceptCarry",
+        63,
+        Edit::Toggle(1),
+        b"good 0 zero { maint with s := 0, c := 1, w := top }",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"rejectUpperFlag",
+        64,
+        Edit::Set(0x12000dfe),
+        b"good 0 zero { maint with f := 12 }",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"dropPaymentFlag",
+        96,
+        Edit::Set(0x120009eb),
+        b"good 0 zero pay",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"wrongAssessment",
+        104,
+        Edit::Set(0xf876784b),
+        b"good 0 zero { pay with af := 2 }",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"dropLowCarry",
+        72,
+        Edit::Toggle(1 << 29),
+        b"good 0 { zero with sl := top } maint",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"acceptWaiverOverflow",
+        83,
+        Edit::Toggle(1 << 24),
+        b"good 0 { zero with wh := top, wl := top } maint",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"acceptPaymentOverflow",
+        117,
+        Edit::Toggle(1 << 24),
+        b"good 0 { zero with ph := top, pl := top } pay",
+        Check::Disagree,
+    );
+    test(
+        &mut c,
+        &raw,
+        b"corruptRollback",
+        185,
+        Edit::Set(0xaa1903ef),
+        b"good 0 { zero with ph := top, pl := top } pay",
+        Check::Disagree,
+    );
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses alloc, fs, env
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 1048576) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+// The normal form branches on symbolic values before returning an Option.
+// Lift each successful leaf, keeping a stuck state distinct from a return.
+fn candidate(tree: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut text: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < tree.len()
+        decreases tree.len() - pos
+    {
+        let i = find(&tree, b"(.", pos);
+        if i < pos {
+            return None;
+        }
+        let copied = append(&mut text, &tree[pos..i]);
+        if !copied {
+            return None;
+        }
+        if i == tree.len() {
+            break;
+        }
+        let leaf = (tree.len() - i >= 7 && equal(&tree[i..i + 7], b"(.more "))
+            || (tree.len() - i >= 6 && equal(&tree[i..i + 6], b"(.ret "));
+        let open = append(&mut text, b"(");
+        if !open {
+            return None;
+        }
+        if leaf {
+            let some = append(&mut text, b"some <| ");
+            if !some {
+                return None;
+            }
+        }
+        pos = i + 1;
+    }
+    Some(text)
+}
+
+fn listing(raw: &[u8], words: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = if words { raw.len() / 4 } else { raw.len() };
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        if i > 0 {
+            let sep = append(&mut out, b", ");
+            if !sep {
+                return None;
+            }
+        }
+        if words {
+            if i >= raw.len() / 4 {
+                return None;
+            }
+            let prefix = append(&mut out, b"0x");
+            let digits = append_u64(&mut out, load32(&raw, i * 4) as u64);
+            if !prefix || !digits {
+                return None;
+            }
+        } else {
+            if i >= raw.len() {
+                return None;
+            }
+            let digits = append_decimal(&mut out, raw[i] as u64);
+            if !digits {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn image(raw: &[u8], template: &[u8]) -> Option<bool>
+    uses alloc, env, fs, io
+{
+    if raw.len() % 4 != 0 {
+        return None;
+    }
+    let entry = input(4)?;
+    let iteration = input(5)?;
+    let first = candidate(&entry)?;
+    let step = candidate(&iteration)?;
+    let bytes = listing(&raw, false)?;
+    let words = listing(&raw, true)?;
+    let a = replace_unique(&template, b"@BYTES@", &bytes)?;
+    let b = replace_unique(&a, b"@WORDS@", &words)?;
+    let d = replace_unique(&b, b"@ENTRY@", &first)?;
+    let lean = replace_unique(&d, b"@ITERATION@", &step)?;
+    let digest = hex(&raw);
+    print_str("{\"bytes\":");
+    print_uint(raw.len() as u64);
+    print_str(",\"words\":");
+    print_uint((raw.len() / 4) as u64);
+    print_str(",\"sha256\":\"");
+    print_bytes(&digest);
+    print_str("\"}\n");
+    print_bytes(&lean);
+    Some(true)
+}
+
+fn run(mode: &[u8]) -> Option<bool>
+    uses alloc, fs, env, io
+{
+    let raw = input(2)?;
+    let mut unused = [0u8; 8];
+    let limit = if equal(&mode, b"tree") {
+        3usize
+    } else if equal(&mode, b"image") {
+        6usize
+    } else {
+        4usize
+    };
+    let extra = os_arg(limit, &mut unused);
+    if extra != -2 {
+        return None;
+    }
+    if equal(&mode, b"tree") {
+        let source = candidate(&raw)?;
+        print_bytes(&source);
+        println();
+        return Some(true);
+    }
+    let template = input(3)?;
+    if equal(&mode, b"image") {
+        return image(&raw, &template);
+    }
+    let pay = equal(&mode, b"pay");
+    let mut c = Cases {
+        pay: pay,
+        code: vec_new(),
+        faults: vec_new(),
+        semantic: vec_new(),
+        ok: true,
+    };
+    if pay && raw.len() == 187 * 4 {
+        payment(&mut c, &raw);
+    } else if equal(&mode, b"carry") && raw.len() == 179 * 4 {
+        carry(&mut c, &raw);
+    } else {
+        return None;
+    }
+    if !c.ok {
+        return None;
+    }
+    let lean = replace_unique(&template, b"@TESTS@", &c.code)?;
+    print_str("{\"faults\":[");
+    print_bytes(&c.faults);
+    print_str("],\"semantic\":[");
+    print_bytes(&c.semantic);
+    print_str("]}\n");
+    print_bytes(&lean);
+    Some(true)
+}
+
+fn main() -> u8
+    uses alloc, env, io, fs
+{
+    let mut cmd = [0u8; 8];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 {
+        return 2;
+    }
+    match run(&cmd[0..n as usize]) {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"invalid batch input, unchanged control or missing template marker\n");
+            1
+        },
+    }
+}

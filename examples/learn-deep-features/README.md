@@ -40,13 +40,16 @@ input handling and leaves the general prediction open.
 
 ## Benchmark unseen graphs
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B examples/learn-deep-features/benchmark.py \
+examples/learn-deep-features/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/relays.json"
 ```
 
-The [benchmark](benchmark.py) checks the seven-hop rejection, refits
+The [benchmark](benchmark.sh) checks the seven-hop rejection, refits
 eight layers and verifies the selected native timing from the raw pairs.
 Native selection times a standard implementation and a version that
 accumulates directly into alternating byte buffers. The latter is valid
@@ -54,6 +57,6 @@ because the clipped messages are nonnegative and every intermediate
 update is a simple sum. Look for `saturating-scatter` in the report.
 It checks the seven examples, 12 invalid inputs and 160 unseen graphs.
 These include cycles, parallel edges, self-loops and chords on 9, 64, 65,
-256 and 4,096 vertices. The [shared driver](../learn-features/benchmark.py)
-computes answers in Python and checks both compiled functions after each
+256 and 4,096 vertices. The [timing harness](../learn-graph/bench/timer.c)
+checks both compiled functions against the reference bytes after each
 batch, outside the timed interval.

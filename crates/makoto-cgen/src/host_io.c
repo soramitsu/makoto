@@ -893,6 +893,20 @@ int64_t mk_os_steady_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+int64_t mk_os_steady_ns(void) {
+    struct timespec ts;
+    /* Darwin rounds CLOCK_MONOTONIC to whole microseconds. A small native
+     * batch can finish inside one such tick. Keep the raw counter precision. */
+#if MK_KQUEUE
+    const clockid_t clock_id = CLOCK_MONOTONIC_RAW;
+#else
+    const clockid_t clock_id = CLOCK_MONOTONIC;
+#endif
+    if (clock_gettime(clock_id, &ts) < 0) return mk_err(errno);
+    if (ts.tv_sec < 0 || ts.tv_sec > (INT64_MAX - ts.tv_nsec) / 1000000000) return -ERANGE;
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 /* Contract: any i64 (a time before 1970 is negative). */
 int64_t mk_os_unix_seconds(void) {
     struct timespec ts;

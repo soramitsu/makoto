@@ -1,14 +1,32 @@
+pub fn acyclic(s: &[u8]) -> bool
+    ensures s.len() == 0 ==> result;
+example acyclic(b"mod a; mod b; #file a use b::item; #file b fn item() {}") admits true;
+example acyclic(b"mod a; mod b; #file a use b::item; #spec b use a::entry;") admits false;
+example acyclic(b"") forbids false;
+
 pub fn root_items(s: &[u8]) -> usize
     ensures result <= s.len();
 
 example root_items(b"mod a; fn main() {}") admits 7;
 example root_items([]) forbids 1;
 
+pub fn declaration_module(catalog: &[u64], s: &[u8], item: usize) -> usize
+    ensures result <= s.len() && (item >= s.len() ==> result == s.len());
+
+example declaration_module([], b"root", 4) admits 4;
+example declaration_module([], b"root", 4) forbids 0;
+
 pub fn visible(catalog: &[u64], s: &[u8], owner: usize, decl: usize) -> bool
     ensures result ==> owner < s.len() && decl < s.len();
 
 example visible([], b"fn a(){} fn b(){}", 3, 12) admits true;
 example visible([], b"fn a(){}", 3, 8) forbids true;
+
+pub fn model_module(catalog: &[u64], s: &[u8], marker: usize) -> bool
+    ensures result ==> marker < s.len();
+
+example model_module([], b"#file x #spec x spec fn f() -> bool { true }", 0) admits true;
+example model_module([], b"#file x", 7) forbids true;
 
 pub fn imports(catalog: &[u64], s: &[u8], start: usize) -> usize
     ensures result <= s.len();
@@ -22,6 +40,19 @@ pub fn constant(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> usize
 example constant([], b"fn f() {}", 3, 3) admits 9;
 example constant([], [], 0, 0) forbids 1;
 example constant([], b"const A: u8 = 1; fn f() { A }", 20, 26) admits 6;
+
+pub fn scalar_end(s: &[u8], first: usize, t: usize) -> usize
+    ensures result <= s.len()
+    ensures first >= s.len() ==> result == s.len();
+example scalar_end(b"u32::MAX;", 0, 4) admits 8;
+example scalar_end(b"u32::MAX;", 0, 5) admits 9;
+example scalar_end(b"9", 1, 5) forbids 0;
+
+pub fn array_initializer(catalog: &[u64], s: &[u8], owner: usize, ann: usize, value: usize, emit: bool) -> bool uses io
+    ensures result ==> value < s.len() && owner < s.len();
+example array_initializer([], b"[u16;2]=[9;2]", 0, 0, 8, false) admits true;
+example array_initializer([], b"[u16;2]=[9;1]", 0, 0, 8, false) admits false;
+example array_initializer([], b"[u16;2]=", 0, 0, 8, false) forbids true;
 
 fn constant_item(catalog: &[u64], s: &[u8], file: usize, name: usize, signed: bool) -> usize
     ensures result <= s.len()
@@ -53,6 +84,12 @@ pub fn lemma_target(catalog: &[u64], s: &[u8], owner: usize, name: usize, path: 
 example lemma_target([], b"fn f() {}", 3, 3, 9) admits 9;
 example lemma_target([], [], 0, 0, 0) forbids 1;
 
+pub fn predicate_item(catalog: &[u64], s: &[u8], keyword: usize) -> usize
+    ensures result <= s.len()
+    ensures keyword >= s.len() ==> result == s.len();
+example predicate_item([], b"mod a; fn main(){} #file a spec fn ok() -> bool {true} #spec a", 27) admits 53;
+example predicate_item([], b"mod a; fn main(){} #file a spec fn ok() -> bool {true} #spec a", 62) forbids 53;
+
 pub fn companions(catalog: &[u64], s: &[u8], first: usize) -> bool
     ensures result ==> first < s.len();
 
@@ -68,3 +105,13 @@ example qualified([], [], 0, 0, 0) forbids true;
 // unless the call names its module.
 example visible([4, 10, 16, 31], b"mod a; fn g(){} #file a pub fn f(){}", 10, 31) admits false;
 example qualified([4, 10, 16, 31], b"mod a; fn g(){} #file a pub fn f(){}", 10, 4, 31) admits true;
+
+pub fn qualified_value(catalog: &[u64], s: &[u8], owner: usize, path: usize, model: bool) -> usize
+    ensures result <= s.len()
+    ensures owner >= s.len() || path >= s.len() ==> result == s.len();
+example qualified_value([], b"m::f()", 0, 0, true) admits 6;
+example qualified_value([], b"m::x", 0, 0, false) admits 4;
+example qualified_value([], [], 0, 0, false) forbids 1;
+
+fn allocation_origin(catalog: &[u64], s: &[u8], name: usize, fuel: usize) -> bool
+    decreases fuel;

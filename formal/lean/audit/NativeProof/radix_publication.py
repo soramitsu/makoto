@@ -10,7 +10,9 @@ import re
 import subprocess
 import tempfile
 
-from norito_radix import build_adapter, FORMAL, REPO
+HERE = Path(__file__).resolve().parent
+FORMAL = HERE.parents[1]
+REPO = FORMAL.parents[1]
 
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -95,7 +97,8 @@ def main():
         root = Path(tmp)
         (root/"MakotoPkg").mkdir()
         defs, observed = root/"MakotoPkg/Defs.lean", root/"observed.json"
-        binary = build_adapter(root)
+        subprocess.run(["sh", HERE / "norito_radix.sh", "--build-observer", root], check=True)
+        binary = root / "radix-adapter"
         subprocess.run([binary, options.package.resolve(strict=True), defs, observed], cwd=REPO, check=True)
         entries = json.loads(observed.read_bytes())
         (root/"Publication.lean").write_text(write_proofs(entries))

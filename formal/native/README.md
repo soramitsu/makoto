@@ -8,7 +8,7 @@ The Darwin build retains a deterministic linker UUID, sets the install name to `
 
 ## Reproduce the checks
 
-On Darwin arm64, use the compiler and Kamotsu build that produced the Ofuda, the signed library checkout, Apple Clang, Python 3.11 or newer, and the Lean toolchain pinned by the repository. Build the Lean libraries with `(cd formal/lean && lake build Makoto Makoto.Crc64Fold Makoto.NativeLoops Makoto.SourceAudit Makoto.Utf8Pairs)`. The [Norito source verification guide](../../libraries/norito/README.md) gives the commands for producing the certificate and Core artifact.
+On Darwin arm64, use the compiler and Kamotsu build that produced the Ofuda, the signed library checkout, Apple Clang, Python 3.11 or newer, and the Lean toolchain pinned by the repository. Build the Lean libraries with `(cd formal/lean && lake build Makoto Makoto.Crc64Fold Makoto.NativeLoops Makoto.SourceAudit Makoto.Utf8Pairs)`. The [Norito source verification guide](https://github.com/soramitsu/makoto-norito/blob/00df954352c51397df1f71b945fa8a89d22876c5/README.md) gives the commands for producing the certificate and Core artifact.
 
 Run the following at the Makoto repository root. Set `compiler` and `kamotsu` to the archived executables for the certificate you are reproducing.
 
@@ -31,12 +31,20 @@ python3 formal/native/norito.py verify --compiler "$compiler" --kamotsu "$kamots
 
 ## Replay native evidence in Saniwa
 
+The [portable goal tools](portable_goals/README.md) build with a current
+Kamotsu from this checkout. Put that compiler on PATH or set `KAMOTSU`
+to its absolute path. Use the matching archived verifier for the signed
+source evidence. The launchers use jq for JSON extraction and require
+exact integer support when sorting Core. The independent interpreters
+still run in Python. The Makoto emitters produce the Lean propositions
+that Saniwa checks against each proof object.
+
 Saniwa checks the exported entry adapter and each closed, capability-free Unit routine that compiles to two instructions. It decodes both words and verifies the return register, status, stack and caller memory. Eight symbolic proofs compare canonical Core with the linked instructions for byte equality, iterator bounds, boolean writes, fit and width predicates, Unicode scalar validity, array stride and Text length. The boolean writer compares the final byte at an arbitrary caller-memory address. The base bundle contains 22 entry objects for the signed release image and 18 for the checked image. Each includes hexadecimal digit conversion for every 16-bit checksum and index. Changing its ASCII adjustment from 55 to 54 fails on each image. For release SHA-256 and SHA-512 rotations, Saniwa checks the full symbolic result against the two linked instructions. The proof covers every source-defined count and accounts for the register mask used by AArch64 RORV. Replacing the count register with the data register makes input (1, 2) disagree for both widths. The two symbolic interpreters and the Mach-O reader generate the statements. Saniwa independently elaborates them and checks every supplied proof term against its own base. Each object's identity binds its goal, final image, canonical Core and source Ofuda. These objects establish part of the package's native witness.
 
 To independently replay an archive from the combined command above, run the following from the repository root. Kamotsu first regenerates and rechecks the source obligations using the adjacent `norito.evidence` directory. Saniwa then checks the native proof terms with a freshly constructed base.
 
 ```sh
-proof=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proof_directory"])' "$work/verified/coverage.json")
+proof=$(jq -er .proof_directory "$work/verified/coverage.json")
 archive="$work/verified/$proof"
 python3 formal/native/saniwa/verify.py replay --kamotsu "$kamotsu" \
   --image "$archive/library.dylib" --core "$archive/norito.core" --ofuda "$archive/norito.ofuda" \
@@ -80,7 +88,7 @@ The release replay accepted all 2,804 source obligations and checked normal retu
 The interprocedural verifier reproduces the release image, checks its source certificate again, and derives its call-site inventory directly from the linked words. It records which argument, loan, loop and failure properties each proof establishes. Local instruction bounds count instructions executed by the named routine. Transitive bounds also count its internal callees. Both use the specified Darwin import contracts.
 
 ```sh
-archive=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proof_directory"])' \
+archive=$(jq -er .proof_directory \
   "$work/release-verified/release.json")
 python3 formal/native/release/composition.py --library "$work/release-verified/$archive" \
   --compiler "$compiler" --kamotsu "$kamotsu" --out "$work/release-composition"
@@ -112,8 +120,85 @@ On signed revision `cf2f34d6`, the linked Darwin library has 153 Core entries an
 
 For the same streaming pin, the seeded CRC theorem also relates the linked reply to Ukehi’s generated `sf_continued` definition for arbitrary initial CRC, prefix, selected bytes and suffix. The source bridge independently replays the generated definitions and the native range proof. The native field-backpatch proof covers 48 input classes and takes at most 236 caller instructions under the Darwin memory contract. The header writer takes at most 142 instructions without padding and 145 with padding, including its linked little-endian word writer. The seven compiled frame fixtures return the expected Unit value, including the two streaming fixtures. The release frame reader’s 35 path predicates cover the admitted inputs and check that the actual call passes the protocol maximum of 67,108,864 bytes. [CRC source bridge](release/streaming_range_contract.py) · [Field progress](release/field_progress.py) · [Frame reader](frame_read.py)
 
-The current pin’s measured executable has 332,220 bytes of instruction text identical to the executable from the earlier proof. The equivalence checker compares file-backed sections, zero-fill layout, loader bindings, the ARM64 code bytes and the Core preflight proposition. It verifies both Darwin signatures. The only file differences it accepts are the UUID, local compiler symbol number spellings and the signature blob. The prior proof of frame contents and termination therefore carries over to all ten input partitions under the same ABI contract. Changing one encoder instruction, one CRC table byte or the padding import invalidates the comparison. [Executable-equivalence checker](release/benchmark_equivalence.py)
+The current pin’s measured executable has 332,220 bytes of instruction text identical to the executable from the earlier proof. The equivalence checker compares file-backed sections, zero-fill layout, loader bindings, the ARM64 code bytes and the Core preflight proposition. It verifies both Darwin signatures. The only file differences it accepts are the UUID, local compiler symbol number spellings and the signature blob. The prior proof of frame contents and termination therefore carries over to all ten input partitions under the same ABI contract. Changing one encoder instruction, one CRC table byte or the padding import invalidates the comparison. [Executable-equivalence checker](release/benchmark_equivalence.sh)
 
+
+The [release launcher](release/benchmark.sh) needs a Kamotsu built from
+this checkout on PATH or supplied with `--kamotsu`. It stages the executable,
+logs and Core files together. The [Makoto driver](release/bench/src/main.mkt)
+binds the independent verifier outputs to those bytes before publishing
+`benchmark.json`. The [encoder checker](release/encoder/src/main.mkt)
+checks the image and Core identities, partition coverage, and the counts
+returned by the independent machine proofs. The [timing verifier](timings/src/main.mkt)
+checks each log against the staged image. Its speedup ranges use decimal
+ratios, so the last figures can differ from older binary64 reports.
+`--record-all` permits measured ties and losses while preserving the
+image, sweep and proof checks.
+
+The [image reader](image/src/main.mkt) checks linked ARM64 Mach-O images
+with classic dyld fixups. It reads up to 256 MiB per input. The index
+reports string ranges and original file offsets so callers can recover
+exact symbol and function bytes. The entry check uses ordered intrinsic
+markers from the Core file and checks the exported table, pointer values,
+function symbols and fixups. The separate layout command only checks the
+executable's headers and mappings. The kvstore verifier uses it with
+chained fixups and checks those fixups separately.
+
+```sh
+formal/native/image/test.sh
+formal/native/image.sh index "$work/rebuild/library.dylib"
+formal/native/image.sh export "$work/rebuild/library.dylib" _makoto_core_entries
+formal/native/image.sh entries "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
+```
+
+The [Core transfer check](release/core_equivalence.sh) allows renumbered
+examples, new examples and new private constants. It checks every existing
+example with its multiplicity, requires identical executable and contract
+tables, and binds both Core files to the same retained function pointers
+in byte-identical libraries. The report hashes the original files. The
+driver uses jq with exact integer literals to sort JSON keys. The linked
+fixture in the test uses Apple Clang on Darwin.
+
+```sh
+formal/native/release/core_equivalence_tests.sh
+formal/native/release/core_equivalence.sh "$reference/library.dylib" "$reference/library.core.json" \
+    "$work/rebuild/library.dylib" "$work/rebuild/library.core.json" "$work/transfer.json"
+```
+
+The [Core checker](core_tables/src/main.mkt) resolves the call tables and
+binds source receipts. The [inventory checker](inventory/src/main.mkt)
+matches evidence to entry names, addresses and machine bytes. It checks
+that every dependency has a grounded proof and follows direct branches
+through compiler helpers to the first Core callees. This pass accepts up to
+4,096 routine starts and 64 MiB each of JSON and machine records. Python
+supplies the Core table and routines from the Mach-O image and preserves
+the original proof metadata. Each checker builds once per process using
+`KAMOTSU` or PATH. Set `KAMOTSU` to a current compiler when
+passing a historical verifier separately. Python still interfaces with
+the Mach-O loader and symbolic executors. Lean checks the machine proofs.
+
+The [diagnostic generator](diagnostics/README.md) checks Core fingerprints,
+diagnostic sites and the linked word ranges for 26 proof windows. It emits
+the candidate Lean source and report rows together. The remaining
+[host audit](faults/verify.py) connects those rows to the certified Core
+spans, checks coverage across all guard families and runs Lean and
+leanchecker. Both proof inventories include the Makoto source, templates
+and reviewed profile.
+
+```sh
+formal/native/timings/test.sh
+formal/native/release/encoder/test.sh
+formal/native/core_tables/test.sh
+formal/native/inventory/test.sh
+formal/native/diagnostics/test.sh
+formal/native/batch_controls/test.sh
+formal/native/portable_goals/test.sh
+formal/native/length_loops/test.sh
+formal/native/tail_goals/test.sh
+formal/native/release/core_equivalence_tests.sh
+formal/native/release/prepared_timings/test.sh
+formal/native/reconciliation/replay/test.sh
+```
 
 The separately linked release benchmark inlines the prefix write. Its native verifier checks all 64-bit input sizes, capacities and alignments, then checks eight success partitions and both rejection paths against the exact timed executable. It follows the actual stores of each compact-prefix byte, all header fields and the final CRC, and verifies the hardware CRC-and-copy helper. Every admitted path returns. Successful encodes execute at most 299 caller instructions and one or two terminating CRC calls. Rejections take at most 110 caller instructions and make no CRC calls. These counts exclude time inside Darwin’s padding call. The build log identifies both the linked image and the benchmark program’s Core. Regenerating the native preflight proposition from that program yields the same proposition as the signed library Core. The optimized benchmark executable has SHA-256 `aa1ac21d6aefc920517bb39c8489666a7c9772abdecb7debb424494e494e6e42`. Its CRC helper has 974 instruction words and nine proved loops. The separately linked library has 984 helper words and nine proved loops. The ordinary signed-source build reproduced every byte of that executable. In the repeat run, median thread CPU speedups across the 44 size-and-text cases were 3.20×–4.54× for 0–63 bytes and 1.48×–3.49× for 64–65,492 bytes. Makoto won all 272 process/case comparisons on both CPU and elapsed time. The preceding run of the same binary won all 272 on CPU and 268 on elapsed time. [Measurement details](../../examples/norito/benchmark/typed.md#release-mode-prevalidated-strings)
 
@@ -123,7 +208,7 @@ python3 examples/norito/benchmark/typed.py --iroha ../iroha --target-slot norito
   --save-binary "$work/release-string-benchmark" --save-core "$work/benchmark.core.json" 2>&1 | tee "$work/release-string.log"
 python3 examples/norito/benchmark/typed.py --run-binary "$work/release-string-benchmark" \
   --prevalidated-sweep short --processes 5 --samples 15 --mib 1 > "$work/short-string.log"
-python3 formal/native/release/benchmark.py --image "$work/release-string-benchmark" \
+formal/native/release/benchmark.sh --image "$work/release-string-benchmark" \
   --core "$core" --benchmark-core "$work/benchmark.core.json" \
   --log "$work/release-string.log" --short-log "$work/short-string.log" \
   --record-all --out "$work/release-string-qualified"
@@ -131,21 +216,23 @@ python3 formal/native/release/benchmark.py --image "$work/release-string-benchma
 
 ## Dynamically loaded compact String encoders
 
-The dynamic-library benchmark exercises a C entry that supplies a 16-byte schema to the same proved Makoto program as the executable. Its linker emits distinct ARM64 bytes. The library checker rebuilds the shared object, resolves the exported address in the Mach-O export trie, loads it through dyld and checks the complete encoder on those bytes. The source replay binds the signed package to the emitted Core. Both emission steps replay the consumer’s 2,838 obligations. A separate receipt compares the timed and proved libraries byte for byte and recomputes the paired measurements from their original CSV files. [Library checker](release/prepared_library.py) · [Measurement binding](release/prepared_library_timings.py) · [Build and timing commands](../../examples/norito/benchmark/typed.md#prepared-string-entry-points-on-darwin-arm64)
+The dynamic-library benchmark exercises a C entry that supplies a 16-byte schema to the same proved Makoto program as the executable. Its linker emits distinct ARM64 bytes. The library checker rebuilds the shared object, resolves the exported address in the Mach-O export trie, loads it through dyld and checks the complete encoder on those bytes. The source replay binds the signed package to the emitted Core. Both emission steps replay the consumer’s 2,838 obligations. A separate receipt compares the timed and proved libraries byte for byte and recomputes the paired measurements from their original CSV files. [Library checker](release/prepared_library.py) · [Measurement binding](release/prepared_timings/src/main.mkt) · [Build and timing commands](../../examples/norito/benchmark/typed.md#prepared-string-entry-points-on-darwin-arm64)
 
 ```sh
-python3 -B formal/native/release/prepared_library_timings.py \
+formal/native/release/prepared_library_timings.sh --kamotsu "$kamotsu" \
   --proof "$proofs/prepared-library.json" --timings "$timings/fixed-prevalidated.json" \
   --out "$proofs/verified-timings.json"
 ```
 
-In this command, `proofs` and `timings` name the output directories from the library checker and fixed-schema timing driver. Speedups are measured properties of the selected host, corpus and call interface. The native proof establishes the returned length, frame bytes, checksum, memory effects and termination throughout its ABI domain.
+In this command, `proofs` and `timings` name the output directories from the library checker and fixed-schema timing driver. The launcher uses `jq` and a current Kamotsu to stage the receipts and build the Makoto reader. It reads both libraries as data. The reader checks every process and pair across 26 cases for each route. It divides each pair of binary64 times before taking the median and preserves ties and losses. Run `KAMOTSU="$kamotsu" formal/native/release/prepared_timings/test.sh` for a disposable fixture and negative controls.
+
+Speedups are measured properties of the selected host, corpus and call interface. The native proof establishes the returned length, frame bytes, checksum, memory effects and termination throughout its ABI domain.
 
 ## Optimized release qualification
 
 For signed Norito `00df9543`, SHA-2 `cd075577` and SIMD UTF-8 `09845600`, the independent source verifier accepted all 2,804 obligations and reproduced canonical Core `f578fa16…ba6c79b`. The emitting compiler's ordered goal IDs, propositions, classes, source locations, dependencies, definitions and empty assumption ledger match the source certificate.
 
-The instruction image shared by the loadable ARM64 library and the archived pre-UUID build has 11,288 instructions. On their stated ABI domains, all 153 Core entries and three generated routines have entry progress and normal-return/effect checks. The call-site proofs cover all 195 internal transfers, 60 direct imports and two Darwin stack probes. Saniwa independently replays a source-bound object for each of the 33 protected routines. The objects check the actual process-guard and spill loads, compare operands, both conditional branch destinations and the call target on failure. Changing a comparison to test the same register twice, inverting its condition or redirecting the fatal call invalidates the proposition. [Native entry and effect checker](release/normal_effects.py) · [Portable guard propositions](saniwa/guard_goals.py)
+The instruction image shared by the loadable ARM64 library and the archived pre-UUID build has 11,288 instructions. On their stated ABI domains, all 153 Core entries and three generated routines have entry progress and normal-return/effect checks. The call-site proofs cover all 195 internal transfers, 60 direct imports and two Darwin stack probes. Saniwa independently replays a source-bound object for each of the 33 protected routines. The objects check the actual process-guard and spill loads, compare operands, both conditional branch destinations and the call target on failure. Changing a comparison to test the same register twice, inverting its condition or redirecting the fatal call invalidates the proposition. [Native entry and effect checker](release/normal_effects.py) · [Portable guard propositions](portable_goals/src/main.mkt)
 
 The signed byte-slice string proofs use the public UTF-8 validator for the same linked image. The span writer checker follows every prefix width, the actual Darwin `memcpy` call and both return registers. Under mapped, disjoint slice loans and a returning `memcpy`, it checks the source postcondition and every caller-visible byte. The string checker connects that helper, the prefix reader and the validator to the signed success and rejection clauses for `payload::read_string` and `payload::write_string`. It checks all 24 bytes of the reader result. Four fixed-width bounds comparisons exclude 24 modulo-index fallback instructions in `payload::get_prefix` for all 64-bit cursors. The receipt records those branch offsets and excluded words. [Span writer checker](release/span_writer_result.py) · [String result checker](release/string_results.py)
 
@@ -154,7 +241,7 @@ The field and byte checks cover the private span reader and the four public fiel
 ```sh
 signed=target/norito-native/source-migration-candidate/signed-source
 frames="$signed/frame-contracts-all-public"
-archive=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proof_directory"])' "$frames/frame-contracts.json")
+archive=$(jq -er .proof_directory "$frames/frame-contracts.json")
 inputs="$frames/$archive/inputs"
 python3 -B formal/native/release/utf8_result.py "$inputs" "$signed/utf8-module-qualified"
 validator="$signed/utf8-module-qualified/utf8-result.json"
@@ -169,7 +256,7 @@ python3 -B formal/native/release/tagged_results.py "$validator" "$span" "$string
 python3 -B formal/native/release/encoder_string_result.py "$validator" "$span" "$strings" "$signed/encoder-string-module-qualified"
 ```
 
-The owned `Text` entry loads its length from the eight bytes at object offset 65,536. Its proof checks the signed result for every stored length, including out-of-range values, and all caller-visible output bytes for disjoint nonwrapping buffers. The stateful encoder's linked call then checks when the cursor advances, when failure suppresses writes and when compact layout sets the marker. The prevalidated benchmark links its own specialized encoder and has a separate image proof. [Owned Text](release/text_writer_result.py) · [Stateful encoder](release/encoder_text_result.lean.inc) · [Timed executable](release/benchmark_equivalence.py)
+The owned `Text` entry loads its length from the eight bytes at object offset 65,536. Its proof checks the signed result for every stored length, including out-of-range values, and all caller-visible output bytes for disjoint nonwrapping buffers. The stateful encoder's linked call then checks when the cursor advances, when failure suppresses writes and when compact layout sets the marker. The prevalidated benchmark links its own specialized encoder and has a separate image proof. [Owned Text](release/text_writer_result.py) · [Stateful encoder](release/encoder_text_result.lean.inc) · [Timed executable](release/benchmark_equivalence.sh)
 
 ```sh
 python3 -B formal/native/release/text_writer_result.py "$validator" "$signed/owned-text-module-qualified"
@@ -196,7 +283,7 @@ python3 -B formal/native/saniwa/span_concrete.py "$signed/portable-span-transfer
 
 To replay saved objects in a fresh verifier base, add `--evidence PATH` to `span_concrete.py`. Use the `evidence/` directory in the proof directory named by `span-concrete.json`.
 
-The public Core entry returns the cursor from `Some` or zero from `None`. The proof follows that return through all three library calls for every alignment, stored length and mapped, disjoint, nonwrapping output capacity. Its admission condition uses the signed payload offset and compact length. A refusal returns zero and preserves the entire original caller heap. On success the proof checks the returned frame size and all output bytes using the original schema, the base-128 length prefix and the original owned text. The linked CRC proof constructs a normal execution for every admitted payload and proves the value of every return from the decoded scalar and vector paths. The assignment-to-frame theorem carries the successful assignment heap and Text pointer into this encoder. Its expected bytes use the caller’s original validated input slice and schema. The sealed executable used for timing has its own proof over ten input partitions. [Public return and refusal](release/prepared_seal.py) · [Complete frame and hardware CRC](release/prepared_crc_machine.py) · [Timing executable](release/benchmark_equivalence.py)
+The public Core entry returns the cursor from `Some` or zero from `None`. The proof follows that return through all three library calls for every alignment, stored length and mapped, disjoint, nonwrapping output capacity. Its admission condition uses the signed payload offset and compact length. A refusal returns zero and preserves the entire original caller heap. On success the proof checks the returned frame size and all output bytes using the original schema, the base-128 length prefix and the original owned text. The linked CRC proof constructs a normal execution for every admitted payload and proves the value of every return from the decoded scalar and vector paths. The assignment-to-frame theorem carries the successful assignment heap and Text pointer into this encoder. Its expected bytes use the caller’s original validated input slice and schema. The sealed executable used for timing has its own proof over ten input partitions. [Public return and refusal](release/prepared_seal.py) · [Complete frame and hardware CRC](release/prepared_crc_machine.py) · [Timing executable](release/benchmark_equivalence.sh)
 
 ```sh
 prepared="$signed/prepared-entry-module-qualified/prepared-seal.json"
@@ -217,15 +304,15 @@ frame_imports="$signed/frame-success-entry-qualified/frame-success-imports.json"
 prepared_frame="$signed/prepared-frame-total-qualified/prepared-frame.json"
 assignment="$signed/prepared-assign-qualified/prepared-assign.json"
 image="$inputs/image"
-python3 -B formal/native/release/crc_read_schedule.py "$image" "$frame_imports" "$signed/crc-read-schedule-qualified"
+sh formal/native/release/crc_read_schedule.sh "$image" "$frame_imports" "$signed/crc-read-schedule-qualified"
 schedule="$signed/crc-read-schedule-qualified/crc-read-schedule.json"
-python3 -B formal/native/release/crc_read_lane_tail.py "$image" "$frame_imports" "$schedule" "$signed/crc-read-lane-tail-qualified"
+sh formal/native/release/crc_read_lane_tail.sh "$image" "$frame_imports" "$schedule" "$signed/crc-read-lane-tail-qualified"
 lane="$signed/crc-read-lane-tail-qualified/crc-read-lane-tail.json"
 python3 -B formal/native/release/crc_read_entry.py "$image" "$frame_imports" "$schedule" "$lane" "$signed/crc-read-entry-qualified"
 entry="$signed/crc-read-entry-qualified/crc-read-entry.json"
-python3 -B formal/native/release/crc_read_wide.py "$image" "$frame_imports" "$lane" "$signed/crc-read-wide-qualified"
+sh formal/native/release/crc_read_wide.sh "$image" "$frame_imports" "$lane" "$signed/crc-read-wide-qualified"
 wide="$signed/crc-read-wide-qualified/crc-read-wide.json"
-python3 -B formal/native/release/crc_read_suffix.py "$image" "$frame_imports" "$lane" "$entry" "$signed/crc-read-suffix-qualified"
+sh formal/native/release/crc_read_suffix.sh "$image" "$frame_imports" "$lane" "$entry" "$signed/crc-read-suffix-qualified"
 suffix="$signed/crc-read-suffix-qualified/crc-read-suffix.json"
 python3 -B formal/native/release/prepared_crc_call.py "$inputs" "$prepared_frame" "$frame_imports" "$signed/prepared-crc-call-qualified"
 caller="$signed/prepared-crc-call-qualified/prepared-crc-call.json"
@@ -248,7 +335,7 @@ The reader's `OpenPhysical.returned` theorem covers all 35 paths through `frame:
 
 ```sh
 aggregate="$signed/release-uuid-portable-85"
-generation=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proof_directory"])' "$aggregate/release.json")
+generation=$(jq -er .proof_directory "$aggregate/release.json")
 loadable="$aggregate/library.dylib"
 artifact="$aggregate/$generation/source/norito.core"
 ofuda="$aggregate/$generation/source/norito.ofuda"
@@ -257,7 +344,7 @@ python3 -B formal/native/release/frame_open_physical.py "$frames/frame-contracts
   "$signed/loadable-prepared-crc-25b4ccf4/prepared-crc-machine.json" "$loadable" "$work/open-frame"
 python3 -B formal/native/saniwa/crc_read_a2.py --image "$loadable" --core "$artifact" --ofuda "$ofuda" \
   --proof "$signed/loadable-input-crc-25b4ccf4/prepared-crc-machine.json" --out "$work/crc-a2"
-crcgen=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proof_directory"])' "$work/crc-a2/crc-read-a2.json")
+crcgen=$(jq -er .proof_directory "$work/crc-a2/crc-read-a2.json")
 python3 -B formal/native/saniwa/crc_read_a2.py --image "$loadable" --core "$artifact" --ofuda "$ofuda" \
   --proof "$signed/loadable-input-crc-25b4ccf4/prepared-crc-machine.json" --out "$work/crc-replayed" \
   --evidence "$work/crc-a2/$crcgen/evidence"
@@ -267,7 +354,7 @@ python3 -B formal/native/saniwa/verify.py replay --crc-step --image "$loadable" 
   --core "$artifact" --ofuda "$ofuda" --evidence "$work/crc-byte.a2.json" --package "$package" --kamotsu "$kamotsu"
 ```
 
-The portable tail-call proofs independently translate the Core argument and the linked AArch64 instructions for `frame::inspect_header`, `literal::checksum`, `payload::read_length` and `payload::read_count`. Each object covers the argument registers, destination PC, stack pointer and unchanged memory up to the callee entry. Six instruction changes and one source change have kernel-checked counterexamples. The translator also rejects stack-passed arguments and unsupported layouts. [Tail translation](saniwa/tail_goals.py) · [Controls](saniwa/tail_mutations.py)
+The portable tail-call proofs independently translate the Core argument and the linked AArch64 instructions for `frame::inspect_header`, `literal::checksum`, `payload::read_length` and `payload::read_count`. Each object covers the argument registers, destination PC, stack pointer and unchanged memory up to the callee entry. Six instruction changes and one source change have kernel-checked counterexamples. The translator also rejects stack-passed arguments and unsupported layouts. [Tail translation](saniwa/tail_goals.sh) · [Controls](saniwa/counterexamples/README.md)
 
 For the saved return-address bytes, use the linked release library, its emitted Core and the same image's stack-guard proofs. The footprint report records the source-bound release, byte counts, instruction addresses, per-family proof digests and any outstanding sites. The receipt distinguishes live stores from instructions unreachable under the source layout or ABI. [Package checker](release/link_slot_memory_package.py) · [Physical stores](release/store_effects.lean.inc)
 
@@ -288,24 +375,30 @@ The return-address checks cover 274 returns, 189 internal calls and six tail cal
 python3 formal/native/saniwa/verify.py replay --guards --package "$package" --kamotsu "$kamotsu" \
   --image "$image" --core "$package/target/release/norito" --ofuda "$package/target/release/norito.ofuda" \
   --evidence "$work/guards.a2.json"
-python3 formal/native/saniwa/guard_mutations.py "$image" "$core" "$work/guard-controls"
+python3 formal/native/saniwa/verify.py --controls guards "$image" "$core" "$work/guard-controls"
 ```
 
-The width and alignment bundle compares the complete native returns of `payload::varint_width`, `payload::length_size`, `payload::prefix_width` and `frame::payload_start` with signed Core on their ABI domains. It covers every 64-bit length and alignment. An induction proves that the native XOR comparison recognizes exactly the nonzero powers of two tested by the source alignment guard. The separate loop bundle decodes the two shifts, increment and conditional branch at every optimized occurrence across 13 release routines. Each proof determines the next PC and every general-purpose register and proves termination of repeated backedges. Ten physical instruction mutations have kernel-checked counterexamples, including redirecting the loop, changing fixed-layout widths and replacing the alignment XOR with OR. [Whole-entry propositions](saniwa/width_goals.py) · [Loop propositions](saniwa/length_loop.py) · [Mutation checker](saniwa/width_mutations.py)
+The width and alignment bundle compares the complete native returns of `payload::varint_width`, `payload::length_size`, `payload::prefix_width` and `frame::payload_start` with signed Core on their ABI domains. It covers every 64-bit length and alignment. An induction proves that the native XOR comparison recognizes exactly the nonzero powers of two tested by the source alignment guard. The separate loop bundle decodes the two shifts, increment and conditional branch at every optimized occurrence across 13 release routines. Each proof determines the next PC and every general-purpose register and proves termination of repeated backedges. Ten physical instruction mutations have kernel-checked counterexamples, including redirecting the loop, changing fixed-layout widths and replacing the alignment XOR with OR. [Whole-entry propositions](portable_goals/src/main.mkt) · [Loop propositions](saniwa/length_loop.sh) · [Mutation checker](saniwa/counterexamples/README.md)
 
 
-The padding bundle verifies the caller-visible byte effects of `clear_tail` and `write_length` in both `sha2` and `sha512`. It covers all 60 linked instructions, arbitrary initial block bytes, every length-word value and all 65 or 129 permitted start positions. The length writers must store the source-selected big-endian bytes and leave every other caller byte intact. The zero-tail proofs check both branch destinations, the private stack save and reload, the actual Darwin `bzero` import, and its exact destination and count under the valid block-loan and isolated-stack assumptions. Six altered binaries change an observed caller byte. Two more invalidate the import or return target. [Padding propositions](saniwa/padding_goals.py) · [Padding counterexamples](saniwa/padding_mutations.py)
+The padding bundle verifies the caller-visible byte effects of `clear_tail` and `write_length` in both `sha2` and `sha512`. It covers all 60 linked instructions, arbitrary initial block bytes, every length-word value and all 65 or 129 permitted start positions. The length writers must store the source-selected big-endian bytes and leave every other caller byte intact. The zero-tail proofs check both branch destinations, the private stack save and reload, the actual Darwin `bzero` import, and its exact destination and count under the valid block-loan and isolated-stack assumptions. Six altered binaries change an observed caller byte. Two more invalidate the import or return target. [Padding propositions](padding_goals/src/main.mkt) · [Padding counterexamples](saniwa/counterexamples/README.md)
 
 ```sh
 for family in widths loops padding tails; do
   python3 formal/native/saniwa/verify.py replay "--$family" --package "$package" --kamotsu "$kamotsu" \
     --image "$image" --core "$core" --ofuda "$ofuda" --evidence "$work/$family.a2.json"
 done
-python3 formal/native/saniwa/width_mutations.py "$image" "$core" "$work/width-controls"
-python3 formal/native/saniwa/padding_mutations.py "$image" "$core" "$work/padding-controls"
+python3 formal/native/saniwa/verify.py --controls widths "$image" "$core" "$work/width-controls"
+python3 formal/native/saniwa/verify.py --controls padding "$image" "$core" "$work/padding-controls"
 ```
 
 ## Negative controls
+
+The [Saniwa control generator](saniwa/counterexamples/README.md) covers
+the guard, entry, width, tail, padding and streaming CRC refutations. Its
+shared host runs the independent interpreters and Lean. The [Unit generator](unit_proofs/README.md)
+checks the entry and leaf observations before kernel replay. Run
+`formal/native/unit_proofs/test.sh` for the focused controls.
 
 The controls change linked code or metadata and require the appropriate checker to reject the change. They operate on temporary copies. The following exercise the library image and the timed encoder.
 
@@ -318,7 +411,7 @@ python3 formal/native/sha_mutations.py "$work/rebuild/library.dylib" "$work/rebu
 python3 formal/native/package_closed_mutations.py "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 python3 formal/native/faults/mutations.py --image "$archive/library.dylib" \
   --core "$archive/norito.core" --ofuda "$archive/norito.ofuda"
-composition_archive=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proof_directory"])' \
+composition_archive=$(jq -er .proof_directory \
   "$work/release-composition/composition.json")
 python3 formal/native/release/composition_mutations.py "$work/release-composition/$composition_archive"
 python3 formal/native/rup_tests.py

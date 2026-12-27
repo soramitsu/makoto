@@ -53,4 +53,32 @@ check affine '3,3,3\n1,1,1,0,0,2,0,0,3,0\n1,0,0,0,1,1,0,0,0,0\n1,0,0,0,0,0,0,1,1
 check affine-feasible '3,3,3\n1,0,0,0,0,2,0,0,3,0\n1,0,0,0,1,1,0,0,0,0\n1,0,0,0,0,0,0,1,1,0\n2,1\n1,1\n0,1\n'
 # Refuse a nonconstant coefficient outside the bounded proposal workspace.
 check unsupported '2,2,2\n1,1,1,0,0,2147483648,0\n1,0,0,0,1,1,0\n0,1\n1,1\n'
+# Opposing 16-by-16 products exceed the 256 live rows available to
+# ordinary elimination. Equal projections may share one derivation.
+# A tighter row must survive the first projection.
+dense() {
+    printf '3,4,48\n'
+    printf '1,1,%s,0,0,1,0,0,1,0\n' "$1"
+    printf '1,0,0,0,0,1,0,0,1,0\n'
+    printf '1,0,0,0,1,1,0,0,0,0\n'
+    printf '1,0,0,0,0,0,0,1,1,0\n'
+    i=0
+    while [ "$i" -lt 16 ]; do
+        printf '3,1\n2,1\n'
+        if [ "$i" = 0 ]; then printf '0,1\n'; else printf '1,1\n'; fi
+        i=$((i + 1))
+    done
+}
+dense 1 > "$tmp/graph"
+cat "$tmp/header" "$tmp/graph" > "$tmp/input"
+"$prove" < "$tmp/input" > "$tmp/evidence"
+{ cat "$tmp/header" "$tmp/evidence"; printf '\n'; cat "$tmp/graph"; } > "$tmp/packet"
+"$direct" < "$tmp/packet"
+dense 0 > "$tmp/graph"
+{ cat "$tmp/header" "$tmp/evidence"; printf '\n'; cat "$tmp/graph"; } > "$tmp/packet"
+if "$direct" < "$tmp/packet" 2>/dev/null; then exit 1; fi
+cat "$tmp/header" "$tmp/graph" > "$tmp/input"
+status=0
+"$prove" < "$tmp/input" > "$tmp/evidence" 2> "$tmp/diag" || status=$?
+[ "$status" = 1 ] && [ ! -s "$tmp/evidence" ] || exit 1
 echo 'Direct proof search, independent serialized replay and open goal checks passed'

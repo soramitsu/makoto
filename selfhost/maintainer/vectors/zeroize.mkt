@@ -1,0 +1,55 @@
+// Reproduce the argument and line protocol of zeroize/conformance/rust.
+// Size is bounded by the largest fixed array supported by the bootstrap.
+fn size(text: &[u8]) -> usize {
+    if text.len() == 0 { return 65534; }
+    let mut i: usize = 0;
+    let mut n: usize = 0;
+    while i < text.len()
+        invariant n <= 65533
+        decreases text.len() - i
+    {
+        if text[i] < 48 || text[i] > 57 { return 65534; }
+        n = 10 * n + (text[i] - 48) as usize;
+        if n > 65533 { return 65534; }
+        i += 1;
+    }
+    n
+}
+
+fn guarded(n: usize) uses io {
+    assert n <= 65533;
+    let mut data = [237u8; 65535];
+    data[0] = 21;
+    data[n + 1] = 34;
+    let status: i64 = zeroize::bytes(&mut data[1..n + 1]);
+    assert status == 0;
+    assert data[0] == 21 && data[n + 1] == 34;
+    print_uint(n as u64);
+    println();
+    let mut i: usize = 0;
+    while i < n + 2
+        decreases n + 2 - i
+    {
+        if i > 0 && i <= n { assert data[i] == 0; }
+        print_uint(data[i] as u64);
+        println();
+        i += 1;
+    }
+}
+
+fn main() -> u8 uses env, io {
+    let mut arg: [u8; 64] = [0; 64];
+    let mut i: usize = 1;
+    while i <= 2147483647
+        decreases 2147483648 - i
+    {
+        let count: i64 = os_arg(i, &mut arg);
+        if count == -2 { return 0; }
+        if count <= 0 || count > 64 { return 1; }
+        let n: usize = size(&arg[0..count as usize]);
+        if n > 65533 { return 1; }
+        guarded(n);
+        i += 1;
+    }
+    1
+}

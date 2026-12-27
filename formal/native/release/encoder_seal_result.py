@@ -14,10 +14,10 @@ sys.path.insert(0, str(HERE.parent))
 from flow import PIN, words
 from macho import Image, require
 from norito import digest, sha, write_json
-from release import frame_primitives, header_writer_callers, seal_source
+from release import frame_primitives, header_writer_callers
 from release.acyclic_progress import compile_module
 from release.module_identity import objects, stale_archive_control
-from release.composition_source import bind_source
+from release.composition_source import bind_source, signed_clauses
 from release.header_writer import sat_module
 
 
@@ -73,7 +73,7 @@ def run(inputs, out):
     module, projected, _, _ = header_writer_callers.native(image,core,'seal_frame')
     sat = sat_module(callee,module,projected,paths)
     compile('SealDispatch',dispatcher(entry,child[0]))
-    post = seal_source.clauses(core,fid)
+    post = signed_clauses(core, 'seal', fid)
     compile('EncoderSealResult',(HERE/'encoder_seal_result.lean.inc').read_text().replace('SIGNED_POST',post))
 
     changed, child_pc = changed_callee(image,child)
@@ -87,7 +87,7 @@ def run(inputs, out):
     require(floor=={'Int':'40'},'unexpected signed minimum frame size')
     floor['Int']='41'
     tests = [prefix,'end ChangedFrameSeal','namespace Norito.Release.SealControls',
-             seal_source.clauses(bad,fid),
+             signed_clauses(bad, 'seal', fid),
              'open SealDispatch EncoderSealResult',
              'theorem wrongNoneCursor : SealWriterRefusal.returned 100 16 45 3 0 = 0 ∧',
              '    ChangedFrameSeal.returned 100 16 45 3 0 = 1 := by decide +kernel',

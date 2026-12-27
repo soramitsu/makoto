@@ -76,6 +76,7 @@ pub(in crate::recipe) fn allowed_external(name: &[u8]) -> bool {
             | b"mk_os_file_stat"
             | b"mk_os_path_stat"
             | b"mk_os_steady_ms"
+            | b"mk_os_steady_ns"
             | b"mk_os_unix_seconds"
             | b"mk_os_unix_ms"
             | b"mk_os_sleep_ms"

@@ -1,0 +1,678 @@
+// Check the archived CSV and transcript without executing the measured image.
+use std::binary64::add;
+use std::binary64::div;
+use std::binary64::from_u64;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::sha256::hex;
+
+const ONE: u64 = 0x3ff0000000000000;
+const ROWS: u64 = 1000000;
+
+fn draw(state: &mut [u64; 1]) -> u64 {
+    let mut x = state[0];
+    x = x ^ (x >> 12);
+    x = x ^ (x <<% 25);
+    x = x ^ (x >> 27);
+    state[0] = x;
+    x *% 0x2545F4914F6CDD1D
+}
+
+// Reconstruct each row from the original xorshift64* stream. A discounted
+// maintenance receipt consumes one extra draw even if the discount is zero.
+fn totals() -> [u64; 7] {
+    let mut state = [0x0123456789abcdefu64];
+    let amounts = [100u64, 200, 300, 500, 1000];
+    let mut out = [0u64; 7];
+    for i in 0usize..1000000usize {
+        let category = draw(&mut state);
+        if category % 5 == 0 {
+            let pick = draw(&mut state);
+            let amount = amounts[(pick % 5) as usize];
+            let discount = draw(&mut state);
+            if amount == 0 || amount > 1000 || out[0] >= ROWS || out[1] > ROWS * 1000
+                || out[2] > ROWS * 1000 {
+                return [0u64; 7];
+            }
+            out[0] += 1;
+            out[1] += amount;
+            if discount % 10 == 0 {
+                let value = draw(&mut state);
+                let paid = value % amount;
+                if paid > 1000 || out[2] > u64::MAX - paid {
+                    return [0u64; 7];
+                }
+                out[2] += paid;
+            } else {
+                out[2] += amount;
+            }
+        } else {
+            let value = draw(&mut state);
+            let count = 1 + value % 3;
+            let fee = draw(&mut state);
+            if out[4] >= ROWS || out[5] > ROWS * 3 || out[6] > ROWS * 30 {
+                return [0u64; 7];
+            }
+            out[4] += 1;
+            out[5] += count;
+            if fee % 3 != 0 {
+                out[6] += count * 10;
+            }
+        }
+    }
+    if out[1] < out[2] {
+        return [0u64; 7];
+    }
+    out[3] = out[1] - out[2];
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && find(&a, &b, 0) == 0
+}
+
+fn error(message: &[u8]) -> bool
+    uses io
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn integer(data: &[u8], start: usize, stop: usize) -> u64 {
+    if start >= stop || stop > data.len() || (stop - start > 1 && data[start] == 48) {
+        return u64::MAX;
+    }
+    match parse_u64(&data[start..stop]) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+fn trial(line: &[u8], i: usize, cpu: bool, times: &mut Vec<u64>) -> bool
+    uses alloc, io
+{
+    let mut starts = [0usize; 9];
+    let mut stops = [0usize; 9];
+    let mut col = 0usize;
+    for j in 0usize..line.len()
+        invariant col < 9
+    {
+        if line[j] == 44 {
+            if col == 8 {
+                return error(b"trial column count");
+            }
+            stops[col] = j;
+            col += 1;
+            starts[col] = j + 1;
+        }
+    }
+    stops[col] = line.len();
+    if (cpu && col != 8) || (!cpu && col != 5) {
+        return error(b"trial column count");
+    }
+    let order = b"MCRCRMRMCMRCRCMCMR";
+    let offset = (i % 6) * 3;
+    if i == usize::MAX || integer(&line, 0, stops[0]) != (i + 1) as u64
+        || starts[1] >= stops[1] || stops[1] > line.len()
+        || !same(&line[starts[1]..stops[1]], &order[offset..offset + 3])
+        || integer(&line, starts[2], stops[2]) != ROWS {
+        return error(b"trial number, execution order or receipt count");
+    }
+    let mut row = [0u64; 6];
+    for j in 3usize..col + 1 {
+        let ns = integer(&line, starts[j], stops[j]);
+        if ns == 0 || ns >= 9007199254740992 {
+            return error(b"invalid nanoseconds");
+        }
+        row[j - 3] = from_u64(ns);
+    }
+    let room = vec_try_reserve(&mut times, 6);
+    if !room {
+        return false;
+    }
+    vec_extend_from_slice(&mut times, &row);
+    true
+}
+
+fn trials(data: &[u8], samples: usize, cpu: bool, times: &mut Vec<u64>) -> bool
+    uses alloc, io
+{
+    let stop = find(&data, b"\n", 0);
+    if stop == data.len() {
+        return error(b"sample count or final newline");
+    }
+    let header = b"trial,order,receipts,makoto_ns,rust_columns_ns,rust_receipts_ns";
+    if stop < header.len() || !same(&data[0..header.len()], &header) {
+        return error(b"trials.csv clock columns");
+    }
+    let extra = b",makoto_cpu_ns,rust_columns_cpu_ns,rust_receipts_cpu_ns";
+    if (!cpu && stop != header.len()) || (cpu && !same(&data[header.len()..stop], &extra)) {
+        return error(b"trials.csv clock columns");
+    }
+    let mut start = stop + 1;
+    for i in 0usize..samples
+        invariant start <= data.len()
+    {
+        let newline = find(&data, b"\n", start);
+        if newline >= data.len() || newline < start {
+            return error(b"sample count or final newline");
+        }
+        let ok = trial(&data[start..newline], i, cpu, &mut times);
+        if !ok {
+            return false;
+        }
+        start = newline + 1;
+    }
+    if start != data.len() {
+        return error(b"sample count or final newline");
+    }
+    true
+}
+
+// All durations and speedups are positive finite binary64 numbers. Their
+// unsigned bit patterns sort in numerical order. Form each quotient before
+// comparing, including the two middle observations in balanced cycles.
+fn quotient(a: u64, b: u64) -> u64 {
+    match div(a, b) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn median(values: &mut [u64]) -> u64 {
+    if values.len() < 2 || values.len() % 2 != 0 {
+        return 0;
+    }
+    for i in 1usize..values.len() {
+        let mut j = i;
+        while j > 0
+            invariant j <= i
+            decreases j
+        {
+            if values[j] >= values[j - 1] {
+                break;
+            }
+            slice_swap(&mut values, j, j - 1);
+            j -= 1;
+        }
+    }
+    let mid = values.len() / 2;
+    if mid == 0 || mid >= values.len() {
+        return 0;
+    }
+    match add(values[mid - 1], values[mid]) {
+        Some(sum) => quotient(sum, from_u64(2)),
+        None => 0,
+    }
+}
+
+struct Stats {
+    center: u64,
+    low: u64,
+    high: u64,
+    wins: usize,
+    cycles: usize,
+}
+
+fn summarize(times: &[u64], offset: usize, metric: usize) -> Stats
+    uses alloc
+{
+    let invalid = Stats { center: 0, low: 0, high: 0, wins: 0, cycles: 0 };
+    let mut values: Vec<u64> = vec_new();
+    let mut wins = 0usize;
+    let mut cycles = 0usize;
+    let mut cycle = [0u64; 6];
+    let mut i = offset;
+    while i < times.len()
+        invariant wins <= i && cycles <= i
+        decreases times.len() - i
+    {
+        if metric > 4 || times.len() - i < 3 {
+            return invalid;
+        }
+        let mut v = 0u64;
+        if metric < 3 {
+            v = times[i + metric];
+        } else {
+            v = quotient(times[i + (metric - 2)], times[i]);
+            if v > ONE {
+                wins += 1;
+            }
+            let j = (i / 6) % 6;
+            cycle[j] = v;
+            if j == 5 {
+                let m = median(&mut cycle);
+                if m == 0 {
+                    return invalid;
+                }
+                if m > ONE {
+                    cycles += 1;
+                }
+            }
+        }
+        let room = vec_try_reserve(&mut values, 1);
+        if !room || v == 0 {
+            return invalid;
+        }
+        vec_push(&mut values, v);
+        if times.len() - i <= 6 {
+            break;
+        }
+        i += 6;
+    }
+    let center = median(&mut values);
+    if center == 0 || values.len() == 0 {
+        return invalid;
+    }
+    if metric >= 3 {
+        return Stats { center: center, low: 0, high: 0, wins: wins, cycles: cycles };
+    }
+    let rows = from_u64(ROWS);
+    Stats { center: quotient(center, rows), low: quotient(values[0], rows),
+        high: quotient(values[values.len() - 1], rows), wins: 0, cycles: 0 }
+}
+
+struct Writer {
+    bytes: Vec<u8>,
+    ok: bool,
+}
+
+fn put(out: &mut Writer, text: &[u8])
+    uses alloc
+{
+    let ok = append(&mut out.bytes, &text);
+    if !ok {
+        out.ok = false;
+    }
+}
+
+fn count(out: &mut Writer, n: u64)
+    uses alloc
+{
+    let ok = append_decimal(&mut out.bytes, n);
+    if !ok {
+        out.ok = false;
+    }
+}
+
+// Inputs range from just above 2^-53 through 2^53. Convert the exact
+// significand over a power of two. Round displayed decimals to nearest,
+// ties to even. Use 36 fractional places for JSON round trips.
+fn decimal(out: &mut Writer, bits: u64, places: usize)
+    uses alloc
+{
+    let exponent = bits >> 52;
+    if exponent < 970 || exponent > 1076 || (places != 3 && places != 6 && places != 36) {
+        out.ok = false;
+        return;
+    }
+    let mut top = ((bits & 0xfffffffffffff) + 0x10000000000000) as u128;
+    let mut bottom = 1u128;
+    if exponent > 1075 {
+        top *= 2;
+    } else {
+        bottom = 1u128 <<% ((1075 - exponent) as u32);
+    }
+    if bottom == 0 || bottom > u128::MAX / 10 {
+        out.ok = false;
+        return;
+    }
+    if places != 36 {
+        let scale = if places == 3 { 1000u128 } else { 1000000u128 };
+        if top > 18014398509481984 {
+            out.ok = false;
+            return;
+        }
+        let scaled = top * scale;
+        let mut q = scaled / bottom;
+        let rem = scaled % bottom;
+        if rem > bottom || q == u128::MAX {
+            out.ok = false;
+            return;
+        }
+        if rem > bottom - rem || (rem == bottom - rem && q % 2 == 1) {
+            q += 1;
+        }
+        top = q;
+        bottom = scale;
+    }
+    if bottom == 0 || top / bottom > u64::MAX as u128 {
+        out.ok = false;
+        return;
+    }
+    count(&mut out, (top / bottom) as u64);
+    put(&mut out, b".");
+    let mut fraction = top % bottom;
+    let mut digits = [0u8; 36];
+    for i in 0usize..places {
+        if fraction > u128::MAX / 10 {
+            out.ok = false;
+            return;
+        }
+        fraction *= 10;
+        let digit = fraction / bottom;
+        if digit > 9 {
+            out.ok = false;
+            return;
+        }
+        digits[i] = 48 + (digit as u8);
+        fraction = fraction % bottom;
+    }
+    let mut stop = places;
+    if places == 36 {
+        while stop > 1 && digits[stop - 1] == 48
+            invariant stop <= 36
+            decreases stop
+        {
+            stop -= 1;
+        }
+    }
+    put(&mut out, &digits[0..stop]);
+}
+
+fn arm_name(log: &mut Writer, arm: usize)
+    uses alloc
+{
+    if arm == 0 {
+        put(&mut log, b"Makoto");
+    } else if arm == 1 {
+        put(&mut log, b"Rust columns");
+    } else {
+        put(&mut log, b"Rust receipts");
+    }
+}
+
+fn transcript(log: &mut Writer, times: &[u64], cpu: bool)
+    uses alloc
+{
+    let offset = if cpu { 3usize } else { 0usize };
+    let samples = (times.len() / 6) as u64;
+    if cpu {
+        put(&mut log, b"Thread CPU time (diagnostic only)\n");
+    }
+    for arm in 0usize..3usize {
+        let stats = summarize(&times, offset, arm);
+        arm_name(&mut log, arm);
+        put(&mut log, b": median ");
+        decimal(&mut log, stats.center, 3);
+        if cpu {
+            put(&mut log, b" thread CPU ns/receipt\n");
+        } else {
+            put(&mut log, b" wall ns/receipt\n");
+        }
+    }
+    for arm in 1usize..3usize {
+        let stats = summarize(&times, offset, arm + 2);
+        put(&mut log, b"Makoto vs ");
+        arm_name(&mut log, arm);
+        put(&mut log, b": median paired speedup ");
+        decimal(&mut log, stats.center, 6);
+        put(&mut log, b"x, faster ");
+        count(&mut log, stats.wins as u64);
+        put(&mut log, b"/");
+        count(&mut log, samples);
+        put(&mut log, b"\n  median above 1.0 in ");
+        count(&mut log, stats.cycles as u64);
+        put(&mut log, b"/");
+        count(&mut log, samples / 6);
+        put(&mut log, b" balanced cycles\n");
+    }
+}
+
+fn summary(json: &mut Writer, times: &[u64], offset: usize) -> bool
+    uses alloc
+{
+    let mut faster = false;
+    for arm in 0usize..3usize {
+        let stats = summarize(&times, offset, arm);
+        if arm == 0 {
+            put(&mut json, b"{\"makoto\":{");
+        } else if arm == 1 {
+            put(&mut json, b",\"rust_columns\":{");
+        } else {
+            put(&mut json, b",\"rust_receipts\":{");
+        }
+        put(&mut json, b"\"median_ns_per_receipt\":");
+        decimal(&mut json, stats.center, 36);
+        put(&mut json, b",\"min_ns_per_receipt\":");
+        decimal(&mut json, stats.low, 36);
+        put(&mut json, b",\"max_ns_per_receipt\":");
+        decimal(&mut json, stats.high, 36);
+        if arm > 0 {
+            let ratio = summarize(&times, offset, arm + 2);
+            put(&mut json, b",\"median_paired_speedup\":");
+            decimal(&mut json, ratio.center, 36);
+            put(&mut json, b",\"wins\":");
+            count(&mut json, ratio.wins as u64);
+            put(&mut json, b",\"cycles_won\":");
+            count(&mut json, ratio.cycles as u64);
+            if arm == 1 {
+                faster = ratio.center > ONE && ratio.wins > times.len() / 12;
+            }
+        }
+        put(&mut json, b"}");
+    }
+    put(&mut json, b"}");
+    faster
+}
+
+fn report(times: &[u64], cpu: bool, log: &mut Writer, json: &mut Writer) -> bool
+    uses alloc
+{
+    let samples = (times.len() / 6) as u64;
+    count(&mut log, samples);
+    put(&mut log, b" samples x 1000000 receipts, 65535 rows per full chunk\nall seven totals agree: (");
+    put(&mut json, b"{\"samples\":");
+    count(&mut json, samples);
+    put(&mut json, b",\"receipts\":1000000,\"chunk\":65535,\"checks\":17867493,\"cycles\":");
+    count(&mut json, samples / 6);
+    put(&mut json, b",\"totals\":[");
+    let sums = totals();
+    if sums[0] == 0 {
+        json.ok = false;
+        return false;
+    }
+    for i in 0usize..7usize {
+        if i > 0 {
+            put(&mut json, b",");
+            put(&mut log, b", ");
+        }
+        count(&mut json, sums[i]);
+        count(&mut log, sums[i]);
+    }
+    put(&mut log, b")\n");
+    put(&mut json, b"],\"wall\":");
+    transcript(&mut log, &times, false);
+    let faster = summary(&mut json, &times, 0);
+    if cpu {
+        put(&mut json, b",\"thread_cpu\":");
+        transcript(&mut log, &times, true);
+        let diagnostic = summary(&mut json, &times, 3);
+    }
+    if faster {
+        put(&mut json, b",\"faster\":true}");
+    } else {
+        put(&mut json, b",\"faster\":false}");
+    }
+    faster
+}
+
+// The ten fixed preflight lines are pinned by the original fixture.
+// Hash the exact bytes including newlines, then compare every subsequent
+// line with the independently rebuilt transcript.
+fn check_log(log: &[u8], expected: &[u8]) -> bool
+    uses alloc, io
+{
+    let mut i = 0usize;
+    for j in 0usize..10usize
+        invariant i <= log.len()
+    {
+        let newline = find(&log, b"\n", i);
+        if newline == log.len() {
+            return error(b"measurement.log self-check transcript");
+        }
+        i = newline + 1;
+    }
+    let prefix = hex(&log[0..i]);
+    if !same(&prefix, b"d00755966600da97607167c42ab2f991fc0032acaf1ac1c2e61c88d20ce2fa7a") {
+        return error(b"measurement.log self-check transcript");
+    }
+    let mut start = 0usize;
+    let mut line = 11u64;
+    for j in 0usize..expected.len()
+        invariant start <= j && i <= log.len()
+    {
+        if expected[j] == 10 {
+            let stop = find(&log, b"\n", i);
+            if stop >= log.len() || stop < i {
+                return error(b"measurement.log line count");
+            }
+            if !same(&expected[start..j], &log[i..stop]) {
+                let mut msg = Writer { bytes: vec_new(), ok: true };
+                put(&mut msg, b"measurement.log line ");
+                count(&mut msg, line);
+                put(&mut msg, b" expected ");
+                put(&mut msg, &expected[start..j]);
+                return error(&msg.bytes);
+            }
+            if line == u64::MAX {
+                return false;
+            }
+            line += 1;
+            i = stop + 1;
+            start = j + 1;
+        }
+    }
+    if i != log.len() || start != expected.len() {
+        return error(b"measurement.log line count");
+    }
+    true
+}
+
+fn file(index: usize) -> Vec<u8>
+    uses env, alloc, fs
+{
+    let mut path = [0u8; 4096];
+    let size = os_arg(index, &mut path);
+    if size <= 0 {
+        return vec_new();
+    }
+    match read(&path[0..size as usize], 67108864) {
+        Ok(data) => data,
+        Err(_) => vec_new(),
+    }
+}
+
+fn digest(manifest: &[u8], name: &[u8], bytes: &[u8]) -> bool {
+    let files = field(&manifest, 0, b"files");
+    let p = field(&manifest, files, &name);
+    let stop = end(&manifest, p);
+    if p >= stop || stop > manifest.len() || stop - p != 66 || manifest[p] != 34 {
+        return false;
+    }
+    let expected = hex(&bytes);
+    same(&manifest[p + 1..stop - 1], &expected)
+}
+
+// The archive writer uses literal field names. Reject ambiguous spellings
+// and duplicate fields, including two candidate hashes for a single file.
+fn unambiguous(data: &[u8], object: usize) -> bool {
+    if object >= data.len() || data[object] != 123 {
+        return false;
+    }
+    let mut i = object + 1;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if data[i] == 125 {
+            return true;
+        }
+        let colon = end(&data, i);
+        if colon <= i + 1 || colon >= data.len() || data[colon] != 58 {
+            return false;
+        }
+        let key_end = colon - 1;
+        if find(&data[i + 1..key_end], b"\\", 0) != key_end - i - 1
+            || field(&data, object, &data[i + 1..key_end]) != colon + 1 {
+            return false;
+        }
+        let next = end(&data, colon + 1);
+        if next <= colon || next >= data.len() {
+            return false;
+        }
+        if data[next] == 125 {
+            return true;
+        }
+        i = next + 1;
+    }
+    false
+}
+
+fn check(manifest: &[u8], csv: &[u8], log: &[u8]) -> bool
+    uses io, alloc
+{
+    if !unambiguous(&manifest, 0) || !is_value(&manifest, field(&manifest, 0, b"format"), b"1") {
+        return error(b"expected reconciliation archive format 1");
+    }
+    let p = field(&manifest, 0, b"samples");
+    let samples = integer(&manifest, p, end(&manifest, p));
+    if samples == 0 || samples % 6 != 0 {
+        return error(b"samples must count complete cycles of six");
+    }
+    let cpu_pos = field(&manifest, 0, b"thread_cpu");
+    let cpu = is_value(&manifest, cpu_pos, b"true");
+    if !cpu && !is_value(&manifest, cpu_pos, b"false") {
+        return error(b"thread_cpu must be a boolean");
+    }
+    if !unambiguous(&manifest, field(&manifest, 0, b"files")) || !digest(&manifest, b"trials.csv", &csv)
+        || !digest(&manifest, b"measurement.log", &log) {
+        return error(b"archive digest differs from manifest");
+    }
+    let mut times: Vec<u64> = vec_new();
+    let parsed = trials(&csv, samples as usize, cpu, &mut times);
+    if !parsed {
+        return false;
+    }
+    let mut expected = Writer { bytes: vec_new(), ok: true };
+    let mut json = Writer { bytes: vec_new(), ok: true };
+    let faster = report(&times, cpu, &mut expected, &mut json);
+    if !expected.ok || !json.ok {
+        return error(b"cannot represent measurements");
+    }
+    let valid = check_log(&log, &expected.bytes);
+    if !valid {
+        return false;
+    }
+    let code = field(&manifest, 0, b"exit");
+    if (faster && !is_value(&manifest, code, b"0")) || (!faster && !is_value(&manifest, code, b"2")) {
+        return error(b"manifest exit disagrees with the Rust columns wall comparison");
+    }
+    print_bytes(&json.bytes);
+    println();
+    true
+}
+
+fn main() -> u8
+    uses io, alloc, fs, env
+{
+    let raw = file(1);
+    let manifest = match compact(&raw) {
+        Some(json) => json,
+        None => {
+            eprint_bytes(b"invalid archive format\n");
+            return 1;
+        },
+    };
+    let csv = file(2);
+    let log = file(3);
+    let ok = check(&manifest, &csv, &log);
+    if ok { 0u8 } else { 1u8 }
+}

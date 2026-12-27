@@ -7,7 +7,9 @@ from norito import sha
 from release.container_tags import ReleaseTagged
 from span_calls import Caller
 from utf8 import Routine, VerificationError
-from release.tagged_signed import READ, WRITE
+
+READ = ('get_tagged', 'read_option', 'read_result')
+WRITE = ('put_tagged', 'write_option', 'write_result')
 
 
 def consistent(rows, key, value):

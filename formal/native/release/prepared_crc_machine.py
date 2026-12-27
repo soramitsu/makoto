@@ -10,7 +10,7 @@ sys.path.insert(0, str(HERE.parent))
 from flow import PIN, words
 from macho import Image, require
 from norito import sha, write_json
-from release import crc_read_entry, crc_read_schedule, crc_read_suffix, crc_read_wide
+from release import crc_read_entry
 from release.acyclic_progress import compile_module
 from release.frame_success_imports import validated_imports
 from release.module_identity import assert_objects, closure, stale_archive_control
@@ -78,12 +78,12 @@ def run(args):
         caller_root/'PreparedCrcCall.lean': (HERE/'prepared_crc_call.lean.inc').read_text()
             .replace('REGISTER_PROJECTION',registers).replace('ROUTE_PROJECTION',routes),
         entry_root/'CrcReadEntry.lean': (HERE/'crc_read_entry.lean.inc').read_text().replace('GENERATED_REGISTERS',scalar),
-        suffix_root/'CrcReadSuffix.lean': crc_read_suffix.module(image),
-        wide_root/'CrcReadSchedule.lean': crc_read_schedule.module(words(data)),
+        suffix_root/'CrcReadSuffix.lean': crc_read_entry.suffix_source(image),
+        wide_root/'CrcReadSchedule.lean': crc_read_entry.schedule_source(data),
         wide_root/'CrcReadLaneTail.lean': (HERE/'crc_read_lane_tail.lean.inc').read_text(),
         assign_root/'PreparedAssign.lean': (HERE/'prepared_assign.lean.inc').read_text(),
     }
-    for name, stem in crc_read_wide.SOURCES:
+    for name, stem in crc_read_entry.WIDE_SOURCES:
         projections[wide_root/(name+'.lean')] = (HERE/(stem+'.lean.inc')).read_text()
     require(all(path.read_text() == source for path,source in projections.items()),
             'source or instruction projection differs from the checked import')

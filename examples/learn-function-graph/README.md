@@ -63,15 +63,20 @@ limited to the enumerated inputs with successful allocation.
 
 ## Native benchmarks
 
+Use jq and the Makoto tools built from this checkout. The POSIX launcher
+builds a temporary release of the benchmark with the fitted library.
+
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) verifies the learned thresholds and transitions
-and replays the proof. It shares the [independent oracle and workloads](../learn-custom-stop/benchmark.py)
+The [Makoto driver](../learn-function-table/bench/src/main.mkt) verifies the
+learned thresholds and transitions after proof replay. It shares the
+[oracle](../learn-function-table/bench/src/oracle.mkt) and
+[workloads](../learn-function-table/bench/src/workload.mkt)
 with the supplied-function example. Both implementations are checked on
 65,536 sender pairs, 768 stopping boundaries and eight invalid graphs.
 Eight workloads cover 128 graphs with budgets up to 131,073. The reports
@@ -98,7 +103,7 @@ The checker rejects that candidate before native timing. Use
 `--prove-equivalent "$pkg/failures.json"` in the learn command or run
 
 ```sh
-python3 -B "$pkg/benchmark.py" --failures --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --failures --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-failures.json"
 ```
 

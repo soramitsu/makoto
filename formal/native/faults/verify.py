@@ -15,10 +15,60 @@ sys.path.insert(0, str(HERE.parent))
 from flow import linkage, signed, words
 from macho import Image, require
 from norito import digest, sha, write_json
-from faults import format_faults, utf_entry_faults, literal_parse_fault, frame_copy_windows, header_write_faults, crc_window, prefix_write_faults, writer_callers, field_windows, iterator_windows, open_windows, remaining, scalar_windows, selection, utf_path, word_windows
+from core_binding import encoded, run_checker
+from faults import remaining, selection
+from length_read import get_prefix
+from utf8 import Routine
 
 FORMAL = HERE.parents[1] / "lean"
 STATUS = {"bounds": 101, "overflow": 102, "div_zero": 103, "shift": 104, "unreachable": 105}
+
+
+DIAGNOSTICS = HERE.parent / "diagnostics"
+
+
+def window_proofs(img, core, entries, addresses, stubs):
+    """Pass the same linked bytes, reviewed Core surfaces and prefix decisions to Makoto."""
+    functions, raw = {}, bytearray()
+
+    def record(key, pc, fid, fingerprint):
+        code = img._function_bytes(pc)
+        points = [[site, dest] for dest, site in sorted(addresses.get(pc, {}).items())]
+        functions[key] = [pc, fid, fingerprint, len(raw), len(code), points]
+        raw.extend(code)
+
+    for pc, fid in entries.items():
+        fn = core["fns"][fid]
+        key = remaining.name(fn)
+        require(key not in functions, "duplicate linked Core function name")
+        record(key, pc, fid, remaining.fingerprint(core, fn))
+        if key == "literal::format":
+            record("private literal::format", img.address(f"_mk_reuse_fn{fid}"), fid, None)
+
+    reader = functions["payload::get_prefix"][0]
+    try:
+        actions = get_prefix(Routine(reader, img._function_bytes(reader)), functions["payload::read_word"][0])
+    except ValueError as err:
+        raise ValueError("changed checked collection prefix reader: " + str(err)) from err
+    symbols = dict(stubs, _mk_crc64_xz_copy=img.address("_mk_crc64_xz_copy"))
+    templates = {f.name.removesuffix(".lean.in"): f.read_text()
+                 for f in (DIAGNOSTICS / "templates").glob("*.lean.in")}
+    data = encoded(dict(functions=functions, symbols=symbols, actions=actions))
+    rows = json.loads(run_checker("diagnostics", [], [
+        (DIAGNOSTICS / "windows.json").read_bytes(), data, raw, encoded(templates),
+    ]))
+    lines = [line for row in rows for line in row.pop("lean").splitlines()]
+    return lines, rows
+
+
+def guard_sources():
+    rules = [*HERE.glob("*.lean"), HERE / "remaining.py", HERE / "selection.py",
+             HERE / "verify.py", HERE.parent / "length_read.py", HERE.parent / "core_binding.py"]
+    native = [DIAGNOSTICS / "Kamotsu.toml", DIAGNOSTICS / "windows.json",
+              *(DIAGNOSTICS / "src").rglob("*.mkt"), *(DIAGNOSTICS / "templates").glob("*.lean.in")]
+    return {f.name: sha(f.read_bytes()) for f in rules} | {
+        str(f.relative_to(HERE.parent)): sha(f.read_bytes()) for f in native
+    }
 
 
 def dictionaries(node):
@@ -76,6 +126,13 @@ def closure(start, graph):
 
 def addr_page(pc, w):
     return (pc & ~4095) + 4096 * signed(((w >> 5) & 0x7FFFF) * 4 + ((w >> 29) & 3), 21)
+
+
+def import_stubs(imports):
+    # The UTF fast region requires a unique memcpy target. Check before
+    # reversing the address map, which would hide a second matching stub.
+    require(list(imports.values()).count("_memcpy") == 1, "missing or ambiguous memcpy binding")
+    return {name: address for address, name in imports.items()}
 
 
 def transfers(img, imports):
@@ -147,7 +204,7 @@ def proof(image, corefile, ofuda, out):
     incoming, writes = transfers(img, imports)
     stderr = [ptr for ptr, target in img.bind_names.items() if target == ("___stderrp", 1, 0)]
     require(len(stderr) == 1, "ambiguous stderr binding")
-    stubs = {name: address for address, name in imports.items()}
+    stubs = import_stubs(imports)
     entries = {a: fid for fid, (a, _) in img.core_entries(core).items()}
     owners = dict(entries)
     for entry, fid in entries.items():
@@ -229,48 +286,9 @@ def proof(image, corefile, ofuda, out):
     composite, entry_more = remaining.entry_proofs(img, core, entries, addresses)
     selected += entry_more
     lines.extend(composite)
-    scalars, scalar_sites = scalar_windows.proof(img,core,entries,addresses)
-    lines.extend(scalars)
-    selected += scalar_sites
-    iterators, iterator_sites = iterator_windows.proof(img,core,entries,addresses)
-    lines.extend(iterators)
-    selected += iterator_sites
-    crc, crc_sites = crc_window.proof(img,core,entries,addresses)
-    lines.extend(crc)
-    selected += crc_sites
-    prefix, prefix_sites = prefix_write_faults.proof(img,core,entries,addresses)
-    lines.extend(prefix)
-    selected += prefix_sites
-    writers, writer_sites = writer_callers.proof(img,core,entries,addresses,stubs)
-    lines.extend(writers)
-    selected += writer_sites
-    frame_copy, frame_copy_sites = frame_copy_windows.proof(img,core,entries,addresses,stubs)
-    lines.extend(frame_copy)
-    selected += frame_copy_sites
-    header, header_sites = header_write_faults.proof(img,core,entries,addresses,stubs)
-    lines.extend(header)
-    selected += header_sites
-    valid, valid_sites = utf_entry_faults.proof(img,core,entries,addresses,stubs)
-    lines.extend(valid)
-    selected += valid_sites
-    parser, parse_sites = literal_parse_fault.proof(img,core,entries,addresses)
-    lines.extend(parser)
-    selected += parse_sites
-    formatter, formatter_sites = format_faults.proof(img,core,entries,addresses,stubs)
-    lines.extend(formatter)
-    selected += formatter_sites
-    openings, open_sites = open_windows.proof(img,core,entries,addresses)
-    lines.extend(openings)
-    selected += open_sites
-    fields, field_sites = field_windows.proof(img,core,entries,addresses,stubs)
-    lines.extend(fields)
-    selected += field_sites
-    scalar_words, word_sites = word_windows.proof(img,core,entries,addresses)
-    lines.extend(scalar_words)
-    selected += word_sites
-    utf, utf_linked = utf_path.proof(img,core,entries,addresses)
-    lines.extend(utf)
-    selected += utf_linked
+    witnesses, windows = window_proofs(img, core, entries, addresses, stubs)
+    lines.extend(witnesses)
+    selected.extend(windows)
     arithmetic, local = selection.arithmetic(img, core, entries, addresses, incoming)
     lines.extend(arithmetic)
     bound_steps, local_bounds = selection.bounds(img, core, entries, addresses, incoming)
@@ -327,7 +345,7 @@ def proof(image, corefile, ofuda, out):
         "source_sites_with_guard_correspondence": len({b["site"] for b in blocks if b["address"] in selected_pcs}),
         "guard_correspondence_scope": {"from_entry_or_entry_prefix":len(abi_pcs), "at_UTF_loop_head":len(utf_pcs),
                                       "at_other_typed_operand_states_only":len(selected_pcs-abi_pcs-utf_pcs)},
-        "guard_rule_sha256": {f.name:sha(f.read_bytes()) for f in (HERE/"Diagnostics.lean",HERE/"Decisions.lean",HERE/"FieldWindows.lean",HERE/"field_windows.py",HERE/"IteratorWindows.lean",HERE/"iterator_windows.py",HERE/"open_windows.py",HERE/"OpenWindows.lean",HERE/"CrcWindow.lean",HERE/"crc_window.py",HERE/"SpanReadFaults.lean",HERE/"PrefixWriteFaults.lean",HERE/"prefix_write_faults.py",HERE/"SpanWriteFaults.lean",HERE/"writer_callers.py",HERE/"FrameCopyFaults.lean",HERE/"frame_copy_windows.py",HERE/"HeaderWriteFaults.lean",HERE/"UtfEntryFaults.lean",HERE/"utf_entry_faults.py",HERE/"LiteralParseFault.lean",HERE/"literal_parse_fault.py",HERE/"header_write_faults.py",HERE.parent/"length_read.py",HERE/"ArrayGuards.lean",HERE/"UtfPath.lean",HERE/"ScalarWindows.lean",HERE/"scalar_windows.py",HERE/"FormatFaults.lean",HERE/"format_faults.py",HERE/"WordWindows.lean",HERE/"word_windows.py",HERE/"utf_path.py",HERE/"remaining.py",HERE/"selection.py",HERE/"verify.py")},
+        "guard_rule_sha256": guard_sources(),
         "generated_proof_sha256":sha((out/"Candidate.lean").read_bytes()),
         "diagnostics_without_guard_correspondence": [b for b in blocks if b["address"] not in selected_pcs],
         "blocks": blocks,

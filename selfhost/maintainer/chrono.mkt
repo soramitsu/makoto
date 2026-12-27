@@ -1,0 +1,118 @@
+// Supply binary records to the published chrono conformance harness.
+// Signed fields use a sign byte and an unsigned little-endian magnitude.
+fn octet(value: u8) uses io {
+    let mut buf = [0u8; 1];
+    buf[0] = value;
+    print_bytes(&buf);
+}
+
+fn signed(value: i64) uses io {
+    let mut n: u64 = 0;
+    if value < 0 {
+        octet(1);
+        n = (-(value + 1)) as u64 + 1;
+    } else {
+        octet(0);
+        n = value as u64;
+    }
+    let mut i: usize = 8;
+    while i > 0
+        decreases i
+    {
+        octet((n % 256) as u8);
+        n = n / 256;
+        i -= 1;
+    }
+}
+
+fn nanos(value: u32) uses io {
+    let mut n = value;
+    let mut i: usize = 4;
+    while i > 0
+        decreases i
+    {
+        octet((n % 256) as u8);
+        n = n / 256;
+        i -= 1;
+    }
+}
+
+fn day(n: i64) uses io {
+    octet(0);
+    octet(9);
+    signed(n);
+}
+
+fn instant(s: i64, n: u32, offset: i64) uses io {
+    octet(1);
+    octet(22);
+    signed(s);
+    nanos(n);
+    signed(offset);
+}
+
+fn text(data: &[u8]) uses io {
+    assert data.len() < 256;
+    octet(2);
+    octet(data.len() as u8);
+    print_bytes(&data);
+}
+
+fn duration(n: i64, a: i64, na: u32, b: i64, nb: u32) uses io {
+    octet(3);
+    octet(35);
+    signed(n);
+    signed(a);
+    nanos(na);
+    signed(b);
+    nanos(nb);
+}
+
+fn main() uses io {
+    // A complete Gregorian cycle, starting at 1970-01-01.
+    let mut i: i64 = 0;
+    while i < 146097
+        decreases 146097 - i
+    {
+        day(i);
+        i += 1;
+    }
+    day(-365243219529);
+    day(-365243219528);
+    day(-96465293);
+    day(-96465292);
+    day(-1);
+    day(95026236);
+    day(95026237);
+    day(365241780837);
+    day(365241780838);
+
+    instant(0, 0, 0);
+    instant(-1, 123456789, -12600);
+    instant(59, 1000000000, 20700);
+    instant(60, 1000000000, 0);
+    instant(1483228799, 1999999999, 86399);
+    instant(-8334601228800, 0, -1);
+    instant(8210266876799, 999999999, 0);
+    instant(8210266876800, 0, 0);
+    instant(0, 0, -86400);
+
+    text(b"");
+    text(b"1970-01-01");
+    text(b"1900-02-29");
+    text(b"2000-02-29");
+    text(b"0000-01-01T00:00:00Z");
+    text(b"1970-01-01t00:00:00z");
+    text(b"2016-12-31T23:59:60.5Z");
+    text(b"2001-10-05 07:03:17 +0530");
+    text(b"1999-12-31T23:59:59.123456789042-02:30");
+    text(b"2000-01-01T00:00:00+24:00");
+    text(b"2024-03-01x");
+
+    duration(0, 0, 0, 0, 0);
+    duration(1, 59, 1000000000, 60, 0);
+    duration(-1, 0, 1, 0, 2);
+    duration(86400, 1483228799, 1234567890, 1483228800, 123456789);
+    duration(-9223372036854775, -8334601228800, 0, 0, 0);
+    duration(9223372036854776, 8210266876799, 999999999, 0, 0);
+}

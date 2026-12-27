@@ -14,6 +14,43 @@ for full source proofs, package releases and verification. The bootstrap
 compiler emits runtime checks and accepts a subset of Makoto. It cannot
 yet compile the complete standard library or external library catalog.
 
+## Standard modules and imported types
+
+A 0.2.0 toolchain manifest can import items from `std::bytes`,
+`std::path`, `std::fs`, `std::env`, `std::json_text` and
+`std::string`, among other modules. [Numeric clients](numeric-import-test.sh)
+use `std::statistics`, `std::bigint` and `std::uint`. The package driver follows imports in
+the original sources and binds implementations, contracts and proof
+companions to the source lock. The [carried files](tools/standard.mkt)
+are generated from the repository's standard library. No external copy
+is needed by an installed driver. To compare the table with a checkout,
+run the following command from the repository root.
+
+```sh
+sh selfhost/maintainer/standard-source.sh target/selfhost/makoto-seed
+```
+
+The [files client](owned-results-test.sh) joins a relative path, writes
+a file once, checks a read limit and compacts its contents. The client
+uses `?` to take ownership of the byte vector on success and propagate a
+signed host error on failure. A match can inspect the successful value
+as a shared byte slice. [String construction](string-import-test.sh)
+and [snapshot lookup](environment-test.sh) use methods on imported
+records. A host snapshot is taken on each call and can contain sensitive
+data. It requires the environment and allocation effects. Test runs use
+a synthetic environment.
+
+This support covers a subset of standard imports. The source lock can
+preserve the `use std::task;` language form, but the compiler cannot yet
+spawn tasks. Generic collections and grouped module imports remain open.
+An unresolved standard module stops lock generation.
+
+The [generic record regression](generic-record-test.sh) exercises a single
+specialization with one or two type parameters. In the supported cases
+the compiler applies the same substitution to the implementation and
+its companion before type checking. Multiple specializations of the same
+record remain unsupported.
+
 ## Start without Rust
 
 From a clean checkout or the root of the extracted bootstrap kit, run
@@ -129,15 +166,26 @@ The driver reads `Kamotsu.toml` and `src/main.mkt`, follows leading
 standalone libraries and trees with shared dependencies. Each dependency
 inherits the intersection of its requested capabilities and those granted
 by its ancestors.
+A root may declare a direct dependency module explicitly. The
+[resolution checks](explicit-test.sh) cover declaration order, shared
+dependencies, repeated names and transitive visibility. The
+[codec check](maintainer/codecs.sh) independently reconstructs the
+source stream for a real three-dependency driver.
 Manifest support is deliberately narrow. The bounds are 65,535 bytes
 per manifest, 128 modules and 128 dependencies per manifest, 16 dependency
 edges per path and 16 MiB per input buffer. Paths may name subdirectories
-or ancestors with leading `..` components. The driver resolves up to 1,024 packages. It
+or [ancestors](parent-test.sh) with leading `..` components, including `../..`. The driver resolves up to 1,024 packages. It
 rejects cycles and incompatible identities. Shared dependencies receive
 only capabilities granted on every incoming path. A lock can describe
 `io`, `alloc`, `env`, `fs`, `time`, `rand`, `net` and `thread` requirements.
 Resolution alone does not provide these runtime services. Library roots use a
 synthetic empty entry point. Use `-DMAKOTO_TEST` to run library tests.
+
+For a library with a supported `[generator]` recipe, the resolver
+checks the Wasm header, the tool digest and the ordered input digest.
+It requires the listed outputs to be present among the locked sources.
+The [recipe tests](recipe-test.sh) change capabilities, file contents
+and paths. Reproducing generated outputs from the tool is still open.
 
 The lock is a SHA-256 digest of a domain tag and NUL-delimited manifest,
 name, implementation, specification and proof bytes in resolution order. Preserve
@@ -283,24 +331,52 @@ exit. A failed runtime check exits with 101.
 
 * `input.sh DIR module ...` frames a trusted root and explicitly listed
   modules and companions with `#file`, `#spec` and `#proof` markers.
-  Imports may refer to later modules or an earlier leaf module. Functions
-  with the same private name can coexist in different modules. Qualified
-  calls and `use name::item;` are supported.
-* The seed supports Boolean values, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `i32`, `i64`,
+  [Module dependencies](src/modules.mkt) can point in either direction in
+  the file list. The compiler rejects cycles across the implementation,
+  specification and proof sections. The graph holds up to 8,192 modules
+  and 65,535 cross-module references. Private functions with the same
+  name can coexist in different modules. Qualified calls and explicit
+  imports of public functions and constants are supported.
+  The [module tests](module-graph-test.sh) also cover nested `break`
+  statements and evaluation of scalar discards such as `let _ = f();`.
+* The seed supports Boolean values, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `i32`, `i64`, [`i128`](signed-wide-test.sh),
   checked arithmetic and casts, bitwise operations, private numeric
-  constants, byte arrays, fixed `[u32; N]` and `[u64; N]` parameters and returns,
-  typed conditional initializers,
+  constants, byte arrays, fixed `[u16; N]`, `[u32; N]` and `[u64; N]` parameters and returns,
+  [private array aliases](alias-test.sh) and [named lengths](named-length-test.sh).
+  A length may use one unambiguous literal `usize` constant in the same
+  module. The compiler also supports typed conditional initializers,
   direct calls, loops, assertions, scalar and fixed byte-array options,
   fieldless enums, exhaustive matches, records and shared field borrows.
   The [Result tests](result-test.sh) cover `Ok` and `Err` construction,
   matching both arms in postconditions and propagating an error through
-  `let value = call(...)?;`. Success values can be scalar or unit. Error
-  values can be scalar or a fieldless enum. A change of error type fails.
+  `let value = call(...)?;`. Success values can be scalar, unit or a
+  Copy record. Errors may be scalar, fieldless enums or Copy records.
+  A change
+  of error type fails. The [record Result tests](record-result-test.sh)
+  exercise `is_ok`, `is_err`, contracts over mutated slices and all 40
+  examples in `uuid`. The [observer tests](measure-test.sh) check
+  `unwrap_spec` and `err_spec` on guarded variants and mixed-width loop
+  measures. A reached observation of the wrong variant traps. The
+  [subslice tests](extent-test.sh) permit a final `a.len()` endpoint
+  on the same borrowed array while rejecting a second use in the call.
   The [numeric tests](number-test.sh) cover octal literals, separators,
-  malformed digits and overflow. Use a `u128` suffix on literals above
-  `u64::MAX`. The [wide tests](wide-test.sh) cover high-bit comparisons,
-  checked and wrapping operators and narrowing. Specification `int` remains
-  signed and bounded to 128 bits. A conversion outside this range fails.
+  malformed digits and overflow. Expressions can infer `u128` for unsuffixed
+  literals above `u64::MAX`. Array lengths still require `usize` values. The [wide tests](wide-test.sh) cover high-bit comparisons,
+  checked and wrapping operators and narrowing. [Specification integers](model-integer-test.sh)
+  grow beyond 128 bits using the [Makoto magnitude library](runtime/magnitude.mkt).
+  The compiler translates this module before user code, with separate
+  symbols. Larger values use immutable arrays of 32-bit words. A predicate
+  releases its temporary arrays after the final Boolean is computed.
+  Allocation failure traps. The [magnitude tests](magnitude-test.sh)
+  reproduce the embedded module using [its source printer](runtime/source.mkt)
+  and check decimal and hexadecimal constants, carries, signed Euclidean
+  division and conversion back to machine integers. Checked narrowing
+  verifies both bounds before conversion. The [scalar match tests](match-test.sh)
+  check literal values across radices, signed minima and exhaustive
+  Boolean, byte and 16-bit cases. Wider integers need a final wildcard.
+  The [ownership tests](owner-test.sh) cover final transfers of an owned
+  field. The [model tests](model-chain-test.sh) check private predicates,
+  imported calls, cycles, nested lemma assertions and byte transitions.
   Selected word operations also
   support explicit wrapping. The [string tests](literal-test.sh) exercise
   hexadecimal and NUL escapes, raw UTF-8, 65,535 decoded bytes and every
@@ -312,11 +388,14 @@ exit. A failed runtime check exits with 101.
   for proof blocks, lemma calls and assertions.
   The [codec](codec-test.sh) and [division](divrem-test.sh) tests exercise
   fixed byte-array returns, model sequences of up to 32 integers, checked
-  128-bit arithmetic for specification integers, Euclidean division in
+  sign and magnitude arithmetic for specification integers, Euclidean division in
   specifications and signed truncation in executable code. Running
   generated C requires compiler support for `__int128`. Direct recursive
   calls with a declared unsigned parameter as the [measure](decreases-test.sh)
-  check strict descent at runtime. Recursion depth is bounded at 1,024.
+  check strict descent at runtime. A [recursive budget](budget-test.sh)
+  may also subtract an unsigned counter from a scalar or an unsigned field
+  of a by-value parameter. Underflow or failure to decrease traps.
+  Recursive models check a depth limit of 1,024.
   Compile generated C with `-DMAKOTO_TEST` to run its `#[test]` functions
   in declaration order when present. Test functions must take no arguments
   and return no value. They cannot have preconditions.
@@ -327,8 +406,23 @@ exit. A failed runtime check exits with 101.
   comparisons, entry snapshots and bounded universal predicates.
 * Buffer support includes byte slices, fixed arrays, selected mutable
   loans, exclusive scalar parameters, word slices and `Vec<u8>` with
-  fallible reservation, capacity queries and owned returns. Effects
-  include `io`, `alloc`, `env` and `fs`. The host provides argument access
+  fallible reservation, capacity queries and owned returns. The
+  [signed vector tests](signed-vector-test.sh) cover `Vec<i64>` fields,
+  indexing, removal and exclusive loans. They check that the compiler
+  keeps signed values separate from `Vec<u64>` and `Vec<usize>` even
+  when the target stores them in the same number of bytes.
+  [Optional vectors](slot-option-test.sh) can return a freshly allocated
+  buffer or signal allocation failure. A local match transfers that
+  buffer once. The [connection pool test](maintainer/README.md#reqwest-pool)
+  uses all three element types in the original Reqwest record.
+  The [collections client](collections-client-test.sh) builds and runs
+  the standard library's owned string table in both modes.
+  The [Tokio module tests](maintainer/README.md#tokio-module-tests)
+  cover selected channels, semaphores and task management. Effects
+  include `io`, `alloc`, `env`, `fs`, `time`, `net`, `thread` and `rand`. The [services
+  tests](services-test.sh) exercise the system entropy source, monotonic
+  and wall clocks, deadline sleeps, anonymous temporary files and unlink.
+  The host provides argument access
   and handles for files and directories. Mode 0 opens for reading, mode 1
   exclusively creates files with permissions limited to 0600, and mode 2
   opens a directory. The [host tests](directory-test.sh) exercise directory
@@ -339,6 +433,12 @@ exit. A failed runtime check exits with 101.
   slices, nested conditional Option values and rejection of missing
   effects in 0.2 and unframed input. `os_wipe` uses volatile stores
   over the supplied mutable byte range. Paths must fit in 4,095 bytes.
+* The [socket bindings](maintainer/README.md#local-transport-tests) cover
+  TCP listeners, accepted streams and verified TLS 1.3 connections.
+  The compiler emits OpenSSL bindings only when the program references
+  TLS primitives. Such a program needs OpenSSL headers at build time
+  and links with `-lssl -lcrypto`. The bootstrap tools themselves do
+  not require OpenSSL.
 * Inputs are bounded at 16 MiB. Delimiter, expression and block depth are
   bounded at 128. Calls have at most 256 arguments. Sufficient stack and
   successful host I/O remain environmental assumptions.
@@ -365,7 +465,11 @@ The [CTR proof check](ctr-test.sh) independently regenerates and establishes
 26 safety statements and rejects a changed shift even with matching pins.
 The [AEAD check](aead-test.sh) derives and establishes 54 statements for
 record lengths, options, buffer operations and examples. The [UTF-8 test](utf8-test.sh)
-runs `simdutf8` on every one- and two-byte input. The [word array test](word-array-test.sh)
+runs `simdutf8` on every one- and two-byte input. The [16-bit array tests](halfword-test.sh)
+run five AES and two module lattice tests and their original drivers,
+including all 16 packing widths, in both modes. They also cover checked
+shift assignments with `u32` counts and indexed match assignment.
+The [word array test](word-array-test.sh)
 runs `chacha20` and checks fixed-width borrows and copies. The
 [record array tests](aggregate-test.sh) run `sha1` and `sm3` and check
 snapshots, assignment, field loans and non-Copy restrictions. The
@@ -376,10 +480,91 @@ The [nested record tests](nested-test.sh) exercise qualified record names,
 field projections, mutable borrows and streaming updates in `blake2`,
 `ghash` and `chacha20poly1305`. The conformance runners for
 `chacha20poly1305` and `argon2` also run in both modes.
+The [nested array tests](deep-test.sh) exercise the original `blst` and
+`iroha_pasta` dependencies, optional fixed arrays and by-value branch
+results. The [transition tests](transition-test.sh) bind each proposed
+output separately. They check preconditions and save the input state
+before evaluating postconditions over all the proposed outputs together.
+Mutable slices retain their original length. A vector literal uses its
+element count as capacity. This includes scalar and Result examples
+using the earlier equality syntax. The [vector suite](maintainer/vectors.sh)
+runs additional Makoto conformance checks against pinned dependencies.
+Run `sh selfhost/maintainer/vectors.sh "$CATALOG"` from the repository.
 The [projection tests](projections-test.sh) cover `blake3`, `sha3`,
-`ed25519`, `bech32` and `percent_encoding`. The `itoa` tests cover ordinary
-execution. Its checked decimal model can still exceed signed 128 bits.
+`ed25519`, `bech32` and `percent_encoding`. The `itoa` tests compare all
+364 formatter rows across both modes, including signed and unsigned extrema.
+The [lock inventory](maintainer/README.md) checks all 113 library roots.
+It keeps the seven compatibility experiments in their own directories.
+The [array model tests](model-array-test.sh) compile the unmodified
+`sha2` package, including array-valued specification functions and
+snapshots of old array contents. Checked builds run the example contracts
+and exercise wraparound, length and postcondition controls.
+The [field array tests](field-array-test.sh) exercise index, Boolean
+and signed arrays in records, loans into disjoint fields and imported
+models and constants. [Ciborium](ciborium-test.sh) checks every proposed
+result in its 41 examples. The [slot tests](slot-test.sh) exercise
+`Vec<usize>`, mutable scalar `u128` loans, type errors and range traps.
+The [removal checks](removal-test.sh) exercise `vec_remove` for byte
+and index vectors, `slice_swap` on mutable slices and checked Result
+projections. They include eleven runtime traps and 26 source refusals.
+The linked [HTTP/2 checks](h2-test.sh) cover 95 examples and executable
+frame and HPACK cases. The [body scanner checks](body-close-test.sh)
+compare balanced body spans with token-by-token scans of the compiler.
+The [additional conformance runners](maintainer/README.md)
+exercise the original packages and a separate PBKDF2 compatibility fixture.
 Full production source releases for the libraries remain open.
+
+The [transition tests](transitions-test.sh) check scalar reference
+updates and scope across example contracts. The [pattern tests](pattern-test.sh)
+cover optional model inputs, enum results, dependent bounded existence
+and byte prefixes. [Operand tests](operand-test.sh) exercise immutable
+ghost snapshots of mutable bytes, scoped match captures, byte field
+subranges and qualified model constructors. Checked and wrapping casts
+through `i8` and `i16` are supported as intermediate conversions. These
+widths are not general-purpose storage types in this compiler.
+
+Use [the linked runner](maintainer/linked.sh) with the pinned exports
+to exercise [Norito](norito-test.sh) and [JSON](serde-json-test.sh).
+The Norito test checks the original source lock, 31 test calls in each
+mode and the presence of all 172 checked example predicates across
+Norito, SHA-2 and SIMD UTF-8. These counts describe executable checks.
+The [pair tests](pair-test.sh) cover two-element tuples of scalar or
+copyable nominal values, projections, optional results, and closed
+examples. Run `BIN=target/selfhost sh selfhost/maintainer/uint.sh` from
+the checkout to compile the locked `std/uint` package in both modes.
+It runs 73 checked examples and changes a proposed sum to test refusal.
+The [record index checks](record-index-test.sh) exercise aliases and
+name resolution across modules with identically named records.
+
+The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
+literals, signed division, bitwise operations, arithmetic right shift
+and checked conversions. The [runtime](runtime/magnitude.mkt) performs
+limb arithmetic in Makoto. Generated C allocates buffers and retains
+large immutable values until the enclosing predicate ends or the
+process exits. This can use considerable memory in long computations.
+For the locked `std/bigint` package run
+`BIN=target/selfhost sh selfhost/maintainer/bigint.sh` in the checkout.
+This includes decimal parsing and formatting, all 15 original examples
+and a changed digit that must fail. General big integer constants and
+patterns remain outside this subset.
+
+The [Iroha tests](maintainer/iroha-records-test.sh) use the original
+exported sources, including imported constants, array fields, borrowed
+byte literals, and owner returns. From the checkout run the following
+commands with a pinned catalog.
+
+```sh
+out=target/selfhost
+sh selfhost/maintainer/iroha-records-test.sh "$out/makoto-package" "$out/makoto-checked" "$CATALOG"
+```
+
+The [base32 tests](base32-test.sh) exercise the original data encoding
+package, including all single-byte round trips. [Payload tests](payload-test.sh)
+cover scalar arguments of Copy enum variants. [Forward declarations](forward-test.sh)
+support record fields whose type is defined later in the module.
+[Snapshot tests](snapshot-test.sh) exercise file identity and checked
+file access. [Loop controls](loop-clauses-test.sh) check conditional
+invariants and measures through `continue` and `break`.
 
 The tests run the unchanged Kagemusha CRC-64 and refusal modules, the
 CRC-32 module from `flate2`, Unicode tables from `serde_urlencoded`, HTTP
@@ -398,6 +583,63 @@ failed snapshot allocation traps. Runtime checks use machine arithmetic.
 The separate source verifier covers only the subset described above.
 
 ## Audit an existing release
+
+The [HTTP/1 checks](http1-head-test.sh) use
+`makoto-qualified-statements/6` with an explicit module boundary.
+The pin authenticates the entire HTTP/1 source input. Obligations are
+regenerated and checked only through the named module. Run
+`makoto-derive inventory-through INPUT h1_bytes` for the first 46, or
+use `h1_head` for the first 208, including those 46. The other 2,624
+package statements remain outside the latter check. The bootstrap runs
+both scopes, including edited-source and import controls.
+
+Under `makoto-qualified-statements/7`, the [request check](http1-request-test.sh)
+uses `inventory-linked INPUT h1_request` through the request module.
+The [response check](http1-response-test.sh) uses
+`inventory-imports INPUT h1_response` for the response and its imports.
+They authenticate 364 and 355 statements with 208 in common, covering
+511 distinct statements. Revision 8 adds the [chunked](http1-chunked-test.sh)
+and [target](http1-target-test.sh) scopes. Use `inventory-ranges INPUT`
+with `h1_chunked` or `h1_target` for 359 or 308 statements, each
+including 46 shared byte obligations. Together these checks cover 1,086
+distinct statements. Revision 9 adds [fields](http1-fields-test.sh) and
+[framing](http1-framing-test.sh). Use `inventory-models INPUT` with
+`h1_fields` or `h1_framing` for 463 or 638 statements. Across all
+scopes this covers 1,678 distinct statements. Revision 10 checks those
+same statements in [package order](http1-ordered-test.sh). Use
+`inventory-ordered INPUT h1_target` to reproduce the first eight modules
+as one stream. Revision 11 adds [the writer](http1-writer-test.sh).
+Its import closure has 1,299 statements, including 661 new ones. The
+first nine modules contain 2,339 distinct statements. Revision 12
+covers all 2,832 via [the package test](http1-package-test.sh), including
+493 CORS statements. Use `inventory-library INPUT h1_cors` to reproduce
+the complete ordered stream.
+
+The [SM4 safety check](sm4-proof-test.sh) uses
+`makoto-qualified-statements/4` for 88 statements involving word arrays,
+bounds, shifts and termination. The [POLYVAL safety check](polyval-proof-test.sh)
+uses `makoto-qualified-statements/5` for 52 statements including field
+updates and range preservation. Use `inventory-words` and
+`inventory-mutable` respectively to inspect the generated statements.
+Each test checks both pinned digests and rejects edits with independently
+recomputed digests. These checks cover the declared safety contracts.
+They make no claims about cryptographic security.
+
+The [serialization proof check](ed25519-proof-test.sh) uses the
+`makoto-qualified-statements/3` pin with the matching 0.1 package lock.
+It verifies the 81 source statements for `ed25519` byte serialization.
+The [buffer checker](tools/buffers.mkt) handles guarded updates and
+elementwise equalities under the original slice bound. This scope
+excludes signature verification and cryptographic properties.
+
+The [IP address proof check](ipaddr-proof-test.sh) regenerates 673
+statements from the library, its contracts and its proof companion.
+The `makoto-qualified-statements/2` pin enables [aggregate reasoning](tools/algebra.mkt)
+and [integer elimination](tools/integers.mkt). It uses the source statement
+to build inequalities and combines them with nonnegative weights. Overflow
+or an exhausted bound cannot establish the claim. The checker still needs
+a trusted inventory pin and the checked source declarations. Earlier
+`/1` pins do not opt into the additional proof rules.
 
 The [language tag proof check](language-proof-test.sh) regenerates all 399
 statements from the unchanged library and establishes them in Makoto.
@@ -419,6 +661,7 @@ Unsupported shapes and exhausted limits can leave obligations open.
 Run the checks in the kit with
 
     out=target/selfhost
+    sh selfhost/ipaddr-proof-test.sh "$out/makoto-derive" "$out/makoto-package" libraries/ipaddr
     sh selfhost/language-proof-test.sh "$out/makoto-derive" "$out/makoto-package" libraries/language_tags
     sh selfhost/quantified-test.sh "$out/makoto-seed"
 
@@ -505,6 +748,41 @@ pruned cut lists, are decoded only.
 Their statements still need independent proofs. The release and source
 pins must be trusted, and this command does not rebuild the executable.
 
+On the same inputs, `replay-sliced` also checks [focused slices](sliced-focus-test.sh).
+The `replay-countdown` mode additionally checks [recursive arguments](countdown-test.sh).
+Each mode reconstructs the supported cases from the pinned source and
+reports the number of envelopes it could only decode.
+Use `replay-tree` for the additional tree cases and `replay-abstract`
+to include [observation data](observed-data-test.sh). The
+`replay-focused` mode also checks [multi-row witnesses](focused-data-test.sh)
+against the reconstructed columns and row order. Use `replay-context`
+with the same arguments to additionally replay [unprepared contextual
+and focused singleton witnesses](context-data-test.sh). The checker
+reconstructs the signed cells from the regenerated statement before
+applying the supplied multipliers. A standalone sparse envelope can be
+decoded independently of its enclosing certificate. Its selection is
+still outside this replay mode. An exhausted bound or
+unrecognized case cannot establish a new proof.
+
+The optional `replay-grounded` and `replay-cases` commands accept
+the same arguments as `replay-context`. They add checks for grounded
+arithmetic components and [Boolean case splits](cases-test.sh).
+The [archive tests](archive-test.sh) exercise a 128 MiB aggregate limit.
+The limit for individual source files remains 16 MiB.
+
+The [Norito statement generator](tools/legacy.mkt) reads a locked 0.1
+package and emits a NUL-framed archive of IDs and statements. From the
+checkout run the following commands to reproduce all 2,804 statements
+from the included source closure. The test compares every byte and
+checks modified sources and locks. A matching archive establishes
+statement identity. Proof replay requires a separate check.
+
+```sh
+out=target/selfhost
+sh selfhost/norito-definitions-test.sh "$out/makoto-models" "$out/makoto-package"
+"$out/makoto-models" selfhost/norito-pinned/norito selfhost/norito.sources archive > "$out/norito.statements"
+```
+
 For an archive with a statement inventory, the following check establishes
 all the supplied statements without requiring a graph export.
 
@@ -520,7 +798,7 @@ It supports the empty package definition set used by this bootstrap.
 `makoto-claims extract < syntax.json > statements.bin` converts the
 production observer's syntax stream. Each decoded statement is limited
 to 262,143 bytes, each ID to 65,535 bytes and the complete output to
-64 MiB. The reader accepts up to 1,024 outer binders and 1,024 hypotheses
+128 MiB. The reader accepts up to 1,024 outer binders and 1,024 hypotheses
 per statement. Use the observer for a separate export from production
 Core to compare with the Makoto source inventory.
 

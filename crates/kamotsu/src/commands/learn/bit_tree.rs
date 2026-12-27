@@ -7,12 +7,12 @@ use super::{
     data::splitmix,
     fit::clean_run,
     numeric,
-    options::{HiddenWidth, OutputLength, Sampling, Structure, Task},
+    options::{HiddenWidth, Order, OutputLength, Sampling, Structure, Task},
     shape::Shape,
 };
 use makoto_base::FileId;
 use makoto_core::{FnId, IntTy, LocalOrigin, Program, Ty, TypeDef, TypeId};
-use makoto_interp::{Interpreter, Outcome, SpecValue, Value};
+use makoto_interp::{Interpreter, Outcome, Run, SpecValue, Value};
 use makoto_learn::{
     bit_tree::{fit, Tree},
     discover::{self, Graph, Wire},
@@ -34,15 +34,29 @@ enum Method {
     BitTree,
     Discover,
     Representation,
-    Induce(bool),
+    Induce {
+        order: Order,
+        mode: induction::Counterexamples,
+        probe_values: Option<Vec<u64>>,
+        query_limit: usize,
+    },
     Memory,
+}
+
+struct InductionReport {
+    order: Order,
+    mode: induction::Counterexamples,
+    stats: induction::Stats,
+    digest: Option<String>,
+    probe_values_digest: Option<String>,
+    query_limit: usize,
 }
 
 pub(super) struct Wide {
     layout: Layout,
     predictor: Model,
     search: Option<wide::Report>,
-    induction: Option<(induction::Stats, Option<String>)>,
+    induction: Option<InductionReport>,
     samples: usize,
 }
 
@@ -274,6 +288,19 @@ impl Input {
     }
 }
 
+fn word(run: Run, result: IntTy) -> Result<u64, String> {
+    if !clean_run(&run) {
+        return Err("wide record learning requires clean interpreter runs".into());
+    }
+    let Outcome::Returned(Value::Int(value, ty)) = run.outcome else {
+        return Err("wide record evaluation did not return an integer".into());
+    };
+    if ty != result || !ty.contains(value) {
+        return Err("wide record result disagrees with its declared type".into());
+    }
+    Ok(value as u64)
+}
+
 fn evaluate(
     interpreter: &Interpreter<'_>,
     id: FnId,
@@ -286,17 +313,8 @@ fn evaluate(
     let mut labels = Vec::with_capacity(batch.len());
     let mut steps = 0;
     for run in runs {
-        if !clean_run(&run) {
-            return Err("wide record learning requires clean interpreter runs".into());
-        }
-        let Outcome::Returned(Value::Int(value, ty)) = run.outcome else {
-            return Err("wide record evaluation did not return an integer".into());
-        };
-        if ty != result || !ty.contains(value) {
-            return Err("wide record result disagrees with its declared type".into());
-        }
-        labels.push(value as u64);
         steps += run.steps;
+        labels.push(word(run, result)?);
     }
     Ok((labels, steps))
 }
@@ -387,14 +405,20 @@ impl Wide {
         teacher: FnId,
         target: FnId,
         samples: usize,
-        learned: bool,
+        options: &super::Options,
+        probe_values: Option<Vec<u64>>,
     ) -> Result<Self, String> {
         Self::train(
             p,
             teacher,
             Layout::new(p, teacher, target)?,
             samples,
-            Method::Induce(learned),
+            Method::Induce {
+                order: options.ranking,
+                mode: options.counterexamples,
+                probe_values,
+                query_limit: options.probe_limit,
+            },
         )
     }
 
@@ -424,7 +448,7 @@ impl Wide {
             samples,
             !matches!(
                 method,
-                Method::Representation | Method::Induce(_) | Method::Memory
+                Method::Representation | Method::Induce { .. } | Method::Memory
             ),
         )?;
         let mut state = TRAIN;
@@ -442,7 +466,105 @@ impl Wide {
         let bits = layout.result.bits();
         let mut induction_report = None;
         let (predictor, search) = match method {
-            Method::Representation | Method::Induce(_) | Method::Memory => {
+            Method::Induce {
+                order,
+                mode,
+                probe_values,
+                query_limit,
+            } => {
+                let costs = (order != Order::Size).then(induction::Costs::builtin);
+                let ranking = match &costs {
+                    None => induction::Ranking::Size,
+                    Some(c) if order == Order::Adaptive => induction::Ranking::Adaptive(c),
+                    Some(c) => induction::Ranking::Learned(c),
+                };
+                let mut stats = induction::Stats::default();
+                // Keep one interpreter worker across the adaptive calls.
+                // Each label still comes from a fresh machine invocation.
+                let args = |row: &[u64]| {
+                    layout
+                        .params
+                        .iter()
+                        .map(|(_, input)| input.value(row))
+                        .collect::<Vec<_>>()
+                };
+                let program = if matches!(
+                    mode,
+                    induction::Counterexamples::Bit | induction::Counterexamples::Feedback
+                ) {
+                    interpreter.with_comparison_runner(teacher, |call| {
+                        let query = |row: &[u64]| {
+                            let (run, orderings) = call(&args(row)).map_err(|e| e.to_string())?;
+                            Ok((word(run, layout.result)?, orderings))
+                        };
+                        if mode == induction::Counterexamples::Bit {
+                            // Reduce the trace on the teacher side. Even its
+                            // length would be extra information for the learner.
+                            induction::learn_with_bit(
+                                &rows, &layout.widths, &labels, bits,
+                                |row, request| query(row).map(|(y, orders)| {
+                                    (y, request.then(|| induction::comparison_bit(&orders)))
+                                }),
+                                ranking, induction::WORK_LIMIT, &layout.options, query_limit, &mut stats,
+                            )
+                        } else {
+                            induction::learn_with_feedback(
+                                &rows, &layout.widths, &labels, bits, query,
+                                ranking, induction::WORK_LIMIT, &layout.options, query_limit, &mut stats,
+                            )
+                        }
+                    })
+                } else {
+                    interpreter.with_function_runner(teacher, |call| {
+                        let query = |row: &[u64]| {
+                            word(call(&args(row)).map_err(|e| e.to_string())?, layout.result)
+                        };
+                        if mode == induction::Counterexamples::Opaque {
+                            induction::learn_opaque(
+                                &rows, &layout.widths, &labels, bits, query,
+                                ranking, induction::WORK_LIMIT, &layout.options,
+                                probe_values.as_deref().unwrap_or_default(), query_limit, &mut stats,
+                            )
+                        } else {
+                            induction::learn_checked_with_core(
+                                &rows, &layout.widths, &labels, bits, query,
+                                ranking, induction::WORK_LIMIT, mode, &layout.options,
+                                (mode == induction::Counterexamples::Guided).then_some((p, teacher)), &mut stats,
+                            )
+                        }
+                    })
+                }.map_err(|e| e.to_string())?.map_err(|e| {
+                        let detail = if mode == induction::Counterexamples::Off {
+                            String::new()
+                        } else {
+                            format!(", checked={}, found={}", stats.coverage.checked, stats.coverage.found)
+                        };
+                        format!(
+                            "{e} (work={}, candidates={}, peak_classes={}, rounds={}, fallbacks={}, queries={}{detail})",
+                            stats.work, stats.candidates, stats.peak_classes, stats.rounds, stats.fallbacks, stats.queries
+                        )
+                    })?;
+                let digest =
+                    costs.map(|c| format!("sha256:{:x}", Sha256::digest(c.table().as_bytes())));
+                // Match rows_digest, preserving order independently of JSON whitespace.
+                let probe_values_digest = probe_values.map(|values| {
+                    let mut hash = Sha256::new();
+                    for x in values {
+                        hash.update(x.to_le_bytes());
+                    }
+                    format!("sha256:{:x}", hash.finalize())
+                });
+                induction_report = Some(InductionReport {
+                    order,
+                    mode,
+                    stats,
+                    digest,
+                    probe_values_digest,
+                    query_limit,
+                });
+                (Model::Program(program), None)
+            }
+            Method::Representation | Method::Memory => {
                 // Only the checked teacher can label additional full-record
                 // interventions. It cannot expose its source to the fitter.
                 let query = |row: &[u64]| {
@@ -459,22 +581,6 @@ impl Wide {
                 };
                 let predictor = if matches!(method, Method::Memory) {
                     Model::Memory(memory::learn(&rows, &layout.widths, &labels, bits, query)?)
-                } else if let Method::Induce(learned) = method {
-                    let costs = learned.then(induction::Costs::builtin);
-                    let ranking = costs
-                        .as_ref()
-                        .map_or(induction::Ranking::Size, induction::Ranking::Learned);
-                    let mut stats = induction::Stats::default();
-                    let program = induction::learn_with(
-                        &rows, &layout.widths, &labels, bits, query, ranking, induction::WORK_LIMIT, &mut stats
-                    ).map_err(|e| format!(
-                        "{e} (work={}, candidates={}, peak_classes={}, rounds={}, fallbacks={}, queries={})",
-                        stats.work, stats.candidates, stats.peak_classes, stats.rounds, stats.fallbacks, stats.queries
-                    ))?;
-                    let digest =
-                        costs.map(|c| format!("sha256:{:x}", Sha256::digest(c.table().as_bytes())));
-                    induction_report = Some((stats, digest));
-                    Model::Program(program)
                 } else {
                     Model::Expansion(representation::learn(
                         &rows,
@@ -674,7 +780,14 @@ impl Wide {
                 )
             }
             Model::Program(m) => {
-                let (stats, digest) = self.induction.as_ref().expect("induction report");
+                let InductionReport {
+                    order,
+                    mode,
+                    stats,
+                    digest,
+                    probe_values_digest,
+                    query_limit,
+                } = self.induction.as_ref().expect("induction report");
                 let mut columns = BTreeSet::new();
                 let code: Vec<_> = m
                     .steps()
@@ -702,16 +815,70 @@ impl Wide {
                         })
                     })
                     .collect();
-                (
-                    json!({"family":"program","program":code,
-                    "ranking":if digest.is_some() { "learned" } else { "size" },
+                let mut info = json!({
+                    "family":"program","program":code,"ranking":order.name(),
                     "cost_table_digest":digest,
                     "search":{"work":stats.work,"work_limit":induction::WORK_LIMIT,
                         "candidates":stats.candidates,"peak_classes":stats.peak_classes,
                         "rounds":stats.rounds,"fallbacks":stats.fallbacks},
-                    "additional_queries":m.queries,"refinement":rounds}),
-                    columns,
-                )
+                    "additional_queries":m.queries,"refinement":rounds
+                });
+                if *order == Order::Adaptive {
+                    info["search"]["size_work"] = json!(stats.size_work);
+                    info["search"]["learned_work"] = json!(stats.work - stats.size_work);
+                    info["search"]["selected"] = json!(if stats.selected_size == Some(true) {
+                        "size"
+                    } else {
+                        "learned"
+                    });
+                }
+                if *mode != induction::Counterexamples::Off {
+                    let c = &stats.coverage;
+                    info["counterexamples"] = json!({
+                        "mode":mode.name(), "checked":c.checked, "queries":c.queries,
+                        "found":c.found, "exhaustive":c.exhaustive,
+                        "corrections":c.corrections, "refits":c.refits
+                    });
+                    if c.grid_side != 0 {
+                        info["counterexamples"]["grid_side"] = json!(c.grid_side);
+                    }
+                    if *mode == induction::Counterexamples::Bit {
+                        info["counterexamples"]["feedback_bits"] = json!(c.feedback_bits);
+                    }
+                    if matches!(
+                        mode,
+                        induction::Counterexamples::Bit | induction::Counterexamples::Feedback
+                    ) {
+                        info["counterexamples"]["feedback_queries"] = json!(c.feedback_queries);
+                        info["counterexamples"]["feedback_found"] = json!(c.feedback_found);
+                    }
+                    if matches!(
+                        mode,
+                        induction::Counterexamples::Opaque
+                            | induction::Counterexamples::Bit
+                            | induction::Counterexamples::Feedback
+                    ) {
+                        info["counterexamples"]["opaque_queries"] = json!(c.opaque_queries);
+                        info["counterexamples"]["opaque_found"] = json!(c.opaque_found);
+                        info["counterexamples"]["range_guards"] = json!(c.range_guards);
+                        info["counterexamples"]["shift_guards"] = json!(c.shift_guards);
+                        if *query_limit != induction::QUERY_LIMIT {
+                            info["counterexamples"]["query_limit"] = json!(query_limit);
+                        }
+                        if let Some(hash) = probe_values_digest {
+                            info["counterexamples"]["probe_values_digest"] = json!(hash);
+                            info["counterexamples"]["probe_values"] = json!(c.probe_values);
+                            info["counterexamples"]["value_queries"] = json!(c.value_queries);
+                            info["counterexamples"]["value_found"] = json!(c.value_found);
+                        }
+                    }
+                    if *mode == induction::Counterexamples::Guided {
+                        info["counterexamples"]["guidance_values"] = json!(c.guidance_values);
+                        info["counterexamples"]["guided_queries"] = json!(c.guided_queries);
+                        info["counterexamples"]["guided_found"] = json!(c.guided_found);
+                    }
+                }
+                (info, columns)
             }
             Model::Expansion(m) => {
                 let axes: Vec<_> = m

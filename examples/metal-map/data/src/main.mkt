@@ -1,0 +1,102 @@
+use std::fs::create_dir_all;
+use std::fs::write_new;
+use std::mt19937::next_word;
+use std::mt19937::seed;
+use std::path::join;
+
+// A partial final thread group exercises the Metal kernel's tail.
+const PIXELS: usize = 65539;
+
+fn pixels(source: &mut Vec<u8>, expected: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    if source.len() != 0 || expected.len() != 0 {
+        return false;
+    }
+    let inputs = vec_try_reserve(&mut source, PIXELS * 12);
+    let outputs = vec_try_reserve(&mut expected, PIXELS * 4);
+    if !inputs || !outputs {
+        return false;
+    }
+    let mut state: [u32; 624] = [0; 624];
+    seed(&mut state, 2027);
+    let mut i: usize = 0;
+    while i < PIXELS
+        invariant capacity(source) >= PIXELS * 12
+        invariant capacity(expected) >= PIXELS * 4
+        decreases PIXELS - i
+    {
+        if source.len() != i * 12 || expected.len() != i * 4 {
+            return false;
+        }
+        // randbytes(3) serializes the top 24 bits in little-endian order.
+        let word = next_word(&mut state, i % 624);
+        let r = (word >> 8) as% u8;
+        let g = (word >> 16) as% u8;
+        let b = (word >> 24) as% u8;
+        // Three input words and one independent opaque ARGB reference.
+        let rgb = [r, 0, 0, 0, g, 0, 0, 0, b, 0, 0, 0];
+        let argb = [b, g, r, 255];
+        vec_extend_from_slice(&mut source, &rgb);
+        vec_extend_from_slice(&mut expected, &argb);
+        i += 1;
+    }
+    return source.len() == PIXELS * 12 && expected.len() == PIXELS * 4;
+}
+
+// Regenerating a fixture replaces its two ordinary files. Opening for
+// reading first rejects directories, devices and final symlinks.
+fn save(path: &[u8], data: &[u8]) -> Result<(), i64>
+    uses fs
+{
+    let h = os_open(&path, path.len(), 0);
+    if h > 0 {
+        let closed = os_close(h);
+        if closed < 0 {
+            return Err(closed);
+        }
+        let removed = os_unlink(&path, path.len());
+        if removed < 0 {
+            return Err(removed);
+        }
+    } else if h != -2 {
+        return Err(h);
+    }
+    write_new(&path, &data)
+}
+
+fn generate(dir: &[u8]) -> Result<(), i64>
+    uses fs, alloc
+{
+    let src = join(&dir, b"pixels.bin")?;
+    let dst = join(&dir, b"expected.bin")?;
+    let mut source: Vec<u8> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    let ready = pixels(&mut source, &mut expected);
+    if !ready {
+        return Err(-12);
+    }
+    create_dir_all(&dir)?;
+    save(&src, &source)?;
+    save(&dst, &expected)
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut dir = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut dir);
+    let more = os_arg(2, &mut extra);
+    if n <= 0 || more != -2 {
+        eprint_bytes(b"usage: pixel_data DIRECTORY\n");
+        return 2;
+    }
+    match generate(&dir[0..n as usize]) {
+        Ok(_) => 0,
+        Err(_) => {
+            eprint_bytes(b"pixel_data: cannot generate pixels.bin and expected.bin\n");
+            1
+        }
+    }
+}

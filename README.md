@@ -84,11 +84,25 @@ Makoto compiler, a local package driver and a source verifier for a subset of th
 From a clean checkout, `sh selfhost/bootstrap.sh --snapshot` rebuilds the compiler
 and package driver without Rust, compares successive generations,
 regenerates and proves the pinned statements for the compiler, package
-driver, two statement checkers and witness audit, and tests
-the arithmetic kernel, six individual library modules and the complete
-`ipaddr`, `language_tags` and `http1` packages. A C11 compiler
-and POSIX host provide the native target. Use `sh selfhost/kit.sh` to
-package and retest a standalone bootstrap.
+driver, two statement checkers and witness audit. It also tests the
+arithmetic kernel, individual library modules and the complete
+`ipaddr`, `language_tags` and `http1` packages. A C11 compiler and POSIX
+host provide the native target. Use `sh selfhost/kit.sh` to package
+and retest a standalone bootstrap.
+
+The [compiler and verification results](docs/native-proof-tasks.md#request-buffers-and-server-counters-on-2026-12-27)
+separate source statements established by Makoto from stored witnesses
+it can replay. The [library build report](docs/native-proof-tasks.md#actix-server-and-message-library-checks-on-2026-12-27)
+lists the remaining failures in package locking and compilation.
+
+With the [pinned catalog](docs/native-proof-tasks.md#library-packages-on-2026-12-26)
+available locally, the Makoto driver can verify the 76 exported source
+trees offline. The command checks file names, modes and contents against
+the catalog, independently of whether the compiler supports each package.
+
+```sh
+target/selfhost/makoto-package verify-catalog "$CATALOG" libraries/export-sources.toml
+```
 
 The starting snapshot is generated C. To regenerate it independently,
 `sh selfhost/bootstrap.sh --from-kamotsu` uses installed Kamotsu. The seed accepts a

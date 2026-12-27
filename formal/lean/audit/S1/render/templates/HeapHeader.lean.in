@@ -1,0 +1,38 @@
+import Makoto.V2
+import HeapBridge
+import HeapControls
+
+namespace Makoto.S1.Heap.Contracts.Fixture
+open NativeProof.CoreJson Windows
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+private def witness : J := @tree@
+def raw : CoreBytes.Bytes := (@size@, 0x@hex@)
+
+private theorem encoded : CoreBytes.encode 64 witness = some raw := by decide +kernel
+private def program : Schema.Program :=
+  (Schema.decode witness).getD ⟨"",[],[],[],[],[],[],[],none⟩
+private theorem projected : CoreBytes.Projected raw Schema.decode program :=
+  ⟨64, witness, encoded, by core_refl⟩
+
+theorem accepted : ∃ p, CoreBytes.Projected raw Schema.decode p := ⟨program,projected⟩
+
+private theorem checked : [@sites@] =
+    [@expected@] := by core_refl
+
+theorem complete : Linked program (.Int .U8) "u8" := by
+  intro α op yes
+  cases op <;> first | contradiction | skip
+@routes@
+
+theorem execution {α : Type} (op : Call α) (yes : declared op = true)
+    (o : Oracle) (k : Nat) :
+    ∀ q, CoreBytes.Projected raw Schema.decode q →
+      ∃ i g f, direct q i = some (g,f) ∧ record (.Int .U8) "u8" (tag op) = some f ∧
+        (Requires g op ↔ Pre op) ∧
+        (Requires g op → ∃ r n, run o k op = some (r,n) ∧ n = k + draws op ∧
+          Ensures f op r ∧ Post op r) :=
+  source projected complete yes o k
+
+end Makoto.S1.Heap.Contracts.Fixture

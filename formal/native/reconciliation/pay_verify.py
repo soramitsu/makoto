@@ -8,15 +8,13 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import (arm, carry_run, compare_batches, execution, pay_arm, pay_arm_tests,
+    from . import (arm, carry_run, compare_batches, pay_arm,
                    pay_core, source, verify)
 else:
     import arm
     import carry_run
     import compare_batches
-    import execution
     import pay_arm
-    import pay_arm_tests
     import pay_core
     import source
     import verify
@@ -67,8 +65,8 @@ def generate(base, carry, root, out):
     source.expect("payment projection", proof["core"]["core"], CORE)
     linked = (HERE / "PayLinked.lean.in").read_text(encoding="utf-8")
     linked = linked.replace("@ENTRY@", entry).replace("@ITERATION@", iteration)
-    machine, proof["execution"] = execution.serialize(raw, entry, iteration, "PayExecution.lean.in")
-    controls, proof["controls"] = pay_arm_tests.module(raw)
+    machine, proof["execution"] = arm.batch_module("image", raw, "PayExecution.lean.in", entry, iteration)
+    controls, proof["controls"] = arm.batch_module("pay", raw, "PayControls.lean.in")
     compare_batches.check_driver(root, proof, out)
     for name, text in [("PayCore", core), ("PayLinked", linked),
                        ("PayExecution", machine), ("PayControls", controls)]:

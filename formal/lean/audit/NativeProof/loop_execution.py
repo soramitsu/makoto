@@ -12,7 +12,6 @@ import tempfile
 from fixture_cli import lean_environment, rehearsal_flags
 
 import branch_execution
-import loop_goals
 from runtime_arithmetic import block
 from runtime_frames import fold_gate
 import mixed_receipt as mixed
@@ -198,8 +197,7 @@ def check_driver(execute):
 def check_interpreter():
     # The branch audit checks the whole-local assignment used on the back-edge.
     branch_execution.check_interpreter(mixed.core.ROOT)
-    if loop_goals.extract(loop_goals.SOURCE.read_text()) != loop_goals.OUTPUT.read_text():
-        raise ValueError("Ukehi's loop obligation rules have changed")
+    subprocess.run(["bash", Path(__file__).with_name("lowering.sh"), "loop_goals"], check=True)
     root = mixed.core.ROOT / "crates/makoto-interp/src"
     execute = (root / "exec.rs").read_text()
     # The countdown body has no calls. It cannot enter Step::Descend, so

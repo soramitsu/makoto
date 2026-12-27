@@ -14,67 +14,45 @@ import struct
 
 if __package__:
     from . import adaptive_batch as batch, adaptive_selector as selector, adaptive_verify as av
-    from . import residual_entry, residual_regular, residual_checked
 else:
     import adaptive_batch as batch
     import adaptive_selector as selector
     import adaptive_verify as av
-    import residual_entry
-    import residual_regular
-    import residual_checked
 
 
 HERE = Path(__file__).resolve().parent
 require = av.require
-FRAME = {"keep": (0, 1), "saves": (24, 36), "pointers": (39, 47),
-         "restore": (976, 988), "ret": (988, 989)}
-MIXED = {
-    "conservation": (805, 811), "known": (811, 814), "validate": (814, 836),
-    "accumulate": (836, 853), "success": (853, 878), "invalid": (892, 894),
-    "unknown": (904, 906), "reason": (906, 908), "failure": (908, 930),
-    "stores": (972, 976),
-}
-PRINTS = {
-    "AdaptiveSelectorTree": selector.PRINTS["AdaptiveSelectorTree"],
-    "AdaptiveSelectorRelease": selector.PRINTS["AdaptiveSelectorRelease"],
-    "ResidualCode": ("A64.Residual", ""),
-    "ResidualMachine": ("A64.Residual", "cbByte cbWidths"),
-    "ResidualProof": ("A64.Residual", "lifted"),
-    "ResidualAgreement": ("A64.Residual", "mixedRow"),
-    "ResidualFrameCode": ("A64.Residual.Frame", ""),
-    "ResidualFrame": ("A64.Residual.Frame", "setup columns restored frameless"),
-    **residual_entry.PRINTS,
-    **residual_regular.PRINTS,
-    **residual_checked.PRINTS,
-    "ResidualLinked": ("A64.Residual", "equations selection agreement batch chunks retry"),
-    "ResidualBytes": ("A64.Residual.Bytes", "location littleEndian exactRow sample stable batchFromBytes"),
-}
+TOOLS = HERE / "projection"
+CATALOG = {group: {name: tuple(info) for name, info in entries}
+           for group, entries in json.loads((TOOLS / "catalog.json").read_bytes()).items()}
+PRINTS = CATALOG["projection"]
+BLOCKS = (TOOLS / "blocks.json").read_bytes()
+BATCH_OFFSET = 0x449d0
+
+
+def render(mode, *inputs):
+    return av.arm.run_checker("reconciliation/projection", [mode], inputs)
+
+
+def batch_bytes(words):
+    require(len(words) == 989 and all(type(w) is int and 0 <= w < 2**32 for w in words),
+            "expected a 989-word residual kernel")
+    return struct.pack("<989I", *words)
 
 
 def coverage():
-    """Account for shared exits once and keep address/ABI-only words separate."""
-    def pcs(parts):
-        return {i for a, b in parts for i in range(a, b)}
-
-    blocks = {"entry": residual_entry.BLOCKS, "regular": residual_regular.BLOCKS.values(),
-              "mixed": MIXED.values(), "checked": residual_checked.RUNS}
-    scalar = set().union(*(pcs(v) for v in blocks.values()))
-    sample = set(range(171, 749))
-    other = pcs(FRAME.values()) - scalar
-    require(other == pcs(residual_entry.OPAQUE) - sample, "inconsistent frame blocks")
-    require(not (scalar & (sample | other)) and scalar | sample | other == set(range(989)),
-            "incomplete or overlapping ARM64 projection")
-    return {"scalar": len(scalar), "sample": len(sample), "pointer_frame_and_abi": len(other),
-            "scalar_block_words_including_sharing": {k: len(pcs(v)) for k, v in blocks.items()}}
+    return json.loads(render("coverage", b"", BLOCKS))
 
 
-def literals(words, blocks, namespace):
-    lines = ["import AdaptiveInduction", "namespace " + namespace]
-    for name, (start, stop) in blocks.items():
-        body = ", ".join(hex(w) for w in words[start:stop])
-        lines.append(f"def {name} : List Nat := [{body}]")
-    lines.append("end " + namespace)
-    return ("\n".join(lines) + "\n").encode()
+def image_source(data, words):
+    report, lean = render("image", batch_bytes(words), data).split(b"\n", 1)
+    return json.loads(report), lean
+
+
+def sources(names, generated):
+    require(generated.keys() <= names.keys(), "unexpected generated module")
+    return {name: generated[name] if name in generated else (HERE / (name + ".lean")).read_bytes()
+            for name in names}
 
 
 def projection(machine, image, *, schedule="residual"):
@@ -101,16 +79,11 @@ def projection(machine, image, *, schedule="residual"):
 
 
 def modules(words, reduction):
-    dynamic = {"AdaptiveSelectorRelease": reduction,
-               "ResidualCode": literals(words, MIXED, "NiuePay.A64.Residual"),
-               "ResidualFrameCode": literals(words, FRAME, "NiuePay.A64.Residual.Frame")}
-    for part in (residual_entry, residual_regular, residual_checked):
-        sources = part.modules(words)
-        require(set(sources) == set(part.PRINTS) and not dynamic.keys() & sources.keys(),
-                "inconsistent module inventory")
-        dynamic.update(sources)
-    return {name: dynamic[name] if name in dynamic else (HERE / (name + ".lean")).read_bytes()
-            for name in PRINTS}
+    result = json.loads(render("project", batch_bytes(words), BLOCKS))
+    require(result.pop("coverage") == coverage(), "inconsistent ARM64 projection")
+    generated = {k: v.encode() for k, v in result.items()}
+    generated["AdaptiveSelectorRelease"] = reduction
+    return sources(PRINTS, generated)
 
 
 def prove(sources, out, lean_bin, *, prints=PRINTS):

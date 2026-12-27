@@ -1,0 +1,160 @@
+// Native inputs and independent answers. Emit one complete domain before
+// the host replicates the blocks for vectorized, allocation-free C calls.
+use std::decimal::argument;
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::shuffle;
+
+fn number(x: u64)
+    uses io
+{
+    print_uint(x);
+    println();
+}
+
+fn domain() -> bool
+    uses io, alloc
+{
+    let mut ranks: Vec<u32> = vec_new();
+    for i in 0usize..65536 {
+        let room = vec_try_reserve(&mut ranks, 1);
+        if !room {
+            return false;
+        }
+        vec_push(&mut ranks, i as u32);
+    }
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 71);
+    let ok = shuffle(&mut state, &mut cursor, &mut ranks);
+    if !ok || ranks.len() != 65536 {
+        return false;
+    }
+    let offset = [10u64, 11, 10, 9, 9, 10, 11, 10];
+    for i in 0usize..65536 {
+        if i >= ranks.len() || ranks[i] >= 65536 {
+            return false;
+        }
+        let x = ((ranks[i] / 256) as u8) as u64;
+        let y = ((ranks[i] % 256) as u8) as u64;
+        let band = if x < 32 {
+            0u64
+        } else if x < 128 {
+            1u64
+        } else if x < 208 {
+            2u64
+        } else {
+            3u64
+        };
+        number(x);
+        number(y);
+        number(band);
+        number(if x > y { x - y } else { y - x });
+        number(3 * x + 5 * y + 7);
+        number(2 * x + offset[(x / 32) as usize]);
+    }
+    true
+}
+
+fn edge(keys: &[u32], target: u32, expected: u64)
+    uses io
+{
+    number(keys.len() as u64);
+    for i in 0usize..keys.len() {
+        number(keys[i] as u64);
+    }
+    number(target as u64);
+    number(expected);
+}
+
+fn edges()
+    uses io
+{
+    let empty = [0u32];
+    edge(&empty[0..0], 7, u64::MAX);
+    let single = [0u32];
+    edge(&single, 0, 0);
+    edge(&single, 1, u64::MAX);
+    let repeated = [2u32, 2, 2];
+    edge(&repeated, 2, 1);
+    let duplicate = [0u32, 2000, 2000];
+    edge(&duplicate, 2000, 1);
+    let spaced = [100u32, 500, 900];
+    edge(&spaced, 900, 2);
+    let extremes = [0u32, u32::MAX];
+    edge(&extremes, u32::MAX, 1);
+    let small = [0u32, 3];
+    edge(&small, u32::MAX, u64::MAX);
+}
+
+fn search(spacing: usize, misses: usize) -> bool
+    uses io
+{
+    if spacing != 1000 && spacing != 1100 {
+        return false;
+    }
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 28);
+    let mut keys = [0u32; 65535];
+    for i in 0usize..65535 {
+        let jitter = below(&mut state, &mut cursor, spacing - 1);
+        if jitter >= spacing - 1 {
+            return false;
+        }
+        let base = if spacing == 1000 { i * 1000 } else { i * 1100 };
+        keys[i] = (base + jitter) as u32;
+        number(keys[i] as u64);
+    }
+    let mut indices = [0usize; 32768];
+    let mut missing = [0u32; 32768];
+    for i in 0usize..32768 {
+        indices[i] = below(&mut state, &mut cursor, 65535);
+        if i < misses {
+            missing[i] = 1;
+        }
+    }
+    let ok = shuffle(&mut state, &mut cursor, &mut missing);
+    if !ok {
+        return false;
+    }
+    for i in 0usize..32768 {
+        let index = indices[i];
+        if index >= 65535 {
+            return false;
+        }
+        // The final key in each interval is unused, so adding one never hits.
+        number((keys[index] as u64) + (missing[i] as u64));
+        number(if missing[i] == 0 { index as u64 } else { u64::MAX });
+    }
+    true
+}
+
+fn main() -> u8
+    uses env, io, alloc
+{
+    let mode = match argument(1, 1) {
+        Some(n) => n,
+        None => {
+            return 2;
+        },
+    };
+    if mode == 1 {
+        let complete = domain();
+        return if complete { 0u8 } else { 1u8 };
+    }
+    edges();
+    for i in 0usize..65536 {
+        number(i as u64);
+        number(((i + 128) / 257) as u64);
+    }
+    let spacing = [1000usize, 1000, 1100, 1000];
+    let misses = [0usize, 8192, 8192, 32768];
+    for i in 0usize..4 {
+        let ok = search(spacing[i], misses[i]);
+        if !ok {
+            return 1;
+        }
+    }
+    0
+}

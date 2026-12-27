@@ -1,21 +1,23 @@
+use lex::next;
 use lex::at;
 use lex::digit_value;
 use lex::end;
 use lex::number_end;
 use lex::number_start;
 
-// Parse an explicitly wide word with four base-2^32 digits. Each limb
+// Parse a wide word with four base-2^32 digits. Each limb
 // update fits in 36 bits. The last carry must be zero, even when the
 // caller is interested only in the low word. Part 2 asks for the tag.
 pub fn number_half(s: &[u8], p: usize, part: usize) -> u64 {
     if p >= s.len() || p + 1 >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
     let limit: usize = number_end(&s, p);
     let start: usize = number_start(&s, p);
-    if limit <= start || limit >= s.len() || !at(&s, limit, b"u128") { return 0; }
+    if limit <= start || limit > s.len() { return 0; }
+    if limit != end(&s, p) && !at(&s, limit, b"u128") && !at(&s, limit, b"i128") { return 0; }
     let mut words: [u64; 4] = [0; 4];
     let mut i: usize = start;
     while i < limit
-        invariant i <= limit && limit < s.len()
+        invariant i <= limit && limit <= s.len()
         decreases limit - i
     {
         if s[i] == 95 {
@@ -41,7 +43,14 @@ pub fn number_half(s: &[u8], p: usize, part: usize) -> u64 {
         if carry != 0 { return 0; }
         i += 1;
     }
-    if part == 2 { return 39; }
+    if part == 2 {
+        if limit < end(&s, p) && at(&s, limit, b"i128") {
+            if words[3] > 2147483648 { return 0; }
+            if words[3] == 2147483648 && (words[0] != 0 || words[1] != 0 || words[2] != 0) { return 0; }
+            return 52;
+        }
+        return 39;
+    }
     let mut off: usize = 0;
     if part == 1 { off = 2; }
     let lo: u64 = words[off];
@@ -66,7 +75,7 @@ fn number_read(s: &[u8], p: usize, classify: bool) -> u64 {
     let digits: usize = number_end(&s, p);
     let start: usize = number_start(&s, p);
     if digits <= start || digits > stop { return 0; }
-    if digits < stop && at(&s, digits, b"u128") {
+    if digits < stop && (at(&s, digits, b"u128") || at(&s, digits, b"i128")) {
         if classify { return number_half(&s, p, 2); }
         return 0;
     }
@@ -128,6 +137,66 @@ pub fn number_type(s: &[u8], p: usize) -> usize {
     return number_read(&s, p, true) as usize;
 }
 
+// Only expression contexts may infer a wide word. Keep dimensions,
+// byte lists and other users of number_value on the narrow reader.
+pub fn expression_number(s: &[u8], p: usize) -> usize {
+    let kind: usize = number_type(&s, p);
+    if kind != 0 { return kind; }
+    return number_half(&s, p, 2) as usize;
+}
+
 pub fn number_value(s: &[u8], p: usize) -> u64 {
     return number_read(&s, p, false);
+}
+
+// Machine-size readers must never truncate a big literal.
+pub fn big_literal(s: &[u8], p: usize) -> usize {
+    if p >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    let q: usize = number_end(&s, p);
+    if q <= p || q >= s.len() || s[q] != 66 || end(&s, p) <= q { return 0; }
+    if at(&s, q, b"BigInt") { return 80; }
+    if at(&s, q, b"BigUint") { return 81; }
+    return 0;
+}
+
+// An unsigned constant may sum literal terms. Check each suffix and
+// intermediate result in source order, including unused declarations.
+// The semicolon offset is nonzero on success. Request that offset
+// before reading the value, since zero is itself a legal total.
+pub fn unsigned_total(s: &[u8], first: usize, kind: usize, end_only: bool) -> u64 {
+    if first >= s.len() || ((kind < 3 || kind > 6) && kind != 27) { return 0; }
+    let mut limit: u64 = 18446744073709551615;
+    if kind == 3 { limit = 255; }
+    else if kind == 27 { limit = 65535; }
+    else if kind == 4 { limit = 4294967295; }
+    let mut p: usize = first;
+    let mut total: u64 = 0;
+    let mut subtract: bool = false;
+    while p < s.len()
+        invariant total <= limit
+        decreases s.len() - p
+    {
+        let tag: usize = number_type(&s, p);
+        if tag != 9 && tag != kind { return 0; }
+        let term: u64 = number_value(&s, p);
+        if term > limit { return 0; }
+        if subtract {
+            if total < term { return 0; }
+            total -= term;
+        } else {
+            if term > limit - total { return 0; }
+            total += term;
+        }
+        let op: usize = next(&s, p);
+        if op <= p || op >= s.len() { return 0; }
+        if at(&s, op, b";") {
+            if end_only { return op as u64; }
+            return total;
+        }
+        subtract = at(&s, op, b"-");
+        if !subtract && !at(&s, op, b"+") { return 0; }
+        p = next(&s, op);
+        if p <= op { return 0; }
+    }
+    return 0;
 }

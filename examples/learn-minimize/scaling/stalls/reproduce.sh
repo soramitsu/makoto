@@ -31,19 +31,20 @@ cp -R "$src" "$old"
 patch -d "$old" -p1 < stalls/previous.patch
 
 # Run the final replay against the same restored optimizer as the timed runs.
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R stalls continuation "$runner/"
 cd "$runner"
 
 run_pair() {
     local name="$1"
     shift
-    python "$runner/paired.py" --previous "$old" --out "$work/$name.csv" "$@"
+    "$runner/paired.sh" --previous "$old" --out "$work/$name.csv" "$@"
 }
 
-python "$runner/benchmark.py" --workers 4 --out "$work/fixed.csv"
-python "$runner/benchmark.py" --workers 4 --scaled --out "$work/scaled.csv"
-python "$runner/benchmark.py" --workers 1 --instances 10 --out "$work/serial.csv"
+"$runner/benchmark.sh" --workers 4 --out "$work/fixed.csv"
+"$runner/benchmark.sh" --workers 4 --scaled --out "$work/scaled.csv"
+"$runner/benchmark.sh" --workers 1 --instances 10 --out "$work/serial.csv"
 run_pair main --workers 4 --repeats 4
 run_pair family --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85)
 run_pair weier-a --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 600)
@@ -62,7 +63,7 @@ run_pair short-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 
 run_pair sphere-extra --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1251 1300)
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    python "$runner/overhead.py" --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    "$runner/overhead.sh" --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
 done
 
 # COCO limits the length of an explicit instance selection. Split the
@@ -82,4 +83,4 @@ do
     tail -n +2 "$work/broad-$i.csv" >> "$work/broad.csv"
 done < "$work/blocks"
 
-python stalls.py "$work" --replay "$old"
+./study.sh stalls "$work" --replay "$old"

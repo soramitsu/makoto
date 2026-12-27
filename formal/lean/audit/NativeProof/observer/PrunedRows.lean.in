@@ -1,0 +1,18 @@
+import audit.NativeProof.PrunedReceiptCases
+open NativeProof NativeProof.PrunedReceipt.Cases NativeProof.PrunedReceipt.Data
+
+def main : IO Unit := do
+  let ok := materialize (PrunedReceipt.prepare preparedDs preparedClaim preparedHyps 16 [1] hints 1024) == some rows &&
+    materialize (prepared 0 false [1]) == some rows &&
+    materialize (prepared 0 true [2,3]) == some twoCuts &&
+    (emptyRoot []).isSome && (emptyRoot [1]).isNone &&
+    [[0],[1,1],[2,1],[1,2],[2^32-1],List.range' 1 129].all (fun cs => (prepared 0 false cs).isNone)
+  unless ok do throw (IO.userError "pruned scheduler differed on ordered matrices or cut consumption")
+  let checked := fun minimum ws cuts =>
+    let cert := certificate ws cuts
+    (replay minimum cert (EvidenceWire.render cert)).isSome
+  let valid := certificate weights [1]
+  unless (replayObserved valid (EvidenceWire.render valid)).isSome && checked 0 weights [1] && !checked 1 weights [1] && !checked 0 [[0,1,1]] [1] &&
+      !checked 0 weights [0] && !checked 0 weights [] &&
+      (replay 0 valid (EvidenceWire.render (certificate weights [2]))).isNone do
+    throw (IO.userError "pruned canonical receipt, edited claim, weights or cut bytes disagreed")

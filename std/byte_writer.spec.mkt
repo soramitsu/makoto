@@ -1,0 +1,42 @@
+/// Accumulate bytes in memory. A failed operation makes finish return None,
+/// including when more writes follow. No prefix is published on failure.
+pub struct Writer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+pub fn writer() -> Writer
+    uses alloc
+    ensures result.ok && result.data.len() == 0;
+
+pub fn put(out: &mut Writer, text: &[u8])
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() == old(out).data.len() + text.len();
+
+pub fn number(out: &mut Writer, n: u64)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() > old(out).data.len();
+
+/// Write an unsigned hexadecimal number without a prefix. Width is a
+/// minimum in 0..=16. An invalid width fails the writer.
+pub fn hexadecimal(out: &mut Writer, n: u64, width: usize)
+    uses alloc
+    ensures out.ok ==> old(out).ok && width <= 16 && out.data.len() >= old(out).data.len() + width;
+
+pub fn finish(out: Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(bytes) => out.ok && bytes.len() == out.data.len(),
+        None => !out.ok,
+    };
+
+example writer() admits Writer { data: [], ok: true };
+example writer() forbids Writer { data: [], ok: false };
+example put(Writer { data: [], ok: true } => Writer { data: [65], ok: true }, b"A");
+example put(Writer { data: [], ok: false } => Writer { data: [65], ok: true }, b"A") forbids ();
+example number(Writer { data: [], ok: true } => Writer { data: [48], ok: true }, 0);
+example number(Writer { data: [], ok: true } => Writer { data: [], ok: true }, 0) forbids ();
+example hexadecimal(Writer { data: [], ok: true } => Writer { data: [48, 97], ok: true }, 10, 2);
+example hexadecimal(Writer { data: [], ok: true } => Writer { data: [97], ok: true }, 10, 2) forbids ();
+example finish(Writer { data: [65], ok: true }) admits Some([65]);
+example finish(Writer { data: [65], ok: false }) forbids Some([65]);

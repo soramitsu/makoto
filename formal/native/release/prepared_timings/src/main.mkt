@@ -1,0 +1,682 @@
+// Replay raw paired CSVs and the receipt identities from the fixed-schema driver.
+use std::binary64::add;
+use std::binary64::div;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::find;
+use std::csv;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::float_parse::parse;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::sha256::hex;
+
+const ONE: u64 = 0x3ff0000000000000;
+
+fn input(path: &[u8]) -> Vec<u8>
+    uses alloc, fs
+{
+    match read(&path, 67108864) {
+        Ok(raw) => raw,
+        Err(_) => vec_new(),
+    }
+}
+
+fn document(raw: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    match compact(&raw) {
+        Some(doc) => doc,
+        None => vec_new(),
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() > 0 && a.len() == b.len() && find(&a, &b, 0) == 0
+}
+
+fn integer(data: &[u8]) -> u64 {
+    match parse_u64(&data) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+fn floating(data: &[u8]) -> u64 {
+    match parse(&data) {
+        Some(n) => if n < 0x7ff0000000000000 { n } else { 0 },
+        None => 0,
+    }
+}
+
+fn fraction(a: u64, b: u64) -> u64 {
+    match div(a, b) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn measure(data: &[u8], p: usize, decimal: bool) -> u64 {
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() {
+        return u64::MAX;
+    }
+    if decimal { floating(&data[p..stop]) } else { integer(&data[p..stop]) }
+}
+
+fn count(data: &[u8], obj: usize, key: &[u8]) -> u64 {
+    measure(&data, field(&data, obj, &key), false)
+}
+
+fn expected(data: &[u8], obj: usize, key: &[u8], bits: u64) -> bool {
+    bits > 0 && measure(&data, field(&data, obj, &key), true) == bits
+}
+
+fn digest(data: &[u8], obj: usize, key: &[u8], hash: &[u8]) -> bool {
+    let p = field(&data, obj, &key);
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() || stop - p != 66 || data[p] != 34 {
+        return false;
+    }
+    same(&data[p + 1..stop - 1], &hash)
+}
+
+fn size(i: usize) -> u64 {
+    let values = [0u64, 8, 32, 118, 119, 120, 127, 128, 256, 1024, 4096, 16384, 65535];
+    if i < 26 { values[i / 2] } else { u64::MAX }
+}
+
+fn row(data: &[u8], process: usize, pairs: usize, rows: &mut [[u64; 4]], start: usize) -> usize {
+    let mut v = [0u64; 12];
+    let mut pos = start;
+    for i in 0usize..13 {
+        let cell = match csv::field(&data, pos) {
+            Some(c) => c,
+            None => {
+                return 0;
+            },
+        };
+        if cell.start > cell.end || cell.end > data.len() || cell.last != (i == 12) {
+            return 0;
+        }
+        pos = cell.next;
+        if i == 2 || i == 4 {
+            let first = if i == 2 {
+                same(&data[cell.start..cell.end], b"true")
+            } else {
+                same(&data[cell.start..cell.end], b"ASCII")
+            };
+            let second = if i == 2 {
+                same(&data[cell.start..cell.end], b"false")
+            } else {
+                same(&data[cell.start..cell.end], b"multilingual")
+            };
+            if !first && !second {
+                return 0;
+            }
+            v[i] = if first { 0u64 } else { 1u64 };
+        } else if i < 8 {
+            v[i] = integer(&data[cell.start..cell.end]);
+            if v[i] == u64::MAX {
+                return 0;
+            }
+        } else if i < 12 {
+            v[i] = floating(&data[cell.start..cell.end]);
+            if v[i] == 0 {
+                return 0;
+            }
+        }
+    }
+    if v[0] != process as u64
+        || pairs == 0
+        || pairs > 1000000
+        || v[1] >= pairs as u64
+        || v[2] != ((v[1] % 2 + v[0] % 2) % 2)
+        || v[3] > 65535 {
+        return 0;
+    }
+    let n = v[3];
+    let prefix = if n < 128 { 1u64 } else if n < 16384 { 2u64 } else { 3u64 };
+    let frame = 40 + prefix + n;
+    let operations = 33554432u64 / frame;
+    let work = if operations < 512 {
+        512u64
+    } else if operations > 250000 {
+        250000u64
+    } else {
+        operations
+    };
+    if v[5] != frame || v[6] < frame || v[7] != work {
+        return 0;
+    }
+    for i in 0usize..26 {
+        if size(i) == n && (i % 2) as u64 == v[4] {
+            let slot = i *% pairs +% v[1] as usize;
+            if slot >= rows.len() {
+                return 0;
+            }
+            let prior = rows[slot];
+            if prior[0] != 0 {
+                return 0;
+            }
+            rows[slot] = [v[8], v[9], v[10], v[11]];
+            return pos;
+        }
+    }
+    0
+}
+
+fn samples(data: &[u8], process: usize, pairs: usize, rows: &mut [[u64; 4]]) -> bool {
+    let header = b"process,pair,rust_first,bytes,corpus,frame_length,output_capacity,operations,rust_cpu_ns,makoto_cpu_ns,rust_wall_ns,makoto_wall_ns,guard_sum";
+    let nl = find(&data, b"\n", 0);
+    if nl == 0 || nl >= data.len() {
+        return false;
+    }
+    let n = if data[nl - 1] == 13 { nl - 1 } else { nl };
+    if !same(&data[0..n], &header) {
+        return false;
+    }
+    let mut pos = nl + 1;
+    for i in 0usize..rows.len() {
+        if pos >= data.len() {
+            return false;
+        }
+        let next = row(&data, process, pairs, &mut rows, pos);
+        if next <= pos || next > data.len() {
+            return false;
+        }
+        pos = next;
+    }
+    pos == data.len()
+}
+
+fn median(values: &mut [u64]) -> u64 {
+    if values.len() == 0 {
+        return 0;
+    }
+    for i in 1usize..values.len() {
+        let mut j = i;
+        while j > 0
+            invariant j <= i
+            decreases j
+        {
+            if values[j] >= values[j - 1] {
+                break;
+            }
+            slice_swap(&mut values, j, j - 1);
+            j -= 1;
+        }
+    }
+    let mid = values.len() / 2;
+    if mid >= values.len() {
+        return 0;
+    }
+    if values.len() % 2 == 1 {
+        return values[mid];
+    }
+    if mid == 0 {
+        return 0;
+    }
+    match add(values[mid - 1], values[mid]) {
+        Some(n) => fraction(n, 0x4000000000000000u64),
+        None => 0,
+    }
+}
+
+fn members(data: &[u8], object: usize) -> usize {
+    if object >= data.len() || data[object] != 123 {
+        return 0;
+    }
+    let mut pos = object + 1;
+    let mut count = 0usize;
+    while pos < data.len()
+        invariant count < pos
+        decreases data.len() - pos
+    {
+        if data[pos] != 34 {
+            return 0;
+        }
+        let colon = end(&data, pos);
+        if colon <= pos || colon >= data.len() || data[colon] != 58 {
+            return 0;
+        }
+        let next = end(&data, colon + 1);
+        if next <= colon + 1 || next >= data.len() {
+            return 0;
+        }
+        count += 1;
+        if data[next] == 125 {
+            return count;
+        }
+        if data[next] != 44 {
+            return 0;
+        }
+        pos = next + 1;
+    }
+    0
+}
+
+fn record(totals: &mut [u64; 8], ratio: u64, offset: usize) -> bool {
+    if offset > 3 || ratio == 0 {
+        return false;
+    }
+    let k = if ratio > ONE { offset } else if ratio == ONE { offset + 1 } else { offset + 2 };
+    if totals[k] == u64::MAX {
+        return false;
+    }
+    totals[k] += 1;
+    if offset == 3 {
+        if totals[6] == 0 || totals[6] > ratio {
+            totals[6] = ratio;
+        }
+        if totals[7] < ratio {
+            totals[7] = ratio;
+        }
+    }
+    true
+}
+
+// The file order is irrelevant. Address observations by (process, case,
+// pair), then take medians of individual binary64 ratios, never ratios
+// of medians. Preserve exact ties after rounding each division.
+fn metric(
+    doc: &[u8],
+    obj: usize,
+    rows: &[[u64; 4]],
+    pairs: usize,
+    processes: usize,
+    case_id: usize,
+    clock: usize,
+    metric_id: usize,
+    totals: &mut [u64; 8],
+) -> bool
+    uses alloc
+{
+    if pairs == 0
+        || processes == 0
+        || pairs > 1000000
+        || processes > 1000000
+        || case_id >= 26
+        || clock > 1
+        || metric_id > 2 {
+        return false;
+    }
+    let mut values: Vec<u64> = vec_new();
+    let speeds = field(&doc, obj, b"process_median_speedups");
+    let mut wins = 0u64;
+    let mut ties = 0u64;
+    let mut losses = 0u64;
+    for proc in 0usize..processes {
+        let start = values.len();
+        for j in 0usize..pairs {
+            let ix = (proc * 26 + case_id) *% pairs +% j;
+            if ix >= rows.len() {
+                return false;
+            }
+            let sample = rows[ix];
+            let r = sample[clock * 2];
+            let m = sample[clock * 2 + 1];
+            let v = if metric_id == 0 { r } else if metric_id == 1 { m } else { fraction(r, m) };
+            if v == 0 {
+                return false;
+            }
+            let ok = vec_try_reserve(&mut values, 1);
+            if !ok {
+                return false;
+            }
+            vec_push(&mut values, v);
+            if metric_id == 2 {
+                let saved = record(&mut totals, v, 0);
+                if !saved || wins == u64::MAX || ties == u64::MAX || losses == u64::MAX {
+                    return false;
+                }
+                if v > ONE {
+                    wins += 1;
+                } else if v == ONE {
+                    ties += 1;
+                } else {
+                    losses += 1;
+                }
+            }
+        }
+        if metric_id == 2 {
+            let stop = values.len();
+            if start >= stop {
+                return false;
+            }
+            let got = median(&mut values[start..stop]);
+            if measure(&doc, item(&doc, speeds, proc), true) != got {
+                return false;
+            }
+        }
+    }
+    let all = median(&mut values);
+    if metric_id == 0 {
+        return expected(&doc, obj, b"rust_ns", all);
+    }
+    if metric_id == 1 {
+        return expected(&doc, obj, b"makoto_ns", all);
+    }
+    let saved = record(&mut totals, all, 3);
+    saved
+        && expected(&doc, obj, b"paired_speedup", all)
+        && members(&doc, obj) == 8
+        && count(&doc, obj, b"pairs") == (processes *% pairs) as u64
+        && count(&doc, obj, b"pair_wins") == wins
+        && count(&doc, obj, b"pair_ties") == ties
+        && count(&doc, obj, b"pair_losses") == losses
+        && item(&doc, speeds, processes) == doc.len()
+}
+
+fn summary(doc: &[u8], obj: usize, totals: &[u64; 8]) -> bool {
+    members(&doc, obj) == 9
+        && count(&doc, obj, b"cases") == 26
+        && count(&doc, obj, b"pair_wins") == totals[0]
+        && count(&doc, obj, b"pair_ties") == totals[1]
+        && count(&doc, obj, b"pair_losses") == totals[2]
+        && count(&doc, obj, b"median_wins") == totals[3]
+        && count(&doc, obj, b"median_ties") == totals[4]
+        && count(&doc, obj, b"median_losses") == totals[5]
+        && expected(&doc, obj, b"minimum", totals[6])
+        && expected(&doc, obj, b"maximum", totals[7])
+}
+
+fn clock_entry(doc: &[u8], obj: usize, clock: usize) -> usize {
+    if clock == 0 { field(&doc, obj, b"cpu") } else { field(&doc, obj, b"wall") }
+}
+
+fn route(doc: &[u8], route_pos: usize, directory: &[u8], processes: usize) -> bool
+    uses alloc, fs
+{
+    let p = count(&doc, route_pos, b"pairs_per_process");
+    let files = field(&doc, route_pos, b"files");
+    let cases = field(&doc, route_pos, b"cases");
+    let clocks = field(&doc, route_pos, b"clocks");
+    if processes == 0
+        || processes > 1000000
+        || p == 0
+        || p > 1000000
+        || members(&doc, route_pos) != 5
+        || members(&doc, files) != processes
+        || members(&doc, cases) != 26
+        || members(&doc, clocks) != 2
+        || count(&doc, route_pos, b"processes") != processes as u64 {
+        return false;
+    }
+    let pairs = p as usize;
+    let n = processes *% pairs *% 26;
+    if n > 2000000 {
+        return false;
+    }
+    let mut rows: Vec<[u64; 4]> = vec_new();
+    let room = vec_try_reserve(&mut rows, n);
+    if !room {
+        return false;
+    }
+    for i in 0usize..n
+        invariant capacity(rows) >= n
+    {
+        if rows.len() >= n {
+            return false;
+        }
+        vec_push(&mut rows, [0u64; 4]);
+    }
+    for proc in 0usize..processes {
+        let mut name: Vec<u8> = vec_new();
+        let a = append(&mut name, b"process-");
+        let b = append_decimal(&mut name, proc as u64);
+        let c = append(&mut name, b".csv");
+        let mut path: Vec<u8> = vec_new();
+        let folder = append(&mut path, &directory);
+        let file = append(&mut path, &name);
+        if !a || !b || !c || !folder || !file {
+            return false;
+        }
+        let data = input(&path);
+        let hash = hex(&data);
+        if !digest(&doc, files, &name, &hash) {
+            return false;
+        }
+        let start = proc * 26 *% pairs;
+        let stop = (proc + 1) * 26 *% pairs;
+        if start >= stop || stop > rows.len() {
+            return false;
+        }
+        let ok = samples(&data, proc, pairs, &mut rows[start..stop]);
+        if !ok {
+            return false;
+        }
+    }
+    for clock in 0usize..2 {
+        let mut totals = [0u64; 8];
+        for id in 0usize..26 {
+            let mut key: Vec<u8> = vec_new();
+            let number = append_decimal(&mut key, size(id));
+            let corpus = if id % 2 == 0 {
+                append(&mut key, b":ASCII")
+            } else {
+                append(&mut key, b":multilingual")
+            };
+            let row_pos = field(&doc, cases, &key);
+            if !number || !corpus || members(&doc, row_pos) != 2 {
+                return false;
+            }
+            let obj = clock_entry(&doc, row_pos, clock);
+            for k in 0usize..3 {
+                let ok = metric(&doc, obj, &rows, pairs, processes, id, clock, k, &mut totals);
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        if !summary(&doc, clock_entry(&doc, clocks, clock), &totals) {
+            return false;
+        }
+    }
+    true
+}
+
+fn equal(a: &[u8], p: usize, b: &[u8], q: usize) -> bool {
+    let stop = end(&a, p);
+    if p >= stop || stop > a.len() {
+        return false;
+    }
+    is_value(&b, q, &a[p..stop])
+}
+
+fn matches_core(data: &[u8], pos: usize, hash: &[u8]) -> bool {
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() || stop - pos != 73 {
+        return false;
+    }
+    same(&data[pos..pos + 8], b"\"sha256:") && same(&data[pos + 8..stop - 1], &hash)
+}
+
+fn core(raw: &[u8], strip: bool) -> [u8; 64]
+    uses alloc
+{
+    let mut n = raw.len();
+    if strip && n > 0 && raw[n - 1] == 10 {
+        n -= 1;
+    }
+    if n == 0 {
+        return [0u8; 64];
+    }
+    let mut bytes: Vec<u8> = vec_new();
+    let prefix = append(&mut bytes, b"makoto.core.v1\0");
+    let body = append(&mut bytes, &raw[0..n]);
+    if !prefix || !body {
+        return [0u8; 64];
+    }
+    hex(&bytes)
+}
+
+fn partitions(data: &[u8], first: usize, second: usize) -> bool {
+    if members(&data, first) != 10 || members(&data, second) != 10 || first >= data.len() {
+        return false;
+    }
+    let mut pos = first + 1;
+    for i in 0usize..10 {
+        let colon = end(&data, pos);
+        if colon <= pos || colon >= data.len() || colon - pos < 3 {
+            return false;
+        }
+        if field(&data, first, &data[pos + 1..colon - 1]) != colon + 1
+            || field(&data, second, &data[pos + 1..colon - 1]) == data.len() {
+            return false;
+        }
+        let next = end(&data, colon + 1);
+        if next >= data.len() {
+            return false;
+        }
+        pos = next + 1;
+    }
+    true
+}
+
+fn claims(evidence: &[u8], timed: &[u8], image: &[u8]) -> bool {
+    let machine = field(&evidence, 0, b"machine");
+    let frame = field(&evidence, machine, b"complete_frame");
+    let completion = field(&evidence, machine, b"completion");
+    digest(&evidence, 0, b"image_sha256", &image)
+        && digest(&timed, 0, b"adapter_image_sha256", &image)
+        && digest(&evidence, field(&evidence, machine, b"preflight"), b"image_sha256", &image)
+        && digest(&evidence, field(&evidence, machine, b"crc64"), b"image_sha256", &image)
+        && digest(&evidence, field(&evidence, machine, b"crc64_progress"), b"image_sha256", &image)
+        && digest(&evidence, frame, b"image_sha256", &image)
+        && digest(&evidence, completion, b"image_sha256", &image)
+        && partitions(
+            &evidence,
+            field(&evidence, frame, b"partitions"),
+            field(&evidence, completion, b"partitions"),
+        )
+}
+
+fn identities(evidence: &[u8], timed: &[u8]) -> bool
+    uses alloc, fs
+{
+    let encoder = field(&evidence, 0, b"encoder");
+    let raw = input(b"reference");
+    let reference = document(&raw);
+    let rust = field(&reference, 0, b"benchmark_program");
+    let build_raw = input(b"public");
+    let build = document(&build_raw);
+    let program = input(b"program");
+    let other = input(b"consumer");
+    let library = input(b"library");
+    let executable = input(b"driver");
+    let dylib = input(b"three-call.dylib");
+    if !same(&program, &other) || executable.len() == 0 || dylib.len() == 0 || library.len() == 0 {
+        return false;
+    }
+    let id = core(&program, true);
+    let lib = core(&library, false);
+    let public_hash = hex(&dylib);
+    let ref_hash = hex(&raw);
+    let build_hash = hex(&build_raw);
+    let exe_hash = hex(&executable);
+    let source = field(&evidence, 0, b"source_ofuda");
+    matches_core(&evidence, field(&evidence, encoder, b"benchmark_core"), &id)
+        && matches_core(&timed, field(&timed, 0, b"benchmark_core"), &id)
+        && matches_core(&reference, field(&reference, rust, b"benchmark_core"), &id)
+        && matches_core(&evidence, field(&evidence, encoder, b"library_core"), &lib)
+        && matches_core(&reference, field(&reference, rust, b"library_core"), &lib)
+        && matches_core(&build, field(&build, 0, b"canonical_core"), &lib)
+        && equal(&evidence, source, &timed, field(&timed, 0, b"public_signed_source"))
+        && equal(&evidence, source, &build, field(&build, 0, b"source_certificate"))
+        && equal(
+            &evidence,
+            field(&evidence, 0, b"compiler_sha256"),
+            &timed,
+            field(&timed, 0, b"compiler_sha256"),
+        )
+        && equal(
+            &timed,
+            field(&timed, 0, b"rust_reference"),
+            &reference,
+            field(&reference, 0, b"rust_reference"),
+        )
+        && digest(&timed, 0, b"public_build_sha256", &build_hash)
+        && digest(&build, 0, b"image_sha256", &public_hash)
+        && digest(&timed, 0, b"public_image_sha256", &public_hash)
+        && digest(&timed, 0, b"reference_receipt_sha256", &ref_hash)
+        && digest(&timed, 0, b"benchmark_sha256", &exe_hash)
+}
+
+fn emit(data: &[u8], p: usize)
+    uses io
+{
+    let stop = end(&data, p);
+    if p < stop && stop <= data.len() {
+        print_bytes(&data[p..stop]);
+    }
+}
+
+fn main() -> u8
+    uses alloc, fs, io, env
+{
+    let first = match argument(1, 1000000) {
+        Some(x) => x as usize,
+        None => {
+            return 2;
+        },
+    };
+    let second = match argument(2, 1000000) {
+        Some(x) => x as usize,
+        None => {
+            return 2;
+        },
+    };
+    let original = input(b"proof");
+    let timing = input(b"timing");
+    let evidence = document(&original);
+    let timed = document(&timing);
+    let binary = input(b"binary");
+    let other = input(b"adapter");
+    let image = hex(&binary);
+    if !same(&binary, &other) || !claims(&evidence, &timed, &image) {
+        eprint_bytes(b"incomplete encoder proof or mismatched library\n");
+        return 1;
+    }
+    let valid = identities(&evidence, &timed);
+    if !valid {
+        eprint_bytes(b"consumer Core, signed build or timing driver mismatch\n");
+        return 1;
+    }
+    let one = field(&timed, 0, b"one_call");
+    let three = field(&timed, 0, b"three_call");
+    let ok = route(&timed, one, b"one-call/", first);
+    let other_ok = route(&timed, three, b"three-call/", second);
+    if !ok || !other_ok {
+        eprint_bytes(b"raw samples differ from timing receipt\n");
+        return 1;
+    }
+    let proof_hash = hex(&original);
+    let time_hash = hex(&timing);
+    print_str("{\"image_sha256\":\"");
+    print_bytes(&image);
+    print_str("\",\"public_image_sha256\":");
+    emit(&timed, field(&timed, 0, b"public_image_sha256"));
+    print_str(",\"core\":");
+    emit(&timed, field(&timed, 0, b"benchmark_core"));
+    print_str(",\"source_ofuda\":");
+    emit(&evidence, field(&evidence, 0, b"source_ofuda"));
+    print_str(",\"rust\":");
+    emit(&timed, field(&timed, 0, b"rust_reference"));
+    print_str(",\"partitions\":10,\"measurements\":{\"one_call\":");
+    emit(&timed, field(&timed, one, b"clocks"));
+    print_str(",\"three_call\":");
+    emit(&timed, field(&timed, three, b"clocks"));
+    print_str("},\"native_receipt_sha256\":\"");
+    print_bytes(&proof_hash);
+    print_str("\",\"timing_receipt_sha256\":\"");
+    print_bytes(&time_hash);
+    print_str("\"}");
+    println();
+    0
+}

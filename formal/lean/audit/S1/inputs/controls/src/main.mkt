@@ -1,0 +1,139 @@
+// Each negative example starts from the same independently observed Core.
+// Object keys and array indices form an exact path. A changed source layout
+// must fail the check rather than silently moving a probe to another field.
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+
+fn index(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() { return None; }
+    let n = parse_u64(&s[p..stop])?;
+    if n > 65536 { return None; }
+    Some(n as usize)
+}
+
+fn path(raw: &[u8], s: &[u8], steps: usize) -> Option<usize> {
+    if steps >= s.len() || s[steps] != 91 { return None; }
+    let mut at = 0usize;
+    for i in 0usize..129 {
+        let step = item(&s, steps, i);
+        if at >= raw.len() { return None; }
+        if step == s.len() && i > 0 { return Some(at); }
+        if step >= s.len() { return None; }
+        if s[step] == 34 {
+            let stop = end(&s, step);
+            if stop <= step || stop > s.len() || stop - step < 3 { return None; }
+            at = field(&raw, at, &s[step+1..stop-1]);
+        } else {
+            at = item(&raw, at, index(&s, step)?);
+        }
+    }
+    None
+}
+
+fn replace(raw: &[u8], start: usize, stop: usize, s: &[u8], pos: usize) -> Option<bool>
+    uses io
+{
+    let next = end(&s, pos);
+    if start >= stop || stop > raw.len() || pos >= next || next > s.len()
+        || equal(&raw[start..stop], &s[pos..next]) { return None; }
+    print_bytes(&raw[0..start]);
+    print_bytes(&s[pos..next]);
+    print_bytes(&raw[stop..raw.len()]);
+    Some(true)
+}
+
+fn remove(raw: &[u8], array: usize, i: usize) -> Option<bool>
+    uses io
+{
+    let at = item(&raw, array, i);
+    let stop = end(&raw, at);
+    if at >= stop || stop >= raw.len() || at == 0 { return None; }
+    if i > 0 {
+        if raw[at-1] != 44 { return None; }
+        print_bytes(&raw[0..at-1]);
+        print_bytes(&raw[stop..raw.len()]);
+    } else {
+        print_bytes(&raw[0..at]);
+        let rest = if raw[stop] == 44 { stop + 1 } else { stop };
+        print_bytes(&raw[rest..raw.len()]);
+    }
+    Some(true)
+}
+
+fn rule(raw: &[u8], s: &[u8], row: usize) -> Option<bool>
+    uses io
+{
+    let name = item(&s, row, 0);
+    let stop = end(&s, name);
+    if name >= stop || stop > s.len() || stop - name < 3 || s[name] != 34 { return None; }
+    for i in name+1..stop-1 {
+        if !(s[i] >= 97 && s[i] <= 122) && !(s[i] >= 65 && s[i] <= 90) { return None; }
+    }
+    let at = path(&raw, &s, item(&s, row, 1))?;
+    let after = end(&raw, at);
+    let op = item(&s, row, 2);
+    let arg = item(&s, row, 3);
+    let arg2 = item(&s, row, 4);
+    if at >= after || after > raw.len() || item(&s, row, 5) < s.len() { return None; }
+    print_str("["); print_bytes(&s[name..stop]); print_str(",");
+    if is_value(&s, op, b"\"set\"") {
+        if !is_value(&s, arg, &raw[at..after]) { return None; }
+        replace(&raw, at, after, &s, arg2)?;
+    } else if arg2 < s.len() {
+        return None;
+    } else if is_value(&s, op, b"\"copy\"") {
+        replace(&raw, at, after, &raw, path(&raw, &s, arg)?)?;
+    } else if is_value(&s, op, b"\"remove\"") {
+        remove(&raw, at, index(&s, arg)?)?;
+    } else { return None; }
+    print_str("]");
+    Some(true)
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut p = [0u8; 4096];
+    let n = os_arg(i, &mut p);
+    if n <= 0 { return None; }
+    let data = match read(&p[0..n as usize], 1048576) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    compact(&data)
+}
+
+fn run() -> Option<bool>
+    uses env, fs, alloc, io
+{
+    let core = input(1)?;
+    let rules = input(2)?;
+    print_str("[");
+    for i in 0usize..257 {
+        let r = item(&rules, 0, i);
+        if r == rules.len() {
+            if i == 0 { return None; }
+            print_str("]\n");
+            return Some(true);
+        }
+        if i > 0 { print_str(","); }
+        rule(&core, &rules, r)?;
+    }
+    None
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 Core mutation or stale observation\n"); 1 },
+    }
+}

@@ -1,0 +1,452 @@
+use std::mt19937::seed;
+use std::mt19937::below;
+use stream::word;
+use stream::bytes;
+
+const SEQUENCE: u8 = 0;
+const STREAM: u8 = 1;
+const STOP: u8 = 2;
+const PREDICATE: u8 = 3;
+const FUSION: u8 = 4;
+const SWITCH: u8 = 5;
+
+// The two incoming sums are nonnegative, so we can clip after pooling
+// instead of reconstructing the fitted model's per-receiver reductions.
+pub fn length(kind: u8, supply: u8, demand: u8, steps: usize) -> usize {
+    let a = supply as usize;
+    if kind == SEQUENCE || kind == SWITCH { return a; }
+    if kind == STREAM || (kind == PREDICATE && a < 3) { return steps; }
+    let marker = if kind == FUSION { 2usize }
+        else if kind == PREDICATE && a >= 7 { 7usize } else { 3usize };
+    if a <= marker { return 0; }
+    let mut count = a - marker;
+    if kind == FUSION {
+        if demand >= 9 { return 0; }
+        let remaining = 9usize - (demand as usize);
+        if count > remaining { count = remaining; }
+    }
+    if count < steps { count } else { steps }
+}
+
+fn label(kind: u8, a: u8, b: u8, count: usize)
+    uses io
+    requires count <= 131073
+{
+    // A chunk holds a whole 255-row handoff or a piece of a long stream.
+    let mut chunk = [0u8; 768];
+    let mut offset = 0usize;
+    while offset < count
+        invariant offset <= count
+        decreases count - offset
+    {
+        let rest = count - offset;
+        let size = if rest < 256 { rest } else { 256usize };
+        for i in 0usize..size {
+            let k = offset + i;
+            let down = if k < a as usize { a - (k as u8) } else { 0u8 };
+            if kind == SWITCH {
+                let v = (a as usize) + k;
+                let clip = if v > 255 { 255u8 } else { v as u8 };
+                chunk[3*i] = if k % 2 == 0 { a } else { 0u8 };
+                chunk[3*i+1] = if k % 2 == 0 { 0u8 } else { a };
+                chunk[3*i+2] = if k % 2 == 0 { k as% u8 } else { clip };
+            } else if kind == FUSION {
+                chunk[2*i] = down;
+                chunk[2*i+1] = b +% (k as% u8);
+            } else if kind == STREAM {
+                chunk[i] = if k % 2 == 0 { a } else { 0u8 };
+            } else {
+                chunk[i] = down;
+            }
+        }
+        if kind == SWITCH { print_bytes(&chunk[0..3*size]); }
+        else if kind == FUSION { print_bytes(&chunk[0..2*size]); }
+        else { print_bytes(&chunk[0..size]); }
+        offset += size;
+    }
+}
+
+fn indices(edges: &[u16])
+    uses io
+    requires edges.len() <= 4097
+{
+    let mut packed = [0u8; 8194];
+    word(edges.len());
+    for i in 0usize..edges.len() {
+        packed[2*i] = edges[i] as% u8;
+        packed[2*i+1] = (edges[i] >> 8) as u8;
+    }
+    print_bytes(&packed[0..2*edges.len()]);
+}
+
+fn emit(kind: u8, x: &[u8], y: &[u8], src: &[u16], dst: &[u16], steps: usize) -> usize
+    uses io
+{
+    if src.len() > 4097 || dst.len() > 4097 || steps > 131073 { return usize::MAX; }
+    bytes(&x);
+    if kind == FUSION || kind == SWITCH { bytes(&y); }
+    indices(&src);
+    indices(&dst);
+    if kind != SEQUENCE && kind != SWITCH { word(steps); }
+    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || dst.len() != src.len()
+        || (kind == FUSION && x.len() != y.len()) || (kind == SWITCH && y.len() != src.len()) {
+        word(0);
+        return 0;
+    }
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..src.len()
+        invariant a <= 510 * i && b <= 255 * i
+    {
+        let u = src[i] as usize;
+        if u >= x.len() || dst[i] as usize >= x.len() { word(0); return 0; }
+        a += x[u] as usize;
+        if kind == SWITCH { a += y[i] as usize; }
+        if kind == FUSION { b += y[u] as usize; }
+    }
+    let supply = if a > 255 { 255u8 } else { a as u8 };
+    let demand = if b > 255 { 255u8 } else { b as u8 };
+    let rows = length(kind, supply, demand, steps);
+    if rows > 131073 { return usize::MAX; }
+    word(rows);
+    label(kind, supply, demand, rows);
+    rows
+}
+
+fn byte_pairs(kind: u8)
+    uses io
+{
+    let loop_edge = [0u16];
+    let senders = [0u16, 1];
+    let steps = if kind == STREAM { 5usize } else { 257usize };
+    for a in 0usize..256 {
+        word(256);
+        word(0);
+        for b in 0usize..256 {
+            if kind == SWITCH || kind == FUSION {
+                let x = [a as u8];
+                let y = [b as u8];
+                emit(kind, &x, &y, &loop_edge, &loop_edge, steps);
+            } else {
+                let x = [a as u8, b as u8];
+                let dst = [0u16, (b % 2) as u16];
+                emit(kind, &x, b"", &senders, &dst, steps);
+            }
+        }
+        word(0);
+    }
+}
+
+fn fallback(kind: u8)
+    uses io
+{
+    let x: [u8; 4097] = if kind == FUSION { [6u8; 4097] } else { [5u8; 4097] };
+    let y = [0u8; 4097];
+    let longer = [0u8, 1];
+    let saturated = [255u8];
+    let edges = [0u16; 4097];
+    let bad = [1u16];
+    let late = [0u16, 1];
+    let steps = if kind == FUSION { 5usize } else { 7usize };
+    word(if kind == FUSION { 10usize } else { 8usize });
+    word(0);
+    emit(kind, b"", b"", &edges[0..0], &edges[0..0], steps);
+    if kind == FUSION {
+        emit(kind, &x[0..1], b"", &edges[0..1], &edges[0..1], steps);
+        emit(kind, &x[0..1], &longer, &edges[0..1], &edges[0..1], steps);
+    }
+    emit(kind, &x[0..1], &y[0..1], &bad, &edges[0..1], steps);
+    emit(kind, &x[0..1], &y[0..1], &edges[0..1], &bad, steps);
+    emit(kind, &x[0..1], &y[0..1], &edges[0..1], &edges[0..0], steps);
+    emit(kind, &x[0..1], &y[0..1], &edges[0..0], &edges[0..1], steps);
+    emit(kind, &x, &y, &edges[0..0], &edges[0..0], steps);
+    emit(kind, &x[0..1], &y[0..1], &edges, &edges, steps);
+    emit(kind, &saturated, &y[0..1], &edges[0..2], &late, steps);
+    word(0);
+}
+
+fn draw_edges(state: &mut [u32; 624], cursor: &mut [usize; 1], n: usize, edge: &mut [u16]) -> bool {
+    if n == 0 || n > 4096 { return false; }
+    for i in 0usize..edge.len() {
+        let u = below(&mut state, &mut cursor, n);
+        if u >= n { return false; }
+        edge[i] = u as u16;
+    }
+    true
+}
+
+fn random_graph(
+    kind: u8, row: usize, state: &mut [u32; 624], cursor: &mut [usize; 1],
+    x: &mut [u8], y: &mut [u8], src: &mut [u16], dst: &mut [u16],
+) -> bool {
+    let n = x.len();
+    let m = src.len();
+    if n == 0 || n != y.len() || m != dst.len() { return false; }
+    let sources = draw_edges(&mut state, &mut cursor, n, &mut src);
+    let targets = draw_edges(&mut state, &mut cursor, n, &mut dst);
+    if !sources || !targets { return false; }
+    if m >= 4 {
+        src[0] = 0; src[1] = 0; src[2] = 1; src[3] = 1;
+        dst[0] = 1; dst[1] = 1; dst[2] = 0; dst[3] = 1;
+    }
+    let mode = row % 4;
+    let bounds = [1usize, 256, 2, 12];
+    let mut upper = bounds[mode];
+    if kind == FUSION { upper = 12; }
+    if kind == SEQUENCE {
+        if mode == 0 || mode == 2 { upper = 0; }
+        if mode == 3 {
+            upper = if m == 0 { 255usize } else { 255usize / m };
+            if upper < 2 { upper = 2; }
+        }
+    }
+    for i in 0usize..n {
+        x[i] = 0;
+        y[i] = 0;
+        if upper > 0 {
+            let v = below(&mut state, &mut cursor, upper);
+            if v >= upper || v > 255 { return false; }
+            x[i] = v as u8;
+        }
+    }
+    if src.len() == 0 { return true; }
+    let first = src[0] as usize;
+    if first >= n { return false; }
+    if mode == 1 { x[first] = 255; }
+    if kind == SEQUENCE && mode == 2 {
+        let last = src[m - 1] as usize;
+        let sample = below(&mut state, &mut cursor, 3);
+        if last >= n || sample >= 3 { return false; }
+        x[last] = 1 + (sample as u8);
+    }
+    if kind == FUSION {
+        if mode == 0 { y[first] = 9; }
+        if mode == 2 {
+            for i in 1usize..m {
+                if src[i] == 0 { src[i] = 1; }
+            }
+            src[0] = 0;
+            y[0] = 7;
+        }
+        if mode == 3 {
+            for i in 0usize..n {
+                let v = below(&mut state, &mut cursor, 2);
+                if v >= 2 { return false; }
+                x[i] = v as u8;
+            }
+        }
+    }
+    true
+}
+
+struct Shape {
+    nodes: usize,
+    edges: usize,
+    steps: usize,
+}
+
+fn shape(kind: u8, i: usize) -> Shape
+    requires i < 8
+{
+    if kind == SEQUENCE {
+        let x = [1usize, 1, 8, 64, 64, 4096, 4096, 0];
+        let m = [0usize, 1, 12, 128, 4096, 0, 4096, 0];
+        return Shape { nodes: x[i], edges: m[i], steps: 0 };
+    }
+    if kind == FUSION {
+        let x = [1usize, 8, 8, 64, 64, 4096, 4096, 4096];
+        let m = [1usize, 12, 12, 128, 4096, 0, 64, 4096];
+        let s = [0usize, 1, 257, 3, 257, 17, 17, 131073];
+        return Shape { nodes: x[i], edges: m[i], steps: s[i] };
+    }
+    let x = [1usize, 8, 8, 8, 64, 4096, 4096, 1];
+    let m = [1usize, 12, 12, 12, 4096, 0, 4096, 1];
+    let limits = [0usize, 1, 4, 257, 31, 257, 65536, 131073];
+    let lengths = [0usize, 1, 257, 65537, 256, 255, 65536, 131073];
+    let s = if kind == STREAM { lengths[i] } else { limits[i] };
+    Shape { nodes: x[i], edges: m[i], steps: s }
+}
+
+fn describe(kind: u8, shape: &Shape, graphs: usize, rows: usize, longest: usize, empty: usize)
+    uses io
+{
+    print_str("{\"name\":\"");
+    if shape.nodes == 0 {
+        print_str("mixed lengths\",\"nodes\":null,\"edges\":null");
+    } else {
+        print_uint(shape.nodes as u64);
+        if kind == SEQUENCE { print_str(" nodes, "); }
+        else if kind == STREAM { print_str("V "); }
+        else { print_str(" vertices, "); }
+        print_uint(shape.edges as u64);
+        if kind == SEQUENCE { print_str(" edges"); }
+        else if kind == STREAM {
+            print_str("E, ");
+            print_uint(shape.steps as u64);
+            print_str(" steps");
+        } else {
+            print_str(" edges, limit ");
+            print_uint(shape.steps as u64);
+        }
+        print_str("\",\"nodes\":");
+        print_uint(shape.nodes as u64);
+        print_str(",\"edges\":");
+        print_uint(shape.edges as u64);
+        if kind != SEQUENCE {
+            print_str(",\"steps\":");
+            print_uint(shape.steps as u64);
+        }
+    }
+    print_str(",\"graphs\":");
+    print_uint(graphs as u64);
+    print_str(",\"output_rows\":");
+    print_uint(rows as u64);
+    print_str(",\"max_output_rows\":");
+    print_uint(longest as u64);
+    print_str(",\"empty_outputs\":");
+    print_uint(empty as u64);
+    print_str("}");
+    println();
+}
+
+fn workload(kind: u8, index: usize) -> bool
+    uses io
+    requires index < 8
+{
+    let s = shape(kind, index);
+    if s.nodes > 4096 || s.edges > 4096 { return false; }
+    let mixed = s.nodes == 0;
+    let key = if mixed { 1729usize } else { s.nodes * 173 + s.edges };
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, key as u32);
+    let mut x = [0u8; 4096];
+    let mut y = [0u8; 4096];
+    let mut src = [0u16; 4096];
+    let mut dst = [0u16; 4096];
+    let mut rows = 0usize;
+    let mut empty = 0usize;
+    let mut longest = 0usize;
+    let graphs = if kind == SEQUENCE { 32usize } else { 16usize };
+    word(graphs);
+    word(0);
+    for i in 0usize..graphs
+        invariant rows <= 131073 * i && empty <= i && longest <= 131073
+    {
+        let current = shape(kind, if mixed { i % 7 } else { index });
+        let n = current.nodes;
+        let m = current.edges;
+        if n == 0 || n > 4096 || m > 4096 { return false; }
+        let ok = random_graph(kind, i, &mut state, &mut cursor,
+            &mut x[0..n], &mut y[0..n], &mut src[0..m], &mut dst[0..m]);
+        if !ok { return false; }
+        let length = emit(kind, &x[0..n], &y[0..n], &src[0..m], &dst[0..m], s.steps);
+        if length > 131073 { return false; }
+        rows += length;
+        if length > longest { longest = length; }
+        if length == 0 { empty += 1; }
+    }
+    if rows > 4194336 || longest > 131073 { return false; }
+    let mut repeats = 1usize;
+    if !mixed {
+        if kind == SEQUENCE {
+            repeats = 8192 / (s.nodes + s.edges + longest);
+        } else {
+            repeats = 65536 / (16 * (s.nodes + s.edges) + rows);
+        }
+    }
+    if repeats == 0 { repeats = 1; }
+    word(repeats);
+    describe(kind, &s, graphs, rows, longest, empty);
+    true
+}
+
+// The handoff domain has one or two vertices and at most two directed
+// edges. Each vertex and each edge bonus is independently zero or three.
+// Decode radix-2 or radix-8 tuples in lexicographic order.
+fn handoff_domain() -> bool
+    uses io
+{
+    word(306);
+    word(0);
+    let mut rows = 0usize;
+    let mut count = 0usize;
+    for n in 1usize..3
+        invariant rows <= 100000 && count <= 306
+    {
+        let radix = if n == 1 { 2usize } else { 8usize };
+        let inputs = if n == 1 { 2usize } else { 4usize };
+        for k in 0usize..inputs
+            invariant rows <= 100000 && count <= 306
+        {
+            let first = if n == 1 { k } else { k / 2 };
+            let x = [(first * 3) as u8, ((k % 2) * 3) as u8];
+            for m in 0usize..3
+                invariant rows <= 100000 && count <= 306
+            {
+                let combinations = if m == 0 { 1usize } else if m == 1 { radix }
+                    else if n == 1 { 4usize } else { 64usize };
+                for code in 0usize..combinations
+                    invariant rows <= 100000 && count <= 306
+                {
+                    let a = if m == 1 { code } else { code / radix };
+                    let b = code % radix;
+                    let src = [(a / 4) as u16, (b / 4) as u16];
+                    let dst = [((a / 2) % 2) as u16, ((b / 2) % 2) as u16];
+                    let y = [((a % 2) * 3) as u8, ((b % 2) * 3) as u8];
+                    let length = emit(SWITCH, &x[0..n], &y[0..m], &src[0..m], &dst[0..m], 0);
+                    if length > 255 || count >= 306 || rows + length > 100000 { return false; }
+                    rows += length;
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count != 306 || rows != 1692 { return false; }
+    word(1024 / 306);
+    print_str("{\"name\":\"finite graph domain\",\"graphs\":306,\"output_rows\":1692}");
+    println();
+    true
+}
+
+fn handoff(target: usize) -> bool
+    uses io
+    requires target <= 255
+{
+    let edge = [0u16];
+    let cases = target + 1;
+    word(cases);
+    word(0);
+    for b in 0usize..cases {
+        let x = [(target - b) as u8];
+        let bonus = [b as u8];
+        if emit(SWITCH, &x, &bonus, &edge, &edge, 0) != target { return false; }
+    }
+    word(1024 / cases);
+    print_str("{\"name\":\"");
+    print_uint(target as u64);
+    print_str(" rows\",\"graphs\":");
+    print_uint(cases as u64);
+    print_str(",\"output_rows\":");
+    print_uint((target as u64) * (cases as u64));
+    print_str("}");
+    println();
+    true
+}
+
+pub fn generate(kind: u8) -> bool {
+    if kind > SWITCH { return false; }
+    byte_pairs(kind);
+    if kind == SWITCH {
+        if !handoff_domain() { return false; }
+        if !handoff(0) { return false; }
+        if !handoff(8) { return false; }
+        if !handoff(128) { return false; }
+        return handoff(255);
+    }
+    fallback(kind);
+    for i in 0usize..8 {
+        if !workload(kind, i) { return false; }
+    }
+    true
+}

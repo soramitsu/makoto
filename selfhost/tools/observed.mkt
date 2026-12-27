@@ -1,0 +1,321 @@
+use projection::boolean_source;
+use projection::normalize_cases;
+use projection::introduce;
+use projection::focus_make;
+use selection::select_premises;
+use lower::tree_graph;
+
+fn push(b: &mut [u64; 65535], op: u64, x: u64, y: u64, sort: u64) -> usize {
+    let p = b[0] as usize;
+    if p > 65529 || op == 0 { return 0; }
+    b[p] = op;
+    b[p + 1] = x;
+    b[p + 2] = y;
+    b[p + 4] = sort;
+    b[0] += 6;
+    return p;
+}
+
+// Each distinct observed data term can take its actual value. Boolean
+// values embed into Int as zero or one. Uninterpreted terms receive no
+// extra restrictions, except for nonnegative sequence lengths.
+fn atom(m: &[u64], b: &mut [u64; 65535], state: &mut [u64; 65535], p: usize) -> usize {
+    if m.len() != 65535 || p < 4 || p > 65531 { return 0; }
+    let key = 256 + p / 4;
+    if state[key] != 0 { return state[key] as usize; }
+    if state[0] >= 64 { return 0; }
+    state[0] += 1;
+    let slot = 6 * state[0] as usize;
+    state[key] = slot as u64;
+    b[slot] = 5;
+    b[slot + 4] = 1;
+    if m[p] == 8 {
+        if state[1] >= 64 { return 0; }
+        state[4 + state[1] as usize] = slot as u64;
+        state[1] += 1;
+    }
+    return slot;
+}
+
+fn project(m: &[u64], b: &mut [u64; 65535], state: &mut [u64; 65535], p: usize, depth: usize) -> usize {
+    if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 || state[3] == 0 { return 0; }
+    state[3] -= 1;
+    let op = m[p];
+    let x = m[p + 1] as usize;
+    let y = m[p + 2] as usize;
+    if op == 1 || op == 2 {
+        let mut sort: u64 = 1;
+        if op == 2 { sort = 4; }
+        return push(&mut b, op, m[p + 1], 0, sort);
+    }
+    if op == 3 || op == 4 { return push(&mut b, 1, op - 3, 0, 1); }
+    if op == 5 {
+        if y != 1 && y != 2 { return 0; }
+        return atom(&m, &mut b, &mut state, p);
+    }
+    if x >= p || y >= p { return 0; }
+    if op == 8 && (m[x] == 6 || m[x] == 28) {
+        return push(&mut b, 1, m[x + 2], 0, 1);
+    }
+    if op == 8 || op == 9 || op == 14 { return atom(&m, &mut b, &mut state, p); }
+    if (op == 44 || op == 45) && state[100] == 1 {
+        // One shared Euclidean quotient, with a nonconstant dividend and
+        // a positive literal divisor. Resolve the dividend through exactly
+        // the same observation table as every other expression.
+        if x < 4 || y < 4 || m[x] == 1 || m[y] != 1 || m[y + 1] < 2 { return 0; }
+        if state[101] == 0 {
+            state[101] = x as u64;
+            state[102] = y as u64;
+            let n = project(&m, &mut b, &mut state, x, depth - 1);
+            if n == 0 || n > 65529 || b[n + 4] != 1 { return 0; }
+            b[582] = 5;
+            b[586] = 1;
+            let d = push(&mut b, 1, m[y + 1], 0, 1);
+            let product = push(&mut b, 29, d as u64, 582, 1);
+            if d == 0 || product == 0 { return 0; }
+            state[103] = n as u64;
+            state[104] = d as u64;
+            state[105] = product as u64;
+        }
+        if state[101] != x as u64 || state[102] != y as u64 { return 0; }
+        if op == 45 { return 582; }
+        return push(&mut b, 11, state[103], state[105], 1);
+    }
+    if op == 13 && state[256 + p / 4] != 0 { return state[256 + p / 4] as usize; }
+    if op < 10 || op == 12 || op > 25 { return 0; }
+    let left = project(&m, &mut b, &mut state, x, depth - 1);
+    if left == 0 { return 0; }
+    if op == 13 {
+        if state[2] >= 32 { return 0; }
+        let k = state[2] as usize;
+        let slot = (65 + k) * 6;
+        state[256 + p / 4] = slot as u64;
+        state[68 + k] = left as u64;
+        state[2] += 1;
+        b[slot] = 5;
+        b[slot + 4] = 1;
+        return slot;
+    }
+    if op == 15 { return push(&mut b, 15, left as u64, 0, 4); }
+    let right = project(&m, &mut b, &mut state, y, depth - 1);
+    if right == 0 { return 0; }
+    if op == 10 || op == 11 { return push(&mut b, op, left as u64, right as u64, 1); }
+    if op == 20 || op == 21 { return push(&mut b, op - 2, right as u64, left as u64, 4); }
+    return push(&mut b, op, left as u64, right as u64, 4);
+}
+
+// A decision term is exactly the integer chosen by its proposition.
+// The complete disjunction is appended after the sequence-length facts.
+fn decision(b: &mut [u64; 65535], condition: u64, choice: u64) -> bool {
+    let one = push(&mut b, 1, 1, 0, 1);
+    let zero = push(&mut b, 1, 0, 0, 1);
+    let yes = push(&mut b, 16, choice, one as u64, 4);
+    let no = push(&mut b, 16, choice, zero as u64, 4);
+    let negated = push(&mut b, 15, condition, 0, 4);
+    let first = push(&mut b, 22, condition, yes as u64, 4);
+    let second = push(&mut b, 22, negated as u64, no as u64, 4);
+    let fact = push(&mut b, 23, first as u64, second as u64, 4);
+    if one == 0 || zero == 0 || yes == 0 || no == 0 || negated == 0 || first == 0 || second == 0 || fact == 0 { return false; }
+    b[fact + 5] = 1;
+    return true;
+}
+
+fn abstract_graph(division: bool, ranges: bool, m: &[u64], goal: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
+    if m.len() != 65535 || goal.len() != 1026 || (!ranges && goal[0] > 48) || goal[0] > 56 { return false; }
+    let mut b: [u64; 65535] = [0; 65535];
+    let mut state: [u64; 65535] = [0; 65535];
+    state[3] = 32768;
+    b[0] = 582;
+    b[2] = 582;
+    if division {
+        state[100] = 1;
+        b[0] = 588;
+        b[2] = 588;
+    }
+    let claim = project(&m, &mut b, &mut state, goal[1] as usize, 96);
+    if claim == 0 || state[2] != 0 { return false; }
+    let mut i: usize = 0;
+    while i < goal[0] as usize
+        decreases goal[0] as usize - i
+    {
+        let p = goal[i + 2] as usize;
+        if p < 4 || p > 65531 { return false; }
+        let mut root: usize = 0;
+        if ranges && m[p] == 7 {
+            // A positive opaque proposition becomes a fresh nonnegative
+            // column. It is free to be zero in every original valuation.
+            let prop = atom(&m, &mut b, &mut state, p);
+            let zero = push(&mut b, 1, 0, 0, 1);
+            if prop == 0 || zero == 0 { return false; }
+            root = push(&mut b, 19, zero as u64, prop as u64, 4);
+        } else { root = project(&m, &mut b, &mut state, p, 96); }
+        if root < 582 || root > 65529 || b[root + 4] != 4 { return false; }
+        b[root + 5] = 1;
+        i += 1;
+    }
+    if state[1] > 64 || state[2] > 32 || state[0] + state[2] > 64 { return false; }
+    i = 0;
+    while i < state[1] as usize
+        decreases state[1] as usize - i
+    {
+        let zero = push(&mut b, 1, 0, 0, 1);
+        let fact = push(&mut b, 19, zero as u64, state[4 + i], 4);
+        if zero == 0 || fact == 0 { return false; }
+        b[fact + 5] = 1;
+        i += 1;
+    }
+    i = 0;
+    while i < state[2] as usize
+        decreases state[2] as usize - i
+    {
+        if !decision(&mut b, state[68 + i], ((65 + i) * 6) as u64) { return false; }
+        i += 1;
+    }
+    if division {
+        // If q = n div d and d > 0, then d*q <= n < d*q + d.
+        // This fact follows the observed length and decision premises.
+        if state[101] == 0 || state[0] + state[2] >= 64 { return false; }
+        let stop = push(&mut b, 10, state[105], state[104], 1);
+        let lo = push(&mut b, 19, state[105], state[103], 4);
+        let hi = push(&mut b, 18, state[103], stop as u64, 4);
+        let fact = push(&mut b, 22, lo as u64, hi as u64, 4);
+        if stop == 0 || lo == 0 || hi == 0 || fact == 0 { return false; }
+        b[fact + 5] = 1;
+    }
+    return tree_graph(&b, claim, &mut dst);
+}
+
+// Collect claim constants and outer integer variables, left to right.
+// The claim fragment has no reads, local binders or spec applications.
+fn observed_arguments(m: &[u64], p: usize, xs: &mut [u64; 9], depth: usize) -> bool {
+    if depth == 0 || m.len() != 65535 || p < 4 || p > 65531 { return false; }
+    let op = m[p];
+    let x = m[p + 1] as usize;
+    let y = m[p + 2] as usize;
+    if op == 1 || (op == 5 && y == 1) {
+        let mut i: usize = 1;
+        while i <= xs[0] as usize
+            decreases 9 - i
+        {
+            if i >= 9 { return false; }
+            if xs[i] == p as u64 { return true; }
+            i += 1;
+        }
+        if i > 8 { return false; }
+        xs[i] = p as u64;
+        xs[0] = i as u64;
+        return true;
+    }
+    if x >= p || y >= p { return false; }
+    if op == 8 { return x > 0 && m[x] == 5 && m[x + 2] == 3; }
+    if op != 10 && op != 11 && (op < 16 || op > 25) { return false; }
+    if !observed_arguments(&m, x, &mut xs, depth - 1) { return false; }
+    return observed_arguments(&m, y, &mut xs, depth - 1);
+}
+
+// The parser recognizes tag 7 only for the exact universal byte range.
+// Instantiate a single whole premise, retaining both index guards.
+fn observed_ranges(m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64; 1026]) -> bool {
+    if out[0] > 48 { return false; }
+    let mut list: u64 = 0;
+    let mut i: usize = 0;
+    while i < out[0] as usize
+        decreases out[0] as usize - i
+    {
+        let p = out[2 + i] as usize;
+        if p < 4 || p > 65531 { return false; }
+        if m[p] == 7 {
+            if list != 0 { return false; }
+            let x = m[p + 1] as usize;
+            if x < 4 || x >= p || m[x] != 5 || m[x + 2] != 3 { return false; }
+            list = x as u64;
+        }
+        i += 1;
+    }
+    if list == 0 { return false; }
+    let mut xs: [u64; 9] = [0; 9];
+    if !observed_arguments(&m, out[1] as usize, &mut xs, 96) || xs[0] == 0 || xs[0] > 8 { return false; }
+    let zero = focus_make(&mut m, &mut ctx, 1, 0, 0) as u64;
+    let max = focus_make(&mut m, &mut ctx, 1, 255, 0) as u64;
+    let size = focus_make(&mut m, &mut ctx, 8, list, 0) as u64;
+    if zero == 0 || max == 0 || size == 0 { return false; }
+    i = 1;
+    while i <= xs[0] as usize
+        decreases 9 - i
+    {
+        let k = xs[i];
+        let read = focus_make(&mut m, &mut ctx, 9, list, k) as u64;
+        let from = focus_make(&mut m, &mut ctx, 19, zero, k) as u64;
+        let to = focus_make(&mut m, &mut ctx, 18, k, size) as u64;
+        if read == 0 || from == 0 || to == 0 { return false; }
+        let lo = focus_make(&mut m, &mut ctx, 19, zero, read) as u64;
+        let hi = focus_make(&mut m, &mut ctx, 19, read, max) as u64;
+        if lo == 0 || hi == 0 { return false; }
+        let bound = focus_make(&mut m, &mut ctx, 22, lo, hi) as u64;
+        let guarded = focus_make(&mut m, &mut ctx, 24, to, bound) as u64;
+        let instance = focus_make(&mut m, &mut ctx, 24, from, guarded) as u64;
+        if instance == 0 || bound == 0 || guarded == 0 { return false; }
+        let mut r: usize = 0;
+        while r < out[0] as usize
+            decreases out[0] as usize - r
+        {
+            if out[2 + r] == instance { return false; }
+            r += 1;
+        }
+        if out[0] >= 56 { return false; }
+        out[2 + out[0] as usize] = instance;
+        out[0] += 1;
+        i += 1;
+    }
+    return true;
+}
+
+fn attempt(division: bool, ranges: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let mut out: [u64; 1026] = [0; 1026];
+    if !normalize_cases(&s, &mut m, &mut ctx, &mut g) || !select_premises(&m, &mut g, 40) { return false; }
+    if !introduce(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
+    if out[0] > 48 && !select_premises(&m, &mut out, 28) { return false; }
+    if ranges && !observed_ranges(&mut m, &mut ctx, &mut out) { return false; }
+    return abstract_graph(division, ranges, &m, &out, &mut dst);
+}
+
+pub fn observed_graph(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return attempt(false, false, &s, &mut dst);
+}
+
+pub fn quotient_graph(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return attempt(true, false, &s, &mut dst);
+}
+
+pub fn byte_observations(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return attempt(false, true, &s, &mut dst);
+}
+
+
+// makoto-archive-replay/14 takes the small unsliced arithmetic fragment.
+// Retain every premise. No selection, substitution of a user function,
+// record projection or Boolean abstraction is needed for this grammar.
+pub fn integer_graph(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let mut out: [u64; 1026] = [0; 1026];
+    if !boolean_source(&s, &mut m, &mut ctx, &mut g) || g[0] > 40 || g[1] > 65531 || m[0] > 65535 { return false; }
+    let claim = m[g[1] as usize];
+    if claim < 18 || claim > 21 { return false; }
+    let mut i: usize = 4;
+    while i < m[0] as usize
+        decreases m[0] as usize - i
+    {
+        if i > 65531 { return false; }
+        let op = m[i];
+        if op != 1 && !(op == 5 && m[i+2] == 1) && op != 10 && op != 11
+            && !(18 <= op && op <= 22) && op != 44 && op != 45 { return false; }
+        i += 4;
+    }
+    return introduce(&s, &mut m, &mut ctx, &g, &mut out) && out[0] <= 48
+        && abstract_graph(true, false, &m, &out, &mut dst);
+}

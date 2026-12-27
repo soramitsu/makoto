@@ -62,7 +62,7 @@ from release import (
     writer_progress,
     writer_progress_guards,
 )
-from release.core_equivalence import compare_core
+from core_binding import compare_core
 
 FAMILIES = {"literal_fixtures", "literal_format", "frame_fixtures", "literal_parse", "text_fixture", "frame_write", "frame_open", "utf8_words", "frame_seal", "encoder_seal", "sha_closed", "text_assign", "field_wrapper", "array_read", "array_write", "encoder_array", "sha_fixtures", "header", "sha512_final", "sha512_digest", "field", "empty", "writer_fixtures", "writers", "bulk", "acyclic", "copies", "bounds", "scalars", "sha", "sha_entries", "sha_finalizer", "crc64", "crc16", "utf8", "widths"}
 

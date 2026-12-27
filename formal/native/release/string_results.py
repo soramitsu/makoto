@@ -11,9 +11,9 @@ from core_lrat import replay
 from flow import PIN
 from macho import Image, require
 from norito import digest, sha, write_json
-from release import prefix_flow, prefix_image, string_signed, utf8_callers
+from release import prefix_flow, prefix_image, utf8_callers
 from release.acyclic_progress import compile_module
-from release.composition_source import bind_source
+from release.composition_source import bind_source, signed_clauses
 from release.header_writer import sat_module
 from release.normal_effects import proof_directory
 from release.utf8_result import audited
@@ -94,7 +94,7 @@ def run(public_file, span_file, stage):
     compile('PrefixFlow', flow)
     compile('Utf8Callers', (HERE/'utf8_callers.lean.inc').read_text().replace('READ_ROWS',str(rows['read_string']))
             .replace('WRITE_ROWS',str(rows['write_string'])))
-    compile('StringSigned',string_signed.clauses(core))
+    compile('StringSigned',signed_clauses(core, 'strings'))
     compile('PrefixResult',(HERE/'prefix_result.lean.inc').read_text())
     compile('PrefixAction','import PrefixResult\nnamespace Norito.Release.PrefixResult\n'+action+
             '\nend Norito.Release.PrefixResult\n')

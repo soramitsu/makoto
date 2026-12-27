@@ -122,7 +122,22 @@ base='#[derive(Copy)] struct A { b:B } #[derive(Copy)] struct B { x:[u32;2] }'
 init='let mut a = A { b:B { x:[1,2] } };'
 reject recursive 'struct T { x:T } fn main() {}'
 reject cycle 'struct A{b:B} struct B{a:A} fn main() {}'
-reject deep 'struct A{b:B} struct B{c:C} struct C{x:u8} fn main() {}'
+# Non-Copy children now support the same bounded depth as job records.
+cat > "$tmp/deep" <<'MK'
+struct A{b:B} struct B{c:C} struct C{x:u8}
+fn observe(a: &A) -> u8 { a.b.c.x }
+fn main() {
+    let a = A { b: B { c: C { x: 23 } } };
+    assert observe(&a) == 23;
+}
+MK
+for tool in "$compiler" "$checked"; do
+    "$tool" < "$tmp/deep" > "$tmp/deep.c" || fail 'owned depth'
+    cc -std=c11 -Werror=return-type "$tmp/deep.c" -o "$tmp/owned"
+    "$tmp/owned" || fail 'owned observation'
+done
+reject deep 'struct A{b:B} struct B{c:C} struct C{d:D} struct D{e:E} struct E{f:F} struct F{g:G} struct G{h:H} struct H{i:I} struct I{x:u8} fn main() {}'
+reject deep-move 'struct A{b:B} struct B{c:C} struct C{x:u8} fn extract(a:&A)->C { a.b.c } fn main() {}'
 reject inner-copy '#[derive(Copy)] struct A{b:B} struct B{x:u8} fn main() {}'
 reject borrowed-field 'struct A{b:&B} struct B{x:u8} fn main() {}'
 reject move 'struct A{b:B} struct B{x:u8} fn f(a:&A) -> B { a.b } fn main() {}'
@@ -144,4 +159,4 @@ reject path 'mod a; fn main() { let x = other::T { v:1 }; } #file a pub struct T
 reject absent 'mod a; fn f() {} fn main() { a::f(); } #file a pub fn g() {}'
 reject invalid 'struct A { x:u8 } fn main() { let a = A::Bogus { x:1 }; }'
 reject nominal 'mod a; mod b; fn main() { let x = a::T {v:1}; b::get(&x); } #file a pub struct T{pub v:u8} #file b pub struct T{pub v:u8} pub fn get(x:&T) {}'
-echo 'Nested records passed for three packages with 19 tests including dependencies, 14 examples, 384 batch cases, streaming comparisons, 6 runtime faults and 24 refusals'
+echo 'Nested records passed for three packages with 19 tests including dependencies, 14 examples, 384 batch cases, streaming comparisons, 6 runtime faults and 25 refusals'

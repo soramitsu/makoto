@@ -97,6 +97,11 @@ for target in library conformance; do
             [ "$status" -eq 1 ] && [ ! -s "$tmp/out" ] || fail "truncated $mode"
         else
             [ ! -s "$tmp/out" ] || fail "library $mode"
+            if [ "$mode" = checked ]; then
+                [ "$(grep -c '^m_bool admitted=1;' "$tmp/program.c")" -eq 14 ] || fail 'example count'
+                "${CC:-cc}" -std=c11 -O2 -Werror=return-type -DMAKOTO_TEST "$tmp/program.c" -o "$tmp/tests"
+                "$tmp/tests" || fail 'contract examples'
+            fi
         fi
     done
 done

@@ -1,0 +1,456 @@
+mod validation;
+mod oracle;
+mod workload;
+
+use std::bench::order;
+use std::bench::summary;
+use std::bytes::append;
+use std::fs::read;
+
+struct Shape {
+    nodes: usize,
+    edges: usize,
+    steps: usize,
+}
+
+fn shape(table: bool, periodic: bool, i: usize) -> Shape
+    requires i < 8
+{
+    if table {
+        let nodes = [1usize, 1, 8, 8, 64, 4096, 4096, 1];
+        let edges = [1usize, 1, 12, 12, 4096, 0, 4096, 1];
+        let steps = [0usize, 1, 3, 257, 8, 2048, 512, 65537];
+        return Shape { nodes: nodes[i], edges: edges[i], steps: steps[i] };
+    }
+    let nodes = [1usize, 8, 8, 8, 64, 4096, 4096, 1];
+    let edges = [1usize, 12, 12, 12, 4096, 0, 4096, 1];
+    let boundary = if periodic { 768usize } else { 513usize };
+    let steps = [0usize, 1, 257, boundary, 512, 1025, 65536, 131073];
+    Shape { nodes: nodes[i], edges: edges[i], steps: steps[i] }
+}
+
+// All contributions are nonnegative. Clip once after summing the senders,
+// independently of the per-destination message passing in both functions.
+fn pooled(nodes: &[u8], src: &[u32]) -> usize {
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < src.len()
+        invariant total <= 255
+        decreases src.len() - i
+    {
+        let sender = src[i] as usize;
+        if sender >= nodes.len() {
+            return 256;
+        }
+        let sum = total + (nodes[sender] as usize);
+        total = if sum > 255 { 255usize } else { sum };
+        i += 1;
+    }
+    total
+}
+
+fn labels(
+    table: bool,
+    periodic: bool,
+    s: &Shape,
+    nodes: &[u8],
+    src: &[u32],
+    values: &mut [u8; 16],
+    counts: &mut [usize; 16],
+) -> bool {
+    if s.nodes > 4096 || s.edges > 4096 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut x = 0usize;
+    let mut e = 0usize;
+    while i < 16
+        invariant x <= nodes.len() && e <= src.len()
+        decreases 16 - i
+    {
+        if s.nodes > nodes.len() - x || s.edges > src.len() - e {
+            return false;
+        }
+        let value = pooled(&nodes[x..x + s.nodes], &src[e..e + s.edges]);
+        if value > 255 {
+            return false;
+        }
+        values[i] = value as u8;
+        if periodic && validation::trained(value as u8) {
+            return false;
+        }
+        counts[i] = oracle::length(table, periodic, value as u8, s.steps);
+        x += s.nodes;
+        e += s.edges;
+        i += 1;
+    }
+    true
+}
+
+// Check every byte after the timer stops, including every repeated batch.
+fn matches(data: &[u8], values: &[u8; 16], counts: &[usize; 16], items: usize) -> bool {
+    let mut offset = 0usize;
+    let mut i = 0usize;
+    while i < items
+        invariant offset <= data.len()
+        decreases items - i
+    {
+        let row = i % 16;
+        let size = counts[row];
+        if size > data.len() - offset {
+            return false;
+        }
+        let end = offset + size;
+        while offset < end
+            invariant end <= data.len()
+            invariant offset <= end
+            decreases end - offset
+        {
+            if data[offset] != values[row] {
+                return false;
+            }
+            offset += 1;
+        }
+        i += 1;
+    }
+    offset == data.len()
+}
+
+fn batch(
+    learned: bool,
+    s: &Shape,
+    nodes: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    values: &[u8; 16],
+    counts: &[usize; 16],
+    items: usize,
+    bytes: usize,
+) -> u64
+    uses alloc, time
+{
+    let mut out: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut out, bytes);
+    if !ready || src.len() != dst.len() {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut x = 0usize;
+    let mut e = 0usize;
+    let start = os_steady_ns();
+    while i < items
+        invariant x <= nodes.len() && e <= src.len()
+        decreases items - i
+    {
+        if s.nodes > nodes.len() - x || s.edges > src.len() - e {
+            return 0;
+        }
+        let row = if learned {
+            flow::amounts(
+                &nodes[x..x + s.nodes],
+                &src[e..e + s.edges],
+                &dst[e..e + s.edges],
+                s.steps,
+            )
+        } else {
+            flow::incoming(
+                &nodes[x..x + s.nodes],
+                &src[e..e + s.edges],
+                &dst[e..e + s.edges],
+                s.steps,
+            )
+        };
+        if row.len() != counts[i % 16] {
+            return 0;
+        }
+        let copied = append(&mut out, &row);
+        if !copied {
+            return 0;
+        }
+        x += s.nodes;
+        e += s.edges;
+        i += 1;
+        if i % 16 == 0 {
+            x = 0;
+            e = 0;
+        }
+    }
+    let finish = os_steady_ns();
+    if start < 0 || finish <= start || out.len() != bytes {
+        return 0;
+    }
+    if !matches(&out, &values, &counts, items) {
+        return 0;
+    }
+    (finish - start) as u64
+}
+
+fn contexts(values: &[u8; 16])
+    uses io
+{
+    let mut seen = [false; 256];
+    for i in 0usize..16 {
+        seen[values[i] as usize] = true;
+    }
+    print_str("\"contexts\":[");
+    let mut first = true;
+    for value in 0usize..256 {
+        if seen[value] {
+            if !first {
+                print_str(",");
+            }
+            print_str("[");
+            print_uint(value as u64);
+            print_str("]");
+            first = false;
+        }
+    }
+    print_str("],");
+}
+
+fn report(
+    s: &Shape,
+    periodic: bool,
+    values: &[u8; 16],
+    counts: &[usize; 16],
+    rows: usize,
+    sides: &[u8],
+    times: &[u64],
+    items: usize,
+) -> bool
+    uses io, alloc
+{
+    let mut longest = 0usize;
+    let mut empty = 0usize;
+    let mut i = 0usize;
+    while i < 16
+        invariant empty <= i
+        decreases 16 - i
+    {
+        if counts[i] > longest {
+            longest = counts[i];
+        }
+        if counts[i] == 0 {
+            empty += 1;
+        }
+        i += 1;
+    }
+    print_str("{");
+    if periodic {
+        contexts(&values);
+    }
+    print_str("\"name\":\"");
+    print_uint(s.nodes as u64);
+    print_str(" vertices, ");
+    print_uint(s.edges as u64);
+    print_str(" edges, limit ");
+    print_uint(s.steps as u64);
+    print_str("\",\"items\":");
+    print_uint(items as u64);
+    print_str(",\"graphs\":16,\"nodes\":");
+    print_uint(s.nodes as u64);
+    print_str(",\"edges\":");
+    print_uint(s.edges as u64);
+    print_str(",\"steps\":");
+    print_uint(s.steps as u64);
+    print_str(",\"output_rows\":");
+    print_uint(rows as u64);
+    print_str(",\"max_output_rows\":");
+    print_uint(longest as u64);
+    print_str(",\"empty_outputs\":");
+    print_uint(empty as u64);
+    print_str(",\"first_side\":[");
+    let mut j = 0usize;
+    while j < sides.len()
+        decreases sides.len() - j
+    {
+        if j > 0 {
+            print_str(",");
+        }
+        print_uint(sides[j] as u64);
+        j += 1;
+    }
+    print_str("],");
+    let ok = summary(&times, items);
+    print_str("}");
+    ok
+}
+
+fn run(table: bool, periodic: bool, s: Shape, sides: &[u8]) -> bool
+    uses io, alloc, time
+{
+    let mut nodes: Vec<u8> = vec_new();
+    let mut src: Vec<u32> = vec_new();
+    let mut dst: Vec<u32> = vec_new();
+    let generated = workload::generate(
+        table,
+        periodic,
+        s.nodes,
+        s.edges,
+        &mut nodes,
+        &mut src,
+        &mut dst,
+    );
+    if !generated || s.nodes == 0 || s.nodes > 4096 || s.edges > 4096 {
+        return false;
+    }
+    let mut values = [0u8; 16];
+    let mut counts = [0usize; 16];
+    let ok = labels(table, periodic, &s, &nodes, &src, &mut values, &mut counts);
+    if !ok {
+        return false;
+    }
+    let mut rows = 0usize;
+    let mut i = 0usize;
+    while i < 16
+        invariant rows <= 131073 * i
+        decreases 16 - i
+    {
+        if counts[i] > 131073 {
+            return false;
+        }
+        rows += counts[i];
+        i += 1;
+    }
+    if rows > 2097168 {
+        return false;
+    }
+    let size = 16 * (s.nodes + s.edges) + rows;
+    if size == 0 {
+        return false;
+    }
+    let repeats = if size > 65536 { 1usize } else { 65536 / size };
+    if repeats > 65536 || sides.len() > 65536 {
+        return false;
+    }
+    let items = repeats * 16;
+    let total = (repeats as u128) * (rows as u128);
+    if total > 2097168 {
+        return false;
+    }
+    let bytes = total as usize;
+    let mut times: Vec<u64> = vec_new();
+    let mut trial = 0usize;
+    while trial < sides.len() + 4
+        decreases sides.len() + 4 - trial
+    {
+        // Four alternating warmups precede the balanced shuffled pairs.
+        let first = if trial < 4 { trial % 2 == 1 } else { sides[trial - 4] == 1 };
+        let a = batch(first, &s, &nodes, &src, &dst, &values, &counts, items, bytes);
+        let b = batch(!first, &s, &nodes, &src, &dst, &values, &counts, items, bytes);
+        if a == 0 || b == 0 {
+            return false;
+        }
+        if trial >= 4 {
+            let pair = if first { [b, a] } else { [a, b] };
+            let space = vec_try_reserve(&mut times, 2);
+            if !space {
+                return false;
+            }
+            vec_extend_from_slice(&mut times, &pair);
+        }
+        trial += 1;
+    }
+    report(&s, periodic, &values, &counts, rows, &sides, &times, items)
+}
+
+fn trials(digits: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < digits.len()
+        invariant n <= 65536
+        decreases digits.len() - i
+    {
+        let c = digits[i];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        let next = n * 10 + ((c - 48) as usize);
+        if next > 65536 {
+            return 0;
+        }
+        n = next;
+        i += 1;
+    }
+    n
+}
+
+fn main() -> u8
+    uses env, fs, time, alloc, io
+{
+    let mut mode = [0u8; 2];
+    let mut digits = [0u8; 5];
+    let mut file = [0u8; 4096];
+    let a = os_arg(1, &mut mode);
+    let b = os_arg(2, &mut digits);
+    let c = os_arg(3, &mut file);
+    if a != 2 || b <= 0 || c <= 0 {
+        return 2;
+    }
+    // First byte selects table, custom predicate, periodic or inferred graph rule.
+    // Second selects the finite domain, all inputs or allocation failures.
+    let kinds = b"tcpg";
+    let scopes = b"daf";
+    let table = mode[0] == kinds[0];
+    let custom = mode[0] == kinds[1];
+    let periodic = mode[0] == kinds[2];
+    let all = mode[1] == scopes[1];
+    let failures = mode[1] == scopes[2];
+    if !table && !custom && !periodic && mode[0] != kinds[3] {
+        return 2;
+    }
+    if !all && !failures && mode[1] != scopes[0] {
+        return 2;
+    }
+    let sides = order(trials(&digits[0..b as usize]));
+    if sides.len() == 0 {
+        return 2;
+    }
+    let fit = match read(&file[0..c as usize], 16777216) {
+        Ok(data) => data,
+        Err(_) => {
+            eprint_bytes(b"cannot read fitted model\n");
+            return 1;
+        },
+    };
+    if !validation::validate(&fit, table, periodic, custom, all, failures) {
+        eprint_bytes(b"unexpected decoder, training or equivalence result\n");
+        return 1;
+    }
+    let best = selection::selected(&fit);
+    if !best {
+        eprint_bytes(b"inconsistent native timings or candidate selection\n");
+        return 1;
+    }
+    let checked = oracle::check(table, periodic, 256);
+    if !checked {
+        eprint_bytes(b"sender, boundary or malformed graph check failed\n");
+        return 1;
+    }
+    print_str("{");
+    validation::domain(table, periodic, failures);
+    print_str(",\"sender_pairs\":65536,\"fallback_checks\":8,\"boundary_checks\":");
+    if table {
+        print_str("1792");
+    } else {
+        print_str("768");
+    }
+    print_str(",\"workloads\":[");
+    let mut i = 0usize;
+    while i < 8
+        decreases 8 - i
+    {
+        if i > 0 {
+            print_str(",");
+        }
+        let done = run(table, periodic, shape(table, periodic, i), &sides);
+        if !done {
+            eprint_bytes(b"graph generation, clock or timed output check failed\n");
+            return 1;
+        }
+        i += 1;
+    }
+    print_str("]}");
+    println();
+    0
+}

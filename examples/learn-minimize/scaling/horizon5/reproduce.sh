@@ -28,23 +28,23 @@ do
     cp -R "$src" "$work/$variant"
     patch -d "$work/$variant" -F0 -p1 < "horizon5/$variant.patch"
 done
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R crossing reconsider range14 "$runner/"
-cp plateau/target.rs "$runner/plateau/"
 cd "$runner"
-python reconsider_paths.py --study horizon5 --previous "$old" --out "$work/paths.csv"
-python reconsider_trials.py --study horizon5 --previous "$old" --out "$work" --workers 7
-python target_time.py --study horizon5 --pairs 24 --previous "$old" --out "$work/target.csv"
-python paired.py --previous "$prior" --workers 3 --budget 64 --repeats 24 --functions 16 \
+./reconsider_paths.sh --study horizon5 --previous "$old" --out "$work/paths.csv"
+./reconsider_trials.sh --study horizon5 --previous "$old" --out "$work" --workers 7
+sh target_time.sh --study horizon5 --pairs 24 --previous "$old" --out "$work/target.csv"
+./paired.sh --previous "$prior" --workers 3 --budget 64 --repeats 24 --functions 16 \
     --dimensions 320 --instances $(seq 2901 3000) --out "$work/prior-live64.csv"
 for kind in repeat64 prior-repeat64
 do
     source=$old
     if [ "$kind" = prior-repeat64 ]; then source=$prior; fi
-    python paired.py --previous "$source" --workers 3 --budget 64 --repeats 24 --functions 16 \
+    ./paired.sh --previous "$source" --workers 3 --budget 64 --repeats 24 --functions 16 \
         --dimensions 320 --instances $(seq 2801 2900) --out "$work/$kind.csv"
 done
-python overhead.py --previous "$old" --check-inputs
+./overhead.sh --previous "$old" --check-inputs
 for layout in normal swap
 do
     flag=""
@@ -67,9 +67,9 @@ do
         esac
         for i in $(seq 1 "$count")
         do
-            python overhead.py --previous "$source" --short-batches $flag $extra \
+            ./overhead.sh --previous "$source" --short-batches $flag $extra \
                 --out "$work/$kind-$layout-$i.csv"
         done
     done
 done
-python horizon5.py "$work" --replay "$old"
+./study.sh horizon5 "$work" --replay "$old"

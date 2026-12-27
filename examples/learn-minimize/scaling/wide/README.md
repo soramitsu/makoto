@@ -56,7 +56,7 @@ See the [exact thresholds and formulas](../../../../docs/learn-minimize.md#how-t
   65 after this kind of stall. This was the only original miss that
   also exceeded the scaled budget.
 
-The [diagnostic](../wide.py) compares the proposal sequences and
+The [diagnostic](../study.sh) compares the proposal sequences and
 checks the center, radius and sign balance of all 16 probes at each
 switch. It verifies every best cost through call 2,048.
 
@@ -175,7 +175,7 @@ different functions and are reported separately.
 ## Reproduce
 
 Run from `examples/learn-minimize/scaling`. The archived comparison
-uses Python's standard library. Rebuilding and replaying the optimizer
+uses Kamotsu, gzip and shell utilities. Rebuilding and replaying the optimizer
 requires Rust and the [pinned packages](../requirements.txt). We used
 Python 3.12 and rustc 1.95.0. The search and callback timers exclude
 problem construction, compilation and imports. For long selections,
@@ -184,17 +184,18 @@ functions under test. The checks compare previous trials against the
 original starting values, optima, seeds, costs and hit counts.
 
 ```sh
-python3 wide.py
+./study.sh wide
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Stage this historical version in a disposable tree for the replay and reruns.
 tree="$work/tree"
 src="$tree/crates/makoto-learn/src"
 mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
+./stage-results.sh "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -F0 -p1 < regions/previous.patch
@@ -222,7 +223,7 @@ mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
 patch -d "$old" -p1 < wide/previous.patch
-python wide.py --replay "$old"
+./study.sh wide --replay "$old"
 ```
 
 [The reverse patch](previous.patch) reconstructs the previous optimizer.
@@ -238,22 +239,22 @@ output paths on each run. The archived studies ran on a shared host.
 Timings will vary with scheduling and machine load.
 
 ```sh
-python benchmark.py --workers 4 --out "$work/fixed.csv"
-python benchmark.py --workers 4 --scaled --out "$work/scaled.csv"
-python benchmark.py --workers 1 --instances 10 --out "$work/serial.csv"
-python paired.py --previous "$old" --workers 4 --repeats 4 --out "$work/main.csv"
-python paired.py --previous "$old" --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 440 446 468 472 476 1038 1040 --out "$work/replay.csv"
-python paired.py --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 525) --out "$work/weier-a.csv"
-python paired.py --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 526 1050) --out "$work/weier-b.csv"
-python paired.py --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
-python paired.py --previous "$old" --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/fresh.csv"
+./benchmark.sh --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --workers 4 --scaled --out "$work/scaled.csv"
+./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
+./paired.sh --previous "$old" --workers 4 --repeats 4 --out "$work/main.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 440 446 468 472 476 1038 1040 --out "$work/replay.csv"
+./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 525) --out "$work/weier-a.csv"
+./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 526 1050) --out "$work/weier-b.csv"
+./paired.sh --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
+./paired.sh --previous "$old" --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/fresh.csv"
 for suffix in "" "-repeat"
 do
-    python paired.py --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/short$suffix.csv"
-    python paired.py --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1051 1100) --out "$work/sphere$suffix.csv"
-    python overhead.py --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1051 1100) --out "$work/short$suffix.csv"
+    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1051 1100) --out "$work/sphere$suffix.csv"
+    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
 done
-python wide.py "$work" --replay "$old"
+./study.sh wide "$work" --replay "$old"
 ```
 
 For the [42 delayed starts](delayed.txt), remove just the
@@ -267,7 +268,8 @@ mkdir -p "$src/minimize" "$runner"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -p1 < wide/unconditional.patch
-cp paired.py benchmark.py bridge.rs "$runner/"
-python "$runner/paired.py" --previous "$old" --workers 3 --dimensions 640 --functions 16 --scaled --instances $(cat wide/delayed.txt) --out "$work/unconditional.csv"
-python wide.py "$work" --pilot "$work/unconditional.csv"
+cp bridge.rs "$runner/"
+./stage-results.sh "$runner"
+"$runner/paired.sh" --previous "$old" --workers 3 --dimensions 640 --functions 16 --scaled --instances $(cat wide/delayed.txt) --out "$work/unconditional.csv"
+./study.sh wide "$work" --pilot "$work/unconditional.csv"
 ```

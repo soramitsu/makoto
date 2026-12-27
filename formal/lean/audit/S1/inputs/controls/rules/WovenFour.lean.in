@@ -1,0 +1,42 @@
+
+
+theorem decode_controls :
+    Woven.decode added = none ∧ Woven.decode wrongRoot = none ∧
+    Woven.decode wrongIndex = none ∧ Woven.decode staleAlias = none ∧
+    Woven.decode copiedBox = none :=
+  ⟨by core_refl,by core_refl,by core_refl,by core_refl,by core_refl⟩
+
+private def bytesOf (xs : List Int) := Value.array (xs.map (Value.num .u8))
+
+private def input (x : Int) : Frame
+  | 0 => some (bytesOf [10,11,12,13,14,15])
+  | 1 => some (bytesOf (List.replicate 7 0))
+  | 2 => some (bytesOf (List.replicate 8 0))
+  | 3 => some (bytesOf (List.replicate 9 0))
+  | 4 => some (.num .usize 2)
+  | 5 => some (.num .u8 x)
+  | 6 => some (.num .usize 1)
+  | 7 => some (.num .i64 2)
+  | _ => none
+
+private def observe (x : Int) (oracle : Heap.Oracle) (fuel : Nat) :
+    Option (List Value × Nat) := do
+  let p ← Schema.decode witness
+  let (s,c) ← Woven.replay p program oracle fuel (input x) 0
+  guard ((s 20).isNone && (s 21).isNone && (s 33).isNone && (s 34).isNone)
+  return ([← s 0,← s 1,← s 2,← s 3],c)
+
+private def expected (x y a b : Int) (calls : Nat) :=
+  some ([[10,11,12,13,14,15],[0,0,x,y,0,0,0],[0,0,a,b,0,0,0,0],
+    [0,0,a,b,0,0,0,0,0]].map bytesOf,calls)
+
+-- The first visit targets 3 and the second targets 2. A grant only
+-- on draw 1 writes p1[2] inside the guarded arm. That write suppresses
+-- the next guarded arm, even though the next first call is refused.
+theorem execution_controls :
+    observe 99 (fun _ => true) 3 = expected 99 99 12 13 2 ∧
+    observe 99 (fun _ => false) 3 = expected 0 0 0 0 4 ∧
+    observe 99 (fun j => j == 1) 3 = expected 99 0 12 0 3 ∧
+    observe 7 (fun _ => true) 3 = expected 7 7 12 13 4 ∧
+    observe 99 (fun _ => true) 2 = none :=
+  ⟨rfl,rfl,rfl,rfl,rfl⟩

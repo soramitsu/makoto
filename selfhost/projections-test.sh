@@ -107,15 +107,17 @@ for tool in "$compiler" "$checked"; do
     cmp "$tmp/bytes" "$tmp/out"
 done
 
-# The ordinary compiler handles the unsigned 128-bit extrema. The
-# executable mathematical model still uses checked signed 128-bit int.
-source_package itoa itoa
-tool=$compiler
-build "$tmp/itoa" -DMAKOTO_TEST
-"$tmp/test"
+# Both modes must agree across the full corpus including unsigned
+# extrema and the absolute value of the most negative signed integer.
+exercise itoa 2
 source_package itoa/conformance format
+tool=$compiler
+build "$tmp/format"
+"$tmp/test" > "$tmp/ordinary"
+tool=$checked
 build "$tmp/format"
 "$tmp/test" > "$tmp/out"
+cmp "$tmp/ordinary" "$tmp/out"
 awk '{
     line=""
     for(i=1;i<=NF;i++) {
@@ -215,4 +217,4 @@ enum A{X,Y} fn f(x:A)->u8 { 1 ^ match x { A::X => 1, A::Y => 2, _ => 0 } } fn ma
 enum A{X,Y} fn f(x:A)->u8 { match x { _ => 1, A::X => 2 } } fn main() {}
 enum A{X,Y} fn f(x:A)->u8 { match x { A::X => 1, A::Y => 2, _ => 0 } } fn main() {}
 BAD
-echo 'Five packages passed in both modes, itoa passed in ordinary mode, 3 false contracts trapped and 40 invalid programs were rejected'
+echo 'Six packages and 364 itoa rows passed in both modes, 3 false contracts trapped and 40 invalid programs were rejected'

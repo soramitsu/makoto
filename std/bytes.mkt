@@ -1,0 +1,82 @@
+pub fn append(out: &mut Vec<u8>, data: &[u8]) -> bool {
+    let room = vec_try_reserve(&mut out, data.len());
+    if !room {
+        return false;
+    }
+    proof {
+        concat_length(out@, data@);
+    }
+    vec_extend_from_slice(&mut out, &data);
+    true
+}
+
+pub fn append_decimal(out: &mut Vec<u8>, value: u64) -> bool {
+    // Even u64::MAX fits in 20 decimal digits. Fill the suffix first,
+    // then reserve once so allocation failure cannot leave partial output.
+    let mut digits = [0u8; 20];
+    let mut i = 20usize;
+    let mut n = value;
+    while i > 0
+        invariant i <= 20
+        decreases i
+    {
+        i -= 1;
+        digits[i] = 48 + (n % 10) as u8;
+        n = n / 10;
+        if n == 0 {
+            break;
+        }
+    }
+    append(&mut out, &digits[i..20])
+}
+
+pub fn find(data: &[u8], needle: &[u8], start: usize) -> usize {
+    if needle.len() == 0 || start >= data.len() {
+        return data.len();
+    }
+    let mut i = start;
+    while i < data.len()
+        invariant start <= i && i <= data.len()
+        invariant forall |p in start..i|
+            p + needle.len() <= data.len() ==> data@.subrange(p, p + needle.len()) != needle@
+        decreases data.len() - i
+    {
+        if needle.len() > data.len() - i {
+            return data.len();
+        }
+        let mut j = 0usize;
+        while j < needle.len()
+            invariant j <= needle.len() && i + needle.len() <= data.len()
+            invariant forall |k in 0..j| data[i + k] == needle[k]
+            decreases needle.len() - j
+        {
+            if data[i + j] != needle[j] {
+                break;
+            }
+            j += 1;
+        }
+        if j == needle.len() {
+            return i;
+        }
+        proof {
+            different(data@, needle@, i as int, j as int);
+            extend(data@, needle@, start as int, i as int);
+        }
+        i += 1;
+    }
+    data.len()
+}
+
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0usize..a.len()
+        invariant forall |j in 0..i| a[j] == b[j]
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}

@@ -1,0 +1,170 @@
+// Replay the Rust writer at two boundaries: the code paths leading to the
+// string and digest fields, and the alphabet observed in a compiled probe.
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use rust_source::matches;
+use rust_source::unique;
+use rust_source::item;
+
+fn changed(src: &[u8], range: [usize; 2], before: &[u8], after: &[u8]) -> bool
+    uses io
+{
+    let a = match unique(&src, &before) {
+        Some(i) => i,
+        None => {
+            return false;
+        },
+    };
+    if range[0] > a || a > range[1] || range[1] > src.len() || before.len() > range[1] - a {
+        return false;
+    }
+    print_bytes(&src[range[0]..a]);
+    print_bytes(&after);
+    print_bytes(&src[a + before.len()..range[1]]);
+    println();
+    true
+}
+
+pub fn extract(src: &[u8], digest: &[u8], expected: &[u8], mutation: u64) -> bool {
+    if src.len() == 0 || digest.len() == 0 || expected.len() == 0 || mutation > 3 {
+        return false;
+    }
+    if !matches(&src, &expected, b"fn to_canonical(")
+        || !matches(
+            &src,
+            &expected,
+            b"fn write_value(out: &mut String, value: &Value) -> Result<(), CanonError> {",
+        )
+        || !matches(&src, &expected, b"fn write_members<'a>(")
+        || !matches(&src, &expected, b"fn write_string(out: &mut String, s: &str) {")
+        || !matches(&digest, &expected, b"pub fn to_hex(&self) -> String {")
+        || !matches(&digest, &expected, b"impl fmt::Display for Digest {")
+        || !matches(&digest, &expected, b"impl Serialize for Digest {") {
+        return false;
+    }
+    let body = match item(&src, b"fn write_string(out: &mut String, s: &str) {") {
+        Some(t) => t,
+        None => {
+            return false;
+        },
+    };
+    if body[0] >= body[1] || body[1] > src.len() {
+        return false;
+    }
+    if mutation == 1 {
+        return changed(
+            &src,
+            body,
+            b"b'\\t' => out.push_str(\"\\\\t\")",
+            b"b'\\t' => out.push_str(\"\\\\n\")",
+        );
+    }
+    if mutation == 2 {
+        return changed(&src, body, b"0123456789abcdef", b"0123456789ABCDEF");
+    }
+    if mutation == 3 {
+        return changed(&src, body, b"b >= 0x20", b"b > 0x20");
+    }
+    print_bytes(&src[body[0]..body[1]]);
+    println();
+    true
+}
+
+fn nibble(c: u8) -> Option<u8>
+    ensures match result {
+        Some(n) => n <= 15,
+        None => true,
+    }
+{
+    if c >= 48 && c <= 57 {
+        return Some(c - 48);
+    }
+    if c >= 97 && c <= 102 {
+        return Some(c - 87);
+    }
+    None
+}
+
+fn fragment(bytes: &[u8]) -> bool
+    uses io
+{
+    let mut p = 0usize;
+    while p < bytes.len()
+        decreases bytes.len() - p
+    {
+        if bytes.len() - p < 2 {
+            return false;
+        }
+        let hi = match nibble(bytes[p]) {
+            Some(n) => n,
+            None => {
+                return false;
+            },
+        };
+        let lo = match nibble(bytes[p + 1]) {
+            Some(n) => n,
+            None => {
+                return false;
+            },
+        };
+        let b = hi * 16 + lo;
+        if b < 32 || b > 126 {
+            return false;
+        }
+        if b == 34 || b == 92 {
+            print_str("\\");
+        }
+        let one = [b];
+        print_bytes(&one);
+        p += 2;
+    }
+    true
+}
+
+pub fn table(data: &[u8]) -> bool {
+    if data.len() == 0 {
+        return false;
+    }
+    // Retain the original provenance line so a successful audit is a byte
+    // comparison against the already reviewed Lean module.
+    print_str("-- Generated from the compiled canonical string writer by canonical_strings.py.\n");
+    print_str(
+        "namespace NativeProof.CanonicalStringSource\n\ndef fragment (c : Char) : String :=\n  match c.toNat with\n",
+    );
+    let mut i = 0usize;
+    for row in 0usize..34 {
+        let sep = find(&data, b" ", i);
+        if sep <= i || sep >= data.len() {
+            return false;
+        }
+        let code = match parse_u64(&data[i..sep]) {
+            Some(n) => n,
+            None => {
+                return false;
+            },
+        };
+        let wanted = if row < 32 { row } else if row == 32 { 34usize } else { 92usize };
+        if code != wanted as u64 {
+            return false;
+        }
+        let end = find(&data, b"\n", sep + 1);
+        if end <= sep || end >= data.len() {
+            return false;
+        }
+        print_str("  | ");
+        print_uint(code);
+        print_str(" => \"");
+        let ok = fragment(&data[sep + 1..end]);
+        if !ok {
+            return false;
+        }
+        print_str("\"\n");
+        i = end + 1;
+    }
+    if i >= data.len() || !equal(&data[i..data.len()], b"count 1112064\n") {
+        return false;
+    }
+    print_str("  | _ => String.singleton c\n\nend NativeProof.CanonicalStringSource\n");
+    true
+}

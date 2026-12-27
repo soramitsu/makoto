@@ -1,0 +1,286 @@
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::sha256::hex;
+
+// The certificate and transcript are raw verifier output. Reject duplicate
+// fields and escaped keys in each record read, independent of key order.
+fn arity(data: &[u8], object: usize) -> usize {
+    if object >= data.len() || data[object] != 123 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut pos = object + 1;
+    while pos < data.len()
+        invariant count < pos
+        decreases data.len() - pos
+    {
+        if data[pos] != 34 {
+            return 0;
+        }
+        let colon = end(&data, pos);
+        if colon <= pos + 1 || colon >= data.len() {
+            return 0;
+        }
+        for i in pos + 1..colon - 1 {
+            if data[i] == 92 {
+                return 0;
+            }
+        }
+        if field(&data, object, &data[pos + 1..colon - 1]) != colon + 1 {
+            return 0;
+        }
+        let comma = end(&data, colon + 1);
+        if comma <= colon || comma >= data.len() {
+            return 0;
+        }
+        count += 1;
+        if data[comma] == 125 {
+            return count;
+        }
+        pos = comma + 1;
+    }
+    0
+}
+
+fn has(data: &[u8], object: usize, key: &[u8], wanted: &[u8]) -> bool {
+    is_value(&data, field(&data, object, &key), &wanted)
+}
+
+fn number(data: &[u8], object: usize, key: &[u8], wanted: usize) -> bool {
+    let p = field(&data, object, &key);
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() {
+        return false;
+    }
+    match parse_u64(&data[p..stop]) {
+        Some(n) => n == wanted as u64,
+        None => false,
+    }
+}
+
+fn nonempty(data: &[u8], pos: usize) -> bool {
+    if pos >= data.len() || data[pos] != 34 {
+        return false;
+    }
+    let stop = end(&data, pos);
+    stop > pos && stop - pos > 2
+}
+
+fn proved(data: &[u8], summary: usize) -> bool {
+    let array = field(&data, 0, b"obligations");
+    if array >= data.len() || data[array] != 91 {
+        return false;
+    }
+    let mut pos = array + 1;
+    let mut count = 0usize;
+    while pos < data.len() && data[pos] != 93
+        invariant count < pos
+        decreases data.len() - pos
+    {
+        if arity(&data, pos) == 0
+            || !has(&data, pos, b"status", b"\"proved\"")
+            || !nonempty(&data, field(&data, pos, b"evidence")) {
+            return false;
+        }
+        let stop = end(&data, pos);
+        if stop <= pos || stop >= data.len() {
+            return false;
+        }
+        count += 1;
+        if data[stop] == 93 {
+            break;
+        }
+        pos = stop + 1;
+    }
+    count > 0
+        && arity(&data, summary) == 4
+        && number(&data, summary, b"total", count)
+        && number(&data, summary, b"proved", count)
+        && number(&data, summary, b"assumed", 0)
+        && number(&data, summary, b"open", 0)
+}
+
+fn identifier(prefix: &[u8], data: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut message: Vec<u8> = vec_new();
+    let a = append(&mut message, &prefix);
+    let zero = [0u8];
+    let b = append(&mut message, &zero);
+    let c = append(&mut message, &data);
+    if !a || !b || !c {
+        return vec_new();
+    }
+    let hash = hex(&message);
+    let mut out: Vec<u8> = vec_new();
+    let start = append(&mut out, b"\"sha256:");
+    let body = append(&mut out, &hash);
+    let stop = append(&mut out, b"\"");
+    if !start || !body || !stop {
+        return vec_new();
+    }
+    out
+}
+
+// Tags in compiler messages are plain ASCII. A JSON escape cannot be
+// allowed to hide a second verify event or an error from token comparison.
+fn tag(data: &[u8], pos: usize) -> bool {
+    if !nonempty(&data, pos) {
+        return false;
+    }
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() {
+        return false;
+    }
+    for i in pos..stop {
+        if data[i] == 92 || data[i] > 127 {
+            return false;
+        }
+    }
+    true
+}
+
+fn accepted(log: &[u8], ofuda: &[u8], artifact: &[u8]) -> bool
+    uses alloc
+{
+    let mut found = false;
+    let mut pos = 0usize;
+    while pos < log.len()
+        decreases log.len() - pos
+    {
+        let stop = find(&log, b"\n", pos);
+        if stop <= pos || stop > log.len() {
+            return false;
+        }
+        let line = match compact(&log[pos..stop]) {
+            Some(bytes) => bytes,
+            None => {
+                return false;
+            },
+        };
+        let severity = field(&line, 0, b"severity");
+        if arity(&line, 0) == 0
+            || !tag(&line, field(&line, 0, b"kind"))
+            || (severity < line.len() && !tag(&line, severity))
+            || has(&line, 0, b"severity", b"\"error\"") {
+            return false;
+        }
+        if has(&line, 0, b"kind", b"\"verify\"") {
+            if found
+                || !has(&line, 0, b"outcome", b"\"accepted\"")
+                || !has(&line, 0, b"artifact", &artifact)
+                || !has(&line, 0, b"ofuda", &ofuda) {
+                return false;
+            }
+            found = true;
+        }
+        if stop == log.len() {
+            break;
+        }
+        pos = stop + 1;
+    }
+    found
+}
+
+fn emit(data: &[u8], pos: usize) -> bool
+    uses io
+{
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() {
+        return false;
+    }
+    print_bytes(&data[pos..stop]);
+    true
+}
+
+fn flag(value: bool)
+    uses io
+{
+    if value {
+        print_str("true");
+    } else {
+        print_str("false");
+    }
+}
+
+pub fn receipt(checked: &[u8], artifact: &[u8], certificate: &[u8], transcript: &[u8]) -> bool {
+    if checked.len() == 0 || artifact.len() == 0 {
+        return false;
+    }
+    let cert = match compact(&certificate) {
+        Some(bytes) => bytes,
+        None => {
+            return false;
+        },
+    };
+    let pkg = field(&cert, 0, b"package");
+    let summary = field(&cert, 0, b"summary");
+    let files = field(&cert, 0, b"sources");
+    let tree = field(&cert, files, b"tree");
+    if arity(&cert, 0) == 0
+        || arity(&cert, pkg) == 0
+        || arity(&cert, files) == 0
+        || !nonempty(&cert, tree)
+        || !has(&cert, 0, b"stage", b"\"S0\"")
+        || !has(&cert, pkg, b"name", b"\"norito\"")
+        || !has(&cert, pkg, b"kind", b"\"lib\"")
+        || !has(&cert, 0, b"assumptions", b"[]")
+        || !proved(&cert, summary) {
+        eprint_bytes(b"expected a fully proved Norito source Ofuda\n");
+        return false;
+    }
+    let core_id = identifier(b"makoto.core.v1", &artifact);
+    let artifact_id = identifier(b"makoto.artifact.v1", &artifact);
+    let ofuda_id = identifier(b"makoto.ofuda.v1", &certificate);
+    let entry = field(&cert, 0, b"artifact");
+    if arity(&cert, entry) == 0
+        || !has(&cert, 0, b"core", &core_id)
+        || !has(&cert, entry, b"digest", &artifact_id)
+        || !number(&cert, entry, b"size", artifact.len()) {
+        eprint_bytes(b"signed Core differs from source Ofuda\n");
+        return false;
+    }
+    let ok = accepted(&transcript, &ofuda_id, &artifact_id);
+    if !ok {
+        eprint_bytes(b"independent verifier did not accept this source Ofuda and artifact\n");
+        return false;
+    }
+    print_str("{\"stage\":\"S0\",\"obligations\":");
+    let totals = emit(&cert, summary);
+    print_str(",\"source_tree\":");
+    let sources = emit(&cert, tree);
+    if !totals || !sources {
+        return false;
+    }
+    print_str(",\"core\":");
+    print_bytes(&core_id);
+    print_str(",\"artifact\":");
+    print_bytes(&artifact_id);
+    print_str(",\"ofuda\":");
+    print_bytes(&ofuda_id);
+    print_str(",\"checked_core_sha256\":\"");
+    let raw = hex(&checked);
+    print_bytes(&raw);
+    print_str("\",\"signed_core_sha256\":\"");
+    let canonical = hex(&artifact);
+    print_bytes(&canonical);
+    print_str("\",\"ofuda_sha256\":\"");
+    let proof_hash = hex(&certificate);
+    print_bytes(&proof_hash);
+    print_str("\",\"independent_verifier_sha256\":\"");
+    let log_hash = hex(&transcript);
+    print_bytes(&log_hash);
+    print_str("\",\"exact_canonical_bytes\":");
+    flag(equal(&checked, &artifact));
+    print_str(",\"exact_emit_core_bytes\":");
+    let n = checked.len();
+    flag(n > 0 && checked[n - 1] == 10 && equal(&checked[0..n - 1], &artifact));
+    print_str("}");
+    true
+}

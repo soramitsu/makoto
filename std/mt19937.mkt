@@ -1,0 +1,125 @@
+fn mix(previous: u32, factor: u32) -> u32 {
+    (previous ^ (previous >> 30)) *% factor
+}
+
+pub fn seed(state: &mut [u32; 624], key: u32) {
+    let words = [key];
+    seed_words(&mut state, &words);
+}
+
+pub fn seed_words(state: &mut [u32; 624], words: &[u32]) {
+    state[0] = 19650218;
+    let mut i: usize = 1;
+    while i < 624
+        invariant 1 <= i
+        decreases 624usize - i
+    {
+        state[i] = mix(state[i - 1], 1812433253) +% (i as u32);
+        i += 1;
+    }
+    // The two mixing passes share the same circular cursor. At each
+    // wrap, position zero holds the previous word for position one.
+    i = 1;
+    let mut j = 0usize;
+    let mut left = if words.len() > 624 { words.len() } else { 624usize };
+    while left > 0
+        invariant j < words.len()
+        invariant 1 <= i && i < 624
+        decreases left
+    {
+        state[i] = (state[i] ^ mix(state[i - 1], 1664525)) +% words[j] +% ((j % 4294967296) as u32);
+        j += 1;
+        if j == words.len() {
+            j = 0;
+        }
+        i += 1;
+        if i == 624 {
+            state[0] = state[623];
+            i = 1;
+        }
+        left -= 1;
+    }
+    left = 623;
+    while left > 0
+        invariant 1 <= i && i < 624
+        decreases left
+    {
+        state[i] = (state[i] ^ mix(state[i - 1], 1566083941)) -% (i as u32);
+        i += 1;
+        if i == 624 {
+            state[0] = state[623];
+            i = 1;
+        }
+        left -= 1;
+    }
+    state[0] = 0x80000000;
+}
+
+// Twist one word in place, then temper only the returned copy.
+pub fn next_word(state: &mut [u32; 624], i: usize) -> u32 {
+    let joined = (state[i] & 0x80000000) | (state[(i + 1) % 624] & 0x7fffffff);
+    let mut x = state[(i + 397) % 624] ^ (joined >> 1);
+    if (joined & 1) != 0 {
+        x = x ^ 0x9908b0df;
+    }
+    state[i] = x;
+    x = x ^ (x >> 11);
+    x = x ^ ((x <<% 7) & 0x9d2c5680);
+    x = x ^ ((x <<% 15) & 0xefc60000);
+    return x ^ (x >> 18);
+}
+
+// CPython uses upper.bit_length(), even for exact powers of two.
+fn shift_for(upper: usize) -> u32
+    requires 0 < upper && upper <= 4294967295
+    ensures result < 32
+{
+    let mut n = upper;
+    let mut shift = 31u32;
+    while n > 1 && shift > 0
+        invariant shift <= 31
+        decreases shift
+    {
+        n = n / 2;
+        shift -= 1;
+    }
+    shift
+}
+
+pub fn below(state: &mut [u32; 624], cursor: &mut [usize; 1], upper: usize) -> usize {
+    if upper == 0 || upper > 4294967295 || cursor[0] >= 624 {
+        return upper;
+    }
+    let shift = shift_for(upper);
+    let mut left = 128usize;
+    while left > 0
+        invariant cursor[0] < 624
+        decreases left
+    {
+        let i = cursor[0];
+        let word = next_word(&mut state, i);
+        cursor[0] = (i + 1) % 624;
+        let n = (word >> shift) as usize;
+        if n < upper {
+            return n;
+        }
+        left -= 1;
+    }
+    upper
+}
+
+pub fn shuffle(state: &mut [u32; 624], cursor: &mut [usize; 1], values: &mut [u32]) -> bool {
+    let mut n = values.len();
+    while n > 1
+        invariant n <= values.len()
+        decreases n
+    {
+        let j = below(&mut state, &mut cursor, n);
+        if j >= n {
+            return false;
+        }
+        n -= 1;
+        slice_swap(&mut values, n, j);
+    }
+    true
+}

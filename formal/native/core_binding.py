@@ -1,39 +1,67 @@
-"""Bind an audited Core fragment with qualified names for function and specification calls."""
+"""Marshal in-memory proof observations for the Makoto Core checker."""
 
-import hashlib
+import atexit
+from functools import lru_cache
 import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from threading import Lock
+
+
+_build = Lock()
+
+
+@lru_cache(maxsize=None)
+def _checker(package):
+    # Proof workers may need hundreds of bindings. Build once per process,
+    # from local checker sources only, outside both checkout and evidence.
+    root = Path(__file__).resolve().parent
+    source = (root / package).resolve()
+    if root not in source.parents:
+        raise ValueError("expected a checker under formal/native")
+    work = tempfile.TemporaryDirectory(prefix=source.name + "-")
+    atexit.register(work.cleanup)
+    stage = Path(work.name)
+    shutil.copy2(source / "Kamotsu.toml", stage)
+    shutil.copytree(source / "src", stage / "src")
+    subprocess.run([os.environ.get("KAMOTSU", "kamotsu"), "--package", stage, "build"],
+                   check=True, stdout=subprocess.DEVNULL)
+    return stage / "target/debug" / source.name
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def run_checker(package, args, inputs, *, trailing=()):
+    with _build:
+        checker = _checker(package)
+    with tempfile.TemporaryDirectory(prefix="core-inputs-") as temp:
+        paths = []
+        for i, data in enumerate(inputs):
+            path = Path(temp) / str(i)
+            path.write_bytes(data)
+            paths.append(path)
+        result = subprocess.run([checker, *args, *paths, *trailing], capture_output=True)
+        if result.returncode or not result.stdout:
+            raise ValueError(result.stderr.decode().strip() or "invalid Core inputs")
+        return result.stdout
+
+
+def core_check(mode, *values):
+    return run_checker("core_tables", [mode], (v if mode == "source" else encoded(v) for v in values))
+
+
+def compare_core(reference, candidate):
+    return json.loads(core_check("compare", reference, candidate))
 
 
 def qualified_calls(core, value, *, source_locations=True):
-    """Resolve the two Core call encodings while leaving operands, contracts and source spans intact."""
-    if isinstance(value, list):
-        return [qualified_calls(core, item, source_locations=source_locations) for item in value]
-    if not isinstance(value, dict):
-        return value
-    result = {key: qualified_calls(core, item, source_locations=source_locations)
-              for key, item in value.items()}
-    if not source_locations and isinstance(location := value.get("span"), dict):
-        if set(location) != {"file", "lo", "hi"} or any(type(v) is not int for v in location.values()):
-            raise ValueError("unrecognized Core source location")
-        result["span"] = "source location"
-    call = value.get("Call")
-    if isinstance(call, list):
-        index = call[0] if call else None
-        if type(index) is not int or not 0 <= index < len(core["spec_fns"]):
-            raise ValueError("invalid Core specification call")
-        result["Call"] = [core["spec_fns"][index]["name"], *result["Call"][1:]]
-    elif isinstance(call, dict) and isinstance(call.get("callee"), dict) and "Fn" in call["callee"]:
-        index = call["callee"]["Fn"]
-        if type(index) is not int or not 0 <= index < len(core["fns"]):
-            raise ValueError("invalid Core function call")
-        result["Call"]["callee"]["Fn"] = core["fns"][index]["name"]
-    return result
+    return json.loads(core_check("qualify" if source_locations else "qualify-no-spans", core, value))
 
 
 def binding_digest(core, fragment, *, source_locations=True):
-    for table in ("fns", "spec_fns"):
-        names = [(f["name"]["module"], f["name"]["name"]) for f in core[table]]
-        if len(set(names)) != len(names):
-            raise ValueError(f"ambiguous qualified names in {table}")
-    data = json.dumps(qualified_calls(core, fragment, source_locations=source_locations), sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(data).hexdigest()
+    return core_check("digest" if source_locations else "digest-no-spans", core, fragment).decode()

@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from macho import Image, require, span, unpack
+from macho import Image, load_layout, require, span, unpack
 
 
 def tool(*args):
@@ -21,27 +21,10 @@ class StoreImage:
     # Share only the file-backed segment and section checks with macho.Image.
     def __init__(self, path):
         self.data = Path(path).read_bytes()
-        magic, cpu, subtype, kind, count, size, _, _ = unpack("8I", self.data)
-        require((magic, cpu, subtype & 0xffffff, kind) == (0xfeedfacf, 0x100000c, 0, 2),
-                "expected an arm64 Mach-O executable")
-        commands = span(self.data, 32, size)
-        self.segments, self.sections = [], []
-        offset, entry = 0, None
-        for _ in range(count):
-            tag, length = unpack("II", commands, offset)
-            require(length >= 8 and not length % 8, "bad load command")
-            cmd = span(commands, offset, length)
-            if tag == 0x19:
-                Image._segment(self, cmd)
-            elif tag == 0x80000028:  # LC_MAIN
-                require(entry is None and length == 24, "ambiguous entry")
-                entry, = unpack("Q", cmd, 8)
-            offset += length
-        require(offset == size and entry is not None, "missing entry or extra header bytes")
+        entry = load_layout(self, "layout")["entry"]
         _, base, _, start, _, maximum, protection = Image._segment_named(self, "__TEXT")
         require(start == 0 and protection == maximum == 5, "expected read/execute text")
         self.entry = base + entry
-        self.text = Image._section(self, "__TEXT", "__text")
         self.stubs = Image._section(self, "__TEXT", "__stubs")
         got = Image._section(self, "__DATA_CONST", "__got")
         self.constants = {}

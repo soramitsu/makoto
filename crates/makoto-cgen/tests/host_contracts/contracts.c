@@ -640,6 +640,7 @@ static void rows_additions(void) {
 static void rows_time_rand_console(void) {
     for (int k = 0; k < 200; ++k) {
         range(mk_os_steady_ms(), 0, INT64_MAX, "os_steady_ms");
+        range(mk_os_steady_ns(), 0, INT64_MAX, "os_steady_ns");
         int64_t s = mk_os_unix_seconds(), ms = mk_os_unix_ms();
         CHECK(s > 1700000000 && ms / 1000 >= s - 2 && ms / 1000 <= s + 2);
     }

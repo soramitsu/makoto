@@ -1,0 +1,763 @@
+// The benchmark writes decimal nanoseconds. Keep them in billionths of a
+// nanosecond through comparisons so a rounded display cannot turn a tie into
+// a win. Missing, unrepresentable and non-positive measurements are invalid.
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::sha256::hex;
+use std::utf8::valid;
+
+const UNITS: u64 = 1000000000;
+const ONE: u128 = 1000000000000000000;
+
+fn number(text: &[u8]) -> u64 {
+    match parse_u64(&text) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+fn nanos(text: &[u8]) -> u64 {
+    let dot = find(&text, b".", 0);
+    let whole = number(&text[0..dot]);
+    if whole > u64::MAX / UNITS {
+        return 0;
+    }
+    let mut fraction = 0u64;
+    if dot < text.len() {
+        let digits = text.len() - dot - 1;
+        if digits > 9 {
+            return 0;
+        }
+        fraction = number(&text[dot + 1..text.len()]);
+        for i in digits..9usize {
+            if fraction >= UNITS / 10 {
+                return 0;
+            }
+            fraction *= 10;
+        }
+    }
+    let base = whole * UNITS;
+    if fraction >= UNITS || fraction > u64::MAX - base {
+        return 0;
+    }
+    base + fraction
+}
+
+fn same(text: &[u8], word: &[u8]) -> bool {
+    text.len() == word.len() && find(&text, &word, 0) == 0
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+// Split using offsets into the original line. The final pair catches extra
+// columns so malformed rows cannot pass as complete measurements.
+fn columns(text: &[u8], starts: &mut [usize; 12], ends: &mut [usize; 12]) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..text.len()
+        invariant count <= 12
+    {
+        if !space(text[i]) {
+            if i == 0 || space(text[i - 1]) {
+                if count >= 12 {
+                    return 12;
+                }
+                starts[count] = i;
+                count += 1;
+            }
+            if count > 0 {
+                ends[count - 1] = i + 1;
+            }
+        }
+    }
+    count
+}
+
+fn numeric(text: &[u8], start: usize, stop: usize) -> u64 {
+    if start >= stop || stop > text.len() {
+        return u64::MAX;
+    }
+    number(&text[start..stop])
+}
+
+fn measured(text: &[u8], start: usize, stop: usize) -> u64 {
+    if start >= stop || stop > text.len() {
+        return 0;
+    }
+    nanos(&text[start..stop])
+}
+
+fn matches(text: &[u8], start: usize, stop: usize, word: &[u8]) -> bool {
+    if start >= stop || stop > text.len() {
+        return false;
+    }
+    same(&text[start..stop], &word)
+}
+
+fn wins(text: &[u8], start: usize, stop: usize, samples: u64) -> u64 {
+    let slash = find(&text, b"/", start);
+    if slash >= stop || numeric(&text, slash + 1, stop) != samples {
+        return u64::MAX;
+    }
+    numeric(&text, start, slash)
+}
+
+fn slot(short: bool, multi: bool, size: u64) -> usize {
+    if short {
+        let sizes = [0u64, 1, 2, 7, 8, 15, 16, 31, 32, 63];
+        for i in 0usize..10usize {
+            if sizes[i] == size {
+                if !multi {
+                    return i;
+                }
+                if i >= 2 {
+                    return 8 + i;
+                }
+            }
+        }
+    } else {
+        let sizes = [64u64, 127, 128, 255, 256, 511, 1023, 4095, 4096, 4097, 16383, 16384, 65492];
+        for i in 0usize..13usize {
+            if sizes[i] == size {
+                return if multi { i + 13 } else { i };
+            }
+        }
+    }
+    26
+}
+
+// One slot per (text, size, clock) in the current process. The checksum
+// table deliberately survives process boundaries. A complete process is
+// appended in canonical case order for the median across fresh processes.
+struct Sweep {
+    short: bool,
+    processes: u64,
+    process: u64,
+    samples: u64,
+    mib: u64,
+    workload: bool,
+    wire: u64,
+    multi: bool,
+    digest: bool,
+    checksums: [u64; 26],
+    makoto: [u64; 52],
+    rust: [u64; 52],
+    faster: [u64; 2],
+    wins: [u64; 2],
+    both: u64,
+}
+
+fn cases(short: bool) -> usize {
+    if short { 18usize } else { 26usize }
+}
+
+fn finish(s: &mut Sweep, timings: &mut Vec<u64>) -> bool
+    uses alloc
+{
+    if !s.workload {
+        return false;
+    }
+    let n = cases(s.short);
+    if n > 26 {
+        return false;
+    }
+    for i in 0usize..n {
+        let j = i * 2;
+        if s.makoto[j] == 0 || s.makoto[j + 1] == 0 {
+            return false;
+        }
+        if s.makoto[j] < s.rust[j] && s.makoto[j + 1] < s.rust[j + 1] {
+            if s.both == u64::MAX {
+                return false;
+            }
+            s.both += 1;
+        }
+    }
+    let room = vec_try_reserve(&mut timings, 52);
+    if !room {
+        return false;
+    }
+    vec_extend_from_slice(&mut timings, &s.makoto);
+    let more = vec_try_reserve(&mut timings, 52);
+    if !more {
+        return false;
+    }
+    vec_extend_from_slice(&mut timings, &s.rust);
+    s.makoto = [0u64; 52];
+    s.rust = [0u64; 52];
+    s.workload = false;
+    s.wire = 0;
+    true
+}
+
+fn measurement(s: &mut Sweep, losses: &mut Vec<u64>, line: &[u8], clock: usize,
+               start: &[usize; 12], stop: &[usize; 12]) -> bool
+    uses alloc, io
+{
+    let size = numeric(&line, start[0], stop[0]);
+    let id = slot(s.short, s.multi, size);
+    if !s.workload || id >= 26 || size > 65492 || clock >= 2 {
+        eprint_bytes(b"unexpected timing result\n");
+        return false;
+    }
+    let prefix = if size < 128 { 1u64 } else { if size < 16384 { 2u64 } else { 3u64 } };
+    if s.wire != size + prefix + 40 {
+        eprint_bytes(b"unexpected frame size\n");
+        return false;
+    }
+    let iterations = numeric(&line, start[1], stop[1]);
+    let divisor = if size == 0 { 1u64 } else { size };
+    if s.mib > u64::MAX / 1048576 || iterations != s.mib * 1048576 / divisor {
+        eprint_bytes(b"iteration count differs from the advertised byte workload\n");
+        return false;
+    }
+    let checksum = numeric(&line, start[10], stop[10]);
+    if checksum == u64::MAX || (checksum as u128) > 255 * (iterations as u128)
+        || (s.checksums[id] != u64::MAX && checksum != s.checksums[id]) {
+        eprint_bytes(b"inconsistent timed output checksum\n");
+        return false;
+    }
+    s.checksums[id] = checksum;
+    let index = 2 * id + clock;
+    if s.makoto[index] != 0 {
+        eprint_bytes(b"duplicate process measurement\n");
+        return false;
+    }
+    let mk = measured(&line, start[3], stop[3]);
+    let rust = measured(&line, start[4], stop[4]);
+    let positive = wins(&line, start[8], stop[8], s.samples);
+    if mk == 0 || rust == 0 || positive > s.samples || positive > u64::MAX - s.wins[clock] {
+        eprint_bytes(b"invalid timing or win count\n");
+        return false;
+    }
+    s.makoto[index] = mk;
+    s.rust[index] = rust;
+    s.wins[clock] += positive;
+    if mk < rust {
+        if s.faster[clock] == u64::MAX {
+            return false;
+        }
+        s.faster[clock] += 1;
+    } else {
+        let label = if s.multi { 1u64 } else { 0u64 };
+        let process = if s.process == 0 { 1u64 } else { s.process };
+        let row = [process, label, size, clock as u64, mk, rust];
+        let room = vec_try_reserve(&mut losses, 6);
+        if !room {
+            return false;
+        }
+        vec_extend_from_slice(&mut losses, &row);
+    }
+    true
+}
+
+fn process_header(s: &mut Sweep, timings: &mut Vec<u64>, process: u64, total: u64) -> bool
+    uses alloc
+{
+    if process == 0 || process > total || total == u64::MAX || process - 1 != s.process {
+        return false;
+    }
+    if s.process == 0 {
+        if s.workload {
+            return false;
+        }
+        s.processes = total;
+    } else {
+        if total != s.processes {
+            return false;
+        }
+        let complete = finish(&mut s, &mut timings);
+        if !complete {
+            return false;
+        }
+    }
+    s.process = process;
+    true
+}
+
+fn workload(s: &mut Sweep, samples: u64, mib: u64) -> bool {
+    if s.workload || samples == 0 || samples == u64::MAX || mib == 0 || mib > u64::MAX / 1048576
+        || (s.samples != 0 && s.samples != samples) || (s.mib != 0 && s.mib != mib) {
+        return false;
+    }
+    s.workload = true;
+    s.samples = samples;
+    s.mib = mib;
+    true
+}
+
+fn parse_line(s: &mut Sweep, timings: &mut Vec<u64>, losses: &mut Vec<u64>,
+              line: &[u8], digest: &[u8]) -> bool
+    uses alloc, io
+{
+    if line.len() == 0 {
+        return true;
+    }
+    let mut a = [0usize; 12];
+    let mut b = [0usize; 12];
+    let count = columns(&line, &mut a, &mut b);
+    if find(&line, b"Benchmark executable SHA-256 ", 0) == 0 {
+        if s.digest || count != 4 || !matches(&line, a[3], b[3], &digest) {
+            eprint_bytes(b"benchmark log does not name the presented binary\n");
+            return false;
+        }
+        s.digest = true;
+        return true;
+    }
+    if find(&line, b"Benchmark process ", 0) == 0 {
+        if count != 5 || !matches(&line, a[3], b[3], b"of") {
+            return false;
+        }
+        return process_header(&mut s, &mut timings, numeric(&line, a[2], b[2]), numeric(&line, a[4], b[4]));
+    }
+    if find(&line, b" alternating samples, ", 0) < line.len() {
+        if count < 5 || !matches(&line, a[1], b[1], b"alternating")
+            || !matches(&line, a[2], b[2], b"samples,") || !matches(&line, a[4], b[4], b"MiB") {
+            return false;
+        }
+        return workload(&mut s, numeric(&line, a[0], b[0]), numeric(&line, a[3], b[3]));
+    }
+    if find(&line, b"encode prevalidated on both sides: ", 0) == 0 {
+        let multi = matches(&line, a[5], b[5], b"multilingual,");
+        if count != 9 || (!multi && !matches(&line, a[5], b[5], b"ASCII,"))
+            || !matches(&line, a[7], b[7], b"wire") || !matches(&line, a[8], b[8], b"bytes") {
+            return false;
+        }
+        s.multi = multi;
+        s.wire = numeric(&line, a[6], b[6]);
+        return s.wire != u64::MAX;
+    }
+    let elapsed = matches(&line, a[2], b[2], b"elapsed");
+    if elapsed || matches(&line, a[2], b[2], b"thread") {
+        if count != 11 {
+            return false;
+        }
+        let clock = if elapsed { 1usize } else { 0usize };
+        return measurement(&mut s, &mut losses, &line, clock, &a, &b);
+    }
+    // Build output and the table header are part of the hashed log.
+    true
+}
+
+// The previous reader used Unicode splitlines. An extra timing block
+// following a non-ASCII line break must still be seen by the verifier.
+fn line_break(data: &[u8], i: usize) -> usize
+    requires i < data.len()
+    ensures result <= data.len() - i
+{
+    let c = data[i];
+    if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) {
+        return 1;
+    }
+    if c == 194 && data.len() - i >= 2 && data[i + 1] == 133 {
+        return 2;
+    }
+    if c == 226 && data.len() - i >= 3 && data[i + 1] == 128
+        && (data[i + 2] == 168 || data[i + 2] == 169) {
+        return 3;
+    }
+    0
+}
+
+fn parse(s: &mut Sweep, timings: &mut Vec<u64>, losses: &mut Vec<u64>,
+         log: &[u8], digest: &[u8]) -> bool
+    uses alloc, io
+{
+    if !valid(&log) {
+        return false;
+    }
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant start <= i && i <= log.len()
+        decreases log.len() - i
+    {
+        let width = line_break(&log, i);
+        if width > 0 || i + 1 == log.len() {
+            let stop = if width > 0 { i } else { i + 1 };
+            let ok = parse_line(&mut s, &mut timings, &mut losses, &log[start..stop], &digest);
+            if !ok {
+                return false;
+            }
+            i += if width > 0 { width } else { 1usize };
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if !s.digest || (s.process != 0 && s.process != s.processes) {
+        return false;
+    }
+    finish(&mut s, &mut timings)
+}
+
+struct Ratio {
+    rust: u64,
+    makoto: u64,
+}
+
+// Compare rust / makoto by full-width cross products. Equal ratios span
+// several ranks. Read the same slot from each consecutive process table.
+fn select(data: &[u64], index: usize, rank: usize) -> Ratio {
+    let mut i = index;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if data.len() - i <= 52 {
+            break;
+        }
+        let mk = data[i];
+        let rust = data[i + 52];
+        let mut below = 0usize;
+        let mut through = 0usize;
+        let mut j = index;
+        while j < data.len()
+            invariant below <= j && through <= j
+            decreases data.len() - j
+        {
+            if data.len() - j <= 52 {
+                break;
+            }
+            let lhs = (data[j + 52] as u128) * (mk as u128);
+            let rhs = (rust as u128) * (data[j] as u128);
+            if lhs < rhs {
+                below += 1;
+            }
+            if lhs <= rhs {
+                through += 1;
+            }
+            if data.len() - j <= 104 {
+                break;
+            }
+            j += 104;
+        }
+        if below <= rank && rank < through {
+            return Ratio { rust: rust, makoto: mk };
+        }
+        if data.len() - i <= 104 {
+            break;
+        }
+        i += 104;
+    }
+    Ratio { rust: 0, makoto: 0 }
+}
+
+struct Median {
+    faster: bool,
+    whole: u64,
+    fraction: u128,
+}
+
+// Only the displayed range is rounded. For an even number of processes,
+// the mean exceeds one iff the upper gain exceeds the lower deficit.
+fn median(data: &[u64], index: usize) -> Median {
+    let count = data.len() / 104;
+    let invalid = Median { faster: false, whole: 0, fraction: 0 };
+    if count == 0 {
+        return invalid;
+    }
+    let a = select(&data, index, (count - 1) / 2);
+    let b = select(&data, index, count / 2);
+    if a.makoto == 0 || b.makoto == 0 {
+        return invalid;
+    }
+    let mut faster = b.rust > b.makoto;
+    if faster && a.rust < a.makoto && b.rust > b.makoto {
+        let gain = ((b.rust - b.makoto) as u128) * (a.makoto as u128);
+        let loss = ((a.makoto - a.rust) as u128) * (b.makoto as u128);
+        faster = gain > loss;
+    }
+    // Divide in two blocks of 18 places so even 1/u64::MAX retains
+    // enough significant figures for conversion to a JSON double.
+    let x = blocks(a.rust, a.makoto);
+    let y = blocks(b.rust, b.makoto);
+    let low = x.low + y.low + 10;
+    let high = x.high + y.high + low / ONE;
+    let half = high / 2;
+    let tail = ((high % 2) * ONE + low % ONE) / 20 * 10;
+    Median { faster: faster, whole: (half / ONE) as u64, fraction: (half % ONE) * ONE + tail }
+}
+
+struct Range {
+    faster: u64,
+    low: Median,
+    high: Median,
+}
+
+fn range(data: &[u64], short: bool, clock: usize) -> Range {
+    let mut low = Median { faster: false, whole: u64::MAX, fraction: u128::MAX };
+    let mut high = Median { faster: false, whole: 0, fraction: 0 };
+    let mut faster = 0u64;
+    let n = cases(short);
+    if n <= 26 && clock < 2 {
+        for i in 0usize..n
+            invariant faster <= (i as u64)
+        {
+            let m = median(&data, i * 2 + clock);
+            if m.faster {
+                faster += 1;
+            }
+            if m.whole < low.whole || (m.whole == low.whole && m.fraction < low.fraction) {
+                low = Median { faster: m.faster, whole: m.whole, fraction: m.fraction };
+            }
+            if m.whole > high.whole || (m.whole == high.whole && m.fraction > high.fraction) {
+                high = m;
+            }
+        }
+    }
+    Range { faster: faster, low: low, high: high }
+}
+
+fn decimal(whole: u64, tail: u128, places: usize)
+    uses io
+    requires 0 < places && places <= 36
+{
+    print_uint(whole);
+    print_str(".");
+    let mut digits = [0u8; 36];
+    let mut i = places;
+    let mut fraction = tail;
+    while i > 0
+        invariant i <= places
+        decreases i
+    {
+        i -= 1;
+        digits[i] = 48 + (fraction % 10) as u8;
+        fraction = fraction / 10;
+    }
+    let mut end = places;
+    while end > 1 && digits[end - 1] == 48
+        invariant end <= places
+        decreases end
+    {
+        end -= 1;
+    }
+    print_bytes(&digits[0..end]);
+}
+
+fn print_losses(rows: &[u64])
+    uses io
+{
+    print_str("[");
+    let mut i = 0usize;
+    while i < rows.len()
+        decreases rows.len() - i
+    {
+        if rows.len() - i < 6 {
+            break;
+        }
+        if i != 0 {
+            print_str(",");
+        }
+        print_str("{\"process\":");
+        print_uint(rows[i]);
+        print_str(",\"text\":");
+        if rows[i + 1] == 0 {
+            print_str("\"ASCII\"");
+        } else {
+            print_str("\"multilingual\"");
+        }
+        print_str(",\"bytes\":");
+        print_uint(rows[i + 2]);
+        print_str(",\"clock\":");
+        if rows[i + 3] == 0 {
+            print_str("\"thread\"");
+        } else {
+            print_str("\"elapsed\"");
+        }
+        print_str(",\"makoto_ns_per_frame\":");
+        decimal(rows[i + 4] / UNITS, (rows[i + 4] % UNITS) as u128, 9);
+        print_str(",\"rust_ns_per_frame\":");
+        decimal(rows[i + 5] / UNITS, (rows[i + 5] % UNITS) as u128, 9);
+        print_str("}");
+        i += 6;
+    }
+    print_str("]");
+}
+
+fn print_range(r: &Range)
+    uses io
+{
+    print_str("[");
+    decimal(r.low.whole, r.low.fraction, 36);
+    print_str(",");
+    decimal(r.high.whole, r.high.fraction, 36);
+    print_str("]");
+}
+
+fn by_clock(thread: u64, elapsed: u64)
+    uses io
+{
+    print_str("{\"thread\":");
+    print_uint(thread);
+    print_str(",\"elapsed\":");
+    print_uint(elapsed);
+    print_str("}");
+}
+
+fn report(s: &Sweep, timings: &[u64], losses: &[u64], image: &[u8], log: &[u8]) -> bool
+    uses io
+{
+    let thread = range(&timings, s.short, 0);
+    let elapsed = range(&timings, s.short, 1);
+    let n = cases(s.short) as u64;
+    if (thread.low.whole == 0 && thread.low.fraction == 0)
+        || (elapsed.low.whole == 0 && elapsed.low.fraction == 0)
+        || s.processes == 0 || n == 0 {
+        return false;
+    }
+    let per_process = (s.samples as u128) * (n as u128);
+    if per_process > (u64::MAX as u128) {
+        return false;
+    }
+    let total = per_process * (s.processes as u128);
+    if total > (u64::MAX as u128) {
+        return false;
+    }
+    print_str("{\"image_sha256\":\"");
+    print_bytes(&image);
+    print_str("\",\"log_sha256\":\"");
+    print_bytes(&log);
+    print_str("\",\"processes\":");
+    print_uint(s.processes);
+    print_str(",\"sweep\":");
+    if s.short {
+        print_str("\"short\"");
+    } else {
+        print_str("\"standard\"");
+    }
+    print_str(",\"cases\":");
+    print_uint(n);
+    print_str(",\"mib_per_sample\":");
+    print_uint(s.mib);
+    print_str(",\"samples_per_case\":");
+    print_uint(s.samples);
+    print_str(",\"case_process_medians_faster_on_both_clocks\":");
+    print_uint(s.both);
+    print_str(",\"case_process_medians_faster_by_clock\":");
+    by_clock(s.faster[0], s.faster[1]);
+    print_str(",\"medians_tied_or_faster_in_rust\":");
+    print_losses(&losses);
+    print_str(",\"paired_samples_per_clock\":");
+    print_uint(total as u64);
+    print_str(",\"paired_wins\":");
+    by_clock(s.wins[0], s.wins[1]);
+    print_str(",\"cases_faster_by_median_process_speedup\":");
+    by_clock(thread.faster, elapsed.faster);
+    print_str(",\"cpu_speedup_range\":");
+    print_range(&thread);
+    print_str(",\"elapsed_speedup_range\":");
+    print_range(&elapsed);
+    print_str("}");
+    println();
+    true
+}
+
+struct Blocks {
+    high: u128,
+    low: u128,
+}
+
+fn blocks(a: u64, b: u64) -> Blocks
+    requires b > 0
+    ensures result.high <= (u64::MAX as u128) * ONE
+    ensures result.low < ONE
+{
+    let first = (a as u128) * ONE;
+    let rest = (first % (b as u128)) as u64;
+    Blocks { high: first / (b as u128), low: ((rest as u128) * ONE) / (b as u128) }
+}
+
+fn file(index: usize) -> Result<Vec<u8>, i64>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let size = os_arg(index, &mut path);
+    if size <= 0 {
+        return Err(-22);
+    }
+    read(&path[0..size as usize], 1073741824)
+}
+
+fn check(image: &[u8], log: &[u8], short: bool, record: bool) -> bool
+    uses alloc, io
+{
+    let digest = hex(&image);
+    let mut s = Sweep {
+        short: short, processes: 1, process: 0, samples: 0, mib: 0,
+        workload: false, wire: 0, multi: false, digest: false,
+        checksums: [u64::MAX; 26], makoto: [0u64; 52], rust: [0u64; 52],
+        faster: [0u64; 2], wins: [0u64; 2], both: 0,
+    };
+    let mut timings: Vec<u64> = vec_new();
+    let mut losses: Vec<u64> = vec_new();
+    let valid = parse(&mut s, &mut timings, &mut losses, &log, &digest);
+    if !valid {
+        eprint_bytes(b"invalid or incomplete size, clock, or process sweep\n");
+        return false;
+    }
+    if !record && losses.len() > 0 {
+        eprint_bytes(b"Makoto did not win every prevalidated process median\n");
+        return false;
+    }
+    let log_digest = hex(&log);
+    report(&s, &timings, &losses, &digest, &log_digest)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut short = false;
+    let mut record = false;
+    let mut option = [0u8; 32];
+    let mut i = 3usize;
+    while i < 6
+        decreases 6 - i
+    {
+        let n = os_arg(i, &mut option);
+        if n == -2 {
+            break;
+        }
+        if n <= 0 {
+            return 2;
+        }
+        if same(&option[0..n as usize], b"--record-all") {
+            record = true;
+        } else if same(&option[0..n as usize], b"--sweep") {
+            i += 1;
+            let size = os_arg(i, &mut option);
+            if size <= 0 {
+                return 2;
+            }
+            short = same(&option[0..size as usize], b"short");
+            if !short && !same(&option[0..size as usize], b"standard") {
+                return 2;
+            }
+        } else {
+            return 2;
+        }
+        i += 1;
+    }
+    let extra = os_arg(i, &mut option);
+    if extra != -2 {
+        return 2;
+    }
+    let image = match file(1) {
+        Ok(data) => data,
+        Err(_) => {
+            eprint_bytes(b"cannot read benchmark executable\n");
+            return 1;
+        },
+    };
+    let log = match file(2) {
+        Ok(data) => data,
+        Err(_) => {
+            eprint_bytes(b"cannot read benchmark log\n");
+            return 1;
+        },
+    };
+    let ok = check(&image, &log, short, record);
+    if ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,224 @@
+// Enumerate all three-argument whole-word calls in mode-major order and
+// compare each drop observation with a separate model of both paths.
+use std::fs::read;
+use std::json_text::compact;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json::is_value;
+use std::json::item;
+
+fn boolean(value: bool) uses io {
+    if value { print_str("true"); } else { print_str("false"); }
+}
+
+fn argument(x: usize, prefix: bool) uses io {
+    if prefix {
+        if x >= 6 { print_str("&mut "); }
+        else if x >= 3 { print_str("&"); }
+    } else if x >= 6 { print_str(".RefMut"); }
+    else if x >= 3 { print_str(".Ref"); }
+    else { print_str(".Value"); }
+}
+
+fn source(args: &[usize; 3], admitted: bool) uses io {
+    if admitted { print_str("ok\n"); } else { print_str("E0652\n"); }
+    print_str("fn lend(");
+    for i in 0usize..3 {
+        if i == 0 { print_str("a: "); }
+        else if i == 1 { print_str(", b: "); } else { print_str(", c: "); }
+        argument(args[i], true);
+        print_str("u32");
+    }
+    print_str(") {}\nfn probe(x: &mut u32, y: &mut u32, z: &mut u32) { lend(");
+    for i in 0usize..3 {
+        if i > 0 { print_str(", "); }
+        argument(args[i], true);
+        let slot = args[i] % 3;
+        if slot == 0 { print_str("x"); } else if slot == 1 { print_str("y"); } else { print_str("z"); }
+    }
+    print_str("); }\nfn main() {}\n");
+}
+
+fn loan_example(args: &[usize; 3], admitted: bool) uses io {
+    print_str("example : legal (fun _ => true) [");
+    for i in 0usize..3 {
+        if i > 0 { print_str(", "); }
+        argument(args[i], false);
+    }
+    print_str("] [");
+    for i in 0usize..3 {
+        if i > 0 { print_str(", "); }
+        print_str("⟨"); argument(args[i], false);
+        print_str(",.reg "); print_uint((args[i] % 3) as u64); print_str("⟩");
+    }
+    print_str("] none = "); boolean(admitted); print_str(" := by decide +kernel\n");
+}
+
+fn conflict(x: usize, y: usize) -> bool {
+    (x >= 6 || y >= 6) && x % 3 == y % 3
+}
+
+fn loans(sources: bool) -> Option<bool> uses io {
+    if !sources { print_str("import Owned\nopen Makoto.S1.Owned\n"); }
+    let mut accepted = 0usize;
+    for i in 0usize..729 {
+        let a = i / 81;
+        let b = (i / 9) % 9;
+        let c = i % 9;
+        let args = [a, b, c];
+        let ok = !conflict(a,b) && !conflict(a,c) && !conflict(b,c);
+        if ok {
+            if accepted >= 402 { return None; }
+            accepted += 1;
+        }
+        if sources { source(&args, ok); } else { loan_example(&args, ok); }
+    }
+    if accepted != 402 { return None; }
+    Some(true)
+}
+
+fn take(raw: &[u8], at: usize, expected: &[u8]) -> Option<usize> {
+    if at > raw.len() || expected.len() > raw.len()-at { return None; }
+    let stop = at + expected.len();
+    if !equal(&raw[at..stop], &expected) { return None; }
+    Some(stop)
+}
+
+fn token(raw: &[u8], at: usize, value: bool) -> Option<usize> {
+    if value { return take(&raw, at, b"true"); }
+    take(&raw, at, b"false")
+}
+
+fn drop_row(raw: &[u8], start: usize, linear: bool, args: &[usize; 4], ok: bool) -> Option<usize> uses io {
+    let mut at = start;
+    if linear {
+        at = take(&raw, at, b"linear ")?;
+        print_str("example : Linear.probe ");
+    } else { print_str("example : Cases.probe "); }
+    for i in 0usize..4 {
+        let x = args[i];
+        if x > 7 { return None; }
+        if !linear && i == 0 {
+            at = token(&raw, at, x == 1)?;
+            boolean(x == 1);
+        } else {
+            let digit = [48 + x as u8];
+            at = take(&raw, at, &digit)?;
+            print_uint(x as u64);
+        }
+        at = take(&raw, at, b" ")?;
+        print_str(" ");
+    }
+    at = token(&raw, at, ok)?;
+    print_str("= "); boolean(ok); print_str(" := by decide +kernel\n");
+    take(&raw, at, b"\n")
+}
+
+fn drops(raw: &[u8]) -> Option<bool> uses io {
+    let mut at = 0usize;
+    print_str("import DropCases\nimport DropLinear\nopen Makoto.S1.Drops\n");
+    for i in 0usize..1024 {
+        let refill = i / 512;
+        let yes = (i / 64) % 8;
+        let no = (i / 8) % 8;
+        let last = i % 8;
+        let closing = if refill == 1 { yes } else { 7 - yes };
+        let args = [refill, yes, no, last];
+        at = drop_row(&raw, at, false, &args, yes == no && last == closing)?;
+    }
+    // Both arms unpack, preserve a full borrow, restore a field under a
+    // surviving sibling, or move the envelope. Check the exact final step.
+    let ends = [1usize, 3, 3, 4, 4, 2];
+    for shape in 0usize..6 {
+        let arms = if shape == 0 { 4usize } else { 2usize };
+        for yes in 0usize..arms {
+            for no in 0usize..arms {
+                for last in 0usize..ends[shape] {
+                    let ok = yes == no && ((shape == 0 && yes == 2)
+                        || (shape >= 1 && shape <= 4 && yes == 0 && last == 0)
+                        || (shape == 2 && yes == 1 && last == 1)
+                        || (shape == 5 && yes == 0 && last == 1));
+                    let args = [shape, yes, no, last];
+                    at = drop_row(&raw, at, true, &args, ok)?;
+                }
+            }
+        }
+    }
+    if at != raw.len() { return None; }
+    Some(true)
+}
+
+fn same(s: &[u8], a: usize, b: usize) -> Option<bool> {
+    let stop = end(&s, a);
+    if stop <= a || stop > s.len() || b >= s.len() { return None; }
+    Some(is_value(&s, b, &s[a..stop]))
+}
+
+// Rows are [id, class, binders, carriers, digest]. Walk both lists once
+// and match digest changes against one-based positions in exact order.
+fn advance(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if stop <= p || stop >= s.len() { return None; }
+    if s[stop] == 93 { return Some(stop); }
+    if s[stop] != 44 { return None; }
+    Some(stop+1)
+}
+
+fn compare(s: &[u8]) -> Option<bool> {
+    let left = item(&s, 0, 3);
+    let right = item(&s, 0, 4);
+    let changed = item(&s, 0, 2);
+    if left >= s.len() || right >= s.len() || changed >= s.len()
+        || s[left] != 91 || s[right] != 91 || s[changed] != 91
+        || same(&s, item(&s, 0, 0), item(&s, 0, 1))? { return None; }
+    let mut a = left + 1;
+    let mut b = right + 1;
+    let mut c = changed + 1;
+    for i in 0usize..65536 {
+        if a >= s.len() || b >= s.len() || c >= s.len() { return None; }
+        if s[a] == 93 && s[b] == 93 && s[c] == 93 { return Some(true); }
+        for j in 0usize..4 {
+            if !same(&s, item(&s, a, j), item(&s, b, j))? { return None; }
+        }
+        if !same(&s, item(&s, a, 4), item(&s, b, 4))? {
+            let stop = end(&s, c);
+            if stop <= c || stop > s.len() || parse_u64(&s[c..stop])? != (i+1) as u64 { return None; }
+            c = advance(&s, c)?;
+        }
+        a = advance(&s, a)?;
+        b = advance(&s, b)?;
+    }
+    None
+}
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut p = [0u8; 4096];
+    let n = os_arg(i, &mut p);
+    if n <= 0 { return None; }
+    match read(&p[0..n as usize], 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn run() -> Option<bool> uses io, fs, env, alloc {
+    let mut mode = [0u8; 64];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    if equal(&mode[0..n as usize], b"--loan-sources") { return loans(true); }
+    if equal(&mode[0..n as usize], b"--loan-matrix") { return loans(false); }
+    let request = input(2)?;
+    if equal(&mode[0..n as usize], b"--drop-matrix") { return drops(&request); }
+    let s = compact(&request)?;
+    if equal(&mode[0..n as usize], b"--compare") { return compare(&s); }
+    None
+}
+
+fn main() -> u8 uses io, fs, env, alloc {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 matrix or stale observation\n"); 1 },
+    }
+}

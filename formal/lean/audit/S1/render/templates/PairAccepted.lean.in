@@ -1,0 +1,34 @@
+
+theorem accepted : ∀ q, CoreBytes.Projected bytes decodeFlow q → Correct (program q) :=
+  Extended.released projected allowed matched observed_valid
+
+theorem result {q : Table} (read : CoreBytes.Projected bytes decodeFlow q)
+    (x y : Int) (wx : wf x) (wy : wf y) :
+    let p := program q
+    Terminates p (p.lookup 5).body (initial [x,y]) ∧
+    (∃ t g, Run p (p.lookup 5).body (initial [x,y]) t (.ret 0) g ∧ g) ∧
+    ∀ v, (∃ t g, Run p (p.lookup 5).body (initial [x,y]) t (.ret v) g) ↔ v = 0 := by
+  cases projected.unique read
+  have ok := accepted ds projected
+  have input : ((program ds).lookup 5).pre = fun s =>
+      ∃ xs, s = initial xs ∧ xs.length = 2 ∧ (∀ x ∈ xs, wf x) ∧ clauses s none [] := by
+    core_refl
+  have output : ((program ds).lookup 5).post = fun s _ v =>
+      wf v ∧ clauses s (some v) [.binary .eq .result (.num 0)] := by
+    core_refl
+  have ready : ((program ds).lookup 5).pre (initial [x,y]) := by
+    rw [input]
+    exact ⟨[x,y],rfl,rfl,by simp [wx,wy],by simp [clauses]⟩
+  have value {t v} (postcond : ((program ds).lookup 5).post (initial [x,y]) t v) : v = 0 := by
+    rw [output] at postcond
+    simpa [eval,compute] using (postcond.2 _ List.mem_cons_self).2
+  obtain ⟨term,t,v,g,run,checked,postcond⟩ := ok.total _ _ ready (total _ _)
+  have returned := value postcond
+  subst v
+  refine ⟨term,⟨t,g,run,checked⟩,fun z => ⟨?_,?_⟩⟩
+  · rintro ⟨u,h,exec⟩
+    obtain ⟨w,same,spec⟩ := (ok.safe _ _ ready _ _ _ exec).2.resolve_left (by simp)
+    cases same
+    exact value spec
+  · rintro rfl
+    exact ⟨t,g,run⟩

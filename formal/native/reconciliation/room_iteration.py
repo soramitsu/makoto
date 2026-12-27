@@ -8,10 +8,9 @@ from pathlib import Path
 import struct
 
 if __package__:
-    from . import arm, execution, pay_arm
+    from . import arm, pay_arm
 else:
     import arm
-    import execution
     import pay_arm
 
 
@@ -115,7 +114,7 @@ def generate(raw):
     template = Path(__file__).with_name("RoomIteration.lean.in").read_text(encoding="utf-8")
     for tag, expr in [("FAST", fast), ("SLOW", slow)]:
         template = template.replace("@" + tag + "@", expr)
-        template = template.replace("@" + tag + "_RESULT@", execution.candidate(expr))
+        template = template.replace("@" + tag + "_RESULT@", arm.candidate(expr))
     checks, report["controls"] = controls(raw)
     return template.replace("@CONTROLS@", checks), report
 

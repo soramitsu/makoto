@@ -1299,7 +1299,7 @@ record lends no buffer.
 | `os_sync(h)`, `os_close(h)`, `os_mkdir(p, n)`, `os_unlink(p, n)`, `os_link(p, n, q, m)` | `fs` | `cr = 0` | — |
 | `os_dir_next(h, out)` | `fs` | `0 ≤ cr ≤ L` (0 at the end) | `[0, L)` |
 | `os_file_snapshot(h, out)` | `fs` | `cr = 64` | `[0, L)` |
-| `os_steady_ms()` | `time` | `cr ≥ 0` | — |
+| `os_steady_ms()`, `os_steady_ns()` | `time` | `cr ≥ 0` | — |
 | `os_unix_seconds()`, `os_unix_ms()` | `time` | any `i64` (no clause beyond `wf`) | — |
 | `os_sleep_ms(ms)`, `os_sleep_until(d)` | `time` | `cr = 0` | — |
 | `os_random(out, n)` | `rand` | `cr = 0` | `[0, n)` |

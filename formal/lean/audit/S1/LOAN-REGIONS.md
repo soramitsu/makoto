@@ -129,7 +129,7 @@ After building the NativeProof modules, run these additional checks
 from the repository root.
 
 ```sh
-python3 -B formal/lean/audit/NativeProof/vector_slice.py --mutations
+bash formal/lean/audit/NativeProof/lowering.sh vector_slice --mutations
 python3 -B formal/lean/audit/NativeProof/vector_slice_receipt.py \
   --kamotsu target/release/kamotsu
 ```

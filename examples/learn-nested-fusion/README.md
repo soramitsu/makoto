@@ -15,7 +15,7 @@ the order of updates for each accumulator.
 
 ## Compare and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -41,16 +41,16 @@ loops and independent accumulators.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/nested.json"
-python3 -B "$pkg/benchmark.py" --failures --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --failures --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/failures.json"
 ```
 
-The [driver](benchmark.py) verifies that comparison preserves both
+The [driver](benchmark.sh) verifies that comparison preserves both
 source files, replays the proof and checks every one of the 65,536
-single-byte input pairs. An independent Python oracle computes both
-reductions at arbitrary precision and takes the low bytes at the end.
+single-byte input pairs. An independent Makoto oracle computes both
+reductions in 64-bit words and takes the low bytes at the end.
 Nine timing workloads cover empty dimensions, narrow rectangles and
 squares. Reports preserve 16 timing pairs per workload in randomized
 order. A split-to-joined ratio above one favors the fused implementation.
@@ -65,9 +65,9 @@ pairs of counters and account for four indexed reads. Look for
 `levels = 2` in the recorded fusion site.
 
 ```sh
-python3 -B "$pkg/benchmark.py" --perfect --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --perfect --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/perfect.json"
-python3 -B "$pkg/benchmark.py" --perfect --failures --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --perfect --failures --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/perfect-failures.json"
 ```
 
@@ -88,6 +88,8 @@ would fail the second attempt, and the driver checks that each function
 makes exactly one allocation and returns both bytes. The report includes
 nine workloads under each schedule. Compare timings within the same run
 because the instrumented builds also count allocations.
+For short failed batches, the [shared timer](../learn-sequence-graph/bench/README.md)
+reports the number of batches per measurement in `clock_batches`.
 
 ### Isolate redundant reservations
 
@@ -98,6 +100,6 @@ the same elision counts as the combined proof. The driver checks both
 allocator schedules.
 
 ```sh
-python3 -B "$pkg/benchmark.py" --reserve-only --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --reserve-only --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/reserve-only.json"
 ```

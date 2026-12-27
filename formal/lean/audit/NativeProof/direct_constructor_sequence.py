@@ -11,33 +11,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-import direct_sequence
 
 HERE = Path(__file__).resolve().parent
 
 
 def source_checks(mutations):
-    source = direct_sequence.fragments(direct_sequence.LOWER.read_text())
-    baseline = direct_sequence.extract(source)
-    if baseline != direct_sequence.OUTPUT.read_text():
-        raise ValueError("sequence source lift is stale")
+    command = ["bash", HERE / "lowering.sh", "direct_sequence"]
     if mutations:
-        changes = [(a, b) for a, b, _ in direct_sequence.RULES]
-        changes.extend([
-            ('"Makoto.Seq.update"), [s, _, _]', '"Makoto.Seq.update"), [_, s, _]'),
-            ('"Makoto.Seq.len"), [s]', '"Makoto.Seq.len"), [s, _]'),
-            ('"Makoto.Seq.concat"), [s, t]', '"Makoto.Seq.concat"), [t, s]'),
-        ])
-        for old, new in changes:
-            if source.count(old) != 1:
-                raise ValueError(f"changed source no longer has a single {old!r}")
-            try:
-                changed = direct_sequence.extract(source.replace(old, new))
-            except ValueError:
-                continue
-            if changed == baseline:
-                raise ValueError(f"source mutation survived: {old}")
-        print(f"{len(changes)} Rust rule mutations distinguished")
+        command.append("--source-controls")
+    subprocess.run(command, check=True)
 
 
 def logical_children(t):
