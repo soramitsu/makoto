@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from data_box_nested import prepare_core_stack
 import data_call
 import data_package
 
@@ -84,6 +85,7 @@ def main():
     modules = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
     machine.replay(tree, modules, 1)
     print(*machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
+    prepare_core_stack()
     cores = {}
     for module, (name, expected) in FIXTURES.items():
         core = sample(work, compiler, module, name)

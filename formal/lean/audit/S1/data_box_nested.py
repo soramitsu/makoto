@@ -41,6 +41,19 @@ def sample(work, compiler):
     return path
 
 
+def prepare_core_stack():
+    """Give Lean's main thread room for Raw.little to recurse over the Core bytes."""
+    try:
+        import resource
+    except ImportError:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    wanted = 128 * 1024 * 1024
+    limit = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < limit:
+        resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checked", type=Path, required=True, help="trusted data_package.py proof directory")
@@ -59,18 +72,7 @@ def main():
     machine.replay(tree, modules, 1)
     print(*machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
     shutil.copyfile(HERE / OBSERVER, tree / OBSERVER)
-    # Raw.little recurses on the full canonical byte list. The main thread
-    # of the Lean interpreter can also be subject to the process stack limit.
-    try:
-        import resource
-    except ImportError:
-        pass
-    else:
-        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-        wanted = 128 * 1024 * 1024
-        if soft != resource.RLIM_INFINITY and soft < wanted:
-            limit = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
-            resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
+    prepare_core_stack()
     observed = machine.execute(tree, ["--run", OBSERVER, str(core)])
     if observed != EXPECTED:
         raise ValueError(f"unexpected nested observer result {observed!r}")
