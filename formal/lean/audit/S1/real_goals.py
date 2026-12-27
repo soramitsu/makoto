@@ -7,20 +7,19 @@ lemma and specification function must also produce its complete list.
 """
 
 import argparse
-from collections import Counter
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import shutil
 import subprocess
 import sys
+from collections import Counter
+from pathlib import Path
 from zipfile import ZipFile
 
 import data_goal
-
 
 HERE, ROOT = data_goal.HERE, data_goal.ROOT
 ACCEPTANCE = ("mask", "divrem", "search", "transfer", "codec", "fill", "ledger")
@@ -131,6 +130,11 @@ def rust(work, paths, jobs, declarations, *, statements=False):
 
 
 SCALAR_HOST_PROOFS = ("HostScalarInputs", "HostScalarShape", "HostScalarState", "HostScalarStep", "HostScalarWP")
+BUFFER_HOST_PROOFS = (
+    "HostBufferInputs", "HostBufferFacts", "HostBufferShape", "HostBufferLow", "HostBufferState",
+    "HostBufferStep", "HostBufferWP", "HostFixedAgreement", "HostFixedInputs", "HostFixedFacts",
+    "HostFixedShape", "HostFixedStep", "HostFixedWP", "HostFixedFollows", "HostSymbolicWP",
+)
 
 
 def host_sources():
@@ -146,7 +150,7 @@ def host_sources():
              "HostQuestionStatus", "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionRangeState", "HostQuestionRangeStep", "HostQuestionRangeLoan", "HostQuestionRangeUse",
              "HostQuestionSound", "HostQuestionChecks", "HostRequest", "HostRequestProof", "HostArgList",
-             "HostWrite", "HostWriteTyped", "HostStep", "HostEngine", "HostWP", *SCALAR_HOST_PROOFS)
+             "HostWrite", "HostWriteTyped", "HostStep", "HostEngine", "HostWP", *SCALAR_HOST_PROOFS, *BUFFER_HOST_PROOFS)
     return {**gate.sources(["HostDispatch"]),
             **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in (*names, *pairs)}}
 
@@ -184,7 +188,8 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
         printer += "def realGoalRows := shown\n"
         printer += "def realPairRows (_ : Program) (_ : Func) : Option (List String) := none\n"
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
-    generator = ("import HostScalarWP\nimport HostQuestionChecks\nimport HostQuestionRangeUse\nimport ThreadConstructorCases\n"
+    generator = ("import HostFixedFollows\nimport HostSymbolicWP\nimport HostQuestionChecks\n"
+                 "import HostQuestionRangeUse\nimport ThreadConstructorCases\n"
                  "def realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
                  if host_questions else
                  "import DataGoalGen\ndef realQuestions := Makoto.S1.Raw.Full.Goal.goals\n")
@@ -232,7 +237,8 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
             ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionStatus", "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionRangeState", "HostQuestionRangeStep", "HostQuestionRangeLoan", "HostQuestionRangeUse",
-             "HostQuestionSound", "HostQuestionChecks", *SCALAR_HOST_PROOFS, "PairQuestions", "PairQuestionFacts",
+             "HostQuestionSound", "HostQuestionChecks", *SCALAR_HOST_PROOFS,
+             *BUFFER_HOST_PROOFS, "PairQuestions", "PairQuestionFacts",
              "ThreadQuestions", "ThreadQuestionFacts", "ThreadConstructorFacts", "ThreadConstructorCases"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
              "Makoto.S1.Raw.Full.Goal.Term.valLoan",
@@ -252,6 +258,30 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.HostQuestions.scalarStep",
              "Makoto.S1.Raw.Full.HostQuestions.scalarPost",
              "Makoto.S1.Raw.Full.HostQuestions.scalarWP",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferArguments",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferLearned",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferShape",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferLowNext",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferState",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferStep",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferPost",
+             "Makoto.S1.Raw.Full.HostQuestions.bufferWP",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.extendAgrees",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.extendOriginal",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.extendFollows",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.extendGrounded",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.extendCountdown",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.jointModel",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.tupleValue",
+             "Makoto.S1.Raw.Full.HostQuestions.fixedShape",
+             "Makoto.S1.Raw.Full.HostQuestions.fixedLearned",
+             "Makoto.S1.Raw.Full.HostQuestions.fixedStep",
+             "Makoto.S1.Raw.Full.HostQuestions.fixedPost",
+             "Makoto.S1.Raw.Full.HostQuestions.fixedWP",
+             "Makoto.S1.Raw.Full.HostQuestions.symbolicCases",
+             "Makoto.S1.Raw.Full.HostQuestions.symbolicStep",
+             "Makoto.S1.Raw.Full.HostQuestions.symbolicPost",
+             "Makoto.S1.Raw.Full.HostQuestions.symbolicWP",
              "Makoto.S1.Raw.Full.HostQuestions.indexState",
              "Makoto.S1.Raw.Full.HostQuestions.rangeStep",
              "Makoto.S1.Raw.Full.HostQuestions.loanAfter",
@@ -278,7 +308,7 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.ThreadQuestions.lockValid",
              "Makoto.S1.Raw.Full.ThreadQuestions.lockFrame",
              "Makoto.S1.Raw.Full.ThreadQuestions.spawnFrame"],
-            ["HostQuestionChecks", "ThreadConstructorCases", "HostQuestionRangeUse", "HostScalarWP"])
+            ["HostQuestionChecks", "ThreadConstructorCases", "HostQuestionRangeUse", "HostSymbolicWP", "HostFixedFollows"])
         print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")
     extra = ["--declarations"] if declarations else []
     subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)
@@ -399,13 +429,29 @@ def compare(name, raw, expected, actual, declarations=False):
     classes = {row["id"]: row["class"] for row in expected["goals"]}
     side = compare_declarations(name, program, expected, actual) if declarations else []
     require(not declarations or len(side) == sum(others.values()), f"{name}: incomplete declaration accounting")
-    return dict(core=digest, rules=expected["rules"], bodies=len(bodies), equal=len(bodies)-len(refused), matched=len(matched),
-                declaration_ids=side, compared=len(matched) + len(side),
-                matched_ids=matched, by_class=dict(Counter(classes[key] for key in matched)),
-                refused=refused, other=dict(others), total=len(seen), static_refused=static,
-                lemma_laws=laws, additional=len(laws), law_checks=checked, recognized=len(checked),
-                accepted=actual["accepted"], layered=actual["layered"],
-                modeled=actual["modeled"], entry_run=actual["run"])
+    return {
+        "core": digest,
+        "rules": expected["rules"],
+        "bodies": len(bodies),
+        "equal": len(bodies) - len(refused),
+        "matched": len(matched),
+        "declaration_ids": side,
+        "compared": len(matched) + len(side),
+        "matched_ids": matched,
+        "by_class": dict(Counter(classes[key] for key in matched)),
+        "refused": refused,
+        "other": dict(others),
+        "total": len(seen),
+        "static_refused": static,
+        "lemma_laws": laws,
+        "additional": len(laws),
+        "law_checks": checked,
+        "recognized": len(checked),
+        "accepted": actual["accepted"],
+        "layered": actual["layered"],
+        "modeled": actual["modeled"],
+        "entry_run": actual["run"],
+    }
 
 
 def print_controls(work, transfer):
@@ -505,7 +551,7 @@ def main():
             ofuda = released_bytes(name, args)
             doc = json.loads(ofuda, object_pairs_hook=unique)
             release(name, expected, doc)
-            identity = dict(target=doc["codegen"]["target"], build=doc["toolchain"]["build"])
+            identity = {"target": doc["codegen"]["target"], "build": doc["toolchain"]["build"]}
             require(producer is None or producer == identity, "mixed Windows targets or compiler builds")
             producer = identity
             row["ofuda_sha256"] = sha(ofuda)
@@ -516,11 +562,22 @@ def main():
     controls = check_controls(changed, packages)
     totals = {key: sum(row[key] for row in packages.values())
               for key in ("bodies", "equal", "matched", "compared", "total", "additional", "recognized")}
-    report = dict(suite=args.suite, declarations=args.declarations, host_questions=args.host_questions,
-                  packages=packages,
-                  reused_oleans=bool(args.lean_cache), lean=sources,
-                  rust=rust_sources, libraries=pins, producer=producer, totals=totals, controls=controls)
-    (work / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    report = {
+        "suite": args.suite,
+        "declarations": args.declarations,
+        "host_questions": args.host_questions,
+        "packages": packages,
+        "reused_oleans": bool(args.lean_cache),
+        "lean": sources,
+        "rust": rust_sources,
+        "libraries": pins,
+        "producer": producer,
+        "totals": totals,
+        "controls": controls,
+    }
+    (work / "report.json").write_text(
+        json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
     print(f"Compared {totals['equal']}/{totals['bodies']} bodies, {totals['compared']}/{totals['total']} goals. "
           f"{totals['recognized']}/{totals['additional']} additional lemma laws recognized. "
           f"{len(controls)} print mutations rejected. "

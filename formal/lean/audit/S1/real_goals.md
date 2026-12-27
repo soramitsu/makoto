@@ -1496,3 +1496,42 @@ checked ranges. The probe checks the generated status, version, facts
 and destination, and the concrete return of an admitted negative status.
 It rejects altered declarations, destinations, effects, out-of-range
 replies, extra bytes and missing range evidence.
+
+## Completed host calls with writable buffers
+
+Use the same Lean directory and inputs as in [the scalar
+probe](#scalar-host-replies-and-continuations) after compiling the
+host comparison with the current sources.
+
+```sh
+for test in HostBufferProbe HostFixedModelProbe
+do
+  lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/$test.lean" \
+    "$inputs/gate.json" "$inputs/files.json" "$inputs/echo.json" \
+    "$inputs/tls.json" "$inputs/crypto.json"
+done
+```
+
+[The combined rule](HostSymbolicWP.lean) derives its cases from the
+actual statement and successful preparation. For any admitted reply,
+the successor models the returned store and agrees with the prior
+valuation below the fresh names. [A write](HostBufferStep.lean)
+uses five names and preserves the buffer length. With one symbolic
+slot per local, the destination and buffer terms denote the returned
+status and the complete updated bytes. The continuation equivalence
+holds with an arbitrary stack of saved callers.
+
+[Fixed lengths](HostFixedStep.lean) require the reserved observation
+slots to agree with the chosen provider. [The model
+construction](HostFixedFollows.lean) extends an interpretation after
+the last specification declaration. It preserves both truth and
+value equations under the table dependency check. This proves
+consistency for each supplied observation function. It leaves the
+implementation of that function outside the proof.
+
+The buffer probe uses synthetic stores for the decoded statements.
+It tries two replies per site for 13 whole buffers, four offsets,
+one counted write and three fixed outputs. There was no stat window
+in this corpus. It rejected 414 edits to contracts, arguments,
+tickets, stores and replies. All five tables passed the model check,
+and 70 out-of-table references failed, including unreachable ones.

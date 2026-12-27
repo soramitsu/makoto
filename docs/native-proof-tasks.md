@@ -18906,6 +18906,27 @@ concrete decision on the Windows bytes uses the Lean evaluator.
 The other 193 Echo statements still need full semantic composition.
 General program correctness and validator correspondence remain open.
 
+#### Windows host replies with writable buffers
+
+Repeat the two `real_goals.py` commands in **Complete question
+comparison for the Windows archives**. Run the [scalar
+probe](../formal/lean/audit/S1/real_goals.md#scalar-host-replies-and-continuations)
+and the [buffer and model
+probes](../formal/lean/audit/S1/real_goals.md#completed-host-calls-with-writable-buffers).
+
+The [combined continuation proof](../formal/lean/audit/S1/HostSymbolicWP.lean)
+covers every successfully generated and prepared host call on a related
+state, including negative replies. The probes covered **57/57** sites on
+synthetic stores. The 21 buffer sites supplied 42 replies and 414 rejection
+checks. The 36 scalar sites retained 332 rejections. All five specification
+tables admitted [a joint model](../formal/lean/audit/S1/HostFixedFollows.lean)
+for any chosen host observations. The table probe rejected 70 edits.
+The audit covered 1,579 declarations, with all 847 Windows and 3,788
+archive questions unchanged by ordered identity.
+
+Static preparation, composition over the caller body, external completion
+and correctness of the observation provider remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
