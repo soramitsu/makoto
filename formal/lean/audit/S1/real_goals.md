@@ -1798,3 +1798,27 @@ These are local projections. They do not establish that an arbitrary
 main run reaches the assumed states, that the entire service executes
 on the data machine or that the deployed scheduler refines the model.
 They leave the closed stack selection at 29 of 32 functions.
+
+## Repeated Echo launches
+
+Run the [worker audit](#echo-worker-handles) in a new directory.
+[The iteration theorem](EchoTransfer.lean) applies to any finite
+sequence of visits with signed 64-bit sockets and worker identifiers
+absent from the caller's existing permissions. The setup proof starts
+with a zero Stats argument, free temporaries and supplied cell
+identities. After two granted allocations, supplying the scalar
+loop inputs and incoming rights gives the required ready state.
+
+Each projected visit clones the handles, consumes the reply through
+both switches and returns the parent permissions unchanged. The
+ordered output contains one worker per grant. Each worker passes its
+captured handles into the service. Any returning service path drops
+each of them once. On the parent side only the new socket and the
+allocation error scratch slot may differ before the final two drops.
+
+[The probe](EchoTransferProbe.lean) runs eight visits including
+consecutive refusals. It also tests collisions with prior worker
+rights, unavailable temporaries, a missing permission and a socket
+outside the input range. Scalar work between visits, freshness across
+the entire pool and the choice of scheduler outcomes are separate
+from this iteration proof.

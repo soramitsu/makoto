@@ -45,8 +45,9 @@ MODULES = [
     "EchoDetach",
     "Switch",
     "EchoAllocationSwitch",
+    "EchoTransfer",
 ]
-ROOTS = ("EchoFixedBytes", "EchoSpawnStart", "EchoDetach", "EchoAllocationSwitch")
+ROOTS = ("EchoTransfer",)
 TARGETS = [
     "HostLive.FixedSlots.localSame",
     "HostLive.FixedSlots.hostSame",
@@ -80,12 +81,22 @@ TARGETS = [
     "EchoShared.Allocation.stageOk",
     "EchoShared.Allocation.agrees",
     "EchoShared.Allocation.fromBytes",
+    "EchoTransfer.noCollision",
+    "EchoTransfer.keep",
+    "EchoTransfer.one",
+    "EchoTransfer.visits",
+    "EchoTransfer.service",
+    "EchoTransfer.cleanup",
+    "EchoTransfer.fromBytes",
+    "EchoTransfer.initial",
+    "EchoTransfer.setup",
 ]
 PROBES = {
     "EchoFixedSlotsProbe": "Echo service 2 shared roots, 3 control traces, 2 drop orders, 25 rejections",
     "EchoClosureProbe": "Echo 14 -> 7, 2 copies and 2 moves, 23 relay rejections, 1 missing cleanup rejected",
     "EchoAllocationSwitchProbe": "Echo allocation 4 reply combinations, 10 code and 11 frame rejections",
     "EchoDetachProbe": "Echo detach 6 workers and 6 refusals, 60 frame, 6 rights and 18 Core rejections",
+    "EchoTransferProbe": "Echo transfer 8 visits, 5 workers, 3 refusals, 2 drops and 8 invalid visits",
     "EchoSpawnProbe": [
         "Echo spawn resumes at site 55 with both switch decisions and enters service 7 from closure 14",
         "Echo spawn at 10/54, 6 launches and 6 refusals, 120 input and 20 Core mutations refused",

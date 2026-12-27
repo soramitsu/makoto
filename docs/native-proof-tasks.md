@@ -19071,6 +19071,19 @@ Composing them with the ordinary store, every loop back edge and
 scheduler interleavings is still open. They do not extend the
 29/32 full entry safety count.
 
+#### Repeated Windows Echo launches
+
+Repeat `python3 -B "$audit/echo_transfer.py" --jobs 4 --work /tmp/s1-repeat --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+after the Windows host comparison. [The iteration proof](../formal/lean/audit/S1/real_goals.md#repeated-echo-launches)
+covers every finite list of valid visits from the prepared parent.
+The replay checked 1,429 declarations. Eight visits produced five
+workers and three refusals. The probe checked both final drops and
+eight invalid inputs, bringing the total to 302 rejections.
+
+The parent calculation projects out the scalar work between visits.
+Deriving all visits and outcomes from the scheduled Core execution
+and proving full entry safety for all three bodies remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
