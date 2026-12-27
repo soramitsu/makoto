@@ -103,7 +103,24 @@ The [ledger sum proof](data_lemma_sum.md) supplies a separate construction
 for a program whose only specification function has the recognized recursive
 sum body. [SumLaw.follows](DataLemmaSum.lean) proves `Follows` for the
 whole program. [Laws.existsMeaning](DataLawRoutes.lean) combines this
-case with the check for acyclic definitions.
+case with other checks for a whole table of definitions.
+
+[Countdown.follows](DataCountdown.lean) constructs a meaning for
+declarations in dependency order. A body can use earlier definitions
+through the supported expressions. A two-argument integer function
+may also test whether its second input is at most zero, use earlier
+definitions in the base case and call itself with the second input
+minus one in the other branch. The first argument of a recursive call
+must use only earlier definitions. The step permits binary expressions
+and conditionals containing these calls.
+
+The construction orders calls first by declaration index, then by the
+natural part of the second argument. The proof of `body` rules out
+observing the placeholder used for other calls. `unique` shows that
+any two following meanings agree on both values and truth at every
+declared index and every argument list, including missing arguments
+and negative counters. The check reasons about equations. It does
+not validate signatures, preconditions or source termination clauses.
 
 The [Norito payload proofs](data_lemma_digits.md) derive three call-site
 laws for every meaning satisfying `Follows`. They also give a local

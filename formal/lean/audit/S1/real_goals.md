@@ -145,6 +145,10 @@ ordered V1 identities for all 433 obligations. The 168 declaration
 questions comprise 108 examples, 40 lemma questions and 20 specification
 questions. The static and call order checks accepted every package.
 The interpretation check succeeded on all eleven Windows programs.
+It also succeeds on all five rules v2 releases. The [countdown
+proof](DataCountdown.lean) supplies the model for Echo's decimal
+recurrence and the port predicate that calls it. This result is
+independent of the whole-program static check.
 It remains open for the complete SHA-2 and Norito libraries. All five
 Windows and three Norito call laws matched the derivations. Matching a
 transcript alone proves neither goal validity nor execution safety.

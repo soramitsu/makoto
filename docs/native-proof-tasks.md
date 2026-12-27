@@ -18802,6 +18802,32 @@ a live byte array and a declared slice slot. General reachability,
 caller simulation and static acceptance of the five rules v2 packages
 remain open.
 
+#### Specification meanings for all fifteen Windows releases
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/data_package.py" --work /tmp/s1-countdown
+LEAN_PATH=/tmp/s1-countdown lean -j1 -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/DecimalProbe.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+Repeat the two `real_goals.py` commands from **Complete question
+comparison for the Windows archives** in fresh work directories.
+The [proof for guarded countdowns](../formal/lean/audit/S1/DataCountdown.lean)
+gives existence and agreement on all declared functions, for all
+argument lists. The package audit checked 3,841 theorem declarations.
+The Echo probe rejected 14 changes to dependencies, guard, step and
+signature. Both a changed arithmetic operation and an earlier-only
+table still had a model.
+
+Echo was the last missing Windows specification model. The observer
+now reports **15/15 Windows models and 7/9 archive models**. It kept
+all 847 Windows and 3,788 archive question identities in order, with
+74/74 and 213/213 bodies in the extended comparison. The ordinary
+Windows comparison still matches 54/74 bodies and 648/847 questions.
+All five Windows rules v2 static checks, models of the full SHA-2 and
+Norito tables and the general execution theorem remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

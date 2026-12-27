@@ -48,7 +48,8 @@ meaning. The [derivations](DataLawRoutes.lean) include the mask involution,
 the byte round trip, the [ledger sum](data_lemma_sum.md) and three
 [Norito writer laws](data_lemma_digits.md). The interpretation check
 supports acyclic definitions in the given order, the singleton
-recursive ledger sum and the [workspace model](DataWorkspaceModel.lean).
+recursive ledger sum, [guarded countdowns](DataCountdown.lean)
+and the [workspace model](DataWorkspaceModel.lean).
 The latter takes `total(-1) = 0` to extend the recurrence outside its
 declared domain. Its proof covers every argument list and makes no
 uniqueness claim. The local writer model does not establish a

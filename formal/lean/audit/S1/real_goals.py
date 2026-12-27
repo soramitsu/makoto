@@ -187,7 +187,7 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
     modules = {"RealGoalsPrinter": printer, "RealGoalsGenerator": generator, "RealGoals": driver}
     laws = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8")
             for name in ("DataLemmaLaw", "DataLemmaSum", "DataLemmaDigitsMath", "DataLemmaDigitsCore",
-                         "DataLemmaDigits", "DataLawRoutes", "DataWorkspaceModel", "DataExampleGoals",
+                         "DataLemmaDigits", "DataCountdown", "DataLawRoutes", "DataWorkspaceModel", "DataExampleGoals",
                          "DataLemmaQuestions", "DataSpecQuestions", "DataExampleTranscript")}
     base = {**data_goal.parents(), **data_goal.sources(), **laws}
     if host_questions:
