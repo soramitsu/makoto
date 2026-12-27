@@ -1,4 +1,4 @@
-import GateEntryResult
+import GateFixedResult
 import DataScalarReplay
 
 /-! A single canonical read for the two host executions, the remaining
@@ -37,6 +37,9 @@ structure Checked [Goal.Meaning] (p : Schema.Program) (f h : Func)
   mainReturns : Entry.Success p f h main
   allDraw : Entry.EveryDraw p f draw
   allMain : Entry.Every p h main
+  fixed : ∀ (obs : Obs) (w : World) (tape : Machine.Tape obs),
+    Entry.Fixed.Criterion (Entry.Fixed.result p f 5 2 initial draw w tape)
+      (Entry.Fixed.result p h 6 3 Entry.blank main w tape) w tape
   otherBodies : Others p
   examples : Goal.ExampleGoals.Scalar.Verified p
   declarations : p.specFns = [] ∧ p.lemmas = []
@@ -67,9 +70,14 @@ theorem sound [Goal.Meaning] {bs : List UInt8} (ok : verify bs = true) :
     have found := decl.main
     rw [fn] at found
     cases found
+    obtain ⟨_,_,m⟩ := Entry.shape decl entryOK
+    have foundMain := m.main
+    rw [mn] at foundMain
+    cases foundMain
     have drawDecl := all (f,5) (List.mk_mem_zipIdx_iff_getElem?.mpr fn)
     refine ⟨p,f,h,z,c,unique,entry,fn,mn,opened,start,init,frame,?_,⟨pre,post,div,fx⟩,completed,
-      returns,Entry.everyDraw decl hosts opened,every,?_,Goal.ExampleGoals.Scalar.verified (List.all_eq_true.mpr examples),specs,lemmas⟩
+      returns,Entry.everyDraw decl hosts opened,every,(fun _ => Entry.Fixed.criterion decl m hosts opened start),
+      ?_,Goal.ExampleGoals.Scalar.verified (List.all_eq_true.mpr examples),specs,lemmas⟩
     · simpa [and_assoc] using drawDecl
     · intro i x code where' body a b
       have row := all (x,i) (List.mk_mem_zipIdx_iff_getElem?.mpr where')

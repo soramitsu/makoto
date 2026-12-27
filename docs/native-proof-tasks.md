@@ -18736,6 +18736,38 @@ These are proofs of the released propositions in their declared contexts.
 Connecting all contracts and control paths to general Core execution,
 validator acceptance and production witness replay remains open.
 
+#### Windows Gate termination on a given host stream
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/gate_entry.py" --work /tmp/s1-fixed-entry \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" --checked /tmp/s1-package \
+  --host /tmp/s1-host-machine/proof --parent /tmp/s1-parent/proof
+python3 -B "$audit/gate_bundle.py" --work /tmp/s1-fixed-bundle \
+  --entry /tmp/s1-fixed-entry/proof --checked /tmp/s1-package \
+  --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/gate_depth.py" --work /tmp/s1-fixed-depth \
+  --bundle /tmp/s1-fixed-bundle/proof --finite /tmp/s1-host-finite/proof \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
+```
+
+[The criterion](../formal/lean/audit/S1/GateFixedResult.lean) fixes
+the adaptive host source before choosing the execution budgets. For
+`draw` at depth two and `main` at depth three, completion is equivalent
+to a finite prefix with a successful nonzero write. Both runs then
+have a common sufficient budget and agree on the remaining stream
+and charges. Without such a prefix every finite run hits its limit.
+Controls include unlimited zeros, errors and any finite number of
+zeros followed by 255.
+
+The entry and bundle audits checked 254 and 36 theorem declarations,
+510 paired executions, four bodies and two examples. Both corpus
+scans retained their previous scalar results on 74 Windows and 213
+archive bodies. The depth audit checked 145 declarations and refused
+15 edits. Existence of a successful prefix for a real OS source and
+the general S1 host theorem remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

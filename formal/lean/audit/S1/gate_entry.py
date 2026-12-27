@@ -11,14 +11,15 @@ import real_goals as real
 
 MODULES = """GateEntryShape GateEntryState GateEntryOps GateEntrySteps
 GateEntryRun GateEntryTop GateEntrySafe GateEntryInner GateEntryReply GateEntryLoop
-GateEntryEvery GateEntryLimit GateEntryResult""".split()
+GateEntryEvery GateEntryLimit GateEntryResult
+GateFixedPath GateFixedLoop GateFixedRun GateFixedResult GateFixedCases""".split()
 
 
 def sources():
     sources = data_package.sources()
     modules = {name: (real.HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
     sources.update(modules)
-    todo = ["GateEntryResult"]
+    todo = ["GateFixedCases"]
     used = set()
     while todo:
         name = todo.pop()

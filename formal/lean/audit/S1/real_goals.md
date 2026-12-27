@@ -696,7 +696,22 @@ nonzero write. Both executions permit exhaustion of the step or fuel
 budget. They use one induction over replies and distinguish the two
 return paths at the last activation.
 
-The expanded replay audited 224 theorem declarations. The window machine ran
+[The fixed stream criterion](GateFixedResult.lean) quantifies over a
+single adaptive reply source before choosing any budgets. At each
+request it samples that source using the actual live buffer. At the
+two depths above, either function can return exactly when a finite
+prefix reaches a successful nonzero write. For every such prefix there
+is a common bound on steps and fuel. Both functions return at all
+larger budgets, consuming exactly that prefix and charging the same
+random effects. If no such prefix exists, every finite run of either
+function stops at the limit.
+
+[The controls](GateFixedCases.lean) give a stream of errors, a stream
+of successful zeros and, for every natural number, that many zero writes
+followed by 255 and an arbitrary unused suffix. The result imposes no
+fairness or timing condition on Windows.
+
+The expanded replay audited 254 theorem declarations. The window machine ran
 all 255 successful bytes twice, once immediately and once after two
 errors interleaved with two zero writes. It checked both the caller
 and draw on each input. Five runs with insufficient
@@ -718,8 +733,8 @@ python3 -B formal/lean/audit/S1/gate_bundle_tests.py
 
 [GateBundle](GateBundle.lean) binds the entry and draw results to
 the same canonical bytes as every other executable body and all
-examples. Both draw and the entry have a return witness for each
-admitted returning prefix and a safety result for every host stream.
+examples. The checked package carries the fixed stream criterion
+alongside the safety results for all streams and the return witnesses.
 For the two remaining bodies [DataScalarReplay](DataScalarReplay.lean)
 regenerates the ordinary questions. It proves closed scalar claims
 and Boolean equivalences when the exact comparison is present in
@@ -729,7 +744,7 @@ The example checker reads both signs from Core. It requires the
 positive outcome to satisfy the contract and the negative one to
 violate it.
 
-This replay audited 35 theorem declarations. The probe checked
+This replay audited 36 theorem declarations. The probe checked
 two false goals separately and rejected ten altered inputs. The
 corpus visitor compared every accepted row with the original ordered
 Ukehi identifiers and text. The scalar rule checked three of 74
