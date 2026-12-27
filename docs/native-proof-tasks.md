@@ -18500,6 +18500,27 @@ their value and random-event guarantees. General translation of task
 instructions, common host and heap state and production correspondence
 remain open. Ordinary Windows coverage is unchanged.
 
+#### Bounded worker and Gate schedules
+
+Repeat the [scheduled call replay](#decoded-calls-under-task-scheduling)
+and run the worker audit with one frozen compiler.
+
+```sh
+python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 \
+  --kamotsu target/release/kamotsu
+```
+
+The [worker audit](../formal/lean/audit/S1/TASK-RIGHTS.md#bounded-termination)
+replayed 28 modules and 88 conclusions. All schedules of the projected
+7,177-byte worker fixture and its changed fallback return within
+11 transitions. The native release, verification, identical locked
+rebuild and false postcondition control passed. The [scheduled Gate
+audit](../formal/lean/audit/S1/real_goals.md#bounds-for-the-scheduled-gate-calls)
+checked 271 declarations. All 50 budget controls matched the exact
+counts, in addition to the 36 schedules and six disabled transitions.
+A budget refusal remains possible. General extraction of task rules,
+shared resources and production correspondence remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -10,7 +10,7 @@ import gate
 import gate_entry
 import real_goals as real
 
-MODULES = "TaskInterleaving TaskProgress HostTaskMachine HostTaskStep HostTaskSound HostTaskCall HostTaskPair HostTaskGate HostTaskBytes HostTaskRun".split()
+MODULES = "TaskInterleaving TaskProgress HostTaskMachine HostTaskStep HostTaskSound HostTaskCall HostTaskPair HostTaskGate HostTaskBytes HostTaskRun TaskBudget TaskTermination HostTaskCost HostTaskCeiling HostTaskTermination HostTaskCount".split()
 
 
 def read_modules(names):
@@ -29,7 +29,7 @@ def replay(tree, depth, atomic):
         if name not in sources:
             sources.update(read_modules([name]))
             todo.extend(cert.machine.scalar.imports(sources[name]))
-    used = cert.machine.closure(sources, ["HostTaskRun"])
+    used = cert.machine.closure(sources, ["HostTaskCount"])
     real.require(modules.keys() <= used.keys(), "detached scheduling module")
     prior = {n: v for n, v in used.items() if n not in modules}
     cert.machine.load_dependencies(tree, [depth.resolve(), atomic.resolve()], prior)
@@ -56,7 +56,7 @@ def main():
     tree.mkdir()
     replay(tree, args.depth, args.atomic)
     result = cert.machine.execute(tree, ["--run", real.HERE / "HostTaskProbe.lean", path])
-    real.require(result == ["gate: 36 schedules, 6 blocked or invalid transitions refused"],
+    real.require(result == ["gate: 50 exact limits, 36 schedules, 6 blocked or invalid transitions refused"],
                  f"unexpected scheduler result {result!r}")
     print(*result, sep="\n")
 

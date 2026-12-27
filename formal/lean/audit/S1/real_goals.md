@@ -1049,8 +1049,27 @@ the budget. This composition does not translate arbitrary Core spawn,
 join or shared-cell instructions, prove a global host or heap layout
 across tasks, or identify the Rust scheduler with the model.
 
-The replay audited 137 declarations. [Every executed step](HostTaskRun.lean)
+The replay audited 271 declarations. [Every executed step](HostTaskRun.lean)
 is a scheduler transition. A disabled choice leaves the pool unchanged.
 The probe exercised 36 combinations of schedule, spawn decision and
 budgets. It refused six actions involving absent or completed workers,
 early, repeated or mistagged joins and a reaped worker.
+
+
+## Bounds for the scheduled Gate calls
+
+[The driver rule](HostTaskCost.lean) charges each call for its fuel,
+delivery and resumption. Its [fork instance](HostTaskCeiling.lean)
+reserves enough for both calls and the join. The [byte theorem](HostTaskTermination.lean)
+guarantees exit within the sum of the two fuel values plus ten scheduler
+transitions. This includes runs whose individual calls report a
+resource limit. Repeated errors or zero bytes still preclude an
+unconditional bound on a successful random draw.
+
+[The counter](HostTaskCount.lean) counts enabled transitions and proves
+that exhausting the allowance forces a valid exit. In 25 pairs of fuel
+values with a successful spawn and a stream of zeros, the measured count
+reached the upper bound exactly. In all 25 refused-spawn cases it was
+the parent's fuel plus five. The 36 schedules and six disabled cases
+also passed. These bounds cover scheduler actions, with no timing claim
+about Windows or the host.

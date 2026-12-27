@@ -1,4 +1,4 @@
-import HostTaskRun
+import HostTaskCount
 
 /-! Replay alternating decisions, parent-first and worker-first.
     Check limits, refusal to spawn, early joins and repeated joins. -/
@@ -44,11 +44,26 @@ private def trial (p : Schema.Program) (grant : Bool) (order depth fuel steps : 
     | 0 => xs ++ ys ++ xs
     | 1 => ys ++ xs
     | _ => (List.replicate 100 [parent,child]).flatten
-  let .exit (.done x other) := run p a b (parent :: decisions) root | return false
+  let ds := parent :: decisions
+  let .exit (.done x other) := run p a b ds root | return false
+  unless Pair.count p a b ds root ≤ ceiling a b do return false
   unless correct x 10 0 okParent do return false
   match other with
   | none => return !grant
   | some y => return grant && correct y 20 237 okChild
+
+private def exactLimit (p : Schema.Program) (grant : Bool) (n m : Nat) : Bool := Id.run do
+  let a := Gate.job (limits 3 n 1000 10) 6
+  let b := Gate.job (limits 2 m 1000 20) 5
+  let x := decideAt 1 grant 0
+  let y := decideAt 2 grant 0
+  let ds := List.replicate (n+8) x ++ List.replicate (m+8) y ++ [x,x]
+  let .exit (.done .limit other) := run p a b ds root | return false
+  let used := Pair.count p a b ds root
+  match other with
+  | some .limit => return grant && used == ceiling a b
+  | none => return !grant && used == n + 5
+  | _ => return false
 
 private def controls (p : Schema.Program) : Bool := Id.run do
   let a := Gate.job (limits 3 220 160 0) 6
@@ -81,5 +96,8 @@ def main (paths : List String) : IO Unit := do
       for (depth,fuel,steps,l,r) in cases do
         unless trial p grant order depth fuel steps l r do
           failCheck s!"unexpected run {grant} {order} {depth} {fuel} {steps}"
+    for n in [0,1,9,100,225] do
+      for m in [0,1,29,100,203] do
+        unless exactLimit p grant n m do failCheck s!"incorrect cost {grant} {n} {m}"
   unless controls p do failCheck "invalid scheduler transition"
-  IO.println "gate: 36 schedules, 6 blocked or invalid transitions refused"
+  IO.println "gate: 50 exact limits, 36 schedules, 6 blocked or invalid transitions refused"

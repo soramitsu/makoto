@@ -11,9 +11,9 @@ python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
 
-The command checks 25 modules in a new directory, including 11 new proof
-modules and two generated modules. It replays every module with
-`leanchecker` and checks transitive assumptions for 72 conclusions.
+The command checks 28 modules in a new directory, including two generated
+fixture modules and the assumption audit. It replays every module with
+`leanchecker` and checks transitive assumptions for 88 conclusions.
 Omitting `--kamotsu` skips native releases. The Rust observer, source
 controls and Lean checks still run.
 
@@ -64,6 +64,23 @@ Other controls reject duplicate worker ownership, a repeated join right,
 an exclusive cell alias with a different tag or kind, and consumption
 through a shared cell permission. Two shared accesses can coexist.
 
+## Bounded termination
+
+[TaskBudget](TaskBudget.lean) sums a natural-number allowance over
+the live slots of the task table. A finished worker carries zero
+remaining cost. At each dispatch, check that all possible continuations
+cost less than the current stack. Spawning must cover the sum of the
+parent and worker allowances on success. Allocation failure must
+decrease the cost of the parent alone. Joining erases a finished slot.
+No other task can increase its allowance when the dispatcher steps.
+
+[TaskTermination](TaskTermination.lean) combines the strict decrease
+with safety and progress. The result requires a next transition at each
+running state, checks every such transition recursively, and requires
+the root postcondition on exit. It excludes any fault and gives an
+upper bound on the number of scheduler transitions without a fairness
+hypothesis. An unavailable selection makes no transition.
+
 ## Compiler fixture
 
 The [source](task/main.mkt) spawns a capture-free closure, joins the
@@ -82,6 +99,14 @@ administrative lets and the closure call into a
 [TaskOutcomes](TaskOutcomes.lean) exhibits both allocation outcomes.
 The interpreted parent can return exactly 0 or 7. Entry discards that
 number in the original source.
+
+[The worker bound](TaskWorkerBound.lean) counts instructions and
+pending continuations. It reserves two steps while the caller can still
+spawn the literal worker. The projection must exist, and every maximal
+execution of the projected parent returns within 11 scheduler steps.
+The same bound holds when the fallback changes to 4. This count
+applies to the projected procedures, which collapse the closure call
+and administrative operations.
 
 The native release has **one worker postcondition**. The emitted join
 intrinsic promises only True. The stronger result of the interpreted
@@ -104,8 +129,8 @@ losing a handle. They do not track intrastack alias multiplicity,
 handles returned through a worker payload, or handles recovered from
 a shared cell. Lock calls run atomically under the existing total
 callee assumptions. A host reply models a returning operation. The
-proof does not guarantee an external event, a cancellation, fairness
-or termination. Production handle analysis for arbitrary validated
+base progress proof does not guarantee an external event, cancellation
+or fairness. Termination requires the additional decreasing allowance. Production handle analysis for arbitrary validated
 Core, preservation of every intermediate closure and temporary step,
 and correspondence to the interpreter and native scheduler remain
 open. The compiler observer, byte transport, native proof translation

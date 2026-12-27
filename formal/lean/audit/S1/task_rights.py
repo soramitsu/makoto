@@ -1,4 +1,4 @@
-"""Standalone proof of local handle transfer and all-schedule progress."""
+"""Prove handle transfer, scheduler progress and bounded worker termination."""
 import argparse
 from hashlib import sha256
 import json
@@ -147,11 +147,16 @@ EDITS = [
 def variants(cases):
     out = ["""import TaskFixture
 import TaskOutcomes
+import TaskWorkerBound
 
 namespace Makoto.S1.TaskProgram
 open NativeProof.CoreJson Windows Tasks
 set_option maxRecDepth 50000
 set_option maxHeartbeats 100000000
+
+theorem Fixture.terminates {p : Schema.Program} (seen : CoreBytes.Projected Fixture.raw Schema.decode p) :
+    Finishes p (fun v => v = 0 ∨ v = 7) 11 :=
+  checked_termination (Fixture.meaning seen)
 
 theorem Fixture.both {p : Schema.Program} (seen : CoreBytes.Projected Fixture.raw Schema.decode p)
     (v : Nat) : Interprets p (.exit v) ↔ v = 0 ∨ v = 7 :=
@@ -183,6 +188,11 @@ theorem changed : (∃ p, CoreBytes.Projected raw Schema.decode p) ∧
 end {name}
 """)
     out.append("""
+theorem Fallback.terminates {p : Schema.Program}
+    (seen : CoreBytes.Projected Fallback.raw Schema.decode p) :
+    Finishes p (fun v => v = 4 ∨ v = 7) 11 :=
+  checked_termination (Fallback.changed.2 _ seen)
+
 theorem Fallback.outcomes_changed {p : Schema.Program}
     (seen : CoreBytes.Projected Fallback.raw Schema.decode p) (v : Nat) :
     Interprets p (.exit v) ↔ v = 4 ∨ v = 7 :=
@@ -195,8 +205,8 @@ end Makoto.S1.TaskProgram
 
 SUPPORT = ["CoreJson", "CoreBytes", "AxiomCheck"]
 MODULES = """Control Rules Soundness Generator Tasks Stacks SchemaSyntax Schema
-TaskRights TaskRegistry TaskInterleaving TaskProgress TaskChains TaskDiscipline
-TaskControls TaskStacks TaskProgram TaskExtract TaskOutcomes""".split()
+TaskRights TaskRegistry TaskInterleaving TaskProgress TaskBudget TaskTermination TaskChains TaskDiscipline
+TaskControls TaskStacks TaskProgram TaskExtract TaskOutcomes TaskWorkerBound""".split()
 NAMES = ["Tasks.Rights." + name for name in """
 Holds.at_live Present.bound Present.resume Good.freshTask Good.freshCell Good.transfer
 Good.restrict Holds.resume Holds.keep Good.resume Good.consume Good.finish Good.reap
@@ -207,12 +217,16 @@ Discipline.complete Controls.obligations Controls.local_rules Controls.responds
 Controls.arbitrary_depth Controls.reverse_edge Controls.forged_stalls Controls.silent_stalls
 Controls.duplicate Controls.reused Controls.shared Controls.exclusive Controls.destroy_shared
 """.split()]
+NAMES += ["Tasks.Bound." + name for name in """
+outside inside push erase initialCost fire decreases terminates reaches
+""".split()]
 NAMES += ["Stacks.responsive", "Stacks.scheduled_progress"]
 NAMES += ["TaskProgram." + name for name in """
 goals compatible entry discipline execution result checked_execution checked_result
+popLe runLe costs bounded checked_termination
 refused joined outcomes Fixture.accepted Fixture.meaning Fixture.execution Fixture.result
 Fixture.both Fixture.worker_post Detached.changed Wrong.changed Fallback.changed
-Fallback.outcomes_changed
+Fixture.terminates Fallback.terminates Fallback.outcomes_changed
 """.split()]
 
 
