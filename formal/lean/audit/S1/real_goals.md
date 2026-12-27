@@ -793,9 +793,27 @@ to the parent. A failed spawn creates no worker. [The lock proof](EchoSharedTask
 uses the worker slot and the current contents of the matching cell,
 given a positive mutex identity and two legal counter inputs.
 
-The replay audited 198 theorem declarations, including the scheduler
-rights library. It checked 12 allocation paths, three repeated launches
-and 30 controls. This is a projection of two instruction sequences.
-The connecting loop must preserve the parent references. General
-scheduling, destruction of the last reference and implementation
-correspondence remain open.
+[Pool preservation](EchoSharedPool.lean) uses the scheduler registry.
+If a valid pool with consistent rights fires the checked spawn, both
+outcomes preserve rights and cell contents. Failure leaves the task
+table unchanged. Success installs the child at the fresh identifier
+and returns its worker right to the parent. A registered worker in a
+valid pool holds two distinct positive cell identities. Both lookups
+exist and satisfy the pool's specification.
+
+[The loop audit](EchoSharedLoop.lean) visits the 43 statements between
+the extracted sequences and before the final drops. It checks all
+branches, switch bindings and the waiting loop. None of these
+instructions may move or overwrite either parent slot. For ordinary
+steps the proof applies the call engine's slot preservation theorem.
+The trace permits any order and repetition of the intervening sites.
+At each launch it reads the two retained slots and runs the extracted
+instructions. The worker always has the same two cell identities. The
+parent's final two drops clear its projected slots.
+
+The expanded replay audited 230 theorem declarations. It checked 12
+allocation paths, three repeated launches and 39 controls. This is a
+handle projection. The effects of calls outside the ordinary steps
+must stay within the checked write sets. Scheduling of the full
+service, final reference destruction and implementation correspondence
+remain open.

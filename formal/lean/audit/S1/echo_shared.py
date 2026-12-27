@@ -9,7 +9,7 @@ import data_package
 import gate
 import real_goals as real
 
-MODULES = "TaskRights SharedCells EchoSharedCore EchoSharedRun EchoSharedTask".split()
+MODULES = "TaskRights TaskRegistry SharedCells EchoSharedCore EchoSharedRun EchoSharedTask EchoSharedPool EchoSharedLoop".split()
 
 
 def read_modules(names):
@@ -21,7 +21,7 @@ def replay(tree, lock, checked):
     sources.update(gate.sources(["Stacks"]))
     sources.update(read_modules(["HeapRecords", "EchoLock", "EchoLockTasks", "EchoLockCore"]))
     modules = read_modules(MODULES)
-    used = cert.machine.closure(sources | modules, ["EchoSharedTask"])
+    used = cert.machine.closure(sources | modules, ["EchoSharedLoop"])
     real.require(modules.keys() <= used.keys(), "detached sharing module")
     prior = {n: v for n, v in used.items() if n not in modules}
     cert.machine.load_dependencies(tree, [lock.resolve(), checked.resolve()], prior)
@@ -48,7 +48,9 @@ def main():
     tree.mkdir()
     replay(tree, args.lock, args.checked)
     result = cert.machine.execute(tree, ["--run", real.HERE / "EchoSharedProbe.lean", path])
-    real.require(result == ["echo: 12 shared allocation paths, 3 repeated launches and 30 controls OK"],
+    real.require(result == [
+        "echo: 43 intervening sites and 9 footprint controls OK",
+        "echo: 12 shared allocation paths, 3 repeated launches and 30 controls OK"],
                  f"unexpected sharing result {result!r}")
     print(*result, sep="\n")
 

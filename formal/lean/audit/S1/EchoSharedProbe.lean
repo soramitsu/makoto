@@ -1,4 +1,4 @@
-import EchoSharedTask
+import EchoSharedLoop
 
 open Makoto.S1 Schema Raw.Full EchoShared
 set_option autoImplicit false
@@ -34,8 +34,8 @@ private def exercise (p : Schema.Program) (stmt : Stmt) (id n : Nat) (first seco
 def main (args : List String) : IO Unit := do
   let [path] := args | failCase "expected Echo Core"
   let bs := (← IO.FS.readBinFile path).data.toList
-  unless verifyLock bs do failCase "release not accepted"
-  if verifyLock (bs ++ [0]) then failCase "accepted trailing data"
+  unless verifyLoop bs do failCase "release not accepted"
+  if verifyLoop (bs ++ [0]) then failCase "accepted trailing data"
   let some p := EchoLock.decode bs | failCase "missing program"
   let some (stmt,_) := EchoLock.locate p | failCase "missing lock"
   for (id,n) in [(1,0),(7,9),(701,127)] do
@@ -72,4 +72,31 @@ def main (args : List String) : IO Unit := do
       check (replace 14 {child with body := none}) || check (inside (body.set 10 other)) ||
       check (replace 10 {f with effects := [.Thread]}) || check (replace 10 {f with effects := [.Alloc]}) then
     failCase "changed allocation, drop, clone, permissions or spawn"
+  let some span := gaps p | failCase "incomplete parent coverage"
+  unless safe p && span.length == 43 do failCase "changed coverage"
+  let numbers := (span.map (·.site)).mergeSort
+  unless numbers == List.range' 25 7 ++ List.range' 33 17 ++ List.range' 55 19 do
+    failCase "gap inventory"
+  let mutate := fun i (k : StmtKind) =>
+    match code[i]? with
+    | some s => entry (code.set i {s with kind := k})
+    | none => p
+  let some branch := body[1]? | failCase "no branch"
+  let .If cond yes no := branch.kind | failCase "no branch arms"
+  let hidden := {branch with kind := .If cond yes (no ++ [{branch with kind := .Let 12 (.Use (.Copy 0))}])}
+  let some tail := body[16]? | failCase "no dispatch outcome"
+  let .Switch value [ok,err] := tail.kind | failCase "no failure arm"
+  let badArm := {err with body := err.body ++ [{tail with kind := .Assign ⟨17,[]⟩ (.Copy 0)}]}
+  let touched := {tail with kind := .Switch value [ok,badArm]}
+  let some atom := p.fns[21]? | failCase "atomic"
+  let some wait := code[24]? | failCase "wait"
+  let .While head cond' inv' dec' rest flag' := wait.kind | failCase "waiting loop"
+  let late : StmtKind := .While head cond' inv' dec' (rest ++ [{wait with kind := .Let 44 (.Use (.Move 12))}]) flag'
+  let changes := [mutate 17 (.Let 12 (.Use (.Copy 3))),mutate 20 (.Assign ⟨17,[]⟩ (.Copy 3)),
+    inside (body.set 1 hidden),inside (body.set 16 touched),replace 21 {atom with intrinsic := none},
+    mutate 24 late,mutate 25 (.Drop ⟨12,[]⟩),mutate 26 (.Drop ⟨17,[]⟩),
+    mutate 27 (.Return (some (.Const (.Int "2" .U8))))]
+  for changed in changes do
+    unless check changed && !safe changed do failCase "missed handle change outside the windows"
+  IO.println "echo: 43 intervening sites and 9 footprint controls OK"
   IO.println "echo: 12 shared allocation paths, 3 repeated launches and 30 controls OK"

@@ -18390,6 +18390,21 @@ site. The proof takes initial cell identities and retained loop slots
 as inputs. Whole-loop progress, general shared lifetime and arbitrary
 task generation are open. Ordinary package counts remain unchanged.
 
+#### Echo scheduler registry and parent slot preservation
+
+```sh
+python3 -B formal/lean/audit/S1/echo_shared.py --work /tmp/s1-echo-loop   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"   --lock /tmp/s1-echo-lock/proof --checked /tmp/s1-package
+```
+
+The [expanded sharing replay](../formal/lean/audit/S1/real_goals.md#echo-shared-handles-and-worker-launch)
+audited 230 theorem declarations. All 43 intervening sites passed
+the parent slot check. Nine additional controls brought the total to
+39. The registry proof preserves rights across both spawn outcomes
+and recovers distinct live cells for registered workers. The trace
+handles repeated launches and final drops under the write set
+premise for intervening effects. General task generation, execution
+of the service loop and last-reference reclamation remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
