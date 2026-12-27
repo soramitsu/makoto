@@ -216,6 +216,8 @@ their results separately.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   The [Echo audit](real_goals.md#echo-mutex-callback) follows lock
   acquisition, callback execution, publication and unlock on released Core.
+  The [counter test](real_goals.md#echo-exclusive-counter-updates) checks
+  the three original bodies and four exclusive updates together.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
   The entry postcondition retains its original input. A join can use the

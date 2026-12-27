@@ -542,3 +542,45 @@ statements. The [package theorem](StatsConsumerPackage.lean) retains
 the constructor guarantee and checks every consumer row. The Windows
 comparison found one prefix, in Echo. Its next instruction takes a
 mutable loan. This read rule accepts no complete released consumer.
+
+## Echo exclusive counter updates
+
+```sh
+python3 -B formal/lean/audit/S1/echo_record.py --work /tmp/s1-echo-record \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --lock /tmp/s1-echo-lock/proof --consumer /tmp/s1-consumer/proof
+```
+
+Use the successful [lock](#echo-mutex-callback) and
+[consumer](stats_consumer.md) proof directories. This run checks
+a set of three bodies on the original program. It preserves every
+function index. The [table](EchoRecordTable.lean) requires distinct
+indices, a static check and a proof rule for each selected body,
+and a selected row for every direct callee. It also requires a
+successful execution of the selected entry returning unit. The theorem
+identifies the decoded program and gives the ordinary call-machine
+guarantees for that run.
+
+* Function 15 uses the three constructor questions.
+* Function 16 takes an exclusive counter pair and two increments.
+  [The contract](StatsCounterSpec.lean) checks the requirement and
+  four guarantees. [The execution proof](EchoRecordRun.lean) follows
+  the two saturation branches, the clamp and both writes. For all four
+  input words it obtains the received count capped at the 64-bit
+  maximum and the sent count capped at the new received count. This
+  establishes the actual refinement independently of the erased
+  coercion in the ordinary contract interpreter.
+  [The rule](EchoRecordRule.lean) transports these steps into the
+  safety and termination logics using [the trace lemma](EchoRecordLogic.lean).
+* Function 18 is `records_keep_sent_below_received`. Its first two
+  statements construct and move the pair. The [loan rule](StatsCounterLoan.lean)
+  restores the caller slot and preserves the others. Each of the four
+  updates has a checked following assertion. The [caller rule](StatsCounterRule.lean)
+  consumes all nine remaining statements, including the return.
+
+The x64 run audited 318 theorem declarations. The counters reached
+(5, 5), (12, 7), then the maximum in both fields twice. The probe
+rejected ten changed bodies or contracts, nine altered tables and four
+execution or byte controls. This result covers the selected call graph.
+It does not prove correctness of the other service entries, scheduler
+reachability, or the full rules v2 generator.

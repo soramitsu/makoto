@@ -18215,6 +18215,22 @@ bodies the rule recognized one prefix and zero complete consumers.
 Five changed Echo inputs were refused. The first open instruction in
 that prefix is the exclusive loan to the counter update routine.
 
+#### Echo counter test and direct callees
+
+```sh
+python3 -B formal/lean/audit/S1/echo_record.py --work /tmp/s1-echo-record \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --lock /tmp/s1-echo-lock/proof --consumer /tmp/s1-consumer/proof
+```
+
+The [Echo check](../formal/lean/audit/S1/real_goals.md#echo-exclusive-counter-updates)
+audited 318 theorem declarations, three original bodies, four exclusive
+updates and 23 refusals. It proves the update for arbitrary 64-bit counter
+inputs, including the writes through the exclusive loan. The test uses
+the original function table and consumes all nine statements after the
+constructor and binding. The service lock wrapper, arbitrary callback
+generation and unrestricted package proof remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
