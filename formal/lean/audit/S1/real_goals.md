@@ -637,3 +637,34 @@ in order. The caller must supply a valid frame, successful delivery
 and a proof of the continuation. The theorem does not guarantee a
 response or a uniform time bound. The replay audited 134 theorem
 declarations in six modules.
+
+## Gate from the released entry
+
+```sh
+python3 -B formal/lean/audit/S1/gate_entry.py --work /tmp/s1-gate-entry \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --checked /tmp/s1-package --host /tmp/s1-host-machine/proof \
+  --parent /tmp/s1-parent/proof
+```
+
+The [driver](gate_entry.py) checks the reviewed Ofuda and ordered
+obligation inventory against the Core it gives to Lean.
+[GateEntryShape](GateEntryShape.lean) recognizes the declared entry
+at index 6, both console builtins, the call to draw and the conditional
+exit. [GateEntryTop](GateEntryTop.lean) joins the running draw to its
+caller and transfers the result to the window cursor.
+
+For every admitted finite prefix that returns a nonzero byte,
+[GateEntryResult](GateEntryResult.lean) proves there is a depth-three
+execution with sufficient steps and fuel. It returns U8 zero, accounts
+for every random effect through the accepted byte, and leaves the chosen
+tape suffix. The data machine checks the literal calls for `nonzero`
+and newline but projects away output history. This is a statement about
+the Core machine with an abstract host. It does not prove native console
+output or eventual success of the random source.
+
+The replay audited 181 theorem declarations. The window machine ran
+all 255 successful bytes twice, once immediately and once after two
+errors interleaved with two zero writes. Four runs with insufficient
+resources were rejected. Twelve controls changed the entry, declarations,
+branches, call destination or bytes.

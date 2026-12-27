@@ -18276,6 +18276,24 @@ runs, four unlock replays and 256 additional counter executions passed.
 The first remaining application is to derive Gate's caller, delivery
 and continuation from the decoded entry point.
 
+#### Gate from the released Windows entry
+
+```sh
+python3 -B formal/lean/audit/S1/gate_entry.py --work /tmp/s1-gate-entry \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --checked /tmp/s1-package --host /tmp/s1-host-machine/proof \
+  --parent /tmp/s1-parent/proof
+```
+
+The [entry replay](../formal/lean/audit/S1/real_goals.md#gate-from-the-released-entry)
+audited 181 theorem declarations over x64 release inputs. All 510 runs
+returned zero with the expected random effects and unused replies.
+Four resource refusals and twelve changed inputs passed. For each
+returning prefix, Lean derives a sufficient budget at depth three from
+the same decoded entry and draw. First open work includes unbounded
+retry behavior at entry and generating host caller proofs for arbitrary
+bodies. Ordinary package counts remain 54/74 bodies and 648/847 questions.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
