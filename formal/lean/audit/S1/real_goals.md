@@ -1535,3 +1535,55 @@ one counted write and three fixed outputs. There was no stat window
 in this corpus. It rejected 414 edits to contracts, arguments,
 tickets, stores and replies. All five tables passed the model check,
 and 70 out-of-table references failed, including unreachable ones.
+
+## Selected bodies in the original Core
+
+Use the full Windows `real_goals.py` comparison with `--host-questions`
+and `--declarations`. Keep the Core, Ukehi transcript and Lean observation
+side by side. Use a trusted `data_package.py` build from the same sources.
+
+```sh
+python3 -B "$audit/data_subset.py" --work /tmp/s1-subsets \
+  --checked /tmp/s1-countdown --inputs /tmp/s1-task/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/data_subset_tests.py"
+```
+
+[The selection check](DataSubsetCheck.lean) keeps the chosen functions
+at their original indices. It hides each other executable body and its
+intrinsic tag, leaving existing declarations intact. The smaller program
+must pass the ordinary static and dependency checks. The slice bound and
+each complete ordered obligation list must agree with the original.
+[Layout preservation](DataSpecExtend.lean) transports the contracts.
+[The execution theorem](DataSubsetProof.lean) then transfers success to
+the unmodified program for all admissible inputs satisfying preconditions
+and all streams, given sufficient depth, steps and fuel. It assumes valid
+goals for the selected functions. Unselected bodies need no validity proof.
+
+[The certificate rule](DataSubsetCert.lean) takes a sound row checker.
+It checks every generated obligation, rejects an empty selection and
+requires each named slot to hold a terminating body. Its conclusion
+includes a unique decoded program, existence of a meaning and correctness
+for every interpretation following the specifications. The [scalar
+checker](DataSubsetScalar.lean) proves the arithmetic assertion, reflected
+byte comparisons and all branches of the signed credential length check.
+It checks the complete syntax of individual rows. Enumeration comes from
+the original generator. The executable evaluates the acceptance test on
+the release bytes outside the kernel.
+
+[The driver](data_subset.py) checks each reviewed archive against the
+transcripts and saves the selected slots and ordered obligation IDs in
+`subsets.json`. Shrinking the selection is an untrusted search. Reinstating
+any one omitted body fails, which does not establish maximality. The empty
+Crypto selection contributes no coverage.
+
+| Rules v2 program | Selected body indices | Release questions | Scalar checker |
+| --- | --- | ---: | ---: |
+| Gate | 7, 8 | 2 | 2 |
+| Files | 5 | 1 | 1 |
+| Echo | 6, 11, 12, 17, 19, 20 | 115 | 0 |
+| Crypto | none | 0 | 0 |
+| TLS | 5 | 13 | 13 |
+
+The separate [Echo parser check](EchoRowBridge.lean) discharges the 40
+obligations of slot 17. It does not discharge the other five Echo bodies.

@@ -18927,6 +18927,32 @@ archive questions unchanged by ordered identity.
 Static preparation, composition over the caller body, external completion
 and correctness of the observation provider remain open.
 
+#### Closed selections and four certified Windows functions
+
+After the Windows question comparison and the countdown package build,
+run the [selection and certificate checks](../formal/lean/audit/S1/real_goals.md#selected-bodies-in-the-original-core).
+
+```sh
+python3 -B "$audit/data_subset.py" --work /tmp/s1-subsets \
+  --checked /tmp/s1-countdown --inputs /tmp/s1-task/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/data_subset_tests.py"
+```
+
+[Conditional execution](../formal/lean/audit/S1/DataSubsetProof.lean)
+covers **52/74** bodies, with **395** ordered release questions and five
+additional lemma laws. The rules v2 portion has **10/32** bodies and 131
+questions. Each of the 22 individual add-backs was refused. All fifteen
+specification tables had models. The audit checked 304 theorem declarations.
+
+[The scalar certificate](../formal/lean/audit/S1/DataSubsetCert.lean)
+discharged **16/16** generated obligations for both selected Gate functions,
+Files `main::expected` and TLS `main::credential_size`. All 80 row edits
+and nine selection controls failed. The independent Echo check retained
+40/40 parser proofs and both executions on 268 inputs. The other 75
+selected Echo rows, all four Crypto bodies and the general simulation
+of the five complete rules v2 packages remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -1,10 +1,12 @@
 import EchoParse
+import DataGoalExtend
 import DataGoalLevel
 import DataGoalRule
 
 /-! Check one parser body in its original function slot. Hide other bodies
-    and intrinsic labels. Check that the two rows of generated obligations
-    are identical. The result is conditional on all of those obligations, including the proof obligations for termination. -/
+    and intrinsic labels. Check that both lists of obligations are
+    identical. The result requires all of those obligations, including
+    the ones for termination. -/
 namespace Makoto.S1.Raw.Full.Goal.EchoParse
 open Schema
 set_option autoImplicit false
@@ -16,19 +18,7 @@ def project (p : Program) (i : Nat) (f : Func) : Program :=
 
 variable {p : Program} {i : Nat} {f : Func} {xs : List Int}
 
-private def rowEntryEq (a b : Obligation) : Decidable (a = b) := by
-  cases a
-  cases b
-  rw [Obligation.mk.injEq]
-  infer_instance
-
-/-- Check syntax, including the sites, binder metadata, and order. Both
-    generators must succeed. -/
-def sameGoals (p q : Program) (f : Func) : Bool :=
-  letI : DecidableEq Obligation := rowEntryEq
-  match goals p f, goals q f with
-  | some gs, some hs => decide (gs = hs)
-  | _,_ => false
+abbrev sameGoals := equalRows
 
 def enabled (p : Program) (i : Nat) (f : Func) : Bool :=
   let q := project p i f
@@ -38,14 +28,10 @@ theorem generated {gs : List Obligation} (check : enabled p i f = true) (gen : g
     goals (project p i f) f = some gs := by
   have same := (Bool.and_eq_true_iff.mp check).2
   change sameGoals p (project p i f) f = true at same
-  unfold sameGoals at same
-  rw [gen] at same
-  cases eg : goals (project p i f) f with
-  | none => rw [eg] at same; contradiction
-  | some hs =>
-    rw [eg] at same
-    letI : DecidableEq Obligation := rowEntryEq
-    exact congrArg some (of_decide_eq_true same).symm
+  obtain ⟨_,first,second⟩ := equalRows.sound same
+  rw [gen] at first
+  cases first
+  exact second
 
 theorem index (atSlot : p.fns[i]? = some f) : (project p i f).fns[i]? = some f := by
   have lt : i < p.fns.length := (List.getElem?_eq_some_iff.mp atSlot).choose

@@ -30,7 +30,7 @@ theorem Fit.carrier (same : p.types = q.types) (t : Ty) (x : Image) :
     Fit p false t x ↔ Fit q false t x :=
   ⟨transferCarrier same,transferCarrier same.symm⟩
 
-private theorem zeros (same : p.types = q.types) (n : Nat) :
+theorem zeros (same : p.types = q.types) (n : Nat) :
     zero p n = zero q n := by
   induction n with
   | zero => funext t; simp only [zero]
@@ -38,13 +38,35 @@ private theorem zeros (same : p.types = q.types) (n : Nat) :
     funext t
     cases t <;> simp only [zero,same,ih]
 
-private theorem strips (same : p.types = q.types) (n : Nat) :
+theorem strips (same : p.types = q.types) (n : Nat) :
     Static.strip p n = Static.strip q n := by
   induction n with
   | zero => funext t; simp only [Static.strip]
   | succ n ih =>
     funext t
     cases t <;> simp only [Static.strip,same,ih]
+
+/-- Compare the complete ordered list, including sites, classes and
+    binder metadata. Two failed generations never count as agreement. -/
+private def equalRow (a b : Obligation) : Decidable (a = b) := by
+  cases a
+  cases b
+  rw [Obligation.mk.injEq]
+  infer_instance
+
+def equalRows (p q : Program) (f : Func) : Bool :=
+  letI : DecidableEq Obligation := equalRow
+  match goals p f, goals q f with
+  | some gs, some hs => decide (gs = hs)
+  | _,_ => false
+
+theorem equalRows.sound {f : Func} (eq : equalRows p q f = true) :
+    ∃ gs, goals p f = some gs ∧ goals q f = some gs := by
+  letI : DecidableEq Obligation := equalRow
+  unfold equalRows at eq
+  split at eq <;> try contradiction
+  rename_i gs hs one two
+  exact ⟨gs,one,by rw [of_decide_eq_true eq,two]⟩
 
 variable [Meaning]
 

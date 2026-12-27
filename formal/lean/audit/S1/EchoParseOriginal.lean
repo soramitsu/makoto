@@ -22,12 +22,8 @@ theorem ready (check : enabled p i f = true) :
     simp only [Bool.and_eq_true] at ok
     exact ok.1.1.1.1.1.1.1.1.1.2
   obtain ⟨code,body⟩ := Option.isSome_iff_exists.mp someBody
-  cases gen : goals p f with
-  | none =>
-    unfold sameGoals at same
-    rw [gen] at same
-    contradiction
-  | some gs => exact ⟨code,gs,body,rfl⟩
+  obtain ⟨gs,gen,_⟩ := equalRows.sound same
+  exact ⟨code,gs,body,gen⟩
 
 theorem projectedValid [Meaning] {gs : List Obligation} (valid : ∀ o ∈ gs, o.Valid p) :
     ∀ o ∈ gs, o.Valid (project p i f) :=
