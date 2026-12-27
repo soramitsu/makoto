@@ -2331,3 +2331,43 @@ five functions to the finite allocator model for any initial cursor.
 The [entry trials](HostTlsMainInvoke.lean) use synthetic replies, including
 both full call chains and an invalid port. The proofs make no claim about
 the implementation of a TLS protocol or the behavior of a peer.
+
+## Whole Windows Gate program
+
+[The byte theorem](HostGateWhole.lean) ties the ordered questions and
+all four execution proofs to the same decoded program. Slot 5 (`draw`)
+has two bounds questions. Slot 6 (`main`) has no generated questions.
+[The two finite functions](HostGateHelpers.lean) have one assertion
+and one postcondition. [Two examples](HostGateExamples.lean) account
+for the other four questions. The [table](HostGateCover.lean) admits
+divergence only for the random loop and the entry.
+
+The original [execution proof](GateEntryEvery.lean) applies at depth
+two for `draw` and three for `main`. To use it at any positive depth,
+[the simulation](HostCapacityDrive.lean) pairs runs that agree on
+live and saved frames. The reference run has a checked stack bound.
+[Matching actions](HostCapacityEffect.lean) preserve the world and
+the remaining host tape. Changing depth can cause an earlier resource
+stop at a call. [The control proof](HostCapacityControl.lean) shows
+that successful transitions at both depths agree. This transport
+requires the checked absence of heap operations and byte-input
+declarations and applies to empty postconditions. It allows any
+input oracle and does not assume eventual success of the random source.
+
+[The capacity trials](HostGateCapacityProbe.lean) supply an error
+with a nonzero byte, a successful zero and a successful 251. They
+check that the first two cannot end the loop. A never-hitting stream
+still exhausts the budget. The [allocation transfer](HostGateReserve.lean)
+retains the same distinction between finite and potentially divergent
+bodies for every allocation cursor.
+
+## Echo counter questions
+
+[The counter checker](EchoStatsRows.lean) uses the generated obligations
+in their original order. It covers two questions in the forwarding
+closure, three constructor questions, ten updates and eight checks
+in the regression body. The worker closure has an empty projected
+question list. Each nonempty row is valid under every interpretation.
+The test [changes premises, binders and source bodies](EchoStatsProbe.lean).
+These checks concern the counter logic. Interleaved worker execution
+needs separate evidence.

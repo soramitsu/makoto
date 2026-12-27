@@ -19337,6 +19337,30 @@ satisfy their source contracts with the declared host behavior at every
 initial allocation cursor. Further work includes Gate's variable-depth
 retry path, Echo's worker interleavings and the general rules v2 proof.
 
+#### Whole Windows Gate program and Echo counter questions
+
+Use the static, TLS call and Files allocator directories above.
+
+```sh
+python3 -B "$audit/host_gate.py" --jobs 3 --work /tmp/s1-gate-whole --calls /tmp/s1-tls-calls --finite /tmp/s1-reserve-files --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/echo_stats_rows.py" --jobs 3 --work /tmp/s1-echo-stats-rows --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[Gate](../formal/lean/audit/S1/real_goals.md#whole-windows-gate-program)
+covers **4/4 bodies and 8/8 questions**, including both examples.
+The 183-declaration check includes arbitrary positive depth and every
+initial allocation cursor. The finite helpers take two steps each.
+The retry loop and its caller allow divergence. Probes checked 256 byte
+comparisons and 24 returns after retries, 514 helper and 24 retry
+budget failures, 24 waiting limits and 12 depth limits. They refused
+53 table edits, 16 declaration edits, 27 missing binders, 52 dropped
+hypotheses and 12 further row changes.
+[The Echo counter check](../formal/lean/audit/S1/real_goals.md#echo-counter-questions)
+audited 87 declarations, covering 23 questions in slots 13, 15, 16
+and 18 and the empty walk at 14. It rejected 20 false claims, 20
+missing binders, 196 premise deletions and 19 edits. The open work
+includes joint Echo worker execution and general source correspondence.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
