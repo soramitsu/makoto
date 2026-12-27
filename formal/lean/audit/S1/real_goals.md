@@ -2638,3 +2638,21 @@ is positive. Static value typing alone does not establish that fact.
 The proof preserves this relation where it held before the step.
 General propagation through arbitrary programs and a connection to
 production obligations remain open.
+
+[The sequence proof](HostHeapSeriesWhole.lean) checks a straight-line
+block ending in a return. Each earlier instruction is either a box
+operation or a call to a checked helper that boxes and returns.
+[Induction on the block](HostHeapSeriesRun.lean) establishes execution
+from the actual instruction window, including restoration of the
+caller between adjacent calls. The entry needs depth two and the
+computed number of ticks and fuel units. Each direct operation and
+the final return cost one each. Each helper costs three. For every
+admissible input and every stream, the result has exactly the measured
+history length. The allocation stream advances once per non-return
+instruction of the caller. The host world and reply stream are unchanged.
+
+[The vector constructor proof](HostHeapVecFresh.lean) establishes the
+storage invariant for a vector created by the program. It follows the
+empty value through its move into a mutable local and the first fallible
+reservation. This removes the storage premise for this sequence. The
+premise remains for arbitrary external vectors.

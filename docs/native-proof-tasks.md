@@ -19556,15 +19556,23 @@ python3 -B "$audit/host_heap_stack.py" --jobs 3 --work /tmp/s1-heap-stack \
 ```
 
 [The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
-audited 192 declarations. The compiled `nest` and `wrap` case exercised
+audited 273 declarations. The compiled `nest` and `wrap` case exercised
 all four answer pairs at five signed inputs. It matched 20 sequences of
 effects and 20 complete byte runs, rejected 12 static edits, 60
 short budgets, shallow entry and missing identity stock. The vector
 case checked 10 exclusive calls and returns, 10 stock limits and
-eight edited inputs. The box theorem covers a checked body pattern
-at all admissible inputs. The vector step needs a capacity and storage
-invariant. Arbitrary bodies, general task progress and correspondence
-with the production rules remain open.
+eight edited inputs. Two more traces checked vector construction,
+a move and the first reservation, with four static changes refused.
+
+The same command checks [a four-allocation chain](../formal/lean/audit/S1/HostHeapChain.mkt).
+The independent result calculation matched the returned value, owner
+retirements, unused stock and allocation cursor in 160 byte runs across
+80 input and answer combinations. It rejected 240 short budgets and
+nine edits. The proof generalizes to straight-line blocks of any length
+with direct box operations and calls to checked two-statement helpers.
+External vectors still need a capacity and storage invariant. Arbitrary
+bodies, general task progress and correspondence with the production
+rules remain open.
 
 ### Remaining source-soundness work
 
