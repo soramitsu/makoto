@@ -2371,3 +2371,35 @@ question list. Each nonempty row is valid under every interpretation.
 The test [changes premises, binders and source bodies](EchoStatsProbe.lean).
 These checks concern the counter logic. Interleaved worker execution
 needs separate evidence.
+
+## All Windows Echo questions
+
+[The combined certificate](EchoProgramRelease.lean) uses one canonical
+program and one interpretation of its recursive specifications. It
+supplies an interpretation and proves the result for every interpretation
+satisfying those equations. The [body inventory](EchoProgramTable.lean)
+requires the original slots and counts, including slot 14 with no rows.
+It tries the ordinary and host walks before the paired counter walk.
+
+| Generator or group | Function questions |
+| --- | ---: |
+| Six typed byte functions and tests | 115 |
+| Environment readers | 7 |
+| Ranked sender | 23 |
+| Counter record and related bodies | 23 |
+| [Worker](HostEchoServeRows.lean) and [listener](HostEchoMain.lean) | 21 |
+| Total | 189 |
+
+The two specifications contribute four obligations.
+[Fourteen declared examples](EchoDeclarations.lean) contribute 40 more,
+including before and after refinements. A negative example still needs
+valid arguments and preconditions. Its proposed outcome must fail the
+conjunction of the postconditions.
+
+The [driver](echo_program.py) binds all original statement identities,
+checks the ordered transcript, rebuilds the generated proof tables and
+checks the shared imports of earlier replays. The theorem concerns
+the questions produced by the independent generator. It also retains
+the earlier execution results for the typed calls, readers and sender,
+and the launch and worker entry results on projected visits. Executing
+the listener and workers together requires a further argument.

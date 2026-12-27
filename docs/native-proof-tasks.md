@@ -19361,6 +19361,36 @@ and 18 and the empty walk at 14. It rejected 20 false claims, 20
 missing binders, 196 premise deletions and 19 edits. The open work
 includes joint Echo worker execution and general source correspondence.
 
+#### Windows Echo question coverage
+
+Use the host static, host ports, Echo counter and repeated transfer
+outputs from this revision. Rebuild earlier caches if their imported
+Lean modules have changed.
+
+```sh
+python3 -B "$audit/echo_program.py" --jobs 3 --work /tmp/s1-echo-program \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --stats /tmp/s1-echo-stats-rows --transfer /tmp/s1-repeat \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[Echo](../formal/lean/audit/S1/real_goals.md#all-windows-echo-questions)
+now covers **16/16 bodies and 233/233 questions** in the independent
+generator. The audit checked 2,427 theorem declarations. It binds
+189 function, four specification and 40 example questions to the
+same program. The worker check rejected 116 premise deletions, 20
+false claims and six structural edits. The listener rejected nine
+question changes, four counter edits, three relay changes, stale
+writeback, a wrong entry and a trailing byte. The declaration check
+rejected 44 false claims, six missing guards, 40 tag edits, 14 sign
+changes and five output edits. The joint check rejected 16 missing
+and 16 extra bodies, wrong entry, omitted examples and trailing data.
+
+Across the five reviewed rules v2 Windows releases this brings the
+number of covered generated questions to **419/419**. Echo's complete
+interleaved execution, the correspondence of production generation
+and verification with these models and arbitrary Core remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
