@@ -51,8 +51,38 @@ private def borrowed (p : Schema.Program) (i expected : Nat) : IO Unit := do
       failCase s!"accepted altered reader {i}, edit {j}"
   IO.println s!"reader {i} matched {expected} questions and refused {edits.length} changed ranges"
 
+private def fixed (p : Schema.Program) (i count j k : Nat) : IO Unit := do
+  let f ← positive p i count
+  let some g := p.fns[j]? | failCase "provider"
+  let [range,frame,h4] := g.ensures | failCase "provider clauses"
+  let some projection := p.specFns[k]? | failCase "projection"
+  let .Binary .Implies test eq := h4.prop.kind | failCase "guard"
+  let .Binary .Eq lhs rhs := eq.kind | failCase "determinism"
+  let .Call idx args := rhs.kind | failCase "argument tuple"
+  unless idx == k do failCase "different projection"
+  let edit := fun a b c =>
+    let body := {eq with kind := .Binary .Eq b c}
+    let clause := {h4 with prop := {h4.prop with kind := .Binary .Implies a body}}
+    {g with ensures := [range,frame,clause]}
+  let some first := args.head? | failCase "empty input tuple"
+  let alterations := [{g with ensures := [range,frame]}, {g with ensures := [frame,range,h4]},
+    {g with ensures := [range,frame,h4,h4]}, {g with ensures := [range,range,h4]},
+    {g with ensures := [frame,frame,h4]}, edit range.prop lhs rhs,
+    edit test first rhs, edit test lhs {rhs with kind := .Call (idx+1) args},
+    edit test lhs {rhs with kind := .Call idx (args ++ [first])},
+    edit test lhs {rhs with kind := .Call idx (args.set 0 lhs)}]
+  changed p f j alterations
+  let edits := [{projection with isPublic := true},{projection with recursive := true},
+    {projection with params := []},{projection with ret := .Int .U8},
+    {projection with name := {projection.name with modName := "other"}},
+    {projection with body := {projection.body with kind := .Local 1}}]
+  for altered in edits do
+    if (HostQuestions.goals {p with specFns := p.specFns.set k altered} f).isSome then
+      failCase "accepted altered projection"
+  IO.println s!"provider {j} refused {alterations.length} changed clauses and {edits.length} changed projections"
+
 def main (args : List String) : IO Unit := do
-  let gate::files::extra := args | failCase "expected gate.json files.json [echo.json]"
+  let gate::files::extra := args | failCase "expected gate.json files.json [echo.json [crypto.json]]"
   let p ← program gate
   let draw ← positive p 5 2
   let some g := p.fns[9]? | failCase "random"
@@ -75,8 +105,15 @@ def main (args : List String) : IO Unit := do
   IO.println "5 questions, 15 changed declarations and 2 missing caller effects refused"
   match extra with
   | [] => pure ()
-  | [echo] =>
+  | echo::rest =>
     let e ← program echo
     borrowed e 8 3
     borrowed e 9 4
-  | _ => failCase "expected at most one Echo input"
+    match rest with
+    | [] => pure ()
+    | [crypto] =>
+      let c ← program crypto
+      fixed c 5 5 11 0
+      fixed c 5 5 9 1
+      fixed c 7 8 10 2
+    | _ => failCase "expected at most one Crypto input"

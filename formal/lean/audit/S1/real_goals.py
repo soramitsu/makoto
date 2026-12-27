@@ -133,7 +133,8 @@ def rust(work, paths, jobs, declarations, *, statements=False):
 def host_sources():
     """Additional semantics used by the direct host comparison."""
     import gate
-    names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange", "HostQuestions",
+    names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange",
+             "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionSound", "HostQuestionChecks")
     return {**gate.sources(["HostDispatch"]),
             **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in names}}
@@ -145,10 +146,13 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
     version = (ROOT / "formal/lean/lean-toolchain").read_text().strip().removeprefix("leanprover/lean4:v")
     require(subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"),
             f"expected Lean {version}")
-    # Expose the existing private formatter without changing the VM.
-    printer = ("import DataGoalGen\nopen Makoto.S1 Schema Raw Full Goal\n" +
+    # The ordinary printer rejects all function slots beyond the Core table.
+    module = "HostQuestionFixed" if host_questions else "DataGoalGen"
+    rows = "shownWith HostQuestions.Fixed.symbol" if host_questions else "shown"
+    printer = (f"import {module}\n" +
+               "open Makoto.S1.Schema Makoto.S1.Raw Makoto.S1.Raw.Full Makoto.S1.Raw.Full.Goal\n" +
                fragment("DataGoalVM.lean", "private def spelled ", "private def functions ") +
-               "\ndef realGoalRows := shown\n"
+               f"\ndef realGoalRows := {rows}\n"
                "def realExampleTerm (p : Program) (t : Term) := term p [] 100000 [] t\n")
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
     generator = ("import HostQuestionChecks\ndef realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
@@ -189,7 +193,8 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
                            cwd=tree, env=env, check=True)
     if host_questions:
         check = data_goal.machine.scalar.verified.theorem_audit(
-            ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange", "HostQuestions",
+            ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange",
+             "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionSound", "HostQuestionChecks"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
              "Makoto.S1.Raw.Full.Goal.Term.valLoan",
@@ -200,6 +205,11 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
              "Makoto.S1.Raw.Full.HostQuestions.unchanged",
              "Makoto.S1.Raw.Full.HostQuestions.retains",
              "Makoto.S1.Raw.Full.HostQuestions.generated",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.outside",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.named",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.expanded",
+             "Makoto.S1.Raw.Full.HostQuestions.Fixed.generated",
+             "Makoto.S1.Raw.Full.HostQuestions.fixedTuples",
              "Makoto.S1.Raw.Full.HostQuestions.supported",
              "Makoto.S1.Raw.Full.HostQuestions.controls"], ["HostQuestionChecks"])
         print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")

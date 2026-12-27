@@ -1,4 +1,5 @@
 import HostQuestionSound
+import HostQuestionFixedFacts
 
 /-! Exercise all admitted endpoint calculations. Refuse edits to the
     frame, position of the old buffer, or shape of the writable loan. -/
@@ -56,6 +57,21 @@ private def rejected : List (Option (List Var × List Term)) :=
 
 theorem controls : rejected.length = 15 ∧ rejected.all Option.isNone = true := by decide
 
+/-- Compare all six fixed-output tuple layouts. Keep the length
+    argument alongside the used bytes. -/
+theorem fixedTuples :
+    Fixed.tuple .X25519Public [prior,finalValue] = some [prior] ∧
+    Fixed.tuple .MlKem768Public [prior,finalValue] = some [prior] ∧
+    Fixed.tuple .X25519Shared [prior,code,finalValue] = some [prior,code] ∧
+    Fixed.tuple .MlKem768Decap [prior,code,finalValue] = some [prior,code] ∧
+    Fixed.tuple .Argon2id [prior,last,code,first,last,total,finalValue] =
+      some [.part prior (.int 0) last,last,code,first,last,total] ∧
+    Fixed.tuple .BlsSign [code,prior,last,first,total,finalValue] =
+      some [code,.part prior (.int 0) last,last,first,total] ∧
+    Fixed.tuple .BlsSign [prior,finalValue] = none ∧
+    Fixed.tuple .Wipe [prior,finalValue] = none := by decide
+
+#print axioms fixedTuples
 #print axioms supported
 #print axioms controls
 end Makoto.S1.Raw.Full.HostQuestions

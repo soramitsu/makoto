@@ -1,6 +1,7 @@
 import DataGoalGen
 import HostSite
 import HostQuestionRange
+import HostQuestionFixed
 
 /-! Generate symbolic obligations through direct host calls. Ordinary
     leaf actions use the existing generator. A host request is admitted
@@ -59,7 +60,9 @@ def windowReply (op : HostOp) (site n : Nat) (vers : List Nat) (σ : Sym)
   let m := n + rs.length
   let (xs,hs,after) ← finalVars p g site ts m 0 targets given
   let clauses ← g.ensures.mapM fun c => render p ⟨after,given,some result,[]⟩ true c.prop
-  let (fresh,more) ← expand op site (m+xs.length) ts after result targets clauses
+  let (fresh,more) ← match (HostDispatch.response op).2 with
+    | .fixed _ => Fixed.expand p op site (m+xs.length) ts after result targets clauses
+    | _ => expand op site (m+xs.length) ts after result targets clauses
   let (news,cur) ← writeBacks p f g ts m targets (σ.moved (valued args))
   let learned := ws ++ hs ++ more
   let news := news ++ last

@@ -168,7 +168,7 @@ each refused function with its obligation count. It keeps failures of
 the static check in a separate list. The guarded assertion at site 28
 of `echo::parse_port` accounts for the change from 602 to 642 questions.
 Borrowed byte-array constants add six assertions in `main::parses_ports`
-and `echo::port_boundaries`. The ordinary total is 648. The [host extension](#generating-questions-for-host-calls) brings this to 790. The runtime observer
+and `echo::port_boundaries`. The ordinary total is 648. The [host extension](#generating-questions-for-host-calls) brings this to 803. The runtime observer
 checks the 21 arguments in order and the expected parse results for 20
 constants. Ghost assertions are erased during execution. Their comparison
 is a separate check.
@@ -1177,7 +1177,7 @@ python3 -B "$audit/real_goals.py" --work /tmp/s1-window-questions \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 \
   -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
-  /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json /tmp/s1-releases/inputs/echo.json
+  /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json /tmp/s1-releases/inputs/echo.json /tmp/s1-releases/inputs/crypto.json
 python3 -B "$audit/real_goals.py" --work /tmp/s1-window-archive \
   --cores /tmp/s1-archive/inputs --suite archive \
   --host-questions --print-controls --declarations --require-all
@@ -1210,13 +1210,13 @@ contract clauses and the complete caller simulation remains open.
 | Gate | 4/4 | 8/8 | 2 |
 | Files | 3/3 | 16/16 | 11 |
 | Echo | 9/16 | 189/233 | 30 |
-| Crypto | 2/4 | 30/43 | 13 |
+| Crypto | 4/4 | 43/43 | 26 |
 | TLS | 5/5 | 119/119 | 86 |
-| All fifteen releases including the console packages | 65/74 | 790/847 | 142 |
+| All fifteen releases including the console packages | 67/74 | 803/847 | 155 |
 
 The full comparison preserved every previously matched ID. The new
 bodies are Gate's `draw`, Files' `files` and `main`, Echo's `send_all`
-plus the two settings readers, Crypto's `sign` and four TLS bodies.
+plus the two settings readers, three Crypto bodies and four TLS bodies.
 Every supported body matches Ukehi's complete
 ordered list. Both modes matched all 213 bodies and 3,788 questions
 from the seven acceptance fixtures, SHA-2 and pinned library Norito.
@@ -1232,12 +1232,28 @@ incoming questions to both comparisons and the stored facts to the bytes
 and exact length. Establishing the full state transition, including
 moves and borrow permission, remains open.
 
-The theorem audit checked 825 declarations. [The controls](HostQuestionChecks.lean)
+[Fixed-size writes](HostQuestionFixed.lean) check the status range,
+write window and success implication. The private Core projection
+carries the input tuple. The generator reserves distinct slots after
+the program's specification table and prints the six recognized host
+symbols only in the optional mode. The two counted inputs in the
+Windows package retain both the prefix and its count. A projection in
+a renamed intrinsic module or a variable-length output is outside
+this fragment.
+
+[The proof](HostQuestionFixedFacts.lean) derives all six hypotheses
+for an admitted reply with matching arguments, buffers and status,
+assuming the reserved symbol denotes the corresponding host observation.
+A negative status imposes no equality with that symbol. The comparison
+does not establish the provider implementation or a property of the
+cryptographic algorithms.
+
+The theorem audit checked 863 declarations. [The controls](HostQuestionChecks.lean)
 cover four endpoint forms and 15 refusals. The released input probe
 rejected 15 changed declarations and two missing caller effects.
 Both settings readers refused eleven edits each, including stale
 versions, missing checks, swapped endpoints and a mutable loan.
-The transfer checks rejected three print edits. The nine remaining
-body refusals include task and shared state, refined records and
-deterministic provider windows. They account for 44 Echo and 13
-Crypto questions.
+All three fixed-size operations refused ten changed clauses and
+six changed projections each. The transfer checks rejected three
+print edits. Seven Echo bodies account for the remaining 44 questions
+about task and shared state and refined records.

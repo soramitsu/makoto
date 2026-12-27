@@ -18630,6 +18630,33 @@ shared state and refinement operations and 13 for Crypto's deterministic
 observations. A proof of the complete state update for arbitrary
 borrows and the static rules v2 gate remain open.
 
+#### Windows fixed-size provider questions
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-fixed --suite windows-release \
+  --cores /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --host-questions --print-controls --declarations
+inputs=/tmp/s1-releases/inputs
+LEAN_PATH=/tmp/s1-fixed/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/HostQuestionProbe.lean" "$inputs/gate.json" "$inputs/files.json" \
+  "$inputs/echo.json" "$inputs/crypto.json"
+```
+
+[The fixed-size rule](../formal/lean/audit/S1/HostQuestionFixedFacts.lean)
+adds 13 questions from `vectors` and `sign_prefix`. All four Crypto
+bodies now match, bringing the optional comparison to **67/74 bodies
+and 803/847 questions** without losing any matched ID. The audit checked
+863 declarations, six input layouts, 30 edited clauses and 18 projection
+edits. The ordinary pass still matches 54/74 and 648/847. Both modes
+match the seven acceptance fixtures, SHA-2 and pinned library Norito
+at 213/213 and 3,788/3,788 with the archive command above.
+
+The host observation on the decoded tuple remains an assumption.
+Seven Echo bodies account for the remaining 44 questions. Shared
+state, task effects, refinements, the static package gate and
+whole-call correspondence remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
