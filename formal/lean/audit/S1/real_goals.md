@@ -2087,3 +2087,33 @@ particular environment value selects is tested by [the execution
 probe](HostLoanProbe.lean). The theorem establishes termination,
 runtime correctness and the return type. Thread scheduling, general
 user calls and the other Echo bodies require separate proofs.
+
+## Total execution of the Echo sender
+
+[The loop rule](HostLoopJoin.lean) connects actual entry, guard and
+back edges to the invariant and generated questions. The [ranked
+case](HostLoopRank.lean) checks the difference of two lifted usize
+locals. Charging the nonnegative old value plus one also covers a
+last decrease to a negative value. Each normal back edge reduces
+the remaining allowance. A failed send can return immediately.
+
+[The control invariant](HostLoopLive.lean) records the questions and
+time reserved for each saved block. [The clock](HostLoopTiming.lean)
+counts loop entry and every guard attempt, including the final one.
+[The implication](HostLoopContracts.lean) covers both limited runs and
+total execution under sufficient steps and fuel. This rule applies to
+the checked shapes without a break or continue transfer.
+
+[The sender checker](HostSendLoop.lean) binds this rule to all 23
+generated questions. [The term checks](HostSendTerms.lean) and
+[their proofs](HostSendProof.lean) use the actual progress record,
+host status, array length and facts at each version. Four invariant
+entry and four preservation checks, one termination condition,
+four overflow conditions and five postconditions at each exit are
+required. The theorem assumes admissible inputs meeting the two
+preconditions and extends the interpretation for host observations.
+It covers all admitted replies in the host semantics at depth one or
+greater. Its conservative step bound is 16 × (2^64 + 1) + 4 natural
+number ticks. This exceeds a 64-bit counter. Operational tests still
+use ordinary budgets and check both exits and limits. The caller and
+other tasks remain separate.

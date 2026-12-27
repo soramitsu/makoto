@@ -19216,6 +19216,19 @@ signature edits and two result mismatches. These two callers use
 the host theorem separately from the 52/74 data subset. General
 host loops, other callees, allocation and interleaving remain open.
 
+#### Ranked Windows Echo sender
+
+After the Windows host comparison run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [sender theorem](../formal/lean/audit/S1/real_goals.md#total-execution-of-the-echo-sender)
+connects all 23/23 questions in slot 5 to both exits and termination
+from admissible inputs satisfying the preconditions. Its upper bound
+uses mathematical naturals and exceeds a 64-bit counter. The host
+audit checked 2,677 declarations and refused 23 false claims, 281
+omitted premises, 38 omitted binders, two program edits, five rank
+edits and three certificate changes. This extends the separate host
+proofs. General loop exits, other callees, heap and task interleavings
+remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
