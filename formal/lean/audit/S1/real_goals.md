@@ -1945,3 +1945,31 @@ each selected body in turn and supplies noncanonical bytes. The
 other probes check the declarations, contracts and execution limits
 of each entry. The server loop, sockets, workers and scheduler are
 outside this six-function result.
+
+## Local instructions between host calls
+
+Repeat the two full Windows and archive comparisons before running
+the host static audit. The [local proof](HostFlowLocal.lean) uses
+the same [data lemma](DataGoalFlow.lean) for either mode of the
+termination check. It covers supported local bindings, assignments,
+drops, index checks, variant checks and ghost instructions. The
+[ordinary step](HostFlowOrdinary.lean) preserves the caller's view
+check. The symbolic state excludes named faults and supplies the
+remaining goals after each successful instruction. The static
+flow theorem independently excludes invalid execution.
+
+[Return handling](HostFlowKept.lean) takes exclusive parameter
+liveness from the checked final state, including when the operand
+moves a local. [The contract proof](HostFlowGoals.lean) uses the final
+store and the original arguments. [The local row rules](HostLocalRules.lean)
+read literal assignments, count the actual list elements and check
+option presence. They complement the eight window rules.
+
+[The mixed probe](HostLocalProbe.lean) adds an assignment, a ghost
+assertion and array and option checks between two calls in a test
+program. It checks four generated questions and tries scalar and
+array copies, a constant and a unit return. It refuses a changed
+index, wrong option tag and false assertion with the same row count,
+plus a move and a drop of a copyable value, a parameter write and
+a mutable index destination. These variations do not establish any
+additional released body.

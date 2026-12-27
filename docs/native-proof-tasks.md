@@ -19140,6 +19140,22 @@ recognized an unfinished tail. The shift contract leaves bytes
 beyond the retained prefix unspecified. The other ten Echo bodies
 and the service execution theorem remain open.
 
+#### Local steps in Windows host functions
+
+Repeat both commands in **Complete question comparison for the
+Windows archives**. Run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-local --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [mixed step theorem](../formal/lean/audit/S1/real_goals.md#local-instructions-between-host-calls)
+extends the host implication to six local instruction kinds and
+all checked return operands. Only the termination flag was needed
+from the surrounding logic in the shared data lemma.
+
+The Windows comparison matched 847/847 questions from 74 bodies.
+The seven fixtures and pinned SHA-2 and Norito matched 3,788/3,788.
+The ordered inventories were unchanged. The mixed replay checked
+2,112 declarations, four questions, eight returns, 32 limits and
+seven rejections. Branches, loops and user calls still need the
+corresponding composition.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

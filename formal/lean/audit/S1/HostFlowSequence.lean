@@ -1,25 +1,22 @@
-import HostWindowRows
+import HostFlowKept
+import HostFlowLocal
+import HostLocalRules
 
-/-! Straight-line status-returning host code. One symbolic suffix and
-    the readable last destination suffice at every machine position.
-    There is no bound here on the number of calls or on reply choices. -/
+/-! Straight-line code with marked host operations interleaved with
+    ordinary instructions. The invariant keeps the generated suffix
+    and the exact tick count. Reads at a return use the current frame. -/
 namespace Makoto.S1.HostLive.StaticFlow.Sequence
 open Schema Raw Full Goal Machine.VC
 set_option autoImplicit false
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 4096
 
-def chain (p : Schema.Program) : Option Nat → Block → Bool
-  | some prev,[⟨.Return (some (.Copy d)),_,_⟩] => d == prev
-  | _,⟨.Call (some d) (.Fn j) xs [],_,_⟩::rest =>
-    Machine.marked p (.Call (some d) (.Fn j) xs []) && chain p (some d) rest
-  | _,_ => false
-
-def pos (i : Nat) (x : Window) (n : Nat) : Raw.Config Window :=
-  ⟨⟨i,[.block x],false,false⟩,[],n⟩
-
-def readAt (s : Store) (last : Option Nat) :=
-  ∀ d, last = some d → ∃ z : Int, Full.readOperand s (.Copy d) = some (number z .I64,s)
+def chain (p : Schema.Program) : Block → Bool
+  | [⟨.Return _,_,_⟩] => true
+  | ⟨.Call (some d) (.Fn j) xs [],_,_⟩::rest =>
+    Machine.marked p (.Call (some d) (.Fn j) xs []) && chain p rest
+  | ⟨k,_,_⟩::rest => plain k && chain p rest
+  | [] => false
 
 def source [Meaning] (args : List Full.Value) (len : Nat) : Contract :=
   fun p f c m _ v => c.ticks = len ∧ Goal.Promises p f args m.live.store v
@@ -28,37 +25,13 @@ variable {p : Schema.Program} {f : Func} {args : List Full.Value}
   {i n len : Nat} {x y : Window} {s : Store} {b : Raw.Budget}
   {w : Effects.World} {obs : Machine.Obs} {input : Calls.Oracle}
   {k : StmtKind} {site : Nat} {sp : Schema.Span} {slots : List Nat}
-  {last : Option Nat} {code : Block}
+  {code : Block}
 
 def phase [Meaning] (p : Schema.Program) (f : Func) (i : Nat) (args : List Full.Value)
     (b : Raw.Budget) (input : Calls.Oracle) (len : Nat) : Continue Window :=
-  fun c m _ => ∃ x n s last, c = pos i x n ∧ m = Calls.boot f i s b input ∧
-    n + (machine.rest x).length = len ∧ chain p last (machine.rest x) = true ∧
-    readAt s last ∧ Wrapper.Suffix p f args (machine.rest x) s
-
-theorem unroll (rest : machine.rest x = ⟨k,site,sp⟩::code) :
-    ∃ y, machine.fetch x = some (⟨k,site,sp⟩,y) ∧ machine.rest y = code := by
-  have eq := machine.current x
-  rw [rest,uncons] at eq
-  obtain ⟨⟨a,y⟩,ok,r⟩ := Option.map_eq_some_iff.mp eq
-  exact ⟨y,by rw [ok,show a = _ from (Prod.mk.inj r).1],(Prod.mk.inj r).2⟩
-
-theorem time (found : machine.fetch x = some (⟨k,site,sp⟩,y))
-    (fresh : spent machine b (pos i x n) = false) : n < b.steps := by
-  simp [spent,pos,found] at fresh
-  omega
-
-theorem checked (selected : selection p slots = true)
-    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n) (Calls.boot f i s b input))
-    (found : machine.fetch x = some (⟨k,site,sp⟩,y)) (tag : Machine.marked p k = true)
-    (fresh : spent machine b (pos i x n) = false) (w : Effects.World) (rs : Machine.Tape obs) :
-    ∃ g a, Machine.check p (Calls.boot f i s b input) k = some (g,a) := by
-  have progress := advance (f := f) (closedCalls selected) inv fresh w rs
-  cases pass : Machine.check p (Calls.boot f i s b input) k with
-  | some pair => exact ⟨pair.1,pair.2,rfl⟩
-  | none =>
-    simp only [pos,effectAt,found] at progress
-    simp [Machine.perform,Machine.engine,tag,pass,Checked,Static.Named] at progress
+  fun c m _ => ∃ x n s, c = pos i x n ∧ m = Calls.boot f i s b input ∧
+    n + (machine.rest x).length = len ∧ chain p (machine.rest x) = true ∧
+    Wrapper.Suffix p f args (machine.rest x) s
 
 variable [Meaning]
 
@@ -68,7 +41,7 @@ private theorem call (selected : selection p slots = true) (idx : p.fns[i]? = so
     {d j : Nat} {xs : List Arg}
     (rest : machine.rest x = ⟨.Call (some d) (.Fn j) xs [],site,sp⟩::code)
     (tag : Machine.marked p (.Call (some d) (.Fn j) xs []) = true)
-    (length : n + (machine.rest x).length = len) (tail : chain p (some d) code = true)
+    (length : n + (machine.rest x).length = len) (tail : chain p code = true)
     (left : Wrapper.Suffix p f args (machine.rest x) s)
     (fresh : spent machine b (pos i x n) = false) (rs : Machine.Tape obs) :
     localGoal p b (source args len p f) (phase p f i args b input len) (pos i x n)
@@ -82,9 +55,8 @@ private theorem call (selected : selection p slots = true) (idx : p.fns[i]? = so
   cases slot
   obtain ⟨out,u,done⟩ := Machine.admitted pass rs w
   have complete := (exactStep prepared).mp ⟨_,done⟩
-  have safe := HostLive.safe prepared done
   rw [rest] at length left
-  have model := Wrapper.nextRows left prepared (fun _ => agree) complete safe.store
+  have model := Wrapper.nextRows left prepared (fun _ => agree) complete
   have ctrl : Raw.step machine p b {} (pos i x n) =
       ⟨.next,.running,pos i next (n+1)⟩ :=
     Machine.hostControl (stack := []) rfl found pass (time found fresh)
@@ -92,76 +64,73 @@ private theorem call (selected : selection p slots = true) (idx : p.fns[i]? = so
   change localGoal _ _ _ _ _ (Machine.perform p ⟨Calls.boot f i s b input,w,rs⟩ (.Call (some d) (.Fn j) xs []))
   rw [Machine.host pass done]
   simp only [localGoal,ctrl]
-  refine ⟨next,n+1,out,some d,rfl,rfl,?_,by rw [after]; exact tail,?_,by rw [after]; exact model⟩
-  · rw [after]
-    simp only [List.length_cons] at length
-    omega
-  · intro e eq
-    obtain ⟨_,_,link,_⟩ := Machine.called pass
-    simp only [StmtKind.Call.injEq,Option.some.injEq] at link
-    rw [← Option.some.inj eq,link.1]
-    exact ⟨(Host.applyReply a.call a.initial (rs 0 a).val).status,by simp [Full.readOperand,Full.load,Full.locate,Full.resolve,Full.get,
-      safe.store.status,safe.store.statusLive,Full.numberFree,guard]⟩
+  refine ⟨next,n+1,out,rfl,rfl,?_,by rw [after]; exact tail,by rw [after]; exact model⟩
+  rw [after]
+  simp only [List.length_cons] at length
+  omega
 
-private theorem ret (idx : p.fns[i]? = some f) {d : Nat}
-    (rest : machine.rest x = [⟨.Return (some (.Copy d)),site,sp⟩])
-    (length : n + (machine.rest x).length = len) (read : readAt s (some d))
+private theorem ret (selected : selection p slots = true) (idx : p.fns[i]? = some f)
+    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n) (Calls.boot f i s b input))
+    {arg : Option Schema.Operand} (rest : machine.rest x = [⟨.Return arg,site,sp⟩])
+    (length : n + (machine.rest x).length = len)
     (left : Wrapper.Suffix p f args (machine.rest x) s)
     (fresh : spent machine b (pos i x n) = false) (rs : Machine.Tape obs) :
     localGoal p b (source args len p f) (phase p f i args b input len) (pos i x n)
       (effectAt machine (Machine.engine obs) p f ⟨Calls.boot f i s b input,w,rs⟩
         (pos i x n).live.stack) := by
   obtain ⟨next,found,_⟩ := unroll rest
-  obtain ⟨z,back⟩ := read d rfl
   rw [rest] at length left
-  have valid := Wrapper.finish left back
-  have run : Calls.perform p (Calls.boot f i s b input) (.Return (some (.Copy d))) =
-      .ok {data := Calls.boot f i s b input,result := some (number z .I64)} := by
-    simp only [Calls.perform,Calls.boot,bindOk,mustOk,reqOk,back]
-    exact ⟨f,idx,(),rfl,_,rfl,rfl⟩
-  have enough : ¬ n+1 > b.steps := by have := time found fresh; omega
   simp only [show (pos i x n).live.stack = [.block x] from rfl,effectAt,found]
   change localGoal _ _ _ _ _ (Machine.ordinary _ (Calls.perform _ _ _))
+  rcases returnAction (s := s) (b := b) (input := input) (o := arg) idx with bad | ⟨v,t,read,run⟩
+  · rw [bad]
+    exact fun named => named.1 rfl
+  have valid := Wrapper.finishAny left (keptOnReturn selected idx inv found run fresh) read
   rw [run]
   refine ⟨?_,valid⟩
+  have enough : ¬ n+1 > b.steps := by have := time found fresh; omega
   simpa [pos,Raw.step,Raw.dispatch,found,Raw.fetch,Raw.locking,enough,Raw.plan,Raw.act] using length
 
 theorem checks (selected : selection p slots = true)
     (idx : p.fns[i]? = some f)
     (agree : HostQuestions.Fixed.Agrees p obs)
-    (ok : chain p none code = true)
+    (ok : chain p code = true)
     (initial : ∀ s, Calls.prepare p f args = some s → Wrapper.Suffix p f args code s)
     (limit : Bool) :
     Checks slots p i f code args input obs w b limit code.length (source args code.length) := by
   refine ⟨phase p f i args b input code.length,?_,?_,?_⟩
   · intro s prep
-    refine ⟨machine.start code,0,s,none,rfl,rfl,?_,?_,fun _ eq => by contradiction,?_⟩
+    refine ⟨machine.start code,0,s,rfl,rfl,?_,?_,?_⟩
     all_goals rw [machine.init]
     · exact Nat.zero_add _
     · exact ok
     · exact initial s prep
-  · rintro _ _ _ _ _ ⟨x,n,s,last,rfl,_,length,test,_⟩
+  · rintro _ _ _ _ _ ⟨x,n,s,rfl,_,length,test,_⟩
     change n < code.length
     cases e : machine.rest x with
     | nil => simp [e,chain] at test
     | cons st tail => rw [e,List.length_cons] at length; omega
-  · rintro _ _ _ inv ⟨x,n,s,last,rfl,rfl,length,test,read,left⟩ fresh rs
+  · rintro _ _ _ inv ⟨x,n,s,rfl,rfl,length,test,left⟩ fresh rs
     generalize rest : machine.rest x = pending at test
     unfold chain at test
     split at test
-    · rename_i d _ _ prev
-      have eq := beq_iff_eq.mp test
-      subst_vars
-      exact ret idx rest length read left fresh rs
+    · exact ret selected idx inv rest length left fresh rs
     · obtain ⟨tag,tail⟩ := Bool.and_eq_true_iff.mp test
       exact call selected idx agree inv rest tag length tail left fresh rs
+    · obtain ⟨kind,tail⟩ := Bool.and_eq_true_iff.mp test
+      apply ordinaryStep selected idx inv rest kind left fresh rs
+      intro y t after next
+      refine ⟨y,n+1,t,rfl,rfl,?_,by rw [after]; exact tail,by rw [after]; exact next⟩
+      rw [after]
+      rw [rest,List.length_cons] at length
+      omega
     · contradiction
 
 def questions (p : Schema.Program) (i : Nat) : Option (Block × List Obligation) := do
   guard (selection p [i])
   let f ← p.fns[i]?
   let body ← f.body
-  guard (chain p none body)
+  guard (chain p body)
   guard (Ceiling.scan p 1 0 body)
   guard (Goal.goals p f).isNone
   let rows ← HostQuestions.walk p f none
@@ -210,7 +179,7 @@ theorem allObservations {bs : List UInt8} {rows : List Obligation}
 #print axioms allObservations
 
 def verify (p : Schema.Program) (i : Nat) (layout : WindowRows.Layout) :=
-  (questions p i).any fun pair => pair.2.all (WindowRows.accepts layout)
+  (questions p i).any fun pair => pair.2.all (LocalRules.accepts layout)
 
 def verifyBytes (bs : List UInt8) (i : Nat) (layout : WindowRows.Layout) :=
   (WindowRows.decode bs).any fun p => verify p i layout
@@ -228,7 +197,7 @@ theorem certified {bs : List UInt8} {layout : WindowRows.Layout}
     simp only [WindowRows.decode,Raw.decodeAll,Raw.decodeAt,Raw.packQuickEq]
   rw [dec] at read
   have all : ∀ [m : Meaning], @Wrapper.AllGoals m p rows :=
-    fun {_} g member => WindowRows.valid (List.all_eq_true.mp accepted g member)
+    fun {_} g member => LocalRules.valid (List.all_eq_true.mp accepted g member)
   have recover := gen
   simp only [questions,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
     Option.isNone_iff_eq_none,Option.pure_def,Option.some.injEq,Prod.mk.injEq] at gen

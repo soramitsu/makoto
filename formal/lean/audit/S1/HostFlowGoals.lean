@@ -22,31 +22,9 @@ variable {code : Block} {k : StmtKind} {site : Nat} {sp : Schema.Span}
 /-- Keep the generated suffix, its model and the entry values together.
     The entry variables remain below the fresh name limit. -/
 def Suffix (p : Schema.Program) (f : Func) (args : List Full.Value) (code : Block) (s : Store) :=
-  Goal.Kept f s ∧ ∃ entry n vers σ o ρ ℓ,
+  ∃ entry n vers σ o ρ ℓ,
     HostQuestions.block p f entry none code n vers σ = some o ∧
     Sound p true o.goals ∧ Holds p f ℓ ρ σ s ∧ Base p entry (Goal.inputs args) n ρ n
-
-omit [Meaning] in
-private theorem keptAtStart (first : Calls.prepare p f args = some s) : Goal.Kept f s := by
-  obtain ⟨locals,count,_,live,_,_⟩ := Calls.prepared first
-  intro l exclusiveAt
-  obtain ⟨param,idx,_⟩ := (Option.any_eq_true ..).mp exclusiveAt
-  have lt : l < args.length := by
-    rw [count]
-    exact List.getElem?_eq_some_iff.mp idx |>.choose
-  simp only [Goal.slot,locals,List.getElem?_append_left lt,
-    List.getElem?_eq_getElem lt,Option.getD_some]
-  exact live _ (List.getElem_mem lt)
-
-omit [Meaning] in
-private theorem keptAfter (prev : Goal.Kept f s)
-    (wrote : Written s a.dst a.slot a.old t out) : Goal.Kept f out := by
-  intro l exclusiveAt
-  by_cases status : l = a.dst
-  · simp [Goal.slot,status,wrote.status,wrote.statusLive]
-  by_cases buffer : a.slot = some l
-  · simp [Goal.slot,wrote.buffer l buffer,wrote.bufferLive]
-  simpa only [Goal.slot,wrote.other l status buffer] using prev l exclusiveAt
 
 theorem initialRows
     (made : HostQuestions.walk p f none = some rows) (body : f.body = some code)
@@ -73,7 +51,7 @@ theorem initialRows
     have member : g ∈ one ++ x.goals := List.mem_append_right _ inside
     exact Obligation.good (List.all_eq_true.mp closed g member) (valid g member)
 
-  refine ⟨keptAtStart initial,_,_,_,_,_,_,_,gen,sound,model,Nat.le_refl _,?_⟩
+  refine ⟨_,_,_,_,_,_,_,gen,sound,model,Nat.le_refl _,?_⟩
   intro ρ' agrees l v at'
   obtain ⟨d,_,lt,rfl⟩ := starting beginning (l := l) (a := v) (by rw [at']; rfl)
   rw [← past l _ at']
@@ -82,9 +60,8 @@ theorem initialRows
 theorem nextRows (left : Suffix p f args (⟨k,site,sp⟩::code) s)
     (ready : HostLive.prepare p f s k = some a)
     (agree : a.op ∈ HostQuestions.Fixed.operations → HostQuestions.Fixed.Agrees p obs)
-    (post : HostLive.Post obs a s w out u)
-    (wrote : Written s a.dst a.slot a.old t out) : Suffix p f args code out := by
-  obtain ⟨kept,entry,n,vers,σ,o,ρ,ℓ,gen,sound,model,base⟩ := left
+    (post : HostLive.Post obs a s w out u) : Suffix p f args code out := by
+  obtain ⟨entry,n,vers,σ,o,ρ,ℓ,gen,sound,model,base⟩ := left
   rw [HostQuestions.block] at gen
   simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at gen
   obtain ⟨first,accepted,next⟩ := gen
@@ -92,28 +69,71 @@ theorem nextRows (left : Suffix p f args (⟨k,site,sp⟩::code) s)
   rw [result.next] at next
   simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at next
   obtain ⟨last,generated,rfl⟩ := next
-  refine ⟨keptAfter kept wrote,_,_,_,_,_,_,_,generated,sound.right,result.model,
+  refine ⟨_,_,_,_,_,_,_,generated,sound.right,result.model,
     Nat.le_refl _,?_⟩
   exact fun _ same => base.past _ (result.same.trans (same.less (Nat.le_add_right _ _)))
 
-theorem finish {v : Full.Value} {dst : Nat}
-    (left : Suffix p f args [⟨.Return (some (.Copy dst)),site,sp⟩] out)
-    (read : Full.readOperand out (.Copy dst) = some (v,out)) : Promises p f args out v := by
-  obtain ⟨kept,entry,n,vers,τ,o,ρ,ℓ,generated,good,state,base⟩ := left
+def returned (s : Store) : Option Schema.Operand → Option (Full.Value × Store)
+  | none => some (Full.unit,s)
+  | some a => Full.readOperand s a
+
+theorem finishAny {v : Full.Value} {arg : Option Schema.Operand}
+    (left : Suffix p f args [⟨.Return arg,site,sp⟩] s)
+    (kept : Goal.Kept f out) (read : returned s arg = some (v,out)) :
+    Promises p f args out v := by
+  obtain ⟨entry,n,vers,τ,o,ρ,ℓ,generated,good,state,base⟩ := left
   have past := base.past _ .refl
   rw [HostQuestions.block] at generated
   simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at generated
   obtain ⟨x,step,next⟩ := generated
   rw [HostQuestions.stmt] at step
   split at step <;> try contradiction
-  simp only [HostQuestions.action,Goal.action,Option.bind_eq_bind,Option.bind_eq_some_iff,
-    Option.pure_def,Option.some.injEq] at step
-  obtain ⟨value,known,gs,made,rfl⟩ := step
-  have eq : o = ⟨none,[],gs,0,vers⟩ := (Option.some.inj next).symm
-  subst o
-  obtain ⟨seen,live⟩ := readSees state.sim known .refl read
-  exact promised made good state past (presents state.sim .refl kept past)
-    fun _ eq => by cases eq; exact seesImage seen live
+  cases arg with
+  | none =>
+    simp only [HostQuestions.action,Goal.action,Option.bind_eq_bind,Option.bind_eq_some_iff,
+      Option.pure_def,Option.some.injEq] at step
+    obtain ⟨gs,made,rfl⟩ := step
+    have eq : o = ⟨none,[],gs,0,vers⟩ := (Option.some.inj next).symm
+    subst o
+    cases read
+    exact promised made good state past (presents state.sim .refl kept past) (by simp)
+  | some a =>
+    simp only [HostQuestions.action,Goal.action,Option.bind_eq_bind,Option.bind_eq_some_iff,
+      Option.pure_def,Option.some.injEq] at step
+    obtain ⟨value,known,gs,made,rfl⟩ := step
+    have eq : o = ⟨none,[],gs,0,vers⟩ := (Option.some.inj next).symm
+    subst o
+    rw [returned] at read
+    obtain ⟨seen,live⟩ := readSees state.sim known .refl read
+    exact promised made good state past (presents state.sim (readMoves state.sim read).2 kept past)
+      fun _ eq => by cases eq; exact seesImage seen live
+
+theorem finish {v : Full.Value} {dst : Nat}
+    (left : Suffix p f args [⟨.Return (some (.Copy dst)),site,sp⟩] out)
+    (kept : Goal.Kept f out) (read : Full.readOperand out (.Copy dst) = some (v,out)) :
+    Promises p f args out v := finishAny left kept read
+
+omit [Meaning] in
+private theorem keptAtStart (first : Calls.prepare p f args = some s) : Goal.Kept f s := by
+  obtain ⟨locals,count,_,live,_,_⟩ := Calls.prepared first
+  intro l exclusiveAt
+  obtain ⟨param,idx,_⟩ := (Option.any_eq_true ..).mp exclusiveAt
+  have lt : l < args.length := by
+    rw [count]
+    exact List.getElem?_eq_some_iff.mp idx |>.choose
+  simp only [Goal.slot,locals,List.getElem?_append_left lt,
+    List.getElem?_eq_getElem lt,Option.getD_some]
+  exact live _ (List.getElem_mem lt)
+
+omit [Meaning] in
+private theorem keptAfter (prev : Goal.Kept f s)
+    (wrote : Written s a.dst a.slot a.old t out) : Goal.Kept f out := by
+  intro l exclusiveAt
+  by_cases status : l = a.dst
+  · simp [Goal.slot,status,wrote.status,wrote.statusLive]
+  by_cases buffer : a.slot = some l
+  · simp [Goal.slot,wrote.buffer l buffer,wrote.bufferLive]
+  simpa only [Goal.slot,wrote.other l status buffer] using prev l exclusiveAt
 
 theorem walked
     (made : HostQuestions.walk p f none = some rows) (body : f.body = some h.body)
@@ -126,12 +146,12 @@ theorem walked
     (wrote : Written s a.dst a.slot a.old t out) (sameDst : a.dst = h.dst) :
     Goal.Promises p f args out (number t.status .I64) := by
   have left := initialRows made body valid good pre initial
-  have tail := nextRows left ready agree post wrote
+  have tail := nextRows left ready agree post
   have read : Full.readOperand out (.Copy h.dst) = some (number t.status .I64,out) := by
     rw [← sameDst]
     simp [Full.readOperand,Full.load,Full.locate,Full.resolve,Full.get,wrote.status,
       wrote.statusLive,Full.numberFree,guard]
-  exact finish tail read
+  exact finish tail (keptAfter (keptAtStart initial) wrote) read
 
 /-- Select precisely the unprojected host rule of HostQuestions.goals.
     Check both the shape of the body and the actual generator path. -/
