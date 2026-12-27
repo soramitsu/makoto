@@ -143,6 +143,8 @@ inductive Term where
   | app (i : Nat) (args : Term)
   /-- `Makoto.Seq.subrange`. -/
   | part (a lo hi : Term)
+  /-- Replace a half-open range as in Makoto.V2.list_splice. -/
+  | splice (a lo hi written : Term)
   /-- An arm of a `match` on `s` and the arms after it. The arm is for variant
       `k`, or a wildcard, and `x` stands for the payload in `a`. -/
   | pick (ty : Ty) (k x : Option Nat) (s a rest : Term)
@@ -260,6 +262,9 @@ noncomputable def Term.sem (t : Term) (ρ : Valuation) : Image × Prop :=
   | .payload ty k i a => (chosen (default p (payloadType p ty k i)) k i (a.sem ρ).1,False)
   | .app i xs => (Meaning.value i (xs.sem ρ).1.children,Meaning.truth i (xs.sem ρ).1.children)
   | .part a i j => (.node .list (slice (a.sem ρ).1.children (i.sem ρ).1.num (j.sem ρ).1.num),False)
+  | .splice a i j b =>
+    (.node .list ((a.sem ρ).1.children.take (i.sem ρ).1.num.toNat ++
+      (b.sem ρ).1.children ++ (a.sem ρ).1.children.drop (j.sem ρ).1.num.toNat),False)
   | .pick ty k x s a rest => if k.all (tagged ty (s.sem ρ).1 == ·) then a.sem (ρ.opened p ty x (s.sem ρ).1) else rest.sem ρ
 
 noncomputable def Term.val (t : Term) (ρ : Valuation) : Image := (t.sem p ρ).1
@@ -301,6 +306,9 @@ theorem Term.valApp {i : Nat} : (Term.app i a).val p ρ = Meaning.value i (a.val
 theorem Term.holdsApp {i : Nat} : (Term.app i a).holds p ρ = Meaning.truth i (a.val p ρ).children := rfl
 @[simp] theorem Term.valPart : (Term.part a b c).val p ρ =
     .node .list (slice (a.val p ρ).children (b.val p ρ).num (c.val p ρ).num) := rfl
+@[simp] theorem Term.valSplice {w : Term} : (Term.splice a b c w).val p ρ =
+    .node .list ((a.val p ρ).children.take (b.val p ρ).num.toNat ++ (w.val p ρ).children ++
+      (a.val p ρ).children.drop (c.val p ρ).num.toNat) := rfl
 theorem Term.valPick {j x : Option Nat} : (Term.pick ty j x a b c).val p ρ =
     if j.all (tagged ty (a.val p ρ) == ·) then b.val p (ρ.opened p ty x (a.val p ρ)) else c.val p ρ := by
   unfold Term.val; rw [Term.sem]; split <;> rfl
@@ -337,6 +345,7 @@ def Term.low (n : Nat) : Term → Bool
   | .field _ _ a | .isSome a | .tag _ a | .payload _ _ _ a | .app _ a => a.low n
   | .cons a b | .bin _ a b | .word _ _ _ a b | .get _ a b | .update _ _ a b => a.low n && b.low n
   | .ite a b c | .set _ a b c | .part a b c | .pick _ _ _ a b c => a.low n && b.low n && c.low n
+  | .splice a b c d => a.low n && b.low n && c.low n && d.low n
 
 /-- The free variables. -/
 def Term.free : Term → List Name
@@ -346,6 +355,7 @@ def Term.free : Term → List Name
   | .field _ _ a | .isSome a | .tag _ a | .payload _ _ _ a | .app _ a => a.free
   | .cons a b | .bin _ a b | .word _ _ _ a b | .get _ a b | .update _ _ a b => a.free ++ b.free
   | .ite a b c | .set _ a b c | .part a b c | .pick _ _ _ a b c => a.free ++ b.free ++ c.free
+  | .splice a b c d => a.free ++ b.free ++ c.free ++ d.free
 
 /-- The two valuations agree below `n` and on bound variables. -/
 def Agree (n : Nat) (ρ σ : Valuation) : Prop :=
@@ -397,6 +407,9 @@ theorem Term.stable {t : Term} (old : t.low n = true) (h : Agree n ρ σ) : t.se
     simp only [Term.low,Bool.and_eq_true] at old
     simp only [Term.sem]
     rw [ia old.1.1 h,ib old.1.2 h,ic old.2 h]
+  | splice a b c d ia ib ic id =>
+    simp only [Term.low,Bool.and_eq_true] at old
+    simp only [Term.sem,ia old.1.1.1 h,ib old.1.1.2 h,ic old.1.2 h,id old.2 h]
   | pick ty k x s a rest is ia ir =>
     simp only [Term.low,Bool.and_eq_true] at old
     simp only [Term.sem,is old.1.1 h,ir old.2 h]
@@ -419,6 +432,7 @@ def Term.only (P : Nat → Bool) : Term → Bool
   | .field _ _ a | .isSome a | .tag _ a | .payload _ _ _ a | .app _ a => a.only P
   | .cons a b | .bin _ a b | .word _ _ _ a b | .get _ a b | .update _ _ a b => a.only P && b.only P
   | .ite a b c | .set _ a b c | .part a b c | .pick _ _ _ a b c => a.only P && b.only P && c.only P
+  | .splice a b c d => a.only P && b.only P && c.only P && d.only P
 
 /-- The variable `x` does not occur. -/
 abbrev Term.skips (x : Nat) : Term → Bool := Term.only (· != x)
@@ -452,6 +466,10 @@ theorem Term.steady {P : Nat → Bool} {t : Term} (names : t.only P = true) (fre
     simp only [Term.only,Bool.and_eq_true] at names
     simp only [Term.sem]
     rw [ia names.1.1 free bound,ib names.1.2 free bound,ic names.2 free bound]
+  | splice a b c d ia ib ic id =>
+    simp only [Term.only,Bool.and_eq_true] at names
+    simp only [Term.sem,ia names.1.1.1 free bound,ib names.1.1.2 free bound,
+      ic names.1.2 free bound,id names.2 free bound]
   | pick ty k x s a rest is ia ir =>
     simp only [Term.only,Bool.and_eq_true] at names
     simp only [Term.sem,is names.1.1 free bound,ir names.2 free bound]

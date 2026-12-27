@@ -11,6 +11,7 @@ import Lean.Data.Json
    real_goals.py builds RealGoalsPrinter.lean from the original DataGoalVM
    printer so the archived and fresh comparisons use one normal form. -/
 import RealGoalsPrinter
+import RealGoalsGenerator
 
 open Makoto.S1 Schema Raw Full Goal
 open Lean (Json toJson)
@@ -67,7 +68,7 @@ private def observeEntry (p : Program) (i : Nat) : String :=
 private def body (p : Program) (f : Func) (i : Nat) : Json :=
   -- A call-site proof of the instantiated law is an additional requirement
   -- of this model. Keep its full text separate from Ukehi's obligations.
-  let parts := (goals p f).map fun gs => gs.partition fun g => g.cls == .lemmaLaw
+  let parts := (realQuestions p f).map fun gs => gs.partition fun g => g.cls == .lemmaLaw
   let lines := parts.map fun (_,gs) => realGoalRows p f gs
   let laws := parts.map fun (gs,_) => realGoalRows p f gs
   let proofs := parts.map fun (gs,_) => gs.map (Laws.accepts p)

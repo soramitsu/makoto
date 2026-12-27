@@ -130,7 +130,16 @@ def rust(work, paths, jobs, declarations, *, statements=False):
     return {path.relative_to(tree).as_posix(): sha(path.read_bytes()) for path in inputs}
 
 
-def lean(work, paths, jobs, cache, declarations):
+def host_sources():
+    """Additional semantics used by the direct host comparison."""
+    import gate
+    names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestions",
+             "HostQuestionSound", "HostQuestionChecks")
+    return {**gate.sources(["HostDispatch"]),
+            **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in names}}
+
+
+def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
     tree = work / "lean"
     tree.mkdir()
     version = (ROOT / "formal/lean/lean-toolchain").read_text().strip().removeprefix("leanprover/lean4:v")
@@ -142,14 +151,25 @@ def lean(work, paths, jobs, cache, declarations):
                "\ndef realGoalRows := shown\n"
                "def realExampleTerm (p : Program) (t : Term) := term p [] 100000 [] t\n")
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
-    modules = {"RealGoalsPrinter": printer, "RealGoals": driver}
+    generator = ("import HostQuestionChecks\ndef realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
+                 if host_questions else
+                 "import DataGoalGen\ndef realQuestions := Makoto.S1.Raw.Full.Goal.goals\n")
+    modules = {"RealGoalsPrinter": printer, "RealGoalsGenerator": generator, "RealGoals": driver}
     laws = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8")
             for name in ("DataLemmaLaw", "DataLemmaSum", "DataLemmaDigitsMath", "DataLemmaDigitsCore",
                          "DataLemmaDigits", "DataLawRoutes", "DataWorkspaceModel", "DataExampleGoals",
                          "DataLemmaQuestions", "DataSpecQuestions", "DataExampleTranscript")}
-    sources = data_goal.machine.closure({**data_goal.parents(), **data_goal.sources(), **laws, **modules}, ["RealGoals"])
+    base = {**data_goal.parents(), **data_goal.sources(), **laws}
+    extra = host_sources() if host_questions else {}
+    for name in base.keys() & extra.keys():
+        require(base[name] == extra[name], f"conflicting sources for {name}")
+    sources = data_goal.machine.closure({**base, **extra, **modules}, ["RealGoals"])
     if not cache:
         data_goal.machine.replay(tree, sources, jobs)
+    elif host_questions:
+        prior = {n: text for n, text in sources.items() if n in base}
+        data_goal.machine.load_dependencies(tree, cache, prior)
+        data_goal.machine.replay(tree, {n: text for n, text in sources.items() if n not in prior}, jobs)
     else:
         # Quick development runs may reuse explicitly trusted olean directories.
         # Require the source next to each selected object, even for overlays.
@@ -163,9 +183,23 @@ def lean(work, paths, jobs, cache, declarations):
                     f"missing or stale cached module {name}")
     env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [tree, *cache])), LEAN_NUM_THREADS="1")
     flags = ["-j1", "-s131072", "-M6800", "-DwarningAsError=true"]
-    if cache:
-        subprocess.run(["lean", *flags, "-o", "RealGoalsPrinter.olean", "RealGoalsPrinter.lean"],
-                       cwd=tree, env=env, check=True)
+    if cache and not host_questions:
+        for module in ("RealGoalsPrinter", "RealGoalsGenerator"):
+            subprocess.run(["lean", *flags, "-o", module + ".olean", module + ".lean"],
+                           cwd=tree, env=env, check=True)
+    if host_questions:
+        check = data_goal.machine.scalar.verified.theorem_audit(
+            ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestions",
+             "HostQuestionSound", "HostQuestionChecks"],
+            ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
+             "Makoto.S1.Raw.Full.HostQuestions.windowSound",
+             "Makoto.S1.Raw.Full.HostQuestions.expanded",
+             "Makoto.S1.Raw.Full.HostQuestions.unchanged",
+             "Makoto.S1.Raw.Full.HostQuestions.retains",
+             "Makoto.S1.Raw.Full.HostQuestions.generated",
+             "Makoto.S1.Raw.Full.HostQuestions.supported",
+             "Makoto.S1.Raw.Full.HostQuestions.controls"], ["HostQuestionChecks"])
+        print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")
     extra = ["--declarations"] if declarations else []
     subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)
     return {name: sha(text.encode()) for name, text in sorted(sources.items())}
@@ -345,6 +379,8 @@ def main():
     parser.add_argument("--provider", type=Path, help="directory of Windows provider zips for the same target")
     parser.add_argument("--lean-cache", type=Path, action="append", default=[], help="trusted olean tree, overlay first")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--host-questions", action="store_true",
+                        help="try checked host calls and byte output when ordinary generation refuses a body")
     parser.add_argument("--require-all", action="store_true", help="fail if any body was refused by goals")
     parser.add_argument("--declarations", action="store_true",
                         help="also require every specification, lemma and example transcript to match")
@@ -379,7 +415,7 @@ def main():
     rust_sources = rust(work, list(paths.values()), args.jobs, args.declarations)
     changed = print_controls(work, paths["transfer"]) if args.print_controls else []
     sources = lean(work, [*paths.values(), *changed], args.jobs, [p.resolve() for p in args.lean_cache],
-                   args.declarations)
+                   args.declarations, host_questions=args.host_questions)
     packages, producer = {}, None
     for name, path in paths.items():
         expected = read(path.with_suffix(".ukehi"))
@@ -400,7 +436,8 @@ def main():
     controls = check_controls(changed, packages)
     totals = {key: sum(row[key] for row in packages.values())
               for key in ("bodies", "equal", "matched", "compared", "total", "additional", "recognized")}
-    report = dict(suite=args.suite, declarations=args.declarations, packages=packages,
+    report = dict(suite=args.suite, declarations=args.declarations, host_questions=args.host_questions,
+                  packages=packages,
                   reused_oleans=bool(args.lean_cache), lean=sources,
                   rust=rust_sources, libraries=pins, producer=producer, totals=totals, controls=controls)
     (work / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")

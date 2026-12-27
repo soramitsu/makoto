@@ -1,0 +1,61 @@
+import HostQuestionSound
+
+/-! Exercise all admitted endpoint calculations. Refuse edits to the
+    frame, position of the old buffer, or shape of the writable loan. -/
+namespace Makoto.S1.Raw.Full.HostQuestions
+open Schema Goal
+set_option autoImplicit false
+set_option maxHeartbeats 4000000
+set_option maxRecDepth 4096
+
+private def prior : Term := .var (.free 0 byteSlice)
+private def finalValue : Term := .var (.free 1 byteSlice)
+private def code : Term := .var (.free 2 (.Int .I64))
+private def first : Term := .int 3
+private def last : Term := .int 8
+private def total : Term := .bin .add first last
+private def window (a b : Term) := originalFrame prior finalValue code a b
+private def target (i : Nat) : Calls.Targets := [(i,some ⟨9,[]⟩)]
+private def request (op : HostOp) (args : List Term) (base : List (Option Term))
+    (place : Calls.Targets) (frame : Term) :=
+  expand op 71 3 args base code place [.prop true,frame]
+
+private def expected (a b : Term) : List Var × List Term :=
+  ([⟨3,byteSlice,.window 71⟩],.prop true ::
+    windowTerms prior finalValue code a b (.var (.free 3 byteSlice)))
+
+theorem supported :
+    request .Random [prior,last] [some finalValue] (target 0) (window (.int 0) last) =
+        some (expected (.int 0) last) ∧
+    request .EnvGet [first,prior] [some first,some finalValue] (target 1)
+        (window (.int 0) (.len finalValue)) = some (expected (.int 0) (.len finalValue)) ∧
+    request .ReadAt [code,prior,first,last,.int 0] [some code,some finalValue] (target 1)
+        (window first total) = some (expected first total) ∧
+    request .FileStat [code,prior] [some code,some finalValue] (target 1)
+        (window (.int 0) (.int 64)) = some (expected (.int 0) (.int 64)) := by
+  decide
+
+private def rejected : List (Option (List Var × List Term)) :=
+  let args := [prior,last]
+  let post := [some finalValue]
+  let good := window (.int 0) last
+  let call := request .Random args post (target 0)
+  [call (.prop true),call (window first last),call (window (.int 0) first),
+   call (originalFrame finalValue prior code (.int 0) last),
+   call (originalFrame prior finalValue first (.int 0) last),
+   request .Random [prior] post (target 0) good,
+   request .Random args [none] (target 0) good,
+   request .Random args post (target 1) good,
+   request .Random args post [(0,none)] good,
+   request .Random args post [(0,some ⟨9,[.Index 1]⟩)] good,
+   request .Random args post (target 0 ++ target 0) good,
+   request .Wipe args post (target 0) good,
+   request .BlsSign args post (target 0) good,
+   expand .Random 71 3 args post code (target 0) [.prop true],
+   expand .Random 71 3 args post code (target 0) [.prop true,good,good]]
+
+theorem controls : rejected.length = 15 ∧ rejected.all Option.isNone = true := by decide
+
+#print axioms supported
+#print axioms controls
+end Makoto.S1.Raw.Full.HostQuestions

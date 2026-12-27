@@ -18574,6 +18574,37 @@ include refining service work, actual scheduler correspondence and
 reclamation after notification. This audit leaves ordinary body and
 question coverage unchanged.
 
+#### Windows generation through host calls and byte output
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-window-questions \
+  --cores /tmp/s1-releases/inputs --suite windows-release \
+  --host-questions --print-controls --declarations \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 \
+  -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
+  /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json
+python3 -B "$audit/real_goals.py" --work /tmp/s1-window-archive \
+  --cores /tmp/s1-archive/inputs --suite archive \
+  --host-questions --print-controls --declarations --require-all
+```
+
+[The optional generator](../formal/lean/audit/S1/real_goals.md#generating-questions-for-host-calls)
+preserves the ordinary 54/74 bodies and 648/847 questions by ID and
+extends coverage to **59/74 bodies and 685/847 questions**. The newly
+matched bodies account for 37 questions. Gate and Files now match every
+row. The seven acceptance fixtures plus SHA-2 and pinned library Norito
+still match all 213 bodies and 3,788 questions in both modes.
+
+The host audit checked 803 declarations, four window forms and 15
+refusals. The release probe refused 15 declaration edits and two
+missing caller effects. The three print mutations were detected.
+There are 162 unmatched questions from 15 bodies in Echo, Crypto
+and TLS. Subrange calls, refined and shared state, tasks, deterministic
+windows, whole-call soundness and production correspondence remain
+open. All five rules v2 packages still fail the ordinary static check.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

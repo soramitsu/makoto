@@ -168,7 +168,7 @@ each refused function with its obligation count. It keeps failures of
 the static check in a separate list. The guarded assertion at site 28
 of `echo::parse_port` accounts for the change from 602 to 642 questions.
 Borrowed byte-array constants add six assertions in `main::parses_ports`
-and `echo::port_boundaries`. The new total is 648. The runtime observer
+and `echo::port_boundaries`. The ordinary total is 648. The [host extension](#generating-questions-for-host-calls) brings this to 685. The runtime observer
 checks the 21 arguments in order and the expected parse results for 20
 constants. Ghost assertions are erased during execution. Their comparison
 is a separate check.
@@ -1160,3 +1160,72 @@ enumerated 78,724 schedules from zero, one or two workers and both
 permit values. It checked 2,306 blocked and 5,420 awakened prefixes.
 The longest path took 20 actions including return. A trailing byte
 was refused.
+
+
+## Generating questions for host calls
+
+Use the frozen Windows and pinned archive inputs prepared above.
+With a trusted package build from the same sources, add
+`--lean-cache /tmp/s1-package` to both Python commands. Rebuild
+old caches after changes to the term or binder types.
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-window-questions \
+  --cores /tmp/s1-releases/inputs --suite windows-release \
+  --host-questions --print-controls --declarations \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 \
+  -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
+  /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json
+python3 -B "$audit/real_goals.py" --work /tmp/s1-window-archive \
+  --cores /tmp/s1-archive/inputs --suite archive \
+  --host-questions --print-controls --declarations --require-all
+```
+
+[The extra generator](HostQuestions.lean) first tries the ordinary
+rules. The `retains` theorem preserves every complete list from that
+pass. For refused bodies the second walk checks direct host signatures,
+caller effects and symbolic arguments. Whole mutable byte buffers
+introduce a final referent followed by a fresh window binder, before
+allocating the new versions of the caller's locals. Console byte
+output from a shared whole local preserves the symbolic state. This
+does not account for observable output or flushing.
+
+[The window translator](HostQuestionWindow.lean) checks the rendered
+frame before introducing the witness. It checks both endpoints,
+both outside slices, preservation of the buffer length and the failure
+case. The [splice term](DataGoalTerm.lean) takes a prefix of the
+original bytes, appends the written bytes and restores the suffix.
+[The semantic proof](HostQuestionFacts.lean) checks the quantified byte
+ranges, length, splice and invalid-window implications.
+[The generator proof](HostQuestionSound.lean) derives these four
+facts for the returned expansion given the host facts and the
+correspondence of arguments, buffers and result. The first clause,
+the status range, is carried over from the contract. Proving all
+contract clauses and the complete caller simulation remains open.
+
+| Windows rules v2 package | Bodies matched | Questions matched | Additional questions |
+| --- | ---: | ---: | ---: |
+| Gate | 4/4 | 8/8 | 2 |
+| Files | 3/3 | 16/16 | 11 |
+| Echo | 7/16 | 182/233 | 23 |
+| Crypto | 1/4 | 17/43 | 0 |
+| TLS | 2/5 | 34/119 | 1 |
+| All fifteen releases including the console packages | 59/74 | 685/847 | 37 |
+
+The full comparison preserved every previously matched ID. The new
+bodies are Gate's `draw`, Files' `files` and `main`, Echo's `send_all`
+and TLS's `credential`. Every supported body matches Ukehi's complete
+ordered list. Both modes matched all 213 bodies and 3,788 questions
+from the seven acceptance fixtures, SHA-2 and pinned library Norito.
+The static verdict is independent. All five rules v2 packages still
+fail the ordinary package check.
+
+The theorem audit checked 803 declarations. [The controls](HostQuestionChecks.lean)
+cover four endpoint forms and 15 refusals. The released input probe
+rejected 15 changed declarations and two missing caller effects.
+The transfer checks rejected three print edits. The 15 remaining body
+refusals include subrange arguments, task and shared state, refined
+records, and deterministic provider windows. They account for 51
+Echo, 26 Crypto and 85 TLS questions.
