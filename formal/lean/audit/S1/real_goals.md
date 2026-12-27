@@ -2656,3 +2656,27 @@ storage invariant for a vector created by the program. It follows the
 empty value through its move into a mutable local and the first fallible
 reservation. This removes the storage premise for this sequence. The
 premise remains for arbitrary external vectors.
+
+## Shared allocation and the last alias
+
+[The table invariant](SharedHeapTable.lean) associates each shared
+cell with its payload and the local slots that hold its handles.
+These slots are distinct and vacant in the ordinary store. Count the
+cell and its payload owners once, independently of how many aliases
+exist. [The clone and release rules](SharedHeapAlias.lean) preserve
+this accounting through any release order. The last release retires
+the cell and then the payload owners.
+
+[The decoded example](SharedHeapCertified.lean) takes a boxed signed
+64-bit integer. Allocation refusal retires the moved owner. A grant
+enters the optional branch, clones the handle, moves it into another
+local and drops both handles. In either case the cursor advances
+once. The proof checks the instructions in the supplied bytes and
+the ordinary return and finish checks. It applies to every in-range
+integer and any distinct owner and nonempty fresh stock.
+[Entry preparation](SharedHeapPrepared.lean) connects the initial
+store to the argument checker.
+
+This separate table covers one frame. General shared projections,
+transfer between frames and concurrent ownership still need a proof
+in the combined machine.

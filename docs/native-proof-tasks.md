@@ -19574,6 +19574,21 @@ External vectors still need a capacity and storage invariant. Arbitrary
 bodies, general task progress and correspondence with the production
 rules remain open.
 
+#### Shared allocation and the last alias
+
+```sh
+python3 -B "$audit/shared_heap.py" --jobs 3 --work /tmp/s1-shared-heap \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-stack
+```
+
+[The shared ownership audit](../formal/lean/audit/S1/real_goals.md#shared-allocation-and-the-last-alias)
+checked 1,125 theorem declarations. [The example](../formal/lean/audit/S1/SharedHeap.mkt)
+ran both outcomes at five integers including both endpoints. The probe
+checked reverse drop order, an empty stock and refusal. It rejected
+15 edits and a trailing byte. The allocation and clone proof tracks
+shared slots separately in a single frame. General cross-frame and
+concurrent transfers remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
