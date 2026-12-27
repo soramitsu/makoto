@@ -8,7 +8,7 @@ open Schema Raw Full Goal Machine.VC
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
-variable [Meaning] {p : Schema.Program} {f : Func} {args : List Full.Value}
+variable [Meaning] {allow : Policy} {p : Schema.Program} {f : Func} {args : List Full.Value}
   {spine : Raw.Spine Window} {x : Window} {s : Store} {code : Block}
   {low high n : Nat}
 
@@ -17,9 +17,9 @@ def Resumes (p : Schema.Program) (f : Func) (args : List Full.Value) :
   | .block x :: rest,t => Wrapper.Pending p f args (machine.rest x) t (Resumes p f args rest)
   | _,_ => False
 
-def checkedStack (p : Schema.Program) : Raw.Spine Window → Prop
+def checkedStack (p : Schema.Program) (allow : Policy) : Raw.Spine Window → Prop
   | [] => True
-  | .block y :: stack => chain p (machine.rest y) = true ∧ checkedStack p stack
+  | .block y :: stack => chain p allow (machine.rest y) = true ∧ checkedStack p allow stack
   | _ => False
 
 theorem needed (left : Resumes p f args spine s) : 0 < pendingTicks max spine := by
@@ -65,10 +65,10 @@ theorem hostTail {k : StmtKind} {site : Nat} {sp : Schema.Span} {a : Site}
 theorem popped {i : Nat} {b : Raw.Budget} {obs : Machine.Obs} {w : Effects.World}
     {m : Calls.State} {Q : Machine.Goal Window} {I : Continue Window}
     (empty : machine.rest x = []) (rs : Machine.Tape obs)
-    (left : Resumes p f args spine s) (stack : checkedStack p spine)
+    (left : Resumes p f args spine s) (stack : checkedStack p allow spine)
     (bound : Timing low high n (machine.rest x) spine)
     (next : ∀ y tail, Timing low high n (machine.rest y) tail →
-      chain p (machine.rest y) = true → checkedStack p tail →
+      chain p allow (machine.rest y) = true → checkedStack p allow tail →
       Wrapper.Pending p f args (machine.rest y) s (Resumes p f args tail) →
       I (pos i y n tail) m w) :
     localGoal p b Q I (pos i x n spine)

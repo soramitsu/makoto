@@ -19190,6 +19190,17 @@ refusals. Local calls to `parse_port` still need an execution proof.
 The selection count is unchanged. General loops, tasks and allocation
 remain open.
 
+#### Windows Echo shared input and caller restoration
+
+After the Windows host comparison run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-direct --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [direct call rules](../formal/lean/audit/S1/real_goals.md#borrowing-a-range-for-an-ordinary-callee)
+cover an ordinary callee using one borrowed subrange. The audit checked
+2,419 declarations. Echo slots 8 and 9 ran 36 cases with simulated host
+replies, giving 72 returns, 94 expected limits and six invalid reply
+refusals. The measured step counts do not bound arbitrary runs. Applying
+these rules to the generated caller and parser questions, total time
+and wider call shapes are separate requirements.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -8,19 +8,23 @@ open Schema Raw Full Goal
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
+abbrev Policy := Nat → List Arg → Bool
+
+def closed : Policy := fun _ _ => false
+
 mutual
-def chain (p : Schema.Program) : Block → Bool
+def chain (p : Schema.Program) (allow : Policy) : Block → Bool
   | [] => true
   | [⟨.Return _,_,_⟩] => true
-  | ⟨.If c yes no,_,_⟩::rest => stays c && chain p yes && chain p no && chain p rest
-  | ⟨.Switch _ cases,_,_⟩::rest => chainCases p cases && chain p rest
+  | ⟨.If c yes no,_,_⟩::rest => stays c && chain p allow yes && chain p allow no && chain p allow rest
+  | ⟨.Switch _ cases,_,_⟩::rest => chainCases p allow cases && chain p allow rest
   | ⟨.Call (some d) (.Fn j) xs [],_,_⟩::rest =>
-    Machine.marked p (.Call (some d) (.Fn j) xs []) && chain p rest
-  | ⟨k,_,_⟩::rest => localOp k && chain p rest
+    (Machine.marked p (.Call (some d) (.Fn j) xs []) || allow j xs) && chain p allow rest
+  | ⟨k,_,_⟩::rest => localOp k && chain p allow rest
 
-def chainCases (p : Schema.Program) : List SwitchArm → Bool
+def chainCases (p : Schema.Program) (allow : Policy) : List SwitchArm → Bool
   | [] => true
-  | ⟨_,code⟩::cs => chain p code && chainCases p cs
+  | ⟨_,code⟩::cs => chain p allow code && chainCases p allow cs
 end
 
 def combine (join : Nat → Nat → Nat) : List Nat → Nat

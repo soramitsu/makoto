@@ -2032,3 +2032,23 @@ the actual terms at their assigned versions. [Removing any necessary
 hypothesis](HostGuardProbe.lean) makes the corresponding check fail.
 This establishes the seven rows independently of execution of the
 call to the local parser.
+
+## Borrowing a range for an ordinary callee
+
+The Windows host static audit now separates [ordinary direct calls](HostBorrow.lean)
+from marked operations. The closed sequence checker still refuses them.
+A [single step](HostFlowSequence.lean) can expose the exact callee, saved
+continuation, loan and pending symbolic questions. The [call rule](HostLoanJoin.lean)
+computes the callee's precondition from the checked slice and uses its
+postcondition when control returns.
+
+The [leaf proof](HostLeafLogic.lean) runs the ordinary logic in the
+active frame. [Entry](HostDirectStep.lean) suspends the caller with
+one immutable slice. [Child steps](HostLeafRun.lean) preserve the world
+and restore the caller's frame on return.
+
+[The execution probe](HostLoanProbe.lean) runs the two released Echo
+environment readers using simulated replies. It checks the requested
+names, initial output, borrowed parser input, optional result, read count
+and fallback values. Tests include successful parses, rejected strings,
+early defaults, one-short steps, fuel, depth and invalid host replies.

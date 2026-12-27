@@ -4,7 +4,7 @@ namespace Makoto.S1.HostLive.StaticFlow.Sequence
 open Schema Raw Full
 set_option autoImplicit false
 
-variable {p : Schema.Program} {cases : List SwitchArm} {arm : SwitchArm}
+variable {allow : Policy} {p : Schema.Program} {cases : List SwitchArm} {arm : SwitchArm}
   {low high n : Nat} {site : Nat} {sp : Schema.Span} {xs : Block}
   {spine : Raw.Spine Window}
 
@@ -33,8 +33,8 @@ theorem inCases {join : Nat → Nat → Nat} {d : Nat} (here : arm ∈ cases) :
     · exact Or.inl rfl
     · exact Or.inr (ih h)
 
-theorem checkedCase (here : arm ∈ cases) (ok : chainCases p cases = true) :
-    chain p arm.body = true := by
+theorem checkedCase (here : arm ∈ cases) (ok : chainCases p allow cases = true) :
+    chain p allow arm.body = true := by
   induction cases with
   | nil => contradiction
   | cons a tail ih =>
