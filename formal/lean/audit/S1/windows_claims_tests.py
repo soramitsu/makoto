@@ -1,4 +1,4 @@
-"""The supplemental claim audit must cover the exact complement of the comparison."""
+"""Track the generator and direct proofs independently, including their overlap."""
 import unittest
 
 import windows_claims as claims
@@ -14,6 +14,13 @@ class Accounting(unittest.TestCase):
         self.assertEqual([x["direct"] for x in items], [True, False, True])
         self.assertEqual([x["general"] for x in items], [True, True, False])
         self.assertEqual([x["goal"] for x in items], [x["goal"] for x in self.rows])
+
+    def test_matched_question_still_needs_a_direct_proof(self):
+        with self.assertRaisesRegex(ValueError, "missing direct proof"):
+            claims.account(self.rows, self.compared, ["read", "example"], complete=True)
+        rows = claims.account(self.rows, self.compared, ["read", "call", "example"], complete=True)
+        self.assertTrue(all(row["direct"] for row in rows))
+        self.assertEqual([row["general"] for row in rows], [True, True, False])
 
     def test_missing_or_replaced(self):
         for ids in ([], ["example"], ["write"], ["read", "write"]):

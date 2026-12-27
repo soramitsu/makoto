@@ -1,4 +1,4 @@
-"""Account for each rules v2 question outside the general Windows comparison.
+"""Prove every released Windows rules v2 question and record generator coverage.
 
 This is a supplemental direct proof audit. It never turns a generator refusal
 into a match, changes the general checker's verdict, or promotes a package.
@@ -15,9 +15,10 @@ import gate
 import real_goals as real
 import released_claims as released
 import tls_released
+import windows_values
 
 
-def account(rows, compared, proofs):
+def account(rows, compared, proofs, *, complete=False):
     """Join by obligation ID within the package. Counts alone can hide a missing proof."""
     order = [r["id"] for r in rows]
     matched = compared["matched_ids"] + compared["declaration_ids"]
@@ -25,6 +26,8 @@ def account(rows, compared, proofs):
         real.require(len(observed) == len(set(observed)), "repeated obligation")
     real.require(set(matched) | set(proofs) == set(order), "missing or extraneous obligation")
     direct = set(proofs)
+    if complete:
+        real.require(direct == set(order), "missing direct proof")
     general = set(matched)
     return [{"id": r["id"], "goal": r["goal"], "general": r["id"] in general,
              "direct": r["id"] in direct} for r in rows]
@@ -65,8 +68,10 @@ def audit(args):
         else:
             real.require(name == "tls", "unhandled service")
             ids = tls_released.check(run)
+        if name in ("gate", "echo"):
+            ids += windows_values.check(run, name, ids)
         real.require(data == released.packet(run, name), "changed release packet")
-        rows = account(observed["goals"], comparison, ids)
+        rows = account(observed["goals"], comparison, ids, complete=True)
         missing = sum(not r["general"] for r in rows)
         total += len(rows)
         gaps += missing
@@ -77,7 +82,7 @@ def audit(args):
     output = dict(compiler=compiler, packages=inventory)
     (args.work / "coverage.json").write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
     print(f"General comparison {total-gaps}/{total}. Direct proofs {direct}/{total}, "
-          f"including all {gaps} missing questions.")
+          f"covering {gaps} generator omissions.")
 
 
 def main():

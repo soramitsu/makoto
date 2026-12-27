@@ -409,7 +409,7 @@ The identity checks do not replay the native witnesses. General generation,
 execution of arbitrary programs, provider behavior and the S1 implication
 still require proofs.
 
-## Direct coverage of the remaining Windows questions
+## Direct proofs of every Windows rules v2 question
 
 Run the [combined audit](windows_claims.py) with the output of
 `real_goals.py --suite windows-release --declarations`. It requires the
@@ -429,19 +429,29 @@ python3 -B "$audit/windows_claims_tests.py"
 
 | Program | Questions | General matches | Direct proofs | Direct only |
 | --- | ---: | ---: | ---: | ---: |
-| gate | 8 | 6 | 2 | 2 |
+| gate | 8 | 6 | 8 | 2 |
 | files | 16 | 5 | 16 | 11 |
-| echo | 233 | 159 | 74 | 74 |
+| echo | 233 | 159 | 233 | 74 |
 | crypto | 43 | 17 | 43 | 26 |
 | tls | 119 | 33 | 119 | 86 |
-| Total | 419 | 220 | 254 | 199 |
+| Total | 419 | 220 | 419 | 199 |
 
-The general column compares generated terms. The direct column proves
-original propositions using the published context. A question can be in
-both columns. The audit records both flags for each ID and goal digest in
+The general column shows the ordinary comparison. Using the
+[host extension](#generating-questions-for-host-calls) instead gives
+419 matches and zero direct-only questions on the same inputs. The
+direct column proves the original propositions in the published
+context. Each question must have a direct proof in either run. The audit records both flags for each ID and goal digest in
 `coverage.json`, along with every refused body, including those with no
 questions. Duplicate, missing and additional IDs fail the check.
-The runs refused 7 gate, 25 file, 86 Echo, 49 crypto and 125 TLS changes.
+The runs refused 19 Gate, 25 Files, 251 Echo, 49 Crypto and 125 TLS changes.
+
+[The value proofs](windows_values.py) cover six Gate statements and
+159 Echo statements, including 40 Echo package examples. For each
+of the 20 distinct literal inputs, the proof checks the option result
+against the declared digit, length and decimal conditions. The buffer
+shift uses a [single-cell update rule](EchoValues.lean) and the
+preserved suffix. The line scanner uses the branch conditions and
+the prefix without a newline.
 
 Alongside the gate, file and counter proofs, [Echo guards](EchoGuards.lean)
 justify the digit window and slice used in the send and receive paths.

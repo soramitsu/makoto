@@ -18709,6 +18709,31 @@ changed transfers. Equality of the ordered questions leaves their
 validity and the general execution theorem open. All five rules v2
 packages still fail the ordinary static check.
 
+#### Direct proofs of all Windows rules v2 release statements
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/windows_claims.py" --work /tmp/s1-complete-claims \
+  --inputs /tmp/s1-task/inputs --checked /tmp/s1-package \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/windows_claims_tests.py"
+```
+
+[The combined audit](../formal/lean/audit/S1/windows_claims.py) proves
+**419/419 original questions** from the reviewed x86-64 Windows releases.
+Gate has 8, Files 16, Echo 233, Crypto 43 and TLS 119. The added proofs
+cover 165 statements, including 40 Echo examples, the decimal recurrence,
+the overlapping shift and the line scanner. Each ordered ID and goal hash
+agrees with the earlier 254-proof inventory. The modules passed
+`leanchecker` and the theorem dependency audit. The controls rejected
+469 edits across the five packages.
+
+The comparison and the proof inventories are checked independently.
+A missing direct proof fails even when the comparison matched the row.
+These are proofs of the released propositions in their declared contexts.
+Connecting all contracts and control paths to general Core execution,
+validator acceptance and production witness replay remains open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
