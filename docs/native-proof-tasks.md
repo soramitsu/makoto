@@ -18306,6 +18306,24 @@ the first accepted byte and preserves the unused stream. Repeated
 host errors preclude a uniform bound. Verification of all declarations
 in one package and general host rule generation remain open.
 
+#### One decoded Gate program for the host and scalar proofs
+
+```sh
+python3 -B formal/lean/audit/S1/gate_bundle.py --work /tmp/s1-gate-bundle \
+  --entry /tmp/s1-gate-entry/proof --checked /tmp/s1-package \
+  --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B formal/lean/audit/S1/gate_bundle_tests.py
+```
+
+The [combined replay](../formal/lean/audit/S1/real_goals.md#combining-gate-execution-and-contract-examples)
+checked 34 theorem declarations, four Gate bodies under their respective
+rules and two contract examples. Two false goals and ten altered inputs
+were rejected. The scalar route alone covered 3/74 Windows bodies
+and 2/213 archived bodies. The latter have no questions. The ordinary
+generator and package verdicts are unchanged. General host generation,
+arbitrary caller frames and the production correspondence are still open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

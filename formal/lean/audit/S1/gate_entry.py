@@ -9,10 +9,12 @@ import data_package
 import host_parent
 import real_goals as real
 
-MODULES = """GateEntryShape GateEntryState GateEntryOps GateEntrySteps GateEntryRun GateEntryTop GateEntrySafe GateEntryInner GateEntryReply GateEntryLoop GateEntryEvery GateEntryLimit GateEntryResult""".split()
+MODULES = """GateEntryShape GateEntryState GateEntryOps GateEntrySteps
+GateEntryRun GateEntryTop GateEntrySafe GateEntryInner GateEntryReply GateEntryLoop
+GateEntryEvery GateEntryLimit GateEntryResult""".split()
 
 
-def replay(tree, parent, host, checked):
+def sources():
     sources = data_package.sources()
     modules = {name: (real.HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
     sources.update(modules)
@@ -28,8 +30,13 @@ def replay(tree, parent, host, checked):
         todo.extend(cert.machine.scalar.imports(sources[name]))
     real.require(modules.keys() <= used, "detached entry module")
     real.require(set(host_parent.MODULES) <= used, "missing call composition")
-    prior = {name: sources[name] for name in used if name not in modules}
-    cert.machine.load_dependencies(tree, [parent.resolve(), host.resolve(), checked.resolve()], prior)
+    return {name: sources[name] for name in used}
+
+
+def replay(tree, parent, host, checked):
+    used = sources()
+    modules = {name: used.pop(name) for name in MODULES}
+    cert.machine.load_dependencies(tree, [parent.resolve(), host.resolve(), checked.resolve()], used)
     cert.machine.replay(tree, modules, 2)
     print(*cert.machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
 

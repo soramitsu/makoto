@@ -680,3 +680,36 @@ branches, call destination or bytes. Six more waiting prefixes hit
 the resource limit. At six different retry counts, execution succeeded
 with exactly the observed tick and fuel budgets, then hit the limit
 when either budget was reduced by one.
+
+## Combining Gate execution and contract examples
+
+```sh
+python3 -B formal/lean/audit/S1/gate_bundle.py --work /tmp/s1-gate-bundle \
+  --entry /tmp/s1-gate-entry/proof --checked /tmp/s1-package \
+  --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B formal/lean/audit/S1/gate_bundle_tests.py
+```
+
+[GateBundle](GateBundle.lean) binds the entry and draw results to
+the same canonical bytes as every other executable body and all
+examples. Draw has a return witness for each admitted returning
+prefix. The entry has the stronger result for every host stream.
+For the two remaining bodies [DataScalarReplay](DataScalarReplay.lean)
+regenerates the ordinary questions. It proves closed scalar claims
+and Boolean equivalences when the exact comparison is present in
+the hypotheses. The existing single-frame theorems then give safety
+and termination for admissible inputs satisfying the preconditions.
+The example checker reads both signs from Core. It requires the
+positive outcome to satisfy the contract and the negative one to
+violate it.
+
+This replay audited 34 theorem declarations. The probe checked
+two false goals separately and rejected ten altered inputs. The
+corpus visitor compared every accepted row with the original ordered
+Ukehi identifiers and text. The scalar rule checked three of 74
+Windows bodies with three questions, including Files' byte predicate.
+It checked two of 213 archived bodies, both with empty question
+lists. The report distinguishes empty successes from refusals.
+These figures measure a separate restricted rule. Gate still needs
+a general host rule in the ordinary package generator.
