@@ -39,7 +39,7 @@ whole-program static progress or an obligation-generation proof.
 Host responses are assumed to complete under their contracts. The world
 records host charges only. Allocation uses the logical oracle and does
 not model physical allocation costs, addresses, shared heaps, scheduler
-interleavings or vector growth.
+interleavings. The following extension handles vector reservations.
 
 ## Reproduce
 
@@ -62,7 +62,8 @@ The [driver](host_box.py) reconstructs a disposable source package from
 This fixture generates zero native obligations. The driver compares
 adjacent source files with the current imported sources before reusing
 proof objects. On the measured run it matched 97 dependencies, rebuilt
-and replayed four modules and audited 150 theorem declarations.
+and replayed the four original modules and four vector modules, and
+audited 275 theorem declarations.
 
 The [executable tape](HostBoxTrial.lean) supplies either 41 or −1 for the
 time call and a distinct response for the next request. The callee tries
@@ -74,3 +75,31 @@ value, retired identities, remaining names, oracle cursor, next host
 response, host history, restored stack depth and tick count. Nine
 refusals covered missing effects, depth, step and fuel exhaustion, bad
 arguments and malformed bytes.
+
+## Reservation across a mutable loan
+
+The same command compiles [a vector fixture](HostReserve.mkt), which
+has one native obligation. The caller reserves space, asks for a clock
+value, tries to box it, appends the resulting option and passes the
+vector to a callee by exclusive reference. [Preparation](HostReserve.lean)
+checks a writable whole vector and the active function's allocation
+permission. It recognizes the 64-bit strides for unit, booleans,
+integers, boxes, optional boxes and nested vectors. Other layouts and
+projected vector loans are outside this rule.
+
+[The local rule](HostReserveStep.lean) agrees with the allocation
+oracle. Spare capacity and a request above the element limit consume
+no draw. An attempt in range consumes one draw. A successful increase
+takes a fresh storage identity and retires the old one if present.
+The elements keep their own identities. [The engine](HostReserveEngine.lean)
+composes this step with ordinary calls, boxes and host replies.
+[The entry theorem](HostReserveRun.lean) recovers control and owner
+conservation for every successful execution from decoded bytes.
+This leaves static progress and general layout correspondence open.
+
+[The observer](HostReserveCases.lean) exercised 40 nested calls, ten
+direct exclusive loans, a canonical byte entry and eight refusals.
+Requests of 0, 1, 2, 7 and the maximum unsigned 64-bit value exercise
+spare capacity, doubling, a larger exact request and size refusal. It
+checks the oracle cursor, fresh stock, retired storage, nested owners,
+clock tape, effects, restored stack and ticks.

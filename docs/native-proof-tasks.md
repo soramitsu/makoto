@@ -18231,6 +18231,21 @@ the original function table and consumes all nine statements after the
 constructor and binding. The service lock wrapper, arbitrary callback
 generation and unrestricted package proof remain open.
 
+#### Vector reservation through an exclusive parameter
+
+```sh
+python3 -B formal/lean/audit/S1/host_box.py --work /tmp/s1-reserve \
+  --checked /tmp/s1-package --host /tmp/s1-host-machine/proof \
+  --compiler "$PWD/target/release/makotoc"
+```
+
+The [extended allocation audit](../formal/lean/audit/S1/host_box.md#reservation-across-a-mutable-loan)
+checked 275 theorem declarations and matched 97 dependency sources. In
+addition to eight mixed box results and nine refusals, it ran 40 nested
+vector calls, ten direct exclusive loans, one byte entry and eight
+refusals. Other layouts, projected vector loans, general static progress
+and allocation of shared objects remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

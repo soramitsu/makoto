@@ -1,4 +1,4 @@
-"""Replay the mixed host, call and fallible box engine on a compiled fixture."""
+"""Replay the mixed host, call and fallible box and vector engine on a compiled fixture."""
 import argparse
 from pathlib import Path
 import shutil
@@ -8,11 +8,14 @@ import data_call
 import data_package
 
 HERE = Path(__file__).resolve().parent
-MODULES = ("HostBoxEngine", "HostBoxRun", "HostBoxEntry", "HostBoxTrial")
-OBSERVER = "HostBoxCases.lean"
-EXPECTED = ["8 mixed runs and 9 rejection controls passed"]
+MODULES = ("HostBoxEngine", "HostBoxRun", "HostBoxEntry", "HostBoxTrial",
+           "HostReserve", "HostReserveStep", "HostReserveEngine", "HostReserveRun")
+FIXTURES = {
+    "HostBox": ("boxmixed", "8 mixed runs and 9 rejection controls passed"),
+    "HostReserve": ("mixedreserve", "40 nested and 10 exclusive vector runs, byte entry and 8 refusals passed"),
+}
 MANIFEST = """[package]
-name = "boxmixed"
+name = "{name}"
 version = "0.1.0"
 edition = "2027"
 
@@ -26,18 +29,18 @@ time = true
 """
 
 
-def sample(work, compiler):
-    folder = work / "sample"
+def sample(work, compiler, module, name):
+    folder = work / name
     (folder / "src").mkdir(parents=True)
-    source = (HERE / "HostBox.mkt").read_bytes()
+    source = (HERE / (module + ".mkt")).read_bytes()
     destination = folder / "src/main.mkt"
     destination.write_bytes(source)
-    (folder / "Kamotsu.toml").write_text(MANIFEST, encoding="utf-8", newline="\n")
+    (folder / "Kamotsu.toml").write_text(MANIFEST.format(name=name), encoding="utf-8", newline="\n")
     raw = subprocess.run([compiler, "emit-core", folder], cwd=work, check=True,
                          stdout=subprocess.PIPE).stdout
     if destination.read_bytes() != source:
         raise ValueError("sample changed during compilation")
-    path = work / "mixed.json"
+    path = work / (name + ".json")
     path.write_bytes(raw.removesuffix(b"\r\n").removesuffix(b"\n"))
     return path
 
@@ -70,7 +73,7 @@ def main():
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir()
-    core = sample(work, args.compiler.resolve(strict=True))
+    compiler = args.compiler.resolve(strict=True)
     machine = data_package.cert.machine
     tree = work / "proof"
     tree.mkdir()
@@ -78,11 +81,14 @@ def main():
     modules = {name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in MODULES}
     machine.replay(tree, modules, 1)
     print(*machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
-    shutil.copyfile(HERE / OBSERVER, tree / OBSERVER)
-    observed = machine.execute(tree, ["--run", OBSERVER, str(core)])
-    if observed != EXPECTED:
-        raise ValueError(f"unexpected mixed observer result {observed!r}")
-    print(*observed, sep="\n")
+    for module, (name, expected) in FIXTURES.items():
+        core = sample(work, compiler, module, name)
+        observer = module + "Cases.lean"
+        shutil.copyfile(HERE / observer, tree / observer)
+        observed = machine.execute(tree, ["--run", observer, str(core)])
+        if observed != [expected]:
+            raise ValueError(f"unexpected {observer} result {observed!r}")
+        print(*observed, sep="\n")
 
 
 if __name__ == "__main__":
