@@ -19435,6 +19435,37 @@ byte. The loop check refused 18 individual edits and three bad layouts.
 Reaching these calls from the actual worker and carrying the results
 to the lock and scheduler remain open.
 
+#### Windows Echo worker boundaries and counter schedules
+
+Use the same program, network and boundary proof directories as above.
+
+```sh
+python3 -B "$audit/echo_service.py" --jobs 3 --work /tmp/s1-echo-service \
+  --boundaries /tmp/s1-echo-boundaries --network /tmp/s1-echo-network \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+python3 -B "$audit/echo_interleave.py" --jobs 3 --work /tmp/s1-echo-interleave \
+  --service /tmp/s1-echo-service --boundaries /tmp/s1-echo-boundaries --network /tmp/s1-echo-network \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The service proof](../formal/lean/audit/S1/real_goals.md#echo-receive-close-and-interleaved-counters)
+audited 1,043 theorem declarations. It exercised 15 receive paths
+(six positive, nine nonpositive) and 54 close paths including both
+notification arms, with 14 closing refusals. Echo slot 18 returned
+at depth two in 94 steps and 106 fuel. The probe checked all eight
+claims at 11 resumed frames, two executions and five limits, and
+rejected six source and five trace edits.
+
+The counter schedule audit checked 51 theorem declarations.
+The original callback gave the same totals for six order-preserving
+merges. Two reordered acknowledgments lost credit and three short
+budgets failed. The proof permits unrelated task actions between
+updates of the same mutex. It assumes the lock requests correspond
+to the merged record streams. Full worker execution, scheduler
+correspondence and arbitrary Core remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

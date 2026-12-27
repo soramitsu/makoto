@@ -2456,3 +2456,42 @@ neither delivery by a remote peer nor the execution of every caller
 instruction. The per-call time bounds are independent of the limit on
 receive rounds. The lock, actual worker frames and scheduler still need
 to be connected to these calls.
+
+## Echo receive, close and interleaved counters
+
+[The service check](EchoWorkerService.lean) identifies the worker at
+slot 7 across the receiver, the loop and the closing code. It equates
+the listener and worker completion tables. The [receiver](EchoReceiveCode.lean)
+uses the original arithmetic and host instructions at sites 10 through
+19. At a ready worker frame, the nonpositive branch leaves the live
+prefix alone. The [positive branch](EchoWorkerDispatch.lean) supplies
+the exact next reply stream and window to the call projection.
+
+[The closing proof](EchoCloseRun.lean) starts with a typed store at
+site 50. It handles every admitted close result and both notification
+branches, including release of the two shared handles. With an active
+worker in the completion model, the zero-parent branch still records
+completion. The notifying branch makes the wake transition.
+
+[The counter test](EchoStatsTestRun.lean) executes the constructor and
+four real record updates. It extracts the eleven resumed caller frames
+and checks the eight generated claims there. [Local trace replay](HostLocalReplayEntry.lean)
+transports that execution to arbitrary input, world and reply stream.
+
+### What the ordering condition establishes
+
+A message split across receives can produce an update with more bytes
+acknowledged than received. [The prefix proof](EchoWorkerOrder.lean)
+tracks previously received bytes that are still available. Every merge
+that preserves each worker's order respects that bound at every prefix.
+Starting at zero, [the original callback](EchoWorkerTally.lean) therefore
+returns the global sums with each capped at the largest unsigned 64-bit
+value. [The two totals](EchoWorkerPublish.lean) are independent of how
+two such streams are merged.
+
+[The mixed trace proof](EchoWorkerMixed.lean) permits unrelated task
+steps between updates. It derives preservation for operations on other
+cells and for allocation at a distinct id. Each recorded update must
+match the capture and dispatch of the actual lock action. Matching all
+source runs to those ordered records remains open, as does reaching the
+receiver, lock and close without the respective store premises.
