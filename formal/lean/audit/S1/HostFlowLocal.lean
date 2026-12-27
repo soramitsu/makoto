@@ -1,4 +1,5 @@
 import HostFlowOrdinary
+import HostPendingHead
 
 /-! Apply the data semantics to local, nonbranching instructions inside
     a host body. Flow progress supplies the typed store. Symbolic claims
@@ -13,37 +14,22 @@ variable [Meaning] {p : Schema.Program} {f : Func} {args : List Full.Value} {spi
   {i n : Nat} {x : Window} {s : Store} {b : Raw.Budget}
   {w : Effects.World} {obs : Machine.Obs} {input : Calls.Oracle}
   {k : StmtKind} {site : Nat} {sp : Schema.Span} {slots : List Nat}
-  {code : Block}
+  {code : Block} {R : Store → Prop}
 
 theorem ordinaryStep (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n spine) (Calls.boot f i s b input))
     (rest : machine.rest x = ⟨k,site,sp⟩::code) (kind : localOp k = true)
-    (left : Wrapper.Suffix p f args (machine.rest x) s)
+    (left : Wrapper.Pending p f args (machine.rest x) s R)
     (fresh : spent machine b (pos i x n spine) = false) (rs : Machine.Tape obs)
     {Q : Machine.Goal Window} {I : Continue Window}
-    (resume : ∀ y t, machine.rest y = code → Wrapper.Suffix p f args code t →
+    (resume : ∀ y t, machine.rest y = code → Wrapper.Pending p f args code t R →
       I (pos i y (n+1) spine) (Calls.boot f i t b input) w) :
     localGoal p b Q I (pos i x n spine)
       (effectAt machine (Machine.engine obs) p f ⟨Calls.boot f i s b input,w,rs⟩
         (pos i x n spine).live.stack) := by
   obtain ⟨y,found,after⟩ := unroll rest
   rw [rest] at left
-  obtain ⟨entry,m,vers,σ,o,ρ,ℓ,gen,sound,model,base⟩ := left
-  rw [HostQuestions.block] at gen
-  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at gen
-  obtain ⟨a,step,tail⟩ := gen
-  have first : Sound p true a.goals := by
-    cases next : a.next with
-    | none =>
-      rw [next] at tail
-      simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at tail
-      obtain ⟨_,_,rfl⟩ := tail
-      exact sound
-    | some τ =>
-      rw [next] at tail
-      simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at tail
-      obtain ⟨_,_,rfl⟩ := tail
-      exact sound.left
+  obtain ⟨_,_,_,_,_,_,_,step,first,model,_,tail⟩ := Wrapper.Pending.headStep left
   obtain ⟨safe,go⟩ := localFacts kind step first model
   have progress := advance (f := f) (closedCalls selected) inv fresh w rs
   simp only [show (pos i x n spine).live.stack = .block x :: spine from rfl,effectAt,found,
@@ -61,18 +47,13 @@ theorem ordinaryStep (selected : selection p slots = true) (idx : p.fns[i]? = so
     have typed : Full.typed p f d.data = true := by
       simpa [Calls.shape,Calls.State.acts,Calls.boot,idx] using shape
     obtain ⟨no,_,plan',τ,ρ',next,same,holds⟩ := go d actual typed
-    rw [next] at tail
-    simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at tail
-    obtain ⟨last,generated,rfl⟩ := tail
     have enough : ¬ n+1 > b.steps := by have := time found fresh; omega
     have quiet := Goal.calm p actual
     have ctrl : (Raw.step machine p b d.advice (pos i x n spine)).state = pos i y (n+1) spine := by
       simp [pos,Raw.step,Raw.dispatch,found,Raw.fetch,quiet.1,enough,plan',Raw.atom,
         quiet.2.1,Raw.act]
     simp only [localGoal,ctrl,no]
-    refine resume y d.data after ⟨entry,_,_,_,_,_,_,generated,sound.right,holds,
-      Nat.le_refl _,?_⟩
-    exact fun _ agree => base.past _ (same.trans (agree.less (Nat.le_add_right _ _)))
+    exact resume y d.data after (tail τ next d.data ρ' same holds)
 
 #print axioms ordinaryStep
 end Makoto.S1.HostLive.StaticFlow.Sequence

@@ -1996,3 +1996,20 @@ function builds an array, checks its range and calls the host again.
 Each layout alone leaves a branch unproved. Swapping the endpoints or
 extending the range beyond the array is refused even though generation
 still succeeds and the question count stays at four.
+
+## Branches that resume their caller
+
+The Windows host static audit also checks [nested branches](HostJoinProbe.lean)
+that finish with a shared host call and return. The [pending block](HostPending.lean)
+records the obligations required when control falls through. The outermost
+block cannot fall through. [Each step](HostPendingHead.lean) preserves the
+incoming valuation on the existing variables. At a branch the [observed
+test](HostArmJoin.lean) selects the matching symbolic state for the join.
+
+When an empty block [resumes its parent](HostFlowResume.lean), the driver
+consumes fuel without spending a statement tick. A return discards the
+saved continuations. Timing counts the caller's remaining work exactly
+on paths that reach it. The probe makes one branch enter a nested
+conditional with empty arms and the other check an array range. Both
+paths must report the second host result. The test rejects a reference
+to the earlier result, two false ranges and a dropped return.

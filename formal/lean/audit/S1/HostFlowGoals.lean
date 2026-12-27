@@ -1,6 +1,5 @@
 import HostFlowWrapper
-import HostSymbolicWP
-import DataGoalSound
+import HostPending
 
 /-! Derive the decoded contract from the generator's own obligations for
     a checked host call returning its status. The proof uses the common
@@ -26,36 +25,16 @@ def Suffix (p : Schema.Program) (f : Func) (args : List Full.Value) (code : Bloc
     HostQuestions.block p f entry none code n vers σ = some o ∧
     Sound p true o.goals ∧ Holds p f ℓ ρ σ s ∧ Base p entry (Goal.inputs args) n ρ n
 
+theorem Pending.suffix {R : Store → Prop} (h : Pending p f args code s R) : Suffix p f args code s := by
+  obtain ⟨_,_,_,_,_,_,_,gen,good,model,base,_⟩ := h
+  exact ⟨_,_,_,_,_,_,_,gen,good,model,base⟩
+
 theorem initialRows
     (made : HostQuestions.walk p f none = some rows) (body : f.body = some code)
     (valid : ∀ g ∈ rows, g.Valid p)
     (good : Static.Admissible p f args) (pre : Goal.Requires p f args)
     (initial : Calls.prepare p f args = some s) : Suffix p f args code s := by
-  simp only [HostQuestions.walk,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
-    Option.pure_def,Option.some.injEq] at made
-  obtain ⟨_,_,_,_,actual,found,one,_,σ,beginning,⟨_,state⟩,supp,x,gen,_,_,_,closed,rfl⟩ := made
-  rw [body] at found
-  cases found
-  obtain ⟨locals,_,_,_,_,typed⟩ := Calls.prepared initial
-  obtain ⟨start,past⟩ := starts' beginning (suits good) pre.1 typed (congrArg Store.locals locals)
-  obtain ⟨facts,same⟩ := supposed (ρ := seed p args) supp start.facts fun c inside z shown => by
-    have right := renders c.prop (v := ⟨Goal.inputs args,Goal.inputs args,.unit,fun _ => .unit⟩)
-      ⟨fun l t => past l t,fun l t => past l t,fun t eq => by simp [Sym.env] at eq,
-        fun i t eq => by simp [Sym.env] at eq⟩ shown
-    simp only [Right,if_true] at right
-    exact right.mpr (pre.2 c inside)
-  have model : Holds p f (fun l => (Goal.inputs args l).children.length) (seed p args) state s :=
-    ⟨start.fine,facts,by rw [same]; exact start.sim,typed,by rw [same]; exact start.long⟩
-  have sound : Sound p true x.goals := by
-    intro g inside _
-    have member : g ∈ one ++ x.goals := List.mem_append_right _ inside
-    exact Obligation.good (List.all_eq_true.mp closed g member) (valid g member)
-
-  refine ⟨_,_,_,_,_,_,_,gen,sound,model,Nat.le_refl _,?_⟩
-  intro ρ' agrees l v at'
-  obtain ⟨d,_,lt,rfl⟩ := starting beginning (l := l) (a := v) (by rw [at']; rfl)
-  rw [← past l _ at']
-  exact (Term.sameVal (by simp [Term.low,lt]) agrees).symm
+  exact (initialPending made body valid good pre initial).suffix
 
 theorem nextRows (left : Suffix p f args (⟨k,site,sp⟩::code) s)
     (ready : HostLive.prepare p f s k = some a)

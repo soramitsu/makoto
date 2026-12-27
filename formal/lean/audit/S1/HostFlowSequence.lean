@@ -1,12 +1,11 @@
 import HostFlowKept
-import HostFlowTiming
+import HostFlowResume
 import HostLocalRules
 import HostArmSuffix
 import HostArmAction
 
-/-! Host operations interleaved with local statements. A terminal
-    conditional chooses one of two returning subtrees. Tick bounds
-    count the shortest and longest such paths. -/
+/-! Host operations interleaved with local statements. Each arm continues
+    in its saved parent block unless it returns. -/
 namespace Makoto.S1.HostLive.StaticFlow.Sequence
 open Schema Raw Full Goal Machine.VC
 set_option autoImplicit false
@@ -25,8 +24,8 @@ variable {p : Schema.Program} {f : Func} {args : List Full.Value} {spine : Raw.S
 def phase [Meaning] (p : Schema.Program) (f : Func) (i : Nat) (args : List Full.Value)
     (b : Raw.Budget) (input : Calls.Oracle) (low high : Nat) : Continue Window :=
   fun c m _ => ∃ x n s spine, c = pos i x n spine ∧ m = Calls.boot f i s b input ∧
-    Timing low high n (machine.rest x) ∧ chain p (machine.rest x) = true ∧
-    Wrapper.Suffix p f args (machine.rest x) s
+    Timing low high n (machine.rest x) spine ∧ chain p (machine.rest x) = true ∧
+    checkedStack p spine ∧ Wrapper.Pending p f args (machine.rest x) s (Resumes p f args spine)
 
 variable [Meaning]
 
@@ -36,8 +35,9 @@ private theorem call (selected : selection p slots = true) (idx : p.fns[i]? = so
     {d j : Nat} {xs : List Arg}
     (rest : machine.rest x = ⟨.Call (some d) (.Fn j) xs [],site,sp⟩::code)
     (tag : Machine.marked p (.Call (some d) (.Fn j) xs []) = true)
-    (length : Timing low high n (machine.rest x)) (tail : chain p code = true)
-    (left : Wrapper.Suffix p f args (machine.rest x) s)
+    (length : Timing low high n (machine.rest x) spine) (tail : chain p code = true)
+    (stack : checkedStack p spine)
+    (left : Wrapper.Pending p f args (machine.rest x) s (Resumes p f args spine))
     (fresh : spent machine b (pos i x n spine) = false) (rs : Machine.Tape obs) :
     localGoal p b (source args low high p f) (phase p f i args b input low high) (pos i x n spine)
       (effectAt machine (Machine.engine obs) p f ⟨Calls.boot f i s b input,w,rs⟩
@@ -51,7 +51,7 @@ private theorem call (selected : selection p slots = true) (idx : p.fns[i]? = so
   obtain ⟨out,u,done⟩ := Machine.admitted pass rs w
   have complete := (exactStep prepared).mp ⟨_,done⟩
   rw [rest] at length left
-  have model := Wrapper.nextRows left prepared (fun _ => agree) complete
+  have model := hostTail left prepared (fun _ => agree) complete
   have ctrl : Raw.step machine p b {} (pos i x n spine) =
       ⟨.next,.running,pos i next (n+1) spine⟩ :=
     Machine.hostControl (stack := spine) rfl found pass (time found fresh)
@@ -59,16 +59,16 @@ private theorem call (selected : selection p slots = true) (idx : p.fns[i]? = so
   change localGoal _ _ _ _ _ (Machine.perform p ⟨Calls.boot f i s b input,w,rs⟩ (.Call (some d) (.Fn j) xs []))
   rw [Machine.host pass done]
   simp only [localGoal,ctrl]
-  refine ⟨next,n+1,out,spine,rfl,rfl,?_,by rw [after]; exact tail,by rw [after]; exact model⟩
+  refine ⟨next,n+1,out,spine,rfl,rfl,?_,by rw [after]; exact tail,stack,by rw [after]; exact model⟩
   rw [after]
-  simp only [Timing,ticks] at length ⊢
+  simp only [Timing,paths] at length ⊢
   omega
 
 private theorem ret (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n spine) (Calls.boot f i s b input))
     {arg : Option Schema.Operand} (rest : machine.rest x = [⟨.Return arg,site,sp⟩])
-    (length : Timing low high n (machine.rest x))
-    (left : Wrapper.Suffix p f args (machine.rest x) s)
+    (length : Timing low high n (machine.rest x) spine)
+    (left : Wrapper.Pending p f args (machine.rest x) s (Resumes p f args spine))
     (fresh : spent machine b (pos i x n spine) = false) (rs : Machine.Tape obs) :
     localGoal p b (source args low high p f) (phase p f i args b input low high) (pos i x n spine)
       (effectAt machine (Machine.engine obs) p f ⟨Calls.boot f i s b input,w,rs⟩
@@ -80,26 +80,27 @@ private theorem ret (selected : selection p slots = true) (idx : p.fns[i]? = som
   rcases returnAction (s := s) (b := b) (input := input) (o := arg) idx with bad | ⟨v,t,read,run⟩
   · rw [bad]
     exact fun named => named.1 rfl
-  have valid := Wrapper.finishAny left (keptOnReturn selected idx inv found run fresh) read
+  have valid := Wrapper.finishAny left.suffix (keptOnReturn selected idx inv found run fresh) read
   rw [run]
   have enough : ¬ n+1 > b.steps := by have := time found fresh; omega
   refine ⟨?_,?_,valid⟩
   all_goals
-    simp only [Timing,ticks] at length
+    simp only [Timing,paths] at length
     simp [pos,Raw.step,Raw.dispatch,found,Raw.fetch,Raw.locking,enough,Raw.plan,Raw.act]
     omega
 
 private theorem arm (idx : p.fns[i]? = some f)
     {cond : Schema.Operand} {yes no : Block}
-    (rest : machine.rest x = [⟨.If cond yes no,site,sp⟩]) (quiet : Goal.stays cond = true)
+    (rest : machine.rest x = ⟨.If cond yes no,site,sp⟩::code) (quiet : Goal.stays cond = true)
     (one : chain p yes = true) (two : chain p no = true)
-    (length : Timing low high n (machine.rest x))
-    (left : Wrapper.Suffix p f args (machine.rest x) s)
+    (tail : chain p code = true) (stack : checkedStack p spine)
+    (length : Timing low high n (machine.rest x) spine)
+    (left : Wrapper.Pending p f args (machine.rest x) s (Resumes p f args spine))
     (fresh : spent machine b (pos i x n spine) = false) (rs : Machine.Tape obs) :
     localGoal p b (source args low high p f) (phase p f i args b input low high) (pos i x n spine)
       (effectAt machine (Machine.engine obs) p f ⟨Calls.boot f i s b input,w,rs⟩
         (pos i x n spine).live.stack) := by
-  obtain ⟨next,found,_⟩ := unroll rest
+  obtain ⟨next,found,after⟩ := unroll rest
   rw [rest] at length left
   simp only [show (pos i x n spine).live.stack = .block x :: spine from rfl,effectAt,found,
     Machine.engine]
@@ -116,15 +117,23 @@ private theorem arm (idx : p.fns[i]? = some f)
   simp only [localGoal,ctrl]
   refine ⟨machine.start taken,n+1,s,.block next :: spine,rfl,rfl,?_⟩
   rw [machine.init]
-  refine ⟨choose v length,?_,Wrapper.armSuffix left read⟩
-  unfold taken
-  split <;> assumption
+  refine ⟨choose v after length,?_,?_,?_⟩
+  · unfold taken
+    split <;> assumption
+  · rw [checkedStack,after]
+    exact ⟨tail,stack⟩
+  · have resume : Resumes p f args (.block next :: spine) =
+        fun t => Wrapper.Pending p f args code t (Resumes p f args spine) := by
+      funext t
+      rw [Resumes,after]
+    rw [resume]
+    exact Wrapper.armJoin left read
 
 theorem checks (selected : selection p slots = true)
     (idx : p.fns[i]? = some f)
     (agree : HostQuestions.Fixed.Agrees p obs)
     (ok : chain p code = true)
-    (initial : ∀ s, Calls.prepare p f args = some s → Wrapper.Suffix p f args code s)
+    (initial : ∀ s, Calls.prepare p f args = some s → Wrapper.Pending p f args code s (fun _ => False))
     (limit : Bool) :
     Checks slots p i f code args input obs w b limit (ticks max code)
       (source args (ticks min code) (ticks max code)) := by
@@ -132,26 +141,29 @@ theorem checks (selected : selection p slots = true)
   · intro s prep
     refine ⟨machine.start code,0,s,[],rfl,rfl,?_⟩
     rw [machine.init]
-    exact ⟨by simp [Timing],ok,initial s prep⟩
-  · rintro _ _ _ _ _ ⟨x,n,s,spine,rfl,_,length,test,_⟩
-    exact smaller test length
-  · rintro _ _ _ inv ⟨x,n,s,spine,rfl,rfl,length,test,left⟩ fresh rs
+    exact ⟨by simp [Timing,ticks,pendingTicks],ok,by trivial,initial s prep⟩
+  · rintro _ _ _ _ _ ⟨x,n,s,spine,rfl,_,length,_,_,left⟩
+    exact smaller left length
+  · rintro _ _ _ inv ⟨x,n,s,spine,rfl,rfl,length,test,stack,left⟩ fresh rs
     generalize rest : machine.rest x = pending at test
     unfold chain at test
     split at test
+    · rw [rest] at left
+      apply popped rest rs left.leave stack length
+      intro y tail timing codeOK deep resume
+      exact ⟨y,n,s,tail,rfl,rfl,timing,codeOK,deep,resume⟩
     · exact ret selected idx inv rest length left fresh rs
     · simp only [Bool.and_eq_true] at test
-      exact arm idx rest test.1.1 test.1.2 test.2 length left fresh rs
+      exact arm idx rest test.1.1.1 test.1.1.2 test.1.2 test.2 stack length left fresh rs
     · obtain ⟨tag,tail⟩ := Bool.and_eq_true_iff.mp test
-      exact call selected idx agree inv rest tag length tail left fresh rs
+      exact call selected idx agree inv rest tag length tail stack left fresh rs
     · obtain ⟨kind,tail⟩ := Bool.and_eq_true_iff.mp test
       apply ordinaryStep selected idx inv rest kind left fresh rs
       intro y t after next
       refine ⟨y,n+1,t,spine,rfl,rfl,?_⟩
       rw [after]
       rw [rest] at length
-      exact ⟨ordinaryTime kind length,tail,next⟩
-    · contradiction
+      exact ⟨ordinaryTime kind length,tail,stack,next⟩
 
 def questions (p : Schema.Program) (i : Nat) : Option (Block × List Obligation) := do
   guard (selection p [i])
@@ -185,7 +197,7 @@ theorem allGoalsCorrect {bs : List UInt8} {rows : List Obligation}
   rw [idx] at found
   cases found
   have start := fun s (prep : Calls.prepare p f args = some s) =>
-    Wrapper.initialRows gen body valid typed pre prep
+    Wrapper.initialPending gen body valid typed pre prep
   apply functionIff.mp
   apply condition selected (List.mem_singleton_self _) idx body typed depth
     (checks selected idx agreement shape start limit)
