@@ -855,3 +855,40 @@ and six complete transfers, rejecting 48 invalid transfers. The handle
 projection and the ordinary store still have separate representations.
 General representation agreement, atomic execution in the service loop
 and reclamation of the final reference remain open.
+
+
+## Finite tables in the mixed interpreter
+
+```sh
+python3 -B formal/lean/audit/S1/host_finite.py --work /tmp/s1-host-finite \
+  --conditions /tmp/s1-conditions/proof --heap /tmp/s1-heap-conditions/proof \
+  --checked /tmp/s1-package --inputs /tmp/s1-releases/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --escape /tmp/s1-windows/inputs/escape.json
+```
+
+[The ordinary step proof](HostOrdinary.lean) lifts permitted budget
+exhaustion and successful returns into the host verification conditions.
+It requires bodyless host declarations. [The package rule](HostFinite.lean)
+keeps the original argument, requires and ensures checks. For every
+legal entry, positive depth and any fuel, it proves safety on every
+admitted host tape with the external world unchanged. When divergence
+is forbidden it also proves return above the package's depth and step
+bounds with fuel exceeding the initial rank.
+
+[The file theorem](HostFiniteFiles.lean) covers the finite verifier
+with contract examples. A separate result for definition tables proves
+existence of a model and covers every meaning satisfying the equations.
+[The allocator proof](HostHeapBridge.lean) transports the full trace,
+including failures and their locations, when the declaration table
+contains neither BoxTryNew nor VecTryReserve. The cursor and stock stay
+fixed. [Both condition systems agree](HostHeapFinite.lean) under that
+premise. [Octet and Escape](HostFiniteInstances.lean) instantiate both
+interpreters in the kernel. Escape is a separate reader fixture.
+
+The replay audited 81 theorem declarations. The executable Transfer
+check read ten rows, 20 receipts and eight example questions, with ten
+rejections. All 15 Windows inputs (74 bodies) passed both declaration
+checks. The observer refused 36 changed host bodies and 30 inserted
+allocator tags. Those checks alone establish neither package
+correctness nor coverage of additional host or allocator calls.

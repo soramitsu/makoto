@@ -18422,6 +18422,26 @@ of every completed host step. General representation agreement, atomic
 loop execution and last-reference reclamation remain open. Ordinary
 Windows package counts are unchanged.
 
+#### Finite packages across host and allocator execution
+
+```sh
+python3 -B formal/lean/audit/S1/host_finite.py --work /tmp/s1-host-finite \
+  --conditions /tmp/s1-conditions/proof --heap /tmp/s1-heap-conditions/proof \
+  --checked /tmp/s1-package --inputs /tmp/s1-releases/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --escape /tmp/s1-windows/inputs/escape.json
+```
+
+The [mixed package replay](../formal/lean/audit/S1/real_goals.md#finite-tables-in-the-mixed-interpreter)
+audited 81 theorem declarations. Octet and the separate Escape reader
+have kernel proofs for both interpreters. Transfer passed ten rows,
+20 receipts and eight example questions with ten negative controls.
+All 15 Windows inputs passed the declaration checks, with 66 altered
+tables refused. This preserves ordinary results for all admitted
+arguments and budgets. General generation for bodies that require
+host, task or allocation reasoning remains open. Ordinary coverage
+stays at 54/74 bodies and 648/847 questions.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
