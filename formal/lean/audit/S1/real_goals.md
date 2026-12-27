@@ -2143,3 +2143,32 @@ no explicit postcondition that fixes the result to a particular code.
 all 256 supplied bytes and six bypasses with simulated host replies.
 It checks the Core file operations without opening an operating system
 file. Entry 7 and its console effects remain separate.
+
+### Total execution of the TLS credential reader
+
+After the Windows host comparison and sender audit run
+`python3 -B "$audit/host_tls.py" --jobs 4 --work /tmp/s1-host-tls --static /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+
+[The byte theorem](HostCredentialRun.lean) decodes the reviewed program
+and verifies the declaration, contract and budget of `credential`.
+For every key and output byte slice with lengths below 2^64, every
+admitted environment reply and every initial world, the returned
+slice retains its original capacity. The I64 result is either -22 or
+a nonnegative count at most that capacity. Depth two, 65 steps and
+654 driver fuel suffice. At positive depth with smaller budgets the
+only permitted rejection is a limit.
+
+[The paired argument rule](HostValuePair.lean) evaluates the status
+and capacity in order. [The branch bound](HostTreeBound.lean) reserves
+12 steps for `credential_size`. [The proof of the caller row](HostTlsRows.lean)
+uses the helper's actual postconditions and its 13 scalar questions.
+[The entry proof](HostEntryStore.lean) connects the typed store at
+return to the original loan. [The contract interpreter](HostCredentialTyped.lean)
+reads the source expression against that store.
+
+[The row controls](HostTlsProbe.lean) exercise all five required
+premises, a false claim, the wrong buffer and two same-count edits.
+[The execution controls](HostCredentialInvoke.lean) use simulated
+environment replies. They also reject altered declarations and trailing
+bytes. This result covers the reader and its helper. It leaves the
+upgrade handshake, server loop and TLS entry point open.

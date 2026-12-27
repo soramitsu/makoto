@@ -19244,6 +19244,22 @@ timing and return checks with 536 and 1,234 declarations. Files
 entry 7, further call shapes, allocation and task scheduling remain
 open.
 
+#### Total Windows TLS credential entry
+
+After the Windows host comparison and sender audit run
+`python3 -B "$audit/host_tls.py" --jobs 4 --work /tmp/s1-host-tls --static /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [credential replay](../formal/lean/audit/S1/real_goals.md#total-execution-of-the-tls-credential-reader)
+checked 568 declarations, the single caller row and 13 previously
+covered helper rows. For all admitted replies entry 6 preserves the
+original output length and returns -22 or a count between zero and
+that length at depth two with 65 steps and 654 fuel. Controls rejected
+five premise deletions, a false claim, a wrong buffer, two source
+edits, six declaration changes and an extra byte. The probe checked
+18 exact returns, 36 short budgets, 18 depth limits and 54 invalid
+replies. The Files replay repeated all 211 declarations and controls
+with the shared audit driver. TLS slots 7 through 9, broader call
+shapes and concurrent execution remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
