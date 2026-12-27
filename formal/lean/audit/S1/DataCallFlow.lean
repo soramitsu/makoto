@@ -354,6 +354,7 @@ theorem readyEvent {out : Output} (m : Models p f st s.live.store) (ok : readyOu
     ∃ event, out.event s.live.store = some event ∧ emit s out = .ok {data := s} := by
   cases out with
   | literal bs => exact ⟨_,rfl,rfl⟩
+  | bytes _ => simp [readyOutput] at ok
   | scalar ty l =>
     simp only [readyOutput,Bool.and_eq_true,Option.any_eq_true] at ok
     obtain ⟨_,⟨d,decl,_⟩,ready⟩ := ok

@@ -5,7 +5,7 @@ import DataCallStep
 
 /-! Structural pass over a single host-calling function. Its ordinary
     control flow uses the static checker’s join, loop and arm rules.
-    A direct call must name an allowed function without exclusive parameters. -/
+    A direct call must name an allowed function and satisfy its loan rule. -/
 namespace Makoto.S1.HostLive.StaticFlow
 open Schema Raw Full Static
 set_option autoImplicit false

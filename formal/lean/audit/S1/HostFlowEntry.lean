@@ -52,7 +52,7 @@ theorem begun (good : accepts p f allows = true) (index : p.fns[fid]? = some f)
 /-- Conversely any successful entry validation supplies the necessary
     live, typed arguments and leaves the ticket list empty. -/
 theorem entered (good : accepts p f allows = true) (begins : Calls.Begins p fid args b f c s)
-    (input : Calls.Oracle) : Inv allows p b c (Calls.boot f fid s b input) := by
+    (input : Calls.Oracle) : Inv allows ⟨f,args⟩ p b c (Calls.boot f fid s b input) := by
   obtain ⟨depth,index,first,_,prep⟩ := begins
   have synced : Calls.Synced b c (Calls.boot f fid s b input) := Calls.bootSynced depth first
   obtain ⟨enough,_,_,code,body,checked⟩ := functionParts good
@@ -64,8 +64,12 @@ theorem entered (good : accepts p f allows = true) (begins : Calls.Begins p fid 
       Calls.bootShape (g := f) index]
     exact (Calls.prepared prep).2.2.2.2.2
   obtain ⟨rfl,count,_,live,_,typed⟩ := Calls.prepared prep
-  refine ⟨f,good,synced,⟨index,rfl,Calls.mutsBack⟩,by exact True.intro,Static.begin f,
+  refine ⟨f,good,synced,⟨index,rfl,Calls.mutsBack⟩,⟨Calls.sizes args,?_,rfl,rfl⟩,Static.begin f,
     ⟨index,rfl,shape,Calls.freshModels enough count ?_,TicketTypes.empty rfl⟩,?_⟩
+  · intro i d v _ _ atSlot
+    rcases Static.padded atSlot with here | ⟨_,rfl⟩
+    · exact .inr (by simp [Calls.sizes,here])
+    · exact .inl rfl
   · intro i v d here localDecl
     simp only [Full.typed,Bool.and_eq_true,zipAll] at typed
     have near := (List.getElem?_eq_some_iff.mp here).choose
@@ -78,7 +82,7 @@ theorem entered (good : accepts p f allows = true) (begins : Calls.Begins p fid 
 theorem entry (good : accepts p f allows = true) (index : p.fns[fid]? = some f)
     (argsOk : Static.Admissible p f args) (depth : 0 < b.depth) (input : Calls.Oracle) :
     ∃ s code, f.body = some code ∧ Calls.prepare p f args = some s ∧
-      Inv allows p b ⟨Raw.start machine fid code,[],0⟩ (Calls.boot f fid s b input) ∧
+      Inv allows ⟨f,args⟩ p b ⟨Raw.start machine fid code,[],0⟩ (Calls.boot f fid s b input) ∧
       (Calls.engine.books (Calls.boot f fid s b input)).Nodup := by
   obtain ⟨store,code,body,begins⟩ := begun good index argsOk depth
   have prep := begins.2.2.2.2

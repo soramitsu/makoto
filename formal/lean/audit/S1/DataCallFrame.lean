@@ -241,6 +241,18 @@ def serve (p : Program) (s : State) (op : HeapOp) (g : Func) (dst : Option Nat) 
 inductive Output where
   | literal (bytes : List Nat)
   | scalar (ty : Ty) (slot : Nat)
+  | bytes (q : Place)
+
+private def builtinSpan (sp : Span) : Bool :=
+  sp.file == 4294967295 && sp.lo == 0 && sp.hi == 0
+
+/-- The additional declaration fields of Core 0.2 print_bytes. -/
+def byteOutput (g : Func) (q : Place) : Option Output := do
+  guard (g.name.name == "print_bytes" && !g.inlineAlways && !g.clearRegisters && builtinSpan g.span)
+  let [⟨0,.Ref⟩] := g.params | none
+  let [⟨.Source name shadow,.Slice (.Int .U8),false,false,sp⟩] := g.locals | none
+  guard (name == "x" && shadow == 0 && builtinSpan sp)
+  return .bytes q
 
 def scalarOutput (g : Func) (name : String) (ty : Ty) (l : Nat) : Option Output := do
   guard (g.name.name == name)
@@ -265,6 +277,7 @@ def output (g : Func) (dst : Option Nat) (args : List Arg) (ghosts : List Spec) 
     | some .PrintInt,[.Value (.Copy l)] => scalarOutput g "print_int" (.Int .I64) l
     | some .PrintUint,[.Value (.Copy l)] => scalarOutput g "print_uint" (.Int .U64) l
     | some .PrintBool,[.Value (.Copy l)] => scalarOutput g "print_bool" .Bool l
+    | some .PrintBytes,[.Shared q] => byteOutput g q
     | some .PrintStr,[.Value (.Const (.Bytes bs))] =>
       guard (g.params.isEmpty && g.locals.isEmpty && g.name.name == "print_str" && bs.all (· < 256))
       return .literal bs
@@ -282,11 +295,65 @@ theorem outputBody {g : Func} {dst : Option Nat} {args : List Arg} {ghosts : Lis
   simp only [Bool.or_eq_true,not_or,Bool.not_eq_true,Option.isSome_eq_false_iff] at no
   simpa using no.1
 
-/-- A console event observes either literal bytes or a live scalar. The data
+/-- Accept only nonnegative U8 leaves within the byte range. -/
+private def consoleByte : Value → Option Nat
+  | .node (.number (.ofNat x) .U8) [] => if x < 256 then some x else none
+  | _ => none
+
+/-- A console event observes literal bytes, a live byte slice or a scalar. The data
     machine projects away output history, just as it projects away timing. -/
 def Output.event (s : Store) : Output → Option (Sum (List Nat) (Ty × Value))
   | .literal bs => some (.inl bs)
+  | .bytes q => do
+    let .node .array vs ← Full.view s q true | none
+    let xs ← vs.mapM consoleByte
+    guard (xs.length < 2^64)
+    return .inl xs
   | .scalar ty l => (load s ⟨l,[]⟩).map (fun v => .inr (ty,v))
+
+private theorem consoleValues {vs : List Value} {xs : List Nat}
+    (read : vs.mapM consoleByte = some xs) :
+    vs = xs.map (fun x : Nat => number x .U8) ∧ ∀ x ∈ xs, x < 256 := by
+  induction vs generalizing xs with
+  | nil => simp at read; subst xs; simp
+  | cons v vs ih =>
+    simp only [List.mapM_cons,Option.bind_eq_bind,Option.bind_eq_some_iff,
+      Option.pure_def,Option.some.injEq] at read
+    obtain ⟨x,one,ys,rest,rfl⟩ := read
+    obtain ⟨same,limits⟩ := ih rest
+    unfold consoleByte at one
+    split at one <;> try contradiction
+    split at one <;> try contradiction
+    rename_i small
+    cases one
+    exact ⟨by rw [same]; rfl,by simpa only [List.forall_mem_cons] using And.intro small limits⟩
+
+theorem Output.bytesView {s : Store} {q : Place} {e : Sum (List Nat) (Ty × Value)}
+    (event : Output.event s (.bytes q) = some e) :
+    ∃ xs, e = .inl xs ∧ Full.view s q true = some (Constant.value xs) ∧
+      (∀ b ∈ xs, b < 256) ∧ xs.length < 2^64 := by
+  simp only [Output.event,Option.bind_eq_bind,Option.bind_eq_some_iff] at event
+  obtain ⟨_,seen,rest⟩ := event
+  split at rest <;> try contradiction
+  simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at rest
+  obtain ⟨xs,read,_,small,rfl⟩ := rest
+  obtain ⟨same,bounded⟩ := consoleValues read
+  exact ⟨xs,rfl,by rw [same] at seen; exact seen,bounded,by simpa [guard] using small⟩
+
+theorem Output.bytesOfView {s : Store} {q : Place} {xs : List Nat}
+    (shown : Full.view s q true = some (Constant.value xs))
+    (bounded : ∀ b ∈ xs, b < 256) (size : xs.length < 2^64) :
+    Output.event s (.bytes q) = some (.inl xs) := by
+  have read : (xs.map (fun b : Nat => number b .U8)).mapM consoleByte = some xs := by
+    clear shown size
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      have one : consoleByte (number x .U8) = some x := if_pos (bounded x (by simp))
+      rw [List.map_cons,List.mapM_cons,one,ih (fun b h => bounded b (by simp [h]))]
+      rfl
+  simp only [Output.event,shown,Constant.value,Option.bind_eq_bind,Option.bind_some,
+    read,size,guard,if_true,Option.pure_def]
 
 def emit (s : State) (out : Output) : X Change :=
   if (out.event s.live.store).isSome then .ok {data := s} else .error .invalid

@@ -974,6 +974,7 @@ def action (site : Nat) : StmtKind → Nat → List Nat → Sym → Option Out
       guard (Effect.Io ∈ f.effects)
       match out with
       | .literal _ => pure ()
+      | .bytes _ => none
       | .scalar ty l =>
         let d ← f.locals[l]?
         guard (d.ty = ty ∧ (σ.at l).isSome = true)

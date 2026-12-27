@@ -1,6 +1,7 @@
 """Replay static progress for Windows host sites, function bodies and calls."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import data_package
@@ -40,11 +41,16 @@ MODULES = (
     "HostFlowSelection",
     "HostFlowEntry",
     "HostFlowDrive",
+    "HostStackFixed",
     "HostFlowStatement",
     "HostFlowAdvance",
     "HostFlowBytes",
+    "HostDepthScan",
+    "HostDepthAction",
+    "HostDepthStep",
+    "HostFlowCeiling",
 )
-ROOTS = ("HostRandomModel", "HostTicketTypesCases", "HostStaticWP", "HostStaticSequence", "HostFlowBytes")
+ROOTS = ("HostRandomModel", "HostTicketTypesCases", "HostStaticWP", "HostStaticSequence", "HostFlowCeiling")
 TARGETS = (
     "HostLive.RandomReady.firstCall",
     "HostLive.RandomReady.firstTransition",
@@ -82,6 +88,11 @@ TARGETS = (
     "HostLive.StaticFlow.ofValues",
     "HostLive.StaticFlow.returnValue",
     "HostLive.StaticFlow.stackReturn",
+    "HostLive.StaticSite.instructionFixed",
+    "HostLive.StaticSite.assignFixed",
+    "HostLive.StaticSite.writtenFixed",
+    "HostLive.StaticFlow.restored",
+    "HostLive.StaticFlow.consoleBytes",
     "HostLive.StaticFlow.consoleReady",
     "HostLive.StaticFlow.consoleEvent",
     "HostLive.StaticFlow.consoleStep",
@@ -103,6 +114,10 @@ TARGETS = (
     "HostLive.StaticFlow.advances",
     "HostLive.StaticFlow.protectedEntry",
     "HostLive.StaticFlow.fromBytes",
+    "HostLive.StaticFlow.larger",
+    "HostLive.StaticFlow.depthAbort",
+    "HostLive.StaticFlow.onlyStepLimit",
+    "HostLive.StaticFlow.boundedEntry",
 )
 RELEASES = ("gate", "files", "echo", "tls", "crypto")
 PROBES = {
@@ -113,10 +128,22 @@ PROBES = {
     "HostStaticProbe": RELEASES,
     "HostFlowInvoke": ("crypto",),
     "HostFlowSend": ("echo",),
+    "HostLoanInvoke": ("echo", "tls"),
+    "HostConsoleReadyProbe": RELEASES,
+}
+FLOWS = {
+    "HostStaticFlowProbe": (11, 0),
+    "HostStackProbe": (29, 20),
+}
+SUMMARIES = {
+    "HostDepthSelectionProbe": (RELEASES, 30),
+    "HostStackInvoke": (("gate", "files"), 1),
+    "HostConsoleGate": (("gate",), 3),
+    "HostConsoleProbe": (("files", "tls", "crypto"), 1),
 }
 
 
-def replay(tree, cache):
+def replay(tree, cache, jobs):
     sources = {
         name: (real.HERE / (name + ".lean")).read_text(encoding="utf-8")
         for name in (*MODULES, "HostLiveInputs", "HostReadyInputs")
@@ -127,7 +154,7 @@ def replay(tree, cache):
     )
     real.require(sources.keys() <= parents.keys(), "detached host proof")
     machine.load_dependencies(tree, [cache], {n: s for n, s in parents.items() if n not in sources})
-    machine.replay(tree, sources, 2)
+    machine.replay(tree, sources, jobs)
     targets = ["Makoto.S1." + name for name in TARGETS]
     audit = machine.scalar.verified.theorem_audit(list(MODULES), targets, list(ROOTS))
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
@@ -138,44 +165,38 @@ def check(args):
     data = {n: data_subset.inventory(n, args) for n in RELEASES}
     tree = args.work.resolve()
     tree.mkdir()
-    replay(tree, (args.questions / "lean").resolve())
+    replay(tree, (args.questions / "lean").resolve(), args.jobs)
     paths = {}
     for name, (core, *_) in data.items():
         paths[name] = tree / (name + ".json")
         paths[name].write_bytes(core)
-    for name, names in PROBES.items():
-        probe = real.HERE / (name + ".lean")
-        lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in names)])
-        real.require(len(lines) == len(names), f"incomplete {name} run")
-        print(*lines, sep="\n")
-    probe = real.HERE / "HostStaticFlowProbe.lean"
-    lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in RELEASES)])
     bodies = sum(len(record[2]) for record in data.values())
-    real.require(
-        len(lines) == bodies + len(RELEASES) + 1
-        and sum(s.startswith("pass ") for s in lines) == 11
-        and sum(s.startswith("refuse ") for s in lines) == bodies - 11,
-        "changed function coverage",
-    )
-    print(*lines, sep="\n")
-    probe = real.HERE / "HostStackProbe.lean"
-    lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in RELEASES)])
-    real.require(
-        len(lines) == bodies + len(RELEASES) + 8
-        and sum(s.startswith("pass ") for s in lines) == 19
-        and sum(s.startswith("refuse ") for s in lines) == bodies - 19
-        and sum(s.startswith("direct ") for s in lines) == 8,
-        "changed call coverage",
-    )
-    print(*lines, sep="\n")
-    for name, packages, count in (
-        ("HostStackInvoke", ("gate", "files"), 1),
-        ("HostConsoleGate", ("gate",), 3),
-    ):
+
+    def exercise(name):
         probe = real.HERE / (name + ".lean")
-        lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in packages)])
-        real.require(len(lines) == count, f"incomplete {name} run")
-        print(*lines, sep="\n")
+        if name in SUMMARIES:
+            names, expected = SUMMARIES[name]
+        elif name in FLOWS:
+            accepted, calls = FLOWS[name]
+            names = RELEASES
+            expected = bodies + len(names) + (1 if name == "HostStaticFlowProbe" else calls)
+        else:
+            names = PROBES[name]
+            expected = len(names)
+        lines = machine.execute(tree, ["--run", probe, *(paths[n] for n in names)])
+        real.require(len(lines) == expected, f"incomplete {name} run")
+        if name in FLOWS:
+            real.require(
+                sum(s.startswith("pass ") for s in lines) == accepted
+                and sum(s.startswith("refuse ") for s in lines) == bodies - accepted
+                and sum(s.startswith("direct ") for s in lines) == calls,
+                f"changed {name} coverage",
+            )
+        return lines
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for lines in pool.map(exercise, [*PROBES, *FLOWS, *SUMMARIES]):
+            print(*lines, sep="\n")
     for name, record in data.items():
         real.require(
             paths[name].read_bytes() == record[0] and record == data_subset.inventory(name, args),
@@ -185,6 +206,7 @@ def check(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, default=2, help="parallel Lean workers")
     parser.add_argument("--work", type=Path, required=True, help="new proof directory")
     parser.add_argument("--questions", type=Path, required=True, help="trusted real_goals.py Windows host run")
     parser.add_argument("--reviewed", type=Path, required=True)

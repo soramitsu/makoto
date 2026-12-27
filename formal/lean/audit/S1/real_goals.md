@@ -1676,9 +1676,9 @@ a member of the selection, with no space for the next frame. In the
 single-frame case there is no such target.
 
 Run [the static host audit](#static-preparation-of-windows-host-calls)
-in a new directory. The [closed selections](HostStackProbe.lean)
-cover 19 of 32 service bodies, 10 of 57 host sites, 27 ordinary calls
-and two console sites. The probe checks the exact caller and callee at
+in a new directory. At `ce7ce78c` the [closed selections](HostStackProbe.lean)
+covered 19 of 32 service bodies, 10 of 57 host sites, 27 ordinary calls
+and two console sites. The current probe checks the exact caller and callee at
 each site and tries every excluded body individually.
 
 * [Gate and Files](HostStackInvoke.lean) run seven depth-two cases.
@@ -1689,3 +1689,41 @@ each site and tries every excluded body individually.
   Each run returns zero. The two reached console operations project
   `nonzero` followed by LF. The model does not assert physical delivery,
   sink capacity or absence of I/O failures.
+
+## Exclusive loans, console bytes and stack depth
+
+Repeat the [static check](#static-preparation-of-windows-host-calls)
+with `--jobs 4` in a new directory after replaying the Windows host
+questions. Rebuild dependencies after a change to the call machine.
+[The stack proof](HostFlowState.lean) records the original argument
+sizes, the types of the saved tickets and the outstanding loans in
+each caller. On a successful return [the restoration theorem](HostFlowDrive.lean)
+recovers the entry length of every exclusive slice. This allows its
+contents to change. [The loan rule](DataCallPlaces.lean) can also
+pass a byte array constant to a shared slice without creating a
+write-back location. The ordinary rules keep the flag disabled.
+
+[The console rule](HostConsoleRule.lean) checks the declaration,
+I/O effect and shared view before projecting bytes. The event uses
+the actual values read from that view, including its range bounds.
+[The console probes](HostConsoleReadyProbe.lean) exercise 23 events
+across the five programs, including all ten byte views and five ranges.
+Physical output and provider behavior remain outside the model.
+
+The [closed selections](HostStackProbe.lean) now cover 29 of 32
+functions, 51 of 57 host sites, 48 direct calls between program
+bodies and 21 console sites. Gate, Files, TLS and Crypto are complete
+for this check. Echo contributes 13 of 16 bodies.
+[The loan probe](HostLoanInvoke.lean) checks the returned bytes after
+two Echo shifts and the restoration of three 4,096-byte credentials
+through nested TLS calls using synthetic replies.
+
+[The depth theorem](HostFlowCeiling.lean) applies at every depth at
+least as large as the checked bound. With driver fuel above the
+initial rank, a limit requires an exhausted step budget. Named faults
+remain possible. [The scan](HostDepthSelectionProbe.lean) proves
+sufficient depths of one, two, three and four frames for 11, 11, 5
+and 2 entries respectively. The two deepest entries are TLS and Crypto
+main. A smaller scan can fail even if a particular input takes a
+shorter path. The scan rejects a recursive Gate variant accepted by
+the local checks.

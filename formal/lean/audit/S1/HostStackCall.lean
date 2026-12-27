@@ -1,7 +1,7 @@
 import HostFlowState
 import HostStackBorrow
 
-/-! A direct call with value arguments and shared loans. Parameter passing preserves
+/-! A direct call with value arguments or loans. Parameter passing preserves
     ticket destinations in the suspended activation. A fresh activation
     starts with no tickets. Neither transition needs a host reply. -/
 namespace Makoto.S1.HostLive
@@ -93,11 +93,11 @@ theorem callStep (fn : p.fns[i]? = some g) (body : g.body = some code)
     (Machine.perform p ⟨m,w,rs⟩ (.Call dst (.Fn i) args ghosts) = .error .limit ∧ m.room = 0) ∨
     ∃ child up, Machine.perform p ⟨m,w,rs⟩ (.Call dst (.Fn i) args ghosts) =
       .ok {data := ⟨⟨child,m.input,up::m.saved,m.room-1⟩,w,rs⟩} ∧ 0 < m.room ∧
-      Calls.Stands p g child ∧ child.fid = i ∧ child.back = [] ∧ child.dst = dst ∧
+      Calls.Stands p g child ∧ child.fid = i ∧ child.dst = dst ∧
       StaticSite.Frame p g (Calls.viewsOf g) (Static.begin g) ⟨child,m.input,up::m.saved,m.room-1⟩ ∧
       up.back = m.live.back ∧ up.dst = m.live.dst ∧ Calls.Stands p f up ∧ Full.typed p f up.store = true ∧ TicketTypes f up.store ∧
-      ∀ v, Static.Has p false g.ret v → ∃ t, Calls.resume up dst [] v = some t ∧
-        Static.Models p f u t ∧ TicketTypes f t := by
+      Calls.Fixed p f m.live.store up.store ∧
+      ∃ L, Calls.Sized p g L child.store ∧ Calls.Waits p f g L up child.back dst u := by
   rw [direct fn body plain standing quiet]
   simp only [Calls.callee,fn,Option.bind_eq_bind,Option.bind_some,Option.bind_eq_some_iff,Calls.guarded] at ok
   obtain ⟨_,⟨_,noGhosts⟩,z,rule,deliver⟩ := ok
@@ -119,20 +119,19 @@ theorem callStep (fn : p.fns[i]? = some g) (body : g.body = some code)
   have ran : Calls.call p m dst i args ghosts = .ok {data := ⟨child,m.input,up::m.saved,m.room-1⟩} := by
     simp only [Calls.call,bindOk,mustOk,reqOk,pureOk,Prod.exists]
     exact ⟨g,fn,(),sig,vs,looks,back,t,given,(),steady,(),by simpa using room,rfl⟩
-  have noBack : back = [] := by
-    simpa [noBack rule] using muts
   have kept : TicketTypes f up.store := live.tickets.lent given
   have model : Static.Models p g (Static.begin g) fresh := Calls.freshModels enough (Calls.lendLength given) types
-  refine .inr ⟨child,up,by rw [ran]; rfl,room,⟨fn,views,muts⟩,rfl,noBack,rfl,
-    ⟨fn,views,?_,model,TicketTypes.empty rfl⟩,rfl,rfl,⟨standing.fn,standing.views,standing.back⟩,held,kept,?_⟩
+  refine .inr ⟨child,up,by rw [ran]; rfl,room,⟨fn,views,muts⟩,rfl,rfl,
+    ⟨fn,views,?_,model,TicketTypes.empty rfl⟩,rfl,rfl,⟨standing.fn,standing.views,standing.back⟩,held,kept,
+    fun _ _ _ _ => Calls.lentStays given,Calls.sizes vs,?_,
+    Calls.delivers (up := up) standing.views clear home deliver⟩
   · have shape := live.shape
     simp only [Calls.shape,Calls.State.acts,List.all_cons,child,up,fn,standing.fn,Bool.and_eq_true] at shape ⊢
     exact ⟨Static.shaped ty model,held,shape.2⟩
-  · intro v val
-    have emptyOut : Calls.Returns p g (Calls.sizes vs) back [] := by simp [Calls.Returns,noBack]
-    obtain ⟨out,resumed,after,_⟩ :=
-      Calls.delivers (up := up) standing.views clear home deliver [] v emptyOut val
-    exact ⟨out,resumed,after,kept.resumed resumed⟩
+  · intro l d v _ _ at'
+    rcases Static.padded at' with here | ⟨_,rfl⟩
+    · exact .inr (by simp [Calls.sizes,here])
+    · exact .inl rfl
 
 #print axioms TicketTypes.lent
 #print axioms TicketTypes.resumed

@@ -13,21 +13,21 @@ open Schema Raw Full
 set_option autoImplicit false
 set_option maxHeartbeats 3000000
 
-variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {b : Raw.Budget} {obs : Machine.Obs}
+variable {allows : Nat → Bool} {root : Origin} {p : Schema.Program} {f : Func} {b : Raw.Budget} {obs : Machine.Obs}
   {fid : Nat} {c : Raw.Config Window} {m : Calls.State} {bs : List UInt8}
 
-theorem advances (selected : ClosedCalls p allows) : Advances allows p f b obs :=
+theorem advances (selected : ClosedCalls p allows) : Advances allows root p f b obs :=
   fun inv room w rs => advance selected inv room w rs
 
-def Safe (allows : Nat → Bool) (p : Schema.Program) (f : Func) (b : Raw.Budget) (n : Nat)
+def Safe (allows : Nat → Bool) (root : Origin) (p : Schema.Program) (f : Func) (b : Raw.Budget) (n : Nat)
     (c : Raw.Config Window) (start : Machine.Memory obs) : Prop :=
   (∀ k z t, Full.Live machine (Machine.engine obs) p f b k c start z t →
-    Inv allows p b z t.calls ∧ k + Raw.rank b z ≤ Raw.rank b c) ∧
+    Inv allows root p b z t.calls ∧ k + Raw.rank b z ≤ Raw.rank b c) ∧
   ((∃ out, Full.drive machine (Machine.engine obs) p f b n c start = .success out ∧
-      Full.Correct machine (Machine.engine obs) p f b c start out) ∨
+      Full.Correct machine (Machine.engine obs) p f b c start out ∧ root.lengths p out.memory.calls) ∨
     ∃ why i ticks, Full.drive machine (Machine.engine obs) p f b n c start = .rejected why i ticks ∧
       why ∈ [Full.Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit] ∧
-      Reason allows p f b n c start why i ticks ∧
+      Reason allows root p f b n c start why i ticks ∧
       (why = .limit → Raw.rank b c < n →
         ∃ k z t, Full.Live machine (Machine.engine obs) p f b k c start z t ∧
           k < n ∧ (Full.spent machine b z = true ∨
@@ -35,14 +35,14 @@ def Safe (allows : Nat → Bool) (p : Schema.Program) (f : Func) (b : Raw.Budget
               Full.effectAt machine (Machine.engine obs) p f t z.live.stack = .error .limit)) ∧
           i = Full.place machine z.live.stack ∧ ticks = z.ticks + 1))
 
-theorem safe (selected : ClosedCalls p allows) (inv : Inv allows p b c m)
+theorem safe (selected : ClosedCalls p allows) (inv : Inv allows root p b c m)
     (distinct : (Calls.engine.books m).Nodup)
     (w : Effects.World) (rs : Machine.Tape obs) (n : Nat) :
-    Safe allows p f b n c ⟨m,w,rs⟩ := by
-  have step : Advances allows p f b obs := advances selected
+    Safe allows root p f b n c ⟨m,w,rs⟩ := by
+  have step : Advances allows root p f b obs := advances selected
   refine ⟨fun _ _ _ path => remains step inv path,?_⟩
   rcases outcome step inv w rs n with ⟨out,run,correct⟩ | ⟨why,i,ticks,bad,cause,where'⟩
-  · exact .inl ⟨out,run,correct distinct⟩
+  · exact .inl ⟨out,run,correct distinct,restored step inv run⟩
   · refine .inr ⟨why,i,ticks,bad,cause,where',?_⟩
     rintro rfl enough
     obtain ⟨k,z,t,path,_,less,spent,atSite,time⟩ := rankBound step inv w rs enough bad
@@ -52,7 +52,7 @@ def ProtectedWith (allows : Nat → Bool) (p : Schema.Program) (fid : Nat) (f : 
   ∀ args, Static.Admissible p f args → ∀ b : Raw.Budget, 0 < b.depth →
     ∀ input : Calls.Oracle, ∃ s code, f.body = some code ∧ Calls.prepare p f args = some s ∧
       ∀ (obs : Machine.Obs) (w : Effects.World) (rs : Machine.Tape obs) (n : Nat),
-        Safe allows p f b n ⟨Raw.start machine fid code,[],0⟩ ⟨Calls.boot f fid s b input,w,rs⟩
+        Safe allows ⟨f,args⟩ p f b n ⟨Raw.start machine fid code,[],0⟩ ⟨Calls.boot f fid s b input,w,rs⟩
 
 theorem selectedEntry (selected : ClosedCalls p allows) (good : accepts p f allows = true)
     (index : p.fns[fid]? = some f) : ProtectedWith allows p fid f := by

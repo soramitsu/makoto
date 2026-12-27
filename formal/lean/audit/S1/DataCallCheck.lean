@@ -110,6 +110,7 @@ def callee (st : St) (dst : Option Nat) (i : Nat) (args : List Arg) (ghosts : Li
 def readyOutput (st : St) (out : Output) : Bool :=
   decide (.Io ∈ f.effects) && match out with
   | .literal _ => true
+  | .bytes _ => false
   | .scalar ty l => (f.locals[l]?).any (fun d => decide (d.ty = ty)) && st.ready ⟨l,[]⟩
 
 /-- Statements with one normal successor. -/

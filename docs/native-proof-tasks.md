@@ -19015,6 +19015,28 @@ The next refusals include exclusive parameters at nested calls, byte
 output and Echo's shared, task and synchronization types. This result
 covers safety. It leaves termination and contract satisfaction open.
 
+#### Exclusive loans and call depth in the Windows services
+
+After the Windows host question replay, run
+`python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-selected --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+and
+`python3 -B "$audit/data_subset.py" --work /tmp/s1-subsets --checked /tmp/s1-task/lean --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"`
+in fresh directories. The [stack check](../formal/lean/audit/S1/real_goals.md#exclusive-loans-console-bytes-and-stack-depth)
+audited 1,311 declarations. It covers **29/32 service bodies** and
+**51/57 host sites**, including the exclusive TLS buffers and all ten
+byte output sites. The check rejected 148 selection and call changes.
+The [depth scan](../formal/lean/audit/S1/HostDepthSelectionProbe.lean)
+found bounds of at most four frames and refused all 18 reduced bounds
+above a single frame and a recursive control. The data subset retained
+52/74 Windows bodies and the 16 discharged scalar goals.
+
+The first remaining bodies are Echo's `serve_connection`, `main` and
+its spawned closure. Their shared handles, task operations and
+synchronization need a preservation proof. The stack result still
+permits named faults and step limits. Proving the source contracts,
+termination where required and correspondence to the deployed
+scheduler remains open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

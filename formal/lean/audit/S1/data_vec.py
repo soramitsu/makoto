@@ -19,9 +19,10 @@ PROOFS = {
     "KeptLength": (STATIC,"!covers q.proj e.2.1.proj || decide (deep e.2.1.proj < depth q elems) }",
                    "!covers q.proj e.2.1.proj || true }",MODEL,"unmeasured"),
     "BareStorage": (STATIC,"(bare || apart h.1 q))) ++ [(q,bare)] }","(bare || apart h.1 q))) ++ [(q,true)] }",MODEL,"emptied"),
-    "UncheckedRoom": (PLACES,"!(opOf g).any demands)","(!(opOf g).any demands || true))",PLACES,"sureLend"),
-    "OnlyPlaces": (PLACES,"theorem placesLend : Lends places Sound","theorem placesLend : Lends places fun _ _ _ s args => Disjoint s args",
-                   PLACES,"placesLend"),
+    "UncheckedRoom": (PLACES,"!(opOf g).any demands)","(!(opOf g).any demands || true))",PLACES,"sureWithLend"),
+    "OnlyPlaces": (PLACES,"theorem placesWithLend (constants : Bool) : Lends (placesWith constants) Sound",
+                   "theorem placesWithLend (constants : Bool) : Lends (placesWith constants) fun _ _ _ s args => Disjoint s args",
+                   PLACES,"placesWithLend"),
     "EmptiedLoan": (FRAME,"s.live.back.all fun x => intact p g s.live.store x.1","true",RUN,"ensured"),
     "ForgottenEntry": (FRAME,"(seen (s.live.views ++ s.live.back.map (·.1)) 0 s.live.store.locals).isEmpty && v.live","v.live",RUN,"ensured"),
 }

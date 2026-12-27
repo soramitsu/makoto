@@ -7,14 +7,14 @@ open Schema Raw Full Static
 set_option autoImplicit false
 set_option maxHeartbeats 6000000
 
-variable {allows : Nat → Bool} {p : Schema.Program} {f : Func} {m : Calls.State} {c : Raw.Config Window}
+variable {allows : Nat → Bool} {root : Origin} {p : Schema.Program} {f : Func} {m : Calls.State} {c : Raw.Config Window}
   {b : Raw.Budget} {obs : Machine.Obs}
 
 theorem advance (selected : ClosedCalls p allows)
-    (inv : Inv allows p b c m) (room : spent machine b c = false)
+    (inv : Inv allows root p b c m) (room : spent machine b c = false)
     (w : Effects.World) (rs : Machine.Tape obs) :
     Checked allows c m (effectAt machine (Machine.engine obs) p f ⟨m,w,rs⟩ c.live.stack)
-      (Ends allows p b c) := by
+      (Ends allows root p b c) := by
   obtain ⟨g,inv⟩ := inv
   have good := inv.good
   obtain ⟨st,live,ok⟩ := inv.checked
@@ -33,7 +33,7 @@ theorem advance (selected : ClosedCalls p allows)
       simp only [block,Option.some.injEq] at code
       subst o
       refine continues inv (out := m.live.store) (k := k) (n := c.ticks)
-        (waited := c.live.waited) ?_ live (fine.1 st rfl)
+        (waited := c.live.waited) ?_ live (fun _ _ _ _ => .refl) (fine.1 st rfl)
       simp only [Raw.step,top,Raw.dispatch,found,Raw.fetch,moving,Config.set]
       trivial
     | some pair =>
@@ -57,7 +57,7 @@ theorem advance (selected : ClosedCalls p allows)
       obtain ⟨e,sub,again⟩ := ok
       refine continues inv (out := m.live.store)
         (k := .block (machine.start l.head)::.loop l .head false::k)
-        (n := c.ticks+1) (waited := c.live.waited) ?_ live ⟨e,sub,?_⟩
+        (n := c.ticks+1) (waited := c.live.waited) ?_ live (fun _ _ _ _ => .refl) ⟨e,sub,?_⟩
       · simp only [Raw.step,top,Raw.dispatch,phaseStep,left,if_false,moving,Config.set]
         trivial
       · show Flows p g allows (machine.rest (machine.start l.head)) e _
@@ -65,24 +65,24 @@ theorem advance (selected : ClosedCalls p allows)
         exact looped again
     | head =>
       obtain ⟨u,read,leave,body⟩ := ok
-      obtain ⟨out,adv,ran,pass,post⟩ := guardStep (functionParts good).2.1 live read w rs
+      obtain ⟨out,adv,ran,pass,fixed,post⟩ := guardStep (functionParts good).2.1 live read w rs
       rw [effectAt,ran]
       cases choose : adv.condition with
       | true =>
         refine continues inv (k := .block (machine.start l.body)::.loop l .body false::k)
-          (n := c.ticks) (waited := c.live.waited) ?_ post (.self ?_)
+          (n := c.ticks) (waited := c.live.waited) ?_ post fixed (.self ?_)
         · simp only [Raw.step,top,Raw.dispatch,phaseStep,pass,choose,Bool.false_eq_true,if_false,if_true,moving,Config.set]
           trivial
         · show Flows p g allows (machine.rest (machine.start l.body)) u _
           rw [machine.init]
           exact body
       | false =>
-        refine continues inv (k := k) (n := c.ticks) (waited := c.live.waited) ?_ post leave
+        refine continues inv (k := k) (n := c.ticks) (waited := c.live.waited) ?_ post fixed leave
         simp only [Raw.step,top,Raw.dispatch,phaseStep,pass,choose,Bool.false_eq_true,if_false,moving,Config.set]
         trivial
     | body =>
       refine continues inv (out := m.live.store) (k := .loop l .top false::k) (n := c.ticks)
-        (waited := c.live.waited) ?_ live (.self ok)
+        (waited := c.live.waited) ?_ live (fun _ _ _ _ => .refl) (.self ok)
       simp only [Raw.step,top,Raw.dispatch,phaseStep,moving,Config.set]
       trivial
 

@@ -19,6 +19,10 @@ private theorem protectedViews {k : StmtKind}
   rw [live.shared]
   exact (Bool.and_eq_true_iff.mp quiet).1
 
+private theorem branchFixed {s : Store} {d : Full.Change}
+    (ran : Full.branch s cond = .ok d) : Calls.Fixed p f s d.data :=
+  fun _ _ _ _ => Calls.insideStays (f := f) (k := .If cond [] []) (d := d) (by simp [Calls.whole]) ran
+
 /-- At a loop test, a checked boolean operand cannot move a shared
     parameter. The view check in Calls.branch succeeds automatically. -/
 theorem guardStep (closed : Static.Closed p f)
@@ -27,9 +31,10 @@ theorem guardStep (closed : Static.Closed p f)
     (w : Effects.World) (rs : Machine.Tape obs) :
     ∃ out adv, (Machine.engine obs).branch ⟨m,w,rs⟩ cond =
       .ok {data := ⟨Machine.put m out,w,rs⟩,advice := adv} ∧
-      adv.failed = false ∧ StaticSite.Frame p f (Calls.viewsOf f) u (Machine.put m out) := by
+      adv.failed = false ∧ Calls.Fixed p f m.live.store out ∧
+      StaticSite.Frame p f (Calls.viewsOf f) u (Machine.put m out) := by
   obtain ⟨q,t,ran,model⟩ := Static.branchOk live.model ok
-  refine ⟨t,{condition := q},?_,rfl,live.put closed model (live.tickets.branch ran)⟩
+  refine ⟨t,{condition := q},?_,rfl,branchFixed ran,live.put closed model (live.tickets.branch ran)⟩
   simp only [Machine.engine,Calls.branch,Calls.condStill ok,ran]
   rfl
 
@@ -41,6 +46,7 @@ theorem ifStep {yes no : Block} (closed : Static.Closed p f)
     ∃ out adv body, Machine.perform p ⟨m,w,rs⟩ (.If cond yes no) =
       .ok {data := ⟨Machine.put m out,w,rs⟩,advice := adv} ∧
       Raw.plan p adv ⟨.If cond yes no,site,sp⟩ = .enter body ∧
+      Calls.Fixed p f m.live.store out ∧
       ∃ a result, StaticSite.Frame p f (Calls.viewsOf f) a (Machine.put m out) ∧
         block p f allows body a = some result ∧
         (∀ e, result.next = some e → ∃ e', Static.Sub p f e e' ∧ o.next = some e') ∧
@@ -49,7 +55,7 @@ theorem ifStep {yes no : Block} (closed : Static.Closed p f)
     Option.some.injEq,Prod.exists] at ok
   obtain ⟨_,v,read,_,rfl,a,one,b,two,rfl⟩ := ok
   obtain ⟨q,t,ran,model⟩ := Static.branchOk live.model read
-  refine ⟨t,{condition := q},if q then yes else no,?_,rfl,v,if q then a else b,?_⟩
+  refine ⟨t,{condition := q},if q then yes else no,?_,rfl,branchFixed ran,v,if q then a else b,?_⟩
   · simp only [Machine.perform,Machine.marked,Bool.false_eq_true,ite_false,Calls.perform,
       live.active,protectedViews live quiet,Calls.inside,Full.perform,ran]
     rfl
@@ -99,6 +105,7 @@ theorem switchStep {scrutinee : Schema.Operand} {as : List SwitchArm} (closed : 
     ∃ out adv body, Machine.perform p ⟨m,w,rs⟩ (.Switch scrutinee as) =
       .ok {data := ⟨Machine.put m out,w,rs⟩,advice := adv} ∧
       Raw.plan p adv ⟨.Switch scrutinee as,site,sp⟩ = .enter body ∧
+      Calls.Fixed p f m.live.store out ∧
       ∃ a result, StaticSite.Frame p f (Calls.viewsOf f) a (Machine.put m out) ∧
         block p f allows body a = some result ∧
         (∀ e, result.next = some e → ∃ e', Static.Sub p f e e' ∧ o.next = some e') ∧
@@ -117,7 +124,17 @@ theorem switchStep {scrutinee : Schema.Operand} {as : List SwitchArm} (closed : 
   obtain ⟨_,z,known,body,inside⟩ := armAt checked i y atArm
   rw [start] at known
   cases known
-  refine ⟨t,{arm := i},y.body,?_,?_,a,z,live.put closed model (live.tickets.selected ran),body,?_,?_⟩
+  have fixed : Calls.Fixed p f m.live.store t := by
+    intro l d decl slice
+    refine Calls.insideStays (f := f) (d := {data := t,advice := {arm := i}})
+      (k := .Switch scrutinee as) ?_ ran
+    intro inside
+    obtain ⟨arm,member,bound⟩ := List.mem_flatMap.mp inside
+    obtain ⟨j,found⟩ := List.mem_iff_getElem?.mp member
+    obtain ⟨_,_,arrive,_,_⟩ := armAt checked j arm found
+    rw [Calls.arrivedFlat arrive bound decl] at slice
+    contradiction
+  refine ⟨t,{arm := i},y.body,?_,?_,fixed,a,z,live.put closed model (live.tickets.selected ran),body,?_,?_⟩
   · simp only [Machine.perform,Machine.marked,Bool.false_eq_true,ite_false,Calls.perform,
       live.active,protectedViews live quiet,Calls.inside,Full.perform,ran]
     rfl

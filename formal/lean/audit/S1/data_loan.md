@@ -52,6 +52,13 @@ contracts, and this packet does not prove that these hold in the reached store.
 
 ## Theorems
 
+`placesWithLend` and `sureWithLend` now take a flag for shared byte
+constants. The existing rules `places` and `sure` keep it disabled.
+The host stack enables it for calls that can mix byte constants with
+exclusive loans. A constant must be a checked byte array passed to a
+shared byte slice. It adds no caller location to the loans restored on
+return.
+
 * `placesLend`: the rule `places` is lawful with the obligation `Disjoint`.
 * `placesFromBytes`: for package bytes that decode to `p` with
   `accepts places p = true`, an entry function with value parameters,
@@ -150,10 +157,10 @@ validator, the interpreter or Ukehi.
 
 ## Controls
 
-* Fifteen changes to the machine, the checker or a statement must fail at a
-  named theorem. They include a loan that stays with the caller, a write-back
-  that is skipped, a pair of equal places, an index read from a lent local, and
-  the theorem without its obligation.
+* Sixteen changes to the machine, the checker or a statement must fail at a
+  named theorem. They include a loan that stays with the caller, a skipped
+  write-back, equal places, an index read from a lent local, a byte constant
+  accepted as a slice of 16-bit integers, and a missing proof obligation.
 * Four changes to the Rust validator make it accept directed programs with an
   ill-formed run. The comparison must report each of them. The changes remove the
   conflict rule, keep the variant facts after an exclusive loan, lend a place with
@@ -182,3 +189,7 @@ python3.12 -B data_loan.py --archive /path/to/new/folder
 
 `--work` replays all modules, also those of `data_call`, and runs the comparisons
 and all controls. `--archive` needs neither Rust nor Lean.
+
+The historical report digest applies to its original source and controls.
+The current proof controls include the new byte-constant test. See the
+[replay requirements](data_goal.md) before replacing a report digest.

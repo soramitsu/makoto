@@ -120,6 +120,12 @@ private def inspect (path name : String) (count sites : Nat)
         match StaticFlow.block p f (fun _ => false) code (Static.begin f) with
         | none => refusal p f (body.length+1) code (Static.begin f)
         | some _ => "unfinished body"
+      -- The byte printer is now checked locally. These two callers
+      -- reach a direct call before the isolated checker has to stop.
+      match name,i with
+      | "files",7 => unless why == "site 37 call main::files" do failCase "Files refusal changed"
+      | "crypto",5 => unless why == "site 17 call main::sign" do failCase "Crypto refusal changed"
+      | _,_ => pure ()
       IO.println s!"refuse {label} {why}"
   unless ids == List.range' 5 count && seen == sites && passed == expected && covered == calls do
     failCase s!"changed flow coverage for {name}"

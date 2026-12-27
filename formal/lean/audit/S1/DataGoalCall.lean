@@ -1137,6 +1137,7 @@ theorem called (finite : L.tot = true → f.mayDiverge = false) (falls : ∀ vs,
     cases event <;> simp only [Option.bind_eq_some_iff,Option.some.injEq] at ok
     · obtain ⟨_,_,rfl⟩ := ok; rfl
     · obtain ⟨_,_,_,_,rfl⟩ := ok; rfl
+    · simp at ok
   split at ok
   · rename_i read
     obtain ⟨g,fn,target⟩ := (Option.any_eq_true ..).mp read
