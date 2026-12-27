@@ -18466,6 +18466,23 @@ the accounting, dispatch and local-store premises from the entire
 service, wakeups and final reclamation remain open. The ordinary
 coverage comparison is unchanged.
 
+#### Gate package at all positive depths
+
+```sh
+python3 -B formal/lean/audit/S1/gate_depth.py --work /tmp/s1-gate-depth \
+  --bundle /tmp/s1-gate-bundle/proof --finite /tmp/s1-host-finite/proof \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
+```
+
+The [mixed package replay](../formal/lean/audit/S1/real_goals.md#gate-at-arbitrary-depth)
+audited 145 declarations, four Gate bodies and two examples. All 15
+negative controls were rejected. The canonical byte check supplies
+the package conditions and correctness at every positive call depth,
+step budget, console input, host observation and allocation cursor,
+including return thresholds for both scalar bodies. Arbitrary v2
+generation, task execution and production correspondence remain open.
+Ordinary coverage stays at 54/74 bodies and 648/847 questions.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -966,3 +966,43 @@ the interpretation of specification functions explicit. It does not
 establish correspondence to arbitrary Rust Ukehi questions, discharge
 the input and budget quantifiers for every allocating body, or provide
 task semantics for this interpreter.
+
+
+## Gate at arbitrary depth
+
+After the [bundle](#combining-gate-execution-and-contract-examples)
+and [finite replay](#finite-tables-in-the-mixed-interpreter), run
+
+```sh
+python3 -B "$audit/gate_depth.py" --work /tmp/s1-gate-depth \
+  --bundle /tmp/s1-gate-bundle/proof --finite /tmp/s1-host-finite/proof \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
+```
+
+[The package proof](HostDepthGate.lean) derives the mixed interpreter's
+`AllGoals` and `Correct` for every starting allocation cursor from a
+single check of the canonical Gate bytes. It retains both signed
+example checks and the original argument and result predicates. Both
+scalar bodies have return thresholds. The declarations of draw and
+main permit divergence, as required by the possible stream of repeated
+random-source errors. Their ensures lists are empty. The stronger
+claims about the exact accepted byte and unused tape are still supplied
+by the reference executions at depths two and three.
+
+[The scan](HostDepthScan.lean) follows callees, loops and all alternatives
+and checks a bound on additional activations. Exhaustion of the scan
+budget fails the check. [The step proof](HostDepthStep.lean) preserves
+the bound through calls, returns and loop jumps. The [transfer](HostDepthProof.lean)
+keeps the active and saved data frames equal while varying the room
+left and the unused console input. It quantifies over every admissible
+host reply. Smaller budgets can refuse at a call, so the return mode
+also requires a bound at the target depth. [Scalar replay](HostDepthScalar.lean)
+establishes that bound even at depth one. The allocator bridge preserves
+the result under every allocation policy.
+
+The Windows replay checked 145 declarations, all four bodies and both
+examples. It refused two underestimates, six nested calls at zero room,
+six altered programs and trailing input. This route requires bodyless
+host declarations and excludes heap operations and console byte readers.
+It does not supply the general v2 generator, task execution or a
+correspondence theorem for production Ukehi.
