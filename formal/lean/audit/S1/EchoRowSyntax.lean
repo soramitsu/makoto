@@ -49,6 +49,7 @@ private def term : Term → String
   | .all i t a => s!"(.all {i} {ty t} {term a})"
   | .len a => s!"(.len {term a})"
   | .get t a b => s!"(.get {ty t} {term a} {term b})"
+  | .set b a i v => s!"(.set {b} {term a} {term i} {term v})"
   | .app i a => s!"(.app {i} {term a})"
   | .pick t k j s a b => s!"(.pick {ty t} {arg k} {arg j} {term s} {term a} {term b})"
   | _ => "?"
@@ -56,10 +57,16 @@ private def term : Term → String
 private def issue {α : Type} (msg : String) : IO α := throw (IO.userError msg)
 
 def main (args : List String) : IO Unit := do
-  let [path] := args | issue "expected echo.json"
+  let path::rest := args | issue "expected echo.json"
+  let i ← match rest with
+    | [] => pure 17
+    | [index] => match index.toNat? with
+      | some i => pure i
+      | none => issue "function index"
+    | _ => issue "expected one optional function index"
   let some p := EchoModel.decode (← IO.FS.readBinFile path).data.toList | issue "Core"
-  let some f := p.fns[17]? | issue "function"
-  let some gs := goals p f | issue "parser"
+  let some f := p.fns[i]? | issue "function"
+  let some gs := goals p f | issue "goals"
   for g in gs do
     for x in g.binders do IO.println s!"v {x.id} {ty x.ty}"
     for h in g.hyps do IO.println s!"h {term h}"

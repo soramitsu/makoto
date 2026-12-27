@@ -1,15 +1,24 @@
-"""Build checked syntax and interpretation lemmas for the Echo parser."""
+"""Certify selected Echo bodies from their generated rows and released statements."""
 
 import argparse
 import re
 import textwrap
 from pathlib import Path
 
+import data_subset
 import echo_model
 import real_goals as real
 import released_claims as released
 import windows_values as values
 
+HERE = Path(__file__).resolve().parent
+
+# The slot and count are checked independently by the row probes.
+TABLES = {
+    "": ("echo::parse_port", 17, 40),
+    "Shift": ("main::shift", 6, 27),
+    "Frame": ("lines::frame", 20, 33),
+}
 CARRIERS = {
     "(.Slice (.Int .U8))": ("List Int", "imageList", "fitList"),
     "(.Option (.Int .U16))": ("Option Int", "imageOption", "fitOption"),
@@ -17,22 +26,22 @@ CARRIERS = {
     ".MathInt": ("Int", "Image.int", "fitMath"),
     **{f"(.Int .{t})": ("Int", "Image.int", "fitInt") for t in ("U8", "U16", "U32", "U64", "Usize")},
 }
-PROLOGUE = """namespace Makoto.S1.Raw.Full.Goal.EchoRows
+PROLOGUE = """namespace Makoto.S1.Raw.Full.Goal.EchoRows{suffix}
 open Schema MakotoPkg.m_echo
 set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 6000000
 set_option linter.unusedSimpArgs false
 """
-END = "end Makoto.S1.Raw.Full.Goal.EchoRows"
+END = "end Makoto.S1.Raw.Full.Goal.EchoRows{suffix}"
 SIMPLIFY = """Term.holdsEq,Term.holdsAnd,Term.holdsLe,Term.holdsLt,Term.holdsGt,
       Term.holdsNot,Term.holdsOr,Term.holdsImp,Term.holdsApp,Term.valApp,Term.valVar,
-      Term.valInt,Term.valLen,Term.valGet,Term.valBin,Term.valTest,Term.valCons,Term.valNil,
+      Term.valInt,Term.valLen,Term.valGet,Term.valSet,imageSet,listEq,Term.valBin,Term.valTest,Term.valCons,Term.valNil,
       Term.valNode,holdsAllInt,holdsAllMath,withFree,withBound,judgedEq,Image.numInt,
-      Image.childrenNode,intEq,boolEq,optionEq,optionSome,optionNone,len,get,numeric"""
+      Image.childrenNode,intEq,boolEq,optionEq,optionSome,optionNone,len,get,numeric,Term.holdsNe,ne_eq"""
 
 
-def candidates(lines):
+def candidates(lines, count=40):
     bindings, hyps, result = {}, [], []
     for line in lines:
         tag, value = line.split(" ", 1)
@@ -49,7 +58,7 @@ def candidates(lines):
                 hyps.append(value)
         else:
             raise ValueError("unrecognized row")
-    real.require(not bindings and not hyps and len(result) == 40, "incomplete syntax")
+    real.require(not bindings and not hyps and len(result) == count, "incomplete syntax")
     return result
 
 
@@ -93,14 +102,14 @@ def interpretation(k, term, statement, bindings):
     ), f"(meaning{k} {' '.join(uses)})"
 
 
-def tables(syntax, statements):
+def tables(syntax, statements, suffix=""):
     """Use the released binder order to name values, never to guess a Core slot.
 
     Each distinct pair of candidate term and renamed proposition gets an
     equivalence proof. The checked table is compared with the actual Lean
     syntax before any row proof can be applied to an obligation.
     """
-    facts = ["import EchoRowFacts", PROLOGUE]
+    facts = ["import EchoRowFacts", PROLOGUE.format(suffix=suffix)]
     known, rows = {}, []
     for index, ((bindings, hyps, claim), original) in enumerate(zip(syntax, statements, strict=True)):
         lines = original["raw"].splitlines()
@@ -125,12 +134,12 @@ def tables(syntax, statements):
             k, use = known[key]
             declarations.append(f"form{k}")
             matches.append(use)
-        rows.append(row_proof(index, bindings, declarations, matches))
-    facts.append(END)
+        rows.append(row_proof(index, bindings, declarations, matches, suffix))
+    facts.append(END.format(suffix=suffix))
     return "\n\n".join(facts), rows
 
 
-def row_proof(index, bindings, terms, matches):
+def row_proof(index, bindings, terms, matches, suffix):
     pairs = ",".join(f"({n},{t})" for n, t in bindings.items())
     args = " ".join(f"v{n}" for n in bindings)
     premise = " ".join(f"x{n}" for n in bindings)
@@ -150,7 +159,7 @@ def row_proof(index, bindings, terms, matches):
     # the last two hypotheses. Split on the result to reduce both matches.
     returns = [n for n, ty in bindings.items() if ty.startswith("(.Option")]
     step = "have answer :=" if returns else "exact"
-    lines.append(f"  {step} WindowsValues.claim{index} {args} first")
+    lines.append(f"  {step} WindowsValues{suffix}.claim{index} {args} first")
     lines.extend(f"    ({use}.mp h{i})" for i, use in enumerate(matches[1:-1], 2))
     if returns:
         (result,) = returns
@@ -158,11 +167,11 @@ def row_proof(index, bindings, terms, matches):
     return "\n".join(lines)
 
 
-def direct(rows):
+def direct(rows, suffix=""):
     claims = [
         "import EchoValues",
         "open MakotoPkg.m_echo",
-        "namespace Makoto.S1.WindowsValues",
+        f"namespace Makoto.S1.WindowsValues{suffix}",
         "set_option autoImplicit false",
         "set_option linter.unusedVariables false",
         "set_option maxHeartbeats 2000000",
@@ -171,25 +180,35 @@ def direct(rows):
     for i, g in enumerate(rows):
         body = textwrap.indent(values.proof("echo", g), "  ")
         claims.append(f"theorem claim{i} :\n{g['raw']} := by\n{body}")
-    claims.append("end Makoto.S1.WindowsValues")
+    claims.append(f"end Makoto.S1.WindowsValues{suffix}")
     return "\n".join(claims) + "\n"
 
 
-def modules(syntax, rows):
-    meanings, proofs = tables(syntax, rows)
-    result = {"EchoRowMeanings": meanings + "\n"}
+def modules(syntax, rows, item=""):
+    prefix, suffix = ("Echo" + item, "." + item) if item else ("EchoRow", "")
+    slot = TABLES[item][1]
+    meanings, proofs = tables(syntax, rows, suffix)
+    result = {prefix + "Meanings": meanings + "\n"}
+    prologue, end = PROLOGUE.format(suffix=suffix), END.format(suffix=suffix)
     imports = []
     for index in range(0, len(proofs), 5):
-        name = f"EchoRows{index}"
-        head = "import EchoRowMeanings\nimport EchoRowClaims\nimport EchoRowBridge\n"
-        result[name] = head + PROLOGUE + "\n\n".join(proofs[index : index + 5]) + "\n" + END + "\n"
+        name = f"{prefix}Rows{index}" if item else f"EchoRows{index}"
+        head = f"import {prefix}Meanings\nimport {prefix}Claims\nimport EchoRowBridge\n"
+        result[name] = head + prologue + "\n\n".join(proofs[index : index + 5]) + "\n" + end + "\n"
         imports.append("import " + name)
     table = ",".join(f"row{i}" for i in range(len(rows)))
     verified = ",".join(f"proven{i}" for i in range(len(rows)))
-    result["EchoRowsChecked"] = (
+    if item:
+        imports.append("import EchoSelectedRows")
+        conclusion = f"""theorem certified {{bs : List UInt8}} (ok : verifySelected allRows bs {slot} = true) :
+    Executable bs {slot} allRows := executable complete ok"""
+    else:
+        conclusion = """theorem certified {bs : List UInt8} {i : Nat} (ok : verify allRows bs i = true) :
+    Correct bs i := total complete ok"""
+    result[prefix + "Checked" if item else "EchoRowsChecked"] = (
         "\n".join(imports)
         + "\n"
-        + PROLOGUE
+        + prologue
         + f"""
 def allRows : List Row := [{table}]
 
@@ -197,11 +216,10 @@ theorem complete : ∀ r ∈ allRows, Proven r := by
   simp only [allRows,List.forall_mem_cons]
   exact ⟨{verified},fun _ h => False.elim (List.not_mem_nil h)⟩
 
-theorem certified {{bs : List UInt8}} {{i : Nat}} (ok : verify allRows bs i = true) :
-    Correct bs i := total complete ok
+{conclusion}
 
 #print axioms certified
-{END}
+{end}
 """
     )
     return result
@@ -211,37 +229,64 @@ def check(args):
     packet = argparse.Namespace(work=args.claims.resolve(), reviewed=args.reviewed.resolve())
     data = released.packet(packet, "echo")
     all_rows = released.bind("echo", data, released.package.sources()["Makoto.Prelude"])
-    selected = [r for r in all_rows if r["item"] == "echo::parse_port"]
-    real.require(len(all_rows) == 233 and len(selected) == 40, "parser inventory")
+    real.require(len(all_rows) == 233, "Echo inventory")
     tree = args.work.resolve()
-    first = {
-        n: (real.HERE / (n + ".lean")).read_text(encoding="utf-8")
-        for n in (*echo_model.MODULES, "EchoRowFacts", "EchoRowBridge")
-    }
-    first["EchoRowClaims"] = direct(selected)
+    base = (*echo_model.MODULES, *data_subset.MODULES, "EchoRowFacts", "EchoRowBridge", "EchoSelectedRows")
+    first = {n: (HERE / (n + ".lean")).read_text(encoding="utf-8") for n in dict.fromkeys(base)}
+    imports = ["EchoSelectedRows", "DataSubsetCert"]
+    selected = {}
+    for item, (name, _, count) in TABLES.items():
+        selected[item] = [r for r in all_rows if r["item"] == name]
+        real.require(len(selected[item]) == count, f"{name} inventory")
+        module = "Echo" + (item or "Row") + "Claims"
+        first[module] = direct(selected[item], "." + item if item else "")
+        imports.append(module)
     root = echo_model.GOAL + "EchoRows."
     released.replay(
-        tree, args.checked, first, [root + "total"], ["EchoRowBridge", "EchoRowClaims"], data[2]["definitions"]
+        tree, args.checked, first, [root + "total", root + "executable"], imports, data[2]["definitions"]
     )
     core = tree / "echo.json"
     core.write_bytes(data[0])
-    lines = released.machine.execute(tree, ["--run", real.HERE / "EchoRowSyntax.lean", core])
-    syntax = candidates(lines)
-    generated = modules(syntax, selected)
+    generated, targets, roots = {}, [], []
+    for item, (_, slot, count) in TABLES.items():
+        lines = released.machine.execute(tree, ["--run", HERE / "EchoRowSyntax.lean", core, str(slot)])
+        generated.update(modules(candidates(lines, count), selected[item], item))
+        scope = root + (item + "." if item else "")
+        targets.extend([scope + "certified", scope + "complete"])
+        roots.append("Echo" + (item or "Rows") + "Checked")
+    for name in ("EchoPortLiteral", "EchoPortAssertions", "EchoPair", "EchoSelection"):
+        generated[name] = (HERE / (name + ".lean")).read_text(encoding="utf-8")
+    targets.extend(echo_model.GOAL + "EchoPortLiteral." + key for key in ("forced", "valid", "sound", "certified"))
+    targets.extend(echo_model.GOAL + "EchoPair." + key for key in ("transfer", "afterFirst", "afterSecond", "valid"))
+    targets.extend(echo_model.GOAL + "EchoSelection." + key for key in ("sound", "certified"))
+    roots.append("EchoSelection")
     released.machine.replay(tree, generated, 2)
-    audit = released.machine.scalar.verified.theorem_audit(
-        list(generated), [root + "certified", root + "complete"], ["EchoRowsChecked"]
-    )
+    audit = released.machine.scalar.verified.theorem_audit(list(generated), targets, roots)
     print(*released.machine.execute(tree, ["--stdin"], audit), sep="\n")
-    results = released.machine.execute(tree, ["--run", real.HERE / "EchoRowProbe.lean", core])
-    real.require(
-        results == ["Echo parser verified 40 semantic rows and refused 7 table edits."],
-        f"unexpected row controls {results!r}",
-    )
+    probes = {
+        "EchoSelectionProbe": [
+            "Echo checked 115 questions in 6 bodies, including 9 in the two-shift caller.",
+            "Rejected 27 missing premises, 9 false claims, 2 altered shifts and 1 missing callee.",
+        ],
+        "EchoRowProbe": ["Echo parser verified 40 semantic rows and refused 7 table edits."],
+        "EchoPortAssertionsProbe": [
+            "Echo port checks proved 46 rows across 3 functions and ran 2 callers and 21 parser inputs.",
+            "Rejected 30 assertion and 105 comparison edits, 2 changed calls and 1 missing callee.",
+        ],
+        "EchoFrameProbe": [
+            "Echo frame verified 33 semantic rows, 7 table edits, 1 code edit and 681 executions."
+        ],
+        "EchoShiftProbe": [
+            "Echo shift verified 27 semantic rows, 7 table edits, 1 code edit and 56 executions."
+        ],
+    }
+    for name, expected in probes.items():
+        results = released.machine.execute(tree, ["--run", HERE / (name + ".lean"), core])
+        real.require(results == expected, f"unexpected {name} controls {results!r}")
+        print(*results, sep="\n")
     real.require(
         data == released.packet(packet, "echo") and core.read_bytes() == data[0], "changed Echo release inputs"
     )
-    print(*results, sep="\n")
 
 
 if __name__ == "__main__":

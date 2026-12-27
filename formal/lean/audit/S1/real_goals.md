@@ -1585,8 +1585,9 @@ Crypto selection contributes no coverage.
 | Crypto | none | 0 | 0 |
 | TLS | 5 | 13 | 13 |
 
-The separate [Echo parser check](EchoRowBridge.lean) discharges the 40
-obligations of slot 17. It does not discharge the other five Echo bodies.
+The [combined Echo check](#six-echo-functions-in-one-program) now
+discharges the entire Echo selection alongside the scalar checker
+for Gate, Files and TLS.
 
 ## Static preparation of Windows host calls
 
@@ -1849,3 +1850,37 @@ rules establish four index checks and four return clauses at slot 7.
 conclusions and decoded contract clauses. This proves the wrapper against
 the modeled operation. The operation's implementation and caller
 correctness remain separate proof obligations.
+
+## Six Echo functions in one program
+
+Repeat the Echo row audit with the reviewed Echo archive, its complete
+claims and a clean proof directory. The [driver](echo_rows.py) checks
+233 release statements, regenerates candidate syntax and calls the
+[combined checker](EchoSelection.lean). Passing this byte check implies
+a unique program, a model of its definitions, validity of all 115
+selected obligations and correctness under every such model. It uses
+the ordinary program with the original calls and function indices.
+
+| Slot | Body | Questions | Proof |
+| ---: | --- | ---: | --- |
+| 6 | shift | 27 | [Semantic rows](EchoSelectedRows.lean) |
+| 11 | parses_ports | 1 | [Literal port calls](EchoPortAssertions.lean) |
+| 12 | two shifts | 9 | [Quantified byte transfers](EchoPair.lean) |
+| 17 | parse_port | 40 | [Parser and decimal interpretation](EchoRowBridge.lean) |
+| 19 | port_boundaries | 5 | [Literal port calls](EchoPortAssertions.lean) |
+| 20 | frame | 33 | [Semantic rows](EchoSelectedRows.lean) |
+
+The shift and frame tables use the same interpretation proof as the
+parser, with byte replacement and disequality included. The port rules
+use both result copies, the option type and the complete postcondition.
+The shift caller instantiates a quantified read at each retained index
+and uses the returned slice length and copy facts for array bounds.
+The second shift uses the first assertion as a hypothesis.
+
+[The joint probe](EchoSelectionProbe.lean) rejects an unclosed call,
+two changed offsets with the same question count, nine false claims
+and 27 missing premises. Separate probes exercise [the frame delimiter](EchoFrameProbe.lean),
+[shift offsets](EchoShiftProbe.lean), [port boundaries](EchoPortAssertionsProbe.lean)
+and [parser rows](EchoRowProbe.lean). The evaluator runs the concrete
+byte decision. Lean checks the implication for any successful decision.
+The remaining ten Echo bodies include the worker and host control flow.

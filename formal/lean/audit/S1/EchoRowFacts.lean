@@ -68,6 +68,12 @@ theorem fitList (h : Fit p false (.Slice (.Int .U8)) x) : ∃ vs, x = imageList 
     ((imageList xs).children.length : Int) = Makoto.Seq.len xs := by
   simp only [imageList,Image.childrenNode,List.length_map,Makoto.Seq.len]
 
+@[simp] theorem imageSet (xs : List Int) (i v : Int) :
+    Image.node .list (replace (imageList xs).children i (.int v)) =
+      imageList (Makoto.Seq.update xs i v) := by
+  simp only [imageList,Image.childrenNode,replace,Makoto.Seq.update]
+  split <;> simp [List.map_set]
+
 @[simp] theorem judgedEq (P : Prop) [Decidable P] : judged P = .bool (decide P) := by
   by_cases h : P <;> simp [judged,h]
 

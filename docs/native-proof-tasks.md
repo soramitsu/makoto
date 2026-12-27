@@ -19098,6 +19098,23 @@ The proof handles all admitted replies and admissible arguments.
 Longer blocks, branches, loops, nested calls and concurrent scheduling
 still need the corresponding implication for general Core.
 
+#### Full Windows Echo selection
+
+Repeat `python3 -B "$audit/echo_rows.py" --work /tmp/s1-echo-selected --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown`
+and `python3 -B "$audit/echo_rows_tests.py"`. The [joint byte check](../formal/lean/audit/S1/real_goals.md#six-echo-functions-in-one-program)
+establishes **115/115 obligations in six functions** including the
+40 parser rows. Two theorem audits checked 834 and 2,482 declarations.
+The five probes rejected 200 controls, including source changes with
+the original obligation counts. They ran 681 frame cases, 56 shifts,
+21 port inputs and all three callers.
+
+Together with 16 scalar questions this discharges all 131 questions
+in the ten rules v2 bodies selected by the ordinary subset checker.
+The eight Crypto wrapper questions have a separate host theorem.
+Another 118 Echo questions across ten bodies remain outside the
+selection. The general Core implication and correspondence with the
+production validator and proof checker remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
