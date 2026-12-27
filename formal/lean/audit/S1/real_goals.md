@@ -2742,3 +2742,24 @@ moves and drops that leave this parameter alone. An accepted function
 can have multiple such clauses. The check retains the source
 preconditions. It does not infer an arbitrary relation between a
 returned allocation and its payload.
+
+## Scheduler selections and the Echo worker pool
+
+[The selection rule](TaskSelection.lean) checks one proposed task
+and its supplied choices. Continuing steps correspond exactly to
+permitted successful selections. [The finite replay](TaskSelectionProgress.lean)
+extends the correspondence to reachability between running pools.
+The host predicate and lock callback still constrain supplied answers.
+The proof treats the terminal entry return separately.
+
+[The Echo parent](EchoParentChoice.lean) admits either fork outcome.
+[The worker script](EchoWorkerChoice.lean) derives lock transitions
+from live dispatches and captured word values. [The joint trace](EchoPoolRun.lean)
+uses one pool from the granted fork through the closure handoff and
+the worker's record callbacks. It keeps the parent right and unrelated
+tasks and cells. It derives the new task id and saturated counts.
+
+The pool starts with valid permissions and a live parent at the fork.
+The trace uses the worker's proved stream to represent its network
+activity. It stops before detach and shutdown. This does not establish
+fairness or every concurrent execution of the service.

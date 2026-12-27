@@ -19538,12 +19538,19 @@ python3 -B "$audit/echo_records.py" --jobs 3 --work /tmp/s1-echo-records \
 ```
 
 [The scheduled record proof](../formal/lean/audit/S1/real_goals.md#echo-workers-and-scheduled-records)
-audited 31 declarations. The probe checked four captures from
+audited 198 declarations. The probe checked four captures from
 two workers against the released callback. The totals were 4,100
 bytes received and sent. It rejected 24 changes to selected tasks,
-mutex ids, live words and record lengths. The remaining schedule
-premises include reaching the live dispatches and the transitions of
-other tasks. General Core and production correspondence remain open.
+mutex ids, live words and record lengths.
+
+The [selection replay](../formal/lean/audit/S1/real_goals.md#scheduler-selections-and-the-echo-worker-pool)
+covered join, erasure, atomic wrap and extraction, host and lock answers
+and invalid handles. Both fork outcomes and two worker orders gave nine
+bytes received and four sent, with 14 invalid choices and callback edits
+rejected. A single parent and worker pool covered three launches, closure
+entries and callbacks, including saturation and 15 invalid choices.
+The joint proof assumes a live fork and the worker stream. Detach,
+shutdown and arbitrary concurrent executions remain open.
 
 #### Mixed allocation across suspended callers
 

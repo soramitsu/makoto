@@ -20,6 +20,9 @@ TARGETS = (
 )
 
 
+CHOICES = ["TaskSelectionProbe", "EchoParentChoice", "EchoWorkerChoice", "EchoPoolRun"]
+
+
 def check(args):
     args.inputs = args.questions / "inputs"
     data, claims = echo.inputs(args)
@@ -37,15 +40,37 @@ def check(args):
     core.write_bytes(data[0])
     machine.load_dependencies(tree, [service], prior)
     pending = echo_boundaries.extend(prior, ROOT)
+    for root in CHOICES:
+        pending.update(echo_boundaries.extend(prior | pending, root))
     machine.replay(tree, pending, args.jobs)
     targets = ["Makoto.S1.HostLive.StaticFlow.Worker.Capture." + name for name in TARGETS]
-    audit = machine.scalar.verified.theorem_audit(list(pending), targets, [ROOT])
+    targets += ["Makoto.S1.Tasks.Selection." + name for name in (
+        "selected_iff", "step_iff", "progress", "follow", "run", "reachable_iff", "advance",
+    )]
+    targets += ["Makoto.S1.HostLive.StaticFlow." + name for name in (
+        "EchoParent.Fork.choose", "Worker.Joint.fromFork", "Worker.Capture.Script.execute", "Worker.Capture.Script.realize",
+    )]
+    audit = machine.scalar.verified.theorem_audit(list(pending), targets, [ROOT, *CHOICES])
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
     results = machine.execute(tree, ["--run", real.HERE / "EchoWorkerObserveProbe.lean", core])
     real.require(results == [
         "Echo worker stores, 4 captures, 4100 received and sent, 24 identity and count changes rejected"
     ], f"unexpected record results {results!r}")
     print(*results, sep="\n")
+    for probe, argv, expected in (
+        ("TaskSelectionProbe", [],
+         ("Scheduler choices, both forks, join and erase, atomic wrap and extraction, "
+         "host and lock answers, invalid handles and terminal actions checked")),
+        ("EchoPoolProbe", [core],
+         ("Echo joint pool, 3 grants and closure entries, 3 callbacks including saturation, "
+         "unchanged parent, atomic and prior task, 15 invalid selections rejected")),
+        ("EchoSelectionProbe", [core],
+         ("Echo scheduler choices, both fork outcomes, two worker orders, 9 received and 4 sent, "
+         "14 invalid selections and callback edits rejected")),
+    ):
+        seen = machine.execute(tree, ["--run", real.HERE / (probe + ".lean"), *argv])
+        real.require(seen == [expected], f"unexpected {probe} results {seen!r}")
+        print(*seen, sep="\n")
     real.require((data, claims) == echo.inputs(args) and core.read_bytes() == data[0], "changed Echo release inputs")
 
 
