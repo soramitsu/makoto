@@ -17,30 +17,90 @@ variable [Meaning] {p : Schema.Program} {f : Func} {s out : Store}
   {entry : List (Option Term)} {σ τ : Sym} {n : Nat}
   {vers : List Nat} {o : Goal.Out} {ρ : Valuation} {ℓ : Nat → Nat}
 
+variable {code : Block} {k : StmtKind} {site : Nat} {sp : Schema.Span}
+
+/-- Keep the generated suffix, its model and the entry values together.
+    The entry variables remain below the fresh name limit. -/
+def Suffix (p : Schema.Program) (f : Func) (args : List Full.Value) (code : Block) (s : Store) :=
+  Goal.Kept f s ∧ ∃ entry n vers σ o ρ ℓ,
+    HostQuestions.block p f entry none code n vers σ = some o ∧
+    Sound p true o.goals ∧ Holds p f ℓ ρ σ s ∧ Base p entry (Goal.inputs args) n ρ n
+
 omit [Meaning] in
-private theorem keptAfter (first : Calls.prepare p f args = some s)
-    (wrote : Written s a.dst a.slot a.old t out) : Goal.Kept f out := by
+private theorem keptAtStart (first : Calls.prepare p f args = some s) : Goal.Kept f s := by
   obtain ⟨locals,count,_,live,_,_⟩ := Calls.prepared first
+  intro l exclusiveAt
+  obtain ⟨param,idx,_⟩ := (Option.any_eq_true ..).mp exclusiveAt
+  have lt : l < args.length := by
+    rw [count]
+    exact List.getElem?_eq_some_iff.mp idx |>.choose
+  simp only [Goal.slot,locals,List.getElem?_append_left lt,
+    List.getElem?_eq_getElem lt,Option.getD_some]
+  exact live _ (List.getElem_mem lt)
+
+omit [Meaning] in
+private theorem keptAfter (prev : Goal.Kept f s)
+    (wrote : Written s a.dst a.slot a.old t out) : Goal.Kept f out := by
   intro l exclusiveAt
   by_cases status : l = a.dst
   · simp [Goal.slot,status,wrote.status,wrote.statusLive]
   by_cases buffer : a.slot = some l
   · simp [Goal.slot,wrote.buffer l buffer,wrote.bufferLive]
-  obtain ⟨param,idx,_⟩ := (Option.any_eq_true ..).mp exclusiveAt
-  have lt : l < args.length := by
-    rw [count]
-    exact List.getElem?_eq_some_iff.mp idx |>.choose
-  simp only [Goal.slot,wrote.other l status buffer,locals,List.getElem?_append_left lt,
-    List.getElem?_eq_getElem lt,Option.getD_some]
-  exact live _ (List.getElem_mem lt)
+  simpa only [Goal.slot,wrote.other l status buffer] using prev l exclusiveAt
 
-private theorem finish {v : Full.Value}
-    (generated : HostQuestions.block p f entry none
-      [⟨.Return (some (.Copy h.dst)),h.last,h.atReturn⟩] n vers τ = some o)
-    (good : Sound p true o.goals)
-    (state : Holds p f ℓ ρ τ out) (past : Past p entry (Goal.inputs args) ρ)
-    (kept : Goal.Kept f out) (read : Full.readOperand out (.Copy h.dst) = some (v,out)) :
-    Promises p f args out v := by
+theorem initialRows
+    (made : HostQuestions.walk p f none = some rows) (body : f.body = some code)
+    (valid : ∀ g ∈ rows, g.Valid p)
+    (good : Static.Admissible p f args) (pre : Goal.Requires p f args)
+    (initial : Calls.prepare p f args = some s) : Suffix p f args code s := by
+  simp only [HostQuestions.walk,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
+    Option.pure_def,Option.some.injEq] at made
+  obtain ⟨_,_,_,_,actual,found,one,_,σ,beginning,⟨_,state⟩,supp,x,gen,_,_,_,closed,rfl⟩ := made
+  rw [body] at found
+  cases found
+  obtain ⟨locals,_,_,_,_,typed⟩ := Calls.prepared initial
+  obtain ⟨start,past⟩ := starts' beginning (suits good) pre.1 typed (congrArg Store.locals locals)
+  obtain ⟨facts,same⟩ := supposed (ρ := seed p args) supp start.facts fun c inside z shown => by
+    have right := renders c.prop (v := ⟨Goal.inputs args,Goal.inputs args,.unit,fun _ => .unit⟩)
+      ⟨fun l t => past l t,fun l t => past l t,fun t eq => by simp [Sym.env] at eq,
+        fun i t eq => by simp [Sym.env] at eq⟩ shown
+    simp only [Right,if_true] at right
+    exact right.mpr (pre.2 c inside)
+  have model : Holds p f (fun l => (Goal.inputs args l).children.length) (seed p args) state s :=
+    ⟨start.fine,facts,by rw [same]; exact start.sim,typed,by rw [same]; exact start.long⟩
+  have sound : Sound p true x.goals := by
+    intro g inside _
+    have member : g ∈ one ++ x.goals := List.mem_append_right _ inside
+    exact Obligation.good (List.all_eq_true.mp closed g member) (valid g member)
+
+  refine ⟨keptAtStart initial,_,_,_,_,_,_,_,gen,sound,model,Nat.le_refl _,?_⟩
+  intro ρ' agrees l v at'
+  obtain ⟨d,_,lt,rfl⟩ := starting beginning (l := l) (a := v) (by rw [at']; rfl)
+  rw [← past l _ at']
+  exact (Term.sameVal (by simp [Term.low,lt]) agrees).symm
+
+theorem nextRows (left : Suffix p f args (⟨k,site,sp⟩::code) s)
+    (ready : HostLive.prepare p f s k = some a)
+    (agree : a.op ∈ HostQuestions.Fixed.operations → HostQuestions.Fixed.Agrees p obs)
+    (post : HostLive.Post obs a s w out u)
+    (wrote : Written s a.dst a.slot a.old t out) : Suffix p f args code out := by
+  obtain ⟨kept,entry,n,vers,σ,o,ρ,ℓ,gen,sound,model,base⟩ := left
+  rw [HostQuestions.block] at gen
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at gen
+  obtain ⟨first,accepted,next⟩ := gen
+  obtain ⟨r,ρ',τ,_,result⟩ := HostQuestions.symbolicPost accepted ready agree model post
+  rw [result.next] at next
+  simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at next
+  obtain ⟨last,generated,rfl⟩ := next
+  refine ⟨keptAfter kept wrote,_,_,_,_,_,_,_,generated,sound.right,result.model,
+    Nat.le_refl _,?_⟩
+  exact fun _ same => base.past _ (result.same.trans (same.less (Nat.le_add_right _ _)))
+
+theorem finish {v : Full.Value} {dst : Nat}
+    (left : Suffix p f args [⟨.Return (some (.Copy dst)),site,sp⟩] out)
+    (read : Full.readOperand out (.Copy dst) = some (v,out)) : Promises p f args out v := by
+  obtain ⟨kept,entry,n,vers,τ,o,ρ,ℓ,generated,good,state,base⟩ := left
+  have past := base.past _ .refl
   rw [HostQuestions.block] at generated
   simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at generated
   obtain ⟨x,step,next⟩ := generated
@@ -65,42 +125,13 @@ theorem walked
     (post : HostLive.Post obs a s w out u)
     (wrote : Written s a.dst a.slot a.old t out) (sameDst : a.dst = h.dst) :
     Goal.Promises p f args out (number t.status .I64) := by
-  simp only [HostQuestions.walk,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
-    Option.pure_def,Option.some.injEq] at made
-  obtain ⟨_,_,_,_,code,found,one,_,σ,beginning,⟨_,state⟩,supp,x,gen,_,_,_,closed,rfl⟩ := made
-  rw [body] at found
-  cases found
-  obtain ⟨locals,_,_,_,_,typed⟩ := Calls.prepared initial
-  obtain ⟨start,past⟩ := starts' beginning (suits good) pre.1 typed (congrArg Store.locals locals)
-  obtain ⟨facts,same⟩ := supposed (ρ := seed p args) supp start.facts fun c inside z shown => by
-    have right := renders c.prop (v := ⟨Goal.inputs args,Goal.inputs args,.unit,fun _ => .unit⟩)
-      ⟨fun l t => past l t,fun l t => past l t,fun t eq => by simp [Sym.env] at eq,
-        fun i t eq => by simp [Sym.env] at eq⟩ shown
-    simp only [Right,if_true] at right
-    exact right.mpr (pre.2 c inside)
-  have model : Holds p f (fun l => (Goal.inputs args l).children.length) (seed p args) state s :=
-    ⟨start.fine,facts,by rw [same]; exact start.sim,typed,by rw [same]; exact start.long⟩
-  have sound : Sound p true x.goals := by
-    intro g inside _
-    have member : g ∈ one ++ x.goals := List.mem_append_right _ inside
-    exact Obligation.good (List.all_eq_true.mp closed g member) (valid g member)
-  rw [Head.body,HostQuestions.block] at gen
-  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at gen
-  obtain ⟨first,accepted,next⟩ := gen
-  obtain ⟨r,ρ',τ,_,result⟩ := HostQuestions.symbolicPost accepted ready agree model post
-  rw [result.next] at next
-  simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at next
-  obtain ⟨last,generated,rfl⟩ := next
-  have later : Past p σ.cur (Goal.inputs args) ρ' := by
-    intro l v at'
-    obtain ⟨d,_,lt,rfl⟩ := starting beginning (l := l) (a := v) (by rw [at']; rfl)
-    rw [← past l _ at']
-    exact (Term.sameVal (by simp [Term.low,lt]) result.same).symm
+  have left := initialRows made body valid good pre initial
+  have tail := nextRows left ready agree post wrote
   have read : Full.readOperand out (.Copy h.dst) = some (number t.status .I64,out) := by
     rw [← sameDst]
     simp [Full.readOperand,Full.load,Full.locate,Full.resolve,Full.get,wrote.status,
       wrote.statusLive,Full.numberFree,guard]
-  exact finish generated sound.right result.model later (keptAfter initial wrote) read
+  exact finish tail read
 
 /-- Select precisely the unprojected host rule of HostQuestions.goals.
     Check both the shape of the body and the actual generator path. -/
@@ -168,4 +199,3 @@ theorem allObservations {bs : List UInt8} {i : Nat} (read : decodeAll bs = some 
 #print axioms matchesGenerator
 #print axioms allGoalsCorrect
 #print axioms allObservations
-end Makoto.S1.HostLive.StaticFlow.Wrapper

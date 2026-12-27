@@ -19115,6 +19115,18 @@ Another 118 Echo questions across ten bodies remain outside the
 selection. The general Core implication and correspondence with the
 production validator and proof checker remain open.
 
+#### Windows host sequences
+
+Run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-sequences --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+after the Windows host comparison. The [sequence proof](../formal/lean/audit/S1/real_goals.md#sequences-of-host-calls)
+extends the implication to any positive number of supported host
+calls returning the last status. The audit checked 2,056 theorem
+declarations and all eight original Crypto questions. Four test
+programs with 2, 3, 8 and 16 calls passed 12 returns, 48 limits and
+29 rejection controls. These programs retain the status clause only.
+Ordinary intervening statements, branches, loops and calls into
+other bodies remain outside the theorem.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

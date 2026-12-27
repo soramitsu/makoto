@@ -1884,3 +1884,31 @@ and 27 missing premises. Separate probes exercise [the frame delimiter](EchoFram
 and [parser rows](EchoRowProbe.lean). The evaluator runs the concrete
 byte decision. Lean checks the implication for any successful decision.
 The remaining ten Echo bodies include the worker and host control flow.
+
+## Sequences of host calls
+
+Rerun the Windows host static audit in a fresh directory. The
+[sequence theorem](HostFlowSequence.lean) accepts a nonempty sequence
+of marked direct host calls and a return that copies the last status.
+It checks the static selection, the depth scan and the unprojected
+generator path. The [suffix proof](HostFlowGoals.lean) initializes the
+preconditions once, keeps each entry value below the fresh variable
+limit and advances the symbolic state on every admitted reply. It
+retains the final values of all exclusive parameters.
+
+For any admissible arguments meeting the preconditions, validity
+of all ordered questions implies the decoded postconditions for
+every admitted tape at positive depth. Safety permits exhausted
+budgets. For totality a body of length n including the return
+requires n steps and 10n + 4 fuel. The result includes the exact
+tick count. The byte checker can supply validity from the window
+rules for every interpretation.
+
+[The probe](HostSequenceProbe.lean) first checks the eight original
+Crypto rows. It then constructs four longer test programs keeping
+only the status range clause. Each final call receives a different
+status from earlier calls. The probe checks the result, body length,
+buffer, ticks, exhaustion points, stale result aliases, wrong
+instructions and a false clause. These test programs do not increase
+the number of released bodies covered. Branches, loops and ordinary
+calls need more than this straight-line rule.
