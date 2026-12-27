@@ -2430,3 +2430,29 @@ The proof at the lock requires its input store. The counter proof
 requires non-counter actions to preserve the accepted slot between
 updates. Reaching these states from the full server and establishing
 which tasks run remain separate obligations.
+
+## Echo network call projection
+
+[The network theorem](EchoWorkerNetwork.lean) uses the worker's
+4,096-byte zero buffer and one million round limit. It checks the
+inner loop body and selected outer instructions against the decoded
+program. Its projection executes each frame and shift through the
+ordinary call engine. It executes each send through the host engine
+and gives the next send the actual returned world and reply stream.
+
+The [typed sender](HostEchoSendTyped.lean) returns at most the requested
+length, and the exclusive progress record acknowledges exactly that
+count. The [drain proof](EchoDrainSafe.lean) accounts for a short
+write before stopping. Every complete write removes a nonempty prefix.
+When another receive is possible, the live suffix has no line feed,
+has room for input and concatenates with the acknowledged prefix to
+recover the original bytes. [The receive proof](EchoReceive.lean)
+adds only the visible bytes even if the host replaces the whole suffix.
+
+[Across rounds](EchoNetwork.lean), the concatenation of prefixes
+selected by acknowledged counts is a prefix of the input. This is
+accounting in a projection over admitted responses. It establishes
+neither delivery by a remote peer nor the execution of every caller
+instruction. The per-call time bounds are independent of the limit on
+receive rounds. The lock, actual worker frames and scheduler still need
+to be connected to these calls.

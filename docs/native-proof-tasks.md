@@ -19412,6 +19412,29 @@ listener tests cover 66 counter windows, 132 decisions and one wrap
 boundary, rejecting five edits and two invalid runs. Full execution
 to those sites and general scheduling progress remain open.
 
+#### Windows Echo network projection
+
+Use the same inputs as `echo_boundaries.py` and the combined Echo
+question proof.
+
+```sh
+python3 -B "$audit/echo_worker.py" --jobs 3 --work /tmp/s1-echo-network \
+  --proof /tmp/s1-echo-program --questions /tmp/s1-task --static /tmp/s1-files-static \
+  --ports /tmp/s1-host-ports --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The 172-declaration audit](../formal/lean/audit/S1/real_goals.md#echo-network-call-projection)
+proves the network projection across the worker's million-round limit.
+The original sender returns the acknowledged count for every admitted
+reply stream. The inner loop makes at most one frame check per live
+byte, preserves the unsent suffix on continuation and counts a short
+write before stopping. Seven sender executions used 4,096-byte slices.
+The probe rejected eight declaration changes and three invalid inputs.
+Two complete frames left one pending byte. A short write returned one
+byte. The loop check refused 18 individual edits and three bad layouts.
+Reaching these calls from the actual worker and carrying the results
+to the lock and scheduler remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
