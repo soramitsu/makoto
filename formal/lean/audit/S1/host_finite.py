@@ -10,7 +10,7 @@ import data_package
 import gate_entry
 import real_goals as real
 
-MODULES = "HostOrdinary HostFinite HostFiniteFiles HostHeapBridge HostHeapFinite HostFiniteInstances".split()
+MODULES = "HostOrdinary HostFinite HostFiniteFiles HostHeapBridge HostHeapFinite HostFiniteInstances HostHeapDeclarations HostHeapLifting".split()
 
 
 def replay(tree, conditions, checked, heap):
@@ -21,13 +21,14 @@ def replay(tree, conditions, checked, heap):
     sources = data_package.sources() | gate_entry.sources()
     modules = read(MODULES)
     roots = [dep for src in modules.values() for dep in machine.scalar.imports(src) if dep not in modules]
+    roots.extend(["GateBytesResult", "HeapRecords"])
     todo = list(roots)
     while todo:
         name = todo.pop()
         if name not in sources:
             sources.update(read([name]))
             todo.extend(machine.scalar.imports(sources[name]))
-    prior = machine.closure(sources, roots + ["GateBytesResult"])
+    prior = machine.closure(sources, roots)
     machine.load_dependencies(tree, [conditions.resolve(), checked.resolve(), heap.resolve()], prior)
     machine.replay(tree, modules, 2)
     print(*machine.execute(tree, ["--stdin"], data_call.audit(modules)), sep="\n")
@@ -70,7 +71,7 @@ def main():
     tree.mkdir()
     replay(tree, args.conditions, args.checked, args.heap)
     output = cert.machine.execute(tree, ["--run", real.HERE / "HostFiniteProbe.lean", rows, *paths.values()])
-    real.require(output == ["transfer 10 20 8 10", "declarations 15 74 36 30"],
+    real.require(output == ["transfer 10 20 8 10", "declarations 15 74 36 30 20"],
                  f"unexpected mixed verifier result {output!r}")
     print(*output, sep="\n")
 

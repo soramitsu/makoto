@@ -886,11 +886,23 @@ fixed. [Both condition systems agree](HostHeapFinite.lean) under that
 premise. [Octet and Escape](HostFiniteInstances.lean) instantiate both
 interpreters in the kernel. Escape is a separate reader fixture.
 
-The replay audited 81 theorem declarations. The executable Transfer
+The [declaration rule](HostHeapDeclarations.lean) also allows both
+allocation intrinsics when they have no bodies. Attempting either one
+in the host-only evaluator gives an invalid operation. Any accepted
+host run, including a permitted budget refusal, therefore transports
+exactly to the allocator evaluator. [The forward theorem](HostHeapLifting.lean)
+applies to finite tables, to Gate's entry with arbitrary fuel and to
+Crypto's two-step prefix caller. The reverse implication still needs
+the stronger absence check. The replay also ran 20 Gate and Crypto
+executions across both allocator choices and both the released tables
+and tables with the two extra declarations.
+
+The replay audited 107 theorem declarations. The executable Transfer
 check read ten rows, 20 receipts and eight example questions, with ten
 rejections. All 15 Windows inputs (74 bodies) passed both declaration
-checks. The observer refused 36 changed host bodies and 30 inserted
-allocator tags. Those checks alone establish neither package
+checks. The observer identified 30 inserted allocator declarations,
+accepted them under the bodyless rule and rejected all 30 when given
+bodies. It also rejected 36 altered host declarations. Those checks alone establish neither package
 correctness nor coverage of additional host or allocator calls.
 
 

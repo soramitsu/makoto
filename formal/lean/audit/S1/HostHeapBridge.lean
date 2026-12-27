@@ -68,18 +68,30 @@ theorem before (r : Machine.Result C obs) (d : Machine.Change obs) :
       (liftResult next stock r).before ⟨add next stock d.data,d.advice,d.result⟩ := by
   cases r <;> rfl
 
-theorem exactRun (ok : absent p = true) :
+/-- The only permitted discrepancy is an invalid operation in
+    the original engine, and only when the caller allows it. -/
+theorem compareRuns (allow : Prop)
+    (step : ∀ (t : Machine.Memory obs) (ks : Raw.Spine C),
+      effectAt cur (HostReserve.engine obs o) p f (add next stock t) ks =
+        HostBox.ordinary (add next stock t) (effectAt cur (Machine.engine obs) p f t ks) ∨
+        allow ∧ effectAt cur (Machine.engine obs) p f t ks = .error .invalid) :
     drive cur (HostReserve.engine obs o) p f b n c (add next stock s) =
-      liftResult next stock (drive cur (Machine.engine obs) p f b n c s) := by
+      liftResult next stock (drive cur (Machine.engine obs) p f b n c s) ∨
+    allow ∧ ∃ site ticks, drive cur (Machine.engine obs) p f b n c s =
+      .rejected .invalid site ticks := by
   induction n generalizing c s with
-  | zero => rfl
+  | zero => exact .inl rfl
   | succ n ih =>
-    rw [drive,drive]
+    simp only [drive]
     cases spent cur b c <;> simp only [ite_true,Bool.false_eq_true,ite_false]
-    case true => rfl
-    rw [effect ok]
+    case true => exact .inl rfl
+    rcases step s c.live.stack with eq | ⟨allowed,bad⟩
+    case inr =>
+      rw [bad]
+      exact .inr ⟨allowed,_,_,rfl⟩
+    rw [eq]
     cases effectAt cur (Machine.engine obs) p f s c.live.stack with
-    | error => rfl
+    | error => exact .inl rfl
     | ok d =>
       have lifted : HostBox.ordinary (add next stock s) (.ok d) =
           .ok ⟨add next stock d.data,d.advice,d.result⟩ := rfl
@@ -89,11 +101,23 @@ theorem exactRun (ok : absent p = true) :
           (Machine.engine obs).finish p f d.data v := rfl
       simp only [lifted,typed]
       cases (Machine.engine obs).shape p f d.data <;> simp only [ite_true,Bool.false_eq_true,ite_false]
-      case false => rfl
-      cases (Raw.step cur p b d.advice c).status <;> cases ret : d.result <;> try rfl
-      · rw [before,ih,ret]
-      · simp only [finish]
+      case false => exact .inl rfl
+      cases (Raw.step cur p b d.advice c).status <;> cases ret : d.result <;> try exact .inl rfl
+      · rcases ih (c := (Raw.step cur p b d.advice c).state) (s := d.data) with same | ⟨yes,site,ticks,bad⟩
+        · left
+          rw [before,same,ret]
+        · right
+          rw [bad]
+          exact ⟨yes,site,ticks,rfl⟩
+      · left
+        simp only [finish]
         split <;> rfl
+
+theorem exactRun (ok : absent p = true) :
+    drive cur (HostReserve.engine obs o) p f b n c (add next stock s) =
+      liftResult next stock (drive cur (Machine.engine obs) p f b n c s) := by
+  apply Or.resolve_right (compareRuns False fun _ ks => .inl (effect ok ks))
+  exact fun h => h.1
 
 #print axioms exactRun
 end Makoto.S1.HostReserve.Bridge
