@@ -1,4 +1,4 @@
-import HostNestedControl
+import HostNestedDispatch
 
 /-! Spend the reserved time at a value call and restart with the actual
     destination store. Returns, host actions and local instructions all
@@ -31,10 +31,10 @@ theorem value (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (kind : byValue j k xs = true)
     (deadline : t.deadline ≤ H) (returnTo : Returns p f t I)
     (allowed : room N t.deadline n h) (length : Timing 0 h n (machine.rest x) spine)
-    (tail : plan p j code = true) (stacked : stack p j spine)
+    (tail : plan p (byValue j) code = true) (stacked : stack p (byValue j) spine)
     (left : Wrapper.Pending p f [] (machine.rest x) s (Resumes p f [] spine))
     (fresh : spent machine b (t.atPC i x n spine) = false) (rs : Machine.Tape obs) :
-    localGoal p b Q (layers p f i j N H I) (t.atPC i x n spine)
+    localGoal p b Q (layers p f i (byValue j) N H I) (t.atPC i x n spine)
       (effectAt machine (Machine.engine obs) p entry ⟨t.data i s,w,rs⟩
         (t.atPC i x n spine).live.stack) := by
   obtain ⟨g,body,rows,fn,decl,ordinary,params,finite,block,checked,generated,valid,bound⟩ :=
@@ -61,31 +61,14 @@ theorem work {c : Raw.Config Window} {m : Calls.State}
     (params : f.params = []) (agree : HostQuestions.Fixed.Agrees p obs)
     (helper : Helper p j N)
     (inv : Inv slots.contains root p b c m)
-    (here : Running p f i j N H I c m w)
+    (here : Running p f i (byValue j) N H I c m w)
     (fresh : spent machine b c = false) (rs : Machine.Tape obs) :
-    localGoal p b Q (layers p f i j N H I) c
+    localGoal p b Q (layers p f i (byValue j) N H I) c
       (effectAt machine (Machine.engine obs) p entry ⟨m,w,rs⟩ c.live.stack) := by
-  obtain ⟨t,deadline,returnTo,x,n,spine,s,h,rfl,rfl,allowed,length,test,stacked,left⟩ := here
-  generalize rest : machine.rest x = pending at test
-  unfold plan at test
-  split at test
-  · rw [rest] at left
-    exact pop rest stacked deadline returnTo allowed length left.leave rs
-  · exact deliver selected idx params inv rest returnTo allowed length left fresh rs
-  · simp only [Bool.and_eq_true] at test
-    exact branch idx rest test.1.1.1 test.1.1.2 test.1.2 test.2 stacked deadline returnTo
-      allowed length left fresh rs
-  · obtain ⟨tag,tail⟩ := Bool.and_eq_true_iff.mp test
-    rcases Bool.or_eq_true_iff.mp tag with yes | extra
-    · exact host selected idx agree inv rest yes deadline returnTo allowed length tail stacked left fresh rs
-    · exact value selected idx helper inv rest extra deadline returnTo allowed length tail stacked left fresh rs
-  · obtain ⟨kind,tail⟩ := Bool.and_eq_true_iff.mp test
-    apply ordinaryStep selected idx inv rest kind left fresh rs
-    intro y u after next
-    apply resume (x := y) (s := u) deadline returnTo (remains allowed (Nat.le_succ _)) _ _ stacked
-    · rw [after]; exact next
-    · rw [after]; rw [rest] at length; exact ordinaryTime kind length
-    · rw [after]; exact tail
+  apply dispatch selected idx params agree inv here fresh rs (fun _ _ _ h => Or.inl h)
+  intro t x n spine s h dst k xs site span code w inv rest extra deadline returnTo allowed
+    length tail stacked left fresh rs
+  exact value selected idx helper inv rest extra deadline returnTo allowed length tail stacked left fresh rs
 
 #print axioms value
 #print axioms work

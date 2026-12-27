@@ -19292,6 +19292,30 @@ Six simulated runs checked 12 restored loans and two console events,
 lengths. The surrounding `vectors` and `main` calls, broader loan
 patterns and worker interleavings remain open.
 
+#### Whole Windows Crypto program and allocation for Files and Crypto
+
+Repeat `host_files.py` above with the extended nested call rules, then run
+
+```sh
+python3 -B "$audit/host_vectors.py" --jobs 3 --work /tmp/s1-vectors --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/host_reserve.py" --program files --proof /tmp/s1-files-all --work /tmp/s1-reserve-files --jobs 3 --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/host_reserve.py" --program crypto --proof /tmp/s1-vectors --finite /tmp/s1-reserve-files --work /tmp/s1-reserve-crypto --jobs 3 --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[Crypto](../formal/lean/audit/S1/real_goals.md#whole-windows-crypto-program)
+now covers **4/4 bodies and 43/43 questions**, including six examples
+and three specification declarations. The audit checked 821 declarations
+and the entry bound is depth four, 1,974 steps and 19,744 fuel. Eight
+entry and vector runs covered statuses 0, 1, 2 and 3, 22 host replies
+and 12 console events. Controls include 41 table edits, 21 contract
+edits, five false claims, eight deleted premises, eight body edits,
+39 specification changes and 44 invalid replies. The Files replay
+checked 711 declarations and all 16 questions.
+[Both allocation proofs](../formal/lean/audit/S1/real_goals.md#files-and-crypto-with-allocation)
+checked 14 declarations each and rejected both allocator signatures
+with a body. Open families include TLS upgrade and service callers,
+Echo task interleavings, and the general proof for arbitrary programs.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

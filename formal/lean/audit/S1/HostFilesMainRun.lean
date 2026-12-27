@@ -17,7 +17,7 @@ def schedule (p : Schema.Program) :=
   (p.fns[7]?.any fun f => f.body.any fun code =>
     Sequence.chain p (Sequence.byNullary 6) code && Sequence.ticks max code == 34) &&
   (p.fns[6]?.any fun g => g.intrinsic.isNone && g.body.any fun body =>
-    Sequence.Nested.plan p 5 body && Sequence.allowance 2 body == 96)
+    Sequence.Nested.plan p (Sequence.byValue 5) body && Sequence.allowance 2 body == 96)
 
 def program (bs : List UInt8) :=
   (WindowRows.decode bs).any fun p => verify p && schedule p

@@ -9,7 +9,7 @@ set_option maxHeartbeats 5000000
 set_option maxRecDepth 4096
 
 variable [Meaning] {p : Schema.Program} {f g entry : Func} {x : Window}
-  {i j h n H N site : Nat} {b : Raw.Budget} {Q : Machine.Goal Window}
+  {i h n H N site : Nat} {allow : Policy} {b : Raw.Budget} {Q : Machine.Goal Window}
   {slots : List Nat} {root : Origin} {obs : Machine.Obs} {sp : Schema.Span}
   {w : Effects.World} {t : Suspended} {I : Continue Window}
   {s : Store} {spine : Raw.Spine Window} {code : Block}
@@ -17,13 +17,13 @@ variable [Meaning] {p : Schema.Program} {f g entry : Func} {x : Window}
 theorem branch (idx : p.fns[i]? = some f)
     {cond : Schema.Operand} {yes no : Block}
     (rest : machine.rest x = ⟨.If cond yes no,site,sp⟩::code) (quiet : Goal.stays cond = true)
-    (one : plan p j yes = true) (two : plan p j no = true)
-    (tail : plan p j code = true) (stacked : stack p j spine)
+    (one : plan p allow yes = true) (two : plan p allow no = true)
+    (tail : plan p allow code = true) (stacked : stack p allow spine)
     (deadline : t.deadline ≤ H) (returnTo : Returns p f t I)
     (allowed : room N t.deadline n h) (length : Timing 0 h n (machine.rest x) spine)
     (left : Wrapper.Pending p f [] (machine.rest x) s (Resumes p f [] spine))
     (fresh : spent machine b (t.atPC i x n spine) = false) (rs : Machine.Tape obs) :
-    localGoal p b Q (layers p f i j N H I) (t.atPC i x n spine)
+    localGoal p b Q (inside p f i allow N H I) (t.atPC i x n spine)
       (effectAt machine (Machine.engine obs) p entry ⟨t.data i s,w,rs⟩
         (t.atPC i x n spine).live.stack) := by
   obtain ⟨next,found,after⟩ := unroll rest
@@ -54,10 +54,10 @@ theorem branch (idx : p.fns[i]? = some f)
     exact Wrapper.armJoin left read
 
 theorem pop (empty : machine.rest x = [])
-    (stacked : stack p j spine) (deadline : t.deadline ≤ H) (returnTo : Returns p f t I)
+    (stacked : stack p allow spine) (deadline : t.deadline ≤ H) (returnTo : Returns p f t I)
     (allowed : room N t.deadline n h) (length : Timing 0 h n (machine.rest x) spine)
     (left : Resumes p f [] spine s) (rs : Machine.Tape obs) :
-    localGoal p b Q (layers p f i j N H I) (t.atPC i x n spine)
+    localGoal p b Q (inside p f i allow N H I) (t.atPC i x n spine)
       (effectAt machine (Machine.engine obs) p entry ⟨t.data i s,w,rs⟩
         (t.atPC i x n spine).live.stack) := by
   have eq := machine.current x
@@ -83,7 +83,7 @@ theorem deliver (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (allowed : room N t.deadline n h) (length : Timing 0 h n (machine.rest x) spine)
     (left : Wrapper.Pending p f [] (machine.rest x) s (Resumes p f [] spine))
     (fresh : spent machine b (t.atPC i x n spine) = false) (rs : Machine.Tape obs) :
-    localGoal p b Q (layers p f i j N H I) (t.atPC i x n spine)
+    localGoal p b Q (inside p f i allow N H I) (t.atPC i x n spine)
       (effectAt machine (Machine.engine obs) p entry ⟨t.data i s,w,rs⟩
         (t.atPC i x n spine).live.stack) := by
   obtain ⟨next,found,_⟩ := unroll rest
@@ -92,7 +92,7 @@ theorem deliver (selected : selection p slots = true) (idx : p.fns[i]? = some f)
   apply nullaryReturn (spine := spine) selected inv idx rfl rfl rfl rfl rfl found fresh rs
   intro v r u read typed sent shape
   have post := Wrapper.finishAny left.suffix (Goal.noKept (by simp [params])) read
-  refine .inl (.inl (returnTo v r u typed post sent shape w (n+1) ?_))
+  refine .inl (returnTo v r u typed post sent shape w (n+1) ?_)
   unfold room at allowed
   omega
 

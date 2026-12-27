@@ -17,7 +17,7 @@ theorem nestedChecks {limit : Bool}
     (agree : HostQuestions.Fixed.Agrees p obs) (ok : chain p (byNullary j) code = true)
     (initial : ∀ s, Calls.prepare p f args = some s → Wrapper.Pending p f args code s (fun _ => False))
     (fn : p.fns[j]? = some g) (ordinary : g.intrinsic = none) (params : g.params = [])
-    (block : g.body = some body) (ready : Nested.plan p k body = true)
+    (block : g.body = some body) (ready : Nested.plan p (byValue k) body = true)
     (start : Goal.Requires p g [] → Wrapper.Pending p g [] body (Goal.loaded g []) (fun _ => False))
     (helper : Nested.Helper p k N) :
     Checks slots p i f code args input obs w b limit (allowance (allowance N body) code)
@@ -25,7 +25,7 @@ theorem nestedChecks {limit : Bool}
   let M := allowance N body
   let H := allowance M code
   let I := timed p (byNullary j) f i args b input M H
-  refine ⟨Nested.layers p g j k N H I,?_,?_,?_⟩
+  refine ⟨Nested.layers p g j (byValue k) N H I,?_,?_,?_⟩
   · intro s prep
     left
     left

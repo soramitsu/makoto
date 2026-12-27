@@ -1,12 +1,12 @@
 import HostNestedLocal
+import HostNestedConsole
 import HostNestedValue
 import HostNullaryReturn
 import HostValueChecks
 
 /-! A host function called from another host activation. Its caller
     keeps the entire saved stack and receives the world at return.
-    One further call to an ordinary value helper is allowed at each
-    statement. -/
+    An explicit policy chooses the admissible call edges. -/
 namespace Makoto.S1.HostLive.StaticFlow.Sequence.Nested
 open Schema Raw Full Goal Machine.VC
 set_option autoImplicit false
@@ -26,18 +26,19 @@ structure Suspended where
 def Suspended.atPC (t : Suspended) := pos (t.caller::t.saved)
 def Suspended.data (t : Suspended) := active (t.up::t.outer) (some t.dst) t.depth t.input
 
-def plan (p : Schema.Program) (j : Nat) : Block → Bool
+def plan (p : Schema.Program) (allow : Policy) : Block → Bool
   | [] => true
   | [⟨.Return _,_,_⟩] => true
   | ⟨.If c yes no,_,_⟩::rest =>
-    stays c && plan p j yes && plan p j no && plan p j rest
+    stays c && plan p allow yes && plan p allow no && plan p allow rest
   | ⟨.Call (some d) (.Fn k) xs [],_,_⟩::rest =>
-    (Machine.marked p (.Call (some d) (.Fn k) xs []) || byValue j k xs) && plan p j rest
-  | ⟨k,_,_⟩::rest => localOp k && plan p j rest
+    (Machine.marked p (.Call (some d) (.Fn k) xs []) || allow k xs) && plan p allow rest
+  | ⟨.Call none (.Fn k) xs [],_,_⟩::rest => consoleSite p k xs && plan p allow rest
+  | ⟨k,_,_⟩::rest => localOp k && plan p allow rest
 
-def stack (p : Schema.Program) (j : Nat) : Raw.Spine Window → Prop
+def stack (p : Schema.Program) (allow : Policy) : Raw.Spine Window → Prop
   | [] => True
-  | .block y :: more => plan p j (machine.rest y) = true ∧ stack p j more
+  | .block y :: more => plan p allow (machine.rest y) = true ∧ stack p allow more
   | _ => False
 
 def Returns [Meaning] (p : Schema.Program) (f : Func) (t : Suspended) (I : Continue Window) :=
@@ -47,30 +48,30 @@ def Returns [Meaning] (p : Schema.Program) (f : Func) (t : Suspended) (I : Conti
     ∀ w n, n ≤ t.deadline →
       I ⟨t.caller,t.saved,n⟩ ⟨{t.up with store := u},t.input,t.outer,t.depth+1⟩ w
 
-def Running [Meaning] (p : Schema.Program) (f : Func) (i j N H : Nat) (I : Continue Window) :
+def Running [Meaning] (p : Schema.Program) (f : Func) (i : Nat) (allow : Policy) (N H : Nat) (I : Continue Window) :
     Continue Window :=
   fun c m _ =>
     ∃ t : Suspended, t.deadline ≤ H ∧ Returns p f t I ∧
     ∃ x n spine s h, c = t.atPC i x n spine ∧ m = t.data i s ∧
       room N t.deadline n h ∧ Timing 0 h n (machine.rest x) spine ∧
-      plan p j (machine.rest x) = true ∧ stack p j spine ∧
+      plan p allow (machine.rest x) = true ∧ stack p allow spine ∧
       Wrapper.Pending p f [] (machine.rest x) s (Resumes p f [] spine)
 
-def inside [Meaning] (p : Schema.Program) (f : Func) (i j N H : Nat) (I : Continue Window) :
+def inside [Meaning] (p : Schema.Program) (f : Func) (i : Nat) (allow : Policy) (N H : Nat) (I : Continue Window) :
     Continue Window :=
-  fun c m w => I c m w ∨ Running p f i j N H I c m w
+  fun c m w => I c m w ∨ Running p f i allow N H I c m w
 
-def layers [Meaning] (p : Schema.Program) (f : Func) (i j N H : Nat) (I : Continue Window) :=
-  timedExtend p (inside p f i j N H I) H
+def layers [Meaning] (p : Schema.Program) (f : Func) (i : Nat) (allow : Policy) (N H : Nat) (I : Continue Window) :=
+  timedExtend p (inside p f i allow N H I) H
 
 variable [Meaning] {p : Schema.Program} {f g entry : Func} {x : Window}
-  {i j h n H N site : Nat} {b : Raw.Budget} {Q : Machine.Goal Window}
+  {i h n H N site : Nat} {allow : Policy} {b : Raw.Budget} {Q : Machine.Goal Window}
   {slots : List Nat} {root : Origin} {obs : Machine.Obs} {sp : Schema.Span}
   {w : Effects.World} {t : Suspended} {I : Continue Window}
   {s : Store} {spine : Raw.Spine Window} {code : Block}
 
 theorem Running.time {c : Raw.Config Window} {m : Calls.State}
-    (run : Running p f i j N H I c m w) : c.ticks < H := by
+    (run : Running p f i allow N H I c m w) : c.ticks < H := by
   obtain ⟨t,deadline,_,x,k,spine,s,h,rfl,_,allowed,length,_,_,left⟩ := run
   have early := smaller left length
   change k < H
@@ -79,10 +80,10 @@ theorem Running.time {c : Raw.Config Window} {m : Calls.State}
 
 theorem resume (deadline : t.deadline ≤ H) (returnTo : Returns p f t I)
     (allowed : room N t.deadline n h) (length : Timing 0 h n (machine.rest x) spine)
-    (test : plan p j (machine.rest x) = true) (stacked : stack p j spine)
+    (test : plan p allow (machine.rest x) = true) (stacked : stack p allow spine)
     (left : Wrapper.Pending p f [] (machine.rest x) s (Resumes p f [] spine)) :
-    layers p f i j N H I (t.atPC i x n spine) (t.data i s) w :=
-  .inl (.inr ⟨t,deadline,returnTo,x,n,spine,s,h,rfl,rfl,allowed,length,test,stacked,left⟩)
+    inside p f i allow N H I (t.atPC i x n spine) (t.data i s) w :=
+  .inr ⟨t,deadline,returnTo,x,n,spine,s,h,rfl,rfl,allowed,length,test,stacked,left⟩
 
 theorem host (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (agree : HostQuestions.Fixed.Agrees p obs)
@@ -92,10 +93,10 @@ theorem host (selected : selection p slots = true) (idx : p.fns[i]? = some f)
     (tag : Machine.marked p (.Call (some d) (.Fn k) xs []) = true)
     (deadline : t.deadline ≤ H) (returnTo : Returns p f t I)
     (allowed : room N t.deadline n h) (length : Timing 0 h n (machine.rest x) spine)
-    (tail : plan p j code = true) (stacked : stack p j spine)
+    (tail : plan p allow code = true) (stacked : stack p allow spine)
     (left : Wrapper.Pending p f [] (machine.rest x) s (Resumes p f [] spine))
     (fresh : spent machine b (t.atPC i x n spine) = false) (rs : Machine.Tape obs) :
-    localGoal p b Q (layers p f i j N H I) (t.atPC i x n spine)
+    localGoal p b Q (inside p f i allow N H I) (t.atPC i x n spine)
       (effectAt machine (Machine.engine obs) p entry ⟨t.data i s,w,rs⟩
         (t.atPC i x n spine).live.stack) := by
   obtain ⟨next,found,after⟩ := unroll rest

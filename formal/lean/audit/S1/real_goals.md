@@ -2251,3 +2251,48 @@ including both console projections on success. The proof assumes
 the declared host relation. It covers caller behavior and buffer
 handling. The host implementation and the cryptographic operation
 itself are outside this theorem.
+
+### Whole Windows Crypto program
+
+[The program checker](HostCryptoRun.lean) reads one Core and binds its
+four bodies to their generated questions. The checks include the entry
+instruction even though both walks of `main` return no questions. Its
+callee must be `vectors` in slot 5. [The table](HostCryptoCover.lean)
+rules out any unaccounted body. The program proof quantifies over every
+admissible input meeting the original preconditions and over the host
+observations and starting world. It proves the original source promises
+at return. Small budgets permit the model's limit outcome.
+
+| Slot | Body | Questions | Sufficient depth | Steps | Fuel |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8 | `main` | 0 | 4 | 1,974 | 19,744 |
+| 5 | `vectors` | 5 | 3 | 986 | 9,864 |
+| 6 | `sign` | 13 | 2 | 57 | 574 |
+| 7 | `sign_prefix` | 8 | 1 | 2 | 24 |
+
+[The call proof](HostNestedBody.lean) retains the suspended stack across
+host events. [The loan rule](HostNestedBorrow.lean) allows `sign` to
+lend its own buffer while two callers wait. [Return](HostNestedApply.lean)
+resumes the saved continuation in the new host world. The original
+[contracts](HostSignWrapper.lean) are independent of the extra symbols
+used to give the host observations meaning.
+
+The [six examples](HostCryptoExamples.lean) supply 14 further questions.
+These check the specified and excluded outcomes, including unchanged
+output where required. They do not select the actual host reply. The
+[three private specification declarations](HostCryptoSpecs.lean) each
+project their first input and inherit its byte range. Together these
+give 26 + 14 + 3 = 43 checked questions. The proof assumes admitted host
+behavior and does not verify any cryptographic implementation.
+
+### Files and Crypto with allocation
+
+[The common transfer](HostSourceReserve.lean) uses the finite step
+budget to bound fresh names. It applies the existing allocator extension
+at the driver's fuel threshold. Every ordinary body must be separate
+from the allocator declarations. [Files](HostFilesReserve.lean) and
+[Crypto](HostCryptoReserve.lean) both derive this fact from the checked
+body table. The byte theorems establish `HostReserve.VC.Package.AllGoals`
+and `Correct` for every initial cursor, preserving the source promises.
+These two programs do not exercise arbitrary allocating user code or
+task interleavings.
