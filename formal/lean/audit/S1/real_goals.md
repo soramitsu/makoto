@@ -1762,3 +1762,39 @@ streams, observation functions, worlds and admitted replies. It says
 nothing about how the provider computes a signature. The
 [probe](HostWrapperProbe.lean) rejects 13 changes to the wrapper or
 callee and nine to declarations or clauses.
+
+## Echo worker handles
+
+After the Windows comparison with host questions, run
+`python3 -B "$audit/echo_transfer.py" --jobs 4 --work /tmp/s1-workers --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The replay rechecks the Core bytes, the ordered questions and their
+identities in the reviewed release after running the probes.
+
+* [Allocation](EchoAllocationSwitch.lean) evaluates the moves and
+  optional bindings at sites 12–24 from a zero Stats record, free
+  temporaries and supplied constructor handles. Refusing the second
+  allocation drops the first handle.
+* [Spawn](EchoSpawn.lean) starts with the live mutex and counter,
+  a socket, a limit and a matching registry. It runs both clones and
+  moves, preserving the parent's handles. The scheduler grants only
+  the parent a fresh worker right on success. Both possible control
+  choices [resume at site 55](EchoSpawnStart.lean).
+* [Dispatch](EchoDetach.lean) moves the optional task through the
+  two switches. Failure leaves an allocation error and the incoming
+  permissions. Success restores the original local frame and rights.
+  [Detaching](HostDetach.lean) leaves the worker in the pool, removing
+  its exclusive right from every live stack. The local calculation
+  projects the caller through these instructions. The scheduler step
+  in the theorem is the spawn.
+* [The closure](EchoClosure.lean) copies two scalars and moves both
+  handles from slot 14's activation to the service at function 7.
+  The first control transition needs at least one tick and two frames.
+  [Every returning path](EchoFixedBytes.lean) through the checked
+  activation releases exactly the two protected slots. The path
+  relation resumes nested calls at their saved continuations.
+  It does not require their termination.
+
+These are local projections. They do not establish that an arbitrary
+main run reaches the assumed states, that the entire service executes
+on the data machine or that the deployed scheduler refines the model.
+They leave the closed stack selection at 29 of 32 functions.

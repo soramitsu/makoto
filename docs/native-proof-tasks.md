@@ -19054,6 +19054,23 @@ wrapper executions and 18 contract examples. These are synthetic
 provider results. General loop and call invariants, task execution and
 the implication from the released goal list remain open.
 
+#### Echo worker handles in the three excluded bodies
+
+Run `python3 -B "$audit/echo_transfer.py" --jobs 4 --work /tmp/s1-workers --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`
+after the Windows host question replay. The [worker check](../formal/lean/audit/S1/real_goals.md#echo-worker-handles)
+audited 1,399 declarations against the original Echo release. Four
+allocation outcomes, six launches and six refusals exercised the
+optional and result bindings, task permissions and detach path.
+The closure transferred two scalar copies and two handle moves.
+Three service traces checked the two releases. A separate test
+reversed the drop order. The probes refused 294 changes across allocation,
+spawn, dispatch, closure transfer and the service footprint.
+
+These proofs cover windows of execution in functions 7, 10 and 14.
+Composing them with the ordinary store, every loop back edge and
+scheduler interleavings is still open. They do not extend the
+29/32 full entry safety count.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
