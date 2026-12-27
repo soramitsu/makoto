@@ -122,6 +122,44 @@ the projection and leaves the native obligation open. Changing the
 fallback to 4 preserves the worker goal and changes the exact
 interpreted outcomes to 4 and 7.
 
+## Direct execution of the closure
+
+Run the [scheduled Gate check](real_goals.md#scheduled-calls-of-decoded-core)
+first. It and the atomic audit supply checked dependencies. Use the
+same frozen checkout and a new work directory.
+
+```sh
+python3 -B formal/lean/audit/S1/task_fork.py --work /tmp/s1-task-fork \
+  --tasks /tmp/s1-host-tasks/proof --atomic /tmp/s1-echo-atomic/proof
+```
+
+[The launch reader](TaskExtract.lean) follows the parent from the entry,
+checks the result conversion, join declaration and both branches and
+retains the actual closure index. [The second driver](HostTaskFork.lean)
+uses this index to start the indexed call engine. The worker has no
+arguments and returns a u64. The request gives the child a separate
+budget. The proof checks all allocation choices. A limit, invalid
+operation, unhandled host instruction or value outside the selected
+predicate fails the [entry check](HostTaskLaunch.lean).
+
+[The outcome proof](HostTaskOutcomes.lean) removes permission to use
+the fallback once a task exists. Every granted spawn can finish and
+each join returns an allowed worker value. A refusal yields the decoded
+fallback. With a singleton worker predicate the reachable results are
+exactly those two alternatives. [The comparison](HostTaskAgreement.lean)
+checks the same bytes with both interpreters, proves equal result sets
+and establishes a bound of the child's fuel plus seven transitions
+for the direct driver. The parent is still a projection of the two
+switches. This proves no lockstep simulation of their temporary slots.
+
+The replay audited 206 declarations. It compiled four inputs and
+checked six passing combinations of fuel, depth and step budgets and
+18 negative controls. Fuel three, depth two and three steps suffice
+for the released closure, its nested call and both returns. The false
+worker postcondition control executes to eight. The direct check for
+seven and the combined proof both refuse it. The fallback change to
+four preserves the worker value. Detachment is outside the reader.
+
 ## Scope
 
 The transfer rules constrain permissions across stacks. They permit

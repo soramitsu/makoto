@@ -18521,6 +18521,23 @@ counts, in addition to the 36 schedules and six disabled transitions.
 A budget refusal remains possible. General extraction of task rules,
 shared resources and production correspondence remain open.
 
+#### Execute the spawned closure from its decoded index
+
+```sh
+python3 -B formal/lean/audit/S1/task_fork.py --work /tmp/s1-task-fork \
+  --tasks /tmp/s1-host-tasks/proof --atomic /tmp/s1-echo-atomic/proof
+```
+
+The [fork replay](../formal/lean/audit/S1/TASK-RIGHTS.md#direct-execution-of-the-closure)
+audited 206 declarations over four compiler inputs. Six budget
+combinations passed and 18 negative controls failed as required.
+The direct execution and the projection have identical parent result
+sets. A successful spawn excludes the fallback unless the worker can
+also return it. The native worker replay again passed all 88 checks.
+General captures, parent temporary stores, shared scheduling resources
+and production correspondence remain open. Windows comparison counts
+are unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

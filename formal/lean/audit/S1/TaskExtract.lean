@@ -72,7 +72,9 @@ private def consume : StmtKind → Option (Nat × String)
     some (j,fallback)
   | _ => none
 
-def extract (p : Schema.Program) : Option Plan := do
+/-- Keep the actual closure index available for execution of the
+    child in the full call interpreter. -/
+def launch (p : Schema.Program) : Option (Nat × Nat) := do
   guard (resultType p.types)
   let main ← p.fns[← p.entry]?
   guard (ordinary main [.Alloc,.Thread] && main.ensures.isEmpty)
@@ -90,7 +92,11 @@ def extract (p : Schema.Program) : Option Plan := do
   guard (convert conversion)
   let (j,fallback) ← consume use
   guard (consumer (← p.fns[j]?))
-  return ⟨← closureValue p closure, ← number fallback⟩
+  return (closure,← number fallback)
+
+def extract (p : Schema.Program) : Option Plan := do
+  let (closure,fallback) ← launch p
+  return ⟨← closureValue p closure,fallback⟩
 
 /-- A successful projection selects the two-body task interpretation. -/
 def Interprets (p : Schema.Program) (out : Tasks.State Frame Nat Fault) :=
