@@ -19528,6 +19528,23 @@ result. The worker history is on the same decoded program as the
 accept and grant. Continuous execution across calls, scheduler and
 allocation correspondence and arbitrary Core remain open.
 
+#### Windows Echo workers and scheduled records
+
+```sh
+python3 -B "$audit/echo_records.py" --jobs 3 --work /tmp/s1-echo-records \
+  --parent /tmp/s1-echo-parent --boundaries /tmp/s1-echo-boundaries --network /tmp/s1-echo-network \
+  --questions /tmp/s1-task --static /tmp/s1-files-static --ports /tmp/s1-host-ports \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The scheduled record proof](../formal/lean/audit/S1/real_goals.md#echo-workers-and-scheduled-records)
+audited 31 declarations. The probe checked four captures from
+two workers against the released callback. The totals were 4,100
+bytes received and sent. It rejected 24 changes to selected tasks,
+mutex ids, live words and record lengths. The remaining schedule
+premises include reaching the live dispatches and the transitions of
+other tasks. General Core and production correspondence remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

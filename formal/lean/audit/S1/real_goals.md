@@ -2586,3 +2586,26 @@ when the child is scheduled. The independent reader and constructor
 executions and the model of shared allocation still need to be related
 to a single nested execution. The proof does not establish a global
 schedule or termination of an unbounded listener.
+
+## Echo workers and scheduled records
+
+[The ordered stream](EchoWorkerStream.lean) retains the live store at
+each lock and the task id assigned to the worker. The [observation
+check](EchoWorkerObserve.lean) reads the two borrowed words through
+the original instruction. It tests the selected task and compares
+the actual cell and counts with the expected record. Every worker
+stream from the fork proof passes this check. Merging streams while
+retaining each worker's order preserves the byte accounting.
+
+[The schedule proof](EchoWorkerPlan.lean) takes a live dispatch at
+each selected worker store. The continuation must work for any successful
+outcome. The proof establishes that such an outcome exists. It runs the
+decoded callback and proves the sum at each update with the two counts
+capped at the largest unsigned 64-bit value. Starting at zero, the
+schedule reaches a pool satisfying its final predicate with exactly
+the expected mutex value. Unrelated actions may occur between updates
+if they leave the cell alone.
+
+Supplying a schedule that reaches each dispatch is still required.
+The result does not impose fairness, connect separate task models
+automatically or certify arbitrary task programs.
