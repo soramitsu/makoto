@@ -892,3 +892,44 @@ rejections. All 15 Windows inputs (74 bodies) passed both declaration
 checks. The observer refused 36 changed host bodies and 30 inserted
 allocator tags. Those checks alone establish neither package
 correctness nor coverage of additional host or allocator calls.
+
+
+## Echo atomic operations and shutdown
+
+```sh
+python3 -B formal/lean/audit/S1/echo_atomic.py --work /tmp/s1-echo-atomic \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --shared /tmp/s1-echo-loop/proof
+```
+
+[The integer rule](AtomicWords.lean) instantiates scheduler addition
+with the Core evaluator. All five atomic operations preserve the
+scheduler invariant for integer cells given typed inputs, the matching
+cell specification and a valid continuation for every possible old
+word. [The decoder](EchoAtomicCore.lean) checks the declarations,
+service site 52, failed spawn site 63 and load site 68. It checks
+the spawn result arms and the comparison and break in the wait loop.
+The [firing theorem](EchoAtomicRun.lean) delivers the old value to
+local 35, 42 or 46. It reads the cell when the action fires, so a
+dispatch cannot save a stale value across a task switch.
+
+[The trace proof](EchoAtomicHistory.lean) starts with a zero cell.
+It counts both increments modulo 2^64. Other steps can run between
+calls when their scheduler actions cannot touch that cell.
+[The local comparison](EchoAtomicGuard.lean) assigns the returned
+word, executes the comparison with local 22 and reads the branch.
+[The accounting proof](EchoAtomicBalance.lean) registers a fresh worker
+on spawn success and a parent completion on failure. A completion
+consumes the matching outstanding item. On any such prefix where local
+22 holds the representable number of attempts and the destination
+slots are writable, the exit test succeeds exactly when the list is
+empty. This result requires the checked association between spawns
+and completions, the counter identity, valid dispatch and an initial
+zero cell. Deriving those hypotheses along every whole-service trace,
+wakeups and task reclamation remain open.
+
+The isolated replay audited 111 theorem declarations. The probe
+checked 66 scheduler outcomes across 11 integer types, 12 counter
+calls, 16 shutdown decisions and four spawn attempts. It rejected
+12 invalid handles, 19 edits to declarations or instructions, six
+invalid polls or completions and a trailing Core byte.

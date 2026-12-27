@@ -18442,6 +18442,24 @@ arguments and budgets. General generation for bodies that require
 host, task or allocation reasoning remains open. Ordinary coverage
 stays at 54/74 bodies and 648/847 questions.
 
+#### Echo atomic calls and the completion test
+
+```sh
+python3 -B formal/lean/audit/S1/echo_atomic.py --work /tmp/s1-echo-atomic \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --shared /tmp/s1-echo-loop/proof
+```
+
+The [scheduler replay](../formal/lean/audit/S1/real_goals.md#echo-atomic-operations-and-shutdown)
+audited 111 declarations. All 66 integer outcomes, 12 counter calls,
+16 branch decisions and the four-attempt example passed. It rejected
+12 bad handles, 19 altered programs, six invalid accounting events and
+a trailing byte. The theorem counts completed increments across task
+steps and proves the shutdown decision for accounted prefixes. Deriving
+the accounting, dispatch and local-store premises from the entire
+service, wakeups and final reclamation remain open. The ordinary
+coverage comparison is unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
