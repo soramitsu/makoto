@@ -18828,6 +18828,24 @@ Windows comparison still matches 54/74 bodies and 648/847 questions.
 All five Windows rules v2 static checks, models of the full SHA-2 and
 Norito tables and the general execution theorem remain open.
 
+#### Echo decimal and port equations from the reviewed release
+
+Run the countdown and direct Windows audits above, then run
+
+```sh
+python3 -B "$audit/echo_model.py" --work /tmp/s1-echo-model \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
+```
+
+[The theorem](../formal/lean/audit/S1/EchoModel.lean) connects both
+decoded definitions to the released functions on all lists of bytes,
+including every integer index for decimal. The audit bound all 233
+Echo statements, checked 104 theorem declarations and rejected ten
+alternative equations with valid countdown models. The independent
+Windows replay retained all **419/419 direct proofs**. Concrete
+recognition uses the Lean evaluator. The specification equivalence
+alone leaves the parser body and general host execution open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

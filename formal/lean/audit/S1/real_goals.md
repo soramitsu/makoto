@@ -474,6 +474,36 @@ These proofs use the declared host contracts. They do not establish actual
 provider behavior, replay the native proof witnesses or discharge the
 implication from valid goals to correct execution of arbitrary Core.
 
+## Echo specification equations
+
+[EchoModel.sound](EchoModel.lean) connects a successful canonical
+decode to a unique represented program. Its two specification
+functions have a following meaning. Every such meaning agrees with
+the [decimal recurrence](EchoDecimal.lean) at every integer index and
+the [port predicate](EchoPort.lean) on every list of bytes. For
+decimal this includes indices outside the sequence. Agreement on
+the declared functions for *all* arguments follows from the general
+countdown proof. Equality to the emitted definitions uses the byte
+domain.
+
+Use the checked package directory and regenerated statement directory
+from the direct Windows proofs.
+
+```sh
+python3 -B "$audit/echo_model.py" --work /tmp/s1-echo-model \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
+```
+
+The [driver](echo_model.py) binds the canonical Core, definitions,
+prelude and all 233 statements to the reviewed Echo archive. It
+replays the emitted definitions and the proof modules, then runs
+the decision procedure on the actual bytes. The kernel checks the
+implication for arbitrary accepted inputs. The concrete decision
+uses the evaluator. Ten changes to the arithmetic, constants, bounds
+and digit quantifier retained a model. The exact check rejected all
+ten. The result concerns the specification table. Connecting each
+executable body to its contract is a separate step.
+
 ## Ordered counter constructors
 
 [The constructor rule](StatsConstructor.lean) inspects a three-statement
