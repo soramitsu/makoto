@@ -18657,6 +18657,31 @@ Seven Echo bodies account for the remaining 44 questions. Shared
 state, task effects, refinements, the static package gate and
 whole-call correspondence remain open.
 
+#### Windows counter questions
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-pairs --suite windows-release \
+  --cores /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --host-questions --print-controls --declarations
+LEAN_PATH=/tmp/s1-pairs/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/PairQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+[Ordered pair generation](../formal/lean/audit/S1/PairQuestions.lean)
+adds 23 matching questions in four Echo bodies and preserves every
+previous ID. The optional comparison covers **71/74 Windows bodies
+and 826/847 questions**. The ordinary pass matches 54/74 and 648/847.
+Both modes match every one of the 213 bodies and 3,788 questions in
+the pinned archive command above, including the seven acceptance
+fixtures, SHA-2 and library Norito.
+
+The audit checked 879 declarations. The release probe refused 13 body
+edits and three uses of an incomplete contract. The remaining comparison
+covers the main loop, worker and task closure. The conditional proof
+for counter formulas leaves the general state simulation and static
+package gate open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -68,8 +68,11 @@ private def observeEntry (p : Program) (i : Nat) : String :=
 private def body (p : Program) (f : Func) (i : Nat) : Json :=
   -- A call-site proof of the instantiated law is an additional requirement
   -- of this model. Keep its full text separate from Ukehi's obligations.
-  let parts := (realQuestions p f).map fun gs => gs.partition fun g => g.cls == .lemmaLaw
-  let lines := parts.map fun (_,gs) => realGoalRows p f gs
+  let chosen := realQuestions p f
+  let pairs := if chosen.isSome then none else realPairRows p f
+  let generated : Option (List Obligation) := chosen <|> (pairs.map fun _ => [])
+  let parts := generated.map fun gs => gs.partition fun g => g.cls == .lemmaLaw
+  let lines := pairs <|> (parts.map fun (_,gs) => realGoalRows p f gs)
   let laws := parts.map fun (gs,_) => realGoalRows p f gs
   let proofs := parts.map fun (gs,_) => gs.map (Laws.accepts p)
   Json.mkObj [("id", toJson i), ("name", toJson s!"{f.name.modName}::{f.name.name}"),

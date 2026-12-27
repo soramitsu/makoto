@@ -188,17 +188,22 @@ private def word : Class → String
   | .lemmaLaw => "lemma_law"
 
 /-- Each obligation with its number within the site and class. -/
-private def shownWith (extra : Program → Nat → Option String) (p : Program) (f : Func) (gs : List Obligation) : List String := Id.run do
-  let mut seen : List (Option Nat × Class) := []
+private def labelled (extra : Program → Nat → Option String) (p : Program) (f : Func)
+    (gs : List (String × Obligation)) : List String := Id.run do
+  let mut seen : List (Option Nat × String) := []
   let mut out := []
-  for g in gs do
-    let key := (g.site,g.cls)
+  for (label,g) in gs do
+    let key := (g.site,label)
     let n := seen.count key+1
     seen := key::seen
     let place := match g.site with | none => "d" | some i => s!"s{i}"
     let xs := g.binders.map fun x => s!"{spelled f x}:{carrier p x.ty}"
-    out := s!"#{place}.{word g.cls}.{n} [{" ".intercalate xs}] [{" ".intercalate (g.hyps.map (termWith extra p g.binders 100000 []))}] {termWith extra p g.binders 100000 [] g.claim}"::out
+    out := s!"#{place}.{label}.{n} [{" ".intercalate xs}] [{" ".intercalate (g.hyps.map (termWith extra p g.binders 100000 []))}] {termWith extra p g.binders 100000 [] g.claim}"::out
   return out.reverse
+
+private def shownWith (extra : Program → Nat → Option String) (p : Program) (f : Func)
+    (gs : List Obligation) : List String :=
+  labelled extra p f (gs.map fun g => (word g.cls,g))
 
 private def shown := shownWith (fun _ _ => none)
 

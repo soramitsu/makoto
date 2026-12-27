@@ -133,11 +133,12 @@ def rust(work, paths, jobs, declarations, *, statements=False):
 def host_sources():
     """Additional semantics used by the direct host comparison."""
     import gate
+    pairs = ("StatsRefinement StatsRefinementTerms StatsConstructor StatsConstructorLogic StatsConstructorChecked StatsConstructorRun StatsConstructorVerdict StatsConstructorBridge StatsConstructorStack StatsConstructorPackage StatsConsumerBind StatsCounterSpec StatsCounterLoan StatsCounterAssertion PairQuestions PairQuestionFacts").split()
     names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionSound", "HostQuestionChecks")
     return {**gate.sources(["HostDispatch"]),
-            **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in names}}
+            **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in (*names, *pairs)}}
 
 
 def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
@@ -147,13 +148,22 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
     require(subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"),
             f"expected Lean {version}")
     # The ordinary printer rejects all function slots beyond the Core table.
-    module = "HostQuestionFixed" if host_questions else "DataGoalGen"
+    module = "HostQuestionFixed\nimport PairQuestionFacts" if host_questions else "DataGoalGen"
     rows = "shownWith HostQuestions.Fixed.symbol" if host_questions else "shown"
     printer = (f"import {module}\n" +
                "open Makoto.S1.Schema Makoto.S1.Raw Makoto.S1.Raw.Full Makoto.S1.Raw.Full.Goal\n" +
                fragment("DataGoalVM.lean", "private def spelled ", "private def functions ") +
                f"\ndef realGoalRows := {rows}\n"
                "def realExampleTerm (p : Program) (t : Term) := term p [] 100000 [] t\n")
+    if host_questions:
+        printer += """
+def realPairRows (p : Program) (f : Func) : Option (List String) := do
+  let rows ← PairQuestions.goals p f
+  return labelled (fun _ _ => none) p f (rows.map fun r =>
+    (if r.refined then "refinement" else word r.goal.cls,r.goal))
+"""
+    else:
+        printer += "def realPairRows (_ : Program) (_ : Func) : Option (List String) := none\n"
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
     generator = ("import HostQuestionChecks\ndef realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
                  if host_questions else
@@ -164,6 +174,12 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
                          "DataLemmaDigits", "DataLawRoutes", "DataWorkspaceModel", "DataExampleGoals",
                          "DataLemmaQuestions", "DataSpecQuestions", "DataExampleTranscript")}
     base = {**data_goal.parents(), **data_goal.sources(), **laws}
+    if host_questions:
+        import data_package
+        package = data_package.sources()
+        for name in base.keys() & package.keys():
+            require(base[name] == package[name], f"conflicting package sources for {name}")
+        base.update(package)
     extra = host_sources() if host_questions else {}
     for name in base.keys() & extra.keys():
         require(base[name] == extra[name], f"conflicting sources for {name}")
@@ -195,7 +211,7 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
         check = data_goal.machine.scalar.verified.theorem_audit(
             ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
-             "HostQuestionSound", "HostQuestionChecks"],
+             "HostQuestionSound", "HostQuestionChecks", "PairQuestions", "PairQuestionFacts"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
              "Makoto.S1.Raw.Full.Goal.Term.valLoan",
              "Makoto.S1.Raw.Full.HostQuestions.rangeBounds",
@@ -211,7 +227,10 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
              "Makoto.S1.Raw.Full.HostQuestions.Fixed.generated",
              "Makoto.S1.Raw.Full.HostQuestions.fixedTuples",
              "Makoto.S1.Raw.Full.HostQuestions.supported",
-             "Makoto.S1.Raw.Full.HostQuestions.controls"], ["HostQuestionChecks"])
+             "Makoto.S1.Raw.Full.HostQuestions.controls",
+             "Makoto.S1.Raw.Full.PairQuestions.matchesPost",
+             "Makoto.S1.Raw.Full.PairQuestions.matchesAssertion",
+             "Makoto.S1.Raw.Full.PairQuestions.demanded"], ["HostQuestionChecks", "PairQuestionFacts"])
         print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")
     extra = ["--declarations"] if declarations else []
     subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)
