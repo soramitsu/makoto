@@ -1,3 +1,6 @@
+import HostSwitchAction
+import HostSwitchJoin
+import HostCaseTiming
 import HostFlowKept
 import HostFlowResume
 import HostLocalRules
@@ -89,6 +92,47 @@ private theorem ret (selected : selection p slots = true) (idx : p.fns[i]? = som
     simp [pos,Raw.step,Raw.dispatch,found,Raw.fetch,Raw.locking,enough,Raw.plan,Raw.act]
     omega
 
+private theorem casesStep (selected : selection p slots = true) (idx : p.fns[i]? = some f)
+    (inv : Inv slots.contains ⟨f,args⟩ p b (pos i x n spine) (Calls.boot f i s b input))
+    {o : Schema.Operand} {as : List SwitchArm}
+    (rest : machine.rest x = ⟨.Switch o as,site,sp⟩::code)
+    (test : chainCases p as = true)
+    (tail : chain p code = true) (stack : checkedStack p spine)
+    (length : Timing low high n (machine.rest x) spine)
+    (left : Wrapper.Pending p f args (machine.rest x) s (Resumes p f args spine))
+    (fresh : spent machine b (pos i x n spine) = false) (rs : Machine.Tape obs) :
+    localGoal p b (source args low high p f) (phase p f i args b input low high) (pos i x n spine)
+      (effectAt machine (Machine.engine obs) p f ⟨Calls.boot f i s b input,w,rs⟩
+        (pos i x n spine).live.stack) := by
+  obtain ⟨next,found,after⟩ := unroll rest
+  rw [rest] at length left
+  have progress := advance (f := f) (closedCalls selected) inv fresh w rs
+  simp only [show (pos i x n spine).live.stack = .block x :: spine from rfl,effectAt,found,
+    Machine.engine] at progress ⊢
+  rcases switchAction (o := o) (as := as) idx s b input w rs with bad | ⟨d,ran,advice,_,run⟩
+  · rw [bad]
+    exact fun named => named.1 rfl
+  rw [run] at progress ⊢
+  have shape : Calls.shape p (Calls.boot f i d.data b input) = true := progress.1
+  have typed : Full.typed p f d.data = true := by
+    simpa [Calls.shape,Calls.State.acts,Calls.boot,idx] using shape
+  obtain ⟨j,a,chosen,here,resumed⟩ := Wrapper.switchJoin left ran typed
+  have mem := List.mem_of_getElem? here
+  have ctrl := switchDispatch (p := p) found fresh here
+  rw [advice,chosen]
+  simp only [localGoal,ctrl]
+  refine ⟨machine.start a.body,n+1,d.data,.block next :: spine,rfl,rfl,?_⟩
+  rw [machine.init]
+  refine ⟨caseTime after mem length,checkedCase mem test,?_,?_⟩
+  · rw [checkedStack,after]
+    exact ⟨tail,stack⟩
+  · have resume : Resumes p f args (.block next :: spine) =
+        fun t => Wrapper.Pending p f args code t (Resumes p f args spine) := by
+      funext t
+      rw [Resumes,after]
+    rw [resume]
+    exact resumed
+
 private theorem arm (idx : p.fns[i]? = some f)
     {cond : Schema.Operand} {yes no : Block}
     (rest : machine.rest x = ⟨.If cond yes no,site,sp⟩::code) (quiet : Goal.stays cond = true)
@@ -155,6 +199,8 @@ theorem checks (selected : selection p slots = true)
     · exact ret selected idx inv rest length left fresh rs
     · simp only [Bool.and_eq_true] at test
       exact arm idx rest test.1.1.1 test.1.1.2 test.1.2 test.2 stack length left fresh rs
+    · obtain ⟨arms,tail⟩ := Bool.and_eq_true_iff.mp test
+      exact casesStep selected idx inv rest arms tail stack length left fresh rs
     · obtain ⟨tag,tail⟩ := Bool.and_eq_true_iff.mp test
       exact call selected idx agree inv rest tag length tail stack left fresh rs
     · obtain ⟨kind,tail⟩ := Bool.and_eq_true_iff.mp test

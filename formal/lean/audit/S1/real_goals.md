@@ -2013,3 +2013,22 @@ on paths that reach it. The probe makes one branch enter a nested
 conditional with empty arms and the other check an array range. Both
 paths must report the second host result. The test rejects a reference
 to the earlier result, two false ranges and a dropped return.
+
+## Switching on a host result
+
+The [actual selected case](HostSwitchAction.lean) determines the
+pattern test and any payload bindings in the [symbolic proof](HostSwitchJoin.lean).
+The [timing rule](HostCaseTiming.lean) includes the saved caller
+only for arms that finish normally. The [option probe](HostSwitchProbe.lean)
+returns a bound payload on one path. The other continues to a second
+call. It checks both paths, insufficient ticks and fuel, an invalid
+binding, a missing arm and two false byte ranges.
+
+The [Echo guard checker](HostGuardRows.lean) also runs on the released
+program. It proves the cast and both slice bounds in each caller from
+the two short-circuit tests and the unchanged length of the host buffer.
+The fourth row in slot 9 widens a port number. The checker matches
+the actual terms at their assigned versions. [Removing any necessary
+hypothesis](HostGuardProbe.lean) makes the corresponding check fail.
+This establishes the seven rows independently of execution of the
+call to the local parser.

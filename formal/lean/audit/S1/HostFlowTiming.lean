@@ -8,21 +8,42 @@ open Schema Raw Full Goal
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
+mutual
 def chain (p : Schema.Program) : Block → Bool
   | [] => true
   | [⟨.Return _,_,_⟩] => true
   | ⟨.If c yes no,_,_⟩::rest => stays c && chain p yes && chain p no && chain p rest
+  | ⟨.Switch _ cases,_,_⟩::rest => chainCases p cases && chain p rest
   | ⟨.Call (some d) (.Fn j) xs [],_,_⟩::rest =>
     Machine.marked p (.Call (some d) (.Fn j) xs []) && chain p rest
   | ⟨k,_,_⟩::rest => localOp k && chain p rest
 
+def chainCases (p : Schema.Program) : List SwitchArm → Bool
+  | [] => true
+  | ⟨_,code⟩::cs => chain p code && chainCases p cs
+end
+
+def combine (join : Nat → Nat → Nat) : List Nat → Nat
+  | [] => 0
+  | [v] => v
+  | a::b::cs => join a (combine join (b::cs))
+
+mutual
 def paths (join : Nat → Nat → Nat) : Block → Nat → Nat
   | [],after => after
   | ⟨.Return _,_,_⟩::_,_ => 1
   | ⟨.If _ yes no,_,_⟩::rest,after =>
     let tail := paths join rest after
     join (paths join yes tail) (paths join no tail) + 1
+  | ⟨.Switch _ cases,_,_⟩::rest,after =>
+    let tail := paths join rest after
+    combine join (casePaths join cases tail) + 1
   | _::rest,after => paths join rest after + 1
+
+def casePaths (join : Nat → Nat → Nat) : List SwitchArm → Nat → List Nat
+  | [],_ => []
+  | ⟨_,code⟩::cs,after => paths join code after :: casePaths join cs after
+end
 
 def ticks (join : Nat → Nat → Nat) (code : Block) := paths join code 0
 

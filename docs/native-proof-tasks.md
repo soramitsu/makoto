@@ -19178,6 +19178,18 @@ three questions took six or seven ticks across 18 returns and
 extends the execution rule without adding a release body. Switch
 arms, loops, user calls and interleaved tasks remain open here.
 
+#### Host switch and Windows Echo input bounds
+
+After the Windows host comparison run `python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-host-switches --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The [switch and guard audit](../formal/lean/audit/S1/real_goals.md#switching-on-a-host-result)
+checked 2,322 declarations. It proved all three rows in Echo
+`listen_port` and all four in `connection_limit`. It rejected seven
+false conclusions, 39 missing hypotheses and eight changed layouts.
+A separate option program checked 18 returns, 18 limits and four
+refusals. Local calls to `parse_port` still need an execution proof.
+The selection count is unchanged. General loops, tasks and allocation
+remain open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
