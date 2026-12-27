@@ -1423,3 +1423,39 @@ refuses 13 body edits and three uses of an incomplete contract.
 The task probe checks 20 questions from `serve_connection`, one
 from `main` and a closure with an empty list. It refuses three missing
 effects, six changed signatures and four altered transfers.
+
+## Scalar host replies and continuations
+
+For a generated call with no output buffer, [the step proof](HostScalarStep.lean)
+assumes a related caller store, a successful operand and signature check,
+and a completed step. [Input correspondence](HostScalarInputs.lean)
+supplies the transfer count for Write and Send from the actual operands.
+The status and the new version of the destination consume two names.
+The resulting valuation agrees at every old name and models the generated
+successor. With one symbolic slot per declared local, the proof also
+identifies the term installed at the destination.
+
+[The continuation theorem](HostScalarWP.lean) gives both directions
+for arbitrary saved callers and every admitted response from the
+checked host transition. It requires a typed machine state, successful
+preparation and the symbolic statement. It leaves reachability,
+preparation from a static invariant and external completion open.
+
+Use a fresh host comparison directory from the Windows release run.
+
+```sh
+mkdir /tmp/s1-scalar-probe
+export LEAN_PATH=/tmp/s1-scalar-probe:/tmp/s1-task/lean
+lean -j1 -s131072 -M6800 -DwarningAsError=true \
+  -o /tmp/s1-scalar-probe/HostLiveInputs.olean "$audit/HostLiveInputs.lean"
+inputs=/tmp/s1-task/inputs
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostScalarProbe.lean" \
+  "$inputs/files.json" "$inputs/echo.json" "$inputs/tls.json"
+```
+
+The probe uses the decoded statements with synthetic typed stores.
+All 36 scalar sites matched. Six use transfer counts and four take
+checked ranges. The probe checks the generated status, version, facts
+and destination, and the concrete return of an admitted negative status.
+It rejects altered declarations, destinations, effects, out-of-range
+replies, extra bytes and missing range evidence.

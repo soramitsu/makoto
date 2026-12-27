@@ -130,6 +130,9 @@ def rust(work, paths, jobs, declarations, *, statements=False):
     return {path.relative_to(tree).as_posix(): sha(path.read_bytes()) for path in inputs}
 
 
+SCALAR_HOST_PROOFS = ("HostScalarInputs", "HostScalarShape", "HostScalarState", "HostScalarStep", "HostScalarWP")
+
+
 def host_sources():
     """Additional semantics used by the direct host comparison."""
     import gate
@@ -142,7 +145,8 @@ def host_sources():
     names = ("HostOperands", "HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionStatus", "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionRangeState", "HostQuestionRangeStep", "HostQuestionRangeLoan", "HostQuestionRangeUse",
-             "HostQuestionSound", "HostQuestionChecks")
+             "HostQuestionSound", "HostQuestionChecks", "HostRequest", "HostRequestProof", "HostArgList",
+             "HostWrite", "HostWriteTyped", "HostStep", "HostEngine", "HostWP", *SCALAR_HOST_PROOFS)
     return {**gate.sources(["HostDispatch"]),
             **{name: (HERE / (name + ".lean")).read_text(encoding="utf-8") for name in (*names, *pairs)}}
 
@@ -180,7 +184,7 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
         printer += "def realGoalRows := shown\n"
         printer += "def realPairRows (_ : Program) (_ : Func) : Option (List String) := none\n"
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
-    generator = ("import HostQuestionChecks\nimport HostQuestionRangeUse\nimport ThreadConstructorCases\n"
+    generator = ("import HostScalarWP\nimport HostQuestionChecks\nimport HostQuestionRangeUse\nimport ThreadConstructorCases\n"
                  "def realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
                  if host_questions else
                  "import DataGoalGen\ndef realQuestions := Makoto.S1.Raw.Full.Goal.goals\n")
@@ -228,7 +232,7 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
             ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionStatus", "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionRangeState", "HostQuestionRangeStep", "HostQuestionRangeLoan", "HostQuestionRangeUse",
-             "HostQuestionSound", "HostQuestionChecks", "PairQuestions", "PairQuestionFacts",
+             "HostQuestionSound", "HostQuestionChecks", *SCALAR_HOST_PROOFS, "PairQuestions", "PairQuestionFacts",
              "ThreadQuestions", "ThreadQuestionFacts", "ThreadConstructorFacts", "ThreadConstructorCases"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
              "Makoto.S1.Raw.Full.Goal.Term.valLoan",
@@ -242,6 +246,12 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.HostQuestions.Status.exactRange",
              "Makoto.S1.Raw.Full.HostQuestions.Status.sound",
              "Makoto.S1.Raw.Full.HostQuestions.scalarSound",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarCount",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarShape",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarState",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarStep",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarPost",
+             "Makoto.S1.Raw.Full.HostQuestions.scalarWP",
              "Makoto.S1.Raw.Full.HostQuestions.indexState",
              "Makoto.S1.Raw.Full.HostQuestions.rangeStep",
              "Makoto.S1.Raw.Full.HostQuestions.loanAfter",
@@ -268,7 +278,7 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.ThreadQuestions.lockValid",
              "Makoto.S1.Raw.Full.ThreadQuestions.lockFrame",
              "Makoto.S1.Raw.Full.ThreadQuestions.spawnFrame"],
-            ["HostQuestionChecks", "ThreadConstructorCases", "HostQuestionRangeUse"])
+            ["HostQuestionChecks", "ThreadConstructorCases", "HostQuestionRangeUse", "HostScalarWP"])
         print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")
     extra = ["--declarations"] if declarations else []
     subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)

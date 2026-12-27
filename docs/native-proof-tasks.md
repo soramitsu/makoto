@@ -18864,6 +18864,25 @@ count unchanged. The remaining step for this parser is to derive
 `Obligation.Valid` under the decoded interpretation for all 40 rows.
 Static acceptance of the whole Echo program remains open.
 
+#### Windows scalar host calls on a related store
+
+Repeat the two `real_goals.py` commands in **Complete question
+comparison for the Windows archives** and run the [scalar
+probe](../formal/lean/audit/S1/real_goals.md#scalar-host-replies-and-continuations)
+with the Windows proof directory and inputs.
+
+The [step proof](../formal/lean/audit/S1/HostScalarStep.lean) and
+[continuation theorem](../formal/lean/audit/S1/HostScalarWP.lean)
+cover arbitrary admitted replies without a writable buffer. The
+probe exercised **36/57** host sites on synthetic typed stores,
+including 7 in Files, 6 in Echo and 23 in TLS. All 332 rejection checks
+passed. The theorem audit covered 1,385 declarations. All 847 Windows
+and 3,788 archive identities and matches were preserved.
+
+The execution proof assumes a related state and a prepared call.
+It leaves the 21 buffer sites, static preparation and the induction
+over general caller bodies open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
