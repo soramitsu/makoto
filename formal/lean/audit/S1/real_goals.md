@@ -1073,3 +1073,47 @@ reached the upper bound exactly. In all 25 refused-spawn cases it was
 the parent's fuel plus five. The 36 schedules and six disabled cases
 also passed. These bounds cover scheduler actions, with no timing claim
 about Windows or the host.
+
+
+## Echo completion under scheduling
+
+```sh
+python3 -B formal/lean/audit/S1/echo_pending.py --work /tmp/s1-echo-pending \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --atomic /tmp/s1-echo-atomic/proof
+```
+
+[The task invariant](EchoPending.lean) assigns each outstanding
+increment to exactly one live parent or worker. [Local dispatch
+rules](EchoPendingStep.lean) permit allocations, other cells, joins,
+locks and host calls between counter operations. [Induction on
+scheduler steps](EchoPendingHistory.lean) constructs the accounting
+history, including the pending list, for each running prefix.
+
+[The Echo projection](EchoPendingMachine.lean) starts after the
+two successful shared allocations. A negative accept retries, a
+nonnegative descriptor increments the accepted count and a refused
+spawn makes the parent responsible for the increment. The model
+admits every interleaving of those actions with completed service
+and notification. [The parent invariant](EchoPendingParent.lean)
+and [synchronization proof](EchoPendingCount.lean) establish saturation
+in unlimited mode and the exact accepted count at shutdown in bounded
+mode. The sample saved by a load can be stale by the time the parent
+branches. The proof keeps its lower bound through any intervening steps.
+
+[The decoder](EchoPendingDecode.lean) checks the released loop, targets
+and worker signal together with the shared and atomic windows.
+[The exit theorem](EchoPendingExit.lean) rules out a fault in the
+projection and proves that every exit has status zero, a nonzero
+limit, exactly that many completed increments and no outstanding
+increments. A worker can still be signaling or retiring. The poll
+comparison runs in the Core evaluator on a scratch frame containing
+the accepted count. Host wakeups are unconstrained in this projection.
+It omits the actual socket work, the local store outside the comparison
+and the lifetime of the allocation. Whole-program refinement and
+eventual return remain separate obligations.
+
+The isolated replay audited 163 declarations. Nineteen schedules
+covered both spawn outcomes and worker orders, with six stale negative
+samples. Five boundary checks passed. The probe rejected 21 altered
+instructions or declarations and a trailing byte.

@@ -18538,6 +18538,24 @@ General captures, parent temporary stores, shared scheduling resources
 and production correspondence remain open. Windows comparison counts
 are unchanged.
 
+#### Echo accounting from the scheduler
+
+```sh
+python3 -B formal/lean/audit/S1/echo_pending.py --work /tmp/s1-echo-pending \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --atomic /tmp/s1-echo-atomic/proof
+```
+
+[The Echo schedule audit](../formal/lean/audit/S1/real_goals.md#echo-completion-under-scheduling)
+checked 163 declarations, 19 schedules including six stale samples and
+five limit checks. It rejected 21 edited instructions or declarations
+and a trailing byte. Every running prefix of the checked projection has
+a derived accounting history. Every exit has zero status and exactly
+the nonzero limit of completions. Worker signaling and retirement may
+still be pending. The projection begins after shared allocation and
+abstracts socket work and wakeups. Whole-service refinement, progress
+and reclamation remain open. Ordinary body coverage is unchanged.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
