@@ -1,5 +1,6 @@
 import DataGoalGen
 import HostSite
+import ThreadQuestions
 import HostQuestionRange
 import HostQuestionFixed
 
@@ -130,6 +131,24 @@ theorem unchanged {site n i : Nat} {vers : List Nat} {σ : Sym} {g : Func} {args
     simp [console,found,h,guard] at accepted <;>
     split at accepted <;> first | contradiction | simp_all
 
+/- Enable handle projection only on a separate walk. Ordinary calls
+    retain their original path and the same input interpretation. -/
+variable (original : Option Func)
+
+def dispatch (site n : Nat) (vers : List Nat) (σ : Sym)
+    (dst : Option Nat) (i : Nat) (args : List Arg) : Option Out := do
+  let g ← p.fns[i]?
+  if let some src := original then
+    if g.intrinsic.any ThreadQuestions.supported || (match g.ret with | .Refined _ => true | _ => false) then
+      return ← ThreadQuestions.call p src entry site n vers σ dst i args
+    if dst.isNone && g.body.isSome && g.locals.any (fun d => match d.ty with | .Shared _ => true | _ => false) then
+      let os ← args.mapM fun | .Value x => some x | _ => none
+      guard (ThreadQuestions.byValue p src σ i os)
+      return {next := some (σ.moved os),vers}
+  match dst with
+  | none => console p f entry site n vers σ i args
+  | some d => direct p f entry site n vers σ d i args
+
 mutual
 def stmt : Stmt → Nat → List Nat → Sym → Option Out
   | ⟨k,site,_⟩,n,vers,σ => if σ.low n then action site k n vers σ else none
@@ -144,8 +163,9 @@ def action (site : Nat) : StmtKind → Nat → List Nat → Sym → Option Out
     let (next,k,vers) ← joined f (n+a.used+b.used) b.vers σ arms
     return ⟨next,a.exits ++ b.exits,a.goals ++ b.goals,a.used+b.used+k,vers⟩
   | .While head c invs dec body _,n,vers,σ =>
-    loop p f entry site (block head) c invs dec (block body) (modifiesAll head ++ modifiesAll body)
-      (summary (maskOfAll head) (maskOfAll body)).pre.keeps n vers σ
+    let footprint := if original.isSome then ThreadQuestions.touches else id
+    loop p f entry site (block head) c invs dec (block body) (modifiesAll (footprint head) ++ modifiesAll (footprint body))
+      (summary (maskOfAll (footprint head)) (maskOfAll (footprint body))).pre.keeps n vers σ
   | .Switch o as,n,vers,σ => do
     let a ← Goal.operand σ o
     let ty ← tyOf f o
@@ -155,8 +175,11 @@ def action (site : Nat) : StmtKind → Nat → List Nat → Sym → Option Out
     let (next,k,vers) ← joined f (n+b.used) b.vers (σ.moved [o]) b.arms
     return ⟨next,b.exits,b.goals,b.used+k,vers⟩
   | .RangeCheck q lo hi a b,n,vers,σ => checkRange p f site n vers σ q lo hi a b
-  | .Call none (.Fn i) args [],n,vers,σ => console p f entry site n vers σ i args
-  | .Call (some dst) (.Fn i) args [],n,vers,σ => direct p f entry site n vers σ dst i args
+  | .Call dst (.Fn i) args [],n,vers,σ => dispatch p f entry original site n vers σ dst i args
+  | .WithLock none q i args,n,vers,σ => do
+    ThreadQuestions.withLock p (← original) site n vers σ q i args
+  | .Spawn d i args,n,vers,σ => do
+    ThreadQuestions.spawn p (← original) n vers σ d i args
   | k,n,vers,σ => Goal.action p f entry site k n vers σ
 def block : List Stmt → Nat → List Nat → Sym → Option Out
   | [],_,vers,σ => some ⟨some σ,[],[],0,vers⟩
@@ -187,19 +210,23 @@ def walk : Option (List Obligation) := do
   let first ← Goal.contract p f
   let σ ← Goal.start p f
   let (_,pre) ← suppose p σ.cur none f.requires σ
-  let o ← block p f σ.cur code f.params.length
+  let o ← block p f σ.cur original code f.params.length
     (List.replicate f.params.length 1 ++ List.replicate (f.locals.length - f.params.length) 0) pre
   guard (o.next.isNone && o.exits.isEmpty)
   let all := first ++ o.goals
   guard (all.all (·.closed p))
   return all
 
+def projected : Option (List Obligation) := do
+  guard (f.effects.contains .Thread && ThreadQuestions.zeros f && f.locals.all (fun d => !d.ghost))
+  walk (ThreadQuestions.payloads p) (ThreadQuestions.erase p f) (some f)
+
 /-- Keep every ordinary derivation. Only a refused body needs the
     additional call rule. The static checker remains independent. -/
 def goals : Option (List Obligation) :=
   match Goal.goals p f with
   | some rows => some rows
-  | none => (walk p f).map (·.mergeSort Obligation.before)
+  | none => (walk p f none <|> projected p f).map (·.mergeSort Obligation.before)
 
 theorem retains {rows : List Obligation} (ordinary : Goal.goals p f = some rows) :
     goals p f = some rows := by

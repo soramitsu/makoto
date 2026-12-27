@@ -133,7 +133,11 @@ def rust(work, paths, jobs, declarations, *, statements=False):
 def host_sources():
     """Additional semantics used by the direct host comparison."""
     import gate
-    pairs = ("StatsRefinement StatsRefinementTerms StatsConstructor StatsConstructorLogic StatsConstructorChecked StatsConstructorRun StatsConstructorVerdict StatsConstructorBridge StatsConstructorStack StatsConstructorPackage StatsConsumerBind StatsCounterSpec StatsCounterLoan StatsCounterAssertion PairQuestions PairQuestionFacts").split()
+    pairs = ("StatsRefinement", "StatsRefinementTerms", "StatsConstructor", "StatsConstructorLogic",
+             "StatsConstructorChecked", "StatsConstructorRun", "StatsConstructorVerdict",
+             "StatsConstructorBridge", "StatsConstructorStack", "StatsConstructorPackage",
+             "StatsConsumerBind", "StatsCounterSpec", "StatsCounterLoan", "StatsCounterAssertion",
+             "PairQuestions", "PairQuestionFacts", "ThreadQuestions", "ThreadQuestionFacts")
     names = ("HostActual", "HostSite", "HostQuestionWindow", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
              "HostQuestionSound", "HostQuestionChecks")
@@ -148,21 +152,30 @@ def lean(work, paths, jobs, cache, declarations, *, host_questions=False):
     require(subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"),
             f"expected Lean {version}")
     # The ordinary printer rejects all function slots beyond the Core table.
-    module = "HostQuestionFixed\nimport PairQuestionFacts" if host_questions else "DataGoalGen"
-    rows = "shownWith HostQuestions.Fixed.symbol" if host_questions else "shown"
+    module = "HostQuestionFixed\nimport ThreadQuestionFacts" if host_questions else "DataGoalGen"
     printer = (f"import {module}\n" +
                "open Makoto.S1.Schema Makoto.S1.Raw Makoto.S1.Raw.Full Makoto.S1.Raw.Full.Goal\n" +
                fragment("DataGoalVM.lean", "private def spelled ", "private def functions ") +
-               f"\ndef realGoalRows := {rows}\n"
                "def realExampleTerm (p : Program) (t : Term) := term p [] 100000 [] t\n")
     if host_questions:
         printer += """
+private def taskBinder (f : Func) (x : Var) : String :=
+  match x.role with
+  | .logical i "@lock_in" => s!"lk{i}_in"
+  | .logical i "@lock_out" => s!"lk{i}_out"
+  | _ => spelled f x
+
+def realGoalRows (p : Program) (f : Func) (gs : List Obligation) : List String :=
+  labelled taskBinder HostQuestions.Fixed.symbol p f (gs.map fun g =>
+    (if ThreadQuestions.lockDemand g then "refinement" else word g.cls,g))
+
 def realPairRows (p : Program) (f : Func) : Option (List String) := do
   let rows ← PairQuestions.goals p f
-  return labelled (fun _ _ => none) p f (rows.map fun r =>
+  return labelled spelled (fun _ _ => none) p f (rows.map fun r =>
     (if r.refined then "refinement" else word r.goal.cls,r.goal))
 """
     else:
+        printer += "def realGoalRows := shown\n"
         printer += "def realPairRows (_ : Program) (_ : Func) : Option (List String) := none\n"
     driver = (HERE / "RealGoals.lean").read_text(encoding="utf-8")
     generator = ("import HostQuestionChecks\ndef realQuestions := Makoto.S1.Raw.Full.HostQuestions.goals\n"
@@ -211,7 +224,8 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
         check = data_goal.machine.scalar.verified.theorem_audit(
             ["DataGoalTerm", "DataGoalShape", "HostQuestionFacts", "HostQuestionRange",
              "HostQuestionFixed", "HostQuestionFixedFacts", "HostQuestions",
-             "HostQuestionSound", "HostQuestionChecks", "PairQuestions", "PairQuestionFacts"],
+             "HostQuestionSound", "HostQuestionChecks", "PairQuestions", "PairQuestionFacts",
+             "ThreadQuestions", "ThreadQuestionFacts"],
             ["Makoto.S1.Raw.Full.Goal.Term.valSplice",
              "Makoto.S1.Raw.Full.Goal.Term.valLoan",
              "Makoto.S1.Raw.Full.HostQuestions.rangeBounds",
@@ -230,7 +244,11 @@ def realPairRows (p : Program) (f : Func) : Option (List String) := do
              "Makoto.S1.Raw.Full.HostQuestions.controls",
              "Makoto.S1.Raw.Full.PairQuestions.matchesPost",
              "Makoto.S1.Raw.Full.PairQuestions.matchesAssertion",
-             "Makoto.S1.Raw.Full.PairQuestions.demanded"], ["HostQuestionChecks", "PairQuestionFacts"])
+             "Makoto.S1.Raw.Full.PairQuestions.demanded",
+             "Makoto.S1.Raw.Full.ThreadQuestions.lockShape",
+             "Makoto.S1.Raw.Full.ThreadQuestions.lockValid",
+             "Makoto.S1.Raw.Full.ThreadQuestions.lockFrame",
+             "Makoto.S1.Raw.Full.ThreadQuestions.spawnFrame"], ["HostQuestionChecks", "ThreadQuestionFacts"])
         print(*data_goal.machine.execute(tree, ["--stdin"], check), sep="\n")
     extra = ["--declarations"] if declarations else []
     subprocess.run(["lean", *flags, "--run", "RealGoals.lean", *extra, *paths], cwd=tree, env=env, check=True)
@@ -412,7 +430,7 @@ def main():
     parser.add_argument("--lean-cache", type=Path, action="append", default=[], help="trusted olean tree, overlay first")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--host-questions", action="store_true",
-                        help="try checked host calls and byte output when ordinary generation refuses a body")
+                        help="also compare host calls, byte ranges, counter refinements and projected task questions")
     parser.add_argument("--require-all", action="store_true", help="fail if any body was refused by goals")
     parser.add_argument("--declarations", action="store_true",
                         help="also require every specification, lemma and example transcript to match")

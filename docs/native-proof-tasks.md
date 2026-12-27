@@ -18682,6 +18682,33 @@ covers the main loop, worker and task closure. The conditional proof
 for counter formulas leaves the general state simulation and static
 package gate open.
 
+#### Complete question comparison for the Windows archives
+
+```sh
+audit=formal/lean/audit/S1
+python3 -B "$audit/real_goals.py" --work /tmp/s1-task --suite windows-release \
+  --cores /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --host-questions --print-controls --declarations --require-all
+python3 -B "$audit/real_goals.py" --work /tmp/s1-task-pins --suite archive \
+  --cores /tmp/s1-archive/inputs --host-questions --print-controls --declarations --require-all
+LEAN_PATH=/tmp/s1-task/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/ThreadQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+[Task and lock generation](../formal/lean/audit/S1/ThreadQuestions.lean)
+matches the final three Echo bodies, including all 21 remaining
+questions. The optional pass now matches **74/74 bodies and 847/847
+questions** on the fifteen Windows releases. The ordinary pass still
+matches 54/74 and 648/847. Every previous match is preserved by ID.
+Both passes retain 213/213 bodies and 3,788/3,788 questions in the
+seven fixtures, SHA-2 and pinned library Norito.
+
+The optional audit checked 909 theorem declarations. The task probe
+rejected three missing effects, six changed signatures and four
+changed transfers. Equality of the ordered questions leaves their
+validity and the general execution theorem open. All five rules v2
+packages still fail the ordinary static check.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -168,7 +168,7 @@ each refused function with its obligation count. It keeps failures of
 the static check in a separate list. The guarded assertion at site 28
 of `echo::parse_port` accounts for the change from 602 to 642 questions.
 Borrowed byte-array constants add six assertions in `main::parses_ports`
-and `echo::port_boundaries`. The ordinary total is 648. The [host extension](#generating-questions-for-host-calls) brings this to 826. The runtime observer
+and `echo::port_boundaries`. The ordinary total is 648. The [host extension](#generating-questions-for-host-calls) brings this to 847. The runtime observer
 checks the 21 arguments in order and the expected parse results for 20
 constants. Ghost assertions are erased during execution. Their comparison
 is a separate check.
@@ -1173,7 +1173,7 @@ old caches after changes to the term or binder types.
 audit=formal/lean/audit/S1
 python3 -B "$audit/real_goals.py" --work /tmp/s1-window-questions \
   --cores /tmp/s1-releases/inputs --suite windows-release \
-  --host-questions --print-controls --declarations \
+  --host-questions --print-controls --declarations --require-all \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 \
   -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
@@ -1209,14 +1209,15 @@ contract clauses and the complete caller simulation remains open.
 | --- | ---: | ---: | ---: |
 | Gate | 4/4 | 8/8 | 2 |
 | Files | 3/3 | 16/16 | 11 |
-| Echo | 13/16 | 212/233 | 53 |
+| Echo | 16/16 | 233/233 | 74 |
 | Crypto | 4/4 | 43/43 | 26 |
 | TLS | 5/5 | 119/119 | 86 |
-| All fifteen releases including the console packages | 71/74 | 826/847 | 178 |
+| All fifteen releases including the console packages | 74/74 | 847/847 | 199 |
 
 The full comparison preserved every previously matched ID. The new
 bodies are Gate's `draw`, Files' `files` and `main`, Echo's `send_all`
-plus the two settings readers, three Crypto bodies, four TLS bodies and four counter bodies.
+plus the two settings readers, three Crypto bodies, four TLS bodies, four counter bodies and the
+three task bodies.
 Every supported body matches Ukehi's complete
 ordered list. Both modes matched all 213 bodies and 3,788 questions
 from the seven acceptance fixtures, SHA-2 and pinned library Norito.
@@ -1263,7 +1264,22 @@ LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 -DwarningAsError=tr
   --run "$audit/PairQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
 ```
 
-The theorem audit checked 879 declarations. [The controls](HostQuestionChecks.lean)
+[Task and lock calls](ThreadQuestions.lean) project runtime handles to
+unit and check the signatures, effects, operands and slot transfers.
+The lock site introduces separate incoming and outgoing counter values.
+The incoming invariant is a question. The outgoing invariant comes
+from the callback contract. [The proof](ThreadQuestionFacts.lean)
+links the question to the acquired value, checks the lock frame and
+accounts for the consumed captures and fresh task result. This leaves
+the implementation of the contract, runtime ownership and arbitrary
+interleavings open.
+
+```sh
+LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/ThreadQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+The theorem audit checked 909 declarations. [The controls](HostQuestionChecks.lean)
 cover four endpoint forms and 15 refusals. The released input probe
 rejected 15 changed declarations and two missing caller effects.
 Both settings readers refused eleven edits each, including stale
@@ -1272,5 +1288,6 @@ All three fixed-size operations refused ten changed clauses and
 six changed projections each. The transfer checks rejected three
 print edits. The counter probe checks 23 ordered questions and
 refuses 13 body edits and three uses of an incomplete contract.
-The remaining three Echo bodies include 20 questions from
-`serve_connection`, one from `main` and a closure with no questions.
+The task probe checks 20 questions from `serve_connection`, one
+from `main` and a closure with an empty list. It refuses three missing
+effects, six changed signatures and four altered transfers.
