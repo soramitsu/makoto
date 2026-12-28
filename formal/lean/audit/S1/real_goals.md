@@ -2715,6 +2715,21 @@ instructions still requires their local transfer proofs. The view
 counts owners in frames and completed slots, with no independent
 owners hidden in host or cell values.
 
+### Ownership through calls and returns
+
+[HostTaskOwners](HostTaskOwners.lean) projects the live call stack to the
+driver's task pool and keeps the same reference list during an ordinary
+call. [The source theorem](HostTaskOwnersSource.lean) requires package
+goals at every fresh location, valid requests and continuations, reference
+balances at driver actions and returns, and an initially aligned table.
+The selected steps then admit an ownership trace exactly when the
+scheduler can replay them. [For two entries](HostTaskOwnersPair.lean)
+the proof discharges the balances for any two lists whose concatenation
+matches the initial reference multiset. This includes a rejected spawn,
+a completed worker waiting for join and the final return. References
+here name cells in a separate shared table. They are independent of a
+callee's private allocation indices.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

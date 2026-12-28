@@ -19680,6 +19680,21 @@ body goals and six controls. Pair checked 12 body goals and rejected
 checks covered 20 example questions, 12 edits and five quantifier
 controls. General Core 0.2 soundness remains open.
 
+#### Shared references through scheduled package calls
+
+```sh
+python3 -B "$audit/host_task_owners.py" --jobs 2 --work /tmp/s1-task-owners \
+  --calls /tmp/s1-task-source --shared /tmp/s1-shared-heap \
+  --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED"
+```
+
+The [scheduled call proof](../formal/lean/audit/S1/real_goals.md#ownership-through-calls-and-returns)
+audited 39 declarations and checked 948 live pools in 76 runs with
+six references to three cells and seven controls. The checked pair
+combines an allocation fixture and the released Gate program. The
+two-entry theorem allows arbitrary aligned reference lists. General
+drivers still need local balance, entry and continuation proofs.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
