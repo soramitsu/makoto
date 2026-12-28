@@ -35,7 +35,7 @@ def declaration(cite):
     file = ROOT/path
     check(file.is_file(), "missing file "+path)
     if name:
-        text = file.read_text()
+        text = file.read_text(encoding="utf-8")
         check(re.search(rf"^ *(?:private |noncomputable |pub(?:\([a-z]+\))? )*(?:theorem|def|structure|inductive|fn|const|struct|class) {re.escape(name)}\b",
                         text, re.M), "missing declaration "+cite)
     return path, name
@@ -103,12 +103,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--write", action="store_true")
     a = p.parse_args()
-    data = tomllib.loads((HERE/"ledger.toml").read_text())
+    data = tomllib.loads((HERE/"ledger.toml").read_text(encoding="utf-8"))
     text = render(data)
     target = ROOT/"docs/assurance-ledger.md"
     if a.write:
-        target.write_text(text)
-    check(target.read_text() == text, "docs/assurance-ledger.md is out of date")
+        target.write_text(text, encoding="utf-8")
+    check(target.read_text(encoding="utf-8") == text, "docs/assurance-ledger.md is out of date")
     print("Checked", len(data["entry"]), "ledger entries.", dict(Counter(x["status"] for x in data["entry"])))
 
 
