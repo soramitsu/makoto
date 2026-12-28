@@ -20,10 +20,29 @@ def ordinary (p : Schema.Program) (q : Start) : Option (Start × Start) := do
   guard (launchCheck launch)
   return (header,launch)
 
-/-- Keep the worker handle positions and both copied scalar inputs
-    free in the parent's auxiliary frame at launch and reply. -/
+/-- The two registered handles and the optional task are the only
+    auxiliary entries in the 48 parent slots. Launch also requires a
+    vacant destination. Conversion checks the actual reply in slot 35. -/
 def parentClear (slots : S1.Frame) : Bool :=
-  [1,2,21,27].all (fun i => (slots i).isNone)
+  (List.range 48).all fun i => i == 12 || i == 17 || i == 35 || (slots i).isNone
+
+theorem parentClearAt {slots : S1.Frame} (ok : parentClear slots = true)
+    (i : Nat) (hi : i < 48) (mu : i ≠ 12) (atom : i ≠ 17) (task : i ≠ 35) :
+    slots i = none := by
+  simpa [mu,atom,task] using List.all_eq_true.mp ok i (List.mem_range.mpr hi)
+
+/-- The spawn and reply turns leave ordinary memory unchanged. The
+    temporary clone slots and task destination cannot carry ordinary
+    data in parallel with the auxiliary ownership frame. -/
+def parentData (d : Memory) : Bool :=
+  let calls := d.host.calls
+  let s := calls.live.store
+  d.next == 2 && calls.live.fid == 10 && calls.saved.isEmpty &&
+    calls.live.views.isEmpty && calls.live.back.isEmpty && s.tickets.isEmpty &&
+    d.host.world.history.length == 4 && vacant d &&
+    s.locals[21]? == some (number 0 .U64) && s.locals[26]? == some (number 1 .I64) &&
+    s.locals[27]? == some (number 1 .I64) &&
+    [31,32,33,34,35].all (fun i => s.locals[i]? == some Raw.Full.empty)
 
 /-- The child entry and closure have four arguments. Check every
     surplus slot in the supported frame window before projecting it. -/
@@ -48,7 +67,7 @@ def initialPart (p : Schema.Program) (j : Task) (q : Start) : Option Start := do
 /-- Read the optional task from the reply. The continuation receives no
     grant bit from the scheduler or the verification input. -/
 def convert (p : Schema.Program) (q : Start) : Option Start := do
-  guard (q.ctrl.live.fid == 10 && parentClear q.aux)
+  guard (q.ctrl.live.fid == 10 && parentClear q.aux && parentData q.data)
   let some (.shared (.mutex 1)) := q.aux 12 | none
   let some (.shared (.atomic 2)) := q.aux 17 | none
   let j ← match q.aux 35 with
@@ -74,7 +93,7 @@ def workerTurn (p : Schema.Program) (q : Start) : Option Start := do
   let some (.shared (.mutex m)) := q.aux 1 | none
   let some (.shared (.atomic a)) := q.aux 2 | none
   guard (workerCall q && m == Worker.Joint.Single.cells.mutexId && a == Worker.Joint.Single.cells.counterId &&
-    clearAfterArgs q.aux)
+    q.data.next == 2 && (store q).locals == (Child.scalars 1 0).locals && clearAfterArgs q.aux)
   let next ← Child.enter p root.budget q
   guard (next.data.host.calls.room == root.budget.depth - 2)
   return next

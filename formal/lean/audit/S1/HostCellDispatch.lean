@@ -23,9 +23,21 @@ private theorem accepted {c w : Start} (entered : Child.enter p root.budget c = 
   simp only [Option.bind_eq_some_iff,Calls.guarded,Bool.and_eq_true] at ran
   exact ran.choose_spec.1.2
 
+theorem Scheduled.childCursor (h : Scheduled p o s header launch z child) :
+    child.data.next = 2 := by
+  have run := h.worker
+  simp only [Child.spawn,Option.bind_eq_bind,Option.bind_eq_some_iff,
+    Option.pure_def,Option.some.injEq] at run
+  obtain ⟨_,_,_,_,_,_,eq⟩ := run
+  rw [← eq]
+  obtain ⟨_,_,_,_,_,_,same,_⟩ := h.selected false
+  have mem : z.data = launch.data := same
+  change z.data.next = 2
+  rw [mem,h.approach.cursor]
+
 theorem dispatchChild {g : Func} {body : Goal.EchoStart.Body} {w : Start}
     (d : Child.Dispatch p g body z root.budget cells 1 0 child w)
-    (entered : Child.enter p root.budget child = some w) :
+    (entered : Child.enter p root.budget child = some w) (cursor : child.data.next = 2) :
     (combined p o (rest p (locateAt p o))).dispatch child = .next w := by
   obtain ⟨h,args,u,v,slot,code,atStart,_⟩ := d.controls
   have call : workerCall child = true := by
@@ -49,8 +61,11 @@ theorem dispatchChild {g : Func} {body : Goal.EchoStart.Body} {w : Start}
   have id : child.ctrl.live.fid = 14 := by rw [atStart]; rfl
   have cost : child.ctrl.ticks = 0 := by rw [atStart]; rfl
   have free : clearAfterArgs (Child.rights cells.mu cells.atom) = true := by rfl
+  have argsOk : (store child).locals = (Child.scalars 1 0).locals := by
+    unfold store
+    rw [d.caller]
   have relay : workerTurn p child = some w := by
-    simp [workerTurn,call,d.held.1,free,Child.rights,entered,d.space,guard]
+    simp [workerTurn,call,cursor,argsOk,d.held.1,free,Child.rights,entered,d.space,guard]
     rfl
   simp [combined,d.held.1,Child.rights,skip,rest,cost,id,relay]
 
@@ -74,7 +89,7 @@ theorem Scheduled.runChild [Goal.Meaning] (h : Scheduled p o s header launch z c
   refine ⟨g,body,sp,w,point,proof,.step reached ?_,same,parent,rfl⟩
   have read : r.tasks.read 2 = some (.live 14 child) := live
   refine .schedule read ?_
-  rw [dispatchChild proof entered]
+  rw [dispatchChild proof entered h.childCursor]
   exact .next
 
 #print axioms Scheduled.runChild

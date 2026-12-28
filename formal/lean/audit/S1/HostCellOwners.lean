@@ -3,7 +3,9 @@ import HostCellAliases
 
 /-! Count the live mutex and counter at the first spawn. The parent holds
     slots 12 and 17. Both closure and worker hold 1 and 2. The argument
-    moves go through temporary slots inside the indivisible spawn turn. -/
+    moves go through temporary slots inside the indivisible spawn turn.
+    Count every position in the frame window, even where no handle is
+    expected on the reached path. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Mutex.Accept.Owners
 open Schema Raw.Full HostReserve.VC.Package.Echo.Parent
 open Worker.Joint.Single (cells)
@@ -12,9 +14,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 4200000
 set_option maxRecDepth 8192
 
-def view (name : Nat → Nat) : SharedHeap.Schedule.View Start Raw.Full.Value where
-  stack q := [1,2,12,17].flatMap fun j => Mutex.Lifetime.refs name (q.aux j)
-  result _ := []
+abbrev view := Mutex.Lifetime.owners
 
 variable {p : Schema.Program} {s : Chain} {o : Heap.Oracle} {header launch z child w : Start}
   {a : Table} {stop final : Post.Config}
@@ -23,16 +23,20 @@ def pair (name : Nat → Nat) := [name 1,name 2]
 
 theorem launchRefs (h : Scheduled p o s header launch z child) (name : Nat → Nat) :
     (view name).stack launch = pair name := by
-  simp only [view,h.approach.frame]
+  simp only [view,Mutex.Lifetime.owners,h.approach.frame]
   rfl
 
 theorem replyRefs (h : Scheduled p o s header launch z child) (name : Nat → Nat) (yes : Bool) :
     (view name).stack (back z (Post.selected yes)) = pair name := by
-  obtain ⟨_,_,_,_,_,_,_,_,held⟩ := h.selected yes
-  change ∀ i, i ≠ 35 → (back z (Post.selected yes)).aux i = fixed i at held
-  simp only [view,List.flatMap_cons,held 1 (by decide),held 2 (by decide),
-    held 12 (by decide),held 17 (by decide)]
-  rfl
+  obtain ⟨_,_,_,_,_,_,_,answer,held⟩ := h.selected yes
+  have slots : (back z (Post.selected yes)).aux =
+      setSlot fixed 35 (some (HostSpawn.answer (Post.selected yes))) := by
+    funext i
+    by_cases eq : i = 35
+    · subst i; exact answer
+    · exact (held i eq).trans (slot_frame fixed (some (HostSpawn.answer (Post.selected yes))) eq).symm
+  simp only [view,Mutex.Lifetime.owners,slots]
+  cases yes <;> rfl
 
 theorem childRefs (h : Scheduled p o s header launch z child) (name : Nat → Nat) :
     (view name).stack child = pair name := by
@@ -50,7 +54,7 @@ theorem pauseRefs (name : Nat → Nat) (z : Start) (j : Post.Task) (stop : Post.
 theorem serviceRefs {g : Func} {body : Goal.EchoStart.Body}
     (d : Child.Dispatch p g body z root.budget cells 1 0 child w) (name : Nat → Nat) :
     (view name).stack w = pair name := by
-  simp only [view,d.held.2]
+  simp only [view,Mutex.Lifetime.owners,d.held.2]
   rfl
 
 theorem incomingCount (h : Scheduled p o s header launch z child) (name : Nat → Nat) (id : Nat) :

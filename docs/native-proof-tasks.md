@@ -19761,18 +19761,20 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 553 theorem declarations and eight executable probes. After two
+checked 561 theorem declarations and eight executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
 needs 74 transitions to reach the spawn response at tick 62. On grant,
 both orders of the next parent and child turns reach the same pool.
 At the original tick limit the parent has used 77 transitions on grant
-or 76 on refusal. The dispatch probe rejected 131 edited inputs and
-invalid task selections. The ownership check followed the two wrapper
-counts across nine pools and detected five changes, including one that
-preserved the total count. Nine denied wrapper runs left zero references
-in the cleanup projection.
+or 76 on refusal. The dispatch probe rejected 318 edited inputs and
+invalid task selections, including surplus parent handles at launch
+and after both replies. The ownership check scanned all 48 auxiliary
+slots per live task across nine pools and detected 95 changes, including
+one that preserved the total count. Nine denied wrapper runs left zero
+references in the cleanup projection. Its frame check rejected 386
+changes to the live references, allocation count and mutex ID.
 
 The ordinary driver still refuses at site 12. The first open steps
 include scheduling through worker completion and shutdown, freeing

@@ -22,10 +22,11 @@ def refs (name : Nat → Nat) : Option S1.Value → List Nat
     [name i]
   | _ => []
 
-/-- All possible wrapper slots in the two setup switches. Raw handles
-    in constructor slots 8 and 13 are not allocated wrappers. -/
+/-- Scan the whole auxiliary frame at the setup and dispatch boundaries.
+    At these points every resident reference is a wrapper. Raw constructor
+    handles have already been consumed. -/
 def owners (name : Nat → Nat) : SharedHeap.Schedule.View Start Raw.Full.Value where
-  stack q := [9,12,14,17].flatMap fun j => refs name (q.aux j)
+  stack q := (List.range 48).flatMap fun j => refs name (q.aux j)
   result _ := []
 
 def rejected := setSlot prior 9 (some (.optional none))
@@ -68,7 +69,7 @@ theorem lastSlots (h : Ready p s) (stop : (o 0 && o 1) = false) :
     | true =>
       simp only [first,Bool.true_and] at stop
       simpa [Chain.lastNode,first,stop] using (secondSlots h first stop).2
-  exact ⟨empty,fun _ => by simp [owners,empty,prior,refs]⟩
+  exact ⟨empty,fun _ => by simp only [owners,empty]; rfl⟩
 
 private theorem onlyParent {r : Table} {q : Start}
     (size : r.tasks.next = 2) (zero : r.tasks.read 0 = none)

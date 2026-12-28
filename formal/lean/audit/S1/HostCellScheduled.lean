@@ -19,12 +19,12 @@ def materialize (p : Schema.Program) (source : Start) (a : HostSpawn.Request) :
   let some (.shared (.atomic n)) := a.entry 2 | none
   let [mu,atom] := a.copies | none
   guard ((a.residual a.dst).isNone && clearAfterArgs a.entry && a.tag == 14 && a.dst == 35 &&
-    m == cells.mutexId && n == cells.counterId && HostSpawn.same mu cells.mu &&
+    x == 1 && y == 0 && m == cells.mutexId && n == cells.counterId && HostSpawn.same mu cells.mu &&
     HostSpawn.same atom cells.atom)
   Child.spawn p root.budget source cells x y
 
 def locateAt (p : Schema.Program) (o : Heap.Oracle) (q : Start) : Option (Start × Start) := do
-  guard (launchCheck q && q.data.next == 2 && parentClear q.aux)
+  guard (launchCheck q && parentData q.data && parentClear q.aux && Post.room q)
   let (next,a) ← prepare p o q
   let child ← materialize p next a
   return (next,child)
@@ -32,6 +32,7 @@ def locateAt (p : Schema.Program) (o : Heap.Oracle) (q : Start) : Option (Start 
 def inspect (p : Schema.Program) : Option (Chain × Start × Start × Start × Start) := do
   let (s,header,q) ← Accept.verify p
   guard (starts p (s.success grant) && Goal.EchoStart.verify p)
+  guard (Post.room q)
   let z ← checkPath p q
   guard (z.ctrl.live.fid == 10)
   let child ← Child.spawn p root.budget z cells 1 0
@@ -62,14 +63,29 @@ private theorem atLaunch (a : Arrived p s header launch o) : launchCheck launch 
   simp only [launchCheck,Bool.and_eq_true,beq_iff_eq,List.all_eq_true]
   exact ⟨⟨⟨⟨⟨⟨loopCheck,polling⟩,a.after⟩,a.accepted⟩,a.socket⟩,copy⟩,a.holes⟩
 
+theorem Arrived.memory (a : Arrived p s header launch o) : parentData launch.data = true := by
+  have free : vacant launch.data = true := by
+    have mu := a.separate 12 (by rw [a.frame]; rfl)
+    have atom := a.separate 17 (by rw [a.frame]; rfl)
+    exact Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr mu,beq_iff_eq.mpr atom⟩
+  have clear : [31,32,33,34,35].all
+      (fun i => (store launch).locals[i]? == some Raw.Full.empty) = true := by
+    apply List.all_eq_true.mpr
+    intro i mem
+    exact (Bool.and_eq_true_iff.mp (a.holes i mem)).1
+  simp only [parentData,Bool.and_eq_true,beq_iff_eq,List.isEmpty_iff,List.all_eq_true]
+  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨a.cursor,a.atCopy.active⟩,a.atCopy.bottom⟩,a.atCopy.views⟩,
+    a.atCopy.back⟩,a.poll.tickets⟩,a.after⟩,free⟩,a.poll.parent⟩,a.accepted⟩,a.socket⟩,
+    fun i mem => beq_iff_eq.mp (List.all_eq_true.mp clear i mem)⟩
+
 theorem Arrived.locate [Goal.Meaning] (a : Arrived p s header launch o)
     (check : EchoParent.Launch.inspect p = some (f,out))
-    (path : checkPath p launch = some z)
+    (space : Post.room launch = true) (path : checkPath p launch = some z)
     (newChild : Child.spawn p root.budget z cells 1 0 = some child) :
     locateAt p o launch = some (z,child) := by
   have made : materialize p z request54 = some child := newChild
   have clean : parentClear launch.aux = true := by rw [a.frame]; rfl
-  simp [locateAt,atLaunch a,a.cursor,clean,a.prepared check path,made,guard]
+  simp [locateAt,atLaunch a,a.memory,clean,space,a.prepared check path,made,guard]
 
 structure Scheduled (p : Schema.Program) (o : Heap.Oracle) (s : Chain)
     (header launch z child : Start) : Prop where
@@ -90,14 +106,19 @@ structure Scheduled (p : Schema.Program) (o : Heap.Oracle) (s : Chain)
     (back z j).aux 35 = some (HostSpawn.answer j) ∧
     ∀ i, i ≠ 35 → (back z j).aux i = fixed i
 
+theorem Scheduled.memory (h : Scheduled p o s header launch z child) : parentData z.data = true := by
+  obtain ⟨_,_,_,_,_,_,same,_⟩ := h.selected false
+  have eq : z.data = launch.data := same
+  exact eq.symm ▸ h.approach.memory
+
 theorem scheduled [Goal.Meaning] (ok : inspect p = some (s,header,launch,z,child))
     (check : EchoParent.Launch.inspect p = some (f,out)) (one : o 0 = true) (two : o 1 = true) :
     Scheduled p o s header launch z child := by
   simp only [inspect,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.mk.injEq,Prod.exists,Bool.and_eq_true] at ok
-  obtain ⟨s,h,q,replay,_,⟨go,_⟩,_,path,_,parent,_,newChild,rfl,rfl,rfl,rfl,rfl⟩ := ok
+  obtain ⟨s,h,q,replay,_,⟨go,_⟩,_,space,_,path,_,parent,_,newChild,rfl,rfl,rfl,rfl,rfl⟩ := ok
   have a := reached replay o one two
-  have done := a.locate check path newChild
+  have done := a.locate check space path newChild
   have received := replay
   simp only [verify,Option.bind_eq_bind,Option.bind_eq_some_iff,a.joined,
     Option.some.injEq,Option.pure_def,Prod.mk.injEq] at received

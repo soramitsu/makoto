@@ -39,21 +39,29 @@ STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
 TARGETS = {
     "Raw.Full.SharedHeap.Schedule.Lifetime": "emptyRefs measured discard last drainNone drainOne",
-    STEP + ".Mutex.Lifetime": "firstSlots secondSlots lastSlots firstCounts secondCounts firstExit secondExit "
-    "declinedAt failedAt declined failed rollbackComplete",
+    STEP
+    + ".Mutex.Lifetime": "firstSlots secondSlots lastSlots firstCounts secondCounts firstExit secondExit "
+    "inspectedRefs declinedAt failedAt declined failed rollbackComplete",
     STEP + ".Child": "ready snapshotRoot enterRoot handoff Dispatch.begin",
     ACCEPT: "separate traced Route.result partition polling position readCopy same reached Arrived.links "
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
-    "Arrived.scheduler vacantAfterArgs workerClear Arrived.locate scheduled dispatchChild Scheduled.runChild",
-    ACCEPT + ".Owners": "baseGood copies launchRefs replyRefs childRefs pauseRefs serviceRefs incomingCount "
+    "Arrived.scheduler parentClearAt vacantAfterArgs workerClear Arrived.memory Arrived.locate scheduled "
+    "Scheduled.memory Scheduled.childCursor dispatchChild Scheduled.runChild",
+    ACCEPT
+    + ".Owners": "baseGood copies launchRefs replyRefs childRefs pauseRefs serviceRefs incomingCount "
     "selectedOwners saved parentOwners bothAligned",
-    ACCEPT + ".Post": "traced checked Path.close Path.detached splitAtLimit routed keepsRight returnRights "
+    ACCEPT
+    + ".Post": "traced checked Path.close Path.detached splitAtLimit routed keepsRight returnRights "
     "disjoint parts fromSpawn matched site55 noCounter FromSpawn.dispatch resumeCommutes parentTurn bothOrders",
-    ACCEPT + ".Fuel": "Path.append Path.charged Path.actual collected grouped setup visit prefixRun exactFuel Exact.boundary "
+    ACCEPT
+    + ".Fuel": "Path.append Path.charged Path.actual collected grouped setup visit prefixRun exactFuel Exact.boundary "
     "toPath continuation original allowance scheduledAllowance",
 }
 CONTROLS = {
-    "HostCellLifetimeProbe": ["echo: 9 denied wrapper runs, 0 residual references, 8 controls"],
+    "HostCellLifetimeProbe": [
+        "echo: 9 denied wrapper runs, 0 residual references, 8 controls",
+        "Rejected 378 surplus references, 6 wrong cursors and 2 wrong mutex IDs.",
+    ],
     "HostCellAcceptProbe": [
         "Echo first accept: sites=25-49 transitions=26 tick=57 cap=0 wake=0 listener=1 accepted=1 socket=1 next=50 controls=12"
     ],
@@ -64,11 +72,14 @@ CONTROLS = {
     "HostCellDispatchProbe": [
         "Echo dispatch: parent=10 ticks=28,38,57,62 denied=none granted=2 worker=14->7 tick=1 cells=1,2",
         "Echo parent paused at 64 in both orders on grant and alone on refusal.",
-        "Echo dispatch rejected 15 parent edits, 55 child edits, 12 reply edits, 46 malformed requests and 3 absent task selections.",
+        (
+            "Echo dispatch rejected 70 parent edits, 60 child edits, 71 grant edits, 66 refusal edits, "
+            "48 malformed requests and 3 absent task selections."
+        ),
     ],
     "HostCellOwnersProbe": [
         "Echo owners: 9 pools, 2 orders, separate=1+1/2+2, combined=2/4",
-        "Detected 2 missing aliases, 2 extra aliases and 1 same-total substitution.",
+        "Detected 2 missing aliases, 92 extra aliases and 1 same-total substitution.",
     ],
     "HostCellAllowanceProbe": [
         "Echo parent allowance: grant=3+5 total=77,82 denial=2+3 total=76,79 ticks=64,66",
@@ -110,10 +121,14 @@ def check(args):
     source = sources(args, snapshot)
     prior = {n: s for n, s in source.items() if n not in PENDING}
     machine.load_dependencies(
-        tree, [args.setup.resolve(), args.records.resolve(), args.workers.resolve()], prior
+        tree,
+        [args.setup.resolve(), args.records.resolve(), args.workers.resolve()],
+        prior,
     )
     machine.replay(tree, {n: source[n] for n in PENDING}, args.jobs)
-    names = [f"Makoto.S1.{ns}.{k}" for ns, keys in TARGETS.items() for k in keys.split()]
+    names = [
+        f"Makoto.S1.{ns}.{k}" for ns, keys in TARGETS.items() for k in keys.split()
+    ]
     audit = machine.scalar.verified.theorem_audit(PENDING, names, ROOTS)
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
     composition.run_controls(tree, core, CONTROLS, probes)

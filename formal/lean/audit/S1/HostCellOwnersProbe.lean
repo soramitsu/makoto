@@ -60,11 +60,20 @@ private def controls (r : Mutex.Table) : IO Unit := do
   let c ← thread r 2 14
   let lostParent := r.resume 1 10 {p with aux := setSlot p.aux 12 none}
   let lostChild := r.resume 2 14 {c with aux := setSlot c.aux 2 none}
-  let extraParent := r.resume 1 10 {p with aux := setSlot p.aux 1 (p.aux 17)}
-  let extraChild := r.resume 2 14 {c with aux := setSlot c.aux 12 (c.aux 1)}
-  for (edit,mu,atom) in [(lostParent,1,2),(lostChild,2,1),(extraParent,2,3),(extraChild,3,2)] do
-    unless counts edit mu atom && !counts edit 2 2 && oneName.count edit.tasks 11 != 4 do
-      bad "missing or duplicated alias went unnoticed"
+  for (edit,mu,atom) in [(lostParent,1,2),(lostChild,2,1)] do
+    unless counts edit mu atom && !counts edit 2 2 && oneName.count edit.tasks 11 == 3 do
+      bad "missing alias went unnoticed"
+  let mut extras := 0
+  for i in [:48] do
+    if i != 12 && i != 17 then
+      let edit := r.resume 1 10 {p with aux := setSlot p.aux i (p.aux 17)}
+      unless counts edit 2 3 do bad s!"extra parent alias at {i}"
+      extras := extras + 1
+    if i != 1 && i != 2 then
+      let edit := r.resume 2 14 {c with aux := setSlot c.aux i (c.aux 1)}
+      unless counts edit 3 2 do bad s!"extra worker alias at {i}"
+      extras := extras + 1
+  unless extras == 92 do bad "incomplete slot coverage"
   let swapped := r.resume 2 14 {c with aux := setSlot c.aux 2 (c.aux 1)}
   unless counts swapped 3 1 && !counts swapped 2 2 && oneName.count swapped.tasks 11 == 4 do
     bad "the distinct names must detect substitution with unchanged total"
@@ -94,4 +103,4 @@ def main (files : List String) : IO Unit := do
   snapshot (← step m child 1) 64 (some 7)
   controls passed
   IO.println "Echo owners: 9 pools, 2 orders, separate=1+1/2+2, combined=2/4"
-  IO.println "Detected 2 missing aliases, 2 extra aliases and 1 same-total substitution."
+  IO.println "Detected 2 missing aliases, 92 extra aliases and 1 same-total substitution."

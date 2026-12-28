@@ -35,7 +35,7 @@ theorem rollbackComplete {p : Schema.Program} {s : Chain} {o : Heap.Oracle}
     refine ⟨a,t,read,aligned,step,done.zero,noneAt,?_,done.transfer.kept.2,firstCounts h first name⟩
     rw [same]
     unfold inspect at read
-    rw [(firstSlots h first).1] at read
+    rw [(firstSlots h first).1,(h.first.options o).2.2.2.1] at read
     cases read
     rfl
   | true =>
@@ -81,6 +81,33 @@ private def trial (p : Schema.Program) (s : Mutex.Chain) (first second : Bool)
   for i in [1,2,name 1,name 2] do
     unless view.count r.tasks i == before.count i do failCase "counted registry payload as owner"
 
+/-- Both pending states and both cleared states must account for every
+    spare slot. A direct or optional alias makes the projection invalid. -/
+private def alteredFrames (s : Mutex.Chain) : IO Unit := do
+  let first : Heap.Oracle := fun _ => false
+  let second : Heap.Oracle := fun i => i == 0
+  let pending := s.sent second
+  let view := Mutex.Lifetime.owners id
+  let mut edits := 0
+  for q in [s.first.sent first,s.lastNode first,pending,s.lastNode second] do
+    let baseline := (view.stack q).length
+    for i in [:48] do
+      if (q.aux i).isNone then
+        for v in [Makoto.S1.Value.shared (.mutex 1),.optional (some (.shared (.atomic 2)))] do
+          let t := {q with aux := setSlot q.aux i (some v)}
+          unless (Mutex.Lifetime.inspect id t).isNone && (view.stack t).length == baseline + 1 do
+            failCase s!"unaccounted reference at {i}"
+          edits := edits + 1
+    let changed := {q with data := {q.data with next := 3}}
+    if (Mutex.Lifetime.inspect id changed).isSome then failCase "extra allocation"
+  unless edits == 378 do failCase "incomplete cleanup coverage"
+  for (q,cursor) in [(s.first.sent first,2),(pending,1)] do
+    if (Mutex.Lifetime.inspect id {q with data := {q.data with next := cursor}}).isSome then
+      failCase "wrong denial draw"
+  for i in [0,2] do
+    let t := {pending with aux := setSlot pending.aux 12 (some (.shared (.mutex i)))}
+    if (Mutex.Lifetime.inspect id t).isSome then failCase "wrong resident mutex"
+
 private def controls (s : Mutex.Chain) : IO Unit := do
   let o : Heap.Oracle := fun i => i == 0
   let name := fun i => 70 + i
@@ -110,4 +137,6 @@ def main (args : List String) : IO Unit := do
     trial p s false true base
     trial p s true false base
   controls s
+  alteredFrames s
   IO.println "echo: 9 denied wrapper runs, 0 residual references, 8 controls"
+  IO.println "Rejected 378 surplus references, 6 wrong cursors and 2 wrong mutex IDs."

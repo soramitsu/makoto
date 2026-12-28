@@ -36,7 +36,7 @@ theorem noCounter (h : here z.ctrl.live.stack = some 55) :
   simp [atomic,no]
 
 theorem FromSpawn.dispatch {yes : Bool} (h : FromSpawn p o s r z (selected yes) stop final)
-    (parentId : z.ctrl.live.fid = 10) :
+    (parentId : z.ctrl.live.fid = 10) (valid : parentData z.data = true) :
     (combined p o (rest p (locateAt p o))).dispatch (back z (selected yes)) =
       .next (suspended z (selected yes) stop) := by
   let q := back z (selected yes)
@@ -51,7 +51,8 @@ theorem FromSpawn.dispatch {yes : Bool} (h : FromSpawn p o s r z (selected yes) 
     have mu : q.aux 12 = some (.shared (.mutex 1)) := by rw [slots]; rfl
     have atom : q.aux 17 = some (.shared (.atomic 2)) := by rw [slots]; rfl
     have free : parentClear q.aux = true := by rw [slots]; rfl
-    simp only [convert,mu,atom,parent,free,Bool.and_true]
+    have ordinary : parentData q.data = true := valid
+    simp only [convert,mu,atom,parent,free,ordinary,Bool.and_true]
     cases yes <;> exact h.prefixRun
   change (combined p o (rest p (locateAt p o))).dispatch q = _
   simp only [combined,slots,counter]
@@ -85,7 +86,7 @@ theorem parentTurn {yes : Bool} (h : Scheduled p o s header launch z child)
   obtain ⟨post,worker⟩ := fromSpawn h yes ok
   refine ⟨.step post.reached (.schedule post.active ?_),worker,post.cells,post.path.ticks,
     post.path.rejected⟩
-  rw [post.dispatch h.callerId]
+  rw [post.dispatch h.callerId h.memory]
   exact .next
 
 theorem bothOrders [Goal.Meaning] (h : Scheduled p o s header launch z child)
@@ -113,8 +114,8 @@ theorem bothOrders [Goal.Meaning] (h : Scheduled p o s header launch z child)
   cases Option.some.inj (made.symm.trans h.worker)
   refine ⟨g,body,sp,w,point,proof,?_⟩
   intro a b u
-  have pause : m.dispatch (back z (selected true)) = .next t := post.dispatch h.callerId
-  have start : m.dispatch child = .next w := dispatchChild proof entered
+  have pause : m.dispatch (back z (selected true)) = .next t := post.dispatch h.callerId h.memory
+  have start : m.dispatch child = .next w := dispatchChild proof entered h.childCursor
   have first : b.tasks.read 1 = some (.live 10 (back z (selected true))) := post.active
   have second : a.tasks.read 2 = some (.live 14 child) := live
   have granted : r.tasks.read 2 = some (.live 14 child) := live

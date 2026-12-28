@@ -66,12 +66,28 @@ private def write (q : Mutex.Start) (i : Nat) (v : Full.Value) : Mutex.Start :=
   let t := {(store q) with locals := (store q).locals.set i v}
   {q with data := HostBox.commit q.data ⟨t,q.data.next,q.data.stock⟩}
 
+/-- A surplus wrapper can hide anywhere outside the two handle slots.
+    No ordinary value can overlap either handle or the spawn temporaries. -/
+private def parentEdits (q : Mutex.Start) : List Mutex.Start :=
+  let spares := (List.range 48).filter fun i => i != 12 && i != 17
+  let shadow := spares.map fun i => {q with aux := setSlot q.aux i (q.aux 12)}
+  let occupied := [12,17,31,32,33,34,35,36,37,38,39].map fun i => write q i (number 7 .I64)
+  let calls := q.data.host.calls
+  let other := {calls with live := {calls.live with fid := 11}}
+  shadow ++ occupied ++ [
+    {q with aux := setSlot q.aux 12 none}, {q with aux := setSlot q.aux 17 none},
+    {q with aux := setSlot q.aux 12 (some (.shared (.mutex 99)))},
+    {q with aux := setSlot q.aux 17 (some (.shared (.atomic 99)))},
+    {q with data := {q.data with next := 3}},
+    {q with data := {q.data with host := {q.data.host with calls := other}}},
+    write q 21 (number 1 .U64), write q 26 (number 0 .I64), write q 27 (number (-1) .I64)]
+
 private def refuse (m : Mutex.Machine) (r : Mutex.Table) (i tag : Nat)
     (edits : List Mutex.Start) : IO Nat := do
-  for edit in edits do
-    let .fault .invalid := m.dispatch edit | bad s!"accepted invalid task {i}"
+  for (edit,k) in edits.zipIdx do
+    let .fault .invalid := m.dispatch edit | bad s!"accepted invalid task {i} edit {k}"
     if (Tasks.Selection.select m (r.resume i tag edit) i {grant := true}).isSome then
-      bad s!"continued invalid task {i}"
+      bad s!"continued invalid task {i} edit {k}"
   return edits.length
 
 def main (files : List String) : IO Unit := do
@@ -90,20 +106,17 @@ def main (files : List String) : IO Unit := do
   let q ← thread before 1 10
   unless launchCheck q do bad "first launch"
   if (Tasks.Selection.select m before 2 {}).isSome then bad "worker before fork"
-  let invalidParent ← refuse m before 1 10 [
-    write q 31 (number 1 .U64), write q 35 (number 1 .U64), write q 27 Full.empty,
-    {q with aux := setSlot q.aux 12 none}, {q with aux := setSlot q.aux 17 none},
-    {q with aux := setSlot q.aux 34 (q.aux 17)}, {q with aux := setSlot q.aux 35 (some (.task 2))},
-    {q with ctrl := {q.ctrl with ticks := 60}},
-    {q with ctrl := {q.ctrl with ticks := 56}}, write q 27 (number (-1) .I64),
-    {q with data := {q.data with next := 3}},
-    {q with aux := setSlot q.aux 1 (q.aux 12)}, {q with aux := setSlot q.aux 2 (q.aux 17)},
-    {q with aux := setSlot q.aux 21 (q.aux 12)}, {q with aux := setSlot q.aux 27 (q.aux 17)}]
+  let invalidParent ← refuse m before 1 10 (parentEdits q ++ [
+    write q 27 Full.empty, {q with aux := setSlot q.aux 35 (some (.task 2))},
+    {q with ctrl := {q.ctrl with ticks := 60}}, {q with ctrl := {q.ctrl with ticks := 56}}])
   let some (z,req) := prepare p grant q | bad "no request"
   let occupied := {req with residual := setSlot req.residual req.dst (some (.task 2))}
   let extra := {req with entry := setSlot req.entry 4 (req.entry 3)}
-  if (materialize p z occupied).isSome || (materialize p z extra).isSome then
-    bad "accepted an occupied destination or a fifth argument"
+  let socket := {req with entry := setSlot req.entry 0 (some (.num .i64 2))}
+  let wake := {req with entry := setSlot req.entry 3 (some (.num .u64 1))}
+  let malformed := [occupied,extra,socket,wake]
+  for edit in malformed do
+    if (materialize p z edit).isSome then bad "malformed worker request"
   let surplus := List.range' 4 44
   for i in surplus do
     let shadow := {req with entry := setSlot req.entry i (req.entry 1)}
@@ -129,6 +142,9 @@ def main (files : List String) : IO Unit := do
     if (workerTurn p edit).isSome then bad "worker dropped a surplus alias"
   let invalidChild ← refuse m accepted 2 14 ([
     {c with ctrl := Child.start (args ++ [Schema.Arg.Value (.Copy 3)]) a b},
+    {c with data := {c.data with next := 3}},
+    write c 0 (number 2 .I64), write c 3 (number 1 .U64),
+    {c with aux := setSlot c.aux 0 (c.aux 1)}, {c with aux := setSlot c.aux 3 (c.aux 2)},
     write c 1 (number 0 .U64), write c 2 (number 0 .U64),
     {c with aux := setSlot c.aux 1 none}, {c with aux := setSlot c.aux 2 none},
     {c with aux := setSlot c.aux 2 (some (.shared (.atomic 1)))},
@@ -149,19 +165,14 @@ def main (files : List String) : IO Unit := do
       up.store.locals == (Child.scalars 1 0).locals && (store u).locals == (EchoStart.entry 1 0).locals &&
       u.data.stock == q.data.stock do bad "handoff"
   let post ← thread accepted 1 10
-  let invalidReply ← refuse m accepted 1 10 [
-    {post with aux := setSlot post.aux 1 (post.aux 12)},
-    {post with aux := setSlot post.aux 2 (post.aux 17)},
-    {post with aux := setSlot post.aux 21 (post.aux 12)},
-    {post with aux := setSlot post.aux 27 (post.aux 17)},
+  let invalidReply ← refuse m accepted 1 10 (parentEdits post ++ [
     {post with aux := setSlot post.aux 35 none},
     {post with aux := setSlot post.aux 35 (some (.optional (some (.task 3))))},
     {post with aux := setSlot post.aux 35 (some (.optional (some (.num .u64 2))))},
     {post with aux := setSlot post.aux 37 (some (.task 2))},
-    write post 38 (number 1 .U64),
-    {post with aux := setSlot post.aux 12 (some (.shared (.mutex 99)))},
-    {post with aux := setSlot post.aux 17 none},
-    {post with ctrl := {post.ctrl with live := {post.ctrl.live with fid := 11}}}]
+    {post with ctrl := {post.ctrl with live := {post.ctrl.live with fid := 11}}}])
+  let denial ← thread denied 1 10
+  let invalidDenial ← refuse m denied 1 10 (parentEdits denial)
   let early ← step m accepted 1
   paused m early true
   let late ← step m served 1
@@ -175,4 +186,4 @@ def main (files : List String) : IO Unit := do
         w.data.host.calls.room == 1 && r.tasks.next == 3 do bad "different order"
   IO.println "Echo dispatch: parent=10 ticks=28,38,57,62 denied=none granted=2 worker=14->7 tick=1 cells=1,2"
   IO.println "Echo parent paused at 64 in both orders on grant and alone on refusal."
-  IO.println s!"Echo dispatch rejected {invalidParent} parent edits, {invalidChild} child edits, {invalidReply} reply edits, {2+surplus.length} malformed requests and 3 absent task selections."
+  IO.println s!"Echo dispatch rejected {invalidParent} parent edits, {invalidChild} child edits, {invalidReply} grant edits, {invalidDenial} refusal edits, {malformed.length+surplus.length} malformed requests and 3 absent task selections."
